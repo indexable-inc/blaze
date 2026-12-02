@@ -1163,23 +1163,24 @@ mod tests {
         "pins/base-tools.json",
         r#"{"form": 1, "release": "PENDING", "platforms": {"aarch64-apple-darwin": {"digest": "PENDING"}}}"#,
     );
-    put_file(root, "docs/README.md", "# generated index\n");
-    put_file(root, "docs/upstream/ext.md", "# upstream without front matter\n");
-    put_file(root, "docs/cur.md", "---\nstatus: current\nsummary: cur\n---\nbody\n");
-    put_file(
-        root,
-        "docs/plan_unbuilt.md",
+    let put_doc = |rel: &str, body: &str| {
+        let p = format!("{}/{rel}", "docs");
+        put_file(root, &p, body);
+    };
+    put_doc("README.md", "# generated index\n");
+    put_doc("upstream/ext.md", "# upstream without front matter\n");
+    put_doc("cur.md", "---\nstatus: current\nsummary: cur\n---\nbody\n");
+    put_doc(
+        "plan_unbuilt.md",
         "---\nstatus: plan\nsummary: p\ndate: 2026-11-30\nunbuilt: [crates/future]\n---\nbody\n",
     );
-    put_file(
-        root,
-        "docs/plan_built.md",
+    put_doc(
+        "plan_built.md",
         "---\nstatus: plan\nsummary: p2\ndate: 2026-11-30\n---\nbody\n",
     );
-    put_file(root, "docs/rec.md", "---\nstatus: record\nsummary: r\ndate: 2026-11-30\n---\nbody\n");
-    put_file(
-        root,
-        "docs/sup.md",
+    put_doc("rec.md", "---\nstatus: record\nsummary: r\ndate: 2026-11-30\n---\nbody\n");
+    put_doc(
+        "sup.md",
         "---\nstatus: superseded\nsummary: s\ndate: 2026-11-30\nsuperseded_by: cur.md\n---\nbody\n",
     );
     put_file(

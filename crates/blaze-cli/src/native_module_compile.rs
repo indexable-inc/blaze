@@ -3269,7 +3269,7 @@ fn compile_unit_in<'a>(
                         if let Some(m) = e.made.as_ref() {
                             e_map.insert(*call, m.text);
                             let bytes: &[u8] = match &m.origins {
-                                Ok(b) => b.as_slice(),
+                                Ok(b) => b,
                                 Err(_) => &[],
                             };
                             o_map.insert(*call, bytes);
@@ -4456,7 +4456,7 @@ struct FreshSysrootCrate {
 /// (`<store>/native-sysroot-v1/<tc_id>-<producers_hash>/<crate_key_hex>/`).
 struct NativeSysrootKept<'s, 'a> {
     tc_base: usize,
-    loaded: OwnVec<Option<CachedSysrootCrate<'s, 'a>>, Bump<'s>>,
+    loaded: &'s [Option<CachedSysrootCrate<'s, 'a>>],
     fresh: BlazeLock<HashMap<usize, FreshSysrootCrate>>,
 }
 
@@ -4498,7 +4498,7 @@ impl<'s, 'a> NativeSysrootKept<'s, 'a> {
         }
         Self {
             tc_base,
-            loaded,
+            loaded: loaded.into_bump_slice(),
             fresh: BlazeLock::new("native_compile.sysroot.fresh", HashMap::new()),
         }
     }

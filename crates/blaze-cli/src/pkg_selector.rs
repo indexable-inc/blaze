@@ -580,7 +580,7 @@ mod tests {
             let p = Path::new(prefix.as_str()).expect("dir path");
             match root.make_dir_synced(cx, &p) {
                 Ok(_) => {}
-                Err(e) if e.kind == FsKind::AlreadyExists => {}
+                Err(e) if e.kind == FsKind::Exists => {}
                 Err(e) => panic!("mkdir {prefix}: {e:?}"),
             }
         }

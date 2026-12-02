@@ -2222,7 +2222,7 @@ struct MemberSetupCtx<'s, 'f, 'r, 'snap> {
     outlined: &'s [Outlined<'s>],
     has_unread_outlines: bool,
     unread_digests: Option<&'s [(blaze_own::String<SharedAlloc<'static>>, ContentId)]>,
-    setup_records: &'s LazyScopeRecords<'r>,
+    setup_records: &'s LazyScopeRecords<'snap>,
     setup_dep_files: &'s DependencyFiles,
     snapshot: &'snap StoreSnapshot,
     expansion_keys: &'s SharedSet<Key, SharedAlloc<'static>>,
@@ -12903,7 +12903,7 @@ mod worker_frame_caps_tests {
     /// `DepFilePin` intact so subsequent commands hit CAS zero-copy.
     #[test]
     fn dependency_files_reuses_shared_pack_outlines_and_persists_to_cas() {
-        use crate::store::{CommandStore, Facts, Home};
+        use crate::store::{CommandStore, Facts, Home, Store};
         use bstd::io::{Io, Limits, SimWorld};
 
         let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
@@ -13834,8 +13834,9 @@ mod worker_frame_caps_tests {
     #[test]
     fn mod_blooms_collect_union_and_clear_between_bodies() {
         use blaze_ladder::front2::tables::recorder::{ReadSink, Recorder, RecorderOpts};
+        use blaze_scope::graph::Sysroot;
         use blaze_scope::names_cells::{InterfaceCell, name_bloom_bits};
-        use blaze_scope::resolve::{CrateInput, SourceTexts, Sysroot, resolve_crates};
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
         use blaze_scope::task::Serial;
         use blaze_surface::Namespace;
 
@@ -13861,7 +13862,7 @@ mod worker_frame_caps_tests {
             cfg: &[],
             implicit: blaze_unit_graph::Implicit {
                 std: blaze_unit_graph::StdIs::Rust,
-                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
                 proc_macro: false,
                 entry: false,
             },
@@ -14008,10 +14009,11 @@ mod worker_frame_caps_tests {
     #[test]
     fn record_body_scopes_resolves_held_body_from_bzhb_records() {
         use blaze_ladder::front2::locals::{BodyScopes, NoBodyScope};
+        use blaze_scope::graph::Sysroot;
         use blaze_scope::held_bodies_record::write as write_held_bodies;
         use blaze_scope::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
         use blaze_scope::prepares::Prepares;
-        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, Sysroot, aligned, resolve_crates};
+        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, aligned, resolve_crates};
         use blaze_scope::surface::BlockScopes;
         use blaze_scope::task::{Par, Serial};
         use blaze_surface::Namespace;
@@ -14048,7 +14050,7 @@ mod worker_frame_caps_tests {
             cfg: &[],
             implicit: blaze_unit_graph::Implicit {
                 std: blaze_unit_graph::StdIs::Rust,
-                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
                 proc_macro: false,
                 entry: false,
             },
@@ -14069,14 +14071,23 @@ mod worker_frame_caps_tests {
         let opened = crate::engine_body_plan::OpenedHeldBodies::open_bytes(parts, &hb_bytes, c.tree_record, bump)
             .expect("open_bytes");
 
-        let names_bytes = encode_names(c, alloc).expect("encode NamesRecord");
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
         let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
+        let files_slice: &[_] = &*bump.alloc_slice_copy(c.files.as_slice());
         let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
-        let mut items_rec = blaze_scope::items_record::ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");
-        items_rec.use_solved_texts(c, bump);
+        let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
+            aligned(&items_bytes, bump),
+            alloc,
+            move |index, _, _, _| {
+                let Some(&file) = usize::try_from(index).ok().and_then(|i| files_slice.get(i)) else {
+                    return Ok(None);
+                };
+                blaze_scope::items_record::CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
+            },
+        )
+        .expect("open ItemsRecord");
         let items_ref = bump.alloc_val(items_rec);
         let exp_ref = bump.alloc_val(blaze_hash::HashMap::new_in(alloc));
-        let files_slice = bump.alloc_slice_copy(c.files.as_slice());
         let host = bump.alloc_val(
             RecordHost::new(names_rec, items_ref, opened.tree_bytes(), exp_ref, files_slice, bump)
                 .expect("RecordHost::new"),
@@ -14180,23 +14191,23 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
-        assert!(frame_res.is_ok(), "test frame reservation");
-        let Ok(frame) = frame_res else { return };
         let frozen_key = blaze_id::CrateItemKey(ContentId([0x11; 32]));
         let member_key = blaze_id::CrateItemKey(ContentId([0x22; 32]));
         let keys = [member_key, frozen_key];
         let names = ["app", "core"];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
         let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "test frame reservation");
+        let Ok(frame) = frame_res else { return };
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let frozen_cell = crate::engine_units::crate_cell_id(&frozen_key);
         let grains = ReadGrains::for_test_frozen(&[(frozen_key, frozen_cell, true)], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
         assert_eq!(frozen_scope.len_u32(), 1);
 
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), alloc);
@@ -14267,7 +14278,7 @@ mod worker_frame_caps_tests {
         assert_eq!(kept.len(), 1, "10,000 fine-grained frozen reads must collapse to exactly 1 kept read");
 
         // Even placing the single surviving read resolves directly to `Graph(crate_cell)` with 0 ReadIds work.
-        let placed = EvalReadError::place(kept[0], &mut ids, &records, &[], &frozen_scope, false);
+        let placed = EvalReadError::place(kept[0], &mut ids, records, &[], &frozen_scope, false);
         assert_eq!(placed.ok(), Some(Some(frozen_cell)));
         assert_eq!(ids.counts(), (0, 0));
     }
@@ -14282,19 +14293,19 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
-        assert!(frame_res.is_ok(), "test frame reservation");
-        let Ok(frame) = frame_res else { return };
         let member_key = blaze_id::CrateItemKey(ContentId([0x22; 32]));
         let frozen_key = blaze_id::CrateItemKey(ContentId([0x11; 32]));
         let no_tables_key = blaze_id::CrateItemKey(ContentId([0x33; 32]));
         let keys = [member_key, frozen_key, no_tables_key];
         let names = ["app", "core", "failed_tables"];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
         let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "test frame reservation");
+        let Ok(frame) = frame_res else { return };
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let frozen_cell = crate::engine_units::crate_cell_id(&frozen_key);
@@ -14304,7 +14315,7 @@ mod worker_frame_caps_tests {
             graph,
             heap.shared(),
         );
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), alloc);
         let mut ids = ReadIds::new(tables, alloc);
         let recorder = Recorder::new(RecorderOpts { alloc });
@@ -14412,25 +14423,25 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
-        assert!(frame_res.is_ok(), "test frame reservation");
-        let Ok(frame) = frame_res else { return };
         let member_key = blaze_id::CrateItemKey(ContentId([0x22; 32]));
         let dep_a = blaze_id::CrateItemKey(ContentId([0x41; 32]));
         let dep_b = blaze_id::CrateItemKey(ContentId([0x42; 32]));
         let keys = [member_key, dep_a, dep_b];
         let names = ["app", "dep_a", "dep_b"];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
         let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "test frame reservation");
+        let Ok(frame) = frame_res else { return };
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let cell_a = crate::engine_units::crate_cell_id(&dep_a);
         let cell_b = crate::engine_units::crate_cell_id(&dep_b);
         let grains = ReadGrains::for_test_frozen(&[(dep_a, cell_a, true), (dep_b, cell_b, true)], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
         let mut ids = ReadIds::new(tables, alloc);
 
         let record_body_against = |dep: blaze_id::CrateItemKey, expected_cell: CellId, ids: &mut ReadIds<'_, '_, '_>| -> Option<CellId> {
@@ -14449,7 +14460,7 @@ mod worker_frame_caps_tests {
             assert!(finished.is_ok(), "recorder within bound");
             let Ok(kept) = finished else { return None };
             assert_eq!(kept.len(), 1);
-            EvalReadError::place(kept[0], ids, &records, &[], &frozen_scope, false).ok().flatten()
+            EvalReadError::place(kept[0], ids, records, &[], &frozen_scope, false).ok().flatten()
         };
 
         let body1_opt = record_body_against(dep_a, cell_a, &mut ids);
@@ -14481,24 +14492,24 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
+        let member_key = blaze_id::CrateItemKey(ContentId([0x22; 32]));
+        let frozen_key = blaze_id::CrateItemKey(ContentId([0x11; 32]));
+        let keys = [member_key, frozen_key];
+        let names = ["app", "core"];
+        let load = StubLoad;
         let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
         assert!(frame_res.is_ok(), "test frame reservation");
         let Ok(frame) = frame_res else { return };
         let sc_res = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other);
         assert!(sc_res.is_ok(), "scratch frame reservation");
         let Ok(sc) = sc_res else { return };
-        let member_key = blaze_id::CrateItemKey(ContentId([0x22; 32]));
-        let frozen_key = blaze_id::CrateItemKey(ContentId([0x11; 32]));
-        let keys = [member_key, frozen_key];
-        let names = ["app", "core"];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
-        let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let frozen_cell = crate::engine_units::crate_cell_id(&frozen_key);
         let grains = ReadGrains::for_test_frozen(&[(frozen_key, frozen_cell, true)], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
 
         let member_mod = item_in_crate(member_key, 1);
         let frozen_mod = item_in_crate(frozen_key, 1);
@@ -14506,7 +14517,7 @@ mod worker_frame_caps_tests {
         let mask_f = name_bloom_bits(Namespace::Types, "Option");
         let raw = [(frozen_mod, mask_f), (member_mod, mask_m)];
 
-        let collected = collect_mod_blooms(&records, member_key.prefix(), &raw, Some(&frozen_scope), &sc);
+        let collected = collect_mod_blooms(records, member_key.prefix(), &raw, Some(&frozen_scope), &sc);
         let member_scope = blaze_drive::key::crate_scope_name(&member_key);
         let want_names = CellId { of: member_scope, cell: Cell(InterfaceCell::ModNames { module: member_mod }.key()) };
         assert_eq!(collected.len(), 1, "only own workspace member ModNames bloom should be emitted");
@@ -14525,6 +14536,11 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
+        let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_workspace_10k_crate", &(i as u32).to_le_bytes()))
+        });
+        let names = ["member"; CRATES];
+        let load = StubLoad;
         let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
         assert!(frame_res.is_ok(), "records frame reservation");
         let Ok(frame) = frame_res else { return };
@@ -14534,19 +14550,14 @@ mod worker_frame_caps_tests {
         let erased = blaze_own::Erased::new(&scratch);
         let w = erased.handle();
 
-        let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
-            blaze_id::CrateItemKey(ContentId::of("non_frozen_workspace_10k_crate", &(i as u32).to_le_bytes()))
-        });
-        let names = ["member"; CRATES];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
-        let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
         assert!(frozen_scope.is_empty(), "all 50 workspace crates are non-frozen");
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(0, w);
         let own_tables = blaze_ladder::front2::buckets::impl_tables_name(keys[0]);
@@ -14589,7 +14600,7 @@ mod worker_frame_caps_tests {
         // Place and widen kept reads (mirroring `run_stretch_with` + `widen`).
         let mut final_widener = ImplBucketWidener::new(Some(own_tables), w);
         for &key in kept.iter() {
-            let placed = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false);
+            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false);
             assert!(matches!(placed, Ok(Some(_))));
             if let Ok(Some(mut id)) = placed {
                 if widener.borrow().is_widened(id.of) {
@@ -14656,24 +14667,24 @@ mod worker_frame_caps_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
-        assert!(frame_res.is_ok(), "records frame reservation");
-        let Ok(frame) = frame_res else { return };
-
         let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
             blaze_id::CrateItemKey(ContentId::of("non_frozen_soundness_crate", &(i as u32).to_le_bytes()))
         });
         let table_names: [Name; CRATES] = core::array::from_fn(|i| blaze_ladder::front2::buckets::impl_tables_name(keys[i]));
         let names = ["member"; CRATES];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
         let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "records frame reservation");
+        let Ok(frame) = frame_res else { return };
+
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
 
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(0, alloc);
         let widener = core::cell::RefCell::new(ImplBucketWidener::new(Some(table_names[0]), alloc));
         let mut ids = ReadIds::new(tables, alloc);
@@ -14703,7 +14714,7 @@ mod worker_frame_caps_tests {
         let mut final_widener = ImplBucketWidener::new(Some(table_names[0]), alloc);
         let mut planted_row_ids: blaze_own::AVec<'_, CellId> = blaze_own::AVec::new_in(alloc);
         for &key in kept.iter() {
-            let placed = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false);
+            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false);
             assert!(matches!(placed, Ok(Some(_))));
             if let Ok(Some(mut id)) = placed {
                 planted_row_ids.push(id);
@@ -14771,23 +14782,23 @@ mod worker_frame_caps_tests {
     fn non_frozen_impl_widening_is_order_independent() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
-        assert!(frame_res.is_ok(), "records frame reservation");
-        let Ok(frame) = frame_res else { return };
-
         let keys: [blaze_id::CrateItemKey; 4] = core::array::from_fn(|i| {
             blaze_id::CrateItemKey(ContentId::of("non_frozen_order_crate", &(i as u32).to_le_bytes()))
         });
         let own_tables = blaze_ladder::front2::buckets::impl_tables_name(keys[0]);
         let names = ["own", "dep_fine", "dep_wide", "dep_whole"];
-        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
         let load = StubLoad;
-        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "records frame reservation");
+        let Ok(frame) = frame_res else { return };
+
+        let log = &*frame.alloc(blaze_ladder::front2::source::Log::new(&names, alloc));
+        let records = &*frame.alloc(blaze_ladder::front2::source::Records::new(&keys, &load, log, &frame, alloc));
         let unused = Recorder::new(RecorderOpts { alloc });
-        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
         let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
         let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
-        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_scope = FrozenScope::new(records, &grains, &[], alloc);
 
         let mut tape: blaze_own::AVec<'_, TableRead> = blaze_own::AVec::new_in(alloc);
         // Own crate: 5 fine buckets (<= OWN_IMPL_WIDEN_THRESHOLD)
@@ -14829,7 +14840,7 @@ mod worker_frame_caps_tests {
             let Ok(kept) = finished else { return blaze_own::AVec::new_in(alloc) };
             let mut final_widener = ImplBucketWidener::new(Some(own_tables), alloc);
             for &key in kept.iter() {
-                if let Ok(Some(mut id)) = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false) {
+                if let Ok(Some(mut id)) = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false) {
                     if widener.borrow().is_widened(id.of) {
                         id.cell = WHOLE;
                     }

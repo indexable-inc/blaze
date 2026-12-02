@@ -8,7 +8,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool)]
+#![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]

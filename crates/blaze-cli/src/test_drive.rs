@@ -1691,7 +1691,7 @@ mod pool_tests {
             }
             next_turn().await;
             let heap = blaze_own::testing::heap().alloc();
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(heap), entered: Vec::new_in(heap) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(heap), entered: Vec::new_in(heap), reads: Vec::new_in(heap) })
         }
 
         fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
@@ -5329,6 +5329,8 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     bump: blaze_own::Bump<'a>,
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
+    #[cfg(test)]
+    let ignore_grants = opts.plant == crate::test_cache::TestCachePlant::IgnoreGrantsDigest;
     let (mut cache, heads_vec, postings_list, moved) =
         crate::test_cache::TestCache::open_with(lent, specs, ids, certificate, tools_digest, opts, alloc)?;
     let mut heads_bump: Vec<Head<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(heads_vec.len(), bump);
@@ -5379,7 +5381,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         let tests = unit.tests;
         let suite_id = SuiteId(u32::try_from(index).map_err(|_| DriveError::TooManyRows { count: specs.len() })?);
         #[cfg(test)]
-        let effective_grants = if opts.plant == crate::test_cache::TestCachePlant::IgnoreGrantsDigest {
+        let effective_grants = if ignore_grants {
             crate::test_cache::grants_digest(None)
         } else {
             spec.grants_digest
@@ -7042,9 +7044,7 @@ mod zero_spawn_tests {
         };
         let proofs = StandingProofs;
         let asked = IdsAsked::default();
-        let Some(ids) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked, blaze_own::testing::bump()) else {
-            panic!("ids");
-        };
+        let ids = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked, blaze_own::testing::bump());
         let gd = crate::test_cache::grants_digest(None);
         let specs = [
             SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, &ids, tools_digest), grants_digest: gd },
@@ -7110,7 +7110,7 @@ mod zero_spawn_tests {
                 let Ok(pool) = OneEach::new(&runs, &signals, &clock, dirty.alloc, heap) else { panic!("OneEach") };
                 let mut runner = Runner::new(pool, &cfg.plan, TestHost::Macos, dirty.alloc);
                 let mut refuse = NoRefusal;
-                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
                 let res = drive_pending(&mut dirty.machine, dirty.pending_runs, dirty.steps_left, dirty.most, &mut runner, &mut refuse, &mut dirty.cache, &entered_sink, &read_sink, &mut on_run, &mut print, dirty.alloc);
                 assert!(res.is_ok(), "cold drive failed: {res:?}");
                 assert_eq!(runs.spawns.get(), 2);

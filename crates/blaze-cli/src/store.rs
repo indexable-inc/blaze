@@ -2579,7 +2579,7 @@ mod after_answer_commit_tests {
         let mut walked = std::vec::Vec::new_in(*ci_lent.alloc());
         published::walk_toolchain(&ci_lent, tc, &mut walked).expect("walk_toolchain");
         let hex = tc.hex();
-        let set = blaze_remote::published::set::set_name(&hex);
+        let set = published_e2e_tests::set_name(&hex);
         let dir = published::folder::set_dir(&cx, &origin_root, &set).expect("set_dir");
         let plan = published::folder::plan(&cx, &dir, &set, &walked, &signer, heap.alloc()).expect("plan");
         published::folder::write(&cx, &dir, &plan, published::folder::Order::HeadLast, usize::MAX).expect("write");

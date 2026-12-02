@@ -1336,7 +1336,7 @@ pub(crate) fn graph_of<'a>(crates: &[CrateInput<'a>], sysroot: Sysroot, alloc: A
 
 /// The crates finished before the one resolving, found by the prefix every key of a crate
 /// begins with.
-pub(crate) struct Built<'r, 'a> {
+pub struct Built<'r, 'a> {
     pub(crate) crates: &'r [Option<Dep<'a>>],
     pub(crate) by_prefix: &'r HashMap<[u8; 8], usize, Alloc<'a>>,
     /// Where each question asked of these crates is noted ([`crate::asked`]): a per-crate

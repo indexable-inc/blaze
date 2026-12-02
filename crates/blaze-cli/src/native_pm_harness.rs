@@ -797,6 +797,7 @@ mod tests {
             inits: &inits,
             bootstrap_init: Some(early_fn),
             symbol_names: &[],
+            producer: None,
         };
 
         // Helper: find the R_AARCH64_RELATIVE (1027) addend targeting `want_vaddr` in an ELF PIE.
@@ -927,7 +928,6 @@ mod tests {
                     assert_ne!(slot0, slot2);
                     assert_ne!(slot0, slot3);
                 }
-                Platform::Wasm64 => unreachable!(),
             }
 
             // Missing bootstrap symbol MUST be refused cleanly.

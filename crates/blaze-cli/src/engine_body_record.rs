@@ -1113,10 +1113,10 @@ mod tests {
 
         // 1. Cache miss returns `BodySource::Run(Toolchain | Dependency)` with zero dep hits.
         let mut hits = 0usize;
-        let miss_tc = super::decode_body_source(&cx, lookup, &EmptyRecords, alloc, tc_item, |_, _| Ok(None), |_, _| hits += 1)
+        let miss_tc = super::decode_body_source(&cx, &lookup, &EmptyRecords, alloc, tc_item, |_, _| Ok(None), |_, _| hits += 1)
             .expect("miss tc");
         assert!(matches!(miss_tc, BodySource::Run(RunChecked::Toolchain)));
-        let miss_dep = super::decode_body_source(&cx, lookup, &EmptyRecords, alloc, dep_item, |_, _| Ok(None), |_, _| hits += 1)
+        let miss_dep = super::decode_body_source(&cx, &lookup, &EmptyRecords, alloc, dep_item, |_, _| Ok(None), |_, _| hits += 1)
             .expect("miss dep");
         assert!(matches!(miss_dep, BodySource::Run(RunChecked::Dependency)));
         assert_eq!(hits, 0);
@@ -1124,7 +1124,7 @@ mod tests {
         // Local fn in a dependency crate always returns `BodySource::Run(Dependency)` without probing.
         let local_dep = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_local,
@@ -1146,7 +1146,7 @@ mod tests {
         let mut saw_hit = None;
         let hit_tc = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             tc_item,
@@ -1178,7 +1178,7 @@ mod tests {
         saw_hit = None;
         let hit_dep = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_item,
@@ -1204,7 +1204,7 @@ mod tests {
         bad_bzr1[last] ^= 0xff;
         let err_bzr1 = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_item,
@@ -1217,7 +1217,7 @@ mod tests {
         let bad_raw = b"not a valid bzchkd07 record";
         let err_raw = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             tc_item,
@@ -1283,8 +1283,8 @@ mod tests {
         let cfg = config(store_name, &settings, Facts { boot: Some(1), nonce: 11 }, alloc);
         let lent = open(Sim::new(11, Faults::default()), cfg, alloc).expect("open sim lent");
 
-        let tc_key = Key(ContentId([0x11; 32]));
-        let prog_key = Key(ContentId([0x22; 32]));
+        let tc_key = blaze_drive::Key(blaze_ids::ContentId([0x11; 32]));
+        let prog_key = blaze_drive::Key(blaze_ids::ContentId([0x22; 32]));
         assert!(super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("put tc"));
         assert!(!super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("dup tc"));
         assert!(super::put_dep_typed_if_absent_ns(&lent, prog_key, Namespace::LOCAL, b"bzchkd08-prog").expect("put prog"));

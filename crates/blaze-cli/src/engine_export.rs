@@ -2212,6 +2212,7 @@ struct AssembledRow<'a> {
 }
 
 /// `Send`-safe typed error returned from parallel `assemble` workers (Rule 3, Rule 20).
+#[derive(Debug)]
 enum AssembleWorkerError {
     Frame,
     Decode { symbol: [u8; 32], what: &'static str, shown: String<SharedAlloc<'static>> },
@@ -3619,15 +3620,13 @@ fn export_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> St
 }
 
 /// Shared [`crate::parallel_walk::WorkerMakerFactory`] for native AOT walks in `engine_export.rs`.
-struct ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
-    cx: &'c Cx,
+struct ExportWorkerFactory<'c, 'f, 't, 'b> {
     clock: &'c bstd::clock::Clock,
     root: &'c bstd::fs::Dir<bstd::fs::ReadWrite>,
     crates: run_names::RunCrates<'f>,
     sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
     dep_bzir_pool: Option<&'c DepBodyIrPool>,
     impl_shelf: Option<&'c dyn blaze_ladder::front2::buckets::ShelfSource>,
-    procs: &'c dyn crate::job_texts::ProcsByNeed<'p>,
     builder: &'b blaze_ladder::code_records::Builder,
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
@@ -3640,17 +3639,15 @@ struct ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
     heap: &'static blaze_own::Heap,
 }
 
-impl<'c, 'f, 't, 'p, 'b> ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
+impl<'c, 'f, 't, 'b> ExportWorkerFactory<'c, 'f, 't, 'b> {
     #[expect(clippy::too_many_arguments, reason = "constructs export worker factory over shared read-only program handles")]
     fn new(
-        cx: &'c Cx,
         clock: &'c bstd::clock::Clock,
         root: &'c bstd::fs::Dir<bstd::fs::ReadWrite>,
         crates: run_names::RunCrates<'f>,
         sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
         dep_bzir_pool: Option<&'c DepBodyIrPool>,
         impl_shelf: Option<&'c dyn blaze_ladder::front2::buckets::ShelfSource>,
-        procs: &'c dyn crate::job_texts::ProcsByNeed<'p>,
         builder: &'b blaze_ladder::code_records::Builder,
         maker_entry: Option<ItemKey>,
         maker_start: blaze_ladder::run::special::MakerStart,
@@ -3671,14 +3668,12 @@ impl<'c, 'f, 't, 'p, 'b> ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
             ));
         }
         Self {
-            cx,
             clock,
             root,
             crates,
             sync_typed,
             dep_bzir_pool,
             impl_shelf,
-            procs,
             builder,
             maker_entry,
             maker_start,
@@ -3711,9 +3706,26 @@ impl<'c, 'f, 't, 'p, 'b> ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
             guard.push(key);
         }
     }
+
+    fn poll_procs(&self, cx: &Cx, procs: &dyn crate::job_texts::ProcsByNeed<'_>) {
+        let shared = self.heap.shared();
+        while let Ok(worker_id) = self.procs_asked.try_recv() {
+            let answer: ExportProcsAnswer =
+                procs.procs().map_err(|why| export_err_string(format_args!("{why}"), shared));
+            if let Some(ch) = self.procs_answers.get(worker_id) {
+                let by = cx.until(bstd::Deadline::after(
+                    self.clock.now().since_start(),
+                    crate::parallel_walk::HAND_WAIT,
+                ));
+                if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
+                    bstd::error::ignored(stopped, Ignore::ProcsAnswerNotTaken);
+                }
+            }
+        }
+    }
 }
 
-impl<'c, 'f, 't, 'p, 'b> crate::parallel_walk::WorkerMakerFactory for ExportWorkerFactory<'c, 'f, 't, 'p, 'b> {
+impl<'c, 'f, 't, 'b> crate::parallel_walk::WorkerMakerFactory for ExportWorkerFactory<'c, 'f, 't, 'b> {
     type Grant = crate::run_ids::Runnable;
     type Typing<'w> = SharedTyping<crate::engine_body_record::SnapshotTyped<'w>>
     where
@@ -3856,23 +3868,6 @@ impl<'c, 'f, 't, 'p, 'b> crate::parallel_walk::WorkerMakerFactory for ExportWork
         let bytes = maker.encode_bzir01_in(tabled, shared)?;
         dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
         Some(crate::parallel_walk::NativeDepBodyIr { key: ir_key, class, bytes })
-    }
-
-    fn poll_coordinator(&self) {
-        let shared = self.heap.shared();
-        while let Ok(worker_id) = self.procs_asked.try_recv() {
-            let answer: ExportProcsAnswer =
-                self.procs.procs().map_err(|why| export_err_string(format_args!("{why}"), shared));
-            if let Some(ch) = self.procs_answers.get(worker_id) {
-                let by = self.cx.until(bstd::Deadline::after(
-                    self.clock.now().since_start(),
-                    crate::parallel_walk::HAND_WAIT,
-                ));
-                if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
-                    bstd::error::ignored(stopped, Ignore::ProcsAnswerNotTaken);
-                }
-            }
-        }
     }
 
     fn close_coordinator(&self) {
@@ -4551,14 +4546,12 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
     let collect_sizes = top_stats.is_some();
     let start_row = *next_row;
     let factory = ExportWorkerFactory::new(
-        cx,
         clock,
         root,
         crates,
         sync_typed,
         Some(dep_bzir_pool),
         impl_shelf,
-        procs,
         builder,
         maker_entry,
         maker_start,
@@ -4567,10 +4560,12 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
         heap,
     );
 
-    struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, D: blaze_core::Driver> {
+    struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, 'p, 'fc, 'ft, 'fb, D: blaze_core::Driver> {
         start_row: usize,
         root_count: usize,
         used_parallel: bool,
+        factory: &'h ExportWorkerFactory<'fc, 'f, 'ft, 'fb>,
+        procs: &'h dyn crate::job_texts::ProcsByNeed<'p>,
         snapshot: &'h crate::store::StoreSnapshot,
         dep_bzir_pool: &'h DepBodyIrPool,
         shared_front: &'h SharedLazyFrontHandle,
@@ -4612,7 +4607,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
         heap: &'static blaze_own::Heap,
     }
 
-    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
+    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
         fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
             match self.put_flusher.record_and_maybe_flush(added, self.lent) {
                 Ok(committed) => {
@@ -4651,7 +4646,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
     }
 
     impl<D: blaze_core::Driver> crate::parallel_walk::NativeWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
-        for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D>
+        for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D>
     {
         type Error = CliError;
 
@@ -5375,12 +5370,18 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
                 self.heap,
             )
         }
+
+        fn poll_coordinator(&mut self, cx: &Cx) {
+            self.factory.poll_procs(cx, self.procs);
+        }
     }
 
     let mut host = ExportWalkHost {
         start_row,
         root_count,
         used_parallel: false,
+        factory: &factory,
+        procs,
         snapshot: crates.snapshot(),
         dep_bzir_pool,
         shared_front,

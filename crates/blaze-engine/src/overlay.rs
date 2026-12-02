@@ -127,7 +127,8 @@ impl ModBloom {
         hash ^= hash >> 27;
         hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
         hash ^= hash >> 31;
-        let shift = u32::from(hash.to_le_bytes()[0] & 127);
+        #[expect(clippy::cast_lossless, reason = "const fn: u32::from(u8) is not const-stable on pinned nightly")]
+        let shift = (hash.to_le_bytes()[0] & 127) as u32;
         Self(1u128 << shift)
     }
 

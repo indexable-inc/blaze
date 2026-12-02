@@ -3933,8 +3933,8 @@ pub(crate) mod schedule_test {
         let core_exports = blaze_scope::resolve::aligned(&core_solved.record, bump);
         let core_verified = Verified::check(core_exports).expect("verify core exports");
 
-        let deps_user = [("core", 0usize)];
-        let test_cfg = [("test", None)];
+        const DEPS_USER: &[(&str, usize)] = &[("core", 0usize)];
+        const TEST_CFG: &[(&str, Option<&str>)] = &[("test", None)];
         let user_input = CrateInput {
             name: "user",
             key: CrateItemKey(ContentId::of("test stdlib prelude test", b"user")),
@@ -3943,8 +3943,8 @@ pub(crate) mod schedule_test {
             root: "/user/lib.rs",
             shown_from: "/",
             features: &[],
-            deps: &deps_user,
-            cfg: &test_cfg,
+            deps: DEPS_USER,
+            cfg: TEST_CFG,
             script: None,
         };
         let user_solved = resolve_crate(&user_input, &[core_exports], Sysroot::default(), &sources, 1, &blaze_scope::task::Serial, prepares, bump).expect("resolve user");
@@ -4350,7 +4350,7 @@ mod proc_macro_reads_tests {
             cfg: &[],
             implicit: blaze_unit_graph::Implicit {
                 std: blaze_unit_graph::StdIs::Rust,
-                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
                 proc_macro: false,
                 entry: false,
             },
@@ -4379,7 +4379,7 @@ mod proc_macro_reads_tests {
         assert!(!tree_rec.modules.is_empty(), "tree record must contain root module");
         assert!(!sidecar.effect_items_bytes.is_empty(), "MacroEffect items record must be non-empty");
 
-        let names_bytes = blaze_scope::names_record::encode(scope.names, alloc).expect("names record");
+        let names_bytes = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("names record");
         let items_bytes = blaze_scope::items_record::encode(scope.names, alloc).expect("items record");
         let names_aligned = blaze_scope::resolve::aligned(&names_bytes, bump);
         let names_v = blaze_scope::names_record::Verified::check_header(names_aligned).expect("names header");
@@ -4460,8 +4460,8 @@ mod proc_macro_reads_tests {
         use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
         struct OneFile(&'static str);
-        impl SourceTexts<'static> for OneFile {
-            fn read(&self, _: usize, path: &str) -> Option<&'static str> {
+        impl<'a> SourceTexts<'a> for OneFile {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
                 (path == "/0/src/lib.rs").then_some(self.0)
             }
         }

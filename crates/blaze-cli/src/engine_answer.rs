@@ -6090,7 +6090,7 @@ mod reach_shard_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
-        let wt_dir = fs.create_dir_all("/wt_compact").expect("wt dir");
+        let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_compact").expect("wt_compact")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -6216,12 +6216,7 @@ mod reach_shard_tests {
         assert_eq!(eng.next_phase().expect("settled"), None);
         let blaze_engine::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
 
-        let inc = Kept {
-            answer: edit_answer,
-            causes: edit_causes,
-            records: inc_records,
-            places: blaze_own::BTreeMap::new_in(alloc),
-        };
+        let inc = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
         let saved_inc = save_changes_compact(
             &cx,
             &mut store,
@@ -6457,7 +6452,7 @@ mod reach_shard_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
-        let wt_dir = fs.create_dir_all("/wt_dirty_pages").expect("wt dir");
+        let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_dirty_pages").expect("wt_dirty_pages")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -6523,7 +6518,7 @@ mod reach_shard_tests {
                 assert!(!insert_changed_reader_bloom(&mut cold.answer, None, cid, task_reader, ModBloom::ALL).expect("cold all"));
             }
         }
-        cold.answer.readers = blaze_engine::Readers::from_pairs(reader_pairs, alloc);
+        cold.answer.readers = blaze_engine::engine::Readers::from_pairs(reader_pairs, alloc);
         cold.answer.by_file.entry(file_a).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task_reader);
         cold.answer.rows.insert(task_reader, Row {
             key: tools.key(task_reader, &src_v1),
@@ -6566,7 +6561,7 @@ mod reach_shard_tests {
             assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[8], task_reader, ModBloom(1u128 << 9)).expect("narrow from wildcard"));
         }
 
-        let build_delta = |filtered: bool| -> Saved {
+        let mut build_delta = |filtered: bool| -> Saved {
             let phase = Phase::new(Stage::Bodies, 0);
             let plan = [Planned {
                 name: task_reader,
@@ -6609,12 +6604,7 @@ mod reach_shard_tests {
                     edit_answer.insert_reader_bloom(cid, task_reader, bloom);
                 }
             }
-            let kept = Kept {
-                answer: edit_answer,
-                causes: edit_causes,
-                records: inc_records,
-                places: blaze_own::BTreeMap::new_in(alloc),
-            };
+            let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
             save_changes_compact(
                 &cx, &mut store, &lent, "dirty.pages.test", toolchain, &tools, &kept,
                 Printed { names: true, bodies_whole: true, replayable: true },

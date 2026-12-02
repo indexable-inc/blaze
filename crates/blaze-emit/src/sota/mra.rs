@@ -40,7 +40,6 @@ use super::mfunc::{
     AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MNote, MOp, MReg, MShift,
     MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp,
 };
-#[cfg(any(debug_assertions, test))]
 use super::mfunc::mverify;
 
 // -----------------------------------------------------------------------------

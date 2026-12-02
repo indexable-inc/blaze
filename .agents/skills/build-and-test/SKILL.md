@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: blaze builds, checks and tests blaze (never cargo or rustc), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -9,25 +9,20 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 
 ## blaze-builds-blaze (rule 2)
 
-Use `blaze` (`blaze check`, `blaze test`, `blaze run`, `blaze build`) for blaze's own crates and
-every Blaze app, demo, example, proof and Blaze-edition (`edition = "blaze-2026.11"`) program: never
-`cargo` or `rustc`. **Always dogfood `--jit` for `blaze` itself and all iteration**: every developer
-install of `blaze` ships the JIT runtime (`blaze-launcher` + store), so building and running `blaze`
-itself via `blaze build --jit -p blaze-cli --bin blaze` and running target-scoped tests/scripts in
-`--jit` (`blaze test -p <pkg> --lib`, `--test <name>`, `--bin <name> -- <filter>`) keeps the
-edit-run loop in seconds (skipping unchecked sibling integration tests) and dogfoods the JIT
-directly. When upgrading `blaze` itself across a bootstrap boundary, build `--jit` first and warm it
-once so `HomeCodeStore` caches called functions and records a real `BPG1` PGO profile; then use that
-warmed Stage-3 `--jit` binary (with PGO-gated Tiered AOT) if cutting a standalone export binary.
-**`--aot` stays supported as an explicit standalone export path** (`blaze build --aot`) for shipping
-self-contained binaries, NOT the inner loop for developing or running `blaze`. **Permanently retire
-stale Stage-0 binaries**: promote every verified binary into the immutable CAS shelf
-(`~/.blaze/bins/<hash>/` + atomic `current`/`previous` via `bin_shelf`) and run off `current` so old
-slow bootstraps are gone for good. Keep leaf-crate edits (`blaze-own`, `blaze-std`) tested before
-iterating on `blaze-cli` so you do not invalidate the whole workspace on every edit. Never write
-Rust-side bridge macros (e.g. `reflect_struct!`) or manual `#[derive]` workarounds for `rustc`: use
-Blaze's real language features and fix missing pieces in `blaze` immediately (`own-the-language`).
-Never sccache.
+**Two-layer bootstrap split:** (1) **Core compiler (`Stage 0`)**: our pinned nightly `rustc` (`cargo
++$(cat pins/toolchain)` using `pins/toolchain`, where small pinned-fork edits are permitted) ALWAYS
+compiles, checks, and unit/DST-tests the core compiler (`blaze-cli`, `blaze-launcher`, `scripts`,
+and core crates) in seconds. Keep the core compiler cleanly buildable on pinned nightly `rustc` at
+all times so compiler iteration obeys `ms > seconds > minutes` (`sharpen-your-tools`) and is never
+paralyzed by self-hosting rebuild loops. (2) **Everything else**: `blaze` (`blaze check`, `blaze
+test`, `blaze run`, `blaze build --jit` for fast iteration, `--aot` for standalone export) compiles,
+checks, and tests all user projects, demos, examples, Blaze-edition (`edition = "blaze-2026.11"`) /
+`bstd` extension crates, and Stage-1 self-host verification. Never shell out to `rustc` or `cargo`
+from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify core compiler fixes first
+with targeted `cargo +$(cat pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then
+verify end-to-end with a release `blaze` (`blaze-smoke 2`, `--jit`, and real-project suites).
+Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via `bin_shelf`). Never
+sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
@@ -238,12 +233,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
   in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
   (`sample <pid>`) before the kill and quote it.
-- The main agent checks each piece as it is reported, with blaze (rule 2): `blaze check` in the
-  checkout's root, then `blaze test crates/<crate>`, with the piece applied alone onto the last
-  green head; the head moves only if that passes. Errors go back to the lane at once.
-- Rounds on the green head: the Mac checks the whole tree once and runs everything
-  (`blaze test`), keep-going, every failure handed back with the tree, command and
-  error.
+- The main agent checks each core compiler piece in seconds with our pinned nightly `rustc`
+  (`cargo +$(cat pins/toolchain) check --offline` and targeted `cargo +$(cat pins/toolchain) test --offline -p <crate>`)
+  and checks/tests user projects, demos, Blaze-edition crates, and end-to-end smokes with the
+  release `blaze` binary (rule 2). Errors go back to the lane at once.
+- Rounds on the green head: verify core unit tests & DSTs in seconds via pinned nightly `rustc`,
+  then verify `blaze check` / `blaze test` on real projects and extension crates with the built
+  release `blaze`.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
 - Checking a change fast, per commit

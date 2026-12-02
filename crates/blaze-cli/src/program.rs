@@ -336,7 +336,7 @@ mod tests {
         let cap = encode_launch_grants_wire_parts(&[("fs", "ro:."), ("net", "example.com:443")], &[], &[], false, alloc)
             .expect("cap grants")
             .expect("wire");
-        assert!(cap.as_str().starts_with(crate::grant_spec::VERSION_PREFIX), "got: {}", cap.as_str());
+        assert!(cap.as_str().as_bytes().starts_with(crate::grant_spec::VERSION_PREFIX), "got: {}", cap.as_str());
         assert!(cap.as_str().contains("fs-read=."), "got: {}", cap.as_str());
         assert!(cap.as_str().contains("net=example.com:443"), "got: {}", cap.as_str());
         // Unified `--grants '{...}'` + bare `--grant time` merges additively.

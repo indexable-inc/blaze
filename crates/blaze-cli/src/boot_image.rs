@@ -2549,7 +2549,7 @@ mod tests {
         impl blaze_ladder::body_ids::BodyIds for DummyIds {
             fn body_check(&self, _: blaze_typeck::ItemKey) -> Option<blaze_ladder::body_ids::BodyId<'_>> { None }
             fn crate_fact(&self, _: blaze_typeck::ItemKey) -> Option<blaze_ladder::body_ids::Read> { None }
-            fn today(&self, _: [u8; 32]) -> Option<[u8; 32]> { None }
+            fn today(&self, _: &[u8; 32]) -> Option<[u8; 32]> { None }
             fn class(&self, _: blaze_typeck::ItemKey) -> CodeClass { CodeClass::Program }
         }
         impl Gate for DummyIds {
@@ -2615,8 +2615,8 @@ mod tests {
         let mut store = MemoryStore::new_in(alloc);
         let key_hot = CodeKey(ContentId([0xA1; 32]));
         let key_cold = CodeKey(ContentId([0xA2; 32]));
-        store.put(key_hot, &o0_hot_bytes, CodeClass::Program).expect("put hot");
-        store.put(key_cold, &o0_cold_bytes, CodeClass::Program).expect("put cold");
+        store.put(CodeClass::Program, key_hot, &o0_hot_bytes).expect("put hot");
+        store.put(CodeClass::Program, key_cold, &o0_cold_bytes).expect("put cold");
 
         let groups = [
             Group::code(Row {

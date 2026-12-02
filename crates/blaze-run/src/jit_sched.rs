@@ -183,6 +183,9 @@ pub enum JitPlant {
     LeakTierUpInflight,
 }
 
+#[cfg(test)]
+impl blaze_own::planted::Plants for JitPlant {}
+
 /// Input events fed into [`JitScheduler::step`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JitEvent {

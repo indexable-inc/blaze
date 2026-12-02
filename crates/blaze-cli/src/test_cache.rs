@@ -1864,6 +1864,7 @@ impl<'a> ItemToFnsCsr<'a> {
 
 /// Options for [`TestCache::open_with`]: per-checkout head isolation, `O(edited_items)` changed
 /// item set, and sans-IO [`ReadSource`] for answering `Ask::Read`.
+#[derive(Clone, Copy)]
 pub(crate) struct OpenOpts<'r, 'c> {
     pub(crate) checkout: CheckoutHash,
     pub(crate) changed_items: Option<&'c [ItemKey]>,
@@ -4209,7 +4210,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let open_store = |sim: Sim, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store name") };
+            let Some(name) = FileName::new("store") else { panic!("store name") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open store") };
             lent
@@ -4346,7 +4347,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let open_store = |sim: Sim, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store name") };
+            let Some(name) = FileName::new("store") else { panic!("store name") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open store") };
             lent
@@ -4711,7 +4712,7 @@ mod tests {
         let ids2 = mk_ids(&cx, &tools, Some(17), &proofs, &asked2, alloc, blaze_own::testing::bump());
 
         let open_store = |sim: Sim, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store") };
+            let Some(name) = FileName::new("store") else { panic!("store") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open") };
             lent
@@ -4974,7 +4975,7 @@ mod tests {
         assert_eq!(changed23.as_slice(), &[item_of(9)], "revert must identify only reverted item 9");
 
         let open_store = |sim: Sim, boot: u64, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store") };
+            let Some(name) = FileName::new("store") else { panic!("store") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(boot), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open") };
             lent
@@ -5098,7 +5099,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let cx = test_cx();
         let open_store = |sim: Sim, boot: u64, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store") };
+            let Some(name) = FileName::new("store") else { panic!("store") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(boot), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open") };
             lent
@@ -5220,7 +5221,7 @@ mod tests {
         assert_ne!(test_id(unit, row, &builder, g_none, &[]), test_id(unit, row, &builder, g_net, &[]), "test_id must cover grants_digest");
 
         let open_store = |sim: Sim, boot: u64, nonce: u64| {
-            let Ok(name) = FileName::new("store") else { panic!("store") };
+            let Some(name) = FileName::new("store") else { panic!("store") };
             let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(boot), nonce }, alloc);
             let Ok(lent) = open(sim, cfg, alloc) else { panic!("open") };
             lent

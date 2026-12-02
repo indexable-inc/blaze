@@ -3236,6 +3236,15 @@ static EMPTY_SHARD_TABLE: ShardTable<'static> = ShardTable {
 };
 
 impl<'a> ShardTable<'a> {
+    const fn empty() -> Self {
+        Self {
+            dir: &[],
+            bucket_to_slot: [u16::MAX; SHARD_COUNT],
+            slots: &[],
+            source: ShardSource::Empty,
+        }
+    }
+
     fn slot_index(&self, bucket: u8) -> Option<usize> {
         let idx = self.bucket_to_slot[usize::from(bucket)];
         (idx != u16::MAX).then_some(usize::from(idx))
@@ -3586,7 +3595,7 @@ fn build_in_memory_shard_table<'a>(
     bump: Bump<'a>,
 ) -> &'a ShardTable<'a> {
     if dir.is_empty() {
-        return &EMPTY_SHARD_TABLE;
+        return bump.alloc_val(ShardTable::empty());
     }
     let mut bucket_to_slot = [u16::MAX; SHARD_COUNT];
     let mut raw_slices: Vec<&'a [u8], Bump<'a>> = Vec::with_capacity_in(dir.len(), bump);
@@ -4486,7 +4495,7 @@ impl<'a> RunIds<'a> {
 
                     let dir_slice = new_dir.into_bump_slice();
                     let shard_table: &'a ShardTable<'a> = if dir_slice.is_empty() {
-                        &EMPTY_SHARD_TABLE
+                        bump.alloc_val(ShardTable::empty())
                     } else {
                         let mut bucket_to_slot = [u16::MAX; SHARD_COUNT];
                         let mut slots: Vec<bstd::sync::PublishOnce<Result<VerifiedShard<'a>, TableError>>, Bump<'a>> =
@@ -4914,7 +4923,7 @@ impl<'a> RunIds<'a> {
             return RunIds::read(bytes, bump);
         }
         let shards: &'a ShardTable<'a> = if parsed.dir.is_empty() {
-            &EMPTY_SHARD_TABLE
+            bump.alloc_val(ShardTable::empty())
         } else {
             let mut bucket_to_slot = [u16::MAX; SHARD_COUNT];
             let mut slots: Vec<bstd::sync::PublishOnce<Result<VerifiedShard<'a>, TableError>>, Bump<'a>> =
@@ -5103,7 +5112,7 @@ impl<'a> RunIds<'a> {
             return Ok(Some(ids));
         }
         let shards: &'a ShardTable<'a> = if parsed.dir.is_empty() {
-            &EMPTY_SHARD_TABLE
+            bump.alloc_val(ShardTable::empty())
         } else {
             let mut bucket_to_slot = [u16::MAX; SHARD_COUNT];
             let mut raw_slices: Vec<&'a [u8], Bump<'a>> = Vec::with_capacity_in(parsed.dir.len(), bump);

@@ -11896,7 +11896,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         let mut matched_any = false;
         for k in 0..list_view.trees() {
             if let Some(tree) = list_view.tree(k)
-                && let blaze_world::crate_list::PackOrigin::Toolchain(pack) = tree.origin
+                && let blaze_world::PackOrigin::Shelf { digest: pack } = tree.origin
             {
                 if !tc_view.crates().any(|c| c.pack == pack) {
                     return Ok(None);

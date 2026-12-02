@@ -2727,9 +2727,8 @@ impl BucketIndex {
         }
         let mut krate_bytes = AVec::with_capacity_in(linked_crates.len(), cache_alloc);
         let mut all_unread_reads = AVec::with_capacity_in(linked_crates.len(), cache_alloc);
-        let probes = (!bulk_enabled).then(|| self.table_reads.get_or_insert_with(|| BucketReadUnion::new(alloc)));
+        let mut probes = (!bulk_enabled).then(|| self.table_reads.get_or_insert_with(|| BucketReadUnion::new(alloc)));
         let unread_id = probes.as_deref_mut().map(|p| p.id(u128::from_be_bytes(ProbeName::UNREAD.cell)));
-        let mut probes = probes;
         tables.with_any_unread(&linked_crates, |krate_ids, cached_reads| {
             for (&(_, krate), &(_, bytes)) in linked_crates.iter().zip(krate_ids.iter()) {
                 krate_bytes.push(bytes);

@@ -64,7 +64,7 @@ impl<'a> FnCompileKey<'a> {
     }
 
     pub(crate) fn of_named_sizes(name: &'a str, sizes: &'a MakeSizes) -> Self {
-        let label = if name.is_empty() { sizes.function.path.as_str() } else { name };
+        let label: &'a str = if name.is_empty() { &*sizes.function.path } else { name };
         Self {
             name: label,
             lower_ns: u64::try_from(sizes.lower.as_nanos()).unwrap_or(u64::MAX),

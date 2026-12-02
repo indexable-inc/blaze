@@ -150,7 +150,7 @@ impl<T> GhostCell<'_, T> {
 
     /// Consumes the cell and returns the inner value.
     #[inline]
-    pub const fn into_inner(self) -> T {
+    pub fn into_inner(self) -> T {
         self.value.into_inner()
     }
 }

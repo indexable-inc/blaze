@@ -442,9 +442,6 @@ pub(crate) trait WorkerMakerFactory: Sync {
     where
         Self: 'w;
 
-    /// Coordinator hook polled during channel drain / recv slices (e.g. servicing `procs_asked`).
-    fn poll_coordinator(&self) {}
-
     /// Coordinator hook called when closing channels before joining workers so any worker blocked
     /// on a coordinator reply unblocks cleanly.
     fn close_coordinator(&self) {}
@@ -597,6 +594,8 @@ pub(crate) trait NativeWalkHost<G, B> {
     fn finish_row(&mut self, done: NativeWorkerResult<B>) -> Result<(), Self::Error>;
     fn format_row_label(&self, row: usize, out: &mut Label);
     fn infra_error(&self, msg: fmt::Arguments<'_>) -> Self::Error;
+    /// Coordinator hook polled during channel drain / recv slices (e.g. servicing `procs_asked`).
+    fn poll_coordinator(&mut self, _cx: &Cx) {}
 }
 
 #[expect(clippy::too_many_arguments, reason = "one native worker epoch over factory, channels, active slots, budget, and frame")]
@@ -985,7 +984,7 @@ where
         };
 
         while *next_row < host.total_rows() || scheduler.in_flight() > 0 || scheduler.queued() > 0 {
-            factory.poll_coordinator();
+            host.poll_coordinator(cx);
             reporter.maybe_report(
                 clock,
                 &active_slots,

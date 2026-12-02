@@ -1183,7 +1183,7 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::{
-        PublishedError, Walked, test_receipt_name, test_receipt_set_id, test_receipt_set_key, walk_test_receipts,
+        PublishedError, ToolchainId, Walked, test_receipt_name, test_receipt_set_id, test_receipt_set_key, walk_test_receipts,
         walk_workspace_base, workspace_base_name, workspace_base_set_id, workspace_base_set_key,
     };
     use crate::store::plain_place::PlainPlace;
@@ -1492,13 +1492,15 @@ mod tests {
         lent.point(ReservedTag::Code.tag(), &ptr_key, &sota_key).expect("point to sota");
 
         let root_name = super::RootName::toolchain(tc);
-        // Include a duplicate key and a PointerTag key to verify dedup + pointer resolution.
-        lent.root_indexed(
-            root_name.as_str(),
-            &[typed_key, bzir_key, lir_key, sota_key, sota_key, local_key, ptr_key],
-            super::TOOLCHAIN_LIFE_NS,
-        )
-        .expect("root toolchain");
+        // Include a duplicate key across indexes and a PointerTag key to verify dedup + pointer resolution.
+        let idx1 = lent
+            .index(&[typed_key, bzir_key, lir_key, sota_key, local_key])
+            .expect("index toolchain records");
+        let idx2 = lent
+            .index(&[sota_key, ptr_key])
+            .expect("index duplicate + pointer toolchain records");
+        lent.root_through(root_name.as_str(), &[idx1, idx2], super::TOOLCHAIN_LIFE_NS)
+            .expect("root toolchain");
         let _ = crate::store::plain_place::after_answer(&cx, &lent, 0).expect("commit");
 
         let mut walked: std::vec::Vec<super::Walked<'_>, super::StoreAlloc> = std::vec::Vec::new_in(alloc);

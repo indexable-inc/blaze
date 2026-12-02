@@ -301,7 +301,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         append_const(&mut stage_generated, &doc, row_const_name(row), &mixed);
     }
 
-    let compute_crates_closure = |label: &str, domain: &str, roots: &[&str], extra_files: &[&str]| -> Result<[u8; 32], String> {
+    let compute_crates_closure = |label: &str, domain: &'static str, roots: &[&str], extra_files: &[&str]| -> Result<[u8; 32], String> {
         let mut walk = Walk::for_crates(roots, alloc).map_err(|why| format!("{why}"))?;
         drive_walk(&mut walk)?;
         let finished = walk.finish_crates(label).map_err(|why| format!("{why}"))?;

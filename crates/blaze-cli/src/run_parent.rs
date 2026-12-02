@@ -5590,7 +5590,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
 fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() {
     use blaze_body::{
         BinOp, BlockKind, BodyBuilder, Callee, ConstDecl, ConstKind, LocalDecl, LocalKind, Operand, RefEntry, Span,
-        StmtKind, UnifiedInput, Value, ref_kind, unified_flags,
+        StmtKind, UnifiedInput, Unwind, Value, ref_kind, unified_flags,
     };
     use blaze_ids::ContentId;
     use blaze_ids::producer::{CodeBuilder, Producers};
@@ -5634,7 +5634,7 @@ fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() 
     let tys = PTys::flat(&TABLE, &NO_LISTS);
     let mut b = BodyBuilder::new_with_types_in(tys, alloc);
     let ret = b.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Return, mutbl: Mutbl::Mut });
-    let arg = b.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Param, mutbl: Mutbl::Not });
+    let arg = b.new_local(LocalDecl { ty: U32_TY, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
     let entry_bb = b.new_block(BlockKind::Normal);
     b.start(entry_bb);
     let one = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 1 }, ty: U32_TY });
@@ -5646,7 +5646,6 @@ fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() 
             op: BinOp::Add,
             lhs: Operand::Copy(p_arg),
             rhs: Operand::Const(one),
-            checked: false,
         },
         Span::default(),
     );
@@ -5685,10 +5684,10 @@ fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() 
     let c1 = cb.new_block(BlockKind::Normal);
     cb.start(c0);
     let c41 = cb.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 41 }, ty: U32_TY });
-    let callee = cb.new_callee(Callee::FnItem { key: K_MISSING, args: List::EMPTY });
+    let callee = cb.callee(Callee::FnItem { key: K_MISSING, args: List::EMPTY });
     let ops = cb.operands(&[Operand::Const(c41)]);
     let p_cret = cb.local_place(cret);
-    cb.terminate(StmtKind::Call { callee, args: ops, dest: p_cret, next: Some(c1), unwind: None }, Span::default());
+    cb.terminate(StmtKind::Call { callee, args: ops, dest: Some(p_cret), target: Some(c1), unwind: Unwind::Continue }, Span::default());
     cb.start(c1);
     cb.terminate(StmtKind::Return, Span::default());
     let caller_body = cb.finish().unwrap_or_else(|e| panic!("finish caller: {e:?}"));

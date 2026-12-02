@@ -63,6 +63,13 @@ pub struct Empty2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Empty3;
 
+/// Auto trait satisfied by every real context capability type and explicitly opted out by
+/// [`Empty1`], [`Empty2`], and [`Empty3`] so [`ExtendContext`] impls per arity are disjoint.
+pub auto trait NotEmptySlot {}
+impl !NotEmptySlot for Empty1 {}
+impl !NotEmptySlot for Empty2 {}
+impl !NotEmptySlot for Empty3 {}
+
 /// Zero-TLS lexical context capability projection: extracts `&T` from an explicit context bundle.
 ///
 /// The defaulted slot witness `S = Slot0` allows concrete single-capability callers to write
@@ -324,7 +331,7 @@ impl<A, B> ExtendContext<B> for CxBundle<A, Empty1, Empty2, Empty3> {
     }
 }
 
-impl<A, B, C> ExtendContext<C> for CxBundle<A, B, Empty2, Empty3> {
+impl<A, B: NotEmptySlot, C> ExtendContext<C> for CxBundle<A, B, Empty2, Empty3> {
     type Extended = CxBundle<A, B, C, Empty3>;
 
     #[inline(always)]
@@ -333,7 +340,7 @@ impl<A, B, C> ExtendContext<C> for CxBundle<A, B, Empty2, Empty3> {
     }
 }
 
-impl<A, B, C, D> ExtendContext<D> for CxBundle<A, B, C, Empty3> {
+impl<A, B: NotEmptySlot, C: NotEmptySlot, D> ExtendContext<D> for CxBundle<A, B, C, Empty3> {
     type Extended = CxBundle<A, B, C, D>;
 
     #[inline(always)]
@@ -358,44 +365,90 @@ impl<A, B, C, D> ExtendContext<D> for CxBundle<A, B, C, Empty3> {
 /// - `name: Ty` — copies a `Copy` handle (such as `Alloc<'a>`) out of the bundle.
 #[macro_export]
 macro_rules! using_fn {
-    // Form 1: explicit lexical context handle `ctx => ...` for forwarding via `call_using!`.
     (
         $(#[$meta:meta])*
-        $vis:vis fn $name:ident $(< $($gen:tt)* >)? ( $($arg:ident : $aty:ty),* $(,)? ) $(-> $ret:ty)?
-        using ( $ctx:ident => $($using_spec:tt)+ )
-        $body:block
+        $vis:vis fn $name:ident $(< $($gen:tt)* >)? ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
+    ) => {
+        $crate::__blaze_using_ret! {
+            meta: [$(#[$meta])*]
+            vis: [$vis]
+            name: $name
+            args: [$($arg : $aty,)*]
+            gen: [$($($gen)*)?]
+            ret: []
+            tail: [$($tail)+]
+        }
+    };
+}
+
+/// Internal return-type / `using(...)` splitter for [`crate::using_fn!`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __blaze_using_ret {
+    // Forwarding form: `using(ctx => ...)`
+    (
+        meta: [$($meta:tt)*]
+        vis: [$vis:vis]
+        name: $name:ident
+        args: [$($args:tt)*]
+        gen: [$($gen:tt)*]
+        ret: [$($ret:tt)*]
+        tail: [using ( $ctx:ident => $($using_spec:tt)+ ) $body:block]
     ) => {
         $crate::__blaze_using_split_generics! {
-            meta: [$(#[$meta])*]
+            meta: [$($meta)*]
             vis: [$vis]
             name: $name
             ctx: $ctx
-            args: [$($arg : $aty,)*]
-            ret: [$(-> $ret)?]
+            args: [$($args)*]
+            ret: [$($ret)*]
             using_spec: [$($using_spec)+]
             body: $body
             lts: []
-            rest: [$($($gen)*)?]
+            rest: [$($gen)*]
         }
     };
-    // Form 2: leaf shorthand without an explicit forwarding handle.
+    // Leaf form: `using(...)`
     (
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident $(< $($gen:tt)* >)? ( $($arg:ident : $aty:ty),* $(,)? ) $(-> $ret:ty)?
-        using ( $($using_spec:tt)+ )
-        $body:block
+        meta: [$($meta:tt)*]
+        vis: [$vis:vis]
+        name: $name:ident
+        args: [$($args:tt)*]
+        gen: [$($gen:tt)*]
+        ret: [$($ret:tt)*]
+        tail: [using ( $($using_spec:tt)+ ) $body:block]
     ) => {
         $crate::__blaze_using_split_generics! {
-            meta: [$(#[$meta])*]
+            meta: [$($meta)*]
             vis: [$vis]
             name: $name
             ctx: __blaze_leaf_ctx
-            args: [$($arg : $aty,)*]
-            ret: [$(-> $ret)?]
+            args: [$($args)*]
+            ret: [$($ret)*]
             using_spec: [$($using_spec)+]
             body: $body
             lts: []
-            rest: [$($($gen)*)?]
+            rest: [$($gen)*]
+        }
+    };
+    // Accumulate return-type tokens (`-> RetTy`) up to `using(...)`.
+    (
+        meta: [$($meta:tt)*]
+        vis: [$vis:vis]
+        name: $name:ident
+        args: [$($args:tt)*]
+        gen: [$($gen:tt)*]
+        ret: [$($ret:tt)*]
+        tail: [$tok:tt $($rest:tt)+]
+    ) => {
+        $crate::__blaze_using_ret! {
+            meta: [$($meta)*]
+            vis: [$vis]
+            name: $name
+            args: [$($args)*]
+            gen: [$($gen)*]
+            ret: [$($ret)* $tok]
+            tail: [$($rest)+]
         }
     };
 }
@@ -464,14 +517,14 @@ macro_rules! __blaze_using_split_generics {
         using_spec: [$($using_spec:tt)+]
         body: $body:block
         lts: [$($lts:tt)*]
-        rest: [$( $tp:ident $( : $b1:path $( + $b2:path )* )? ),+ $(,)?]
+        rest: [$($rest:tt)+]
     ) => {
         $crate::__blaze_using_parse! {
             meta: [$($meta)*]
             vis: [$vis]
             name: $name
             user_lts: [$($lts)*]
-            user_tys: [$( $tp $( : $b1 $( + $b2 )* )? , )+]
+            user_tys: [$($rest)+ ,]
             ctx: $ctx
             args: [$($arg : $aty,)*]
             ret: [$($ret)*]

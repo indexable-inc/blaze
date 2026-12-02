@@ -244,7 +244,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             "refs/heads/main",
             alloc,
         );
-        tx.put_file(&mut dual_store, "docs/readme.md", 0o100644, b"# virtual-first\n", alloc)
+        tx.put_file(&mut dual_store, "notes/readme.md", 0o100644, b"# virtual-first\n", alloc)
             .expect("tx put");
         let committed = tx
             .commit(
@@ -806,7 +806,7 @@ fn verify_reachable_tree<'a, P: Planted<GitEnginePlant>>(
 /// and any single-bit corruption inside a committed WAL record is refused by CRC-32.
 fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
-    const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "docs/x.md", "bin/run.sh"];
+    const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
 
     check(Config::cases(48), |tape| {
         let mut disk = SimCrashDisk::new(alloc);

@@ -6850,7 +6850,7 @@ mod nested {
         assert_eq!(blooms[1], (cell_a, reader_b, blaze_engine::ModBloom(0b1000)));
 
         let krate = blaze_id::CrateItemKey(ContentId([0x44; 32]));
-        let mod_a = blaze_id::ItemKey(0x4444_0000_0000_0001);
+        let mod_a = blaze_id::ItemKey(ContentId::of("heads-stage-test", b"mod_a"));
         let mut prev_bytes = std::vec::Vec::new_in(Global);
         prev_bytes.extend_from_slice(b"bzimpl3-payload");
         let mut changed_mods = std::vec::Vec::new_in(Global);

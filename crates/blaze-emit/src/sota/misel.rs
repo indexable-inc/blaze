@@ -45,7 +45,6 @@ use super::mfunc::{
     MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MNoteKind, MOp, MReg, MShift,
     MemSize, NO_NOTE, NO_VFLAG, PReg, ShiftKind, VReg, VRegClass, VecAluOp, mencode,
 };
-#[cfg(any(debug_assertions, test))]
 use super::mfunc::{MVerifyError, mverify};
 use super::mopt::{MOptStats, optimize_mfunc};
 use super::mra::{LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};

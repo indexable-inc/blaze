@@ -2626,35 +2626,38 @@ mod readiness_tests {
 
         // Cold build: all 5 crates initially pending.
         let mut r = NamesReadiness::new(&frame);
-        r.deps_left.resize(5, 0);
-        r.self_unsettled.resize(5, true);
-        r.in_flight.resize(5, false);
-        r.unsettled.resize(5, false);
+        r.states.resize(5, (0, NR_SELF_UNSETTLED));
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = 0u32;
             for &g_u32 in dag.deps_of(u) {
                 let g = usize::try_from(g_u32).expect("small");
-                if r.unsettled[g] {
+                if (r.states.column::<1>()[g] & NR_UNSETTLED) != 0 {
                     left += 1;
                 }
             }
-            r.deps_left[u] = left;
-            r.unsettled[u] = r.self_unsettled[u] || left > 0;
-            if r.self_unsettled[u] && left == 0 {
+            let (slot_left, flags) = r.states.get_mut(u).expect("valid crate index");
+            *slot_left = left;
+            let self_u = (*flags & NR_SELF_UNSETTLED) != 0;
+            if self_u || left > 0 {
+                *flags |= NR_UNSETTLED;
+            } else {
+                *flags &= !NR_UNSETTLED;
+            }
+            if self_u && left == 0 {
                 r.ready_pending += 1;
             }
         }
         r.initialized = true;
 
-        assert_eq!(r.deps_left.as_slice(), &[0, 0, 2, 1, 0]);
+        assert_eq!(r.states.column::<0>(), &[0, 0, 2, 1, 0]);
         assert_eq!(r.ready_pending, 3);
         assert!(r.is_ready(0) && r.is_ready(1) && r.is_ready(4));
         assert!(!r.is_ready(2) && !r.is_ready(3));
 
         // Admit roots 0, 1, 4.
         for at in [0usize, 1, 4] {
-            r.in_flight[at] = true;
+            r.states.column_mut::<1>()[at] |= NR_IN_FLIGHT;
             r.ready_pending -= 1;
         }
         assert!(!r.needs_engine_scan());
@@ -2663,13 +2666,13 @@ mod readiness_tests {
         r.note_crate_finished(4);
         r.pre_cascade(&dag);
         assert!(!r.needs_engine_scan(), "pure leaf completion must not trigger an engine scan");
-        assert_eq!(r.deps_left.as_slice(), &[0, 0, 2, 1, 0]);
+        assert_eq!(r.states.column::<0>(), &[0, 0, 2, 1, 0]);
 
         // Finishing root 0 decrements mid(2) from 2 -> 1 (still blocked): ZERO engine scans.
         r.note_crate_finished(0);
         r.pre_cascade(&dag);
         assert!(!r.needs_engine_scan(), "partial dep completion (deps_left 2 -> 1) must not trigger a scan");
-        assert_eq!(r.deps_left[2], 1);
+        assert_eq!(r.states.column::<0>()[2], 1);
         assert!(!r.is_ready(2));
 
         // Finishing root 1 decrements mid(2) from 1 -> 0: immediately unblocks mid(2)!
@@ -2681,7 +2684,7 @@ mod readiness_tests {
         assert!(!r.is_ready(3));
 
         // Admit mid(2), then finish it -> unblocks top(3).
-        r.in_flight[2] = true;
+        r.states.column_mut::<1>()[2] |= NR_IN_FLIGHT;
         r.ready_pending -= 1;
         r.note_crate_finished(2);
         r.pre_cascade(&dag);
@@ -2747,34 +2750,37 @@ mod readiness_tests {
         let script_both = Name::new(Kind::Script, ContentId::of("readiness-script", b"pm_with_script"));
 
         let mut r = NamesReadiness::new(&frame);
-        r.deps_left.resize(5, 0);
-        r.self_unsettled.resize(5, true);
-        r.in_flight.resize(5, false);
-        r.unsettled.resize(5, false);
-        r.deps_left[1] = 1;
+        r.states.resize(5, (0, NR_SELF_UNSETTLED));
+        r.states.column_mut::<0>()[1] = 1;
         r.script_blocked.push((1, mm_pm));
-        r.deps_left[3] = 2;
+        r.states.column_mut::<0>()[3] = 2;
         r.script_blocked.push((3, script_both));
         r.script_blocked.push((3, mm_both));
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
-            let mut left = r.deps_left[u];
+            let mut left = r.states.column::<0>()[u];
             for &g_u32 in dag.deps_of(u) {
                 let g = usize::try_from(g_u32).expect("small");
-                if r.unsettled[g] {
+                if (r.states.column::<1>()[g] & NR_UNSETTLED) != 0 {
                     left = left.saturating_add(1);
                 }
             }
-            r.deps_left[u] = left;
-            r.unsettled[u] = r.self_unsettled[u] || left > 0;
-            if r.self_unsettled[u] && left == 0 {
+            let (slot_left, flags) = r.states.get_mut(u).expect("valid crate index");
+            *slot_left = left;
+            let self_u = (*flags & NR_SELF_UNSETTLED) != 0;
+            if self_u || left > 0 {
+                *flags |= NR_UNSETTLED;
+            } else {
+                *flags &= !NR_UNSETTLED;
+            }
+            if self_u && left == 0 {
                 r.ready_pending += 1;
             }
         }
         r.initialized = true;
 
         // Unrelated crate 0 is ready immediately; proc-macro crates and their dependents stay blocked.
-        assert_eq!(r.deps_left.as_slice(), &[0, 1, 1, 2, 1]);
+        assert_eq!(r.states.column::<0>(), &[0, 1, 1, 2, 1]);
         assert!(r.is_ready(0), "unrelated crate must not wait on pending MacroModules");
         assert!(!r.is_ready(1) && !r.is_ready(2) && !r.is_ready(3) && !r.is_ready(4));
         assert_eq!(r.ready_pending, 1);
@@ -2791,7 +2797,7 @@ mod readiness_tests {
         assert!(!r.is_ready(3), "pm_with_script still waits for both producers");
 
         // Admit and finish `pm` (1): cascades to unblock `app` (2).
-        r.in_flight[1] = true;
+        r.states.column_mut::<1>()[1] |= NR_IN_FLIGHT;
         r.ready_pending -= 1;
         r.note_crate_finished(1);
         r.pre_cascade(&dag);
@@ -2801,19 +2807,19 @@ mod readiness_tests {
         r.note_script_finished();
         script_reads.clear();
         r.recheck_producers(&scripts, &|n| n == script_both, &mut script_reads, false);
-        assert_eq!(r.deps_left[3], 1);
+        assert_eq!(r.states.column::<0>()[3], 1);
         assert!(!r.is_ready(3), "proc-macro crate with build.rs must wait until BOTH MacroModule and Script settle");
 
         // Settle `script_both`: `pm_with_script` (3) drops from 1 -> 0 and unblocks.
         r.note_script_finished();
         script_reads.clear();
         r.recheck_producers(&scripts, &|_| false, &mut script_reads, false);
-        assert_eq!(r.deps_left[3], 0);
+        assert_eq!(r.states.column::<0>()[3], 0);
         assert!(r.is_ready(3), "pm_with_script unblocks once both MacroModule and Script settle");
         assert!(!r.is_ready(4), "app2 still waits for pm_with_script's CrateScope");
 
         // Finish `pm_with_script` (3): cascades to unblock `app2` (4).
-        r.in_flight[3] = true;
+        r.states.column_mut::<1>()[3] |= NR_IN_FLIGHT;
         r.ready_pending -= 1;
         r.note_crate_finished(3);
         r.pre_cascade(&dag);

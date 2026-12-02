@@ -17,7 +17,8 @@
 //! `CLICOLOR_FORCE`, lines otherwise; blaze_report::frame::detect), `--stats` (the profile's
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
-#![feature(macro_attr, allocator_api, alloc_error_hook)]
+#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
+#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
 mod bin_shelf;

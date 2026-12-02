@@ -136,7 +136,7 @@ fn two_failures_of_one_cell_leave_one_entry() {
     assert_eq!(table.put_failed(failed("its own reason", None)), Ok(Put::Twice));
     assert_eq!(table.put_failed(failed("other words", None)), Err(OnceError::UnequalFailure { cell: cell() }));
     assert_eq!(table.put_failed(failed("its own reason", Some(need()))), Err(OnceError::UnequalFailure { cell: cell() }));
-    let frozen = Entry { want: cell(), member: true, bytes: b"bytes", out: blaze_ids::ContentId::of("blaze-cli heads failed once", b"bytes"), reads: &[], heads: &[], consts: &[], record: None };
+    let frozen = Entry { want: cell(), member: true, bytes: b"bytes", out: blaze_ids::ContentId::of("blaze-cli heads failed once", b"bytes"), reads: &[], blooms: &[], heads: &[], consts: &[], record: None };
     assert_eq!(table.put(frozen), Err(OnceError::FrozenAndFailed { cell: cell() }));
     let counts = table.counts();
     assert_eq!((counts.failed_cells, counts.failed, counts.failed_twice, counts.cells), (1, 4, 1, 0), "{counts:?}");

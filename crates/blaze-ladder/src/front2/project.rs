@@ -1174,7 +1174,7 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
         if let Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, name }) =
             self.r.keys.origin(key)
             && matches!(
-                name.as_str(),
+                name.as_ref(),
                 "allocate" | "allocate_zeroed" | "deallocate" | "grow" | "grow_zeroed" | "shrink"
             )
             && let Some(imp) = self.r.store.impls.get(container)

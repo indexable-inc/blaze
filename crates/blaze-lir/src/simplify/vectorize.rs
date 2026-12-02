@@ -288,19 +288,12 @@ fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
 
 #[inline]
 const fn elem_shift_of(ty: Ty) -> Option<u32> {
-    if !ty.is_scalar() {
-        return None;
-    }
-    if ty == Ty::I8 {
-        Some(0)
-    } else if ty == Ty::I16 {
-        Some(1)
-    } else if ty == Ty::I32 || ty == Ty::F32 {
-        Some(2)
-    } else if ty == Ty::I64 || ty == Ty::F64 {
-        Some(3)
-    } else {
-        None
+    match ty {
+        Ty::I8 => Some(0),
+        Ty::I16 => Some(1),
+        Ty::I32 | Ty::F32 => Some(2),
+        Ty::I64 | Ty::F64 => Some(3),
+        _ => None,
     }
 }
 

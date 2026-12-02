@@ -1674,10 +1674,11 @@ mod tests {
     fn d189_parts_and_solve_body_scope_from_records() {
         use blaze_drive::record::{Listed, Stored, open, write_listed_head, write_plain_head};
         use blaze_drive::{Key, Locate, Part};
+        use blaze_scope::graph::Sysroot;
         use blaze_scope::held_bodies_record::write as write_held_bodies;
         use blaze_scope::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
         use blaze_scope::prepares::Prepares;
-        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, Sysroot, aligned, resolve_crates};
+        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, aligned, resolve_crates};
         use blaze_scope::surface::BlockScopes;
         use blaze_scope::task::{Par, Serial};
 
@@ -1714,7 +1715,7 @@ mod tests {
             cfg: &[],
             implicit: blaze_unit_graph::Implicit {
                 std: blaze_unit_graph::StdIs::Rust,
-                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
                 proc_macro: false,
                 entry: false,
             },
@@ -1754,11 +1755,19 @@ mod tests {
 
         // OpenedHeldBodies::open_bytes + solve_body_scope solves via body_scope_from_records.
         let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
-        let names_bytes = encode_names(c, alloc).expect("encode NamesRecord");
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
         let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
         let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
-        let mut items_rec = blaze_scope::items_record::ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");
-        items_rec.use_solved_texts(c, bump);
+        let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
+            aligned(&items_bytes, bump),
+            alloc,
+            move |index, _, _, edition| {
+                (index == 0)
+                    .then(|| blaze_scope::items_record::CurrentFile::from_text(index, src, edition, bump))
+                    .transpose()
+            },
+        )
+        .expect("open ItemsRecord");
         let items_ref = bump.alloc_val(items_rec);
         let exp_ref = bump.alloc_val(blaze_hash::HashMap::new_in(alloc));
         let files_slice = bump.alloc_slice_copy(c.files.as_slice());

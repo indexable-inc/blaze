@@ -2017,6 +2017,7 @@ pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, 
         TierName::Reference => 0,
         TierName::Fast => 1,
         TierName::Optimized => 2,
+        TierName::Sota => 3,
     };
     let mut h = Hasher::new(SOTA_CODE_KEY_DOMAIN);
     h.part(SOTA_CODE_TAG);
@@ -4591,15 +4592,18 @@ mod tests {
         let job_ch = owned_chan::<TierUpJob<'_, '_>, _>("test tier-up jobs", cap, tier_arena.local());
         let sym = [0x71u8; 32];
         let base_key = [0x82u8; 32];
-        job_ch
-            .try_send(TierUpJob::FromCachedLir {
-                worker: TierUpWorkerId(0),
-                slot: Slot(3),
-                symbol: sym,
-                base_key,
-                blzlir_bytes: arena_blzlir,
-            })
-            .expect("enqueue TierUpJob");
+        assert!(
+            job_ch
+                .try_send(TierUpJob::FromCachedLir {
+                    worker: TierUpWorkerId(0),
+                    slot: Slot(3),
+                    symbol: sym,
+                    base_key,
+                    blzlir_bytes: arena_blzlir,
+                })
+                .is_ok(),
+            "enqueue TierUpJob"
+        );
         let TierUpJob::FromCachedLir { worker, slot, symbol, base_key: got_base, blzlir_bytes } =
             job_ch.try_recv().expect("dequeue TierUpJob")
         else {
@@ -5081,6 +5085,7 @@ mod tests {
             compile_counts: ByHash<[u8; 32], usize, Alloc<'a>>,
             tier_up_dispatches: usize,
             max_concurrent_compiles: usize,
+            fail_dispatch_symbol: Option<[u8; 32]>,
         }
 
         impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, DstFront, StoreD> for SimPool<'a, 't> {
@@ -5094,6 +5099,23 @@ mod tests {
                 job: run_parent::PooledJob,
                 _lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, DstFront, StoreD>, Chosen<'r, 'a>>,
             ) -> Result<(), LoopError> {
+                if self.fail_dispatch_symbol == Some(job.symbol) {
+                    let walk = run_err_string(
+                        format_args!("sim: Tier-0 compile inbox closed while handing symbol"),
+                        self.shared,
+                    );
+                    return Err(LoopError::Parent(ParentError::CodeRefused {
+                        symbol: job.symbol,
+                        why: run_parent::CodeRefusal {
+                            at: None,
+                            cause: None,
+                            walk,
+                            instance: None,
+                            site: None,
+                            whole: true,
+                        },
+                    }));
+                }
                 let count = self.compile_counts.entry(job.symbol).or_insert(0);
                 *count += 1;
                 // Seeded per-symbol delay so worker 1 can finish before worker 0 across seeds.
@@ -5230,11 +5252,11 @@ mod tests {
             Act::Send { after: ms(1), message: &m_a_t1 },
             Act::Send { after: ms(0), message: &m_a_t2 },
             Act::Send { after: ms(0), message: &m_b_t3 },
-            Act::Await { answers: 4 }, // Data [S] + Publish(first) + Publish(A duplicate) + Publish(second)
+            Act::Await { answers: 6 }, // cumulative 2 + 4: Data [S] + Publish(first) + Publish(A duplicate) + Publish(second)
             // Tier-up requests: A succeeds (Ready), B fails (Skip):
             Act::Send { after: ms(1), message: &tu_a },
             Act::Send { after: ms(0), message: &tu_b },
-            Act::Await { answers: 2 }, // TierUpDown::Ready(A) + TierUpDown::Skip(B)
+            Act::Await { answers: 8 }, // cumulative 6 + 2: TierUpDown::Ready(A) + TierUpDown::Skip(B)
             Act::Exit { after: ms(1), status: 0 },
         ];
 
@@ -5283,6 +5305,7 @@ mod tests {
                 compile_counts: ByHash::new_in(alloc),
                 tier_up_dispatches: 0,
                 max_concurrent_compiles: 0,
+                fail_dispatch_symbol: None,
             };
             let jit_config = JitConfig::new(4, 2, DEMAND_BOUND);
             let bounds = Bounds {
@@ -5421,6 +5444,7 @@ mod tests {
             compile_counts: ByHash::new_in(alloc),
             tier_up_dispatches: 0,
             max_concurrent_compiles: 0,
+            fail_dispatch_symbol: None,
         };
         let bounds = Bounds {
             tick: Duration::from_millis(20),
@@ -5456,6 +5480,85 @@ mod tests {
         assert_eq!(pgo_child.answers(), 1, "proactive PGO must deliver TierUpDown::Ready without child request");
         assert!(promoted_sota.contains_key(&a_sym), "hot PGO symbol must be proactively promoted to SOTA");
         assert_eq!(pool.tier_up_dispatches, 1);
+
+        // Phase 3: Failure-injected compile-channel error during `dispatch_compile` must surface
+        // immediately as a typed `LoopError::Parent(ParentError::CodeRefused)` naming `M_A`
+        // instead of silently dropping the job and stalling until `DEMAND_BOUND` (rule 3/43).
+        let io = Io::simulated(SimWorld::new(888, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root_dir = fs.root();
+        let sim = Sim::new(889, Faults::default());
+        let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
+        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 100 }, alloc);
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+        let mut code_store = MemoryStore::new_in(alloc);
+        let front = TierUpFront::new(DstFront, &lent, isa, machine, producer_bytes, alloc);
+        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
+        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
+        lazy.make_by(run_parent::Codes::Pooled);
+
+        let mut needs = Needs::new(alloc);
+        let mut inbox = Vec::new_in(alloc);
+        let mut out = wire_out(alloc);
+        let mut signals = Scripted::new(&[]);
+        let mut startup_spec = Vec::new_in(alloc);
+        let loaded_sota = ByHash::new_in(alloc);
+        let mut promoted_sota = ByHash::new_in(alloc);
+        let mut sota_cas_keys = Vec::new_in(alloc);
+        let mut blzlir_cas_keys = Vec::new_in(alloc);
+        let mut fail_pool = SimPool {
+            seed: 9,
+            shared,
+            machine,
+            tier_local: tier_arena.local(),
+            leaf_blzlir,
+            in_flight_compiles: Vec::new_in(alloc),
+            in_flight_tier_ups: Vec::new_in(alloc),
+            compile_counts: ByHash::new_in(alloc),
+            tier_up_dispatches: 0,
+            max_concurrent_compiles: 0,
+            fail_dispatch_symbol: Some(sym_of(M_A)),
+        };
+        let fail_acts = [
+            Act::Send { after: ms(1), message: &m_main },
+            Act::Await { answers: 2 },
+            Act::Send { after: ms(1), message: &m_a_t1 },
+            Act::Await { answers: 3 },
+            Act::Exit { after: ms(1), status: 0 },
+        ];
+        let mut fail_child = SimChild::new(&fail_acts, 9, ProcId(101));
+        let err = drive_tiered(
+            &mut fail_child,
+            &mut needs,
+            &mut lazy,
+            &[],
+            &bounds,
+            &mut signals,
+            &mut inbox,
+            &mut out,
+            &lent,
+            isa,
+            machine,
+            JitConfig::new(2, 2, DEMAND_BOUND),
+            &mut fail_pool,
+            shared,
+            None,
+            &mut startup_spec,
+            &loaded_sota,
+            &mut promoted_sota,
+            &mut sota_cas_keys,
+            &mut blzlir_cas_keys,
+            alloc,
+        )
+        .expect_err("channel failure during dispatch_compile must surface immediately");
+        match err {
+            LoopError::Parent(ParentError::CodeRefused { symbol, .. }) => {
+                assert_eq!(symbol, sym_of(M_A), "typed refusal must name the failed symbol");
+            }
+            other => panic!("expected CodeRefused naming M_A, got {other:?}"),
+        }
     }
 
     /// Stress-tests bounded `OwnedChan::send` with `HAND_WAIT` across 4 concurrent OS worker
@@ -5464,7 +5567,7 @@ mod tests {
     /// for the old `let _ = ...try_send(...)` silent-drop hang).
     #[test]
     fn bounded_owned_chan_delivers_1000_jobs_under_recv_send_contention() {
-        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::io::{Io, Limits, NativeWorld};
 
         const WORKERS: usize = 4;
         const JOBS: u64 = 1_000;
@@ -5474,10 +5577,19 @@ mod tests {
         let done_cap = NonZeroUsize::new(WORKERS * 4).expect("nonzero");
         let inbox = owned_chan::<u64, _>("test: Tier-0 MPMC compile inbox", inbox_cap, shared);
         let done = owned_chan::<u64, _>("test: Tier-0 compile done", done_cap, shared);
-        let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+        let io = Io::native(NativeWorld {
+            root: std::path::Path::new("."),
+            threads: WORKERS,
+            env: bstd::env::Vars::given(std::vec::Vec::new()),
+            args: bstd::args::ArgList::given(std::vec::Vec::new()),
+            host_name: std::sync::Arc::from(""),
+            seed: Some(42),
+            above: 0,
+            limits: Limits::USUAL,
+        })
+        .expect("native io");
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("parent cx");
         let clock = blaze_core::wait::Monotonic::new();
-
         std::thread::scope(|s| {
             for _ in 0..WORKERS {
                 let worker_io = io.clone();

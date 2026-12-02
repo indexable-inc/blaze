@@ -1722,6 +1722,9 @@ impl Answer for BigCrateAnswer {
             file: self.lib_rs,
         }))
     }
+    fn skipped(&self, _file: Name) -> bool {
+        false
+    }
 }
 
 /// CRITICAL INVARIANT (Rule 60): a single large workspace crate (512 bodies in ONE crate `APP`)
@@ -1977,7 +1980,7 @@ fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
 fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
     use blaze_cas::Key as CasKey;
     use blaze_cas::plain::{Liveness, Settings};
-    use blaze_core::sim::{Sim, SimConfig};
+    use blaze_core::sim::{Faults, Sim};
     use crate::start_list::{Certificate, ListName, Today as ListToday};
     use crate::store::plain_place::{Facts, config, open};
     use crate::store::roots::{keep_program, keep_run_ids_anchor};
@@ -1988,7 +1991,7 @@ fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
     let clock = io.need_clock().expect("clock");
     let heap = blaze_own::testing::heap();
 
-    let sim = Sim::new(SimConfig::new(74));
+    let sim = Sim::new(74, Faults::default());
     let dir = blaze_core::FileName::new("gc_store").expect("dir");
     let mut cfg = config(dir, &Settings::default(), Facts { boot: Some(1), nonce: 7400 }, heap.alloc());
     cfg.liveness = Liveness::Reached;
@@ -2054,7 +2057,7 @@ fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
     let anchor_key = CasKey(ContentId([0x62; 32]));
     cmd_store.put(&cx, Key(anchor_key.0), b"anchor").expect("put anchor");
     cmd_store.commit_puts().expect("commit v2");
-    let _ = keep_run_ids_anchor(&lent, &CasKey(ContentId([0x63; 32])), anchor_key, CasKey(table2.0)).expect("keep_run_ids_anchor v2");
+    let _ = keep_run_ids_anchor(&lent, CasKey(ContentId([0x63; 32])), anchor_key, CasKey(table2.0)).expect("keep_run_ids_anchor v2");
     lent.commit().expect("commit roots");
 
     // Drop the old snapshot so no lease holds unrooted segments, then compact aggressively under Liveness::Reached.

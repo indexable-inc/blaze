@@ -721,6 +721,7 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                     }
                 }
                 StmtKind::Switch { on, .. } => have!(operand_events(&w, on, at, &mut out)),
+                StmtKind::Do { operand, .. } => have!(operand_events(&w, operand, at, &mut out)),
                 StmtKind::Terminate => out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) }),
                 StmtKind::InlineAsm { .. } => {
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
@@ -732,6 +733,7 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                 | StmtKind::FakeRead(_)
                 | StmtKind::SetDiscriminant { .. }
                 | StmtKind::Deinit(_)
+                | StmtKind::Defer(_)
                 | StmtKind::Goto(_)
                 | StmtKind::Suspend { .. }
                 | StmtKind::Cancelled

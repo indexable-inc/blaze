@@ -1424,7 +1424,7 @@ mod tests {
         let mut world = SimWorld::new(42, Limits::USUAL);
         world.args = args.iter().map(|&s| s.into()).collect();
         for &(k, v) in envs {
-            world.env.insert(k.into(), v.into());
+            world.env.push((k.into(), v.into()));
         }
         Io::simulated(world)
     }

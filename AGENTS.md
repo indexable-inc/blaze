@@ -31,10 +31,11 @@ execution at the hardware's floor.
   first; log gaps in `agents/feature-requests.md`; use subagents by default; ask if sandbox-blocked.
   Docs/skills: [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md),
   `.agents/skills/` (`authoring-prompts` before editing rules/skills).
-- ✨ **Core gap & endgame:** no `toolrun.sh`, no `rustc`, no Wasm. (1) Tier 0: `#[comptime]`
-  reflection. (2) Tier 1, built: native ARM64 proc macros & pure-Rust `build.rs` via
-  `blaze-native-macro`/`blaze-comptime` (`ExecTier::InProcessNative`). (3) Tier 2: C/process build
-  scripts in blaze's hermetic hypervisor micro-VM. 🚀
+- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, small fork edits allowed)
+  compiles & tests the core compiler (`blaze-cli`, `blaze-launcher`, core crates) in seconds;
+  `blaze` compiles everything else (user code, demos, extension crates, self-host tests) and NEVER
+  invokes `rustc`/`cargo` at runtime. Tier 0: `#[comptime]`. Tier 1, built: native ARM64 proc macros
+  & pure-Rust `build.rs`. Tier 2: C/process build scripts in blaze's hermetic micro-VM. 🚀
 
 ## Core Rules
 
@@ -91,7 +92,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **93. no-manual-enum-from**: Use `bstd::define_union!`/`bstd::enum_from!` (or comptime) for enum variants; no manual `From`.
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: Dogfood blaze in --jit for blaze itself & all iteration (--aot is export-only); never cargo/rustc.
+- **2. blaze-builds-blaze**: Pinned nightly rustc builds/tests core compiler in seconds; blaze builds/tests everything else.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Sketch blueprint, then fan out parallel write-only subagents in one dir; build/test once at end.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.

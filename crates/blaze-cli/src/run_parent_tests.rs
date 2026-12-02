@@ -2519,8 +2519,8 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
         panic!("expected AlreadyInFlight(B)");
     };
     assert_eq!(waiting_on, b_sym.0);
-    let b_job = callees.remove(0).0;
-    let a_job = callees.remove(0).0;
+    let b_job = callees.remove_shift(0).0;
+    let a_job = callees.remove_shift(0).0;
     let mut b_entry = Vec::new_in(alloc);
     b_job.order.make(&mut worker_maker, &b_job.proof, b_job.name.as_slice(), &mut b_entry).expect("make B");
     let mut b_callees = Vec::new_in(alloc);
@@ -2546,7 +2546,13 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     assert!(!lazy.has_in_flight(a_job.symbol));
     match lazy.begin_pooled_demand(&symbol_of(A), shared) {
         Err(ParentError::CodeRefused { symbol, .. }) => assert_eq!(symbol, a_job.symbol),
-        other => panic!("demanding A after held speculative refusal must surface CodeRefused, got {other:?}"),
+        Err(other) => panic!("demanding A after held speculative refusal must surface CodeRefused, got Err({other:?})"),
+        Ok(PooledLookup::Ready) => panic!("demanding A after held speculative refusal must surface CodeRefused, got Ok(Ready)"),
+        Ok(PooledLookup::Unknown) => panic!("demanding A after held speculative refusal must surface CodeRefused, got Ok(Unknown)"),
+        Ok(PooledLookup::Begun(_)) => panic!("demanding A after held speculative refusal must surface CodeRefused, got Ok(Begun)"),
+        Ok(PooledLookup::AlreadyInFlight { waiting_on }) => {
+            panic!("demanding A after held speculative refusal must surface CodeRefused, got Ok(AlreadyInFlight({waiting_on:?}))")
+        }
     }
 
     // 6. Now begin A on Demand and fail it: must return Ok(Some(CodeRefused)) immediately!
