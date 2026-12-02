@@ -224,7 +224,7 @@ pub(crate) const MAX_RECORD: u64 = 64 << 20;
 pub(crate) const MAX_SNAPSHOT: u64 = 512 << 20;
 const MAX_FILES: usize = 100_000;
 const MAX_DEPTH: usize = 16;
-pub(crate) const MAGIC: &[u8] = b"harness-chat/1\n";
+pub(crate) use harness_proto::log::MAGIC;
 
 /// `base/rest` in `alloc` (no second `/` when `base` ends with one).
 pub(crate) fn join_in<A: Allocator>(base: &str, rest: &str, alloc: A) -> String<A> {

@@ -696,17 +696,17 @@ fn verify_test_receipt_record(
         state.saw_postings = Some(CasKey(key));
         Ok(())
     } else if tag == TestIndex::TAG {
-        if payload.get(..4) == Some(b"BZTH") {
+        if payload.get(..4) == Some(&blaze_run::head::MAGIC) {
             test_head::Head::open(payload).map_err(|_| TakeError::ReceiptInvalid {
                 what: "malformed BZTH suite head record",
                 key,
             })?;
             state.saw_head = Some(CasKey(key));
             Ok(())
-        } else if payload.get(..4) == Some(b"BZTS") {
+        } else if payload.get(..4) == Some(&crate::test_cache::STATE_MAGIC) {
             let Some((head_key, postings_key)) = published::parse_bzts_v4_header(payload, expected_suite_cert) else {
                 return Err(TakeError::ReceiptInvalid {
-                    what: "malformed BZTS v4 header or mismatched suite_cert",
+                    what: "malformed BZSR v4 header or mismatched suite_cert",
                     key,
                 });
             };
@@ -2748,7 +2748,7 @@ mod pipeline_tests {
         let head_key = CasKey(ContentId::of("take receipt test BZTH", head_bytes.as_slice()));
         let postings_key = CasKey(ContentId::of("take receipt test BZPS", postings_bytes.as_slice()));
         let mut state_bytes: OwnVec<u8, _> = OwnVec::new_in(alloc);
-        state_bytes.extend_from_slice(b"BZTS");
+        state_bytes.extend_from_slice(&crate::test_cache::STATE_MAGIC);
         state_bytes.extend_from_slice(&4u32.to_le_bytes());
         state_bytes.extend_from_slice(&[0x11; 32]);
         state_bytes.extend_from_slice(&suite_cert);

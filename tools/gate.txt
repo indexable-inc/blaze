@@ -35,6 +35,9 @@ lint table selftest | 120 | - | "$BLAZE_SCRIPTS/lint_table" selftest
 lint table | 300 | - | "$BLAZE_SCRIPTS/lint_table" '{"command": "check"}'
 # Each hash domain in crates/ is written once outside tests and documented in caches.md.
 hash domains | 300 | - | "$BLAZE_SCRIPTS/domains" '{"root": "."}'
+# Each binary magic header in crates/ is written in at most one non-test file.
+magic selftest | 120 | - | "$BLAZE_SCRIPTS/magic" selftest
+magic check | 300 | - | "$BLAZE_SCRIPTS/magic" '{"command": "check"}'
 # The ratchets: global heap, untyped errors, third-party packages, manifests, sys imports,
 # std/alloc, sans-io, stops, clones, casts, recursion, dups, layouts.
 global heap selftest | 120 | - | "$BLAZE_SCRIPTS/allocs" selftest
@@ -75,6 +78,7 @@ orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
 switches | 120 | base | "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
 homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
 dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
+vocab check | 300 | base | "$BLAZE_SCRIPTS/dups" '{"command": "vocab-check"}'
 layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
 layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
 # harness-native-render's checked-in MSL and binding tables (shaders/gen/) name the SHA-256 of the .slang they came from;

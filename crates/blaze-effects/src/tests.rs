@@ -563,13 +563,14 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
     assert_eq!(missing_conv.word, EffectSet::CONVERGENT);
     assert_eq!(chain_bodies(0x62, 7), [0x62, 0x61]);
 
-    // A device body calling host `alloc` is refused even if someone forged a bound allowing ALL.
+    // A device body calling host `alloc` is refused even if someone forged a bound allowing
+    // `ALL_HOST_AND_DEVICE`.
     let j_bad = judged(0x63);
     assert!(j_bad.row.contains(EffectSet::DEVICE));
     assert!(j_bad.row.contains(EffectSet::ALLOC));
     let v_exact = check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
     assert_eq!(v_exact.word, EffectSet::ALLOC);
-    let v_bound = check_declared(&j_bad, Declared::Bound(EffectSet::ALL)).unwrap_err();
+    let v_bound = check_declared(&j_bad, Declared::Bound(EffectSet::ALL_HOST_AND_DEVICE)).unwrap_err();
     assert_eq!(v_bound.word, EffectSet::ALLOC);
 }
 

@@ -89,6 +89,132 @@ macro_rules! enum_tags {
     };
 }
 
+/// Const byte-slice equality (zero indexing, `#![no_std]`).
+#[inline]
+const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    while let (Some((&a0, ar)), Some((&b0, br))) = (a.split_first(), b.split_first()) {
+        if a0 != b0 {
+            return false;
+        }
+        a = ar;
+        b = br;
+    }
+    true
+}
+
+/// Returns `true` iff every tag in `tags` is pairwise distinct (compile-time uniqueness guard
+/// used by [`crate::vocab!`]).
+pub const fn unique_tags(mut tags: &[&str]) -> bool {
+    while let Some((&head, rest)) = tags.split_first() {
+        let mut scan = rest;
+        while let Some((&other, tail)) = scan.split_first() {
+            if bytes_eq(head.as_bytes(), other.as_bytes()) {
+                return false;
+            }
+            scan = tail;
+        }
+        tags = rest;
+    }
+    true
+}
+
+/// Zero-proc-macro closed-vocabulary enum macro (`bstd::vocab!`).
+///
+/// Generates a `#[repr(u16)]` fieldless enum with:
+/// - `const ALL: &'static [Self]` and `const NAMES: &'static [&'static str]` (and `impl EnumVocab`),
+/// - `const fn as_str(&self) -> &'static str` and `fn from_str(s: &str) -> Option<Self>`,
+/// - `impl core::fmt::Display` and `impl TaggedEnum`,
+/// - a compile-time `const _: () = assert!($crate::comptime::unique_tags(NAMES));` collision guard
+///   so duplicate wire tags fail to compile immediately instead of silently shadowing an arm.
+///
+/// # Example
+/// ```ignore
+/// bstd::vocab! {
+///     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///     pub enum TargetTriple {
+///         MacArm64 => "aarch64-apple-darwin",
+///         LinuxArm64 => "aarch64-unknown-linux-gnu",
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! vocab {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$vmeta:meta])* $variant:ident => $tag:literal ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(u16)]
+        $vis enum $name {
+            $( $(#[$vmeta])* $variant ),+
+        }
+
+        impl $name {
+            /// Every variant of this vocabulary in declaration order.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant ),+ ];
+
+            /// Canonical wire strings in the same order as [`Self::ALL`].
+            pub const NAMES: &'static [&'static str] = &[ $( $tag ),+ ];
+
+            /// Returns the canonical wire string for this variant.
+            #[inline]
+            pub const fn as_str(&self) -> &'static str {
+                match self {
+                    $( Self::$variant => $tag ),+
+                }
+            }
+
+            /// Parses a wire string into its exact vocabulary variant, if known.
+            #[inline]
+            pub fn from_str(s: &str) -> core::option::Option<Self> {
+                match s {
+                    $( $tag => core::option::Option::Some(Self::$variant), )+
+                    _ => core::option::Option::None,
+                }
+            }
+        }
+
+        const _: () = assert!($crate::comptime::unique_tags($name::NAMES));
+
+        impl $crate::reflect::EnumVocab for $name {
+            const ALL: &'static [Self] = $name::ALL;
+            const NAMES: &'static [&'static str] = $name::NAMES;
+        }
+
+        impl $crate::comptime::TaggedEnum for $name {
+            const VARIANT_COUNT: usize = $name::ALL.len();
+
+            #[inline]
+            fn tag(&self) -> u16 {
+                let mut idx: u16 = 0;
+                $(
+                    if matches!(self, Self::$variant) {
+                        return idx;
+                    }
+                    idx += 1;
+                )+
+                idx
+            }
+
+            #[inline]
+            fn variant_name(&self) -> &'static str {
+                self.as_str()
+            }
+        }
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
 /// Zero-proc-macro declarative macro that generates `From<Inner>` for each single-payload
 /// variant of an enum without hand-writing repetitive `impl From<...> for ...` blocks.
 ///
@@ -153,5 +279,65 @@ mod enum_from_tests {
         let o: Generic<'_, u64> = 42u64.into();
         assert_eq!(t, Generic::Text("hi"));
         assert_eq!(o, Generic::Owned(42));
+    }
+
+    crate::vocab! {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CliFlag {
+            EmitMir => "--emit-mir",
+            NoOpt => "--no-opt",
+            Target => "--target",
+        }
+    }
+
+    #[test]
+    fn vocab_lookup_round_trips_and_unique_tags_detects_collisions() {
+        use crate::comptime::{TaggedEnum, unique_tags};
+        use crate::reflect::EnumVocab;
+
+        assert_eq!(<CliFlag as EnumVocab>::ALL, &[CliFlag::EmitMir, CliFlag::NoOpt, CliFlag::Target]);
+        assert_eq!(<CliFlag as EnumVocab>::NAMES, &["--emit-mir", "--no-opt", "--target"]);
+        assert_eq!(CliFlag::VARIANT_COUNT, 3);
+        for (idx, (&v, &name)) in CliFlag::ALL.iter().zip(CliFlag::NAMES.iter()).enumerate() {
+            assert_eq!(v.as_str(), name);
+            assert_eq!(v.variant_name(), name);
+            assert_eq!(v.tag(), idx as u16);
+            assert_eq!(CliFlag::from_str(name), Some(v));
+        }
+        assert_eq!(CliFlag::from_str("--unknown"), None);
+
+        // Display writes exact canonical wire tag without allocation.
+        let mut buf = [0u8; 32];
+        struct FixedBuf<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for FixedBuf<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let end = self.len + bytes.len();
+                let Some(dst) = self.buf.get_mut(self.len..end) else {
+                    return Err(core::fmt::Error);
+                };
+                dst.copy_from_slice(bytes);
+                self.len = end;
+                Ok(())
+            }
+        }
+        let mut w = FixedBuf { buf: &mut buf, len: 0 };
+        core::fmt::Write::write_fmt(&mut w, format_args!("{}", CliFlag::EmitMir)).unwrap();
+        assert_eq!(&w.buf[..w.len], b"--emit-mir");
+
+        // Compile-time uniqueness guard accepts distinct vocabularies and rejects collisions.
+        const OK_UNIQUE: bool = unique_tags(&["--emit-mir", "--no-opt", "--target"]);
+        const BAD_DUP_ADJ: bool = unique_tags(&["--emit-mir", "--emit-mir"]);
+        const BAD_DUP_FAR: bool = unique_tags(&["a", "b", "c", "a"]);
+        const OK_EMPTY: bool = unique_tags(&[]);
+        const OK_SINGLE: bool = unique_tags(&["only"]);
+        assert!(OK_UNIQUE);
+        assert!(!BAD_DUP_ADJ);
+        assert!(!BAD_DUP_FAR);
+        assert!(OK_EMPTY);
+        assert!(OK_SINGLE);
     }
 }

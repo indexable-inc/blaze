@@ -377,7 +377,7 @@ mod tests {
             EffectSet::ALLOC.union(EffectSet::PANIC),
             EffectSet::ALLOC.union(EffectSet::DIVERGE),
             EffectSet::ALLOC.union(EffectSet::BLOCK),
-            EffectSet::ALL,
+            EffectSet::HOST_ALL,
         ] {
             assert!(!is_async_signal_safe(effects, SyscallSet::EMPTY));
             assert_eq!(

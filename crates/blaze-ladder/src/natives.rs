@@ -82,8 +82,9 @@ pub(crate) const NATIVE_FORMAT: u32 = 3;
 
 const KEY_DOMAIN: &str = "blaze native library record key";
 
-/// `ar`'s global header: an input with it is an archive, any other a plain object.
-const AR_MAGIC: &[u8] = b"!<arch>\n";
+/// `ar`'s global header: an input with it is an archive, any other a plain object
+/// (imported from `blaze_build_script::c_tasks::AR_MAGIC`).
+const AR_MAGIC: &[u8] = blaze_build_script::c_tasks::AR_MAGIC;
 
 /// Reference, items.extern.attributes.link.modifiers-whole-archive and -bundle.
 const STATIC_ONLY: &str = "`whole-archive` and `bundle` are only compatible with the `static` kind \

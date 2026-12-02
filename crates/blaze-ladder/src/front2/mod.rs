@@ -1361,7 +1361,7 @@ pub extern "C" fn main() -> i32 {
         //    is refused with `EffectPolyError::SuspendBehindDyn`.
         assert_eq!(check_dyn_fn_effects(pure_effects, EffectSet::ALLOC), Ok(()));
         assert_eq!(
-            check_dyn_fn_effects(do_effects, EffectSet::ALL),
+            check_dyn_fn_effects(do_effects, EffectSet::HOST_ALL),
             Err(EffectPolyError::SuspendBehindDyn { callback_effects: EffectSet::SUSPEND }),
         );
     }

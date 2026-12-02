@@ -1048,7 +1048,7 @@ mod tests {
             EffectSet::ALLOC.union(EffectSet::SUSPEND),
             EffectSet::PANIC.union(EffectSet::BLOCK),
             EffectSet::DIVERGE.union(EffectSet::SUSPEND),
-            EffectSet::ALL,
+            EffectSet::HOST_ALL,
         ];
         for effects in forbidden_effects {
             let expected = Err(SansIoBodyFinding {
@@ -1090,7 +1090,7 @@ mod tests {
             TypeAttrs(TypeAttrs::CAPABILITY),
             TypeAttrs(TypeAttrs::SANS_IO | TypeAttrs::CAPABILITY),
         ] {
-            assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::ALL, SyscallSet::ALL), Ok(()));
+            assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::HOST_ALL, SyscallSet::ALL), Ok(()));
             assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::SUSPEND, SyscallSet::FS), Ok(()));
             assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::BLOCK, SyscallSet::SYNC), Ok(()));
         }

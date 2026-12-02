@@ -125,13 +125,12 @@ fn hex_path(hex: &str) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
-/// Capacity of the in-binary stub configuration slot patched by `blaze test` when creating
-/// self-describing `CARGO_BIN_EXE_*` launcher stubs (16 KiB, 4 KiB-aligned so macOS Mach-O
-/// ad-hoc page re-hashing touches at most 4 code pages).
-const STUB_SLOT_SIZE: usize = 16 * 1024;
-const STUB_SLOT_HEADER: usize = 36; // 16-byte magic + 16-byte state tag + 4-byte LE length
-const STUB_SLOT_MAGIC: &[u8; 16] = b"BZSTUB_SLOT_0001";
-const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
+/// Capacity and tags of the in-binary stub configuration slot patched by `blaze test` when creating
+/// self-describing `CARGO_BIN_EXE_*` launcher stubs (owned by `blaze_launch`).
+use blaze_launch::{
+    STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE,
+    STUB_SLOT_UNPATCHED_HEADER,
+};
 
 #[repr(C)]
 struct StubSlotBytes {
@@ -153,7 +152,7 @@ pub static EMBEDDED_STUB_SLOT: EmbeddedStubSlot = EmbeddedStubSlot(core::cell::U
     // (including the trailing 0u32 length) once in `blaze-launcher`, replaces the tag with
     // `STUB_SLOT_PATCHED`, and writes the length + UTF-8 config payload so stubs stay runnable
     // even if copied to another path without an adjacent `.blaze-program` file.
-    header: *b"BZSTUB_SLOT_0001UNPATCHED_CFG_01",
+    header: STUB_SLOT_UNPATCHED_HEADER,
     rest: [0u8; STUB_SLOT_SIZE - 32],
 }));
 

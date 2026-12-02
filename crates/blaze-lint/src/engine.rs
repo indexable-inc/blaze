@@ -953,6 +953,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             query: self.frames.last().is_some_and(|f| f.query),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
+            in_fmt_impl: self.scope.in_fmt_impl,
             marks: self.scope.marks,
             context,
         };
@@ -1905,7 +1906,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Detects `match expr { Variant => <int>, ... }` with `>= 8` arms mapping directly to
     /// integer literals (a hand-written discriminant table where `#[repr(u8)]`,
-    /// `core::mem::discriminant`, or `bstd::comptime` derive belongs).
+    /// `core::mem::discriminant`, `bstd::reflect::EnumMeta`, or `bstd::comptime` derive belongs).
     fn check_hand_written_discriminant(&mut self, match_at: usize, match_tok: Tok) {
         // Find opening `{` of the `match` body at paren/bracket depth 0.
         let mut depth = 0usize;

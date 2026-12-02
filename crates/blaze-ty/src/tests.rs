@@ -851,7 +851,7 @@ fn effect_poly_zip_with_multi_var_union_and_specialization() {
 fn effect_poly_dyn_fn_object_safety_and_subtyping() {
     let alloc_panic = EffectSet::ALLOC.union(EffectSet::PANIC);
     assert_eq!(check_dyn_fn_effects(alloc_panic, alloc_panic), Ok(()));
-    assert_eq!(check_dyn_fn_effects(alloc_panic, EffectSet::ALL), Ok(()));
+    assert_eq!(check_dyn_fn_effects(alloc_panic, EffectSet::HOST_ALL), Ok(()));
     assert_eq!(check_dyn_fn_effects(EffectSet::PURE, alloc_panic), Ok(()));
 
     // Exceeding `dyn Fn`'s allowed effects fails with `EffectExceedsAllowed`.
@@ -860,14 +860,14 @@ fn effect_poly_dyn_fn_object_safety_and_subtyping() {
         Err(EffectPolyError::EffectExceedsAllowed { required: alloc_panic, allowed: EffectSet::ALLOC })
     );
 
-    // `SUSPEND` is refused behind `dyn Fn` even when `allowed` includes `SUSPEND` or `ALL`.
+    // `SUSPEND` is refused behind `dyn Fn` even when `allowed` includes `SUSPEND` or `HOST_ALL`.
     assert_eq!(
         check_dyn_fn_effects(EffectSet::SUSPEND, EffectSet::SUSPEND),
         Err(EffectPolyError::SuspendBehindDyn { callback_effects: EffectSet::SUSPEND })
     );
     let alloc_suspend = EffectSet::ALLOC.union(EffectSet::SUSPEND);
     assert_eq!(
-        check_dyn_fn_effects(alloc_suspend, EffectSet::ALL),
+        check_dyn_fn_effects(alloc_suspend, EffectSet::HOST_ALL),
         Err(EffectPolyError::SuspendBehindDyn { callback_effects: alloc_suspend })
     );
 }
@@ -899,12 +899,12 @@ fn effect_poly_specialize_call_rejects_disallowed_and_unbound() {
         .union(EffectRowSet::poly(EffectSet::PURE, e2))
         .expect("two vars fit");
     assert_eq!(
-        specialize_call(zip_row, &[(e1, EffectSet::PURE)], EffectSet::ALL),
+        specialize_call(zip_row, &[(e1, EffectSet::PURE)], EffectSet::HOST_ALL),
         Err(EffectPolyError::UnboundEffectVar(e2))
     );
     // When both are unbound, the smallest canonical var (`e1`) is reported deterministically.
     assert_eq!(
-        specialize_call(zip_row, &[], EffectSet::ALL),
+        specialize_call(zip_row, &[], EffectSet::HOST_ALL),
         Err(EffectPolyError::UnboundEffectVar(e1))
     );
 }

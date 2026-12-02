@@ -51,10 +51,23 @@ pub trait EnumMeta: Enum {
     fn as_lowercase_str(&self) -> &'static str;
     /// `snake_case` name of the active variant.
     fn as_snake_str(&self) -> &'static str;
+    /// `kebab-case` name of the active variant.
+    fn as_kebab_str(&self) -> &'static str;
+    /// `SCREAMING_SNAKE_CASE` name of the active variant.
+    fn as_screaming_str(&self) -> &'static str;
     /// Zero-based declaration index of the active variant.
     fn variant_index(&self) -> usize;
     /// Total number of declared variants on `Self`.
     fn variant_count() -> usize;
+}
+
+/// Closed-vocabulary enum exposing its complete variant slice and canonical wire names
+/// as compile-time constants (`ALL`, `NAMES`).
+pub trait EnumVocab: Sized + 'static {
+    /// Every variant of `Self` in declaration order.
+    const ALL: &'static [Self];
+    /// Canonical wire name of each variant in [`Self::ALL`] (same length and order).
+    const NAMES: &'static [&'static str];
 }
 
 /// Exact variant-name parsing for every fieldless enum (`E: UnitEnum`).
@@ -75,6 +88,20 @@ pub trait FromLowercaseStr: UnitEnum + Sized {
 pub trait FromSnakeStr: UnitEnum + Sized {
     /// Parses `s` against each variant's `snake_case` name.
     fn from_snake_str(s: &str) -> Option<Self>;
+}
+
+/// `kebab-case` variant-name parsing for fieldless enums with pairwise-distinct `kebab-case`
+/// variant names (`where const { has_unique_kebab_variants::<Self>() }`).
+pub trait FromKebabStr: UnitEnum + Sized {
+    /// Parses `s` against each variant's `kebab-case` name.
+    fn from_kebab_str(s: &str) -> Option<Self>;
+}
+
+/// `SCREAMING_SNAKE_CASE` variant-name parsing for fieldless enums with pairwise-distinct
+/// `SCREAMING_SNAKE_CASE` variant names (`where const { has_unique_screaming_variants::<Self>() }`).
+pub trait FromScreamingStr: UnitEnum + Sized {
+    /// Parses `s` against each variant's `SCREAMING_SNAKE_CASE` name.
+    fn from_screaming_str(s: &str) -> Option<Self>;
 }
 
 /// Returns `true` if `T` is an `enum` type.
@@ -207,6 +234,11 @@ const fn to_ascii_lower(b: u8) -> u8 {
     if is_ascii_upper(b) { b + 32 } else { b }
 }
 
+#[inline(always)]
+const fn to_ascii_upper(b: u8) -> u8 {
+    if is_ascii_lower(b) { b - 32 } else { b }
+}
+
 /// Streaming byte-level equality of `a` and `b` after ASCII lowercasing (UTF-8 safe).
 pub const fn ascii_lower_eq(a: &str, b: &str) -> bool {
     let mut ab = a.as_bytes();
@@ -224,13 +256,16 @@ pub const fn ascii_lower_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// Yields the next byte of `rest` converted to `snake_case` using the exact same boundary rule
-/// as Blaze's `inline for` `snake` descriptor field (UTF-8 safe, zero allocation, zero indexing).
+/// Yields the next byte of `rest` converted into separated-word case (`snake_case`, `kebab-case`,
+/// or `SCREAMING_SNAKE_CASE`) using the exact same boundary rule as Blaze's `inline for`
+/// case-conversion helper (UTF-8 safe, zero allocation, zero indexing).
 #[inline(always)]
-const fn next_snake_byte(
+const fn next_separated_byte(
     rest: &[u8],
     prev: Option<u8>,
     emitted_sep: bool,
+    sep: u8,
+    upper: bool,
 ) -> Option<(u8, &[u8], Option<u8>, bool)> {
     let Some((&b, tail)) = rest.split_first() else {
         return None;
@@ -244,22 +279,27 @@ const fn next_snake_byte(
                 None => 0,
             };
             let boundary = p != b'_'
+                && p != b'-'
                 && (is_ascii_lower(p)
                     || is_ascii_digit(p)
                     || p >= 0x80
                     || (is_ascii_upper(p) && is_ascii_lower(next)));
             if boundary {
-                return Some((b'_', rest, prev, true));
+                return Some((sep, rest, prev, true));
             }
         }
-        Some((b + 32, tail, Some(b), false))
+        let out_b = if upper { b } else { b + 32 };
+        Some((out_b, tail, Some(b), false))
+    } else if b == b'_' {
+        Some((sep, tail, Some(b), false))
     } else {
-        Some((b, tail, Some(b), false))
+        let out_b = if upper { to_ascii_upper(b) } else { b };
+        Some((out_b, tail, Some(b), false))
     }
 }
 
-/// Streaming byte-level equality of `a` and `b` after `snake_case` conversion (UTF-8 safe).
-pub const fn snake_eq(a: &str, b: &str) -> bool {
+/// Streaming byte-level equality of `a` and `b` after separated-word case conversion (UTF-8 safe).
+const fn separated_eq(a: &str, b: &str, sep: u8, upper: bool) -> bool {
     let mut a_rest = a.as_bytes();
     let mut a_prev: Option<u8> = None;
     let mut a_sep = false;
@@ -268,8 +308,8 @@ pub const fn snake_eq(a: &str, b: &str) -> bool {
     let mut b_sep = false;
     loop {
         match (
-            next_snake_byte(a_rest, a_prev, a_sep),
-            next_snake_byte(b_rest, b_prev, b_sep),
+            next_separated_byte(a_rest, a_prev, a_sep, sep, upper),
+            next_separated_byte(b_rest, b_prev, b_sep, sep, upper),
         ) {
             (None, None) => return true,
             (Some((ac, na, npa, nas)), Some((bc, nb, npb, nbs))) => {
@@ -286,6 +326,41 @@ pub const fn snake_eq(a: &str, b: &str) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Streaming byte-level equality of `a` and `b` after `snake_case` conversion (UTF-8 safe).
+pub const fn snake_eq(a: &str, b: &str) -> bool {
+    separated_eq(a, b, b'_', false)
+}
+
+/// Streaming byte-level equality of `a` and `b` after `kebab-case` conversion (UTF-8 safe).
+pub const fn kebab_eq(a: &str, b: &str) -> bool {
+    separated_eq(a, b, b'-', false)
+}
+
+/// Streaming byte-level equality of `a` and `b` after `SCREAMING_SNAKE_CASE` conversion (UTF-8 safe).
+pub const fn screaming_eq(a: &str, b: &str) -> bool {
+    separated_eq(a, b, b'_', true)
+}
+
+const fn has_unique_separated_variants<E: ?Sized>(sep: u8, upper: bool) -> bool {
+    if !is_enum::<E>() {
+        return false;
+    }
+    let n = variant_count::<E>();
+    let mut i = 0;
+    while i < n {
+        let a = variant_name::<E>(i);
+        let mut j = i + 1;
+        while j < n {
+            if separated_eq(a, variant_name::<E>(j), sep, upper) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Returns `true` iff `E` is an enum whose declared variant names are pairwise distinct after
@@ -313,28 +388,24 @@ pub const fn has_unique_lowercase_variants<E: ?Sized>() -> bool {
 /// Returns `true` iff `E` is an enum whose declared variant names are pairwise distinct after
 /// `snake_case` conversion.
 pub const fn has_unique_snake_variants<E: ?Sized>() -> bool {
-    if !is_enum::<E>() {
-        return false;
-    }
-    let n = variant_count::<E>();
-    let mut i = 0;
-    while i < n {
-        let a = variant_name::<E>(i);
-        let mut j = i + 1;
-        while j < n {
-            if snake_eq(a, variant_name::<E>(j)) {
-                return false;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    true
+    has_unique_separated_variants::<E>(b'_', false)
+}
+
+/// Returns `true` iff `E` is an enum whose declared variant names are pairwise distinct after
+/// `kebab-case` conversion.
+pub const fn has_unique_kebab_variants<E: ?Sized>() -> bool {
+    has_unique_separated_variants::<E>(b'-', false)
+}
+
+/// Returns `true` iff `E` is an enum whose declared variant names are pairwise distinct after
+/// `SCREAMING_SNAKE_CASE` conversion.
+pub const fn has_unique_screaming_variants<E: ?Sized>() -> bool {
+    has_unique_separated_variants::<E>(b'_', true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_lower_eq, snake_eq};
+    use super::{ascii_lower_eq, kebab_eq, screaming_eq, snake_eq};
 
     #[test]
     fn ascii_lower_eq_detects_case_collisions() {
@@ -356,5 +427,20 @@ mod tests {
         assert!(!snake_eq("FooBar", "foobar"));
         assert!(snake_eq("CaféItem", "café_item"));
         assert!(!snake_eq("CaféItem", "cafe_item"));
+    }
+
+    #[test]
+    fn kebab_and_screaming_eq_detect_collisions_and_preserve_utf8() {
+        assert!(kebab_eq("FooBar", "foo_bar"));
+        assert!(kebab_eq("OnDeleteCascade", "on-delete-cascade"));
+        assert!(kebab_eq("HTTPServer", "http-server"));
+        assert!(kebab_eq("A_B", "a-b"));
+        assert!(!kebab_eq("FooBar", "foobar"));
+        assert!(kebab_eq("CaféItem", "café-item"));
+        assert!(screaming_eq("FooBar", "FOO_BAR"));
+        assert!(screaming_eq("foo_bar", "FOO_BAR"));
+        assert!(screaming_eq("HTTPServer", "HTTP_SERVER"));
+        assert!(screaming_eq("F32", "f32"));
+        assert!(!screaming_eq("FooBar", "FOOBAR"));
     }
 }

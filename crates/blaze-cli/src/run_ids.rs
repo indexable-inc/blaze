@@ -208,8 +208,8 @@ pub(crate) fn const_value_key(
     body_ir_key: blaze_cas::Key,
 ) -> blaze_cas::Key {
     let mut h = Hasher::new(CONST_VALUE_DOMAIN);
-    h.update(b"BZCV01\0\0")
-        .update(&1u32.to_le_bytes())
+    h.update(&blaze_ladder::unified::BZCV_MAGIC)
+        .update(&blaze_ladder::unified::BZCV_VERSION.to_le_bytes())
         .id(&producer)
         .update(&item.0.to_be_bytes())
         .id(&canonical_args_digest)

@@ -76,8 +76,8 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// Magic header for `WarmBootImage` (`BZBI01\0\0`).
-pub(crate) const MAGIC: [u8; 8] = *b"BZBI01\0\0";
+/// Magic header for `WarmBootImage` (`BZBI01\0\0`, owned by `blaze_launch`).
+pub(crate) const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
 
 /// Binary schema version of `WarmBootImage` (v2 adds per-slot `SLOT_FLAG_SOTA` + header SOTA count/digest).
 pub(crate) const VERSION: u32 = 2;

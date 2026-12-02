@@ -42,7 +42,7 @@ use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
 use crate::resolve::CrateNames;
 use crate::task::{SplitTop, args, head, prelude_attr, strip_attr};
 
-const MAGIC: [u8; 4] = *b"BZTS";
+pub const MAGIC: [u8; 4] = *b"BZTS";
 const VERSION: u32 = 1;
 const ALIGN: usize = 16;
 const HEADER: usize = 64;

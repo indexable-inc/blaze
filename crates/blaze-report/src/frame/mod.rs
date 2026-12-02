@@ -624,7 +624,7 @@ pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
     let mut pen = Pen::new(out, caps);
     pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "note", 4);
     pen.put(Style::DIM, ": ", 2);
-    pen.put(Style::DIM, words, words.chars().count() as u32);
+    pen.inline_rich(words, Style::DIM, Style::BOLD);
     pen.end();
 }
 
@@ -669,7 +669,7 @@ pub fn help(out: &mut AString<'_>, words: &str, text: &[u8], fix: Option<Edit<'_
     let mut pen = Pen::new(out, caps);
     pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "help", 4);
     pen.put(Style::PLAIN, ": ", 2);
-    pen.put(Style::PLAIN, words, words.chars().count() as u32);
+    pen.inline_rich(words, Style::PLAIN, Style::BOLD);
     pen.end();
     if let Some((number, line, before, after, insert)) = lines {
         let mut digits = [0u8; 10];
@@ -740,6 +740,86 @@ pub(crate) fn digits(n: u32) -> u32 {
     n.checked_ilog10().unwrap_or(0) + 1
 }
 
+/// One actionable remedy option inside a [`FixBox`].
+///
+/// Purely borrowed (`#![no_std]` / zero stored allocators). Supply either a copy-pasteable shell
+/// `command`, one or more literal `code_lines` (e.g. a `Cargo.toml` block), or both, optionally
+/// paired with a `file_hint` (such as `"Cargo.toml"`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FixOption<'a> {
+    /// Short muted option heading (for example `"Run once"` or `"Allow in workspace"`).
+    pub label: &'a str,
+    /// Optional target file or section hint shown beside `label` in accent colour.
+    pub file_hint: &'a str,
+    /// Copy-pasteable single-line shell command drawn in high-contrast bold. Empty when unused.
+    pub command: &'a str,
+    /// Multi-line config or code snippet drawn inside the callout. Empty when unused.
+    pub code_lines: &'a [&'a str],
+}
+
+/// Reusable prominent callout box for actionable diagnostic fixes ([`fix_box`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FixBox<'a> {
+    /// Callout title in the top border (defaults to `"fix"` when empty).
+    pub title: &'a str,
+    /// Ordered actionable remedies to render inside the box.
+    pub options: &'a [FixOption<'a>],
+}
+
+/// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in
+/// `Form::Frames` (with crisp ASCII fallback when `!caps.unicode`), or clean escape-free plain
+/// `fix:` lines in `Form::Lines`.
+pub fn fix_box(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
+    if fix.options.is_empty() {
+        return;
+    }
+    if caps.form == Form::Lines {
+        let mut pen = Pen::new(out, Caps::LINES);
+        let title = if fix.title.is_empty() { "fix" } else { fix.title };
+        for opt in fix.options {
+            pen.out.str("  ");
+            pen.safe(Style::PLAIN, title);
+            if !opt.label.is_empty() || !opt.file_hint.is_empty() {
+                pen.out.str(" (");
+                if !opt.label.is_empty() {
+                    pen.safe(Style::PLAIN, opt.label);
+                }
+                if !opt.label.is_empty() && !opt.file_hint.is_empty() {
+                    pen.out.str(", ");
+                }
+                if !opt.file_hint.is_empty() {
+                    pen.safe(Style::PLAIN, opt.file_hint);
+                }
+                pen.out.str(")");
+            }
+            if !opt.command.is_empty() {
+                pen.out.str(": ");
+                pen.safe(Style::PLAIN, opt.command);
+                pen.end();
+                for &line in opt.code_lines {
+                    pen.out.str("    ");
+                    pen.safe(Style::PLAIN, line);
+                    pen.end();
+                }
+            } else if opt.code_lines.len() == 1 {
+                pen.out.str(": ");
+                pen.safe(Style::PLAIN, opt.code_lines[0]);
+                pen.end();
+            } else {
+                pen.out.str(":");
+                pen.end();
+                for &line in opt.code_lines {
+                    pen.out.str("    ");
+                    pen.safe(Style::PLAIN, line);
+                    pen.end();
+                }
+            }
+        }
+        return;
+    }
+    draw::fix_callout(out, fix, caps);
+}
+
 /// What kind of host-executed module was refused for un-allowlisted `unsafe`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnsafeBlockedTarget {
@@ -752,6 +832,16 @@ impl UnsafeBlockedTarget {
     pub const fn label(self) -> &'static str {
         match self {
             Self::BuildScript => "build script",
+            Self::ProcMacro => "proc-macro",
+        }
+    }
+
+    /// Canonical `kind = "..."` value accepted under `[workspace.metadata.blaze.unsafe-scripts]`
+    /// in `Cargo.toml` (`blaze-manifest::unsafe_scripts::UnsafeScriptKind::as_str`).
+    #[inline]
+    pub const fn toml_kind(self) -> &'static str {
+        match self {
+            Self::BuildScript => "build-script",
             Self::ProcMacro => "proc-macro",
         }
     }
@@ -811,26 +901,53 @@ const UNSAFE_BLOCKED_SHOWN_SITES: usize = 3;
 /// Maximum crates listed in the grouped `crates:` rollup before `(+N more)`.
 const UNSAFE_BLOCKED_SHOWN_CRATES: usize = 8;
 
-/// Draws an `error[unsafe-blocked]` diagnostic in `Form::Frames` (terminal with inline
-/// highlighted Rust snippet frames, grouped crate rollup, 2-line `how to fix:` box, and
-/// optional 1-line `blocked:` impact footer) or `Form::Lines` (plain greppable lines with zero
-/// ANSI escapes).
+/// Draws an `error[unsafe-blocked]` diagnostic in `Form::Frames` (terminal with sleek headline +
+/// semantic risk badge, grouped crate rollup, aligned stacked inline Rust snippet frames,
+/// prominent `fix` callout box, and optional subtle `blocked` impact footer) or `Form::Lines`
+/// (plain greppable lines with zero ANSI escapes or box-drawing noise).
 pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Caps, alloc: Alloc<'_>) {
     let cmd = if info.command.is_empty() { "check" } else { info.command };
-    let sites_word = if info.total_sites == 1 { "site" } else { "sites" };
-    let ffi_word = if info.ffi_sites == 1 { "site" } else { "sites" };
+    let sites_word = if info.total_sites == 1 { "unsafe site" } else { "unsafe sites" };
+
+    let mut run_once = AString::new_in(alloc);
+    run_once.push_str("blaze ");
+    run_once.push_str(cmd);
+    run_once.push_str(" --allow-unsafe-script=");
+    run_once.push_str(info.package);
+
+    let mut toml_entry = AString::new_in(alloc);
+    write_toml_allowlist_entry(&mut toml_entry, info.package, info.target);
+    let toml_lines = ["[workspace.metadata.blaze.unsafe-scripts]", toml_entry.as_str()];
+    let fix_options = [
+        FixOption {
+            label: "Run once",
+            file_hint: "",
+            command: run_once.as_str(),
+            code_lines: &[],
+        },
+        FixOption {
+            label: "Allow in workspace",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &toml_lines,
+        },
+    ];
+    let fix = FixBox { title: "fix", options: &fix_options };
 
     if caps.form == Form::Lines {
         let mut pen = Pen::new(out, Caps::LINES);
         pen.out.str("error[unsafe-blocked]: ").str(info.target.label()).str(" `");
         pen.safe(Style::PLAIN, info.package);
-        pen.out.str("` v");
-        pen.safe(Style::PLAIN, info.version);
-        pen.out.str(" uses `unsafe` (").int(info.total_sites).str(" ").str(sites_word).str(", ");
+        pen.out.str("`");
+        if !info.version.is_empty() {
+            pen.out.str(" v");
+            pen.safe(Style::PLAIN, info.version);
+        }
+        pen.out.str(" (").int(info.total_sites).str(" ").str(sites_word).str(", ");
         if info.ffi_sites == 0 {
-            pen.out.str("memory unsafe only, 0 FFI/syscalls)");
+            pen.out.str("memory-only, 0 FFI)");
         } else {
-            pen.out.str("native FFI/asm (").int(info.ffi_sites).str(" ").str(ffi_word).str("))");
+            pen.out.int(info.ffi_sites).str(" native FFI)");
         }
         if !info.crates.is_empty() {
             pen.out.str("; crates: ");
@@ -841,8 +958,10 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
         for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
             pen.out.str("  at ");
             pen.safe(Style::PLAIN, site.package);
-            pen.out.str(" v");
-            pen.safe(Style::PLAIN, site.version);
+            if !site.version.is_empty() {
+                pen.out.str(" v");
+                pen.safe(Style::PLAIN, site.version);
+            }
             pen.out.str(" ");
             pen.safe(Style::PLAIN, site.file);
             pen.out.str(":").int(site.line).str(":").int(site.col).str(": ");
@@ -850,62 +969,90 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
             pen.end();
         }
 
-        pen.out.str("  fix: blaze ").str(cmd).str(" --allow-unsafe-script=");
-        pen.safe(Style::PLAIN, info.package);
-        pen.out.str("  (or add `");
-        pen.safe(Style::PLAIN, info.package);
-        pen.out.str("` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml)");
-        pen.end();
+        fix_box(out, &fix, Caps::LINES);
 
         if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
-            write_blocked_footer(&mut pen, impact, false);
+            let mut pen = Pen::new(out, Caps::LINES);
+            write_blocked_footer(&mut pen, impact, false, false);
         }
         return;
     }
 
     let dot = if caps.unicode { " · " } else { " - " };
+    let dark = caps.background != Background::Light;
     let err_bold = Style { bold: true, ..Style { fg: Ink::Error.colour(), ..Style::PLAIN } };
-    let note_bold = Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } };
+    let amber_bold = match caps.colour {
+        Colour::True => Style {
+            rgb: Some(if dark { [240, 136, 62] } else { [138, 70, 0] }),
+            bold: true,
+            ..Style::PLAIN
+        },
+        Colour::Ansi256 | Colour::Ansi16 => Style { fg: Some(3), bold: true, ..Style::PLAIN },
+        Colour::None => Style::PLAIN,
+    };
 
-    // 1. Headline: `error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229 uses `unsafe` (...)`
+    // 1. Crisp headline:
+    //    `error[unsafe-blocked]  serde_derive v1.0.229 · proc-macro  [45 unsafe sites · memory-only, 0 FFI]`
     {
         let mut pen = Pen::new(out, caps);
         pen.put(err_bold, "error[unsafe-blocked]", 21);
         pen.spaces(2);
-        pen.put(Style::PLAIN, info.target.label(), info.target.label().len() as u32);
-        pen.spaces(1);
-        pen.put(Style::DIM, "`", 1);
-        pen.safe(Style::BOLD, info.package);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::DIM, " v", 2);
-        pen.safe(Style::DIM, info.version);
-        pen.put(Style::PLAIN, " uses ", 6);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::BOLD, "unsafe", 6);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::DIM, " (", 2);
-        pen.style(Style::PLAIN);
-        pen.out.int(info.total_sites).str(" ").str(sites_word);
-        pen.cols += digits(info.total_sites) + 1 + sites_word.len() as u32;
+        pen.code(Style::BOLD, info.package);
+        if !info.version.is_empty() {
+            pen.put(Style::DIM, " v", 2);
+            pen.safe(Style::DIM, info.version);
+        }
         pen.put(Style::DIM, dot, 3);
-        if info.ffi_sites == 0 {
-            pen.put(Style::DIM, "memory unsafe only, 0 FFI/syscalls)", 35);
+        pen.put(Style::DIM, info.target.label(), info.target.label().len() as u32);
+
+        let badge_width = if info.ffi_sites == 0 {
+            1 + digits(info.total_sites) + 1 + sites_word.len() as u32 + 3 + 18 + 1
         } else {
-            pen.put(err_bold, "native FFI/asm (", 16);
+            1 + digits(info.total_sites) + 1 + sites_word.len() as u32 + 3 + digits(info.ffi_sites) + 11 + 1
+        };
+        if pen.cols + 2 + badge_width <= caps.width() {
+            pen.spaces(2);
+        } else {
+            pen.end();
+            pen.spaces(2);
+        }
+        if info.ffi_sites == 0 {
+            pen.put(Style::DIM, "[", 1);
+            pen.style(Style::DIM);
+            pen.out.int(info.total_sites).str(" ").str(sites_word);
+            pen.cols += digits(info.total_sites) + 1 + sites_word.len() as u32;
+            pen.put(Style::DIM, dot, 3);
+            pen.put(Style::DIM, "memory-only, 0 FFI]", 19);
+        } else {
+            pen.put(amber_bold, "[", 1);
+            pen.style(amber_bold);
+            pen.out.int(info.total_sites).str(" ").str(sites_word);
+            pen.cols += digits(info.total_sites) + 1 + sites_word.len() as u32;
+            pen.put(amber_bold, dot, 3);
             pen.style(err_bold);
-            pen.out.int(info.ffi_sites).str(" ").str(ffi_word).str(")");
-            pen.cols += digits(info.ffi_sites) + 2 + ffi_word.len() as u32;
-            pen.put(Style::DIM, ")", 1);
+            pen.out.int(info.ffi_sites).str(" native FFI");
+            pen.cols += digits(info.ffi_sites) + 11;
+            pen.put(amber_bold, "]", 1);
         }
         pen.end();
 
-        // 2. Grouped crate rollup: `  crates: syn (49), proc-macro2 (6), unicode-ident (2)`
+        // 2. Clean crates bar: `  crates: syn (37) · proc-macro2 (6) · unicode-ident (2)`
         if !info.crates.is_empty() {
             pen.spaces(2);
             pen.put(Style::DIM, "crates: ", 8);
             for (i, krate) in info.crates.iter().take(UNSAFE_BLOCKED_SHOWN_CRATES).enumerate() {
+                let entry_w = text::safe_width(krate.package, caps.unicode)
+                    + 2
+                    + digits(krate.total)
+                    + if krate.native_ffi > 0 { 3 + digits(krate.native_ffi) + 4 } else { 0 }
+                    + 1;
                 if i > 0 {
-                    pen.put(Style::DIM, ", ", 2);
+                    if pen.cols + 3 + entry_w > caps.width() {
+                        pen.end();
+                        pen.spaces(10);
+                    } else {
+                        pen.put(Style::DIM, dot, 3);
+                    }
                 }
                 pen.safe(Style::PLAIN, krate.package);
                 pen.put(Style::DIM, " (", 2);
@@ -914,7 +1061,7 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
                 pen.cols += digits(krate.total);
                 if krate.native_ffi > 0 {
                     pen.put(Style::DIM, dot, 3);
-                    pen.style(Style { fg: Ink::Error.colour(), ..Style::PLAIN });
+                    pen.style(err_bold);
                     pen.out.int(krate.native_ffi).str(" FFI");
                     pen.cols += digits(krate.native_ffi) + 4;
                 }
@@ -922,7 +1069,14 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
             }
             if info.crates.len() > UNSAFE_BLOCKED_SHOWN_CRATES {
                 let extra = (info.crates.len() - UNSAFE_BLOCKED_SHOWN_CRATES) as u32;
-                pen.put(Style::DIM, ", +", 3);
+                let extra_w = 1 + digits(extra) + 5;
+                if pen.cols + 3 + extra_w > caps.width() {
+                    pen.end();
+                    pen.spaces(10);
+                } else {
+                    pen.put(Style::DIM, dot, 3);
+                }
+                pen.put(Style::DIM, "+", 1);
                 pen.style(Style::DIM);
                 pen.out.int(extra).str(" more");
                 pen.cols += digits(extra) + 5;
@@ -931,7 +1085,18 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
         }
     }
 
-    // 3. Top 3 inline highlighted source snippet frames via `draw::snippet` (Rule 30).
+    // 3. Compact stacked inline highlighted source snippet frames via `draw::snippet` (Rule 30),
+    //    sharing one uniform gutter width so vertical rails align cleanly across stacked frames.
+    let mut min_gutter = 0u32;
+    for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
+        if site.snippet.is_empty() {
+            continue;
+        }
+        let line_count = site.snippet.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        let max_line = site.snippet_first_line.saturating_add(line_count);
+        min_gutter = min_gutter.max(digits(max_line));
+    }
+
     for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
         if site.snippet.is_empty() {
             continue;
@@ -971,41 +1136,16 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
             fixes: Fixes::ByHand,
             ids: &[],
         };
-        draw::snippet(out, &input, caps, alloc);
+        draw::snippet(out, &input, caps, min_gutter, alloc);
     }
 
-    // 4. Crisp 2-line `how to fix:` box.
-    {
+    // 4. Prominent green/teal rounded `fix` callout box.
+    fix_box(out, &fix, caps);
+
+    // 5. Optional subtle dim `blocked` footer.
+    if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
         let mut pen = Pen::new(out, caps);
-        pen.spaces(2);
-        pen.put(note_bold, "how to fix:", 11);
-        pen.end();
-
-        pen.spaces(4);
-        pen.put(Style::DIM, "once:      ", 11);
-        pen.put(Style::BOLD, "blaze ", 6);
-        pen.safe(Style::BOLD, cmd);
-        pen.put(Style::BOLD, " --allow-unsafe-script=", 23);
-        pen.safe(Style::BOLD, info.package);
-        pen.end();
-
-        pen.spaces(4);
-        pen.put(Style::DIM, "workspace: ", 11);
-        pen.put(Style::PLAIN, "add ", 4);
-        pen.put(Style::DIM, "`", 1);
-        pen.safe(Style::BOLD, info.package);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::PLAIN, " under ", 7);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::PLAIN, "[workspace.metadata.blaze.unsafe-scripts]", 41);
-        pen.put(Style::DIM, "`", 1);
-        pen.put(Style::PLAIN, " in Cargo.toml", 14);
-        pen.end();
-
-        // 5. Optional 1-line `blocked:` impact footer.
-        if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
-            write_blocked_footer(&mut pen, impact, true);
-        }
+        write_blocked_footer(&mut pen, impact, true, caps.unicode);
     }
 }
 
@@ -1013,17 +1153,19 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
 pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
     let cmd = if info.command.is_empty() { "check" } else { info.command };
     let sites_word = if info.total_sites == 1 { "site" } else { "sites" };
-    let ffi_word = if info.ffi_sites == 1 { "site" } else { "sites" };
     let mut pen = Pen::new(out, Caps::LINES);
     pen.out.str("error[unsafe-blocked]  ").str(info.target.label()).str(" `");
     pen.safe(Style::PLAIN, info.package);
-    pen.out.str("` v");
-    pen.safe(Style::PLAIN, info.version);
+    pen.out.str("`");
+    if !info.version.is_empty() {
+        pen.out.str(" v");
+        pen.safe(Style::PLAIN, info.version);
+    }
     pen.out.str("  ").int(info.total_sites).str(" ").str(sites_word).str(" (");
     if info.ffi_sites == 0 {
-        pen.out.str("memory unsafe only, 0 FFI/syscalls)");
+        pen.out.str("memory-only, 0 FFI)");
     } else {
-        pen.out.str("native FFI/asm: ").int(info.ffi_sites).str(" ").str(ffi_word).str(")");
+        pen.out.int(info.ffi_sites).str(" native FFI)");
     }
     if !info.crates.is_empty() {
         pen.out.str("  crates: ");
@@ -1034,8 +1176,10 @@ pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
     for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
         pen.out.str("  at ");
         pen.safe(Style::PLAIN, site.package);
-        pen.out.str(" v");
-        pen.safe(Style::PLAIN, site.version);
+        if !site.version.is_empty() {
+            pen.out.str(" v");
+            pen.safe(Style::PLAIN, site.version);
+        }
         pen.out.str(" ");
         pen.safe(Style::PLAIN, site.file);
         pen.out.str(":").int(site.line).str(":").int(site.col).str(" (");
@@ -1050,11 +1194,12 @@ pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
 
     pen.out.str("  fix: blaze ").str(cmd).str(" --allow-unsafe-script=");
     pen.safe(Style::PLAIN, info.package);
-    pen.out.str("  |  [workspace.metadata.blaze.unsafe-scripts]");
+    pen.out.str("  |  [workspace.metadata.blaze.unsafe-scripts] ");
+    write_toml_allowlist_entry_plain(&mut pen, info.package, info.target);
     pen.end();
 
     if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
-        write_blocked_footer(&mut pen, impact, false);
+        write_blocked_footer(&mut pen, impact, false, false);
     }
 }
 
@@ -1128,6 +1273,44 @@ pub fn unsafe_blocked_json(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
     out.str("\"}\n");
 }
 
+fn is_bare_toml_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Formats one exact `[workspace.metadata.blaze.unsafe-scripts]` entry accepted by
+/// `blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read`.
+fn write_toml_allowlist_entry(out: &mut AString<'_>, package: &str, target: UnsafeBlockedTarget) {
+    if is_bare_toml_key(package) {
+        out.push_str(package);
+    } else {
+        out.push('"');
+        for c in package.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() => out.push('_'),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push_str(" = { reason = \"audited\", kind = \"");
+    out.push_str(target.toml_kind());
+    out.push_str("\" }");
+}
+
+fn write_toml_allowlist_entry_plain(pen: &mut Pen<'_, '_>, package: &str, target: UnsafeBlockedTarget) {
+    if is_bare_toml_key(package) {
+        pen.safe(Style::PLAIN, package);
+    } else {
+        pen.out.str("\"");
+        pen.safe(Style::PLAIN, package);
+        pen.out.str("\"");
+    }
+    pen.out.str(" = { reason = \"audited\", kind = \"").str(target.toml_kind()).str("\" }");
+}
+
 fn write_crate_rollup_plain(pen: &mut Pen<'_, '_>, crates: &[UnsafeBlockedCrate<'_>]) {
     for (i, krate) in crates.iter().take(UNSAFE_BLOCKED_SHOWN_CRATES).enumerate() {
         if i > 0 {
@@ -1146,10 +1329,12 @@ fn write_crate_rollup_plain(pen: &mut Pen<'_, '_>, crates: &[UnsafeBlockedCrate<
     }
 }
 
-fn write_blocked_footer(pen: &mut Pen<'_, '_>, impact: UnsafeBlockedImpact, styled: bool) {
+fn write_blocked_footer(pen: &mut Pen<'_, '_>, impact: UnsafeBlockedImpact, styled: bool, unicode: bool) {
     let lead_style = if styled { Style::DIM } else { Style::PLAIN };
+    let dot = if unicode { " · " } else { " - " };
     pen.spaces(2);
-    pen.put(lead_style, "blocked: ", 9);
+    pen.put(lead_style, "blocked", 7);
+    pen.put(lead_style, dot, 3);
     pen.style(lead_style);
     if impact.crates > 0 {
         let word = if impact.crates == 1 { " crate" } else { " crates" };
@@ -1165,7 +1350,7 @@ fn write_blocked_footer(pen: &mut Pen<'_, '_>, impact: UnsafeBlockedImpact, styl
         pen.out.int(impact.items).str(word);
         pen.cols += digits(impact.items) + word.len() as u32;
     }
-    pen.put(lead_style, " not checked because of this refusal (--each shows all)", 55);
+    pen.put(lead_style, " skipped (--each to list)", 25);
     pen.end();
 }
 
