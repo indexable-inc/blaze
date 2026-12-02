@@ -70,6 +70,8 @@ pub(super) struct RawTarget<'a> {
     pub name: Option<Text<'a>>,
     pub path: Option<Text<'a>>,
     pub proc_macro: bool,
+    /// `doctest` on `[lib]`; `None` when not written (Cargo defaults to `true` for `[lib]`).
+    pub doctest: Option<bool>,
     /// `required-features`; empty when not written (the Cargo Book, "Cargo Targets", "The
     /// `required-features` field": "specifies which features the target needs in order to be
     /// built"; it has an effect on `[[bin]]`, `[[example]]`, `[[test]]` and `[[bench]]`).
@@ -516,6 +518,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             name: self.opt_text(table, "name")?,
             path: self.opt_text(table, "path")?,
             proc_macro,
+            doctest: self.opt_bool(table, "doctest")?,
             required_features,
             span: self.line(table),
         })

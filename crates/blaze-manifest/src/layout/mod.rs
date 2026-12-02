@@ -140,6 +140,9 @@ pub struct Target<'a> {
     /// Found by its file (`src/lib.rs`, `src/main.rs`, `src/bin/..`), not written.
     pub found: bool,
     pub proc_macro: bool,
+    /// Whether documentation tests are enabled for this target (`[lib] doctest = true` by default;
+    /// `false` for non-library targets or when `[lib] doctest = false`).
+    pub doctest: bool,
     /// A `[[bin]]`'s `required-features`, as written; empty for every other target (a library
     /// or build script has none). The Cargo Book, "Cargo Targets", "The `required-features`
     /// field": "The `required-features` field specifies which features the target needs in
@@ -975,6 +978,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 span: *span,
                 found: false,
                 proc_macro: false,
+                doctest: false,
                 required_features: Vec::new_in(alloc),
             }),
             RawBuild::Auto => match self.list(&found.dir) {
@@ -986,6 +990,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                         span: package.span,
                         found: true,
                         proc_macro: false,
+                        doctest: false,
                         required_features: Vec::new_in(alloc),
                     }),
                     false => None,
@@ -1148,6 +1153,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                     span: lib.span,
                     found: false,
                     proc_macro: lib.proc_macro,
+                    doctest: lib.doctest.unwrap_or(true),
                     required_features: Vec::new_in(alloc),
                 })
             }
@@ -1157,6 +1163,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 span: package.span,
                 found: true,
                 proc_macro: false,
+                doctest: true,
                 required_features: Vec::new_in(alloc),
             }),
             None => None,
@@ -1176,6 +1183,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                         span: package.span,
                         found: true,
                         proc_macro: false,
+                        doctest: false,
                         required_features: Vec::new_in(alloc),
                     });
                 }
@@ -1205,6 +1213,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             span: bin.span,
             found: false,
             proc_macro: false,
+            doctest: false,
             required_features: bin.required_features.clone_in(alloc),
         })
     }

@@ -463,7 +463,28 @@ pub(crate) fn run(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None) {
+    run_with_toolchain(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, blaze_toolchain::PINNED)
+}
+
+/// Like [`run`], using an explicit [`blaze_toolchain::ToolchainId`] (for deterministic `SimWorld`
+/// tests using `blaze_world::fixture::shelf` alongside the production pinned toolchain).
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+pub(crate) fn run_with_toolchain(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    toolchain: blaze_toolchain::ToolchainId,
+) -> Result<Status, CliError> {
+    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None, toolchain) {
         // Its words are on stderr and in the profile already: the status a shell gives a
         // process the signal ended (128 and its number).
         Err(CliError::EngineCheck(EngineCheckError::Stopped { by, .. })) => Ok(Status(128 + by.number())),
@@ -553,7 +574,7 @@ pub(crate) fn why(
         Some(target) => WhyMode::Target(work::held_str(target, cx.frame())),
         None => WhyMode::Summary,
     };
-    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode))
+    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
 }
 
 const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024) and bstd (edition blaze-2026.11) into the shared home store";
@@ -694,6 +715,7 @@ fn serve(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     why: Option<WhyMode<'_>>,
+    toolchain: blaze_toolchain::ToolchainId,
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
@@ -734,6 +756,7 @@ fn serve(
             let scoped_opts = || {
                 let mut o = opts();
                 o.scope = check_scope;
+                o.toolchain = toolchain;
                 o
             };
             let checked = match flags.fix {
@@ -3630,7 +3653,7 @@ fn try_test_target_selection_from_stored<'f>(
             };
             let hit = match unit.kind {
                 ScannedKind::Test { bin: None } => {
-                    if filter.lib {
+                    if filter.lib || filter.doc {
                         matched_lib = true;
                         true
                     } else {
@@ -3677,7 +3700,7 @@ fn try_test_target_selection_from_stored<'f>(
                 matched_pkgs.push((pkg_str, dir));
             }
         }
-        if (filter.lib && !matched_lib)
+        if ((filter.lib || filter.doc) && !matched_lib)
             || matched_tests.iter().any(|&ok| !ok)
             || matched_bins.iter().any(|&ok| !ok)
             || matched_roots.is_empty()
@@ -3819,7 +3842,7 @@ fn resolve_test_target_selection<'f>(
             continue;
         }
         let mut member_matched = false;
-        if filter.lib
+        if (filter.lib || filter.doc)
             && let Some(lib) = &member.lib
         {
             matched_lib = true;
@@ -3853,9 +3876,10 @@ fn resolve_test_target_selection<'f>(
         }
     }
 
-    if filter.lib && !matched_lib {
+    if (filter.lib || filter.doc) && !matched_lib {
+        let flag = if filter.lib { "--lib" } else { "--doc" };
         return Err(refused(&format_args!(
-            "`blaze test --lib`: none of the selected package(s) has a library target"
+            "`blaze test {flag}`: none of the selected package(s) has a library target"
         )));
     }
     for (idx, &ok) in matched_tests.iter().enumerate() {
@@ -4287,6 +4311,7 @@ fn check_and_open<R>(
                 };
                 let target_filter = crate::test_args::TestTargetFilter {
                     lib: flags.test_lib,
+                    doc: flags.test_doc,
                     tests: flags.test_targets.as_slice(),
                     bins: filter_bins,
                 };
@@ -16110,7 +16135,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: true, tests: &[], bins: &[] },
+            TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )
         .expect("--lib selection");
@@ -16121,7 +16146,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &["it_ok"], bins: &[] },
+            TestTargetFilter { lib: false, doc: false, tests: &["it_ok"], bins: &[] },
             &frame,
         )
         .expect("--test it_ok selection");
@@ -16131,7 +16156,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &[], bins: &["tool"] },
+            TestTargetFilter { lib: false, doc: false, tests: &[], bins: &["tool"] },
             &frame,
         )
         .expect("--bin tool selection");
@@ -16142,7 +16167,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &["nonexistent"], bins: &[] },
+            TestTargetFilter { lib: false, doc: false, tests: &["nonexistent"], bins: &[] },
             &frame,
         )
         .expect_err("missing --test must fail");
@@ -16153,7 +16178,7 @@ mod r4_tests {
             &cx,
             &root,
             binonly_select,
-            TestTargetFilter { lib: true, tests: &[], bins: &[] },
+            TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )
         .expect_err("--lib on bin-only package must fail");
