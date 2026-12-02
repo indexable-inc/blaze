@@ -138,7 +138,7 @@ crates/blaze-ladder/src/code_records.rs	ENTRY_MAGIC	none
 crates/blaze-ladder/src/front2/adt_facts.rs	ADT_FACTS_VERSION	none
 crates/blaze-ladder/src/front2/buckets/records.rs	FRAMED_MAGIC	none
 crates/blaze-ladder/src/front2/head_record.rs	MAGIC	none
-crates/blaze-ladder/src/front2/head_record.rs	VERSION	test previous_version_49_is_rejected
+crates/blaze-ladder/src/front2/head_record.rs	VERSION	test previous_version_50_is_rejected
 crates/blaze-ladder/src/front2/tables/head.rs	MAGIC	none
 crates/blaze-ladder/src/front2/tables/head.rs	VERSION	none
 crates/blaze-ladder/src/front2/tables/task.rs	STRETCH_FRONT_MAGIC	test previous_stretch_front_magic_bsf0_is_rejected
@@ -159,7 +159,7 @@ crates/blaze-launch/src/wire.rs	SCHEMA	not persisted: the launcher's messages
 crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	none
 crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
 crates/blaze-lir/src/legalize/mod.rs	VERSION	none
-crates/blaze-lir/src/lib.rs	VERSION	none
+crates/blaze-lir/src/lib.rs	VERSION	test previous_version_3_is_rejected
 crates/blaze-lir/src/persist.rs	SCHEMA	none
 crates/blaze-lir/src/pgo.rs	PGO_MAGIC	none
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	none

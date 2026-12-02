@@ -523,6 +523,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 self.remap_union(sp, from, to, t, e, span, At::Expr(e))?;
                 Ok(Val::Place(t, to))
             }
+            AdjustKind::UniformityWiden => {
+                // `Uniform<T> -> SubgroupUniform<T> -> Varying<T>` is `#[repr(transparent)]`
+                // and a runtime no-op; retype the place/operand at zero cost.
+                Ok(match v {
+                    Val::Place(p, _) => Val::Place(p, to),
+                    Val::Op(op, _) => Val::Op(op, to),
+                })
+            }
             AdjustKind::RecordProject => {
                 let from = match v {
                     Val::Place(_, t) | Val::Op(_, t) => t,

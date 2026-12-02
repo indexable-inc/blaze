@@ -212,6 +212,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         TyView::FnDef(k, fargs) => match self.fn_def_sig(k, fargs, Cause::Expr(e))? {
                             Some((inputs, output)) => {
                                 self.callees.push((e, k, fargs));
+                                self.check_convergent_callee(e, k)?;
                                 // A C-variadic `k`: one fresh input per argument past the
                                 // declared ones (rules/c_variadic.rs).
                                 let inputs = self.c_variadic_inputs(k, inputs, arg_ids.len())?;

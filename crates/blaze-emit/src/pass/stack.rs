@@ -72,7 +72,7 @@ pub(crate) fn natural(ty: Ty) -> Option<u32> {
         Scalar::I32 | Scalar::F32 => Some(4),
         Scalar::I64 | Scalar::Ptr | Scalar::F64 => Some(8),
         Scalar::I128 | Scalar::F128 => Some(16),
-        Scalar::None => None,
+        Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
     }
 }
 

@@ -7017,7 +7017,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                     Val { at: At::Place(tp), ty: out }
                 }
-                AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden | AdjustKind::RecordProject => {
+                AdjustKind::UnionInject { .. }
+                | AdjustKind::UnionWiden
+                | AdjustKind::RecordProject
+                | AdjustKind::UniformityWiden => {
                     let op = self.operand(v, e)?;
                     let t = self.temp(out, e)?;
                     let tp = self.place_of(t);

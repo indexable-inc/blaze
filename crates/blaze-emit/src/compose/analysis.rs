@@ -525,7 +525,7 @@ fn class_of(ty: Ty, ptr_bits: u32) -> Option<RegClass> {
         Form::Scalar => match ty.elem() {
             Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::Ptr => Some(RegClass::Gpr),
             Scalar::F16 | Scalar::F32 | Scalar::F64 => Some(RegClass::Fpr),
-            Scalar::I128 | Scalar::F128 | Scalar::None => None,
+            Scalar::I128 | Scalar::F128 | Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
         },
         Form::Vector if ty.bits(ptr_bits) <= 128 => Some(RegClass::Fpr),
         Form::Vector | Form::Scalable | Form::Compound => None,

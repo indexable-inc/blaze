@@ -403,6 +403,12 @@ pub enum LangItem {
     /// `blaze_machine::Request` (`#[lang = "blaze_request"]`): `.do` is typed `<T as Request>::Answer`.
     /// Last, so the earlier items keep their content hashes.
     Request,
+    /// `gpu::Uniform<T>` (`#[lang = "blaze_gpu_uniform"]`): workgroup-uniform value wrapper.
+    GpuUniform,
+    /// `gpu::SubgroupUniform<T>` (`#[lang = "blaze_gpu_subgroup_uniform"]`): subgroup-uniform value wrapper.
+    GpuSubgroupUniform,
+    /// `gpu::Varying<T>` (`#[lang = "blaze_gpu_varying"]`): per-invocation varying value wrapper.
+    GpuVarying,
 }
 
 impl LangItem {
@@ -438,7 +444,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 104] = {
+    pub const ALL: [LangItem; 107] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -450,6 +456,7 @@ impl LangItem {
             Freeze,
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
+            GpuUniform, GpuSubgroupUniform, GpuVarying,
         ]
     };
 

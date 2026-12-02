@@ -4567,7 +4567,8 @@ pub fn analyze_checked_body<'a>(
                 | blaze_typeck::AdjustKind::MutToConstPointer
                 | blaze_typeck::AdjustKind::UnionInject { .. }
                 | blaze_typeck::AdjustKind::UnionWiden
-                | blaze_typeck::AdjustKind::RecordProject => {
+                | blaze_typeck::AdjustKind::RecordProject
+                | blaze_typeck::AdjustKind::UniformityWiden => {
                     cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                 }
             }

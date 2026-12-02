@@ -223,7 +223,7 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `effect_type_params` (`Vec<(u32, ItemRow)>`) after `effects`; `FnQualifiers` bits 9–10 carry
 /// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
 /// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
-pub const VERSION: u32 = 50;
+pub const VERSION: u32 = 51;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -6350,14 +6350,17 @@ mod region_tests {
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// A head record written with the previous layout version (`49`, as well as legacy `34`) is
+    /// A head record written with the previous layout version (`50`, as well as legacy `49`/`34`) is
     /// rejected cleanly.
     #[test]
-    fn previous_version_49_is_rejected() {
+    fn previous_version_50_is_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
+        old[4..8].copy_from_slice(&50u32.to_le_bytes());
+        let err50 = decode(&old, None, &tys_empty(), a()).err().expect("version 50 must be rejected");
+        assert_eq!(form_of(&err50), Some(50));
         old[4..8].copy_from_slice(&49u32.to_le_bytes());
         let err = decode(&old, None, &tys_empty(), a()).err().expect("version 49 must be rejected");
         assert_eq!(form_of(&err), Some(49));

@@ -5504,6 +5504,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 AdjustKind::UnionInject { variant } => self.union_inject(e, t, variant)?,
                 AdjustKind::UnionWiden => self.union_widen(e, n, t)?,
                 AdjustKind::RecordProject => self.record_project(e, n, t)?,
+                AdjustKind::UniformityWiden => {}
             }
         }
         Ok(())

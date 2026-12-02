@@ -1303,7 +1303,7 @@ where
                 continue;
             }
             let prefix = match kind {
-                AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden => "widen -> ",
+                AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden | AdjustKind::UniformityWiden => "widen -> ",
                 AdjustKind::RecordProject => "project -> ",
                 AdjustKind::Unsize => "unsize -> ",
                 AdjustKind::ClosureFnPointer => "fn ptr -> ",

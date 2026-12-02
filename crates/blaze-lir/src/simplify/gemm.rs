@@ -193,6 +193,10 @@ const fn conv_byte(c: Conv) -> u8 {
         Conv::Aapcs => 3,
         Conv::PreserveMost => 4,
         Conv::BlazeResult => 5,
+        Conv::GpuVertex => 6,
+        Conv::GpuFragment => 7,
+        Conv::GpuKernel => 8,
+        Conv::GpuDevice => 9,
     }
 }
 

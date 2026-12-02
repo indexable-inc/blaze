@@ -98,6 +98,20 @@ pub struct Violation<I> {
 
 /// Checks `judged` against `declared`.
 pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result<(), Violation<I>> {
+    // `DEVICE` execution forbids host-only effects (`alloc`, `block`, `suspend`).
+    let device_viol = match declared {
+        Declared::Exact(row) => row.union(judged.row).device_violations(),
+        Declared::Bound(_) => judged.row.device_violations(),
+    };
+    if !device_viol.is_pure() {
+        let error = EffectError::UndeclaredEffects { missing: device_viol };
+        let (word, witness) = match device_viol.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
+            Some((i, b)) if judged.row.contains(b) => (b, judged.witness[i]),
+            Some((_, b)) => (b, None),
+            None => (EffectSet::PURE, None),
+        };
+        return Err(Violation { error, word, witness });
+    }
     let error = match declared {
         Declared::Exact(row) => match check_exact_effects(row, judged.row) {
             Ok(()) => return Ok(()),

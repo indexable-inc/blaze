@@ -461,6 +461,183 @@ ops! {
     /// The end of a cancel path (a `suspend`'s second block and what follows it): where the
     /// state's drop glue returns.
     Cancelled = "cancelled": NONE, None, None, None, Yes;
+
+    // GPU operations (`148..=155`, appended after `Cancelled = 147` for zero existing byte churn).
+    /// Address-space pointer conversion between [`crate::ty::AddrSpace`]s.
+    AddrSpaceCast = "addrspace_cast": V, Some, None, None, No;
+    /// GPU execution & memory barrier: `imm` holds scope + memory bits; reuses `FlagClass::Fence`.
+    GpuBarrier = "gpu_barrier": IMM, None, Fence, None, No;
+    /// Subgroup/warp collective operation (`SubgroupKind` immediate + operand values).
+    SubgroupOp = "subgroup_op": Layout::Extra(&[Field::Imm, Field::Values]), Some, None, None, No;
+    /// Reads a GPU stage builtin (`GpuBuiltinKind` immediate).
+    GpuBuiltin = "gpu_builtin": IMM, Some, None, None, No;
+    /// Fragment shader discard terminator (valid only in `Conv::GpuFragment`).
+    GpuDiscard = "gpu_discard": NONE, None, None, None, Yes;
+    /// Fragment quad derivative (`GpuDerivKind` immediate + float scalar/vector value).
+    GpuDeriv = "gpu_deriv": Layout::Extra(&[Field::Imm, Field::Value]), Some, Float, None, No;
+    /// Texture sample/load (`TexSampleKind` immediate, `tex2d`, `sampler`, coordinate/lod/grad values).
+    TexSample = "tex_sample": Layout::Extra(&[Field::Imm, Field::Value, Field::Value, Field::Values]), Some, None, None, No;
+    /// Inline hardware ray query (`RayQueryKind` immediate + values starting with `tlas`).
+    RayQuery = "ray_query": Layout::Extra(&[Field::Imm, Field::Values]), Some, None, None, No;
+}
+
+/// Immediate sub-op for [`Op::SubgroupOp`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u32)]
+pub enum SubgroupKind {
+    Ballot = 0,
+    Shuffle = 1,
+    ShuffleXor = 2,
+    ReduceAdd = 3,
+    ReduceMin = 4,
+    ReduceMax = 5,
+    PrefixAdd = 6,
+    BroadcastFirst = 7,
+    Elect = 8,
+}
+
+impl SubgroupKind {
+    pub const fn from_word(w: u32) -> Option<Self> {
+        Some(match w {
+            0 => Self::Ballot,
+            1 => Self::Shuffle,
+            2 => Self::ShuffleXor,
+            3 => Self::ReduceAdd,
+            4 => Self::ReduceMin,
+            5 => Self::ReduceMax,
+            6 => Self::PrefixAdd,
+            7 => Self::BroadcastFirst,
+            8 => Self::Elect,
+            _ => return None,
+        })
+    }
+}
+
+/// Immediate builtin selector for [`Op::GpuBuiltin`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u32)]
+pub enum GpuBuiltinKind {
+    GlobalId = 0,
+    LocalId = 1,
+    WorkgroupId = 2,
+    SubgroupId = 3,
+    SubgroupLane = 4,
+    VertexId = 5,
+    InstanceId = 6,
+    FragCoord = 7,
+    FrontFacing = 8,
+}
+
+impl GpuBuiltinKind {
+    pub const fn from_word(w: u32) -> Option<Self> {
+        Some(match w {
+            0 => Self::GlobalId,
+            1 => Self::LocalId,
+            2 => Self::WorkgroupId,
+            3 => Self::SubgroupId,
+            4 => Self::SubgroupLane,
+            5 => Self::VertexId,
+            6 => Self::InstanceId,
+            7 => Self::FragCoord,
+            8 => Self::FrontFacing,
+            _ => return None,
+        })
+    }
+
+    /// Whether this builtin produces a workgroup-uniform value (same across all threads in a
+    /// workgroup).
+    pub const fn is_workgroup_uniform(self) -> bool {
+        matches!(self, Self::WorkgroupId)
+    }
+
+    /// Whether this builtin produces a subgroup-uniform value (same across all lanes in a
+    /// subgroup).
+    pub const fn is_subgroup_uniform(self) -> bool {
+        matches!(self, Self::WorkgroupId | Self::SubgroupId)
+    }
+}
+
+/// Immediate derivative mode for [`Op::GpuDeriv`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u32)]
+pub enum GpuDerivKind {
+    Dpdx = 0,
+    Dpdy = 1,
+    Fwidth = 2,
+    DpdxFine = 3,
+    DpdyFine = 4,
+    FwidthFine = 5,
+}
+
+impl GpuDerivKind {
+    pub const fn from_word(w: u32) -> Option<Self> {
+        Some(match w {
+            0 => Self::Dpdx,
+            1 => Self::Dpdy,
+            2 => Self::Fwidth,
+            3 => Self::DpdxFine,
+            4 => Self::DpdyFine,
+            5 => Self::FwidthFine,
+            _ => return None,
+        })
+    }
+}
+
+/// Immediate sampling mode for [`Op::TexSample`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u32)]
+pub enum TexSampleKind {
+    /// Implicit screen-space LOD derivatives (requires convergent control flow).
+    Implicit = 0,
+    /// Explicit LOD level (non-convergent).
+    Lod = 1,
+    /// Explicit gradients `(ddx, ddy)` (non-convergent).
+    Grad = 2,
+    /// Integer texel load (non-convergent).
+    Load = 3,
+}
+
+impl TexSampleKind {
+    pub const fn from_word(w: u32) -> Option<Self> {
+        Some(match w {
+            0 => Self::Implicit,
+            1 => Self::Lod,
+            2 => Self::Grad,
+            3 => Self::Load,
+            _ => return None,
+        })
+    }
+}
+
+/// Immediate query kind for [`Op::RayQuery`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u32)]
+pub enum RayQueryKind {
+    Trace = 0,
+    Occluded = 1,
+}
+
+impl RayQueryKind {
+    pub const fn from_word(w: u32) -> Option<Self> {
+        Some(match w {
+            0 => Self::Trace,
+            1 => Self::Occluded,
+            _ => return None,
+        })
+    }
+}
+
+/// Bitmask layout for [`Op::GpuBarrier`]'s immediate operand (scope in bits `0..2`, memory space
+/// bits in `2..5`).
+pub mod gpu_barrier {
+    pub const SCOPE_SUBGROUP: u32 = 0;
+    pub const SCOPE_WORKGROUP: u32 = 1;
+    pub const SCOPE_DEVICE: u32 = 2;
+    pub const SCOPE_MASK: u32 = 0x3;
+    pub const MEM_SHARED: u32 = 1 << 2;
+    pub const MEM_GLOBAL: u32 = 1 << 3;
+    pub const MEM_TEXTURE: u32 = 1 << 4;
+    pub const VALID_MASK: u32 = (1 << 5) - 1;
 }
 
 /// A code of the operation table: its name, layout, result, flags, attributes and end, so a

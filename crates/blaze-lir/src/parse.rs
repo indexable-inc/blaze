@@ -226,6 +226,21 @@ impl<'t, 'a> Line<'t, 'a> {
         Ok(self.id(prefix, what)? + 1)
     }
 
+    fn opt_addr_space(&mut self) -> Result<crate::ty::AddrSpace> {
+        if !self.is_punct('(') {
+            return Ok(crate::ty::AddrSpace::Generic);
+        }
+        self.at += 1;
+        let at = self.at;
+        let name = self.word("an address space")?;
+        let space = crate::ty::AddrSpace::from_name(name).ok_or_else(|| {
+            self.at = at;
+            self.err("an address space")
+        })?;
+        self.punct(')', "`)`")?;
+        Ok(space)
+    }
+
     fn ty(&mut self) -> Result<Ty> {
         if self.is_punct('<') {
             self.at += 1;
@@ -238,12 +253,18 @@ impl<'t, 'a> Line<'t, 'a> {
             self.keyword("x")?;
             let elem = self.word("a lane type")?;
             let elem = Scalar::from_name(elem).ok_or_else(|| self.err("a lane type"))?;
+            let space = if elem == Scalar::Ptr { self.opt_addr_space()? } else { crate::ty::AddrSpace::Generic };
             self.punct('>', "`>`")?;
             let ty = match scalable {
                 true => Ty::scalable(elem, lanes),
                 false => Ty::vector(elem, lanes),
             };
-            return ty.ok_or_else(|| self.err("a vector LIR has"));
+            let ty = ty.ok_or_else(|| self.err("a vector LIR has"))?;
+            return if elem == Scalar::Ptr {
+                ty.with_addr_space(space).ok_or_else(|| self.err("a pointer address space"))
+            } else {
+                Ok(ty)
+            };
         }
         let at = self.at;
         let word = self.word("a type")?;
@@ -254,6 +275,10 @@ impl<'t, 'a> Line<'t, 'a> {
             Some(Scalar::None) | None => {
                 self.at = at;
                 Err(self.err("a type"))
+            }
+            Some(Scalar::Ptr) => {
+                let space = self.opt_addr_space()?;
+                Ok(Ty::ptr_in(space))
             }
             Some(scalar) => Ok(Ty::scalar(scalar)),
         }

@@ -115,7 +115,10 @@ pub use builder::{BuildError, Builder, DataPosition, Full, Requests, RequestsOnl
 pub use func::PositionField;
 pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
 pub use func::{Block, BlockKind, Func, Head, Value, View};
-pub use op::{End, Field, Info, Layout, Op, Operands, Res};
+pub use op::{
+    End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
+    TexSampleKind, gpu_barrier,
+};
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
 pub use simplify::{
@@ -125,18 +128,22 @@ pub use simplify::{
 };
 #[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;
-pub use ty::{Scalar, Ty};
+pub use ty::{AddrSpace, Scalar, Ty};
 pub use verify::{Verified, VerifiedFunc, VerifyError, verify, verify_in};
 
 /// The version of what LIR's bytes mean: its operations, their operands and flags, its types
 /// and tables. Part of the record's schema ([`persist::SCHEMA`]) and of every key of a LIR, so
 /// a change to any of them is a new version. 3: data rows hold source positions
 /// (`DataRec::positions_first`/`positions_len`, the `data_positions` column), filled when the
-/// program is placed (rule 71); 2 had none.
-pub const VERSION: u64 = 3;
+/// program is placed (rule 71); 2 had none. 4: GPU zero-growth core (`AddrSpace`, opaque GPU
+/// resource scalars, `Conv::Gpu*`, `FnAttrs::GPU_CONVERGENT`, `SlotKind::WorkgroupShared`, and
+/// GPU ops `148..=155`).
+pub const VERSION: u64 = 4;
 
 #[cfg(test)]
 mod coroutine_tests;
+#[cfg(test)]
+mod gpu_tests;
 #[cfg(test)]
 mod inline_tests;
 #[cfg(test)]

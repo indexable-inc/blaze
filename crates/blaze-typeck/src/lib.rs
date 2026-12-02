@@ -92,6 +92,7 @@ pub use rules::capability::{
     check_body_syscall_policy, check_item_query_params, check_sans_io_body, check_sans_io_effects,
 };
 pub use rules::cost::{CostViolation, EffectiveCost, effective_cost, loop_effective_cost};
+pub use rules::uniformity::{ConvergenceError, DeviceEffectError, Uniformity, UniformityTracker};
 pub use rules::unsafety::Undecided;
 pub use stalled::{Stalled, StalledDecision, StalledError, check_deferring, decide_stalled, decide_stalled_listed};
 pub use asks::{Ask, AskLog, Clock, Order, QUESTION_KINDS, R_THRESHOLD, Restarts, Solve, Tally, entries_histogram, question_kind, restarts};

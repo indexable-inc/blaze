@@ -1656,6 +1656,18 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             Op::Suspend | Op::Cancelled => {
                 return Err(LowerError::UnsplitCoroutine { inst: inst as u32 });
             }
+
+            // ---- GPU operations (8, lowered by GPU backends / PR-G2 NVPTX+AMDGPU) ----
+            Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => {
+                return Err(LowerError::UnsupportedForm { inst: inst as u32, what: "GPU operation on CPU LLVM tier" });
+            }
         }
         Ok(())
     }
@@ -3277,7 +3289,9 @@ fn conv_llvm(conv_byte: u8, inst: Option<u32>) -> Result<&'static str, LowerErro
         Some(Conv::Win64) => Ok("win64cc"),
         Some(Conv::Aapcs) => Ok("arm_aapcscc"),
         Some(Conv::PreserveMost) => Ok("preserve_mostcc"),
-        Some(Conv::BlazeResult) => Err(LowerError::UnsupportedConv { inst, conv: Conv::BlazeResult }),
+        Some(c @ (Conv::BlazeResult | Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice)) => {
+            Err(LowerError::UnsupportedConv { inst, conv: c })
+        }
         None => Err(LowerError::UnsupportedConv { inst, conv: Conv::C }),
     }
 }
@@ -3295,7 +3309,7 @@ fn write_scalar(w: &mut IrBuf<'_, '_>, s: Scalar) {
         Scalar::F32 => w.s("float"),
         Scalar::F64 => w.s("double"),
         Scalar::F128 => w.s("fp128"),
-        Scalar::Ptr => w.s("ptr"),
+        Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => w.s("ptr"),
     };
 }
 
@@ -3373,7 +3387,7 @@ fn write_mangled_scalar(w: &mut IrBuf<'_, '_>, s: Scalar) {
         Scalar::F32 => w.s("f32"),
         Scalar::F64 => w.s("f64"),
         Scalar::F128 => w.s("f128"),
-        Scalar::Ptr => w.s("p0"),
+        Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => w.s("p0"),
     };
 }
 

@@ -308,6 +308,34 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Side::Closure(_) => AdjustKind::ClosureFnPointer,
         }
     }
+
+    /// Least upper bound of two GPU uniformity wrapper arms (`Uniform<T>`, `SubgroupUniform<T>`,
+    /// `Varying<T>`): joins `ua.join(ub)`, unifies the inner `T`, and records
+    /// [`AdjustKind::UniformityWiden`] on whichever side(s) are narrower.
+    pub(crate) fn uniformity_lub(&mut self, site: u32, e: ExprId, merged: Ty, ty: Ty) -> Result<Option<Ty>, Stop> {
+        let Some((ua, inner_a)) = self.uniformity_wrapper(merged)? else { return Ok(None) };
+        let Some((ub, inner_b)) = self.uniformity_wrapper(ty)? else { return Ok(None) };
+        if ua == ub {
+            return Ok(None);
+        }
+        let target_u = ua.join(ub);
+        let target_ty = if target_u == ua { merged } else { ty };
+        if self.commit_if(|m| Ok::<_, Stop>(if m.unify(inner_a, inner_b)? { Some(()) } else { None }))?.is_none() {
+            return Ok(None);
+        }
+        if ua < target_u {
+            let mut cur = self.coerce_many[site as usize].first_source;
+            while cur != u32::MAX {
+                let (src, next) = self.coerce_sources[cur as usize];
+                self.adjust.push((src, AdjustKind::UniformityWiden, target_ty));
+                cur = next;
+            }
+        }
+        if ub < target_u {
+            self.adjust.push((e, AdjustKind::UniformityWiden, target_ty));
+        }
+        Ok(Some(target_ty))
+    }
 }
 
 #[cfg(test)]

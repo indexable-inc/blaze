@@ -550,7 +550,15 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Scalar::I32 => Some(32),
             Scalar::I64 => Some(64),
             Scalar::Ptr => Some(self.view.head.ptr_bits),
-            Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => None,
+            Scalar::None
+            | Scalar::I128
+            | Scalar::F16
+            | Scalar::F32
+            | Scalar::F64
+            | Scalar::F128
+            | Scalar::Tex2d
+            | Scalar::Sampler
+            | Scalar::Tlas => None,
         }
     }
 
@@ -1478,6 +1486,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 return Err(unsupported(inst, op, "a machine register read (frame or return address, stack pointer)"));
             }
             Op::Memcmp => self.memcmp(inst, op)?,
+            Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => return Err(unsupported(inst, op, "a GPU operation on the CPU baseline emitter")),
         }
         Ok(())
     }

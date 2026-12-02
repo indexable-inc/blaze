@@ -2963,6 +2963,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         self.remap_union(cc, code, src_pl, ty, next, None)?
                     }
                 }
+                AdjustKind::UniformityWiden => out,
                 AdjustKind::RecordProject => {
                     if ty == next {
                         out

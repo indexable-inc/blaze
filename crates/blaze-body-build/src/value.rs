@@ -904,7 +904,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 Ok(self.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, address))
             }
             Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => Ok(self.b.fconst(ty, value)),
-            Scalar::None => Err(self.malformed("a scalar constant of a type with no constant form")),
+            Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+                Err(self.malformed("a scalar constant of a type with no constant form"))
+            }
         }
     }
 
