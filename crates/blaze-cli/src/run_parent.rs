@@ -103,14 +103,31 @@ pub(crate) const MOST_SLOTS: u32 = 1 << 20;
 /// Maximum BFS frontier steps during PGO-guided startup JIT warm-up (Rule 18).
 pub(crate) const MAX_WARMUP_FRONTIER_STEPS: usize = 4096;
 
-/// Maximum direct callees speculatively prefetched per Demand completion/serve when no positive
-/// `BPG1` PGO weight guides selection (cold run).
+/// Maximum direct callees speculatively prefetched per cold depth-2 expansion, and floor for
+/// [`cold_spec_limit`].
 pub(crate) const COLD_PREFETCH_FANOUT: usize = 4;
 
-/// Maximum item source-text size (in bytes) eligible for cold unweighted speculative prefetch.
-/// Giant functions (e.g. `HiArgs::from_low_args`, `search`) are deferred until actually demanded
-/// unless ranked by positive `BPG1` PGO weight (`weight > 0`).
-pub(crate) const COLD_SPEC_MAX_TEXT_BYTES: usize = 4096;
+/// Maximum item source-text size (in bytes) eligible for cold depth-1 speculative prefetch
+/// (direct callees of a demanded or proven-executed function). Covers real application entry and
+/// dispatch functions (e.g. `HiArgs::from_low_args`, `search`) while still deferring huge
+/// generated tables until actually demanded unless ranked by positive `BPG1` PGO weight.
+pub(crate) const COLD_SPEC_MAX_TEXT_BYTES: usize = 32_768;
+
+/// Maximum item source-text size (in bytes) eligible for cold depth-2 speculative prefetch
+/// (callees of a depth-1 cold speculative function). Strictly narrower than depth-1 so secondary
+/// lookahead stays cheap and never stalls workers on large uncalled branches.
+pub(crate) const COLD_DEPTH2_MAX_TEXT_BYTES: usize = 4096;
+
+/// Maximum cold (unweighted) speculative lookahead depth from any `Demand` or proven-executed
+/// root (Rule 18): depth 0 fans out to depth 1, depth 1 fans out to depth 2 (strictly capped at
+/// [`COLD_PREFETCH_FANOUT`] and [`COLD_DEPTH2_MAX_TEXT_BYTES`]), and depth >= 2 expands ONLY hot
+/// PGO-weighted callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) — zero unbounded BFS snowball.
+pub(crate) const COLD_SPEC_MAX_DEPTH: u8 = 2;
+
+/// Maximum cached `HomeCodeStore` wrapper rows expanded per [`Lazy::prefetch_direct_callees`]
+/// call (Rule 18) so cached `std`/`core` combinators are published unsolicited and stepped
+/// through to uncover uncached callees behind them without unbounded traversal.
+pub(crate) const MAX_CACHED_PASSTHROUGH_STEPS: usize = 32;
 
 /// Derives the bounded cold in-flight speculative cap from `spec_limit`
 /// (`JitConfig::max_speculative_queued`, which scales at `8 * compile_workers` in `[64, 512]`):
@@ -2477,9 +2494,12 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     /// speculative direct-callee prefetch even on `HomeCodeStore` hits.
     last_served_row: Option<usize>,
     /// Cumulative number of speculative compiles begun during this run, bounded by
-    /// `spec_limit + 2 * need_rpcs` so a CAS miss never compiles tens of thousands of uncalled
-    /// functions behind a small demanded set (Rule 18).
+    /// `spec_limit + 2 * (need_rpcs + executed_speculative)` so a CAS miss never compiles tens of
+    /// thousands of uncalled functions behind a small executed set (Rule 18).
     speculative_begun: usize,
+    /// Cumulative number of previously-speculated symbols confirmed executed by the child
+    /// (`Needs::mark_executed == Ok(true)` via `TierUpUp::Heat` / `TierUpUp::Request`).
+    executed_speculative: u64,
 }
 
 /// Whether an in-flight pooled walk row was begun for a trapped demand or speculatively.
@@ -2495,6 +2515,9 @@ struct InFlight {
     proof: Runnable,
     symbol: [u8; 32],
     kind: FlightKind,
+    /// Cold speculative lookahead depth (`0` for `Demand` or upgraded-to-`Demand`,
+    /// `parent_depth + 1` for `Speculative`).
+    spec_depth: u8,
 }
 
 /// Owned, `Send` work descriptor for compiling one walk row on a parallel Tier-0 worker thread.
@@ -2691,6 +2714,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             top_compile: None,
             last_served_row: None,
             speculative_begun: 0,
+            executed_speculative: 0,
         }
     }
 
@@ -2754,13 +2778,31 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         speculative_in_flight(self.in_flight.as_slice())
     }
 
-    /// Hard per-run cap on cumulative speculative compiles begun (`spec_limit + 2 * need_rpcs`,
-    /// Rule 18) so a CAS miss never compiles tens of thousands of uncalled functions behind a
-    /// small set of real demand traps.
+    /// Records that a previously-speculated symbol was confirmed executed by the child
+    /// (`Needs::mark_executed == Ok(true)`), expanding [`Self::max_total_speculative`]
+    /// proportionally to real executed progress instead of self-throttling when prefetch succeeds.
+    pub(crate) fn note_executed_speculative(&mut self) {
+        self.executed_speculative = self.executed_speculative.saturating_add(1);
+    }
+
+    /// Upgrades an already-in-flight speculative compile for `symbol` to `FlightKind::Demand`
+    /// (resetting `spec_depth = 0`) when the child traps on `symbol` while it is already active
+    /// in `JitScheduler`.
+    pub(crate) fn upgrade_in_flight_to_demand(&mut self, symbol: [u8; 32]) {
+        if let Some(flight) = self.in_flight.iter_mut().find(|f| f.symbol == symbol) {
+            flight.kind = FlightKind::Demand;
+            flight.spec_depth = 0;
+        }
+    }
+
+    /// Hard per-run cap on cumulative speculative compiles begun
+    /// (`spec_limit + 2 * (need_rpcs + executed_speculative)`, Rule 18) so a CAS miss never
+    /// compiles tens of thousands of uncalled functions behind a small executed set while
+    /// successful speculation does not self-throttle.
     #[inline]
     fn max_total_speculative(&self, spec_limit: usize) -> usize {
-        let demands = usize::try_from(self.tally.need_rpcs).unwrap_or(usize::MAX);
-        spec_limit.saturating_add(demands.saturating_mul(2))
+        let executed = usize::try_from(self.tally.need_rpcs.saturating_add(self.executed_speculative)).unwrap_or(usize::MAX);
+        spec_limit.saturating_add(executed.saturating_mul(2))
     }
 
     /// Non-blocking multi-demand lookup for `symbol` under [`Codes::Pooled`]:
@@ -2785,6 +2827,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
         if let Some(flight) = self.in_flight.iter_mut().find(|f| f.symbol == symbol.0) {
             flight.kind = FlightKind::Demand;
+            flight.spec_depth = 0;
             return Ok(PooledLookup::AlreadyInFlight { waiting_on: symbol.0 });
         }
         if self.started.is_none() && self.built == Built::No {
@@ -2875,6 +2918,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             // An in-flight compile may declare `symbol` once finished: wait on it before settling `Unknown`.
             if let Some(first) = in_flight.first_mut() {
                 first.kind = FlightKind::Demand;
+                first.spec_depth = 0;
                 return Ok(PooledLookup::AlreadyInFlight { waiting_on: first.symbol });
             }
             return Ok(PooledLookup::Unknown);
@@ -2922,6 +2966,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     let dep = started.walk.symbol(at).0;
                     if let Some(flight) = in_flight.iter_mut().find(|f| f.symbol == dep) {
                         flight.kind = FlightKind::Demand;
+                        flight.spec_depth = 0;
                     }
                     return Ok(PooledLookup::AlreadyInFlight { waiting_on: dep });
                 }
@@ -2941,29 +2986,51 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     }
 
     /// Enqueues up to `spec_limit` uncached direct callees of the most recently served row
-    /// under [`Codes::Pooled`], ranked descending by `pgo_weights`, and appends each begun
-    /// `(PooledJob, weight)` onto `out_callees`.
+    /// under [`Codes::Pooled`], ranked descending by `pgo_weights`, appending each begun
+    /// `(PooledJob, weight)` onto `out_callees` and any `HomeCodeStore`-hit callee symbol onto
+    /// `out_cached_ready` for immediate unsolicited wire publication.
     pub(crate) fn prefetch_last_served(
         &mut self,
         pgo_weights: Option<&dyn PgoWeights>,
         spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, [u8; 32]>,
     ) {
         if let Some(row) = self.last_served_row.take() {
-            self.prefetch_direct_callees(row, pgo_weights, spec_limit, false, shared, out_callees);
+            self.prefetch_direct_callees(row, 0, pgo_weights, spec_limit, shared, out_callees, out_cached_ready);
         }
+    }
+
+    /// Prefetches direct callees of a previously-speculated `symbol` newly confirmed executed
+    /// (`TierUpUp::Heat`, `TierUpUp::Request`, or settled `Up::Need`) as a depth-0 root so the
+    /// parallel wavefront stays ahead of child execution without waiting for a synchronous trap.
+    pub(crate) fn prefetch_executed_symbol(
+        &mut self,
+        symbol: [u8; 32],
+        pgo_weights: Option<&dyn PgoWeights>,
+        spec_limit: usize,
+        shared: blaze_own::SharedAlloc<'static>,
+        out_callees: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, [u8; 32]>,
+    ) {
+        let Some(row) = self.started.as_ref().and_then(|s| s.walk.row_of(&CodeSymbol(symbol))) else {
+            return;
+        };
+        self.prefetch_direct_callees(row, 0, pgo_weights, spec_limit, shared, out_callees, out_cached_ready);
     }
 
     /// Speculatively begins `row` (an `Instance` row in `How::Waiting`) under [`Codes::Pooled`]:
     /// - Enforces the `Runnable` proof gate (`Cleared::gated`) before dispatch;
     /// - On `HomeCodeStore` hit (`Begun::Stepped`), caches the row in `self.ahead` immediately;
-    /// - On cache miss (`Begun::Make`), records it in `self.in_flight` (`Speculative`) and returns
-    ///   its owned [`PooledJob`] (up to `in_flight_cap` in-flight and `max_total_speculative(spec_limit)` total);
+    /// - On cache miss (`Begun::Make`), records it in `self.in_flight` (`Speculative`, `spec_depth`)
+    ///   and returns its owned [`PooledJob`] (up to `in_flight_cap` in-flight and
+    ///   `max_total_speculative(spec_limit)` total);
     /// - Any gate or walk error is held per-symbol in `self.held_errors` and never fails the caller.
     fn try_begin_speculative(
         &mut self,
         row: usize,
+        spec_depth: u8,
         spec_limit: usize,
         in_flight_cap: usize,
         shared: blaze_own::SharedAlloc<'static>,
@@ -3041,7 +3108,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             Ok(body_ids::Begun::Make(pending)) => {
                 let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
-                self.in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Speculative });
+                self.in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Speculative, spec_depth });
                 self.speculative_begun = self.speculative_begun.saturating_add(1);
                 SpeculativeBegin::Begun(job)
             }
@@ -3052,84 +3119,135 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
     }
 
-    /// Speculatively begins uncached runnable direct callees of `row`, ranked descending by
-    /// `pgo_weights` (preserving declaration order on ties), appending each begun
-    /// `(PooledJob, weight)` onto `out_callees`.
+    /// Speculatively begins uncached runnable direct callees of `row` (and passes through up to
+    /// [`MAX_CACHED_PASSTHROUGH_STEPS`] `HomeCodeStore`-cached wrapper callees), ranked descending
+    /// by `pgo_weights` (preserving declaration order on ties), appending each begun
+    /// `(PooledJob, weight)` onto `out_callees` and each `CachedReady` symbol onto
+    /// `out_cached_ready` for immediate unsolicited wire publication.
     ///
-    /// - When `only_hot_weighted` is `true` (a `Speculative` completion), ONLY hot callees with
-    ///   `weight >= PGO_SOTA_PROMOTE_THRESHOLD` are considered — zero recursive BFS snowball for
-    ///   unweighted or cold-weight symbols.
     /// - Hot callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) prefetch up to `spec_limit` with no
     ///   cold source-size gate (still bounded globally by `max_total_speculative(spec_limit)`).
-    /// - Cold callees (`weight < PGO_SOTA_PROMOTE_THRESHOLD`, when `!only_hot_weighted`) are capped
-    ///   per demand at [`COLD_PREFETCH_FANOUT`], capped in total in-flight speculative jobs at
-    ///   [`cold_spec_limit`]`(spec_limit)`, and gated by [`COLD_SPEC_MAX_TEXT_BYTES`] via
-    ///   [`Front::item_text_bytes`] so giant functions wait until actually demanded.
+    /// - Cold runs (`pgo_weights` absent or empty) use a strictly bounded 2-hop wavefront
+    ///   ([`COLD_SPEC_MAX_DEPTH`] = 2, Rule 18):
+    ///   - Depth 0 (`Demand` or confirmed-executed root) -> depth 1: fanout up to
+    ///     [`cold_spec_limit`]`(spec_limit)` (e.g. 17 on an 18-core Mac, 4 at `spec_limit == 32`),
+    ///     size-gated at [`COLD_SPEC_MAX_TEXT_BYTES`] (32 KiB).
+    ///   - Depth 1 (`Speculative` completion) -> depth 2: fanout up to [`COLD_PREFETCH_FANOUT`]
+    ///     (4), size-gated at [`COLD_DEPTH2_MAX_TEXT_BYTES`] (4 KiB), only while
+    ///     `in_flight_speculative < cold_spec_limit(spec_limit)`.
+    ///   - Depth >= [`COLD_SPEC_MAX_DEPTH`] (or depth >= 1 on PGO-weighted runs): ONLY hot
+    ///     PGO-weighted callees (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) — zero unbounded BFS
+    ///     snowball.
+    #[expect(clippy::too_many_arguments, reason = "bounded cold/PGO callee prefetch takes row, depth, weights, limit, shared alloc, and two sinks")]
     fn prefetch_direct_callees(
         &mut self,
         row: usize,
+        parent_depth: u8,
         pgo_weights: Option<&dyn PgoWeights>,
         spec_limit: usize,
-        only_hot_weighted: bool,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, [u8; 32]>,
     ) {
+        let cold_run = pgo_weights.is_none_or(PgoWeights::is_empty);
+        let only_hot_weighted = parent_depth >= COLD_SPEC_MAX_DEPTH || (parent_depth > 0 && !cold_run);
+        if only_hot_weighted && cold_run {
+            return;
+        }
+        let cold_limit = cold_spec_limit(spec_limit);
+        let active_cap = if cold_run { cold_limit } else { spec_limit };
         if self.codes != Codes::Pooled
             || spec_limit == 0
-            || self.in_flight_speculative_count() >= spec_limit
+            || active_cap == 0
+            || self.in_flight_speculative_count() >= active_cap
             || self.speculative_begun >= self.max_total_speculative(spec_limit)
         {
             return;
         }
         let hot_threshold = crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD;
-        let mut callees: AVec<'_, (usize, ItemKey, u64)> = Vec::new_in(self.alloc);
-        if let Some(started) = self.started.as_ref() {
-            for &callee in started.walk.declared(row) {
-                let Ok(idx) = usize::try_from(callee) else { continue };
-                if started.walk.kind(idx) == RowKind::Instance && started.walk.how(idx) == How::Waiting {
-                    let sym = started.walk.symbol(idx).0;
-                    let weight = pgo_weights.map_or(0, |m| m.weight(&sym));
-                    if only_hot_weighted && weight < hot_threshold {
-                        continue;
-                    }
-                    let tabled = started.walk.tabled(idx);
-                    callees.push((idx, tabled, weight));
-                }
-            }
-        }
-        if callees.is_empty() {
-            return;
-        }
-        callees.sort_by(|a, b| b.2.cmp(&a.2));
-        let cold_limit = cold_spec_limit(spec_limit);
+        let cold_fanout = if parent_depth == 0 { cold_limit } else { COLD_PREFETCH_FANOUT };
+        let cold_max_bytes = if parent_depth == 0 { COLD_SPEC_MAX_TEXT_BYTES } else { COLD_DEPTH2_MAX_TEXT_BYTES };
+        let next_depth = parent_depth.saturating_add(1);
+
+        let mut expand_queue: AVec<'_, usize> = Vec::new_in(self.alloc);
+        expand_queue.push(row);
+        let mut eq_idx = 0usize;
+        let mut cached_steps = 0usize;
         let mut cold_begun = 0usize;
-        for (callee, tabled, weight) in callees {
+        let mut callees: AVec<'_, (usize, [u8; 32], ItemKey, u64)> = Vec::new_in(self.alloc);
+
+        while eq_idx < expand_queue.len() {
             if out_callees.len() >= spec_limit
+                || self.in_flight_speculative_count() >= active_cap
                 || self.speculative_begun >= self.max_total_speculative(spec_limit)
             {
                 break;
             }
-            if weight >= hot_threshold {
-                if self.in_flight_speculative_count() >= spec_limit {
+            let cur_row = expand_queue[eq_idx];
+            eq_idx += 1;
+            callees.clear();
+            if let Some(started) = self.started.as_ref() {
+                for &callee in started.walk.declared(cur_row) {
+                    let Ok(idx) = usize::try_from(callee) else { continue };
+                    if started.walk.kind(idx) == RowKind::Instance && started.walk.how(idx) == How::Waiting {
+                        let sym = started.walk.symbol(idx).0;
+                        let weight = pgo_weights.map_or(0, |m| m.weight(&sym));
+                        if only_hot_weighted && weight < hot_threshold {
+                            continue;
+                        }
+                        let tabled = started.walk.tabled(idx);
+                        callees.push((idx, sym, tabled, weight));
+                    }
+                }
+            }
+            if callees.is_empty() {
+                continue;
+            }
+            callees.sort_by(|a, b| b.3.cmp(&a.3));
+            for &(callee, sym, tabled, weight) in callees.as_slice() {
+                if out_callees.len() >= spec_limit
+                    || self.speculative_begun >= self.max_total_speculative(spec_limit)
+                {
                     break;
                 }
-                if let SpeculativeBegin::Begun(job) =
-                    self.try_begin_speculative(callee, spec_limit, spec_limit, shared)
-                {
-                    out_callees.push((job, weight));
-                }
-            } else {
-                if cold_begun >= COLD_PREFETCH_FANOUT || self.in_flight_speculative_count() >= cold_limit {
-                    break;
-                }
-                if self.front.item_text_bytes(tabled).is_some_and(|len| len > COLD_SPEC_MAX_TEXT_BYTES) {
-                    continue;
-                }
-                if let SpeculativeBegin::Begun(job) =
-                    self.try_begin_speculative(callee, spec_limit, cold_limit, shared)
-                {
-                    cold_begun += 1;
-                    out_callees.push((job, weight));
+                if weight >= hot_threshold {
+                    if self.in_flight_speculative_count() >= spec_limit {
+                        break;
+                    }
+                    match self.try_begin_speculative(callee, next_depth, spec_limit, spec_limit, shared) {
+                        SpeculativeBegin::Begun(job) => {
+                            out_callees.push((job, weight));
+                        }
+                        SpeculativeBegin::CachedReady => {
+                            out_cached_ready.push(sym);
+                            if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
+                                cached_steps += 1;
+                                expand_queue.push(callee);
+                            }
+                        }
+                        SpeculativeBegin::Skipped => {}
+                    }
+                } else {
+                    if cold_begun >= cold_fanout || self.in_flight_speculative_count() >= cold_limit {
+                        break;
+                    }
+                    if self.front.item_text_bytes(tabled).is_some_and(|len| len > cold_max_bytes) {
+                        continue;
+                    }
+                    match self.try_begin_speculative(callee, next_depth, spec_limit, cold_limit, shared) {
+                        SpeculativeBegin::Begun(job) => {
+                            cold_begun += 1;
+                            out_callees.push((job, weight));
+                        }
+                        SpeculativeBegin::CachedReady => {
+                            out_cached_ready.push(sym);
+                            if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
+                                cached_steps += 1;
+                                expand_queue.push(callee);
+                            }
+                        }
+                        SpeculativeBegin::Skipped => {}
+                    }
                 }
             }
         }
@@ -3297,7 +3415,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             let (row, sym, weight) = frontier.remove_swap(best_idx);
             steps += 1;
-            match self.try_begin_speculative(row, spec_limit, spec_limit, shared) {
+            match self.try_begin_speculative(row, 1, spec_limit, spec_limit, shared) {
                 SpeculativeBegin::CachedReady => {
                     out_cached_ready.push((sym, weight));
                     let mut expand_queue: AVec<'_, usize> = Vec::new_in(alloc);
@@ -3363,11 +3481,12 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
     /// Finishes an in-flight pooled row (`symbol`) whose code `entry` was built by a Tier-0 worker.
     /// Stores the result in `self.ahead` (and puts it into `self.store` under its key), persists
-    /// an optional side-car `BLZLIR02` payload into CAS, and appends up to `spec_limit`
-    /// newly discovered uncached direct callees (PGO-weighted) onto `out_callees`.
+    /// an optional side-car `BLZLIR02` payload into CAS, appends newly discovered uncached direct
+    /// callees (PGO-weighted or bounded cold depth-2 wavefront) onto `out_callees`, and appends
+    /// `HomeCodeStore`-hit callees onto `out_cached_ready` for immediate unsolicited publication.
     /// For `Speculative` rows, walk errors are held per-symbol in `self.held_errors`; for `Demand`
     /// rows, walk errors are returned directly.
-    #[expect(clippy::too_many_arguments, reason = "finishes one pooled compile with optional LIR, PGO map, limit, shared alloc, and callee sink")]
+    #[expect(clippy::too_many_arguments, reason = "finishes one pooled compile with optional LIR, PGO map, limit, shared alloc, and two callee sinks")]
     pub(crate) fn finish_pooled_symbol(
         &mut self,
         symbol: [u8; 32],
@@ -3377,11 +3496,12 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, [u8; 32]>,
     ) -> Result<bool, ParentError> {
         let Some(pos) = self.in_flight.iter().position(|f| f.symbol == symbol) else {
             return Ok(false);
         };
-        let InFlight { pending, symbol, kind, .. } = self.in_flight.remove_swap(pos);
+        let InFlight { pending, symbol, kind, spec_depth, .. } = self.in_flight.remove_swap(pos);
         if self.last_asked == Some(symbol) {
             self.last_asked = None;
         }
@@ -3442,13 +3562,16 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.ahead.push(kept);
-        // Stop recursive speculative BFS snowball: only expand cold/unweighted callees from
-        // `FlightKind::Demand` completions; `FlightKind::Speculative` completions only prefetch
-        // direct callees with hot `BPG1` PGO weight (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
-        let only_hot_weighted = kind == FlightKind::Speculative;
-        if !only_hot_weighted || pgo_weights.is_some_and(|m| !m.is_empty()) {
-            self.prefetch_direct_callees(row, pgo_weights, spec_limit, only_hot_weighted, shared, out_callees);
-        }
+        let parent_depth = if kind == FlightKind::Demand { 0 } else { spec_depth };
+        self.prefetch_direct_callees(
+            row,
+            parent_depth,
+            pgo_weights,
+            spec_limit,
+            shared,
+            out_callees,
+            out_cached_ready,
+        );
         Ok(true)
     }
 
@@ -4520,7 +4643,7 @@ fn begin_row_pooled<'a, F: Front>(
         }
         body_ids::Begun::Make(pending) => {
             let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
-            in_flight.push(InFlight { pending, proof, symbol, kind });
+            in_flight.push(InFlight { pending, proof, symbol, kind, spec_depth: 0 });
             Ok(Some(job))
         }
     }
@@ -4581,7 +4704,7 @@ fn step<'a, F: Front>(
             match started.walk.begin(row, &heavy.ids, store, builder, &builder.producer, &mut heavy.maker, front.form(), MOST_WALKED, &mut started.scratch).map_err(|why| ParentError::Walk { symbol, why })? {
                 body_ids::Begun::Stepped(one) => one.stepped,
                 body_ids::Begun::Make(pending) => {
-                    in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Demand });
+                    in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Demand, spec_depth: 0 });
                     *last_asked = Some(symbol);
                     return Ok(Took::Begun);
                 }
@@ -4794,7 +4917,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, last_asked, held_errors, walked, readying, sota_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _ } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, last_asked, held_errors, walked, readying, sota_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
         *last_start_record = None;
         last_start_values.clear();
         *last_served_row = None;
@@ -4814,6 +4937,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         if let Some(flight) = in_flight.iter_mut().find(|f| f.symbol == symbol.0) {
             flight.kind = FlightKind::Demand;
+            flight.spec_depth = 0;
             *last_asked = Some(symbol.0);
             return Ok(Resolved::Waiting);
         }
@@ -5277,10 +5401,13 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
                     let vals_ok = if sota_view.positions() == 0 {
                         true
                     } else {
-                        front
-                            .for_publication(code.symbol.0, sota_buf.as_slice(), false, &mut sota_vals)
-                            .is_ok()
-                            && Some(sota_vals.len()) == want
+                        match front.for_publication(code.symbol.0, sota_buf.as_slice(), false, &mut sota_vals) {
+                            Ok(_) => Some(sota_vals.len()) == want,
+                            Err(why) => {
+                                bstd::error::ignored(why, Ignore::SotaTierUp);
+                                false
+                            }
+                        }
                     };
                     if vals_ok {
                         let id = folder.file(sota_buf.as_slice())?;
