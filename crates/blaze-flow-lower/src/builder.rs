@@ -137,6 +137,9 @@ impl<A: Allocator + Copy> Builder<A> {
     pub(crate) fn add_local(&mut self) -> Local {
         self.inner.add_local()
     }
+    pub(crate) fn mark_out_param(&mut self, l: Local) {
+        self.inner.mark_out_param(l);
+    }
     pub(crate) fn local(&self, l: u32) -> Place {
         self.inner.local(l)
     }

@@ -716,6 +716,14 @@ impl TypeAttrs {
     /// Bits 45..=49: `#[repr(packed(N))]` as `1 + log2(N)` (0 = unset; falls back to `1` if `PACKED` set).
     const REPR_PACKED_SHIFT: u32 = 45;
     const REPR_PACKED_MASK: u64 = 0x1f << Self::REPR_PACKED_SHIFT;
+    /// `#[blaze::immovable]` on a struct/enum/union: address-stable immovable value that may be
+    /// constructed in place (`let x = ...` or `&out T`) and borrowed (`&T`/`&mut T`), never moved
+    /// after initialization (`rules/immovable.rs`, `AdtFlags::IMMOVABLE`). Bit 50.
+    pub const IMMOVABLE: u64 = 1 << 50;
+    /// Function that relocates values behind `&mut T` without dropping in place (`core::mem::swap`,
+    /// `core::mem::replace`, `core::mem::take`): forbidden for immovable `T` (`rules/immovable.rs`).
+    /// Bit 51.
+    pub const MOVES_POINTED_MUT: u64 = 1 << 51;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -848,6 +856,16 @@ impl TypeAttrs {
     /// Whether calling this item requires at least subgroup-uniform control flow.
     pub const fn is_subgroup_convergent(self) -> bool {
         (self.0 & Self::SUBGROUP_CONVERGENT) != 0
+    }
+
+    /// Whether this item carries `#[blaze::immovable]`.
+    pub const fn is_immovable(self) -> bool {
+        (self.0 & Self::IMMOVABLE) != 0
+    }
+
+    /// Whether this function moves values behind `&mut T` (`mem::swap`, `mem::replace`, `mem::take`).
+    pub const fn is_moves_pointed_mut(self) -> bool {
+        (self.0 & Self::MOVES_POINTED_MUT) != 0
     }
 
     /// Minimum control-flow uniformity required at call sites of this item, if any.

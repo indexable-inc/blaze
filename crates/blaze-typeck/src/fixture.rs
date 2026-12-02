@@ -1257,6 +1257,7 @@ pub struct Bb {
     params: Vec<PatId>,
     arms: Vec<Arm>,
     field_inits: Vec<crate::body::FieldInit>,
+    field_pats: Vec<crate::body::FieldPat>,
     fmt_uses: Vec<FmtUse>,
     coroutine: Option<CoroutineKind>,
     /// `BodyView::call_arg_ints`, ascending (each pushed as its literal is made).
@@ -1309,6 +1310,7 @@ impl Bb {
             params: Vec::new(),
             arms: Vec::new(),
             field_inits: Vec::new(),
+            field_pats: Vec::new(),
             fmt_uses: Vec::new(),
             coroutine: None,
             call_arg_ints: Vec::new(),
@@ -1683,6 +1685,24 @@ impl Bb {
         self.e(Expr::Struct { path, fields: flist, base })
     }
 
+    pub fn struct_pat(&mut self, segments: &[&str], fields: &[(&str, PatId)], rest: bool) -> PatId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        let fstart = self.field_pats.len() as u32;
+        for &(name, pat) in fields {
+            self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let at = self.pats.len() as u32;
+        self.pats.push(Pat::Struct { path, fields: flist, rest });
+        self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
+        PatId(at)
+    }
+
     /// `|params| body`, parameters unannotated.
     pub fn closure(&mut self, params: &[PatId], body: ExprId) -> ExprId {
         let start = self.pat_lists.len() as u32;
@@ -1789,7 +1809,7 @@ impl Bb {
             stmt_lists: &self.stmt_lists,
             arms: &self.arms,
             field_inits: &self.field_inits,
-            field_pats: &[],
+            field_pats: &self.field_pats,
             paths: &self.paths,
             segments: &self.segments,
             segment_ranges: &self.segment_ranges,

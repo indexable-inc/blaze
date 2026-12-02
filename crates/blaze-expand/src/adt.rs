@@ -105,6 +105,8 @@ pub(crate) struct Adt<'a> {
     /// `#[repr(packed)]` (`packed(N)` too) or `#[blaze::bits]`: the fields may have no
     /// address of their own, so they are copied out to be used.
     pub(crate) packed: bool,
+    /// `#[blaze::immovable]`: address-stable immovable ADT (never `Copy`).
+    pub(crate) immovable: bool,
 }
 
 impl Adt<'_> {
@@ -166,6 +168,7 @@ pub(crate) fn read<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> Result<Adt
         predicates: Vec::new_in(alloc),
         assoc: Vec::new_in(alloc),
         packed: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_packed(attr)),
+        immovable: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_blaze_attr(attr, "immovable")),
     };
     if let Some(list) = tree.child(root, SyntaxKind::GENERIC_PARAM_LIST) {
         for param in tree.children(list) {
@@ -306,9 +309,16 @@ impl Reader<'_, '_> {
         if self.word(at, "repr") && open {
             return (at + 2..inside.end).any(|it| self.word(it, "packed"));
         }
+        self.is_blaze_attr(attr, "bits")
+    }
+
+    /// `blaze::<name>`, the attribute node `attr`.
+    fn is_blaze_attr(&self, attr: usize, name: &str) -> bool {
+        let inside = self.attr_inside(attr);
+        let at = inside.start;
         let path_sep = matches!(self.stream.tokens().get(at + 1).map(|t| t.kind), Some(TokenKind::Punct { char: ':', spacing: Spacing::Joint }))
             && matches!(self.stream.tokens().get(at + 2).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }));
-        self.word(at, "blaze") && path_sep && self.word(at + 3, "bits")
+        self.word(at, "blaze") && path_sep && self.word(at + 3, name)
     }
 
     /// Each path type of the fields' types that rustc's `find_type_parameters` bounds (its

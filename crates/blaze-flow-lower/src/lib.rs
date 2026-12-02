@@ -4971,6 +4971,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for (i, &p) in body.params.iter().enumerate() {
             let l = Local(1 + i as u32);
             let ty = self.local_ty[l.0 as usize];
+            if ty.wrap.is_none() && matches!(self.tys.node(ty.ty), Ok(PNode::OutRef(_))) {
+                self.b.mark_out_param(l);
+            }
             let pl = self.place_of(l);
             match body.pats.get(p.ix()) {
                 Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() => {
@@ -8447,7 +8450,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             At::Place(p) => {
-                let kind = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                let kind = if matches!(self.expr(e)?, Expr::OutRef { .. }) {
+                    BorrowKind::Out
+                } else if m == Mutbl::Mut {
+                    BorrowKind::Mut
+                } else {
+                    BorrowKind::Shared
+                };
                 let view = self.take_arg_view(e);
                 let _ = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
                 // Temporary lifetime extension: the operand of an extending borrow in a `let`

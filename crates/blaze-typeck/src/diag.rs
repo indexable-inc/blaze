@@ -268,6 +268,10 @@ pub enum DiagCode {
     ViewConflict,
     /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
     ViewUnknownField,
+    /// Attempted to move an `#[blaze::immovable]` value (directly or wrapped in a struct/enum/
+    /// tuple/array) after initialization, or passed `&mut T` of an immovable type to `mem::swap`/
+    /// `mem::replace`/`mem::take`, or implemented `Copy` for an immovable type (`rules/immovable.rs`).
+    ImmovableMove,
 }
 
 impl DiagCode {
@@ -367,7 +371,8 @@ impl DiagCode {
             | DiagCode::MissingCapability
             | DiagCode::AmbiguousCapability
             | DiagCode::RegionEscape
-            | DiagCode::UnknownRegion => "E0000",
+            | DiagCode::UnknownRegion
+            | DiagCode::ImmovableMove => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
             DiagCode::ViewFieldOutside => "E0609",

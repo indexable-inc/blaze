@@ -2295,27 +2295,24 @@ impl<'a> FactCache<'a> {
             }
             _ => None,
         };
-        // Only an enum's discriminant type is read (any other type's is `u8`).
-        // For structs, read `AUTO_COPY_PUB` (Blaze edition transparent all-`pub` structs).
+        // Read `attrs` for every ADT: enum discriminants, Blaze-edition `AUTO_COPY_PUB`, and
+        // `#[blaze::immovable]` (`AdtFlags::IMMOVABLE`).
         let mut auto_copy_pub = false;
+        let attrs = reads.attrs(k)?;
+        if self.reuse_mode {
+            self.push_read(reads, Question::Attrs(k), &mut reusable);
+        }
+        if attrs.is_immovable() {
+            flags |= AdtFlags::IMMOVABLE;
+        }
         let discr = match a.kind {
-            AdtKind::Enum => {
-                let attrs = reads.attrs(k)?;
-                if self.reuse_mode {
-                    self.push_read(reads, Question::Attrs(k), &mut reusable);
-                }
-                match attrs.discr() {
-                    crate::world::DiscrRepr::Unread => blaze_solve::facts::Discr::Unread,
-                    crate::world::DiscrRepr::Int(i) => blaze_solve::facts::Discr::Int(int(i)),
-                    crate::world::DiscrRepr::Uint(u) => blaze_solve::facts::Discr::Uint(uint(u)),
-                }
-            }
+            AdtKind::Enum => match attrs.discr() {
+                crate::world::DiscrRepr::Unread => blaze_solve::facts::Discr::Unread,
+                crate::world::DiscrRepr::Int(i) => blaze_solve::facts::Discr::Int(int(i)),
+                crate::world::DiscrRepr::Uint(u) => blaze_solve::facts::Discr::Uint(uint(u)),
+            },
             AdtKind::Struct => {
-                let attrs = reads.attrs(k)?;
-                if self.reuse_mode {
-                    self.push_read(reads, Question::Attrs(k), &mut reusable);
-                }
-                if attrs.0 & crate::world::TypeAttrs::AUTO_COPY_PUB != 0 {
+                if attrs.0 & crate::world::TypeAttrs::AUTO_COPY_PUB != 0 && !attrs.is_immovable() {
                     flags |= AdtFlags::AUTO_COPY_PUB;
                     auto_copy_pub = true;
                 }

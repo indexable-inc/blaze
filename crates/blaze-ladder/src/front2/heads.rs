@@ -1244,6 +1244,10 @@ pub struct AdtRow {
     /// Marked `#[blaze::zeroable]`: compiler-verified all-zeroes bit-pattern validity. Answered as
     /// [`tc::TypeAttrs::ZEROABLE`].
     pub zeroable: bool,
+    /// Marked `#[blaze::immovable]`: address-stable immovable ADT that may be constructed in
+    /// place (`let x = ...` or `&out T`) and borrowed (`&T`/`&mut T`), never `Copy` and never
+    /// moved after initialization. Answered as [`tc::TypeAttrs::IMMOVABLE`].
+    pub immovable: bool,
     /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
     /// linearity check (borrow_linear.rs).
     pub linear: LinearMarks,
@@ -1386,6 +1390,11 @@ fn is_pod_attr(path: &str) -> bool {
 /// Whether an attribute's path, as written, is `blaze::zeroable` (spaces around `::` allowed).
 fn is_zeroable_attr(path: &str) -> bool {
     is_blaze_attr(path, "zeroable")
+}
+
+/// Whether an attribute's path, as written, is `blaze::immovable` (spaces around `::` allowed).
+fn is_immovable_attr(path: &str) -> bool {
+    is_blaze_attr(path, "immovable")
 }
 
 /// An enum's discriminant type (the Reference, "Enumerations", "Discriminants": "Under the
@@ -4681,7 +4690,7 @@ impl<'n> Store<'n> {
         let eligible = self
             .adts
             .get(&item)
-            .is_some_and(|a| a.kind == tc::AdtKind::Struct && !a.linear.linear() && !a.linear.must_handle())
+            .is_some_and(|a| a.kind == tc::AdtKind::Struct && !a.linear.linear() && !a.linear.must_handle() && !a.immovable)
             && keys.library_in(names, item).is_some_and(|lib| {
                 let Some(krate) = names.crate_of(lib) else { return false };
                 if !matches!(names.std_is(krate), Some(blaze_unit_graph::StdIs::Bstd(_))) {
@@ -4694,6 +4703,76 @@ impl<'n> Store<'n> {
             });
         self.auto_copy_pub.insert_absent(item, eligible);
         eligible
+    }
+
+    /// Whether ADT `root` is directly `#[blaze::immovable]` or transitively owns an immovable
+    /// ADT field (checked when rejecting `impl Copy` / `#[derive(Copy)]` on immovable types).
+    pub(crate) fn adt_is_immovable<S: NamesSource<'n>>(&self, names: S, keys: &Keys, root: ItemKey) -> bool {
+        let alloc = self.work_alloc();
+        let mut seen: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut work_adts: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut work_tys: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        work_adts.push(root);
+        let tys = self.tys.view();
+        let mut steps = 0usize;
+        while let Some(ak) = work_adts.pop() {
+            steps += 1;
+            if steps > 128 || seen.iter().any(|&k| k == ak) {
+                continue;
+            }
+            seen.push(ak);
+            if let Some(row) = self.adts.get(&ak) {
+                if row.immovable {
+                    return true;
+                }
+                for f in row.fields.iter() {
+                    work_tys.push(f.ty);
+                }
+                while let Some(pt) = work_tys.pop() {
+                    steps += 1;
+                    if steps > 512 {
+                        break;
+                    }
+                    match tys.node(pt) {
+                        Ok(PNode::Adt(fk, args)) => {
+                            work_adts.push(fk);
+                            if let Ok(list) = tys.list(args) {
+                                for &a in list {
+                                    work_tys.push(a);
+                                }
+                            }
+                        }
+                        Ok(PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l)) => {
+                            if let Ok(list) = tys.list(l) {
+                                for &e in list {
+                                    work_tys.push(e);
+                                }
+                            }
+                        }
+                        Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => {
+                            work_tys.push(e);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(lib) = keys.library_in(names, ak)
+                && let Some(text) = names.signature_text_of(lib)
+                && let Ok(low) = self.lower_alloc_here(names, lib, text.text, alloc)
+            {
+                let v = low.view();
+                if let Ok(rows) = v.rows(v.list(head::ATTRS)) {
+                    for &n in rows {
+                        if let Ok(a) = v.attr(n)
+                            && let Ok(p) = v.text_at(a.path)
+                            && is_immovable_attr(p.trim())
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The resolved return type of `key` in `self.tys`: for a function whose signature wrote `_`
@@ -6979,6 +7058,7 @@ impl<'n> Store<'n> {
         let mut coarse_key = false;
         let mut pod = false;
         let mut zeroable = false;
+        let mut immovable = false;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
         let coherence = decl.marks;
@@ -7008,6 +7088,7 @@ impl<'n> Store<'n> {
             coarse_key |= is_coarse_key_attr(path);
             pod |= is_pod_attr(path);
             zeroable |= is_zeroable_attr(path);
+            immovable |= is_immovable_attr(path);
             linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
@@ -7015,10 +7096,10 @@ impl<'n> Store<'n> {
         self.register_record_defaults(names, keys, key, ck, owner, &env, marks, v)?;
         let (lifetimes, field_region_at, field_region_list) = super::borrows::freeze_field_regions(names, keys, self, ck, v, kind, &fields, self.tys.alloc())?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
-        // Linear and must-handle types are never `Copy` (linear.md rule 9): exclude from `AUTO_COPY_PUB`.
-        let auto_copy = !linear.linear() && !linear.must_handle() && is_auto_copy_pub_view(names, key, module, kind, v)?;
+        // Linear, must-handle, and immovable types are never `Copy`: exclude from `AUTO_COPY_PUB`.
+        let auto_copy = !linear.linear() && !linear.must_handle() && !immovable && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, linear, marks: coherence, always_sized, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }
@@ -7182,13 +7263,20 @@ impl<'n> Store<'n> {
         if let Some(&(tk, _)) = written.as_ref()
             && matches!(polarity, tc::ImplPolarity::Positive)
             && let Ok(PNode::Adt(sk, _)) = self.tys.view().node(self_ty)
-            && self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle())
             && is_lang_item(names, tk, "copy")
         {
-            return Err(Why::Program(
-                Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
-                whole,
-            ));
+            if self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle()) {
+                return Err(Why::Program(
+                    Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
+                    whole,
+                ));
+            }
+            if self.adt_is_immovable(names, keys, sk) {
+                return Err(Why::Program(
+                    Box::from("`Copy` on an `#[blaze::immovable]` type: copying an immovable value duplicates its bits to a new address, violating address stability; remove `Copy` from the type"),
+                    whole,
+                ));
+            }
         }
         // The where clauses' and the members' `Self::X` read the impl's trait (types.rs
         // `SelfTy::Ty`); an inherent impl's (`written` `None`) names none (types.rs: "names no
@@ -10212,5 +10300,214 @@ define_fn!();
         let macro_fn_key = find("macro_written_fn");
         store.ensure(names, &mut keys, Want::Fn(macro_fn_key))
             .unwrap_or_else(|e| panic!("ensure `macro_written_fn` failed: {e:?}"));
+    }
+
+    #[test]
+    fn immovable_self_ref_and_out_ref_end_to_end() {
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, run};
+
+        const NEW: NewFront<'static> = NewFront {
+            package: "ladder",
+            edition: "blaze-2026.11",
+            shelf: None,
+            overflow: blaze_build::OverflowChecks::Off,
+        };
+        const HEAD: &str = "#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+impl Copy for u8 {}
+impl Copy for u32 {}
+impl Copy for i32 {}
+impl Copy for usize {}
+impl Copy for bool {}
+impl<T> Copy for *const T {}
+impl<T> Copy for *mut T {}
+";
+
+        let run_src = |body: &str| -> Result<u8, blaze_own::String<blaze_own::Alloc<'static>>> {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut text = blaze_own::String::new_in(alloc);
+            text.push_str(HEAD);
+            text.push_str(body);
+            let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
+            run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
+                let mut msg = blaze_own::String::new_in(alloc);
+                let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("{e}"));
+                msg
+            })
+        };
+
+        // 1. Constructing `#[blaze::immovable]` via `let x = ...` and via `&out x` (wiring a real
+        //    self-pointer to `buf` at `x`'s permanent home slot), borrowing `&x` / `&mut x`, and
+        //    destructuring into movable fields MUST compile, typecheck, borrowcheck, and run cleanly!
+        let ok = run_src("
+#[blaze::immovable]
+struct Doc {
+    buf: u32,
+    ptr: *const u32,
+}
+
+fn init_doc(dst: &out Doc, v: u32) {
+    *dst = Doc { buf: v, ptr: 0 as *const u32 };
+    let p: *const u32 = &(*dst).buf as *const u32;
+    (*dst).ptr = p;
+}
+
+fn read_doc(d: &Doc) -> u32 {
+    let same = (d.ptr as usize) == (&d.buf as *const u32 as usize);
+    if same { d.buf } else { 0 }
+}
+
+fn bump_doc(d: &mut Doc, delta: u32) {
+    d.buf = d.buf + delta;
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut a = Doc { buf: 10, ptr: 0 as *const u32 };
+    a.ptr = &a.buf as *const u32;
+    bump_doc(&mut a, 5);
+    let r1 = read_doc(&a);
+
+    let mut b: Doc;
+    init_doc(&out b, 20);
+    bump_doc(&mut b, 7);
+    let r2 = read_doc(&b);
+
+    let Doc { buf, ptr: _ } = a;
+    (r1 + r2 + buf) as i32
+}
+");
+        // r1 = 15, r2 = 27, buf = 15 => 57
+        assert_eq!(ok, Ok(57), "immovable `&out` self-ref init + `&`/`&mut` borrow + destructure must run cleanly");
+
+        // 2a. Moving an initialized `#[blaze::immovable]` local via `let y = x;` MUST FAIL.
+        let err_let = run_src("
+#[blaze::immovable]
+struct Doc { val: u32 }
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let x = Doc { val: 1 };
+    let y = x;
+    y.val as i32
+}
+");
+        let err_let_msg = err_let.expect_err("`let y = x` on immovable must fail");
+        assert!(
+            err_let_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
+            "unexpected error for `let y = x`: {err_let_msg}"
+        );
+
+        // 2b. Passing `#[blaze::immovable]` by value `consume(x)` MUST FAIL.
+        let err_call = run_src("
+#[blaze::immovable]
+struct Doc { val: u32 }
+
+fn consume(d: Doc) -> u32 { d.val }
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let x = Doc { val: 2 };
+    consume(x) as i32
+}
+");
+        let err_call_msg = err_call.expect_err("`consume(x)` on immovable must fail");
+        assert!(
+            err_call_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
+            "unexpected error for `consume(x)`: {err_call_msg}"
+        );
+
+        // 2c. Returning an initialized `#[blaze::immovable]` local `return x;` MUST FAIL.
+        let err_ret = run_src("
+#[blaze::immovable]
+struct Doc { val: u32 }
+
+fn bad_make() -> Doc {
+    let x = Doc { val: 3 };
+    return x;
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let d = bad_make();
+    d.val as i32
+}
+");
+        let err_ret_msg = err_ret.expect_err("`return x` on immovable must fail");
+        assert!(
+            err_ret_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
+            "unexpected error for `return x`: {err_ret_msg}"
+        );
+
+        // 3. Auto-propagation: wrapping `Doc` inside `Outer` makes `Outer` immovable too!
+        let err_outer = run_src("
+#[blaze::immovable]
+struct Doc { val: u32 }
+
+struct Outer { inner: Doc, tag: u32 }
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let o = Outer { inner: Doc { val: 4 }, tag: 9 };
+    let o2 = o;
+    (o2.inner.val + o2.tag) as i32
+}
+");
+        let err_outer_msg = err_outer.expect_err("moving wrapper struct containing immovable field must fail");
+        assert!(
+            err_outer_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
+            "unexpected error for moving `Outer`: {err_outer_msg}"
+        );
+
+        // 4. `#[blaze::immovable]` + `impl Copy` MUST be rejected!
+        let err_copy = run_src("
+#[blaze::immovable]
+struct BadCopy { val: u32 }
+
+impl Copy for BadCopy {}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let x = BadCopy { val: 1 };
+    x.val as i32
+}
+");
+        let err_copy_msg = err_copy.expect_err("`Copy` on `#[blaze::immovable]` must be rejected");
+        assert!(
+            err_copy_msg.contains("immovable"),
+            "unexpected error for `Copy` on immovable: {err_copy_msg}"
+        );
+
+        // 5. `mem::swap(&mut a, &mut b)` on `#[blaze::immovable]` MUST be rejected!
+        let err_swap = run_src("
+mod mem {
+    pub fn swap<T>(_a: &mut T, _b: &mut T) {}
+}
+
+#[blaze::immovable]
+struct Doc { val: u32 }
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut a = Doc { val: 1 };
+    let mut b = Doc { val: 2 };
+    mem::swap(&mut a, &mut b);
+    a.val as i32
+}
+");
+        let err_swap_msg = err_swap.expect_err("`mem::swap` on immovable `&mut` must fail");
+        assert!(
+            err_swap_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
+            "unexpected error for `mem::swap`: {err_swap_msg}"
+        );
     }
 }

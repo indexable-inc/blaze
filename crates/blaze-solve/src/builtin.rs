@@ -1015,6 +1015,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             if !adt.flags.has(AdtFlags::STRUCT)
                 || !adt.flags.has(AdtFlags::AUTO_COPY_PUB)
                 || adt.flags.has(AdtFlags::HAS_DROP)
+                || adt.flags.has(AdtFlags::IMMOVABLE)
             {
                 return Ok(Step::No);
             }

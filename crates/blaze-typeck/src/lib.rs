@@ -331,5 +331,7 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
     m.check_match_exhaustiveness()?;
     // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
-    m.pod_zeroable_adts()
+    m.pod_zeroable_adts()?;
+    // Address-stability move prohibition for `#[blaze::immovable]` types (rules/immovable.rs).
+    m.check_immovable()
 }

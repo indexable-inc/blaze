@@ -1785,6 +1785,12 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 None => format!("conflicting partial-view borrows{on}: overlapping mutable and shared/mutable view arguments"),
             }
         }
+        None if d.code == tc::DiagCode::ImmovableMove => {
+            let suffix = ty(d.found).map_or_else(String::new, |t| format!(" (type `{t}`)"));
+            format!(
+                "cannot move an `#[blaze::immovable]` value after initialization; pass `&T`, `&mut T`, or construct in place via `&out T`{suffix}"
+            )
+        }
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {
