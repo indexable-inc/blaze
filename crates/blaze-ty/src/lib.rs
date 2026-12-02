@@ -56,6 +56,7 @@ pub mod out_ref_ty;
 pub mod pat_ty;
 pub mod pod_ty;
 pub mod product_row;
+pub mod quant_ty;
 pub mod record_ty;
 pub mod region_ty;
 pub mod soa_ty;
@@ -80,4 +81,5 @@ pub use ids::{
     VarKind, Variance,
 };
 pub use print::{DefaultNames, Names, Out, decimal, print};
+pub use quant_ty::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};

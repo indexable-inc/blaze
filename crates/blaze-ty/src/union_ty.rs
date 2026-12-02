@@ -383,12 +383,12 @@ pub fn may_overlap(
                 | TyKind::Error,
             ) => {}
 
-            (TyKind::IntVar(_), TyKind::Int(_) | TyKind::Uint(_) | TyKind::IntVar(_))
-            | (TyKind::Int(_) | TyKind::Uint(_), TyKind::IntVar(_)) => {}
+            (TyKind::IntVar(_), TyKind::Int(_) | TyKind::Uint(_) | TyKind::SubByteInt(_) | TyKind::IntVar(_))
+            | (TyKind::Int(_) | TyKind::Uint(_) | TyKind::SubByteInt(_), TyKind::IntVar(_)) => {}
             (TyKind::IntVar(_), _) | (_, TyKind::IntVar(_)) => return false,
 
-            (TyKind::FloatVar(_), TyKind::Float(_) | TyKind::FloatVar(_))
-            | (TyKind::Float(_), TyKind::FloatVar(_)) => {}
+            (TyKind::FloatVar(_), TyKind::Float(_) | TyKind::SmallFloat(_) | TyKind::FloatVar(_))
+            | (TyKind::Float(_) | TyKind::SmallFloat(_), TyKind::FloatVar(_)) => {}
             (TyKind::FloatVar(_), _) | (_, TyKind::FloatVar(_)) => return false,
 
             (TyKind::Adt(d1, args1), TyKind::Adt(d2, args2)) => {

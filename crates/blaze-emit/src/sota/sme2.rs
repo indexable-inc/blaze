@@ -665,6 +665,80 @@ pub const fn ummla_4s(vd: u32, vn: u32, vm: u32) -> u32 {
     0x6e80_a400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
 }
 
+/// `fcvtl vd.4s, vn.4h`: widen low 4 `f16` lanes to 4 `f32` lanes (exact).
+#[inline]
+pub const fn fcvtl_4s_4h(vd: u32, vn: u32) -> u32 {
+    0x0e21_7800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `fcvtl2 vd.4s, vn.8h`: widen high 4 `f16` lanes to 4 `f32` lanes (exact).
+#[inline]
+pub const fn fcvtl2_4s_8h(vd: u32, vn: u32) -> u32 {
+    0x4e21_7800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `fcvtn vd.4h, vn.4s`: narrow 4 `f32` lanes to low 4 `f16` lanes (zeroes upper 64 bits).
+#[inline]
+pub const fn fcvtn_4h_4s(vd: u32, vn: u32) -> u32 {
+    0x0e21_6800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `fcvtn2 vd.8h, vn.4s`: narrow 4 `f32` lanes into high 4 `f16` lanes of `vd`.
+#[inline]
+pub const fn fcvtn2_8h_4s(vd: u32, vn: u32) -> u32 {
+    0x4e21_6800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `bfcvtn vd.4h, vn.4s`: narrow 4 `f32` lanes to low 4 `bf16` lanes (`FEAT_BF16`, zeroes upper 64 bits).
+#[inline]
+pub const fn bfcvtn_4h_4s(vd: u32, vn: u32) -> u32 {
+    0x0ea1_6800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `bfcvtn2 vd.8h, vn.4s`: narrow 4 `f32` lanes into high 4 `bf16` lanes (`FEAT_BF16`).
+#[inline]
+pub const fn bfcvtn2_8h_4s(vd: u32, vn: u32) -> u32 {
+    0x4ea1_6800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `bfcvt hd, sn`: scalar `f32` -> `bf16` (`FEAT_BF16`).
+#[inline]
+pub const fn bfcvt_h_s(hd: u32, sn: u32) -> u32 {
+    0x1e63_4000 | ((sn & 31) << 5) | (hd & 31)
+}
+
+/// `shll vd.4s, vn.4h, #16`: 1-cycle widen low 4 `bf16` lanes to 4 `f32` lanes (`u16 << 16`).
+#[inline]
+pub const fn shll_4s_4h_16(vd: u32, vn: u32) -> u32 {
+    0x2e61_3800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `shll2 vd.4s, vn.8h, #16`: 1-cycle widen high 4 `bf16` lanes to 4 `f32` lanes (`u16 << 16`).
+#[inline]
+pub const fn shll2_4s_8h_16(vd: u32, vn: u32) -> u32 {
+    0x6e61_3800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `movi vd.16b, #imm8`: splat 8-bit immediate across all 16 byte lanes of `vd`.
+#[inline]
+pub const fn movi_16b_imm(vd: u32, imm8: u8) -> u32 {
+    let abc = ((imm8 >> 5) as u32) & 0x7;
+    let defgh = (imm8 as u32) & 0x1f;
+    0x4f00_e400 | (abc << 16) | (defgh << 5) | (vd & 31)
+}
+
+/// `zip1 vd.16b, vn.16b, vm.16b`: interleave low 8 byte lanes of `vn` and `vm`.
+#[inline]
+pub const fn zip1_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4e00_3800 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+/// `zip2 vd.16b, vn.16b, vm.16b`: interleave high 8 byte lanes of `vn` and `vm`.
+#[inline]
+pub const fn zip2_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4e00_7800 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
 // ---------------------------------------------------------------------------
 // 5. Standalone SVL-Agnostic SME2 GEMM Micro-Kernel Emitters
 // ---------------------------------------------------------------------------
@@ -2078,6 +2152,20 @@ mod tests {
         assert_eq!(ld1w_x2_imm(0, 8, 0, -1), 0xa04f_4000);
         assert_eq!(ld1w_x4_imm(0, 8, 0, 0), 0xa040_c000);
         assert_eq!(ld1w_x4_imm(4, 8, 10, 1), 0xa041_c144);
+
+        // PL-6 Quantized NEON encoders (`fcvtl`, `fcvtl2`, `fcvtn`, `bfcvtn`, `bfcvt`, `shll`, `zip`, `movi`)
+        assert_eq!(fcvtl_4s_4h(0, 1), 0x0e21_7820);
+        assert_eq!(fcvtl2_4s_8h(0, 1), 0x4e21_7820);
+        assert_eq!(fcvtn_4h_4s(0, 1), 0x0e21_6820);
+        assert_eq!(fcvtn2_8h_4s(0, 1), 0x4e21_6820);
+        assert_eq!(bfcvtn_4h_4s(0, 1), 0x0ea1_6820);
+        assert_eq!(bfcvtn2_8h_4s(0, 1), 0x4ea1_6820);
+        assert_eq!(bfcvt_h_s(0, 1), 0x1e63_4020);
+        assert_eq!(shll_4s_4h_16(0, 1), 0x2e61_3820);
+        assert_eq!(shll2_4s_8h_16(0, 1), 0x6e61_3820);
+        assert_eq!(movi_16b_imm(0, 0x0f), 0x4f00_e5e0);
+        assert_eq!(zip1_16b(0, 1, 2), 0x4e02_3820);
+        assert_eq!(zip2_16b(0, 1, 2), 0x4e02_7820);
         assert_eq!(ld1w_x4_imm(28, 15, 28, 7), 0xa047_df9c);
         assert_eq!(st1w_x2_imm(0, 8, 0, 0), 0xa060_4000);
         assert_eq!(st1w_x2_imm(2, 8, 10, 1), 0xa061_4142);

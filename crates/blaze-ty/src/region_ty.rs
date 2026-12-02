@@ -628,6 +628,8 @@ pub fn mentions_region_in_tys(
             | TyKind::Int(_)
             | TyKind::Uint(_)
             | TyKind::Float(_)
+            | TyKind::SubByteInt(_)
+            | TyKind::SmallFloat(_)
             | TyKind::Str
             | TyKind::Never
             | TyKind::Foreign(_)

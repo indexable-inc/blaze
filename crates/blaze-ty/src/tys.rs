@@ -304,6 +304,10 @@ pub enum TyKind {
     Int(IntTy),
     Uint(UintTy),
     Float(FloatTy),
+    /// Sub-byte or arbitrary-width integer (`u1..u7`, `i1..i7`, `u9..u127`, `i9..i127`).
+    SubByteInt(crate::quant_ty::SubByteInt),
+    /// Quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` canonically uses `Float(FloatTy::F16)`).
+    SmallFloat(crate::quant_ty::SmallFloat),
     Str,
     Never,
     Adt(Def, List),
@@ -585,6 +589,23 @@ impl<'a> Tys<'a> {
         }
     }
 
+    /// Interns a sub-byte or arbitrary-width integer (`u1`, `u4`, `i4`, `u12`, `u24`, ...).
+    #[inline]
+    pub fn sub_byte_int(&mut self, sb: crate::quant_ty::SubByteInt) -> Ty {
+        self.intern_ty(ty::SUB_BYTE_INT, sb.code(), 0)
+    }
+
+    /// Interns a quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` returns the
+    /// canonical preset `Ty::float(FloatTy::F16)`).
+    #[inline]
+    pub fn small_float(&mut self, sf: crate::quant_ty::SmallFloat) -> Ty {
+        if matches!(sf, crate::quant_ty::SmallFloat::F16) {
+            Ty::float(FloatTy::F16)
+        } else {
+            self.intern_ty(ty::SMALL_FLOAT, sf.code(), 0)
+        }
+    }
+
     /// Where a list being built in the pool starts: push its elements with
     /// [`Tys::list_push`], then intern it with [`Tys::list_finish`].
     #[inline(always)]
@@ -860,6 +881,14 @@ impl<'a> Tys<'a> {
             },
             ty::FLOAT => match FloatTy::of_code(a) {
                 Some(x) => TyKind::Float(x),
+                None => TyKind::NotAType,
+            },
+            ty::SUB_BYTE_INT => match crate::quant_ty::SubByteInt::of_code(a) {
+                Some(x) => TyKind::SubByteInt(x),
+                None => TyKind::NotAType,
+            },
+            ty::SMALL_FLOAT => match crate::quant_ty::SmallFloat::of_code(a) {
+                Some(x) => TyKind::SmallFloat(x),
                 None => TyKind::NotAType,
             },
             ty::STR => TyKind::Str,
