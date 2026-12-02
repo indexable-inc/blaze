@@ -2684,6 +2684,21 @@ fn with_native<'a>(mut profile: AString<'a>, store: &str, native: Option<crate::
     Ok(profile)
 }
 
+/// Grants explicit read-only Seatbelt access to a materialized `BZBI01` warm-boot image so
+/// spawned helper binaries (`CARGO_BIN_EXE_*`) can open and read-only `mmap` the warm slab.
+#[cfg(any(target_os = "macos", test))]
+fn with_boot_image<'a>(mut profile: AString<'a>, image_path: &str) -> Result<AString<'a>, OneError> {
+    if image_path.contains(['"', '\\', '\n']) {
+        return Err(OneError::Profile {
+            why: Box::from("the warm-boot image's path holds a quote, a backslash or a line break, which a profile string cannot hold"),
+        });
+    }
+    profile.push_str("(allow file-read-data file-read-metadata (literal \"");
+    profile.push_str(image_path);
+    profile.push_str("\"))\n");
+    Ok(profile)
+}
+
 /// Allows the launcher to create the single per-row unwind marker file beside `stderr-<row>`
 /// (outside the test's `$TMPDIR`) when a harnessed test unwinds out of its entry.
 #[cfg(any(target_os = "macos", test))]
@@ -3038,6 +3053,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         let mut bin_socket_text: Option<String<&Frame>> = None;
         #[cfg(target_os = "macos")]
         let mut bin_natives: Vec<crate::engine_native::NativeSend<'_>, &Frame> = Vec::new_in(frame);
+        #[cfg(target_os = "macos")]
+        let mut bin_boot_images: Vec<&str, &Frame> = Vec::new_in(frame);
         let mut _row_stubs = None;
         if self.expose_bins
             && let Some(bins_cell) = self.bins
@@ -3058,6 +3075,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                 {
                     bin_socket_text = Some(String::from_str_in(bins_ref.socket_path(), frame));
                     bin_natives.extend_from_slice(bins_ref.bin_natives());
+                    bin_boot_images.extend_from_slice(prepared.boot_images.as_slice());
                 }
                 _row_stubs = Some(prepared.guard);
             }
@@ -3135,6 +3153,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                 unwound_full.as_ref().map(|s| s.as_str()),
                 bin_socket_text.as_ref().map(|s| s.as_str()),
                 bin_natives.as_slice(),
+                bin_boot_images.as_slice(),
                 frame,
                 alloc,
             )?;
@@ -3863,6 +3882,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(clippy::too_many_arguments, reason = "composes the macOS Seatbelt profile from all explicit test sandbox grants")]
 fn seatbelt_profile<'a>(
     temp: &str,
     store: &str,
@@ -3870,6 +3890,7 @@ fn seatbelt_profile<'a>(
     unwound: Option<&str>,
     control: Option<&str>,
     bin_natives: &[crate::engine_native::NativeSend<'_>],
+    bin_boot_images: &[&str],
     frame: &Frame,
     alloc: Alloc<'a>,
 ) -> Result<AString<'a>, OneError> {
@@ -3880,6 +3901,9 @@ fn seatbelt_profile<'a>(
     let mut profile = with_native(profile, store, native)?;
     for &bin_native in bin_natives {
         profile = with_native(profile, store, Some(bin_native))?;
+    }
+    for &image_path in bin_boot_images {
+        profile = with_boot_image(profile, image_path)?;
     }
     with_unwound(profile, unwound)
 }
@@ -5042,6 +5066,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
             crate::test_bins::BinServer::start(
                 cx,
                 fs,
+                home,
                 sock_nonce,
                 launcher.as_str(),
                 store.as_str(),
@@ -5628,6 +5653,28 @@ mod should_panic_tests {
         assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
         assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
         assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
+    }
+
+    #[test]
+    fn with_boot_image_allows_exact_readonly_literal_and_rejects_unsafe_paths() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
+        let image = "/h/.blaze/run/records/0123456789abcdef.bzbi";
+        let profile = match with_boot_image(base, image) {
+            Ok(profile) => profile,
+            Err(why) => panic!("safe boot image path refused: {why:?}"),
+        };
+        assert!(profile.as_str().ends_with(
+            "(allow file-read-data file-read-metadata (literal \"/h/.blaze/run/records/0123456789abcdef.bzbi\"))\n"
+        ));
+        for bad in ["/h/\"bad.bzbi", "/h/\\bad.bzbi", "/h/bad\n.bzbi"] {
+            let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
+            match with_boot_image(base, bad) {
+                Err(OneError::Profile { .. }) => {}
+                Err(other) => panic!("unsafe path `{bad}` refused otherwise: {other:?}"),
+                Ok(_) => panic!("unsafe path `{bad}` was granted"),
+            }
+        }
     }
 
     #[test]

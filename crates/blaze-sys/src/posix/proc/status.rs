@@ -394,6 +394,31 @@ pub enum Unlink {
     Dir,
 }
 
+/// `linkat(from_dir, from, to_dir, to, 0)`: creates a hard link `to` (under `to_dir`) referring to
+/// the same inode as `from` (under `from_dir`). On Linux by system call (`crate::linux::linkat`);
+/// on macOS through libSystem (`crate::macos::cold::linkat`).
+/// replaces libc::linkat
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn link_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::linkat(from_dir, from, to_dir, to, crate::linux::AtFlags::NONE);
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `from` and `to` are live NUL-terminated strings the call reads and does not keep.
+        said(unsafe {
+            crate::macos::cold::linkat(
+                from_dir.raw(),
+                from.as_ptr().cast(),
+                to_dir.raw(),
+                to.as_ptr().cast(),
+                0,
+            )
+        })
+        .map(drop)
+    }
+}
+
 /// `unlinkat(dir, path, what)`: the name `path` under `dir` removed. On Linux by system call
 /// (`crate::linux::unlinkat`); on macOS through libSystem. [`Errno::NoEnt`],
 /// [`Errno::NotEmpty`] for a directory with names in it.

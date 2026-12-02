@@ -126,6 +126,9 @@ pub(crate) const UNWIND_ROW_LEN: usize = 24;
 /// Cache / key domain strings (also documented in `docs/plan/design/caches.md`).
 pub(crate) const FULL_KEY_DOMAIN: &str = "blaze-cli warm boot image key 1";
 pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key 1";
+pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 1";
+pub(crate) const BIN_FRONTIER_PTR_DOMAIN: &str = "blaze-cli test bin warm boot frontier ptr 1";
+pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot frontier rec 1";
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli warm boot image ptr 1";
 pub(crate) const REC_DOMAIN: &str = "blaze-cli warm boot image rec 1";
 pub(crate) const ROOT_DOMAIN: &str = "blaze-cli warm boot image root 1";
@@ -302,6 +305,30 @@ impl ImageKey {
                 h.part(chunk);
             }
         }
+        ImageKey(h.finish())
+    }
+
+    /// Deterministic key for a `blaze test` workspace helper binary's warm-boot image (`BZBI01`),
+    /// covering every build/runtime input: format version, today's workspace/toolchain certificate,
+    /// binary `cache_id` (package, bin name, `CrateItemKey`, builder settings), entry/personality
+    /// `StartHead`, host reservation `Geometry`, target `Isa`, and optional native library digest
+    /// (Rule 21: keys-cover-every-input).
+    pub(crate) fn for_bin(
+        certificate: &Certificate,
+        cache_id: ContentId,
+        head: StartHead,
+        geometry: Geometry,
+        isa: Isa,
+        native_library: Option<[u8; 32]>,
+    ) -> ImageKey {
+        let mut h = Hasher::new(BIN_KEY_DOMAIN);
+        h.update(&VERSION.to_le_bytes());
+        h.update(certificate.bytes());
+        h.id(&cache_id);
+        hash_head(&mut h, head);
+        geometry.hash_into(&mut h);
+        hash_isa(&mut h, isa);
+        hash_native_library(&mut h, native_library);
         ImageKey(h.finish())
     }
 
@@ -2298,6 +2325,52 @@ pub(crate) fn save_cas<D: Driver>(
         lent.point(tag, &ptr, &rec).map_err(BootImageError::Cas)?;
     }
     Ok((ptr, rec))
+}
+
+/// CAS pointer key linking a specific `BZBI01` content record (`rec`) to its matching
+/// `BinBootFrontier` walk-seed record (`BZBF01`) so the two can never drift out of sync.
+pub(crate) fn bin_frontier_ptr_key(rec: CasKey) -> CasKey {
+    CasKey(ContentId::of(BIN_FRONTIER_PTR_DOMAIN, &rec.0.0))
+}
+
+/// Persists `frontier_bytes` (`BZBF01`) into CAS under `ReservedTag::Image` and points
+/// [`bin_frontier_ptr_key(rec)`] at it; returns `(frontier_ptr, frontier_rec)` for GC rooting.
+pub(crate) fn save_bin_frontier<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    rec: CasKey,
+    frontier_bytes: &[u8],
+) -> Result<(CasKey, CasKey), BootImageError> {
+    let ptr = bin_frontier_ptr_key(rec);
+    let frec = CasKey(ContentId::of(BIN_FRONTIER_REC_DOMAIN, frontier_bytes));
+    let tag = ReservedTag::Image.tag();
+    let already = match lent.pointed(tag, &ptr) {
+        Ok(Some(cur)) => cur == frec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => false,
+        Err(why) => return Err(BootImageError::Cas(why)),
+    };
+    if !already {
+        lent.put(&frec, Namespace::LOCAL, tag, frontier_bytes).map_err(BootImageError::Cas)?;
+        lent.point(tag, &ptr, &frec).map_err(BootImageError::Cas)?;
+    }
+    Ok((ptr, frec))
+}
+
+/// Loads the `BZBF01` walk-seed frontier associated with a specific `BZBI01` content record `rec`.
+pub(crate) fn load_bin_frontier<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    rec: CasKey,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, BootImageError> {
+    let ptr = bin_frontier_ptr_key(rec);
+    let tag = ReservedTag::Image.tag();
+    let frec = match lent.pointed(tag, &ptr) {
+        Ok(Some(frec)) => frec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(BootImageError::Cas(why)),
+    };
+    let Some(held) = lent.get(&frec).map_err(BootImageError::Cas)? else {
+        return Ok(None);
+    };
+    Ok(Some((ptr, frec, held.bytes)))
 }
 
 /// Ensures the materialized `.bzbi` file for `key` exists in `records_dir` (`.blaze/run/records`),
