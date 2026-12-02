@@ -46,18 +46,31 @@ const MAX_INMEM_DEP_BZIR_BYTES: usize = 64 << 20;
 /// Maximum distinct `ItemKey`s tracked in [`DepBodyIrPool`]'s single-attempt dedup set (Rule 18).
 pub(crate) const MAX_DEP_BZIR_ATTEMPTED: usize = 131_072;
 
-/// Virtual reservation for a transient `UnifiedCatalog` assembly frame.
-const UNIFIED_CATALOG_FRAME_RESERVE: usize = 1 << 20;
+/// Virtual reservation for a transient `UnifiedCatalog` assembly frame (64 MiB virtual; untouched
+/// pages cost zero RSS).
+pub(crate) const UNIFIED_CATALOG_FRAME_RESERVE: usize = 64 << 20;
 
-/// Virtual reservation for a reusable per-worker `MonoWorker` bump frame.
-const UNIFIED_MONO_FRAME_RESERVE: usize = 16 << 20;
+/// Virtual reservation for a reusable per-worker `MonoWorker` bump frame (2 GiB virtual, matching
+/// `build/lto.rs::EXPORT_LTO_WORKER_FRAME`; untouched pages cost zero RSS).
+pub(crate) const UNIFIED_MONO_FRAME_RESERVE: usize = 2 << 30;
 
-/// Virtual reservation for a reusable per-worker `prepare_built_lir_in_place` scratch frame.
-const UNIFIED_SCRATCH_FRAME_RESERVE: usize = 4 << 20;
+/// Virtual reservation for a reusable per-worker `prepare_built_lir_in_place` scratch frame
+/// (2 GiB virtual; untouched pages cost zero RSS).
+pub(crate) const UNIFIED_SCRATCH_FRAME_RESERVE: usize = 2 << 30;
 
 /// Committed-byte trim threshold for worker scratch frames reused across functions (Rule 18).
-const SCRATCH_TRIM_ABOVE: usize = 32 << 20;
-const SCRATCH_TRIM_KEEP: usize = 4 << 20;
+pub(crate) const SCRATCH_TRIM_ABOVE: usize = 32 << 20;
+pub(crate) const SCRATCH_TRIM_KEEP: usize = 4 << 20;
+
+/// Resets `frame` and trims committed backing pages above [`SCRATCH_TRIM_ABOVE`] back to
+/// [`SCRATCH_TRIM_KEEP`] so transient peak allocations never linger across jobs (Rule 18).
+#[inline]
+pub(crate) fn reset_and_trim_scratch(frame: &mut Frame) {
+    frame.reset();
+    if frame.committed() > SCRATCH_TRIM_ABOVE {
+        frame.trim(SCRATCH_TRIM_KEEP);
+    }
+}
 
 /// Why `unified.rs` intentionally ignores a non-fatal fast-path probe error.
 #[derive(Clone, Copy)]
@@ -195,16 +208,10 @@ impl UnifiedScratch {
     #[inline]
     pub(crate) fn reset_and_trim(&mut self) {
         if let Some(f) = self.fn_frame.as_mut() {
-            f.reset();
-            if f.committed() > SCRATCH_TRIM_ABOVE {
-                f.trim(SCRATCH_TRIM_KEEP);
-            }
+            reset_and_trim_scratch(f);
         }
         if let Some(f) = self.scratch_frame.as_mut() {
-            f.reset();
-            if f.committed() > SCRATCH_TRIM_ABOVE {
-                f.trim(SCRATCH_TRIM_KEEP);
-            }
+            reset_and_trim_scratch(f);
         }
     }
 }
@@ -327,8 +334,10 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
 
     match emit_mode {
         EmitMode::Full => {
-            if try_lower_unified_code_entry(&catalog, builder, fn_frame, tabled, name, entry, stats)
-            {
+            let made =
+                try_lower_unified_code_entry(&catalog, builder, fn_frame, tabled, name, entry, stats);
+            reset_and_trim_scratch(fn_frame);
+            if made {
                 UnifiedMakeOutcome::Made { captured_lir: None }
             } else {
                 UnifiedMakeOutcome::Fallback
@@ -339,7 +348,7 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
                 stats.record_fallback();
                 return UnifiedMakeOutcome::Fallback;
             };
-            let Some(mut built) = try_lower_unified_built_lir(
+            let built = try_lower_unified_built_lir(
                 &catalog,
                 builder.settings,
                 fn_frame,
@@ -347,7 +356,9 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
                 name,
                 shared,
                 stats,
-            ) else {
+            );
+            reset_and_trim_scratch(fn_frame);
+            let Some(mut built) = built else {
                 return UnifiedMakeOutcome::Fallback;
             };
             let sf = match scratch.scratch_frame.as_mut() {
@@ -361,8 +372,12 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
                 },
             };
             sf.reset();
-            let sc_erased = Erased::new(&*sf);
-            if prepare_built_lir_in_place(&mut built, machine, sc_erased.handle()).is_err() {
+            let prep_res = {
+                let sc_erased = Erased::new(&*sf);
+                prepare_built_lir_in_place(&mut built, machine, sc_erased.handle())
+            };
+            reset_and_trim_scratch(sf);
+            if prep_res.is_err() {
                 stats.record_fallback();
                 return UnifiedMakeOutcome::Fallback;
             }
@@ -840,10 +855,7 @@ where
             Err(_) => false,
         }
     };
-    scratch_frame.reset();
-    if scratch_frame.committed() > SCRATCH_TRIM_ABOVE {
-        scratch_frame.trim(SCRATCH_TRIM_KEEP);
-    }
+    reset_and_trim_scratch(scratch_frame);
     ok
 }
 
@@ -918,14 +930,12 @@ pub(crate) fn compile_blzlir_to_sota_in<'t>(
     worker_frame.reset();
     let result = {
         let erased = Erased::new(&*worker_frame);
-        let (record_id, code) = emit_sota_code_record_in(blzlir_bytes, machine, erased.handle())?;
-        let persisted: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
-        Some((record_id, persisted))
+        emit_sota_code_record_in(blzlir_bytes, machine, erased.handle()).map(|(record_id, code)| {
+            let persisted: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
+            (record_id, persisted)
+        })
     };
-    worker_frame.reset();
-    if worker_frame.committed() > SCRATCH_TRIM_ABOVE {
-        worker_frame.trim(SCRATCH_TRIM_KEEP);
-    }
+    reset_and_trim_scratch(worker_frame);
     result
 }
 
@@ -940,15 +950,13 @@ pub(crate) fn compile_blzlir_to_sota_shared(
     worker_frame.reset();
     let result = {
         let erased = Erased::new(&*worker_frame);
-        let (record_id, code) = emit_sota_code_record_in(blzlir_bytes, machine, erased.handle())?;
-        let mut owned = Vec::with_capacity_in(code.len(), shared);
-        owned.extend_from_slice(code.as_slice());
-        Some((record_id, owned))
+        emit_sota_code_record_in(blzlir_bytes, machine, erased.handle()).map(|(record_id, code)| {
+            let mut owned = Vec::with_capacity_in(code.len(), shared);
+            owned.extend_from_slice(code.as_slice());
+            (record_id, owned)
+        })
     };
-    worker_frame.reset();
-    if worker_frame.committed() > SCRATCH_TRIM_ABOVE {
-        worker_frame.trim(SCRATCH_TRIM_KEEP);
-    }
+    reset_and_trim_scratch(worker_frame);
     result
 }
 
