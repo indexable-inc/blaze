@@ -24,7 +24,7 @@ use core::alloc::Allocator;
 use core::cell::RefCell;
 
 use blaze_code::datum::DatumView;
-use blaze_code::record::{Space, Symbol as CodeSymbol};
+use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol};
 use blaze_engine::SVec;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{
@@ -320,6 +320,21 @@ pub(crate) struct ChildSent<'a> {
     pub warm_cursor: usize,
 }
 
+/// Why test_suite_cache.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A static entry in an already-validated `ImageView` cannot fail decoding.
+    BootImageStaticEntry,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::BootImageStaticEntry => "boot-image-static-entry: ImageView::read already verified every static entry row",
+        }
+    }
+}
+
 impl<'a> ChildSent<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> ChildSent<'a> {
         ChildSent {
@@ -327,6 +342,26 @@ impl<'a> ChildSent<'a> {
             sent_records: Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
             warm_cursor: 0,
         }
+    }
+
+    /// Marks every static and bound function record already mapped via a `BZBI01` warm-boot slab
+    /// as present on this child so later cold misses never re-send already-mapped datums or bytes.
+    pub(crate) fn mark_boot_image(&mut self, view: &crate::boot_image::ImageView<'_>, warm_cursor: usize) {
+        for i in 0..view.static_count() {
+            match view.static_entry(i) {
+                Ok(st) => {
+                    self.told.insert(st.symbol);
+                }
+                Err(why) => bstd::error::ignored(why, Ignore::BootImageStaticEntry),
+            }
+        }
+        for i in 0..view.slot_count() {
+            let slot = view.slot(i);
+            if slot.code_off != crate::boot_image::NONE_U32 {
+                self.sent_records.insert(slot.record_id);
+            }
+        }
+        self.warm_cursor = warm_cursor;
     }
 }
 
@@ -1431,6 +1466,331 @@ impl<'h> SuiteCache<'h> {
         let (file, line, column) = self.maker.as_ref()?.site_shown(item, site)?;
         Some(SiteShown { file: file.into(), line, column })
     }
+
+    /// Builds a deterministic, content-addressed `BZBI01` warm-boot slab (`out_image`) and its
+    /// matching `BZBF01` stubbed-slot walk frontier (`out_frontier`) directly from the warm
+    /// functions and datums already cached in `self` (zero extra CAS reads).
+    ///
+    /// Returns the number of bound warm functions embedded in the slab (`0` when no complete warm
+    /// function group is ready yet).
+    pub(crate) fn build_warm_boot_image(
+        &self,
+        head: StartHead,
+        geom: crate::boot_image::Geometry,
+        scratch: Alloc<'_>,
+        out_image: &mut AVec<'_, u8>,
+        out_frontier: &mut AVec<'_, u8>,
+    ) -> Result<usize, crate::boot_image::BootImageError> {
+        use crate::boot_image::{DatumInput, GroupInput, ImageView, NONE_U32, build_image};
+
+        if self.warm_order.is_empty() {
+            return Ok(0);
+        }
+        let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol().0;
+        let entry_sym = head.line.symbol.0;
+
+        // Canonical deterministic ordering (Rule 25): entry symbol first (if warm), then every
+        // other warm symbol sorted ascending and deduplicated.
+        let mut syms: AVec<'_, [u8; 32]> = Vec::with_capacity_in(self.warm_order.len(), scratch);
+        for &sym in self.warm_order.iter() {
+            if self.pubs.contains_key(&sym.0) {
+                syms.push(sym.0);
+            }
+        }
+        syms.sort_unstable();
+        syms.dedup();
+        if let Some(pos) = syms.iter().position(|&s| s == entry_sym)
+            && pos != 0
+        {
+            syms.swap(0, pos);
+            syms[1..].sort_unstable();
+        }
+
+        let mut flat_datums: AVec<'_, DatumInput<'_>> = Vec::new_in(scratch);
+        let mut group_meta: AVec<'_, ([u8; 32], usize, usize, bool)> = Vec::with_capacity_in(syms.len(), scratch);
+        let mut queue: AVec<'_, [u8; 32]> = Vec::new_in(scratch);
+        let mut seen_statics: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> =
+            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: scratch, capacity: None });
+
+        for &sym in syms.iter() {
+            let Some(entry) = self.pubs.get(&sym) else {
+                continue;
+            };
+            if entry.lands && head.personality.is_none() {
+                continue;
+            }
+            let code_view = CodeView::read(entry.bytes.as_slice())
+                .map_err(|why| crate::boot_image::BootImageError::DecodeCode { symbol: sym, why })?;
+
+            let mut names_tls_desc = false;
+            queue.clear();
+            seen_statics.clear();
+            for &s in entry.named.iter() {
+                if s.0 == tls_desc_sym {
+                    names_tls_desc = true;
+                } else {
+                    queue.push(s.0);
+                }
+            }
+            for t in 0..code_view.targets() {
+                let target = code_view.target(t);
+                match target.space {
+                    Space::Tls => {
+                        names_tls_desc = true;
+                        queue.push(target.symbol.0);
+                    }
+                    Space::Static | Space::Vtable => {
+                        if target.symbol.0 == tls_desc_sym {
+                            names_tls_desc = true;
+                        } else {
+                            queue.push(target.symbol.0);
+                        }
+                    }
+                    Space::Func | Space::Outside | Space::WeakOutside => {}
+                }
+            }
+
+            let datum_from = flat_datums.len();
+            let mut complete = true;
+            let mut q_idx = 0usize;
+            while let Some(&static_sym) = queue.get(q_idx) {
+                q_idx += 1;
+                if static_sym == tls_desc_sym {
+                    names_tls_desc = true;
+                    continue;
+                }
+                if !seen_statics.insert(static_sym) {
+                    continue;
+                }
+                let Some(datum) = self.datums.get(&static_sym) else {
+                    complete = false;
+                    break;
+                };
+                let dview = DatumView::read(datum.bytes.as_slice())
+                    .map_err(|why| crate::boot_image::BootImageError::DecodeDatum { symbol: static_sym, why })?;
+                flat_datums.push(DatumInput { symbol: static_sym, bytes: datum.bytes.as_slice() });
+                for &s in datum.named.iter() {
+                    if s.0 == tls_desc_sym {
+                        names_tls_desc = true;
+                    } else {
+                        queue.push(s.0);
+                    }
+                }
+                for t in 0..dview.targets() {
+                    let target = dview.target(t);
+                    if matches!(target.space, Space::Static | Space::Vtable) {
+                        if target.symbol.0 == tls_desc_sym {
+                            names_tls_desc = true;
+                        } else {
+                            queue.push(target.symbol.0);
+                        }
+                    }
+                }
+            }
+            if !complete {
+                flat_datums.truncate(datum_from);
+                continue;
+            }
+            group_meta.push((sym, datum_from, flat_datums.len(), names_tls_desc));
+        }
+
+        if group_meta.is_empty() {
+            return Ok(0);
+        }
+
+        let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(group_meta.len(), scratch);
+        for &(sym, from, to, names_tls_desc) in group_meta.iter() {
+            let Some(entry) = self.pubs.get(&sym) else {
+                continue;
+            };
+            let datums = flat_datums.get(from..to).unwrap_or(&[]);
+            inputs.push(GroupInput {
+                symbol: sym,
+                record_id: entry.record.0,
+                code_bytes: entry.bytes.as_slice(),
+                values: entry.values.as_slice(),
+                datums,
+                names_tls_desc,
+                slot_flags: 0,
+            });
+        }
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+
+        let start = out_image.len();
+        build_image(head, inputs.as_slice(), geom, false, scratch, out_image)?;
+        let built_slice = out_image.get(start..).unwrap_or(&[]);
+        let view = ImageView::read(built_slice)?;
+        encode_boot_frontier(&self.walk, &view, scratch, out_frontier);
+        let _ = NONE_U32;
+        Ok(inputs.len())
+    }
+
+    /// Seeds `self.walk` with the stubbed-slot `(tabled, name, declarer)` chains persisted in a
+    /// `BZBF01` frontier record so cold misses from a CAS-loaded `BZBI01` slab resolve cleanly
+    /// including body-local closures (`local_enclosers_of`).
+    ///
+    /// Returns `Ok(true)` when valid and seeded, or `Ok(false)` when the frontier bytes fail
+    /// magic/digest/structural checks (caller treats as a cache miss).
+    pub(crate) fn seed_boot_frontier(
+        &mut self,
+        frontier_bytes: &[u8],
+        scratch: Alloc<'_>,
+    ) -> Result<bool, ParentError> {
+        let Some(rows) = decode_boot_frontier(frontier_bytes, scratch) else {
+            return Ok(false);
+        };
+        let mut walk_rows: AVec<'_, usize> = Vec::with_capacity_in(rows.len(), scratch);
+        for row in rows.iter() {
+            let walk_row = match row.declarer {
+                None => self
+                    .walk
+                    .root::<LadderRunError>((row.tabled, row.name), MOST_WALKED)
+                    .map_err(|why| ParentError::Walk { symbol: [0; 32], why })?,
+                Some(parent_idx) => {
+                    let Some(&parent_walk_row) = walk_rows.get(parent_idx) else {
+                        return Ok(false);
+                    };
+                    self.walk
+                        .root_from::<LadderRunError>(parent_walk_row, (row.tabled, row.name), MOST_WALKED)
+                        .map_err(|why| ParentError::Walk { symbol: [0; 32], why })?
+                }
+            };
+            walk_rows.push(walk_row);
+        }
+        Ok(true)
+    }
+}
+
+/// Magic header for the `BZBF01` stubbed-slot walk frontier paired with a `BZBI01` image.
+const BOOT_FRONTIER_MAGIC: [u8; 8] = *b"BZBF01\0\0";
+const BOOT_FRONTIER_HEADER_LEN: usize = 44;
+const BOOT_FRONTIER_MAX_NAME: usize = 64 * 1024;
+const BOOT_FRONTIER_MAX_CHAIN: usize = 64;
+
+struct FrontierRow<'a> {
+    tabled: ItemKey,
+    declarer: Option<usize>,
+    name: &'a [u8],
+}
+
+fn encode_boot_frontier(
+    walk: &Walk<'_>,
+    view: &crate::boot_image::ImageView<'_>,
+    scratch: Alloc<'_>,
+    out: &mut AVec<'_, u8>,
+) {
+    let mut row_to_idx: Map<usize, u32, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: None });
+    let mut ordered: AVec<'_, (usize, Option<u32>)> = Vec::new_in(scratch);
+    let mut chain: AVec<'_, usize> = Vec::new_in(scratch);
+
+    for i in 0..view.slot_count() {
+        let slot = view.slot(i);
+        if slot.code_off != crate::boot_image::NONE_U32 {
+            continue;
+        }
+        let Some(walk_row) = walk.row_of(&CodeSymbol(slot.symbol)) else {
+            continue;
+        };
+        if row_to_idx.contains_key(&walk_row) {
+            continue;
+        }
+        chain.clear();
+        let mut cur = Some(walk_row);
+        for _ in 0..BOOT_FRONTIER_MAX_CHAIN {
+            let Some(r) = cur else { break };
+            if row_to_idx.contains_key(&r) {
+                break;
+            }
+            chain.push(r);
+            cur = walk.declarer(r);
+        }
+        for &r in chain.iter().rev() {
+            if row_to_idx.contains_key(&r) {
+                continue;
+            }
+            let parent_idx = walk.declarer(r).and_then(|p| row_to_idx.get(&p).copied());
+            let Ok(idx) = u32::try_from(ordered.len()) else {
+                break;
+            };
+            row_to_idx.insert(r, idx);
+            ordered.push((r, parent_idx));
+        }
+    }
+
+    let start = out.len();
+    out.extend_from_slice(&BOOT_FRONTIER_MAGIC);
+    let count_u32 = u32::try_from(ordered.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count_u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 32]); // digest placeholder
+
+    for &(walk_row, parent_idx) in ordered.iter() {
+        let tabled = walk.tabled(walk_row).0;
+        let name = walk.name(walk_row);
+        let decl = parent_idx.unwrap_or(u32::MAX);
+        let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&tabled.to_le_bytes());
+        out.extend_from_slice(&decl.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(name);
+    }
+
+    let payload = out.get(start + BOOT_FRONTIER_HEADER_LEN..).unwrap_or(&[]);
+    let digest = blaze_blake3::hash(payload);
+    if let Some(dst) = out.get_mut(start + 12..start + 44) {
+        dst.copy_from_slice(&digest);
+    }
+}
+
+fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8], scratch: Alloc<'a>) -> Option<AVec<'a, FrontierRow<'b>>> {
+    if bytes.len() < BOOT_FRONTIER_HEADER_LEN || bytes.get(0..8) != Some(BOOT_FRONTIER_MAGIC.as_slice()) {
+        return None;
+    }
+    let count_raw = bytes.get(8..12)?;
+    let count = usize::try_from(u32::from_le_bytes([count_raw[0], count_raw[1], count_raw[2], count_raw[3]])).ok()?;
+    if count > MOST_WALKED {
+        return None;
+    }
+    let stored_digest = bytes.get(12..44)?;
+    let payload = bytes.get(BOOT_FRONTIER_HEADER_LEN..)?;
+    let computed = blaze_blake3::hash(payload);
+    if stored_digest != computed.as_slice() {
+        return None;
+    }
+
+    let mut rows = Vec::with_capacity_in(count, scratch);
+    let mut at = BOOT_FRONTIER_HEADER_LEN;
+    for row_idx in 0..count {
+        let tabled_bytes: [u8; 16] = bytes.get(at..at + 16)?.try_into().ok()?;
+        let decl_bytes: [u8; 4] = bytes.get(at + 16..at + 20)?.try_into().ok()?;
+        let len_bytes: [u8; 4] = bytes.get(at + 20..at + 24)?.try_into().ok()?;
+        at += 24;
+        let tabled = ItemKey(u128::from_le_bytes(tabled_bytes));
+        let decl_raw = u32::from_le_bytes(decl_bytes);
+        let declarer = if decl_raw == u32::MAX {
+            None
+        } else {
+            let parent = usize::try_from(decl_raw).ok()?;
+            if parent >= row_idx {
+                return None;
+            }
+            Some(parent)
+        };
+        let name_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+        if name_len > BOOT_FRONTIER_MAX_NAME {
+            return None;
+        }
+        let end = at.checked_add(name_len)?;
+        let name = bytes.get(at..end)?;
+        at = end;
+        rows.push(FrontierRow { tabled, declarer, name });
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    Some(rows)
 }
 
 impl Places for SuiteCache<'_> {

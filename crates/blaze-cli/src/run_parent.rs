@@ -6222,7 +6222,7 @@ impl<'a> Needs<'a> {
         Ok(())
     }
 
-    fn load_boot_image_head(&mut self, view: &crate::boot_image::ImageView<'_>) -> Result<(), ParentError> {
+    pub(crate) fn load_boot_image_head(&mut self, view: &crate::boot_image::ImageView<'_>) -> Result<(), ParentError> {
         let slot_count = view.slot_count();
         for i in 0..slot_count {
             let entry = view.slot(i);

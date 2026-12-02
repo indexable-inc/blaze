@@ -91,8 +91,10 @@ enum Sidecar {
         program: ProgramId,
     },
     /// `mode=run` stub sidecar (e.g. `blaze test` `CARGO_BIN_EXE_*` launcher stubs): connects to
-    /// `socket`, writes the 12-byte little-endian `[bin, owner_suite, owner_row]` handshake, then
-    /// speaks the `run_mode` wire protocol (`blaze_launch::wire::run`) directly over that stream.
+    /// `socket`, writes the 16-byte little-endian `[bin, owner_suite, owner_row, image_gen]`
+    /// handshake, optionally maps a content-addressed `BZBI01` warm-boot image via
+    /// `BLAZE_LAUNCH_IMAGE`, then speaks the `run_mode` wire protocol (`blaze_launch::wire::run`)
+    /// directly over that stream.
     Run {
         socket: PathBuf,
         bin: u32,
@@ -100,6 +102,8 @@ enum Sidecar {
         store: PathBuf,
         entry: OsString,
         native: Option<OsString>,
+        image: Option<PathBuf>,
+        image_gen: u32,
     },
     /// `mode=jit-exec` self-describing executable produced by default `blaze build`: re-execs
     /// `blaze jit-exec --exe <self> --arg0 <argv[0]> --manifest <hex> -- <user args...>`, which
@@ -160,8 +164,56 @@ fn has_patched_stub_slot() -> bool {
     slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice()) && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
 }
 
+fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
+    let (s, r) = raw.split_once(':').ok_or_else(|| {
+        format!("the sidecar {label} names owner `{raw}`, expected `<suite>:<row>`")
+    })?;
+    let suite = s.parse::<u32>().map_err(|_| {
+        format!("the sidecar {label} names owner suite `{s}`, which is no u32")
+    })?;
+    let row = r.parse::<u32>().map_err(|_| {
+        format!("the sidecar {label} names owner row `{r}`, which is no u32")
+    })?;
+    Ok((suite, row))
+}
+
+fn sidecar_path_for(exe: &Path) -> PathBuf {
+    let mut path = exe.as_os_str().to_owned();
+    path.push(".blaze-program");
+    PathBuf::from(path)
+}
+
+/// Reads an optional adjacent `<exe>.blaze-program` per-row overlay sidecar for a shared
+/// `EMBEDDED_STUB_SLOT` `mode=run` stub. Returns `Ok(None)` strictly on `NotFound` (e.g. when a
+/// test copied `CARGO_BIN_EXE_<name>` without the sidecar); any other I/O error fails loudly.
+fn read_optional_row_sidecar(exe: &Path) -> Result<Option<(String, String)>, String> {
+    let direct = sidecar_path_for(exe);
+    match std::fs::read_to_string(&direct) {
+        Ok(text) => return Ok(Some((direct.display().to_string(), text))),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+        Err(why) => {
+            return Err(format!("the row sidecar {} does not read: {why}", direct.display()));
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(exe)
+        && canon != exe
+    {
+        let resolved = sidecar_path_for(&canon);
+        match std::fs::read_to_string(&resolved) {
+            Ok(text) => return Ok(Some((resolved.display().to_string(), text))),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+            Err(why) => {
+                return Err(format!("the row sidecar {} does not read: {why}", resolved.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Reads the stub's embedded configuration slot when patched by `blaze test`, otherwise reads the
-/// adjacent `<exe>.blaze-program` sidecar (`name=value` per line).
+/// adjacent `<exe>.blaze-program` sidecar (`name=value` per line). For `mode=run` stubs using a
+/// shared signed launcher binary, an adjacent `<exe>.blaze-program` supplies per-row `owner=` and
+/// optional `image_hex=`/`image_gen=` fields without copying or re-signing the launcher per row.
 fn sidecar(exe: &Path) -> Result<Sidecar, String> {
     // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
     // even under LTO.
@@ -169,7 +221,7 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
     // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
     // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
     let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
-    let (label, owned_text);
+    let (label, owned_text, from_embedded);
     let text: &str = if slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice())
         && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
     {
@@ -187,12 +239,11 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             return Err(format!("{} has an unreadable embedded stub payload", exe.display()));
         };
         label = exe.display().to_string();
+        from_embedded = true;
         core::str::from_utf8(payload)
             .map_err(|why| format!("{} has non-UTF-8 embedded stub config: {why}", exe.display()))?
     } else {
-        let mut path = exe.as_os_str().to_owned();
-        path.push(".blaze-program");
-        let path = PathBuf::from(path);
+        let path = sidecar_path_for(exe);
         owned_text = std::fs::read_to_string(&path).map_err(|why| {
             format!(
                 "{} is a clone of blaze's launcher and its sidecar {} does not read: {why}. Run it with \
@@ -202,6 +253,7 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             )
         })?;
         label = path.display().to_string();
+        from_embedded = false;
         &owned_text
     };
 
@@ -222,20 +274,9 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         let bin = bin_raw.parse::<u32>().map_err(|_| {
             format!("the sidecar {label} names bin `{bin_raw}`, which is no u32")
         })?;
-        let owner = match line("owner") {
+        let mut owner = match line("owner") {
             None => (u32::MAX, u32::MAX),
-            Some(raw) => {
-                let (s, r) = raw.split_once(':').ok_or_else(|| {
-                    format!("the sidecar {label} names owner `{raw}`, expected `<suite>:<row>`")
-                })?;
-                let suite = s.parse::<u32>().map_err(|_| {
-                    format!("the sidecar {label} names owner suite `{s}`, which is no u32")
-                })?;
-                let row = r.parse::<u32>().map_err(|_| {
-                    format!("the sidecar {label} names owner row `{r}`, which is no u32")
-                })?;
-                (suite, row)
-            }
+            Some(raw) => parse_owner_field(&label, raw)?,
         };
         let store = match line("store_hex") {
             Some(hex) => hex_path(hex).ok_or_else(|| {
@@ -245,7 +286,42 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         };
         let entry = OsString::from(field("entry")?);
         let native = line("native").map(OsString::from);
-        return Ok(Sidecar::Run { socket, bin, owner, store, entry, native });
+        let mut image = match line("image_hex") {
+            Some(hex) => Some(hex_path(hex).ok_or_else(|| {
+                format!("the sidecar {label} has malformed `image_hex`")
+            })?),
+            None => None,
+        };
+        let mut image_gen = match line("image_gen") {
+            Some(raw) => raw.parse::<u32>().map_err(|_| {
+                format!("the sidecar {label} names image_gen `{raw}`, which is no u32")
+            })?,
+            None => 0,
+        };
+        if from_embedded
+            && let Some((row_label, row_text)) = read_optional_row_sidecar(exe)?
+        {
+            let row_line = |name: &str| row_text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
+            if let Some(raw) = row_line("owner") {
+                owner = parse_owner_field(&row_label, raw)?;
+            }
+            if let Some(hex) = row_line("image_hex") {
+                image = Some(hex_path(hex).ok_or_else(|| {
+                    format!("the row sidecar {row_label} has malformed `image_hex`")
+                })?);
+            }
+            if let Some(raw) = row_line("image_gen") {
+                image_gen = raw.parse::<u32>().map_err(|_| {
+                    format!("the row sidecar {row_label} names image_gen `{raw}`, which is no u32")
+                })?;
+            }
+        }
+        if image.is_some() != (image_gen > 0) {
+            return Err(format!(
+                "the sidecar {label} has mismatched `image_hex` / `image_gen` ({image_gen})"
+            ));
+        }
+        return Ok(Sidecar::Run { socket, bin, owner, store, entry, native, image, image_gen });
     }
     let hex = field("program")?;
     let Ok(id) = blaze_hex::decode_array::<32>(hex.as_bytes()) else {
@@ -1021,7 +1097,7 @@ pub(crate) fn main() {
         Sidecar::JitExec { blaze, raw_manifest } => {
             exec_jit_built(&blaze, &exe, &raw_manifest);
         }
-        Sidecar::Run { socket, bin, owner: (owner_suite, owner_row), store, entry, native } => {
+        Sidecar::Run { socket, bin, owner: (owner_suite, owner_row), store, entry, native, image, image_gen } => {
             use blaze_launch_rt::run_mode::{self, Dlsym, End, EntryForm, Folder, Handed, LauncherOwn, STOPPED, Start};
 
             let start = match Start::parse(entry.as_encoded_bytes()) {
@@ -1056,12 +1132,21 @@ pub(crate) fn main() {
             let [b0, b1, b2, b3] = bin.to_le_bytes();
             let [s0, s1, s2, s3] = owner_suite.to_le_bytes();
             let [r0, r1, r2, r3] = owner_row.to_le_bytes();
-            let hello = [b0, b1, b2, b3, s0, s1, s2, s3, r0, r1, r2, r3];
+            let [g0, g1, g2, g3] = image_gen.to_le_bytes();
+            let hello = [b0, b1, b2, b3, s0, s1, s2, s3, r0, r1, r2, r3, g0, g1, g2, g3];
             if let Err(why) = stream.write_all(&hello) {
                 stop(
                     CANNOT_RUN,
                     &format!("{} could not identify bin {bin} to {}: {why}", exe.display(), socket.display()),
                 );
+            }
+            // SAFETY: single-threaded before `run_mode::run` spawns the control thread or runs
+            // guest code; `run_mode::run` reads and immediately `unsetenv`s `BLAZE_LAUNCH_IMAGE`.
+            unsafe {
+                match image {
+                    Some(ref image_path) => env::set_var("BLAZE_LAUNCH_IMAGE", image_path),
+                    None => env::remove_var("BLAZE_LAUNCH_IMAGE"),
+                }
             }
             let fd: OwnedFd = stream.into();
             let store_bytes = store.into_os_string().into_vec();
