@@ -629,4 +629,10 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::string_dispatch", Warn, "detects a `match` with 5 or more string-literal arms outside parser functions and `#![blaze::spelling_table]` files, where an enum using `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs")
         .externally_loaded(),
+    l("blaze::parallel_same_key_maps", Warn, "detects a non-test struct or function holding/taking 3 or more map/set fields/parameters sharing the same normalized key type, where 1 `UnmanagedMap<'id, K, u32>` index + 1 `UnmanagedSoa<'id, Cols>` (and `bstd::packed_flags!` for boolean sets) belongs")
+        .externally_loaded(),
+    l("blaze::parallel_buckets", Warn, "detects a non-test struct holding 3 or more vector fields sharing the same normalized element type, where 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or `bstd::arena::FrameBuckets<'a, T, K>` (or `UnmanagedSoa` when equal-length) belongs")
+        .externally_loaded(),
+    l("blaze::no_expect_too_many_args", Warn, "detects `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` / `#[expect(too_many_arguments)]` in non-test code, where parameters should be grouped into a typed context, `#[blaze::args]` options struct, or SoA struct")
+        .externally_loaded(),
 ];
