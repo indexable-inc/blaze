@@ -266,6 +266,9 @@ pub enum CliError {
     Leaves(WireError),
     /// A file the outline cannot read: not UTF-8, or past 4 GiB.
     Text { what: &'static str },
+    /// The fetch state machine failed to settle `unit` after `steps` consecutive steps without
+    /// any unit settling (rule 18).
+    FetchStalled { unit: blaze_own::String<blaze_own::SharedAlloc<'static>>, steps: u64 },
     /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
     /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
     FactShim { kind: std::io::ErrorKind },
@@ -430,6 +433,10 @@ impl fmt::Display for CliError {
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of {}), of this build's form, is malformed: {error}", blaze_paths::checkout::AT),
             CliError::Text { what } => write!(f, "{what}"),
+            CliError::FetchStalled { unit, steps } => write!(
+                f,
+                "the fetch machine did not settle {unit} within {steps} steps without progress (rule 18)"
+            ),
             CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
@@ -1857,6 +1864,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::MacroFiles(_)
         | CliError::Leaves(_)
         | CliError::Text { .. }
+        | CliError::FetchStalled { .. }
         | CliError::FactShim { .. }
         | CliError::Sdk(_)
         | CliError::RemoteCheckout(_)

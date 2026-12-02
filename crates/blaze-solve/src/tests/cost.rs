@@ -739,3 +739,82 @@ fn cost_shared_wide_subtree_is_solved_once() {
     // The same answers and read sets with a fresh solver per goal and with every shortcut off.
     same_reads("wide", &text);
 }
+
+/// Regression for #2964 (pure cyclic blanket/env graph without `Sized`): `N` non-rigid alias
+/// clauses `<V as Conv<Ki>>::Err: Mark` in `env` with a blanket `impl<T, U: Mark> Conv<U> for T {
+/// type Err = U }`. Probing `Target: Mark` or `Missing: Mark` enters cycles through every `Ki:
+/// Mark`. Before `rebase_provisional`, popping any intermediate cycle head wiped all provisional
+/// entries under it, causing O(N!) permutations and `SolveError::Steps` (`4,194,304`). With
+/// rebasing, the cyclic SCC settles cleanly in well under 10,000 steps.
+#[test]
+fn cost_cyclic_user_trait_env_rebases_provisional() {
+    let mut s = String::new();
+    s.push_str("trait Mark\n");
+    s.push_str("trait Conv<T> { type Err; }\n");
+    s.push_str("impl<T, U: Mark> Conv<U> for T { type Err = U; }\n");
+    s.push_str("struct Target\nimpl Mark for Target\nstruct Missing\n");
+    const N: usize = 8;
+    for i in 0..N {
+        s.push_str(&format!("struct K{i}\nimpl Mark for K{i}\n"));
+    }
+    s.push_str("case cyclic_env = fixture (cost.rs)\nparams V\n");
+    for i in 0..N {
+        s.push_str(&format!("env <V as Conv<K{i}>>::Err: Mark\n"));
+    }
+    s.push_str("goal Target: Mark => yes\n");
+    s.push_str("goal Missing: Mark => no\n");
+
+    let r = match run(&s) {
+        Ok(r) => r,
+        Err(e) => panic!("cyclic_env: {e}"),
+    };
+    let steps = r.stats.frames + r.stats.candidates + r.stats.reruns;
+    let line = show("cyclic_env", &r);
+    assert_eq!(r.answers, [Answer::Yes, Answer::No], "cyclic_env: Target holds, Missing does not\n{line}");
+    assert!(steps < 10_000, "cyclic_env: expected < 10,000 steps, got {steps}\n{line}");
+    same_reads("cyclic_env", &s);
+}
+
+/// Regression for #2964 (`memchr-n` + `fearless_simd::Neon` `SimdInt`/`SimdIntElement` with 12
+/// `TryFrom<INT, Error: Copy>` bounds): proving `Sized` / `Copy` on rigid SIMD alias types and
+/// `isize` under a `ParamEnv` containing elaborated `<Element as Conv<INT>>::Err: Copy + Sized`
+/// clauses for all 12 integer types must settle in well under 10,000 steps instead of exhausting
+/// `MAX_STEPS` (`4,194,304`).
+#[test]
+fn cost_simd_blanket_env_chain_settles_bounded() {
+    let ints = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+    let mut s = String::new();
+    for ty in ints {
+        s.push_str(&format!("impl Copy for {ty}\n"));
+    }
+    s.push_str("trait Conv<T> { type Err; }\n");
+    s.push_str("impl<T, U: Copy> Conv<U> for T { type Err = U; }\n");
+    s.push_str("trait SimdElem: Copy { type Mask: SimdElem; }\n");
+    s.push_str("impl SimdElem for u8 { type Mask = i8; }\n");
+    s.push_str("impl SimdElem for i8 { type Mask = i8; }\n");
+    s.push_str("trait SimdMask: Copy { type Element: SimdElem; }\n");
+    s.push_str("trait SimdBase { type Element: SimdElem; type Mask: SimdMask + Copy; }\n");
+    s.push_str("case simd_env = fixture (cost.rs)\nparams V\n");
+    s.push_str("env V: SimdBase\n");
+    s.push_str("env <V as SimdBase>::Element == u8\n");
+    for ty in ints {
+        s.push_str(&format!("env <<V as SimdBase>::Element as Conv<{ty}>>::Err: Copy\n"));
+        s.push_str(&format!("env <<V as SimdBase>::Element as Conv<{ty}>>::Err: Sized\n"));
+        s.push_str(&format!("env <<<V as SimdBase>::Mask as SimdMask>::Element as Conv<{ty}>>::Err: Copy\n"));
+        s.push_str(&format!("env <<<V as SimdBase>::Mask as SimdMask>::Element as Conv<{ty}>>::Err: Sized\n"));
+    }
+    s.push_str("goal <V as SimdBase>::Mask: Sized => yes\n");
+    s.push_str("goal <V as SimdBase>::Mask: Copy => yes\n");
+    s.push_str("goal isize: Sized => yes\n");
+    s.push_str("goal isize: Copy => yes\n");
+
+    let r = match run(&s) {
+        Ok(r) => r,
+        Err(e) => panic!("simd_env: {e}"),
+    };
+    let steps = r.stats.frames + r.stats.candidates + r.stats.reruns;
+    let line = show("simd_env", &r);
+    assert_eq!(r.answers, [Answer::Yes, Answer::Yes, Answer::Yes, Answer::Yes], "simd_env answers\n{line}");
+    assert!(steps < 10_000, "simd_env: expected < 10,000 steps, got {steps}\n{line}");
+    same_reads("simd_env", &s);
+}

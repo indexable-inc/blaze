@@ -174,6 +174,7 @@ struct Frame {
     used: u8,
     provisional: Option<Ans>,
     iterations: u32,
+    scc_changed: bool,
     overflow: bool,
     big: bool,
     reads_lo: u32,
@@ -1355,6 +1356,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 self.added.clear();
                 self.deferred.clear();
                 self.inputs.clear_provisional();
+                self.inputs.clear_seeds();
                 Err(e)
             }
         }
@@ -1772,8 +1774,9 @@ impl<'a, E: Emit> Solver<'a, E> {
             required_depth: 0,
             heads: Heads::default(),
             used: 0,
-            provisional: None,
+            provisional: self.inputs.seed_of(input),
             iterations: 0,
+            scc_changed: false,
             overflow: false,
             big: false,
             reads_lo: self.reads.seg.len() as u32,
@@ -2124,6 +2127,29 @@ impl<'a, E: Emit> Solver<'a, E> {
                 return Ok(());
             }
         }
+        if f.kind == Kind::Trait && f.tstate.defer_global_env && !f.tstate.global_env_done {
+            self.frames[top].tstate.global_env_done = true;
+            // Global `ParamEnv` candidates are discarded by `trait_goals::merge` whenever any
+            // `Builtin`/`Impl` candidate succeeded; only assemble them if nothing else matched.
+            if self.dones[f.dones_lo as usize..].is_empty() {
+                let st = f.tstate;
+                self.pull(tys, src, top, |s, tys, facts| {
+                    let mut out = core::mem::replace(&mut s.cands_buf, Vec::new_in(s.alloc));
+                    out.clear();
+                    let res = {
+                        let mut cx = s.cx(tys, facts, top);
+                        trait_goals::assemble_deferred_global_env(&mut cx, &st, &mut out)
+                    };
+                    s.cands_buf = out;
+                    res
+                })?;
+                self.added.clear();
+                self.cands.extend_from_slice(&self.cands_buf);
+                if !self.cands_buf.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         self.frames[top].phase = Phase::Merge;
         Ok(())
     }
@@ -2215,6 +2241,27 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.goals.truncate(fr.fgoals_hi as usize);
         if let Some(r) = resp {
             self.dones.push(Done { cand: fr.cand, resp: r });
+            // In non-coherence modes, `trait_goals::merge` unconditionally selects a winning
+            // `BuiltinSource::Trivial` candidate (`Sized`/`MetaSized`), or (when
+            // `prefer_alias_bounds` holds and `Trivial` already ran first) an unconstrained
+            // `Yes` `AliasBound { self_bounds: true }` candidate, discarding all `ParamEnv` and
+            // `Impl` candidates. Short-circuiting here skips probing unrelated `ParamEnv`
+            // alias-bound clauses whose normalization cannot affect the result (#2964).
+            if fr.kind == Kind::Trait
+                && fr.mode != TypingMode::Coherence
+                && !self.why_on
+                && !self.maybe_on
+                && self.trace.is_none()
+                && self.resps.certainty(r) == Certainty::Yes
+                && self.resps.is_identity(r)
+                && (fr.cand.source == Source::Builtin(crate::assembly::BuiltinSource::Trivial)
+                    || (fr.tstate.prefer_alias_bounds
+                        && fr.cand.source == Source::AliasBound { self_bounds: true }))
+            {
+                fr.impls_done = true;
+                fr.phase = Phase::Merge;
+                return;
+            }
         }
         fr.cand_at += 1;
         fr.phase = Phase::NextCand;
@@ -2654,8 +2701,11 @@ impl<'a, E: Emit> Solver<'a, E> {
             None => None,
         };
         let f = self.frames[top];
+        let mut heads = f.heads;
+        heads.remove(top as u32);
+        let is_scc_root = heads.is_empty();
+        let mut reached = true;
         if f.used != 0 {
-            let mut reached = true;
             for k in PathKind::ALL {
                 if f.used & k.bit() == 0 {
                     continue;
@@ -2674,22 +2724,25 @@ impl<'a, E: Emit> Solver<'a, E> {
                     reached = false;
                 }
             }
-            if !reached {
-                if f.iterations + 1 < FIXPOINT_STEP_LIMIT {
-                    self.scratch.stats.reruns += 1;
-                    self.inputs.drop_provisional(top as u32);
-                    self.rerun(tys, snaps, probes, top, ans);
-                    return Ok(None);
-                }
-                // `fixpoint_overflow_result`.
-                if self.maybe_on {
-                    self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
-                }
-                let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
-                ans = Some(self.resps.keep(r)?);
-            }
         }
-        self.inputs.drop_provisional(top as u32);
+        // Only the outermost cycle root of an SCC (`heads` empty after removing `top`) drives
+        // fixpoint reruns; inner cycle heads record their updated seed and defer rerunning to the
+        // SCC root so N mutually recursive goals iterate in O(N) instead of O(2^N) (#2964).
+        if is_scc_root && (!reached || f.scc_changed) {
+            if f.iterations + 1 < FIXPOINT_STEP_LIMIT {
+                self.scratch.stats.reruns += 1;
+                self.inputs.drop_provisional(top as u32);
+                self.rerun(tys, snaps, probes, top, ans);
+                return Ok(None);
+            }
+            // `fixpoint_overflow_result`: the SCC did not reach a simultaneous fixpoint within
+            // `FIXPOINT_STEP_LIMIT` iterations.
+            if self.maybe_on {
+                self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
+            }
+            let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
+            ans = Some(self.resps.keep(r)?);
+        }
         // Whether the goal may be shared (share.rs, "WHAT IS SHARED"): asked of its decoded
         // goal while its terms are still in the arena, before the pop rolls them back.
         let share_why = if self.sharing { Some(self.share_refusal(&*tys, f.goal.pred, f.vars)?) } else { None };
@@ -2713,9 +2766,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         // as they are, and they fold into the parent's below.
         let rl = f.reads_lo as usize;
         let nl = f.nested_lo as usize;
-        let mut heads = f.heads;
-        heads.remove(top as u32);
-        if heads.is_empty() {
+        if is_scc_root {
+            self.inputs.drop_provisional(top as u32);
+            self.inputs.drop_seeds(top as u32);
             let (inputs, nested, reads) = (&mut self.inputs, self.nested_ids.from(nl), self.reads.seg.from(rl));
             let entry = inputs.insert(f.input, f.depth, f.overflow, ans, f.required_depth, nested, f.big, reads)?;
             // A FINAL result (no cycle head below it): put when the root ends. A cycle's
@@ -2744,6 +2797,15 @@ impl<'a, E: Emit> Solver<'a, E> {
                 }
                 p
             };
+            if !reached {
+                self.inputs.set_seed(f.input, highest, ans);
+            }
+            // Always rebase provisional entries depending on `top` onto `top`'s remaining outer
+            // cycle heads so sibling branches under `highest` reuse them instead of re-solving
+            // cyclic subtrees in O(N!) permutations (#2964). When `!reached`, `scc_changed`
+            // propagates to the SCC root, which drops all provisional entries and reruns a clean
+            // verification iteration using the updated seeds before accepting any final result.
+            self.inputs.rebase_provisional(top as u32, &heads, highest, path, f.overflow);
             self.inputs.push_provisional(Prov { input: f.input, heads, highest, path, ans, overflow: f.overflow });
         }
         if top == 0 {
@@ -2779,6 +2841,9 @@ impl<'a, E: Emit> Solver<'a, E> {
             pf.overflow |= f.overflow;
             pf.big |= f.big;
             pf.heads.union(&heads);
+            if !is_scc_root {
+                pf.scc_changed |= f.scc_changed || !reached;
+            }
         }
         if !self.receive(tys, p, ans)? {
             self.nested_failed(tys, probes, p)?;
@@ -2815,6 +2880,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         let fr = &mut self.frames[top];
         fr.provisional = Some(ans);
         fr.iterations += 1;
+        fr.scc_changed = false;
         fr.used = 0;
         fr.heads = Heads::default();
         fr.required_depth = 0;
