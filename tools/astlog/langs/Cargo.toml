@@ -1,5 +1,6 @@
 [package]
 name = "ast-merge-langs"
+workspace = "../../../apps"
 description = "The tree-sitter grammars astlog parses (Rust, TOML and Python) and a profile of each"
 publish = false
 

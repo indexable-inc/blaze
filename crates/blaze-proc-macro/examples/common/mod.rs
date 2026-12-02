@@ -38,7 +38,7 @@ impl core::fmt::Debug for RunError {
 pub fn modules(
     store: &Path,
     checkout: &Path,
-    locked: &LockedPackages<'_>,
+    locked: &LockedPackages<'_, '_>,
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<Vec<ModuleRecord>, RunError> {
     let mut out = Vec::new();

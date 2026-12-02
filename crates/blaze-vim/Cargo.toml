@@ -1,5 +1,6 @@
 [package]
 name = "blaze-vim"
+workspace = "../../apps"
 description = "Sans-IO, no_std Vim modal editing engine with pluggable TextBuffer and TextObjectResolver traits (words, quotes, delimiters, paragraphs, path/arg/pipeline segments, or AST objects); explicit allocator, zero external dependencies"
 publish = false
 

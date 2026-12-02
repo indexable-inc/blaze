@@ -10,10 +10,8 @@ mod traits;
 
 use core::marker::PhantomData;
 
-use stdx::Either;
-
 use crate::{
-    SyntaxKind,
+    Either, SyntaxKind,
     syntax_node::{RustLanguage, SyntaxNode, SyntaxToken},
 };
 
@@ -169,7 +167,7 @@ mod support {
 
 #[cfg(test)]
 fn doc_comment_text(owner: &impl HasAttrs) -> Option<std::string::String> {
-    use stdx::iter::IterExt;
+    use crate::util::IterExt;
 
     let docs = owner.doc_comments().map(|comment| comment.text().to_owned()).join("\n");
     if docs.is_empty() { None } else { Some(docs) }

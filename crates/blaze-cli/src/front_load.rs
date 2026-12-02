@@ -1208,6 +1208,102 @@ pub(crate) fn present(snapshot: &StoreSnapshot, one: &Unopened) -> Result<Result
     })
 }
 
+/// Per-phase cache of crate records opened through [`crate::engine_records::EngineRecords`]
+/// (`slots`) and lazy snapshot presence checks (`present`), indexed by world crate index
+/// (`0..list.len()`).
+///
+/// Shared by `engine_bodies` (`scope_of` / `scope_of_cached`) and `engine_heads`
+/// (`scope_by_need_heads`, `member_subjects`, `HeadsScopeRecords`), so building check scopes
+/// across overlapping dependency closures asks `EngineRecords` or `StoreSnapshot` at most once
+/// per unique crate per phase.
+pub(crate) struct CrateRecordsCache<'r> {
+    slots: Vec<Option<(Input, CrateRecords<'r>)>, Alloc<'static>>,
+    present: Vec<Option<Unopened>, Alloc<'static>>,
+}
+
+impl<'r> CrateRecordsCache<'r> {
+    pub(crate) fn new(len: usize, alloc: Alloc<'static>) -> CrateRecordsCache<'r> {
+        let mut slots = Vec::with_capacity_in(len, alloc);
+        slots.resize(len, None);
+        CrateRecordsCache { slots, present: Vec::new_in(alloc) }
+    }
+
+    /// Read-only view of opened `(Input, CrateRecords)` slots indexed by world crate index.
+    pub(crate) fn slots(&self) -> &[Option<(Input, CrateRecords<'r>)>] {
+        &self.slots
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "coordinator record cache lookup")]
+    pub(crate) fn records_of(
+        &mut self,
+        read: &mut crate::engine_records::EngineRecords<'r>,
+        cx: &Cx,
+        store: &mut dyn Store<'r>,
+        names: crate::engine_names::NamesInputs<'_, '_>,
+        list: &blaze_world::crate_list::CrateList<'static>,
+        at: usize,
+        g: Alloc<'static>,
+    ) -> Result<(Input, CrateRecords<'r>), crate::engine_bodies::ScopeRefusal> {
+        if let Some(cached) = self.slots.get(at).copied().flatten() {
+            return Ok(cached);
+        }
+        let name = blaze_drive::key::crate_scope_name(&list.key(at));
+        let krate = blaze_world::crate_list::CrateGraph::name(list, at);
+        let input = names
+            .input_of(name)
+            .ok_or_else(|| crate::engine_bodies::ScopeRefusal::NoNamesRecord { krate, at, failed: names.failed(name) })?;
+        let records = read
+            .scope_records(cx, store, &input, list.key(at), krate, g)
+            .map_err(|error| crate::engine_bodies::ScopeRefusal::Records { krate, at, error })?;
+        if let Some(slot) = self.slots.get_mut(at) {
+            *slot = Some((input, records));
+        }
+        Ok((input, records))
+    }
+
+    pub(crate) fn unopened_of(
+        &mut self,
+        snapshot: &StoreSnapshot,
+        names: crate::engine_names::NamesInputs<'_, '_>,
+        list: &blaze_world::crate_list::CrateList<'static>,
+        at: usize,
+        unreadable: Option<&'static str>,
+    ) -> Result<Result<Unopened, crate::engine_bodies::CutWhy>, CliError> {
+        if self.present.is_empty() && !self.slots.is_empty() {
+            self.present.resize(self.slots.len(), None);
+        }
+        if let Some(cached) = self.present.get(at).copied().flatten() {
+            return Ok(Ok(cached));
+        }
+        let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
+        let Some(input) = names.input_of(scope_name) else {
+            return Ok(Err(crate::engine_bodies::CutWhy::NoNamesRecord { failed: names.failed(scope_name) }));
+        };
+        let name = blaze_world::crate_list::CrateGraph::name(list, at);
+        if unreadable.is_some_and(|planted| planted == name) {
+            return Ok(Err(crate::engine_bodies::CutWhy::Unreadable(
+                LoadError::NotInStore { name: input.name, at: input.at }.into(),
+            )));
+        }
+        let unopened = Unopened { input, key: list.key(at), world_at: at, name, package: list.shown_from(at) };
+        match present(snapshot, &unopened) {
+            Ok(Ok(())) => {
+                if let Some(slot) = self.present.get_mut(at) {
+                    *slot = Some(unopened);
+                }
+                Ok(Ok(unopened))
+            }
+            Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
+            Err(why) => Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                reading: "check scope's names record (front_load.rs `present`)",
+                of: name,
+                key: input.at,
+                why,
+            })),
+        }
+    }
+}
+
 /// Why a crate's record opened by need was not served ([`ScopeRecords`]).
 #[derive(Debug)]
 enum ByNeedError {

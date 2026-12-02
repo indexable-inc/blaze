@@ -27,7 +27,10 @@
 use core::cell::RefCell;
 use core::ffi::CStr;
 use core::fmt::{self, Write as _};
+use core::time::Duration;
 
+use blaze_engine::code_pool::Child;
+use blaze_engine::code_pool::relay::Reply;
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::{MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{Roots, run_roots};
@@ -40,13 +43,17 @@ use bstd::fs::{Content, Dir, Durable, FsError, FsKind, ReadWrite};
 use bstd::mem::Frame;
 use bstd::path::{Path, PathError};
 
+use crate::code_pool::{MultiSuiteError, MultiSuitePool, PoolClock, SuiteAsker, SuiteFront};
 use crate::code_store::HomeCodeStore;
 use crate::run_ids::ReadableRunIds;
 use crate::run_parent::{Codes, Needs, ParentError, Tally, WireOut, wire_out};
 use crate::store::CommandLent;
 use crate::test_cache::EnteredFn;
 use crate::test_drive::DriveError;
-use crate::test_drive::suite_cache::{ChildAnswer, ChildResolver, ChildSent, SuiteCache};
+use crate::test_drive::suite_cache::{
+    ChildAnswer, ChildResolver, ChildSent, CrossSuiteVerdict, NeedCode, RetryDecision, SuiteCache,
+};
+use crate::test_loop::SuiteId;
 
 /// Maximum non-blocking poll/serve bursts per `BinServer::pump` tick so active binaries stream
 /// without starving test child turns or delaying `OneEach`'s injected-clock deadline checks.
@@ -56,7 +63,7 @@ const PUMP_BURSTS: usize = 64;
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Maximum concurrent connected workspace binary peers (rule 18: bounded parent memory).
-const MAX_CONNS: usize = 64;
+pub(crate) const MAX_CONNS: usize = 64;
 
 /// Maximum unread/unparsed bytes buffered per peer (one max wire frame plus read headroom).
 fn max_inbox() -> usize {
@@ -96,8 +103,34 @@ pub(crate) struct BinSuite<'s, 'h> {
     pub bin_name: &'s str,
     pub key: blaze_id::CrateItemKey,
     pub names: NamesRecords<'h>,
+    /// Read-only crate handles shared with `code_pool` workers under `Codes::Pooled`.
+    pub crates: crate::run_names::RunCrates<'h>,
     pub builder: Builder,
     pub native: Option<crate::engine_native::NativeSend<'s>>,
+}
+
+/// Shared `code_pool` multi-suite worker pool handle attached to [`BinServer`] when
+/// `blaze test` runs with pooled workers (`Codes::Pooled`).
+#[derive(Clone, Copy)]
+pub(crate) struct BinPool<'p, 's, 'n> {
+    pub pool: &'p MultiSuitePool<'s, 'n>,
+    /// First `SuiteId` assigned to helper binaries in `pool` (`suites.len()`).
+    pub suite_base: u32,
+    /// First `Child` id assigned to helper binary peers in `pool` (`test_children`).
+    pub child_base: usize,
+    pub shared_alloc: blaze_own::SharedAlloc<'static>,
+}
+
+impl BinPool<'_, '_, '_> {
+    #[inline]
+    fn suite_id(&self, bin_id: usize) -> SuiteId {
+        SuiteId(self.suite_base.saturating_add(u32::try_from(bin_id).unwrap_or(u32::MAX)))
+    }
+
+    #[inline]
+    fn child_of(&self, slot: usize) -> Child {
+        Child(self.child_base.saturating_add(slot))
+    }
 }
 
 /// Why binary launcher stubs could not be prepared before running tests.
@@ -132,6 +165,8 @@ pub(crate) enum BinServeWhy {
     Parent(ParentError),
     Protocol(&'static str),
     ListenerPoll(Errno),
+    Pool(MultiSuiteError),
+    CodeLate { waited: u64 },
     /// The binary's code could not be made for an earlier test ([`BinServeWhy::spoils_binary`]):
     /// this peer is refused at its handshake, and nothing is made for it again (no retry, rule 3).
     Unservable,
@@ -146,7 +181,9 @@ impl BinServeWhy {
         match self {
             BinServeWhy::Parent(err) => err.scope(),
             BinServeWhy::Protocol(_) | BinServeWhy::Unservable => Scope::One,
-            BinServeWhy::ListenerPoll(_) => Scope::Suite,
+            BinServeWhy::ListenerPoll(_) | BinServeWhy::Pool(_) | BinServeWhy::CodeLate { .. } => {
+                Scope::Suite
+            }
         }
     }
 
@@ -172,6 +209,15 @@ impl fmt::Display for BinServeError {
             BinServeWhy::Parent(err) => write!(f, "binary `{}/{}` code serving failed: {err}", self.package, self.bin),
             BinServeWhy::Protocol(msg) => write!(f, "binary `{}/{}` protocol limit exceeded: {msg}", self.package, self.bin),
             BinServeWhy::ListenerPoll(errno) => write!(f, "binary server listener poll failed: {errno}"),
+            BinServeWhy::Pool(err) => write!(f, "binary `{}/{}` code_pool failed: {err}", self.package, self.bin),
+            BinServeWhy::CodeLate { waited } => write!(
+                f,
+                "binary `{}/{}` code worker did not answer within {}.{} s (rule 18)",
+                self.package,
+                self.bin,
+                waited / 1_000_000_000,
+                waited % 1_000_000_000 / 100_000_000
+            ),
             BinServeWhy::Unservable => write!(
                 f,
                 "binary `{}/{}` could not be served: its code could not be made for an earlier test, whose NOT RUN line says why; it is not made again",
@@ -317,10 +363,32 @@ struct BinRuntime<'a, 'h> {
     suite_cache: RefCell<SuiteCache<'h>>,
 }
 
-struct RealSession<'a> {
+#[derive(Clone, Copy)]
+struct BinParked {
+    since: Duration,
+    symbol: [u8; 32],
+    row: usize,
+    epoch: u64,
+    peer: bool,
+    private_retry: bool,
+}
+
+enum BinCame {
+    Made,
+    RetrySuitePrivate,
+    Failed(ParentError),
+    Late { waited: u64 },
+}
+
+struct RealSession<'a, 'p, 's, 'n> {
+    slot: usize,
     needs: Needs<'a>,
     child_sent: ChildSent<'a>,
     tally: Tally,
+    parked: Option<BinParked>,
+    /// RAII child-lifetime guard withdrawing this peer's `Child` slot from `MultiSuitePool`
+    /// whenever the peer is reaped or `BinServer` drops.
+    _asker: Option<SuiteAsker<'p, 's, 'n>>,
 }
 
 /// Sans-I/O backend seam driven by [`BinProtocol`] (production: [`RealBackend`] over
@@ -333,8 +401,10 @@ trait BinBackend<'a> {
 
     /// Initializes per-peer state once the 12-byte handshake completes, writing initial frames
     /// (`Down::Native`, `Down::Personality`, bounded warm prepublish) into `outbox`.
+    #[expect(clippy::too_many_arguments, reason = "pure protocol handshake step over one peer's slot and buffers")]
     fn on_handshake(
         &mut self,
+        slot: usize,
         bin_id: usize,
         owner: Option<(u32, u32)>,
         keep: &mut Result<(), NotKept>,
@@ -362,6 +432,7 @@ trait BinBackend<'a> {
 
 struct PeerConn<'a, S, T> {
     id: u64,
+    slot: usize,
     transport: T,
     bin_id: Option<usize>,
     owner: Option<(u32, u32)>,
@@ -457,8 +528,22 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         self.conns.as_slice()
     }
 
+    fn conns_mut(&mut self) -> &mut [PeerConn<'a, S, T>] {
+        self.conns.as_mut_slice()
+    }
+
     fn conn(&self, idx: usize) -> Option<&PeerConn<'a, S, T>> {
         self.conns.get(idx)
+    }
+
+    fn conn_mut(&mut self, idx: usize) -> Option<&mut PeerConn<'a, S, T>> {
+        self.conns.get_mut(idx)
+    }
+
+    fn mark_unservable(&mut self, bin_id: usize) {
+        if !self.unservable.contains(&bin_id) {
+            self.unservable.push(bin_id);
+        }
     }
 
     /// Admits a newly accepted peer iff `same_uid` holds and active connections are below
@@ -469,10 +554,15 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             drop(transport);
             return None;
         }
+        let Some(slot) = (0..self.max_conns).find(|&s| !self.conns.iter().any(|c| c.slot == s)) else {
+            drop(transport);
+            return None;
+        };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         self.conns.push(PeerConn {
             id,
+            slot,
             transport,
             bin_id: None,
             owner: None,
@@ -601,6 +691,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     });
                 }
                 let session = match backend.on_handshake(
+                    conn.slot,
                     id,
                     conn.owner,
                     &mut conn.keep,
@@ -712,12 +803,16 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         Ok(progress)
     }
 
-    /// Reaps every dead peer, moving its accumulated `(suite, row)` evidence into `self.evidence`.
-    fn reap_dead(&mut self) {
+    /// Reaps every dead peer, moving its accumulated `(suite, row)` evidence into `self.evidence`
+    /// and invoking `on_reap` with its `(bin_id, session)` before dropping the peer.
+    fn reap_dead_with(&mut self, mut on_reap: impl FnMut(Option<usize>, &mut S)) {
         let mut i = 0;
         while i < self.conns.len() {
             if self.conns.get(i).is_some_and(|c| c.dead) {
-                let dead = self.conns.remove_swap(i);
+                let mut dead = self.conns.remove_swap(i);
+                if let Some(session) = dead.session.as_mut() {
+                    on_reap(dead.bin_id, session);
+                }
                 if let Some((suite, row)) = dead.owner {
                     self.evidence.push(OwnerEvidence {
                         suite,
@@ -730,6 +825,12 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 i += 1;
             }
         }
+    }
+
+    /// Reaps every dead peer, moving its accumulated `(suite, row)` evidence into `self.evidence`.
+    #[cfg(test)]
+    fn reap_dead(&mut self) {
+        self.reap_dead_with(|_, _| {});
     }
 
     /// Joins entered functions and purity recorded by workspace binaries spawned under
@@ -808,18 +909,34 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
     }
 }
 
-struct RealBackend<'r, 'a, 'h> {
+fn release_session_parked(
+    bins: &[BinRuntime<'_, '_>],
+    bin_id: Option<usize>,
+    session: &mut RealSession<'_, '_, '_, '_>,
+) {
+    if let (Some(bin_id), Some(park)) = (bin_id, session.parked.take())
+        && !park.peer
+        && let Some(bin) = bins.get(bin_id)
+        && let Ok(mut sc) = bin.suite_cache.try_borrow_mut()
+    {
+        sc.release_in_flight(park.row, park.epoch, park.private_retry);
+    }
+}
+
+struct RealBackend<'r, 'a, 'h, 'p, 's, 'n> {
     bins: &'r [BinRuntime<'a, 'h>],
     cx: &'r Cx,
+    clock: PoolClock<'r>,
     ids: &'r ReadableRunIds<'h>,
     lent: &'r CommandLent,
     watch: &'r dyn Watch,
+    pool: Option<BinPool<'p, 's, 'n>>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
 
-impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
-    type Session = RealSession<'a>;
+impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> {
+    type Session = RealSession<'a, 'p, 's, 'n>;
 
     fn bin_count(&self) -> usize {
         self.bins.len()
@@ -833,6 +950,7 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
 
     fn on_handshake(
         &mut self,
+        slot: usize,
         bin_id: usize,
         owner: Option<(u32, u32)>,
         keep: &mut Result<(), NotKept>,
@@ -848,10 +966,14 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
                 why: BinServeWhy::Protocol("invalid binary id"),
             });
         };
+        let asker = self.pool.map(|bp| bp.pool.asker(bp.child_of(slot)));
         let mut session = RealSession {
+            slot,
             needs: Needs::new(self.alloc),
             child_sent: ChildSent::new(self.alloc),
             tally: Tally::default(),
+            parked: None,
+            _asker: asker,
         };
         let eager_native = bin
             .native
@@ -905,6 +1027,9 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
         keep: &mut Result<(), NotKept>,
         entered_fns: &mut AVec<'a, EnteredFn<'a>>,
     ) -> Result<(usize, bool), BinServeError> {
+        if session.parked.is_some() {
+            return Ok((0, true));
+        }
         let Some(bin) = self.bins.get(bin_id) else {
             return Ok((0, true));
         };
@@ -915,13 +1040,14 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
             bin: owned_text(bin.bin_name, self.tables),
             why: BinServeWhy::Parent(why),
         };
+        let code_mode = if self.pool.is_some() { Codes::Pooled } else { Codes::Serial };
         let was_keep_ok = keep.is_ok();
         let mut resolver = ChildResolver::new(
             &bin.suite_cache,
             &mut session.child_sent,
             &bin.roots,
             bin.entry_sym,
-            Codes::Serial,
+            code_mode,
             self.ids,
             &mut codes,
             self.cx,
@@ -942,10 +1068,57 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
             bin.suite_cache.borrow_mut().record_code_keys(reached.as_slice(), toolchain_made.as_slice());
         }
         match served {
-            Ok(0) => Ok((0, true)),
             Ok(taken) => {
-                if matches!(answer, Some(ChildAnswer::Unresolved(_))) {
-                    return Ok((taken, true));
+                match answer {
+                    Some(ChildAnswer::Unresolved(_)) => return Ok((taken, true)),
+                    Some(ChildAnswer::Waiting(need)) => {
+                        let Some(bin_pool) = self.pool else {
+                            let sym = match need {
+                                NeedCode::Ask(ask) => ask.symbol,
+                                NeedCode::WaitPeer { symbol, .. } => symbol,
+                            };
+                            return Err(make_err(ParentError::NotReady { symbol: sym }));
+                        };
+                        match need {
+                            NeedCode::Ask(ask) => {
+                                let suite_id = bin_pool.suite_id(bin_id);
+                                let job = bin.suite_cache.borrow().job_for(suite_id, &ask, bin_pool.shared_alloc);
+                                if let Err(err) = bin_pool.pool.ask(bin_pool.child_of(session.slot), ask.key, job) {
+                                    bin.suite_cache.borrow_mut().release_in_flight(ask.row, ask.epoch, false);
+                                    return Err(BinServeError {
+                                        owner,
+                                        package: owned_text(bin.package, self.tables),
+                                        bin: owned_text(bin.bin_name, self.tables),
+                                        why: BinServeWhy::Pool(err),
+                                    });
+                                }
+                                session.parked = Some(BinParked {
+                                    since: self.clock.since_start(),
+                                    symbol: ask.symbol,
+                                    row: ask.row,
+                                    epoch: ask.epoch,
+                                    peer: false,
+                                    private_retry: false,
+                                });
+                            }
+                            NeedCode::WaitPeer { row, epoch, symbol } => {
+                                session.parked = Some(BinParked {
+                                    since: self.clock.since_start(),
+                                    symbol,
+                                    row,
+                                    epoch,
+                                    peer: true,
+                                    private_retry: false,
+                                });
+                            }
+                        }
+                        return Ok((taken, true));
+                    }
+                    Some(ChildAnswer::Ready { .. }) | None => {
+                        if taken == 0 {
+                            return Ok((0, true));
+                        }
+                    }
                 }
                 let warm_len = bin.suite_cache.borrow().warm_len();
                 if keep.is_err()
@@ -976,7 +1149,7 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
 }
 
 /// Active binary stub server owned by `run_dirty` for the duration of one `blaze test` command.
-pub(crate) struct BinServer<'a, 'h> {
+pub(crate) struct BinServer<'a, 'h, 'p, 's, 'n> {
     fs: &'a bstd::fs::Fs,
     sock_nonce: u64,
     launcher_abs: AString<'a>,
@@ -985,9 +1158,10 @@ pub(crate) struct BinServer<'a, 'h> {
     sock_dir_guard: PrivateSocketDir,
     listener: blaze_sys::posix::io::OwnedFd,
     bins: AVec<'a, BinRuntime<'a, 'h>>,
+    pool: Option<BinPool<'p, 's, 'n>>,
     #[cfg(target_os = "macos")]
     natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
-    proto: BinProtocol<'a, RealSession<'a>, blaze_sys::posix::io::OwnedFd>,
+    proto: BinProtocol<'a, RealSession<'a, 'p, 's, 'n>, blaze_sys::posix::io::OwnedFd>,
     pollfds: AVec<'a, blaze_sys::posix::io::PollFd>,
     /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
     /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
@@ -997,7 +1171,18 @@ pub(crate) struct BinServer<'a, 'h> {
     alloc: Alloc<'a>,
 }
 
-impl<'a, 'h> BinServer<'a, 'h> {
+impl Drop for BinServer<'_, '_, '_, '_, '_> {
+    fn drop(&mut self) {
+        let bins_ref = self.bins.as_slice();
+        for conn in self.proto.conns_mut() {
+            if let Some(session) = conn.session.as_mut() {
+                release_session_parked(bins_ref, conn.bin_id, session);
+            }
+        }
+    }
+}
+
+impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
     /// Creates a short private (`0o700`) `/tmp/bzb-<nonce>` socket dir and binds `<sock_dir>/s`
     /// (`0o600`), then initializes per-binary `SuiteCache`s. Per-test-row read-only stubs and
     /// sidecars (`owner=<suite>:<row>`) are materialized on demand by [`Self::prepare_row_stubs`].
@@ -1009,6 +1194,8 @@ impl<'a, 'h> BinServer<'a, 'h> {
         launcher: &str,
         store: &str,
         bins: &[BinSuite<'a, 'h>],
+        bin_fronts: &[SuiteFront],
+        pool: Option<BinPool<'p, 's, 'n>>,
         lent: &CommandLent,
         certificate: &crate::start_list::Certificate,
         typed: crate::engine_body_record::TypedFrom<'h>,
@@ -1018,7 +1205,7 @@ impl<'a, 'h> BinServer<'a, 'h> {
         shared_alloc: blaze_own::SharedAlloc<'static>,
         _frame: &Frame,
         alloc: Alloc<'a>,
-    ) -> Result<BinServer<'a, 'h>, BinStubError> {
+    ) -> Result<BinServer<'a, 'h, 'p, 's, 'n>, BinStubError> {
         let _ = cx;
         let sock_dir_guard = create_private_socket_dir(sock_nonce, tables)?;
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
@@ -1037,8 +1224,9 @@ impl<'a, 'h> BinServer<'a, 'h> {
         let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
         #[cfg(target_os = "macos")]
         let mut natives = Vec::new_in(alloc);
+        let share_front = pool.is_some() || backing_heads.is_some();
 
-        for bin in bins.iter() {
+        for (idx, bin) in bins.iter().enumerate() {
             let exports = bin.native.map_or(&[][..], |send| send.items);
             let roots = run_roots(
                 bin.names.records,
@@ -1056,12 +1244,14 @@ impl<'a, 'h> BinServer<'a, 'h> {
             })?;
             let head = roots.head();
             let cache_id = crate::test_cache::bin_cache_id(bin.package, bin.bin_name, bin.key, &bin.builder);
-            let bin_front = backing_heads.map(|backing| {
-                std::sync::Arc::new_in(
-                    blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared_alloc)
-                        .with_backing_heads(Some(std::sync::Arc::clone(backing))),
-                    shared_alloc,
-                )
+            let bin_front = share_front.then(|| {
+                bin_fronts.get(idx).map(SuiteFront::handle).unwrap_or_else(|| {
+                    std::sync::Arc::new_in(
+                        blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared_alloc)
+                            .with_backing_heads(backing_heads.cloned()),
+                        shared_alloc,
+                    )
+                })
             });
             let mut sc = SuiteCache::new(bin.names, bin.builder, typed, tables, make_watch, bin_front);
             let (closed_set, ws_set) = sc.verified_sets_mut();
@@ -1115,6 +1305,7 @@ impl<'a, 'h> BinServer<'a, 'h> {
             sock_dir_guard,
             listener,
             bins: runtimes,
+            pool,
             #[cfg(target_os = "macos")]
             natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
@@ -1305,31 +1496,306 @@ impl<'a, 'h> BinServer<'a, 'h> {
         self.proto.drain_owner_evidence(suite, row, listener, entered_fns, keep)
     }
 
+    /// Pumps the shared `code_pool` [`MultiSuitePool`] and advances any connected helper binary
+    /// peers parked on cold compilation misses, resuming their buffered `inbox` frames and
+    /// flushing replies back over their Unix sockets without blocking the coordinator thread.
+    #[expect(clippy::too_many_arguments, reason = "pumps parked helper-binary peers against the shared MultiSuitePool")]
+    fn pump_parked(
+        &mut self,
+        cx: &Cx,
+        clock: PoolClock<'_>,
+        ids: &ReadableRunIds<'h>,
+        lent: &CommandLent,
+        watch: &dyn Watch,
+        serve_err: &mut Option<BinServeError>,
+    ) -> Result<bool, BinServeError> {
+        let Some(bin_pool) = self.pool else {
+            return Ok(false);
+        };
+        let mut progress = bin_pool.pool.pump().map_err(|err| BinServeError {
+            owner: None,
+            package: owned_text("<code_pool>", self.tables),
+            bin: owned_text("<code_pool>", self.tables),
+            why: BinServeWhy::Pool(err),
+        })?;
+
+        let mut backend = RealBackend {
+            bins: self.bins.as_slice(),
+            cx,
+            clock,
+            ids,
+            lent,
+            watch,
+            pool: self.pool,
+            tables: self.tables,
+            alloc: self.alloc,
+        };
+        let conn_count = self.proto.conns().len();
+        for idx in 0..conn_count {
+            let Some((dead, bin_id, owner, slot, parked)) = self.proto.conn(idx).map(|c| {
+                (c.dead, c.bin_id, c.owner, c.slot, c.session.as_ref().and_then(|s| s.parked))
+            }) else {
+                continue;
+            };
+            if dead {
+                continue;
+            }
+            let (Some(bin_id), Some(park)) = (bin_id, parked) else {
+                continue;
+            };
+            let Some(bin) = self.bins.get(bin_id) else {
+                continue;
+            };
+            let suite_id = bin_pool.suite_id(bin_id);
+            let child = bin_pool.child_of(slot);
+
+            let mut resume_now = false;
+            if park.peer {
+                let done = !bin.suite_cache.borrow().is_in_flight(park.row, park.epoch);
+                if done {
+                    if let Some(session) = self.proto.conn_mut(idx).and_then(|c| c.session.as_mut()) {
+                        session.parked = None;
+                    }
+                    resume_now = true;
+                    progress = true;
+                } else {
+                    let open_park = clock.since_start().saturating_sub(park.since);
+                    if open_park >= crate::test_drive::CODE_WAIT {
+                        if let Some(conn) = self.proto.conn_mut(idx) {
+                            if let Some(session) = conn.session.as_mut() {
+                                session.parked = None;
+                            }
+                            conn.dead = true;
+                        }
+                        let waited = u64::try_from(open_park.as_nanos()).unwrap_or(u64::MAX);
+                        if serve_err.is_none() {
+                            *serve_err = Some(BinServeError {
+                                owner,
+                                package: owned_text(bin.package, self.tables),
+                                bin: owned_text(bin.bin_name, self.tables),
+                                why: BinServeWhy::CodeLate { waited },
+                            });
+                        }
+                        progress = true;
+                    }
+                }
+            } else {
+                let mut codes = HomeCodeStore::new(lent);
+                let answer_res = bin_pool.pool.answer(child, |producer, reply| {
+                    let cross_suite = producer.is_some_and(|s| s != suite_id);
+                    match reply {
+                        Reply::Made(entry) => {
+                            let mut sc = bin.suite_cache.borrow_mut();
+                            if cross_suite {
+                                match sc.verify_cross_suite_in_flight(park.row, park.epoch, entry, ids, self.alloc) {
+                                    Ok(CrossSuiteVerdict::AlreadyDone) => return BinCame::Made,
+                                    Ok(CrossSuiteVerdict::Retry) => return BinCame::RetrySuitePrivate,
+                                    Ok(CrossSuiteVerdict::Holds) => {}
+                                    Err(cause) => return BinCame::Failed(cause),
+                                }
+                            }
+                            match sc.finish_in_flight(park.row, park.epoch, entry, ids, &mut codes, cx, watch) {
+                                Ok(()) => BinCame::Made,
+                                Err(cause) => BinCame::Failed(cause),
+                            }
+                        }
+                        Reply::Refused(why) => {
+                            if cross_suite {
+                                BinCame::RetrySuitePrivate
+                            } else {
+                                match bin.suite_cache.borrow_mut().refused_in_flight(park.row, park.epoch) {
+                                    Ok(()) => BinCame::Failed(ParentError::CodeRefused {
+                                        symbol: park.symbol,
+                                        why: why.for_asker(),
+                                    }),
+                                    Err(cause) => BinCame::Failed(cause),
+                                }
+                            }
+                        }
+                        Reply::Late { waited, .. } => BinCame::Late { waited },
+                    }
+                });
+                let _ = codes.ensure_persisted();
+                {
+                    let reached = codes.reached();
+                    let toolchain_made = codes.toolchain_made();
+                    bin.suite_cache
+                        .borrow_mut()
+                        .record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+                }
+                let came = match answer_res {
+                    Ok(Some(came)) => came,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        if let Some(conn) = self.proto.conn_mut(idx) {
+                            if let Some(session) = conn.session.as_mut() {
+                                session.parked = None;
+                            }
+                            conn.dead = true;
+                        }
+                        bin.suite_cache
+                            .borrow_mut()
+                            .release_in_flight(park.row, park.epoch, park.private_retry);
+                        return Err(BinServeError {
+                            owner,
+                            package: owned_text(bin.package, self.tables),
+                            bin: owned_text(bin.bin_name, self.tables),
+                            why: BinServeWhy::Pool(err),
+                        });
+                    }
+                };
+                if let Some(session) = self.proto.conn_mut(idx).and_then(|c| c.session.as_mut()) {
+                    session.parked = None;
+                }
+                progress = true;
+                match came {
+                    BinCame::Made => {
+                        resume_now = true;
+                    }
+                    BinCame::RetrySuitePrivate => {
+                        let decision = bin.suite_cache.borrow_mut().begin_suite_private_retry(
+                            suite_id,
+                            park.row,
+                            park.epoch,
+                            bin_pool.shared_alloc,
+                        );
+                        match decision {
+                            RetryDecision::AlreadyDone => {
+                                resume_now = true;
+                            }
+                            RetryDecision::WaitPeer => {
+                                if let Some(session) = self.proto.conn_mut(idx).and_then(|c| c.session.as_mut()) {
+                                    session.parked = Some(BinParked {
+                                        since: clock.since_start(),
+                                        symbol: park.symbol,
+                                        row: park.row,
+                                        epoch: park.epoch,
+                                        peer: true,
+                                        private_retry: false,
+                                    });
+                                }
+                            }
+                            RetryDecision::Submit(job) => {
+                                if let Err(err) = bin_pool.pool.ask(child, None, job) {
+                                    bin.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, true);
+                                    if let Some(conn) = self.proto.conn_mut(idx) {
+                                        conn.dead = true;
+                                    }
+                                    if serve_err.is_none() {
+                                        *serve_err = Some(BinServeError {
+                                            owner,
+                                            package: owned_text(bin.package, self.tables),
+                                            bin: owned_text(bin.bin_name, self.tables),
+                                            why: BinServeWhy::Pool(err),
+                                        });
+                                    }
+                                } else if let Some(session) =
+                                    self.proto.conn_mut(idx).and_then(|c| c.session.as_mut())
+                                {
+                                    session.parked = Some(BinParked {
+                                        since: clock.since_start(),
+                                        symbol: park.symbol,
+                                        row: park.row,
+                                        epoch: park.epoch,
+                                        peer: false,
+                                        private_retry: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    BinCame::Failed(cause) => {
+                        let err = BinServeError {
+                            owner,
+                            package: owned_text(bin.package, self.tables),
+                            bin: owned_text(bin.bin_name, self.tables),
+                            why: BinServeWhy::Parent(cause),
+                        };
+                        if let Some(conn) = self.proto.conn_mut(idx) {
+                            conn.dead = true;
+                        }
+                        if err.why.spoils_binary() {
+                            self.proto.mark_unservable(bin_id);
+                        }
+                        if err.is_tests() {
+                            self.not_served.push(err);
+                        } else if serve_err.is_none() {
+                            *serve_err = Some(err);
+                        }
+                    }
+                    BinCame::Late { waited } => {
+                        bin.suite_cache
+                            .borrow_mut()
+                            .release_in_flight(park.row, park.epoch, park.private_retry);
+                        if let Some(conn) = self.proto.conn_mut(idx) {
+                            conn.dead = true;
+                        }
+                        if serve_err.is_none() {
+                            *serve_err = Some(BinServeError {
+                                owner,
+                                package: owned_text(bin.package, self.tables),
+                                bin: owned_text(bin.bin_name, self.tables),
+                                why: BinServeWhy::CodeLate { waited },
+                            });
+                        }
+                    }
+                }
+            }
+
+            if resume_now {
+                match self.proto.feed_bytes(idx, &[], &mut backend) {
+                    Ok(_) => {}
+                    Err(err) if err.is_tests() => {
+                        self.not_served.push(err);
+                    }
+                    Err(err) => {
+                        if serve_err.is_none() {
+                            *serve_err = Some(err);
+                        }
+                    }
+                }
+                if self.proto.conn(idx).is_some_and(|c| !c.dead)
+                    && !self.proto.pending_out(idx).is_empty()
+                {
+                    let _ = flush_peer(&mut self.proto, idx);
+                }
+            }
+        }
+        let bins_ref = self.bins.as_slice();
+        self.proto.reap_dead_with(|bin_id, session| {
+            release_session_parked(bins_ref, bin_id, session);
+        });
+        Ok(progress)
+    }
+
     /// Non-blocking poll/accept/read/serve/write pump across the listener and every connected
     /// workspace binary process. Returns `Ok(true)` if any connection was accepted or made
     /// progress, or `Err(BinServeError)` if host-side code serving failed.
     pub(crate) fn pump(
         &mut self,
         cx: &Cx,
+        clock: PoolClock<'_>,
         ids: &ReadableRunIds<'h>,
         lent: &CommandLent,
         watch: &dyn Watch,
     ) -> Result<bool, BinServeError> {
         use blaze_sys::posix::io::{PollEvents, PollFd, poll};
 
-        let mut backend = RealBackend {
-            bins: self.bins.as_slice(),
-            cx,
-            ids,
-            lent,
-            watch,
-            tables: self.tables,
-            alloc: self.alloc,
-        };
         let mut any_progress = false;
         let zero = Some(Timespec { sec: 0, nsec: 0 });
         let mut read_buf = [0u8; READ_CHUNK];
         for _ in 0..PUMP_BURSTS {
+            let mut serve_err: Option<BinServeError> = None;
+            let mut burst_progress = false;
+            if self.pool.is_some() {
+                if self.pump_parked(cx, clock, ids, lent, watch, &mut serve_err)? {
+                    burst_progress = true;
+                }
+                if let Some(err) = serve_err {
+                    return Err(err);
+                }
+            }
+
             self.pollfds.clear();
             self.pollfds.push(PollFd::new(self.listener.fd(), PollEvents::IN));
             for conn in self.proto.conns() {
@@ -1352,9 +1818,22 @@ impl<'a, 'h> BinServer<'a, 'h> {
                 }
             };
             if ready == 0 {
+                if burst_progress {
+                    any_progress = true;
+                }
                 break;
             }
-            let mut burst_progress = false;
+            let mut backend = RealBackend {
+                bins: self.bins.as_slice(),
+                cx,
+                clock,
+                ids,
+                lent,
+                watch,
+                pool: self.pool,
+                tables: self.tables,
+                alloc: self.alloc,
+            };
             if let Some(listen_pfd) = self.pollfds.first() {
                 let found = listen_pfd.found();
                 if found.contains(PollEvents::ERR) || found.contains(PollEvents::NVAL) {
@@ -1400,7 +1879,6 @@ impl<'a, 'h> BinServer<'a, 'h> {
             }
 
             let conn_count = self.pollfds.len().saturating_sub(1);
-            let mut serve_err: Option<BinServeError> = None;
             for idx in 0..conn_count {
                 let Some(found) = self.pollfds.get(idx + 1).map(PollFd::found) else { continue };
                 if found.bits() == 0 {
@@ -1469,7 +1947,10 @@ impl<'a, 'h> BinServer<'a, 'h> {
                 }
             }
 
-            self.proto.reap_dead();
+            let bins_ref = self.bins.as_slice();
+            self.proto.reap_dead_with(|bin_id, session| {
+                release_session_parked(bins_ref, bin_id, session);
+            });
             if let Some(err) = serve_err {
                 return Err(err);
             }
@@ -1740,6 +2221,7 @@ mod dst_tests {
 
         fn on_handshake(
             &mut self,
+            _slot: usize,
             bin_id: usize,
             owner: Option<(u32, u32)>,
             keep: &mut Result<(), NotKept>,
@@ -2495,6 +2977,7 @@ mod dst_tests {
 
             fn on_handshake(
                 &mut self,
+                _: usize,
                 _: usize,
                 owner: Option<(u32, u32)>,
                 _: &mut Result<(), NotKept>,

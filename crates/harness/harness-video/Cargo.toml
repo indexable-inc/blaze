@@ -1,5 +1,6 @@
 [package]
 name = "harness-video"
+workspace = "../../../apps"
 description = "Renders a video from a flecs scene: the native stack's UI (prims, layout, motion, draw) on a fixed frame clock, a timeline of Cues as data, Metal offscreen, encoded by VideoToolbox (HEVC Main 10, HDR10) into an mp4 by AVAssetWriter"
 license = "Apache-2.0"
 publish = false

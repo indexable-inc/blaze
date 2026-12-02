@@ -1,5 +1,5 @@
 //! A member build script that asks git, end to end through `engine-check` on a simulated world.
-//! The script is a test double (engine_scripts.rs `ScriptRunner`) in place of the job and the wasm
+//! The script is a test double (engine_scripts.rs `ScriptRunner`) in place of the job and the script
 //! run: it asks git one question in `pkg`, records it as the sandbox records it (the subject
 //! `git:pkg\n<words>`, today's answer by `engine_script_reads::now`), and prints
 //! `cargo::rustc-cfg=pkg_flag`. Its record is made by the one maker of a script's record
@@ -109,7 +109,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         }
         let erased = blaze_own::Erased::new(frame);
         let outputs = blaze_build_script::outputs::Outputs::read(b"cargo::rustc-cfg=pkg_flag\n", "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle()).expect("the double's output reads");
-        match crate::scripts::outputs_record(name, &cells[..], crate::scripts::RanAs::Wasm, &outputs, "pkg 0.1.0") {
+        match crate::scripts::outputs_record(name, &cells[..], crate::scripts::RanAs::Native, &outputs, "pkg 0.1.0") {
             made @ crate::scripts::Ran::Made(_) => done(made, checkout, unkept),
             failed => done(failed, no_reads(plant), None),
         }

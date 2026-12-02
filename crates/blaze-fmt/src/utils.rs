@@ -109,7 +109,7 @@ fn format_restriction(
             }
             // FIXME use `segments_iter.intersperse("::").collect::<String>()` once
             // `#![feature(iter_intersperse)]` is re-stabilized.
-            let path = stdx::iter::IterExt::join(&mut segments_iter, "::");
+            let path = crate::iter::IterExt::join(&mut segments_iter, "::");
             let in_str = if *shorthand { "" } else { "in " };
 
             format!("{kw}({in_str}{path}) ")

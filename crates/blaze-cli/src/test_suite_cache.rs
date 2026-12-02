@@ -6,7 +6,7 @@
 //! `Maker`s and re-runs `Maker::verify` + CAS lookups + purity checks + `instance_key` hashing
 //! `N × 6,000` times over.
 //!
-//! [`SuiteCache`] keeps ONE `Walk`, ONE `TestMaker`, ONE `(instance_key, content_key)` verified
+//! [`SuiteCache`] keeps ONE `Walk`, ONE lazy `SerialMaker`, ONE `(instance_key, content_key)` verified
 //! set (pre-seeded from `test_cache.rs` under today's unforgeable `Certificate`), and ONE map of
 //! already-resolved [`CachedPub`] functions and [`CachedDatum`] statics/vtables per suite.
 //!
@@ -34,7 +34,7 @@ use blaze_ladder::body_ids::{
 use blaze_ladder::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView, each_static_named, each_vtable_datum, entry_record};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, content_key};
 use blaze_ladder::code_records::reads::Verdict;
-use blaze_ladder::run::make_one::{ByKind, MOST_WALKED, MakeWatch, Maker, NamesRecords};
+use blaze_ladder::run::make_one::{ByKind, MOST_WALKED, MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{MakerKind, MakerStart, Roots, StartHead};
 use blaze_ladder::run::RunError as LadderRunError;
 use blaze_launch::wire::RecordId;
@@ -47,16 +47,20 @@ use blaze_screen::{Answered, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 
+use crate::code_pool::{CodePool, SerialMaker, SuiteRequest};
 use crate::run_bytes::Sent;
 use crate::run_fault::{Named, Places, SiteShown};
 use crate::run_ids::{ReadableRunIds, RunIds, Runnable};
 use crate::run_parent::{
     self, Codes, FIRST_CALL_SPAN, HOW_FOUND, HOW_MADE, HOW_NO_RECORD, HOW_SPECIAL, HOW_STALE, Needs, ParentError, Resolve,
-    Resolved, RunMaker, Start as _, Tally,
+    Resolved, Start as _, Tally,
 };
 use crate::test_cache::{EnteredFn, check_datum_purity, check_record_purity};
-use crate::test_drive::Job;
 use crate::test_loop::SuiteId;
+
+/// Coordinator-side lazy serial maker sealed through [`CodePool::serial_maker`].
+type SuiteSerialMaker<'h> =
+    SerialMaker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
 
 /// Cap on warm suite functions queued for batch pre-publishing per suite (rule 18).
 const WARM_CAP: usize = 16_384;
@@ -113,12 +117,12 @@ pub(crate) struct StepCounts {
 use crate::test_cache::is_closed_verified_entry;
 
 /// Lazily-initialized [`Make`] adapter that consults `SuiteCache`'s verified sets in O(1) before
-/// ever constructing the command-thread [`RunMaker`]. On warm `BZTV` hits (including closed
+/// ever constructing the command-thread [`SuiteSerialMaker`]. On warm `BZTV` hits (including closed
 /// `std`/`core`/`alloc`/dep hits across workspace edits) and on cold `Codes::Pooled` misses
-/// (dispatched to off-thread `CodePool` workers), no command-thread `Maker` is constructed.
+/// (dispatched to off-thread `code_pool` workers), no command-thread `Maker` is constructed.
 struct LazyVerifyingMaker<'a, 'h> {
     names: NamesRecords<'h>,
-    builder: &'a Builder,
+    builder: &'h Builder,
     typed: crate::engine_body_record::TypedFrom<'h>,
     tables: Alloc<'static>,
     make_watch: MakeWatch<'static>,
@@ -127,22 +131,29 @@ struct LazyVerifyingMaker<'a, 'h> {
     ids: ReadableRunIds<'h>,
     enclosers: LocalEnclosers,
     shared_front: Option<&'a blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
-    maker: &'a mut Option<RunMaker<'h>>,
+    maker: &'a mut Option<SuiteSerialMaker<'h>>,
     verified_closed: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_workspace: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_dirty: &'a mut bool,
 }
 
 impl<'h> LazyVerifyingMaker<'_, 'h> {
-    fn ensure_maker(&mut self) -> Result<&mut RunMaker<'h>, LadderRunError> {
+    fn ensure_maker(&mut self) -> Result<&mut SuiteSerialMaker<'h>, LadderRunError> {
         let want = MakerKind::of(self.entry, self.start);
         let shared_front = self.shared_front;
         let maker = self.maker.get_or_insert_with(|| {
-            let mut made = Maker::of_start(self.names, self.entry, self.start, ByKind::new(self.typed.over(self.ids)), self.builder, Some(self.make_watch), self.tables);
-            if let Some(sf) = shared_front {
-                made.share_front(std::sync::Arc::clone(sf));
-            }
-            made
+            CodePool::serial_maker::<Runnable, _>(
+                self.names,
+                self.entry,
+                self.start,
+                ByKind::new(self.typed.over(self.ids)),
+                self.builder,
+                Some(self.make_watch),
+                shared_front,
+                None,
+                None,
+                self.tables,
+            )
         });
         if maker.made_for() != want
             || (matches!(self.start, MakerStart::Direct(_)) && !maker.set_direct_entry(self.entry, self.start))
@@ -158,7 +169,7 @@ impl<'h> LazyVerifyingMaker<'_, 'h> {
 
 impl Make for LazyVerifyingMaker<'_, '_> {
     type Error = LadderRunError;
-    type Grant = Runnable;
+    type Grant = crate::code_pool::PoolGrant<Runnable>;
 
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         let enclosers = self.enclosers;
@@ -253,14 +264,14 @@ pub(crate) enum CrossSuiteVerdict {
     Retry,
 }
 
-/// Action for a child whose cross-suite `CodeRelay` answer did not verify against this suite.
+/// Action for a child whose cross-suite `MultiSuitePool` answer did not verify against this suite.
 pub(crate) enum RetryDecision {
     /// Another child in this suite already finished or abandoned `(row, epoch)`.
     AlreadyDone,
     /// Another child in this suite already submitted the suite-private retry for `(row, epoch)`.
     WaitPeer,
-    /// This child owns the suite-private retry (`CodeRelay::ask(child, None, job)`).
-    Submit(Job<'static>),
+    /// This child owns the suite-private retry (`MultiSuitePool::ask(child, None, job)`).
+    Submit(SuiteRequest),
 }
 
 /// Payload for submitting a cold row to `CodeRelay` from the child's turn.
@@ -322,7 +333,7 @@ impl<'a> ChildSent<'a> {
 /// Shared suite-level resolver state across all tests of one `Suite`.
 pub(crate) struct SuiteCache<'h> {
     names: NamesRecords<'h>,
-    builder: Builder,
+    builder: &'h Builder,
     typed: crate::engine_body_record::TypedFrom<'h>,
     tables: Alloc<'static>,
     make_watch: MakeWatch<'static>,
@@ -330,7 +341,7 @@ pub(crate) struct SuiteCache<'h> {
     walk: Walk<'static>,
     scratch: Scratch<'static>,
     list: DeclaredList<'static>,
-    maker: Option<RunMaker<'h>>,
+    maker: Option<SuiteSerialMaker<'h>>,
     verified_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_workspace: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_dirty: bool,
@@ -363,6 +374,7 @@ impl<'h> SuiteCache<'h> {
         make_watch: MakeWatch<'static>,
         shared_front: Option<blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     ) -> SuiteCache<'h> {
+        let builder: &'h Builder = names.frame.alloc(builder);
         SuiteCache {
             names,
             builder,
@@ -494,7 +506,7 @@ impl<'h> SuiteCache<'h> {
         let code_sym = CodeSymbol(symbol.0);
         let head = roots.head();
         let Some(row) = self.walk.row_of(&code_sym) else {
-            let Some(made) = roots.special(&code_sym, &self.builder, store, alloc)? else {
+            let Some(made) = roots.special(&code_sym, self.builder, store, alloc)? else {
                 return Ok(EnsureCached::Unknown);
             };
             cx.span(FIRST_CALL_SPAN).event(HOW_SPECIAL);
@@ -660,7 +672,7 @@ impl<'h> SuiteCache<'h> {
                 None
             } else {
                 let s_name = self.walk.name(at);
-                let ik = instance_key(CodeSymbol(static_sym), s_tabled, s_name, ids, &self.builder, &self.builder.producer, self.tables);
+                let ik = instance_key(CodeSymbol(static_sym), s_tabled, s_name, ids, self.builder, &self.builder.producer, self.tables);
                 let entered = ik.map(|ik| {
                     let mut name_copy = Vec::with_capacity_in(s_name.len(), self.tables);
                     name_copy.extend_from_slice(s_name);
@@ -698,7 +710,7 @@ impl<'h> SuiteCache<'h> {
             None
         } else {
             let name_slice = self.walk.name(row);
-            let inst_key = instance_key(code_sym, tabled, name_slice, ids, &self.builder, &self.builder.producer, self.tables);
+            let inst_key = instance_key(code_sym, tabled, name_slice, ids, self.builder, &self.builder.producer, self.tables);
             let entered = inst_key.map(|ik| {
                 let mut name_copy = Vec::with_capacity_in(name_slice.len(), self.tables);
                 name_copy.extend_from_slice(name_slice);
@@ -846,7 +858,7 @@ impl<'h> SuiteCache<'h> {
                 let span = cx.span(FIRST_CALL_SPAN);
                 let mut vm = LazyVerifyingMaker {
                     names: self.names,
-                    builder: &self.builder,
+                    builder: self.builder,
                     typed: self.typed,
                     tables: self.tables,
                     make_watch: self.make_watch,
@@ -861,16 +873,26 @@ impl<'h> SuiteCache<'h> {
                     verified_dirty: &mut self.verified_dirty,
                 };
                 let stepped = match codes {
-                    Codes::Serial => self
-                        .walk
-                        .one(row, ids, store, &self.builder, &self.builder.producer, &mut vm, &proof, &EntryForm, MOST_WALKED, &mut self.scratch)
-                        .map_err(|why| ParentError::Walk { symbol, why })?
-                        .stepped,
+                    Codes::Serial => CodePool::walk_one(
+                        &mut self.walk,
+                        row,
+                        ids,
+                        store,
+                        self.builder,
+                        &self.builder.producer,
+                        &mut vm,
+                        &proof,
+                        &EntryForm,
+                        MOST_WALKED,
+                        &mut self.scratch,
+                    )
+                    .map_err(|why| ParentError::Walk { symbol, why })?
+                    .stepped,
                     Codes::Pooled => {
                         let stale_before = self.walk.counts().stale_reads;
                         match self
                             .walk
-                            .begin(row, ids, store, &self.builder, &self.builder.producer, &mut vm, &EntryForm, MOST_WALKED, &mut self.scratch)
+                            .begin(row, ids, store, self.builder, &self.builder.producer, &mut vm, &EntryForm, MOST_WALKED, &mut self.scratch)
                             .map_err(|why| ParentError::Walk { symbol, why })?
                         {
                             Begun::Stepped(one) => one.stepped,
@@ -949,12 +971,12 @@ impl<'h> SuiteCache<'h> {
         local_enclosers_of(&self.walk, row, key)
     }
 
-    /// Builds a `CodePool` [`Job`] for `need`, copying the row's instance name into `alloc`.
-    pub(crate) fn job_for(&self, suite: SuiteId, need: &NeedAsk, alloc: SharedAlloc<'static>) -> Job<'static> {
+    /// Builds a `code_pool` [`SuiteRequest`] for `need`, copying the row's instance name into `alloc`.
+    pub(crate) fn job_for(&self, suite: SuiteId, need: &NeedAsk, alloc: SharedAlloc<'static>) -> SuiteRequest {
         let name_slice = self.walk.name(need.row);
         let mut name = SVec::with_capacity_in(name_slice.len(), alloc);
         name.extend_from_slice(name_slice);
-        Job { suite, order: need.order, name, proof: need.proof, entry: need.entry, start: need.start, enclosers: need.enclosers }
+        SuiteRequest { suite, order: need.order, name, proof: need.proof, entry: need.entry, start: need.start, enclosers: need.enclosers }
     }
 
     /// Verifies a `CodeRelay` entry produced by another suite before accepting it into this
@@ -1022,7 +1044,7 @@ impl<'h> SuiteCache<'h> {
         let name_slice = self.walk.name(row);
         let mut vm = LazyVerifyingMaker {
             names: self.names,
-            builder: &self.builder,
+            builder: self.builder,
             typed: self.typed,
             tables: self.tables,
             make_watch: self.make_watch,
@@ -1078,7 +1100,7 @@ impl<'h> SuiteCache<'h> {
         let name_slice = self.walk.name(row);
         let mut name = SVec::with_capacity_in(name_slice.len(), alloc);
         name.extend_from_slice(name_slice);
-        RetryDecision::Submit(Job { suite, order, name, proof, entry, start, enclosers })
+        RetryDecision::Submit(SuiteRequest { suite, order, name, proof, entry, start, enclosers })
     }
 
     /// Finishes an in-flight pooled row when a worker returns `entry`: stores into CAS via
@@ -1118,7 +1140,7 @@ impl<'h> SuiteCache<'h> {
                 watch.see(Step::Answered(Answered::Made));
                 let tabled = self.walk.tabled(row);
                 let name_slice = self.walk.name(row);
-                if let Some(ik) = instance_key(CodeSymbol(flight.symbol), tabled, name_slice, ids, &self.builder, &self.builder.producer, self.tables) {
+                if let Some(ik) = instance_key(CodeSymbol(flight.symbol), tabled, name_slice, ids, self.builder, &self.builder.producer, self.tables) {
                     let is_closed = is_closed_verified_entry(tabled, name_slice, entry, ids);
                     let inserted = if is_closed {
                         self.verified_closed.insert((ik.0.0, under.0.0))

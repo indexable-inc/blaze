@@ -7,7 +7,7 @@ use core::cmp::min;
 use crate::ast;
 use crate::ast::token::Delimiter;
 use crate::span::Span;
-use stdx::iter::IterExt;
+use crate::iter::IterExt;
 use blaze_trace::debug;
 
 use crate::closures;

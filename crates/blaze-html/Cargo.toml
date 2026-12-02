@@ -1,5 +1,6 @@
 [package]
 name = "blaze-html"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO HTML5 tokenizer, arena DOM, and visual block renderer with dark/light <picture> resolution and Markdown interoperability"
 publish = false
 

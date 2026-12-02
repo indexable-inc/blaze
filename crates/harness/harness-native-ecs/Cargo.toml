@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ecs"
+workspace = "../../../apps"
 description = "Typed, owning entity-component store over the vendored flecs (hyperion world layer); builds for wasm32 (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

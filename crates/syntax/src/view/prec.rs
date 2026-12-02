@@ -1,7 +1,7 @@
 //! Precedence of expression views, `ast/prec.rs` on views: when an expression needs
 //! parentheses where it stands or where it would replace another.
 
-use stdx::always;
+use crate::util::always;
 
 use crate::{
     T, TextSize, match_ast,

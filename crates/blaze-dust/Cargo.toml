@@ -1,5 +1,6 @@
 [package]
 name = "blaze-dust"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO progressive directory-size (dust/du) state machine with hardlink deduplication and bounded traversal on blaze-own explicit allocators"
 version = "0.0.0"
 edition = "2024"

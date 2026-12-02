@@ -1,5 +1,6 @@
 [package]
 name = "site-wasm"
+workspace = "../../../apps"
 description = "The renderer as a wasm module with a small C ABI (README.md, \"Wasm ABI\"): no imports, no JS glue."
 publish = false
 

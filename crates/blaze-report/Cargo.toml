@@ -32,7 +32,6 @@ blaze-text.workspace = true
 [dev-dependencies]
 # The report's deterministic CBOR, round-tripped in src/tests.rs.
 blaze-cbor.workspace = true
-stdx.workspace = true
 # The frame's properties and their planted-bug control.
 blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }

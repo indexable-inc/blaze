@@ -43,8 +43,8 @@ use blaze_export::{ExportLinkTimes, Exported, Panic, Platform, Profile, ProgramI
 use blaze_ladder::body_ids::Scratch;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle, SharedLazyFrontStats};
 use blaze_ladder::run::closure::SharedTyping;
+use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
-use blaze_ladder::run::make_one::{EmitMode, Maker};
 use blaze_ladder::run::special::run_roots;
 use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
 use bstd::Cx;
@@ -54,6 +54,7 @@ use bstd::mem::Frame;
 use bstd::out::Out;
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
+use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrRecord, MAX_WORKERS};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
@@ -72,7 +73,7 @@ use walk::{
     run_export_walk_phase, seed_export_walk_roots,
 };
 use walk_cache::{
-    DepBodyIrPool, EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, RowOutcome, WALK_ROW_SCRATCH_FRAME,
+    EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, RowOutcome, WALK_ROW_SCRATCH_FRAME,
     WalkEdgeRecorder, checkpoint_export_roots, export_lto_machine,
 };
 
@@ -469,15 +470,18 @@ fn export_program<'f>(
     );
     let export_workers = usize::try_from(standing.workers.get().min(cx.workers()).saturating_sub(1))
         .unwrap_or(0)
-        .min(crate::parallel_walk::MAX_WORKERS);
+        .min(MAX_WORKERS);
 
-    let mut maker = Maker::of_roots(
+    let mut maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
         names,
         maker_entry,
         &roots,
         SharedTyping::new(typed.over(ids), &shared_front, heap.alloc()),
         &builder,
         Some(blaze_ladder::run::make_one::MakeWatch::silent()),
+        Some(&shared_front),
+        None,
+        None,
         heap.alloc(),
     );
     let codes = HomeCodeStore::new(lent);
@@ -549,7 +553,7 @@ fn export_program<'f>(
     let row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>> = Vec::new_in(heap.shared());
     let pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
-    let pending_body_ir_puts: Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>> =
+    let pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
 
     let top_stats = CompileTopStats::new_in(heap.shared());
@@ -635,7 +639,7 @@ fn export_program<'f>(
             &walk,
             outcomes.as_slice(),
             0,
-            &maker,
+            maker.as_maker(),
             names.records,
             list,
             standing.err,
@@ -714,7 +718,7 @@ fn export_program<'f>(
             &walk,
             outcomes.as_slice(),
             walk_outcomes_len,
-            &maker,
+            maker.as_maker(),
             names.records,
             list,
             standing.err,
@@ -790,7 +794,7 @@ fn export_program<'f>(
         impl_shelf,
         list,
         &walk,
-        &maker,
+        maker.as_maker(),
         names.records,
         lent,
         &codes,

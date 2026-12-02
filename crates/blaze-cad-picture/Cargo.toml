@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad-picture"
+workspace = "../../apps"
 description = "Pictures of a CAD field (D183): a field tape seen from a view rendered to RGBA8 with each pixel's depth, by interval-segment ray marching that never steps past a wall however thin (sphere tracing's strides where the field is a distance, the interval's guarantee where it is not), normals from the field's gradient, fixed shading, the same bytes on every machine; PNG through blaze-cad-out; no_std, no alloc, no registry package"
 publish = false
 

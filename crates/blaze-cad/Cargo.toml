@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad"
+workspace = "../../apps"
 description = "The CAD library a program imports (D183): parts and placed assemblies, rounded edges with a solved distance grid, design checks with three-way verdicts and record keys (min_wall, no_interference, fits_within), mass properties in blaze-units' quantities, glTF export and pictures, one prelude; no_std, no alloc, no registry package"
 publish = false
 

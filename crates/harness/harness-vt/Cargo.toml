@@ -1,5 +1,6 @@
 [package]
 name = "harness-vt"
+workspace = "../../../apps"
 description = "The harness terminal state machine: blaze-vt (bstd::vt, a sans-IO terminal core) behind the small API the daemon and the native app use"
 license = "Apache-2.0"
 publish = false

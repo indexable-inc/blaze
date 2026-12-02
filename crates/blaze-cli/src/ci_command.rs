@@ -1037,6 +1037,7 @@ pub(crate) fn run(
                     fs,
                     env,
                     host,
+                    clock,
                     out,
                     err,
                     select,

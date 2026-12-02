@@ -1309,7 +1309,7 @@ mod dep_out_tests {
         }
         let mut record = AVec::new_in(alloc);
         outputs.encode(&mut record);
-        let mut bytes = std::vec![1u8];
+        let mut bytes = std::vec![crate::scripts::RanAs::Native as u8];
         bytes.extend_from_slice(&record);
         std::boxed::Box::leak(bytes.into_boxed_slice())
     }

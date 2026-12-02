@@ -16,7 +16,7 @@ impl Io {
     /// The target's own driver over `world.root`, made with the root of real-OS authority
     /// `os`: the form a program's entry (`bstd::rt::run_with`, `rt::launch_with`) and a native
     /// test (`bstd::testing::native`) make their world with.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ///
     /// The old form, until its callers hand the heap ([`Io::native_in_heap`]): its world's
     /// long-lived shared state is made in the process heap reached here.
@@ -27,7 +27,7 @@ impl Io {
     /// [`Io::native_in`] with the heap its long-lived shared state is made in (the pinned root
     /// directory, its lock runtime and each lock's worker slots) handed by the caller: the
     /// process's heap from the program's entry (D120), or a test's root.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn native_in_heap(os: &blaze_core::Os, world: NativeWorld<'_>, heap: crate::mem::Heap) -> Result<Io, OpenError> {
         open_native_in(os, world, None, heap.shared())
     }
@@ -35,7 +35,7 @@ impl Io {
     /// [`Io::native_in_heap`] over pre-built `workers` (registered with telemetry or slots):
     /// constructs the native world directly on `workers` without allocating a throwaway bare
     /// [`Workers`](crate::workers::Workers) reservation first.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn native_in_on_heap(
         os: &blaze_core::Os,
         world: NativeWorld<'_>,
@@ -48,12 +48,12 @@ impl Io {
 
 /// The heap of the old form [`Io::native_in`] (its one caller: blaze-launcher's `main`):
 /// AMBIENT, the one such call left in this file; it goes with it (tools/switches.txt).
-#[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn until_switched() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn open_native_in(
     os: &blaze_core::Os,
     world: NativeWorld<'_>,

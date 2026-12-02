@@ -1858,7 +1858,6 @@ impl<'f> Names<'f> {
         let mut modules = blaze_own::Vec::with_capacity_in(list.modules().count(), heap);
         for module in list.modules() {
             let ran_as = match module.ran_as {
-                1 => crate::scripts::RanAs::Wasm,
                 2 => crate::scripts::RanAs::Native,
                 _ => return Err(ListRefused::Fact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
             };

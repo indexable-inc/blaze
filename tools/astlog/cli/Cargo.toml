@@ -1,5 +1,6 @@
 [package]
 name = "astlog"
+workspace = "../../../apps"
 description = "Datalog over tree-sitter syntax trees, from the command line: query relations, scan for lint findings, apply rewrites"
 publish = false
 

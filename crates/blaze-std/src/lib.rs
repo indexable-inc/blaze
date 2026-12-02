@@ -341,7 +341,7 @@ pub mod pat_ty;
 pub use blaze_ecs as ecs;
 pub mod prefab;
 /// The native backend's reads of its host's facts.
-#[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
 pub mod pending;
 /// RFC 6901 JSON Pointer, RFC 7396 JSON Merge Patch, and bounded JSONPath queries over `blaze_data::Value`.

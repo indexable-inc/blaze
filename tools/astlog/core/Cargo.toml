@@ -1,5 +1,6 @@
 [package]
 name = "astlog-core"
+workspace = "../../../apps"
 description = "Datalog over tree-sitter syntax trees: patterns as relations, joins as rules, rewrites as templates"
 publish = false
 

@@ -1253,13 +1253,18 @@ pub trait Grant {}
 /// and the examples). Made only in this module; a maker taking it is its own instantiation
 /// (`Maker<'_, Fixture>`), never the production maker's.
 ///
+/// Gated behind `#[cfg(any(test, feature = "testing"))]` so production code is structurally
+/// forced to supply a real gate proof (`Grant`) via `Maker::of_start` / `Maker::of_roots`.
+///
 /// ```compile_fail
 /// // Outside body_ids.rs no fixture grant is made by hand: its field is private.
 /// let forged = blaze_ladder::body_ids::Fixture(());
 /// ```
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fixture(());
 
+#[cfg(any(test, feature = "testing"))]
 impl Grant for Fixture {}
 
 /// What a walk row is: a fn instance (its code record), a static (its datum) or a thread-local
@@ -1940,6 +1945,7 @@ impl<'a> Walk<'a> {
     ///
     /// A walk with no gate: its maker takes the [`Fixture`] grant, so a maker whose grant is the
     /// gate's proof cannot be driven by it (blaze-cli run_parent.rs steps under the gate).
+    #[cfg(any(test, feature = "testing"))]
     pub fn run<M: Make<Grant = Fixture>>(
         &mut self,
         entry: (ItemKey, &[u8]),

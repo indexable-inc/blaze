@@ -313,7 +313,7 @@ pub(crate) fn list(
         // package that is no member has no folder here and is named as not identified.
         let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
         let identity = match identity {
-            Ok(id) => id.with_wasm_features(lock.lock, &decoded.graph, unit.package, |dep_id| place.member_files(dep_id), scratch),
+            Ok(id) => id.with_unit_features(lock.lock, &decoded.graph, unit.package, |dep_id| place.member_files(dep_id), scratch),
             other => other,
         };
         let planned_entry = u32::try_from(idx).ok().and_then(|uid| {
@@ -474,7 +474,7 @@ pub(crate) fn run<'b>(
         )
     });
     let found = match identity.with_id(|id| find_module(&modules, id)) {
-        Ok((key, wasm_sha256)) => {
+        Ok((key, module_sha256)) => {
             let record_dir = modules.join("proc-macro/modules").join(&key);
             if !allowlisted
                 && crate::native_module_compile::cached_module_is_allowlisted_unsafe(&record_dir)
@@ -499,15 +499,15 @@ pub(crate) fn run<'b>(
                     key,
                 })
             } else {
-                Ok((key, wasm_sha256))
+                Ok((key, module_sha256))
             }
         }
         other => other,
     };
     match found {
-        Ok((_key, wasm_sha256)) => {
+        Ok((_key, module_sha256)) => {
             let mut made = Made::new_in(name, held);
-            made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.as_bytes());
+            made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());
             if let Some(dep_probes) = listed.dep_probes {
                 made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
             }

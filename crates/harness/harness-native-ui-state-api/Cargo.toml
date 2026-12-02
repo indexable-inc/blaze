@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-state-api"
+workspace = "../../../apps"
 description = "One-of state relations: on, selected, open; list binding (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

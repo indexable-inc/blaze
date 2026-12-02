@@ -3,6 +3,7 @@
 # over them. Every parse makes one; an edit makes a new one. (It began as rowan 0.17.0.)
 [package]
 name = "syntax-tree"
+workspace = "../../apps"
 version = "0.0.0"
 authors = ["Aleksey Kladov <aleksey.kladov@gmail.com>"]
 repository.workspace = true

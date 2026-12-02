@@ -203,13 +203,6 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 - **`worktree_and_index_counts_match_oracle`** *tested* (`crates/blaze-git/src/tests.rs`): racy edits, deletions, staged changes, and conflicts are counted identically to the reference construction across random working-tree states.
   Controls: `skip_merge_second_parent`, `skip_racy_hash_check`, `skip_conflict_count`, `skip_staged_diff`, `ignore_negation`.
 
-### blaze-graph
-
-- **`a_worker_that_cannot_park_stops_the_pool_and_its_scoped_waiter_fails_with_the_wait`** *tested* (`crates/blaze-graph/src/pool.rs`): a pool whose worker cannot park stops with the park's error, and a thread that waits on a scope of it fails with that error, naming the worker and the wait, within a bound: none waits for jobs no worker is left to run.
-  Controls: `a_worker_that_ends_silently`, `a_sandboxed_process_on_the_ring`.
-- **`a_sandboxed_process_parks_its_workers_with_no_io_uring`** *tested* (`crates/blaze-graph/src/pool.rs`): a process the sandbox launcher marked, under a filter that refuses io_uring as the sandbox's does, parks and wakes its pool's workers and runs a parallel loop to its end on the direct driver, and makes no ring.
-  Controls: `a_worker_that_ends_silently`, `a_sandboxed_process_on_the_ring`.
-
 ### blaze-h2
 
 - **`back_to_back_delivers_every_byte_once`** *tested* (`crates/blaze-h2/src/tests/conn_props.rs`): back-to-back HTTP/2 connections deliver every request and response body byte exactly once and in order under arbitrary framing and chunk splits while keeping all flow-control windows valid.
@@ -448,11 +441,6 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 - **`a_parameter_is_data_whatever_its_bytes`** *tested* (`crates/blaze-sqlite/src/tests/injection.rs`): whatever bytes a text or blob parameter carries, the statement executed is the one written: after every insert, update, select and delete the table's rows equal a model's that treats each value as data, the table still exists with its schema, and each value read back is byte-equal to the one bound.
   Controls: `a_value_spliced_into_the_text`.
 
-### blaze-squeeze
-
-- **`every_record_comes_back_with_its_dictionary_or_none`** *tested* (`crates/blaze-squeeze/src/tests.rs`): every squeezed record round-trips only with its exact dictionary, refuses trailing or corrupt bytes, and rejects decoded sizes over the limit before growing the output.
-  Controls: `a_record_naming_another_dictionary`, `trailing_bytes_kept`, `the_limit_ignored`.
-
 ### blaze-std
 
 - **`property_strip_inverts_styled_and_preserves_width`** *tested* (`crates/blaze-std/src/ansi.rs`): stripping ANSI styling recovers the original text and preserves visible width.
@@ -614,34 +602,10 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 - **`snapshot_round_trip_preserves_terminal_state`** *tested* (`crates/blaze-vt/src/snapshot_tests.rs`): for any drawn VT stream, `snapshot_vt` -> `restore_vt_snapshot` produces a terminal whose screens, scrollback, styles, graphemes, hyperlinks, soft-wraps, cursor, modes, margins, colors, title, cwd, and subsequent resize reflow match the original.
   Controls: `every_snapshot_plant`.
 
-### blaze-watch
-
-- **`every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay`** *simulated* (`crates/blaze-watch/src/sim/helper.rs`): every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
-  Controls: `a_helper_that_answers_before_its_flush_cookie`, `an_event_id_barrier_answered_before_the_pending_batch`, `a_helper_that_survives_a_binary_change`, `a_cap_that_drops_names_silently`, `a_helper_that_vouches_past_dropped_events`, `an_ask_with_no_deadline`.
-- **`a_resumed_feed_delivers_each_item_once_or_a_gap`** *tested* (`crates/blaze-watch/src/sim/resume.rs`): a resumed event feed delivers every pushed item in order at most once without repeating items across reconnects, announcing a gap whenever items were evicted.
-  Controls: `a_resume_that_repeats_an_item`.
-- **`rings_lose_only_the_oldest_and_never_block`** *tested* (`crates/blaze-watch/src/sim/ring.rs`): producer pushes to the telemetry ring never block, readers never observe torn entries, and reported gaps cover overwritten oldest entries with exact counts.
-  Controls: `a_torn_entry`, `a_wrong_gap_count`, `a_producer_that_waits`.
-- **`the_helper_names_every_change_since_a_place_or_cannot_vouch`** *simulated* (`crates/blaze-watch/src/sim/since.rs`): the change watcher names every change since a valid saved place after a flush barrier or refuses to vouch on overflow, dead instance, or forgotten place.
-  Controls: `an_answer_with_no_flush`, `an_ask_joined_to_an_earlier_flush`, `an_overflow_taken_as_whole`, `a_place_of_a_dead_instance_accepted`, `names_dropped_without_forgetting_their_places`.
-- **`a_slow_page_never_grows_the_viewer`** *tested* (`crates/blaze-watch/src/sim/viewer.rs`): the viewer bounds slow-page queues, checks origin and pairing keys before routing or toggling, and expires idle viewers without holding resources forever.
-  Controls: `a_page_queue_past_its_bound`, `a_route_before_the_origin_check`, `a_toggle_before_the_key_check`, `a_page_that_holds_the_viewer_forever`.
-
 ### blaze-zstd
 
 - **`property_zstd_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-zstd/src/tests.rs`): RFC 8878 Zstandard compression and decompression round-trip across arbitrary inputs and hostile bytes never panic.
   Controls: `skipped_checksum`.
-
-### const-ast
-
-- **`a_splice_is_one_element_naming_the_input`** *tested* (`crates/const-ast/src/tests.rs`): a splice is one element, `SPLICE` with the input's number as its kind, size 1, and the spliced element's number as its span; a token's splice inside `wrap` is the wrapping nodes, outer to inner, each holding the rest. The control is the same splices of input 0, whose kinds differ.
-  Controls: `a_size_off_by_one`.
-- **`every_node_kind_is_public`** *tested* (`crates/const-ast/src/tests.rs`): every node kind of the grammar is a `Kind` constant (so a macro can open any node the parser makes) and has its number in `kinds.rs`, and `Kind` names nothing else. The control: the list without one name is caught, naming it.
-  Controls: `a_size_off_by_one`.
-- **`a_close_out_of_order_panics`** *tested* (`crates/const-ast/src/tests.rs`): `close` closes only the innermost open node.
-  Controls: `a_size_off_by_one`.
-- **`a_full_fixed_builder_panics_naming_its_size`** *tested* (`crates/const-ast/src/tests.rs`): a fixed builder never writes past its arrays, and says how many they hold.
-  Controls: `a_size_off_by_one`.
 
 ### harness-chat-library
 
@@ -856,11 +820,6 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 
 - **`an_overlay_reads_as_the_copy`** *tested* (`crates/blaze-typeck/src/overlay_tests.rs`): a body type table overlay answers every read identically to a full copy of the base table and never reads IDs added to the base after the overlay was created.
   Controls: `a_later_base_id`.
-
-### const-ast
-
-- **`every_item_rebuilt_is_the_parsers`** *tested* (`crates/const-ast/src/tests.rs`): a tree copied element by element through `Builder::over` (open, token_at, close) has the kinds, sizes (`ends[i] - i`), spans and texts of the tree it was copied from, for every item of every file of the corpus `the_views_are_syntax_asts` walks: the builder can write every tree the parser makes, and sizes are relative, so an item rebuilt alone is the same run of elements it is inside its file. The control is `the_oracle_catches_a_size_off_by_one`.
-  Controls: `a_size_off_by_one`.
 
 ### harness-native
 

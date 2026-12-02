@@ -26,11 +26,6 @@ use blaze_build_script::served::{InPackage, in_package};
 use blaze_expand::ProcKind;
 use blaze_manifest::lock::{Checksum, Lock, LockSource};
 
-/// The target a module is built for.
-pub const TARGET_JSON: &[u8] = include_bytes!("../guest/wasm32-wasip1-macro.json");
-/// The shim linked into each module.
-pub const SHIM: &[u8] = include_bytes!("../guest/shim.rs");
-
 /// A proc-macro crate as the lock and the unit graph name it.
 #[derive(Clone, Debug)]
 pub struct CrateId<'s> {
@@ -66,9 +61,9 @@ pub enum ClosureError {
     NotLocked { name: String, version: String },
     /// A path package in the closure: its sources are pinned by nothing in the lock.
     Unpinned { name: String, version: String },
-    /// The resolved `wasm64-blaze-wasip1` unit graph has no unique `ProcMacro` unit matching this
+    /// The resolved unit graph has no unique `ProcMacro` unit matching this
     /// package and containing its requested feature set.
-    WasmRootMissing { name: String, version: String },
+    ProcMacroRootMissing { name: String, version: String },
 }
 
 impl core::fmt::Display for ClosureError {
@@ -78,8 +73,8 @@ impl core::fmt::Display for ClosureError {
             ClosureError::Unpinned { name, version } => {
                 write!(f, "{name} {version} is a path package under a proc-macro crate: the lock pins nothing of its sources")
             }
-            ClosureError::WasmRootMissing { name, version } => {
-                write!(f, "{name} {version}: no unique matching ProcMacro unit containing requested features in the wasm64 unit graph")
+            ClosureError::ProcMacroRootMissing { name, version } => {
+                write!(f, "{name} {version}: no unique matching ProcMacro unit containing requested features in the unit graph")
             }
         }
     }
@@ -534,22 +529,22 @@ pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
     }
 }
 
-/// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified feature sets (bound to
+/// Folds the resolved host unit-graph dependency closure's unified feature sets (bound to
 /// each package's source pin — registry checksum/source, git commit+URL, or path files digest)
 /// into a proc-macro crate's `deps` digest so enabling, removing, or swapping features across
 /// dependencies (including same-name/same-version packages from different sources and dependency
 /// build-script closures) invalidates the module key (rule 21).
 ///
-/// Prefers a unique exact `(package, UnitKind::ProcMacro, features)` match in `wasm_graph`, else
-/// accepts a unique feature superset when WASI target-gated dependencies unify extra features onto
+/// Prefers a unique exact `(package, UnitKind::ProcMacro, features)` match in `unit_graph`, else
+/// accepts a unique feature superset when target-gated dependencies unify extra features onto
 /// the proc-macro unit (folding those extra root features into the digest, rule 21). Returns
-/// [`ClosureError::WasmRootMissing`] when missing or ambiguous, and refuses any reachable
+/// [`ClosureError::ProcMacroRootMissing`] when missing or ambiguous, and refuses any reachable
 /// `LockSource::Path` dependency whose digest cannot be supplied ([`ClosureError::Unpinned`],
 /// rule 3).
-pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::Allocator + Copy>(
+pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     lock_deps: &str,
     lock: &Lock<'_>,
-    wasm_graph: &blaze_unit_graph::UnitGraph<'_>,
+    unit_graph: &blaze_unit_graph::UnitGraph<'_>,
     package: blaze_manifest::lock::LockId,
     features: &[S],
     mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<D>,
@@ -566,7 +561,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
     let mut exact_count: usize = 0;
     let mut superset_idx: Option<usize> = None;
     let mut superset_count: usize = 0;
-    for (i, u) in wasm_graph.units.iter().enumerate() {
+    for (i, u) in unit_graph.units.iter().enumerate() {
         if u.package != package || u.kind != blaze_unit_graph::UnitKind::ProcMacro {
             continue;
         }
@@ -583,14 +578,14 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         }
     }
     #[derive(Clone, Copy)]
-    enum MatchedWasmRoot {
+    enum MatchedRoot {
         Exact(usize),
         Superset(usize),
     }
     let matched = if exact_count == 1 {
-        exact_idx.map(MatchedWasmRoot::Exact)
+        exact_idx.map(MatchedRoot::Exact)
     } else if exact_count == 0 && superset_count == 1 {
-        superset_idx.map(MatchedWasmRoot::Superset)
+        superset_idx.map(MatchedRoot::Superset)
     } else {
         None
     };
@@ -598,23 +593,23 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         let root_pkg = lock.package(package);
         let mut version = blaze_own::String::new_in(alloc);
         let _ = write!(version, "{}", root_pkg.version);
-        return Err(ClosureError::WasmRootMissing {
+        return Err(ClosureError::ProcMacroRootMissing {
             name: root_pkg.name.as_str().to_owned(),
             version: version.as_str().to_owned(),
         });
     };
     let root_idx = match matched_root {
-        MatchedWasmRoot::Exact(i) | MatchedWasmRoot::Superset(i) => i,
+        MatchedRoot::Exact(i) | MatchedRoot::Superset(i) => i,
     };
-    let mut visited = blaze_own::Vec::with_capacity_in(wasm_graph.units.len(), alloc);
-    visited.resize(wasm_graph.units.len(), false);
+    let mut visited = blaze_own::Vec::with_capacity_in(unit_graph.units.len(), alloc);
+    visited.resize(unit_graph.units.len(), false);
     let mut stack = blaze_own::Vec::new_in(alloc);
     let push_deps = |u: &blaze_unit_graph::Unit<'_>,
                      visited: &mut blaze_own::Vec<bool, A>,
                      stack: &mut blaze_own::Vec<usize, A>| {
         for dep in u.deps.iter() {
             let didx = dep.unit.index();
-            if wasm_graph
+            if unit_graph
                 .units
                 .get(didx)
                 .is_some_and(|du| matches!(du.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro))
@@ -634,7 +629,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             && !*slot
         {
             *slot = true;
-            if let Some(bs_unit) = wasm_graph.units.get(bs_id.index()) {
+            if let Some(bs_unit) = unit_graph.units.get(bs_id.index()) {
                 push_deps(bs_unit, visited, stack);
             }
         }
@@ -642,7 +637,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
     if let Some(slot) = visited.get_mut(root_idx) {
         *slot = true;
     }
-    if let Some(root_u) = wasm_graph.units.get(root_idx) {
+    if let Some(root_u) = unit_graph.units.get(root_idx) {
         push_deps(root_u, &mut visited, &mut stack);
         push_build_script(root_u, &mut visited, &mut stack);
     }
@@ -652,8 +647,8 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         path_cache.push(None);
     }
     let mut rows = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
-    if matches!(matched_root, MatchedWasmRoot::Superset(_))
-        && let Some(root_u) = wasm_graph.units.get(root_idx)
+    if matches!(matched_root, MatchedRoot::Superset(_))
+        && let Some(root_u) = unit_graph.units.get(root_idx)
     {
         let mut rfeats = blaze_own::Vec::with_capacity_in(root_u.features.len(), alloc);
         for f in root_u.features.iter() {
@@ -662,7 +657,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         rfeats.sort_unstable();
         rfeats.dedup();
         let mut row = blaze_own::String::new_in(alloc);
-        row.push_str("root-wasm-features ");
+        row.push_str("root-unit-features ");
         for (i, f) in rfeats.iter().enumerate() {
             if i > 0 {
                 row.push(',');
@@ -672,7 +667,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         rows.push(row);
     }
     while let Some(idx) = stack.pop() {
-        let Some(u) = wasm_graph.units.get(idx) else { continue };
+        let Some(u) = unit_graph.units.get(idx) else { continue };
         push_deps(u, &mut visited, &mut stack);
         push_build_script(u, &mut visited, &mut stack);
         let mut ufeats = blaze_own::Vec::with_capacity_in(u.features.len(), alloc);
@@ -735,7 +730,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
     rows.dedup_by(|a, b| a.as_str() == b.as_str());
     let mut joined = blaze_own::String::new_in(alloc);
     joined.push_str(lock_deps);
-    joined.push_str("\nwasm64-dep-features\n");
+    joined.push_str("\nproc-macro-dep-features\n");
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
             joined.push('\n');
@@ -760,7 +755,7 @@ pub fn identity(id: &CrateId<'_>) -> String {
         // Native form 1: direct in-process native shared library (`module.dylib` on macOS,
         // `module.so` on Linux), keyed by host arch+OS so stale `.wasm` files from older homes
         // or cross-architecture libraries never collide (Rule 21).
-        "{MODULE_HEADER}\nhost {}-{}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder native\n",
+        "{MODULE_HEADER}\nhost {}-{}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\nprofile debug-assertions std-release ub-checks-off\nbuilder native\n",
         std::env::consts::ARCH,
         std::env::consts::OS,
         id.name,
@@ -769,8 +764,6 @@ pub fn identity(id: &CrateId<'_>) -> String {
         features.join(","),
         // The pinned nightly: the bridge's sources and the std a module is built with.
         blaze_pins::TOOLCHAIN,
-        sha256_hex(TARGET_JSON),
-        sha256_hex(SHIM),
     )
 }
 
@@ -1046,22 +1039,22 @@ mod header_tests {
     }
 
     #[test]
-    fn deps_with_wasm_features_invalidates_when_wasi_dep_feature_changes() {
+    fn deps_with_unit_features_invalidates_when_dep_feature_changes() {
         use blaze_manifest::lock::LockId;
         use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
         let lock_text = "version = 4\n\n\
-            [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"wasi_helper\"]\n\n\
-            [[package]]\nname = \"wasi_helper\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
+            [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"dep_helper\"]\n\n\
+            [[package]]\nname = \"dep_helper\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
-        let mk_wasm_graph = |wasi_feats: &[&str]| {
+        let mk_unit_graph = |dep_feats_in: &[&str]| {
             let mut pm_deps = OwnVec::new_in(alloc);
-            pm_deps.push(UnitDep { name: Text::from_str_in("wasi_helper", alloc), unit: UnitId(1) });
+            pm_deps.push(UnitDep { name: Text::from_str_in("dep_helper", alloc), unit: UnitId(1) });
             let mut dep_feats = OwnVec::new_in(alloc);
-            for f in wasi_feats {
+            for f in dep_feats_in {
                 dep_feats.push(Text::from_str_in(f, alloc));
             }
             let mut units = OwnVec::new_in(alloc);
@@ -1083,13 +1076,13 @@ mod header_tests {
             });
             units.push(Unit {
                 package: LockId(1),
-                name: Text::from_str_in("wasi_helper", alloc),
+                name: Text::from_str_in("dep_helper", alloc),
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-                crate_name: Text::from_str_in("wasi_helper", alloc),
+                crate_name: Text::from_str_in("dep_helper", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: dep_feats,
                 cfg: OwnVec::new_in(alloc),
@@ -1100,15 +1093,15 @@ mod header_tests {
             UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
         };
 
-        let wg_on = mk_wasm_graph(&["extra_wasi"]);
-        let wg_off = mk_wasm_graph(&[]);
-        let d_on = deps_with_wasm_features("same-lock-closure", &lock, &wg_on, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
-        let d_off = deps_with_wasm_features("same-lock-closure", &lock, &wg_off, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_off");
-        assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a WASI-only dep feature toggles");
+        let ug_on = mk_unit_graph(&["extra_feat"]);
+        let ug_off = mk_unit_graph(&[]);
+        let d_on = deps_with_unit_features("same-lock-closure", &lock, &ug_on, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
+        let d_off = deps_with_unit_features("same-lock-closure", &lock, &ug_off, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_off");
+        assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a dep feature toggles");
     }
 
     #[test]
-    fn deps_with_wasm_features_distinguishes_same_name_version_different_source_feature_swap() {
+    fn deps_with_unit_features_distinguishes_same_name_version_different_source_feature_swap() {
         use blaze_manifest::lock::LockId;
         use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -1123,7 +1116,7 @@ mod header_tests {
             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/dup.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n";
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
-        let mk_wasm_graph = |feats_reg: &[&str], feats_git: &[&str]| {
+        let mk_unit_graph = |feats_reg: &[&str], feats_git: &[&str]| {
             let mut pm_deps = OwnVec::new_in(alloc);
             pm_deps.push(UnitDep { name: Text::from_str_in("dup_reg", alloc), unit: UnitId(1) });
             pm_deps.push(UnitDep { name: Text::from_str_in("dup_git", alloc), unit: UnitId(2) });
@@ -1186,10 +1179,10 @@ mod header_tests {
             UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
         };
 
-        let wg_ab = mk_wasm_graph(&["feat_a"], &["feat_b"]);
-        let wg_ba = mk_wasm_graph(&["feat_b"], &["feat_a"]);
-        let d_ab = deps_with_wasm_features("same-lock-closure", &lock, &wg_ab, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ab");
-        let d_ba = deps_with_wasm_features("same-lock-closure", &lock, &wg_ba, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ba");
+        let ug_ab = mk_unit_graph(&["feat_a"], &["feat_b"]);
+        let ug_ba = mk_unit_graph(&["feat_b"], &["feat_a"]);
+        let d_ab = deps_with_unit_features("same-lock-closure", &lock, &ug_ab, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ab");
+        let d_ba = deps_with_unit_features("same-lock-closure", &lock, &ug_ba, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ba");
         assert_ne!(
             d_ab.as_str(),
             d_ba.as_str(),
@@ -1198,7 +1191,7 @@ mod header_tests {
     }
 
     #[test]
-    fn deps_with_wasm_features_rejects_mismatched_root_traverses_dep_build_scripts_and_refuses_unpinned_paths() {
+    fn deps_with_unit_features_rejects_mismatched_root_traverses_dep_build_scripts_and_refuses_unpinned_paths() {
         use blaze_manifest::lock::LockId;
         use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -1207,11 +1200,11 @@ mod header_tests {
         // Packages:
         //   0: demo_pm (proc-macro)
         //   1: dep_lib (registry lib with a build.rs)
-        //   2: wasi_bs_helper (WASI-only path build-dependency of dep_lib's build.rs)
+        //   2: bs_helper (path build-dependency of dep_lib's build.rs)
         let lock_text = "version = 4\n\n\
             [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"dep_lib\"]\n\n\
-            [[package]]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndependencies = [\"wasi_bs_helper\"]\n\n\
-            [[package]]\nname = \"wasi_bs_helper\"\nversion = \"0.1.0\"\n";
+            [[package]]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndependencies = [\"bs_helper\"]\n\n\
+            [[package]]\nname = \"bs_helper\"\nversion = \"0.1.0\"\n";
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
@@ -1242,80 +1235,80 @@ mod header_tests {
             }
         };
 
-        // wasm_graph:
+        // unit_graph:
         //   0: demo_pm (ProcMacro, features=["feat_a"]) -> [1 (dep_lib)]
         //   1: dep_lib (Lib, build_script=Some(2))
-        //   2: dep_lib (BuildScript) -> [3 (wasi_bs_helper)]
-        //   3: wasi_bs_helper (Lib, path)
+        //   2: dep_lib (BuildScript) -> [3 (bs_helper)]
+        //   3: bs_helper (Lib, path)
         let mut units = OwnVec::new_in(alloc);
         units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a"], &[("dep_lib", 1)], None));
         units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
-        units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("wasi_bs_helper", 3)], None));
-        units.push(mk_unit(2, "wasi_bs_helper", UnitKind::Lib, &[], &[], None));
-        let wg = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("bs_helper", 3)], None));
+        units.push(mk_unit(2, "bs_helper", UnitKind::Lib, &[], &[], None));
+        let ug = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
-        // 1. Mismatched feature set (asking for ["feat_b"] when wasm_graph only has ["feat_a"])
-        //    must return `Err(ClosureError::WasmRootMissing)` instead of folding another variant.
-        let err_mismatch = deps_with_wasm_features("base", &lock, &wg, LockId(0), &["feat_b"], |_| Some("helper-v1"), alloc)
+        // 1. Mismatched feature set (asking for ["feat_b"] when unit_graph only has ["feat_a"])
+        //    must return `Err(ClosureError::ProcMacroRootMissing)` instead of folding another variant.
+        let err_mismatch = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_b"], |_| Some("helper-v1"), alloc)
             .expect_err("mismatched proc-macro features must be rejected");
         assert_eq!(
             err_mismatch,
-            ClosureError::WasmRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
+            ClosureError::ProcMacroRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
         );
 
-        // 2. Reachable dep's `build_script` WASI-only path build-dep MUST enter and invalidate the key.
-        let d_v1 = deps_with_wasm_features("base", &lock, &wg, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
+        // 2. Reachable dep's `build_script` path build-dep MUST enter and invalidate the key.
+        let d_v1 = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
             .expect("d_v1");
-        let d_v2 = deps_with_wasm_features("base", &lock, &wg, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v2"), alloc)
+        let d_v2 = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v2"), alloc)
             .expect("d_v2");
         assert_ne!(
             d_v1.as_str(),
             d_v2.as_str(),
-            "editing a dependency build-script's WASI-only path helper must move the proc-macro key"
+            "editing a dependency build-script's path helper must move the proc-macro key"
         );
 
         // 3. Unpinned/missing digest for a reachable path dependency must return `Err(ClosureError::Unpinned)`
         //    instead of silently succeeding with `"path:unpinned"`.
-        let err_unpinned = deps_with_wasm_features("base", &lock, &wg, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
+        let err_unpinned = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
             .expect_err("missing digest for reachable path dep must be refused");
         assert_eq!(
             err_unpinned,
-            ClosureError::Unpinned { name: "wasi_bs_helper".to_owned(), version: "0.1.0".to_owned() }
+            ClosureError::Unpinned { name: "bs_helper".to_owned(), version: "0.1.0".to_owned() }
         );
 
-        // 4. WASI-added superset feature on ProcMacro root succeeds and invalidates the key (rule 21),
-        //    while missing requested features and ambiguous supersets still return `WasmRootMissing`.
-        let mut wg_sup_units = OwnVec::new_in(alloc);
-        wg_sup_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_extra"], &[("dep_lib", 1)], None));
-        wg_sup_units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
-        wg_sup_units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("wasi_bs_helper", 3)], None));
-        wg_sup_units.push(mk_unit(2, "wasi_bs_helper", UnitKind::Lib, &[], &[], None));
-        let wg_sup = UnitGraph { units: wg_sup_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        // 4. Unified superset feature on ProcMacro root succeeds and invalidates the key (rule 21),
+        //    while missing requested features and ambiguous supersets still return `ProcMacroRootMissing`.
+        let mut ug_sup_units = OwnVec::new_in(alloc);
+        ug_sup_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_unified"], &[("dep_lib", 1)], None));
+        ug_sup_units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
+        ug_sup_units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("bs_helper", 3)], None));
+        ug_sup_units.push(mk_unit(2, "bs_helper", UnitKind::Lib, &[], &[], None));
+        let ug_sup = UnitGraph { units: ug_sup_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
-        let d_sup = deps_with_wasm_features("base", &lock, &wg_sup, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
-            .expect("unique WASI feature superset must succeed");
+        let d_sup = deps_with_unit_features("base", &lock, &ug_sup, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
+            .expect("unique feature superset must succeed");
         assert_ne!(
             d_sup.as_str(),
             d_v1.as_str(),
-            "WASI-added root feature on ProcMacro must invalidate the module key (rule 21)"
+            "unified extra root feature on ProcMacro must invalidate the module key (rule 21)"
         );
 
-        let err_sup_missing = deps_with_wasm_features("base", &lock, &wg_sup, LockId(0), &["feat_a", "missing"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
+        let err_sup_missing = deps_with_unit_features("base", &lock, &ug_sup, LockId(0), &["feat_a", "missing"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
             .expect_err("missing requested feature must still fail closed");
         assert_eq!(
             err_sup_missing,
-            ClosureError::WasmRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
+            ClosureError::ProcMacroRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
         );
 
-        let mut wg_ambig_units = OwnVec::new_in(alloc);
-        wg_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_x"], &[], None));
-        wg_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_y"], &[], None));
-        let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-        let err_ambig = deps_with_wasm_features("base", &lock, &wg_ambig, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
+        let mut ug_ambig_units = OwnVec::new_in(alloc);
+        ug_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_x"], &[], None));
+        ug_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_y"], &[], None));
+        let ug_ambig = UnitGraph { units: ug_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let err_ambig = deps_with_unit_features("base", &lock, &ug_ambig, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
             .expect_err("ambiguous superset units must fail closed");
         assert_eq!(
             err_ambig,
-            ClosureError::WasmRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
+            ClosureError::ProcMacroRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
         );
     }
 

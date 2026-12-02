@@ -1,5 +1,6 @@
 [package]
 name = "blaze-shell-config"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO user configuration parser (~/.config/blaze-shell/config.toml) using blaze-own explicit allocators and blaze-toml"
 version = "0.0.0"
 edition = "2024"

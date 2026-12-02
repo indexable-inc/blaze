@@ -41,8 +41,6 @@ blaze-keyed.workspace = true
 blaze-hash.workspace = true
 # Hex, its one home: record and root names, digests in findings and errors, the JIT manifest.
 blaze-hex.workspace = true
-# The checkout's journal helper (journal_ask.rs, journal_helper.rs): wire, lifecycle core, and places.
-blaze-watch.workspace = true
 # Safe POSIX syscalls (`openat`, `fchmod`, `stat_at`, `kill`).
 blaze-sys.workspace = true
 # The system, reached only through bstd: the files, the output, the host's core count, frames.

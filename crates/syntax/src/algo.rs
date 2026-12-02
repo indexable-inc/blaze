@@ -1,6 +1,6 @@
 //! Collection of assorted algorithms for syntax trees.
 
-use stdx::iter::IterExt;
+use crate::util::IterExt;
 
 use crate::{
     AstNode, Direction, NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,

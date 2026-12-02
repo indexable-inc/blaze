@@ -1,5 +1,6 @@
 [package]
 name = "blaze-git-meta"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO git directory last-commit parser, git blame porcelain parser, GitHub identity/avatar resolver, and deterministic avatar cache index codec on blaze-own explicit allocators"
 version = "0.0.0"
 edition = "2024"

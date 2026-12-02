@@ -1,6 +1,6 @@
 //! Precedence representation.
 
-use stdx::always;
+use crate::util::always;
 
 use crate::{
     AstNode, Direction, SyntaxNode, T,

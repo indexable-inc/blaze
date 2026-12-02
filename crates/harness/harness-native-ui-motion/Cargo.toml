@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-motion"
+workspace = "../../../apps"
 description = "Hot-swappable visibility springs over Flecs components and relationships (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

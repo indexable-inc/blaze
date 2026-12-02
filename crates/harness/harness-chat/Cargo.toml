@@ -1,5 +1,6 @@
 [package]
 name = "harness-chat"
+workspace = "../../../apps"
 description = "A harness chat's state from its agent-neutral event log: the one reducer the daemon, its restore and the app all use"
 license = "Apache-2.0"
 publish = false

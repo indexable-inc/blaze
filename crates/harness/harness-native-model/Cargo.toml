@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-model"
+workspace = "../../../apps"
 description = "harness-native's world: devices, objects and their terminals as flecs components and relations, and the systems that apply daemon messages"
 license = "Apache-2.0"
 publish = false

@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-input"
+workspace = "../../../apps"
 description = "Hot-swappable hit testing over Laid: sets Hovered, Pressed and Focused, emits Activated (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

@@ -43,10 +43,9 @@ pub struct Closure {
 /// Where a build script runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Runner {
-    /// `wasm32-wasip1` in Wasmtime.
-    Wasm,
     /// Native, in the OS sandbox: `because` is the unit of [`TOOLCHAIN_CLASS`] in its closure
-    /// with the least id (one answer for one graph).
+    /// with the least id, or the build-script unit itself when none is present (one answer for one
+    /// graph).
     Native { because: UnitId },
 }
 
@@ -95,9 +94,6 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
             stack.push(dep.unit);
         }
     }
-    let runner = match because {
-        Some(because) => Runner::Native { because },
-        None => Runner::Wasm,
-    };
+    let runner = Runner::Native { because: because.unwrap_or(script) };
     Closure { runner, no_wasm }
 }

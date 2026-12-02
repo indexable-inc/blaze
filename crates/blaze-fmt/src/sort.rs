@@ -1,7 +1,6 @@
 // Follows `src/tools/rustfmt/src/sort.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use stdx::iter::EitherOrBoth;
-use stdx::iter::IterExt;
+use crate::iter::{EitherOrBoth, IterExt};
 
 /// Iterator which breaks an identifier into various [VersionChunk]s.
 struct VersionChunkIter<'a> {

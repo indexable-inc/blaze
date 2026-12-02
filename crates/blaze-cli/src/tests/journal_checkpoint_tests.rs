@@ -458,7 +458,7 @@ fn the_later_place_is_replayed_and_a_new_place_is_due() {
 fn a_new_helper_place_or_instance_is_due_even_with_zero_events() {
     let frame = Frame::with_reserve(crate::engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("a test frame");
     let sim = |journal, next| Cursor::Sim { journal, next };
-    let helper = |instance: u64, seq: u64| blaze_watch::since::Place { instance, seq }.encode();
+    let helper = |instance: u64, seq: u64| crate::journal_wire::since::Place { instance, seq }.encode();
     let encoded = |cursor: Cursor, place: Option<[u8; crate::journal_sweep::HELPER_PLACE]>| {
         let mut bytes = Vec::new_in(&frame);
         Stored::encode_units([(CHECKOUT, "", cursor)].into_iter(), Some(7), &mut bytes);
@@ -504,7 +504,7 @@ fn reset_sentinel_avoids_stale_checkpoint_read_and_heals_on_certificate() {
     let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("command store");
 
     let sim = |journal, next| Cursor::Sim { journal, next };
-    let helper = |instance: u64, seq: u64| blaze_watch::since::Place { instance, seq }.encode();
+    let helper = |instance: u64, seq: u64| crate::journal_wire::since::Place { instance, seq }.encode();
     let encoded = |cursor: Cursor, place: [u8; crate::journal_sweep::HELPER_PLACE]| {
         let mut bytes = Vec::new_in(frame);
         Stored::encode_units([(CHECKOUT, "", cursor)].into_iter(), Some(7), &mut bytes);

@@ -46,7 +46,8 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_typeck::ItemKey;
 
 use crate::front2::keys::MemberKind;
-use crate::front2::tables::head::WANT_BYTES;
+use crate::front2::tables::head::{WANT_BYTES, VerifiedTextCache, VerifiedTextKey};
+use crate::front_words::{At, FnKind};
 
 /// Number of cache-line-padded shards per hot concurrent table. Power of two so shard selection is
 /// a single bitmask with zero division and zero false sharing across 128-core ARM64 servers and
@@ -69,6 +70,16 @@ pub const MAX_POLY_USAGE: usize = 131_072;
 pub const MAX_CRATE_MEMBER_INDEXES: usize = 4_096;
 /// Maximum verified read-list answers shared across parallel workers and epochs (Rule 18).
 pub const MAX_VERIFY_ANSWERS: usize = 262_144;
+/// Maximum verified fn-text proofs shared across `FrozenImportCache` instances (Rules 18, 74).
+pub const MAX_VERIFIED_TEXTS: usize = 524_288;
+/// Maximum immutable `FnRow` head-fact entries shared across parallel workers (Rule 18).
+pub const MAX_FN_ROW_FACTS: usize = 262_144;
+/// Maximum canonical `resolve` query entries shared across parallel workers (Rule 18).
+pub const MAX_RESOLVE_CACHE: usize = 262_144;
+/// Maximum `adt_drop_impl` query entries shared across parallel workers (Rule 18).
+pub const MAX_DROP_IMPL_CACHE: usize = 262_144;
+/// Maximum `track_caller` query entries shared across parallel workers (Rule 18).
+pub const MAX_TRACK_CALLER_CACHE: usize = 262_144;
 /// Maximum concurrent in-flight singleflight claims tracked per shard (Rule 18).
 pub const MAX_SINGLEFLIGHT_PER_SHARD: usize = 256;
 /// Bounded wait for a sibling worker finishing an in-flight `typed` body check (Rule 18).
@@ -140,6 +151,21 @@ pub struct SharedLazyFrontStats {
     pub poly_witness_puts: u64,
     pub poly_generic_calls: u64,
     pub poly_canonicalized_calls: u64,
+    pub verified_text_hits: u64,
+    pub verified_text_misses: u64,
+    pub verified_text_puts: u64,
+    pub fn_row_facts_hits: u64,
+    pub fn_row_facts_misses: u64,
+    pub fn_row_facts_puts: u64,
+    pub resolve_hits: u64,
+    pub resolve_misses: u64,
+    pub resolve_puts: u64,
+    pub drop_impl_hits: u64,
+    pub drop_impl_misses: u64,
+    pub drop_impl_puts: u64,
+    pub track_caller_hits: u64,
+    pub track_caller_misses: u64,
+    pub track_caller_puts: u64,
 }
 
 struct ShardCounterRow {
@@ -170,6 +196,21 @@ struct ShardCounterRow {
     poly_witness_puts: AtomicU64,
     poly_generic_calls: AtomicU64,
     poly_canonicalized_calls: AtomicU64,
+    verified_text_hits: AtomicU64,
+    verified_text_misses: AtomicU64,
+    verified_text_puts: AtomicU64,
+    fn_row_facts_hits: AtomicU64,
+    fn_row_facts_misses: AtomicU64,
+    fn_row_facts_puts: AtomicU64,
+    resolve_hits: AtomicU64,
+    resolve_misses: AtomicU64,
+    resolve_puts: AtomicU64,
+    drop_impl_hits: AtomicU64,
+    drop_impl_misses: AtomicU64,
+    drop_impl_puts: AtomicU64,
+    track_caller_hits: AtomicU64,
+    track_caller_misses: AtomicU64,
+    track_caller_puts: AtomicU64,
 }
 
 impl ShardCounterRow {
@@ -202,6 +243,21 @@ impl ShardCounterRow {
             poly_witness_puts: AtomicU64::new(0),
             poly_generic_calls: AtomicU64::new(0),
             poly_canonicalized_calls: AtomicU64::new(0),
+            verified_text_hits: AtomicU64::new(0),
+            verified_text_misses: AtomicU64::new(0),
+            verified_text_puts: AtomicU64::new(0),
+            fn_row_facts_hits: AtomicU64::new(0),
+            fn_row_facts_misses: AtomicU64::new(0),
+            fn_row_facts_puts: AtomicU64::new(0),
+            resolve_hits: AtomicU64::new(0),
+            resolve_misses: AtomicU64::new(0),
+            resolve_puts: AtomicU64::new(0),
+            drop_impl_hits: AtomicU64::new(0),
+            drop_impl_misses: AtomicU64::new(0),
+            drop_impl_puts: AtomicU64::new(0),
+            track_caller_hits: AtomicU64::new(0),
+            track_caller_misses: AtomicU64::new(0),
+            track_caller_puts: AtomicU64::new(0),
         }
     }
 }
@@ -251,6 +307,21 @@ impl ShardCounters {
             out.poly_witness_puts += r.poly_witness_puts.load(Ordering::Relaxed);
             out.poly_generic_calls += r.poly_generic_calls.load(Ordering::Relaxed);
             out.poly_canonicalized_calls += r.poly_canonicalized_calls.load(Ordering::Relaxed);
+            out.verified_text_hits += r.verified_text_hits.load(Ordering::Relaxed);
+            out.verified_text_misses += r.verified_text_misses.load(Ordering::Relaxed);
+            out.verified_text_puts += r.verified_text_puts.load(Ordering::Relaxed);
+            out.fn_row_facts_hits += r.fn_row_facts_hits.load(Ordering::Relaxed);
+            out.fn_row_facts_misses += r.fn_row_facts_misses.load(Ordering::Relaxed);
+            out.fn_row_facts_puts += r.fn_row_facts_puts.load(Ordering::Relaxed);
+            out.resolve_hits += r.resolve_hits.load(Ordering::Relaxed);
+            out.resolve_misses += r.resolve_misses.load(Ordering::Relaxed);
+            out.resolve_puts += r.resolve_puts.load(Ordering::Relaxed);
+            out.drop_impl_hits += r.drop_impl_hits.load(Ordering::Relaxed);
+            out.drop_impl_misses += r.drop_impl_misses.load(Ordering::Relaxed);
+            out.drop_impl_puts += r.drop_impl_puts.load(Ordering::Relaxed);
+            out.track_caller_hits += r.track_caller_hits.load(Ordering::Relaxed);
+            out.track_caller_misses += r.track_caller_misses.load(Ordering::Relaxed);
+            out.track_caller_puts += r.track_caller_puts.load(Ordering::Relaxed);
         }
         out
     }
@@ -768,6 +839,86 @@ fn shard_of_bytes(bytes: &[u8]) -> usize {
     (usize::from(a) ^ (usize::from(b) << 1) ^ (usize::from(c) << 2) ^ (usize::from(d) << 3) ^ n) & (SHARDS - 1)
 }
 
+#[inline]
+fn shard_of_verified_text(key: &VerifiedTextKey) -> usize {
+    (shard_of_item_key(key.0) ^ usize::from(key.2[0]) ^ (usize::from(key.2[1]) << 1)) & (SHARDS - 1)
+}
+
+#[inline]
+fn shard_of_resolve_key(bytes: &[u8]) -> usize {
+    // Bytes 0..16 hold `ItemKey` in little-endian (low 64 bits are item hash); bytes 16.. hold
+    // canonical ground argument forest bytes. Mix both so different monomorphizations of the same
+    // trait method spread uniformly across all 64 shards.
+    let n = bytes.len();
+    let k0 = bytes.first().copied().unwrap_or(0);
+    let k1 = bytes.get(1).copied().unwrap_or(0);
+    let k8 = bytes.get(8).copied().unwrap_or(0);
+    let mid = bytes.get(n / 2).copied().unwrap_or(0);
+    let tail0 = bytes.last().copied().unwrap_or(0);
+    let tail1 = bytes.get(n.saturating_sub(2)).copied().unwrap_or(0);
+    (usize::from(k0)
+        ^ (usize::from(k1) << 1)
+        ^ (usize::from(k8) << 2)
+        ^ (usize::from(mid) << 3)
+        ^ (usize::from(tail0) << 1)
+        ^ usize::from(tail1)
+        ^ n)
+        & (SHARDS - 1)
+}
+
+/// 64-shard bounded cache of verified fn-text proofs shared across all parallel workers and
+/// worker epochs (`FrozenImportCache::with_shared_verified`, Rules 18, 74).
+pub struct SharedVerifiedTexts {
+    entries: ShardedMap<VerifiedTextKey, ()>,
+}
+
+impl SharedVerifiedTexts {
+    pub fn new_in(cap: usize, alloc: SharedAlloc<'static>) -> Self {
+        Self { entries: ShardedMap::new_in("lazy.shared.verified_texts", cap, alloc) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() == 0
+    }
+
+    #[inline]
+    pub fn insert_checked(&self, entry: VerifiedTextKey) -> bool {
+        self.entries.insert_if_absent(shard_of_verified_text(&entry), entry, || ())
+    }
+}
+
+impl VerifiedTextCache for SharedVerifiedTexts {
+    #[inline]
+    fn contains(&self, entry: VerifiedTextKey) -> bool {
+        self.entries.contains(shard_of_verified_text(&entry), &entry)
+    }
+
+    #[inline]
+    fn insert(&self, entry: VerifiedTextKey) {
+        let _ = self.insert_checked(entry);
+    }
+}
+
+/// Immutable head and attribute facts for one non-local function row shared across all parallel
+/// workers and worker epochs, avoiding repeated `RowPath::of`, `symbols_of`, `placed_of`,
+/// `head_abi`, and intrinsic classification in `LazyProgram::row`.
+pub struct SharedFnRowFacts {
+    pub kind: FnKind,
+    pub abi: blaze_build::Abi,
+    pub nounwind: bool,
+    pub track_caller: bool,
+    pub fn_attrs: blaze_lir::func::FnAttrs,
+    pub at: At,
+    pub path: OwnString<SharedAlloc<'static>>,
+    pub symbol: OwnString<SharedAlloc<'static>>,
+    pub export: Option<OwnString<SharedAlloc<'static>>>,
+    pub intrinsic: Option<blaze_build::Intrinsic>,
+}
+
 /// RAII singleflight guard for freezing one frozen head cell into [`SharedLazyFront::heads`]:
 /// guarantees [`SharedLazyFront::abandon_head_claim`] runs on any error, miss, early return, or
 /// unwind path unless the caller published via [`SharedLazyFront::put_head`].
@@ -884,6 +1035,11 @@ pub struct SharedLazyFront {
     crate_members_flight: ShardedSingleflight<CrateItemKey>,
     lang_members: CachePadded<ReadLock<Map<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>>,
     verify_answers: ShardedMap<OwnVec<u8, SharedAlloc<'static>>, ContentId>,
+    verified_texts: SharedVerifiedTexts,
+    fn_row_facts: ShardedMap<(ItemKey, bool), Arc<SharedFnRowFacts, SharedAlloc<'static>>>,
+    resolve_cache: ShardedMap<OwnVec<u8, SharedAlloc<'static>>, SharedBytes>,
+    drop_impl_cache: ShardedMap<ItemKey, Option<ItemKey>>,
+    track_caller_cache: ShardedMap<ItemKey, bool>,
     counters: ShardCounters,
 }
 
@@ -941,6 +1097,11 @@ impl SharedLazyFront {
                 Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             )),
             verify_answers: ShardedMap::new_in("lazy.shared.verify_answers", MAX_VERIFY_ANSWERS, alloc),
+            verified_texts: SharedVerifiedTexts::new_in(MAX_VERIFIED_TEXTS, alloc),
+            fn_row_facts: ShardedMap::new_in("lazy.shared.fn_row_facts", MAX_FN_ROW_FACTS, alloc),
+            resolve_cache: ShardedMap::new_in("lazy.shared.resolve_cache", MAX_RESOLVE_CACHE, alloc),
+            drop_impl_cache: ShardedMap::new_in("lazy.shared.drop_impl_cache", MAX_DROP_IMPL_CACHE, alloc),
+            track_caller_cache: ShardedMap::new_in("lazy.shared.track_caller_cache", MAX_TRACK_CALLER_CACHE, alloc),
             counters: ShardCounters::new(),
         }
     }
@@ -1597,6 +1758,231 @@ impl SharedLazyFront {
         owned.extend_from_slice(question);
         self.verify_answers.insert_if_absent(shard, owned, || answer)
     }
+
+    // ---- Shared verified fn-text proofs (`FrozenImportCache::with_shared_verified`) ----
+
+    /// Borrow of the 64-shard bounded [`SharedVerifiedTexts`] cache implementing
+    /// [`VerifiedTextCache`].
+    #[inline]
+    pub fn verified_texts(&self) -> &SharedVerifiedTexts {
+        &self.verified_texts
+    }
+
+    /// Number of verified fn-text proofs currently retained.
+    pub fn verified_texts_len(&self) -> usize {
+        self.verified_texts.len()
+    }
+
+    // ---- Shared immutable `FnRow` head facts ----
+
+    /// Number of immutable `FnRow` head-fact entries currently retained.
+    pub fn fn_row_facts_len(&self) -> usize {
+        self.fn_row_facts.len()
+    }
+
+    /// Looks up cached immutable head facts for `(key, of_trait)`.
+    #[inline]
+    pub fn get_fn_row_facts(
+        &self,
+        key: ItemKey,
+        of_trait: bool,
+    ) -> Option<Arc<SharedFnRowFacts, SharedAlloc<'static>>> {
+        let shard = shard_of_item_key(key);
+        let found = self.fn_row_facts.get_cloned(shard, &(key, of_trait));
+        let row = self.counters.row(shard);
+        if found.is_some() {
+            row.fn_row_facts_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.fn_row_facts_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Publishes immutable head facts for non-local `(key, of_trait)`. Returns `true` iff newly
+    /// inserted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_fn_row_facts(
+        &self,
+        key: ItemKey,
+        of_trait: bool,
+        kind: FnKind,
+        abi: blaze_build::Abi,
+        nounwind: bool,
+        track_caller: bool,
+        fn_attrs: blaze_lir::func::FnAttrs,
+        at: At,
+        path: &str,
+        symbol: &str,
+        export: Option<&str>,
+        intrinsic: Option<blaze_build::Intrinsic>,
+    ) -> bool {
+        let alloc = self.alloc;
+        let shard = shard_of_item_key(key);
+        let inserted = self.fn_row_facts.insert_if_absent(shard, (key, of_trait), || {
+            let mut owned_path = OwnString::with_capacity_in(path.len(), alloc);
+            owned_path.push_str(path);
+            let mut owned_symbol = OwnString::with_capacity_in(symbol.len(), alloc);
+            owned_symbol.push_str(symbol);
+            let owned_export = export.map(|e| {
+                let mut s = OwnString::with_capacity_in(e.len(), alloc);
+                s.push_str(e);
+                s
+            });
+            Arc::new_in(
+                SharedFnRowFacts {
+                    kind,
+                    abi,
+                    nounwind,
+                    track_caller,
+                    fn_attrs,
+                    at,
+                    path: owned_path,
+                    symbol: owned_symbol,
+                    export: owned_export,
+                    intrinsic,
+                },
+                alloc,
+            )
+        });
+        if inserted {
+            self.counters.row(shard).fn_row_facts_puts.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
+    }
+
+    // ---- Shared canonical front-end query caches (`resolve`, `drop_impl`, `track_caller`) ----
+
+    /// Number of canonical `resolve` entries currently retained.
+    pub fn resolve_cache_len(&self) -> usize {
+        self.resolve_cache.len()
+    }
+
+    /// Looks up a canonical encoded resolved instance by canonical `encode_instance(item, args)`
+    /// key bytes (zero allocation on lookup).
+    #[inline]
+    pub fn get_resolve(&self, key_bytes: &[u8]) -> Option<SharedBytes> {
+        let shard = shard_of_resolve_key(key_bytes);
+        let found = self.resolve_cache.get_cloned_ref(shard, key_bytes);
+        let row = self.counters.row(shard);
+        if found.is_some() {
+            row.resolve_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.resolve_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Publishes canonical encoded resolved instance bytes (`encode_instance(resolved_item,
+    /// resolved_args)`) keyed by `encode_instance(called_item, called_args)`. Returns `true` iff
+    /// newly inserted.
+    pub fn put_resolve(&self, key_bytes: &[u8], val_bytes: &[u8]) -> bool {
+        let shard = shard_of_resolve_key(key_bytes);
+        if self.resolve_cache.contains_ref(shard, key_bytes) {
+            return false;
+        }
+        let alloc = self.alloc;
+        let mut owned_key = OwnVec::with_capacity_in(key_bytes.len(), alloc);
+        owned_key.extend_from_slice(key_bytes);
+        let inserted = self.resolve_cache.insert_if_absent(shard, owned_key, || {
+            let mut owned_val = OwnVec::with_capacity_in(val_bytes.len(), alloc);
+            owned_val.extend_from_slice(val_bytes);
+            Arc::new_in(owned_val, alloc)
+        });
+        if inserted {
+            self.counters.row(shard).resolve_puts.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
+    }
+
+    /// Number of `adt_drop_impl` entries currently retained.
+    pub fn drop_impl_cache_len(&self) -> usize {
+        self.drop_impl_cache.len()
+    }
+
+    /// Looks up the cached `Drop` impl key (or `Some(None)` if cached as having no `Drop` impl)
+    /// for non-body-local ADT `adt`.
+    #[inline]
+    pub fn get_drop_impl(&self, adt: ItemKey) -> Option<Option<ItemKey>> {
+        if is_body_local(adt) {
+            return None;
+        }
+        let shard = shard_of_item_key(adt);
+        let found = self.drop_impl_cache.get_cloned(shard, &adt);
+        let row = self.counters.row(shard);
+        if found.is_some() {
+            row.drop_impl_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.drop_impl_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Publishes the `Drop` impl resolution for non-body-local ADT `adt`. Rejects body-local ADTs
+    /// and body-local impl keys. Returns `true` iff newly inserted.
+    pub fn put_drop_impl(&self, adt: ItemKey, impl_key: Option<ItemKey>) -> bool {
+        if is_body_local(adt) || impl_key.is_some_and(is_body_local) {
+            return false;
+        }
+        let shard = shard_of_item_key(adt);
+        let inserted = self.drop_impl_cache.insert_if_absent(shard, adt, || impl_key);
+        if inserted {
+            self.counters.row(shard).drop_impl_puts.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
+    }
+
+    /// Number of `track_caller` entries currently retained.
+    pub fn track_caller_cache_len(&self) -> usize {
+        self.track_caller_cache.len()
+    }
+
+    /// Looks up the cached `#[track_caller]` answer for function item `key`.
+    #[inline]
+    pub fn get_track_caller(&self, key: ItemKey) -> Option<bool> {
+        let shard = shard_of_item_key(key);
+        let found = self.track_caller_cache.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
+        if found.is_some() {
+            row.track_caller_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.track_caller_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Publishes the `#[track_caller]` answer for function item `key`. Returns `true` iff newly
+    /// inserted.
+    pub fn put_track_caller(&self, key: ItemKey, track_caller: bool) -> bool {
+        let shard = shard_of_item_key(key);
+        let inserted = self.track_caller_cache.insert_if_absent(shard, key, || track_caller);
+        if inserted {
+            self.counters.row(shard).track_caller_puts.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
+    }
+}
+
+impl VerifiedTextCache for SharedLazyFront {
+    #[inline]
+    fn contains(&self, entry: VerifiedTextKey) -> bool {
+        let shard = shard_of_verified_text(&entry);
+        let hit = self.verified_texts.contains(entry);
+        let row = self.counters.row(shard);
+        if hit {
+            row.verified_text_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            row.verified_text_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    #[inline]
+    fn insert(&self, entry: VerifiedTextKey) {
+        let shard = shard_of_verified_text(&entry);
+        if self.verified_texts.insert_checked(entry) {
+            self.counters.row(shard).verified_text_puts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2252,5 +2638,198 @@ mod tests {
         assert_eq!(stats.head_hits, 3);
         assert_eq!(stats.head_misses, 1);
         assert_eq!(stats.head_puts, 1);
+    }
+
+    #[test]
+    fn verified_texts_shares_proofs_across_threads_and_bounds_cap() {
+        let alloc = blaze_own::testing::heap().shared();
+        let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
+
+        let entry_a: VerifiedTextKey = (ItemKey(0x101), Some(4), [0xAA; 32], 64, 0x1122_3344_5566_7788);
+        let entry_b: VerifiedTextKey = (ItemKey(0x202), None, [0xBB; 32], 128, 0x9988_7766_5544_3322);
+
+        // Before insert, both direct `SharedVerifiedTexts` and `&dyn VerifiedTextCache` miss.
+        let as_dyn: &dyn VerifiedTextCache = &*shared;
+        assert!(!as_dyn.contains(entry_a));
+        assert!(!shared.verified_texts().contains(entry_b));
+
+        // Insert through `&dyn VerifiedTextCache` from thread 1, observe hit across sibling threads.
+        as_dyn.insert(entry_a);
+        as_dyn.insert(entry_a); // idempotent duplicate
+        std::thread::scope(|scope| {
+            for t in 0..6u64 {
+                let s = Arc::clone(&shared);
+                scope.spawn(move || {
+                    let cache: &dyn VerifiedTextCache = &*s;
+                    assert!(cache.contains(entry_a), "sibling thread {t} must hit shared verified text proof");
+                    cache.insert(entry_b);
+                    assert!(cache.contains(entry_b));
+                });
+            }
+        });
+
+        assert_eq!(shared.verified_texts_len(), 2);
+        let stats = shared.stats();
+        assert_eq!(stats.verified_text_puts, 2);
+        assert_eq!(stats.verified_text_misses, 1);
+        assert_eq!(stats.verified_text_hits, 12);
+
+        // Bounded cap enforcement on `SharedVerifiedTexts` (Rule 18).
+        let tiny = SharedVerifiedTexts::new_in(4, alloc);
+        for i in 0..16u128 {
+            tiny.insert((ItemKey(i + 1), None, [i as u8; 32], 16, i as u64));
+        }
+        assert_eq!(tiny.len(), 4, "SharedVerifiedTexts must strictly enforce its entry cap");
+    }
+
+    #[test]
+    fn fn_row_facts_shares_immutable_head_facts_and_distinguishes_of_trait() {
+        let alloc = blaze_own::testing::heap().shared();
+        let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
+
+        let key = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_1234);
+        assert!(shared.get_fn_row_facts(key, false).is_none());
+        assert!(shared.get_fn_row_facts(key, true).is_none());
+
+        let attrs = blaze_lir::func::FnAttrs::default();
+        let at = At { file: 7, place: 42 };
+        assert!(shared.put_fn_row_facts(
+            key,
+            false,
+            FnKind::Free,
+            blaze_build::Abi::Rust,
+            true,
+            true,
+            attrs,
+            at,
+            "core::option::Option::unwrap",
+            "",
+            Some("exported_unwrap"),
+            None,
+        ));
+        // Duplicate insert returns false.
+        assert!(!shared.put_fn_row_facts(
+            key,
+            false,
+            FnKind::Free,
+            blaze_build::Abi::Rust,
+            true,
+            true,
+            attrs,
+            at,
+            "core::option::Option::unwrap",
+            "",
+            Some("exported_unwrap"),
+            None,
+        ));
+        // Same key with `of_trait = true` (default trait method called through trait path) stays distinct.
+        assert!(shared.put_fn_row_facts(
+            key,
+            true,
+            FnKind::Trait(0),
+            blaze_build::Abi::Rust,
+            false,
+            false,
+            attrs,
+            at,
+            "core::option::Option::unwrap",
+            "",
+            None,
+            None,
+        ));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let s = Arc::clone(&shared);
+                scope.spawn(move || {
+                    let free_row = s.get_fn_row_facts(key, false).expect("free row hit");
+                    assert_eq!(free_row.kind, FnKind::Free);
+                    assert_eq!(free_row.abi, blaze_build::Abi::Rust);
+                    assert!(free_row.nounwind);
+                    assert!(free_row.track_caller);
+                    assert_eq!(free_row.at, at);
+                    assert_eq!(free_row.path.as_str(), "core::option::Option::unwrap");
+                    assert_eq!(free_row.symbol.as_str(), "");
+                    assert_eq!(free_row.export.as_ref().map(|e| e.as_str()), Some("exported_unwrap"));
+                    assert_eq!(free_row.intrinsic, None);
+
+                    let trait_row = s.get_fn_row_facts(key, true).expect("trait row hit");
+                    assert_eq!(trait_row.kind, FnKind::Trait(0));
+                    assert!(!trait_row.nounwind);
+                    assert!(!trait_row.track_caller);
+                    assert!(trait_row.export.is_none());
+                });
+            }
+        });
+
+        assert_eq!(shared.fn_row_facts_len(), 2);
+        let stats = shared.stats();
+        assert_eq!(stats.fn_row_facts_puts, 2);
+        assert_eq!(stats.fn_row_facts_misses, 2);
+        assert_eq!(stats.fn_row_facts_hits, 8);
+    }
+
+    #[test]
+    fn canonical_query_caches_share_resolve_drop_impl_and_track_caller_concurrently() {
+        let alloc = blaze_own::testing::heap().shared();
+        let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
+
+        // 1. `resolve_cache`: canonical byte-keyed lookup & concurrent sharing.
+        let req_key = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10args-u32";
+        let res_val = b"\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30impl-u32";
+        assert!(shared.get_resolve(req_key).is_none());
+        assert!(shared.put_resolve(req_key, res_val));
+        assert!(!shared.put_resolve(req_key, res_val), "duplicate resolve put returns false");
+
+        // 2. `drop_impl_cache`: caches both `Some(impl_key)` and `None`, rejects body-locals.
+        let adt_with_drop = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_00AA);
+        let adt_no_drop = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_00BB);
+        let drop_impl_key = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_00CC);
+        assert_eq!(shared.get_drop_impl(adt_with_drop), None);
+        assert!(shared.put_drop_impl(adt_with_drop, Some(drop_impl_key)));
+        assert!(shared.put_drop_impl(adt_no_drop, None));
+
+        let mut local_bytes = adt_with_drop.0.to_be_bytes();
+        local_bytes[8] |= LibKey::INNER;
+        let local_adt = ItemKey(u128::from_be_bytes(local_bytes));
+        assert!(is_body_local(local_adt));
+        assert!(!shared.put_drop_impl(local_adt, Some(drop_impl_key)), "body-local ADT must not be cached");
+        assert!(!shared.put_drop_impl(ItemKey(0x0000_0001_0000_0000_0000_0000_0000_00DD), Some(local_adt)), "body-local Drop impl must not be cached");
+        assert_eq!(shared.get_drop_impl(local_adt), None);
+
+        // 3. `track_caller_cache`: caches both `true` and `false`.
+        let tc_yes = ItemKey(0x0000_0002_0000_0000_0000_0000_0000_0011);
+        let tc_no = ItemKey(0x0000_0002_0000_0000_0000_0000_0000_0022);
+        assert_eq!(shared.get_track_caller(tc_yes), None);
+        assert!(shared.put_track_caller(tc_yes, true));
+        assert!(shared.put_track_caller(tc_no, false));
+
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let s = Arc::clone(&shared);
+                scope.spawn(move || {
+                    let resolved = s.get_resolve(req_key).expect("resolve hit");
+                    assert_eq!(resolved.as_slice(), res_val);
+                    assert_eq!(s.get_drop_impl(adt_with_drop), Some(Some(drop_impl_key)));
+                    assert_eq!(s.get_drop_impl(adt_no_drop), Some(None));
+                    assert_eq!(s.get_track_caller(tc_yes), Some(true));
+                    assert_eq!(s.get_track_caller(tc_no), Some(false));
+                });
+            }
+        });
+
+        assert_eq!(shared.resolve_cache_len(), 1);
+        assert_eq!(shared.drop_impl_cache_len(), 2);
+        assert_eq!(shared.track_caller_cache_len(), 2);
+        let stats = shared.stats();
+        assert_eq!(stats.resolve_puts, 1);
+        assert_eq!(stats.resolve_hits, 6);
+        assert_eq!(stats.resolve_misses, 1);
+        assert_eq!(stats.drop_impl_puts, 2);
+        assert_eq!(stats.drop_impl_hits, 12);
+        assert_eq!(stats.drop_impl_misses, 1);
+        assert_eq!(stats.track_caller_puts, 2);
+        assert_eq!(stats.track_caller_hits, 12);
+        assert_eq!(stats.track_caller_misses, 1);
     }
 }

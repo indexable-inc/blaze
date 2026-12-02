@@ -1,5 +1,6 @@
 [package]
 name = "harness-native"
+workspace = "../../../apps"
 description = "Native macOS app for the harness: AppKit + Metal, Slang shaders, atlas text, a flecs world of devices and objects (den-native's stack, copied from github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-prims"
+workspace = "../../../apps"
 description = "The primitive prefabs (prims.flecs), the gallery scene, and registration of the generic UI passes (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

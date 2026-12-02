@@ -277,7 +277,12 @@ impl ScriptRuntime {
             },
             c_mode: script.c_mode,
             limits: script.limits,
-            runner: RunnerKey::Wasm,
+            runner: RunnerKey::Native {
+                compiler: blaze_sha256::digest(self.code_id.as_bytes()),
+                target: &script.host,
+                sysroot: "",
+                host_tools: &[],
+            },
         };
         let mut scratch = blaze_own::Vec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this

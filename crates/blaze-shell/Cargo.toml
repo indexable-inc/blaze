@@ -1,5 +1,6 @@
 [package]
 name = "blaze-shell"
+workspace = "../../apps"
 description = "Native macOS GUI shell rendered by blaze's Metal + blaze-ui SDF/glyph shaders + CoreText, powered by blaze-sh structured values, O(1) CoW session forks, blaze-vt PTY blocks, and live Rust cells via blaze run"
 publish = false
 

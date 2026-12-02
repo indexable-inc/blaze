@@ -3173,9 +3173,17 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         Ok(entry) => entry,
         Err(why) => return ready.put(Err(why)),
     };
-    if let Some(image_path) = boot_image
-        && native.is_none()
-    {
+    if let Some(image_path) = boot_image {
+        // When both a `BZBI01` boot image and a native library are present, open the native dylib
+        // FIRST and install its opened `DlNatives` handle in `memory.natives` so `memory.outside(...)`
+        // resolves all native-dylib and framework symbols during `boot_image_rt::load_boot_image`.
+        // When `Act::Native` arrives from the wire afterward, it reuses `memory.natives` without a
+        // duplicate `dlopen`, binds `words` thunks, and hands off C initializers cleanly.
+        if let Some(start) = native
+            && let Err(why) = open_native_for_boot_image(start, source, &mut open_gate, &mut memory)
+        {
+            return ready.put(Err(why));
+        }
         // Fast path: mmap content-addressed `BZBI01` image, 1 memcpy per slab, 1 linear rebase
         // pass, batched `flush_range` (<=3 icache flushes total), and bulk monotonic unwind registration.
         acts.clear();
@@ -3278,14 +3286,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 // stopped by name.
                 Act::Native { record } => match core::mem::replace(&mut expect, NativeExpect::None) {
                     NativeExpect::Eager { record: named, .. } if named == record => {
-                        let opened = match open_gate.open(record) {
-                            Some(Ok(natives)) => load_library_opened(&mut mode, natives, &mut memory),
-                            Some(Err(why)) => Err(why),
-                            None => Err(RunModeError::NotBuilt {
-                                what: "eager native library open bridge missing (cannot open on control thread)",
-                            }),
-                        };
-                        match opened {
+                        match load_eager_native(record, &mut mode, &mut open_gate, &mut memory) {
                             Ok(loaded) => {
                                 ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), Some(loaded))));
                                 Ok(())
@@ -3294,19 +3295,12 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                         }
                     }
                     NativeExpect::Lazy { record: named } if named == record => {
-                        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
-                            Err(RunModeError::NotBuilt { what: "a program's native library on this platform (NATIVE.md W5)" })
-                        } else {
-                            match load_library(&mut mode, source, &mut memory) {
-                                Ok(loaded) if cfg!(target_os = "linux") && loaded.inits > 0 => Err(RunModeError::NotBuilt {
-                                    what: "lazy native library initializers on Linux (images with C initializers must load eagerly)",
-                                }),
-                                Ok(loaded) => {
-                                    shared.publish_lazy_inits(loaded);
-                                    Ok(())
-                                }
-                                Err(why) => Err(why),
+                        match load_lazy_native(&mut mode, source, &mut memory) {
+                            Ok(loaded) => {
+                                shared.publish_lazy_inits(loaded);
+                                Ok(())
                             }
+                            Err(why) => Err(why),
                         }
                     }
                     _ => stop_with(format_args!(
@@ -3402,6 +3396,85 @@ fn load_library_opened<B: Bind>(
     };
     memory.natives = Some(natives);
     Ok(loaded)
+}
+
+/// Pre-opens the native library before `boot_image_rt::load_boot_image` and installs its handle in
+/// `memory.natives` so `memory.outside(...)` resolves all native-dylib and framework symbols while
+/// rebasing the `BZBI01` slab. The installed [`crate::native_lib::DlNatives`] retains its
+/// pre-opened `(record, base)` tag so the later `Act::Native` reuses it without a duplicate
+/// `dlopen`.
+fn open_native_for_boot_image<S: RecordFiles, B: Bind>(
+    start: NativeStart,
+    source: &S,
+    open_gate: &mut EagerOpenGate<'_>,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<(), RunModeError> {
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err(RunModeError::NotBuilt {
+            what: "a program's native library on this platform (NATIVE.md W5)",
+        });
+    }
+    let natives = match start {
+        NativeStart::Eager(record) => match open_gate.open(record) {
+            Some(Ok(natives)) => natives,
+            Some(Err(why)) => return Err(why),
+            None => {
+                return Err(RunModeError::NotBuilt {
+                    what: "eager native library open bridge missing (cannot open on control thread)",
+                });
+            }
+        },
+        NativeStart::Lazy(record) => crate::native_lib::DlNatives::open_record(source.folder(), record)?,
+    };
+    memory.natives = Some(natives);
+    Ok(())
+}
+
+/// Carries `Act::Native` under [`NativeStart::Eager`]: reuses `memory.natives` when already opened
+/// before `boot_image_rt::load_boot_image` (skipping duplicate `dlopen`), else opens on the
+/// initial thread via `open_gate`, binds `words` thunks + pointer rows, and returns the init list.
+fn load_eager_native<B: Bind>(
+    record: RecordId,
+    mode: &mut RunMode<'_>,
+    open_gate: &mut EagerOpenGate<'_>,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if let Some(natives) = memory.natives.take() {
+        return load_library_opened(mode, natives, memory);
+    }
+    match open_gate.open(record) {
+        Some(Ok(natives)) => load_library_opened(mode, natives, memory),
+        Some(Err(why)) => Err(why),
+        None => Err(RunModeError::NotBuilt {
+            what: "eager native library open bridge missing (cannot open on control thread)",
+        }),
+    }
+}
+
+/// Carries `Act::Native` under [`NativeStart::Lazy`]: reuses `memory.natives` when already opened
+/// before `boot_image_rt::load_boot_image` (skipping duplicate `dlopen`), else opens from `source`,
+/// binds `words` thunks + pointer rows, and checks platform lazy-init constraints.
+fn load_lazy_native<S: RecordFiles, B: Bind>(
+    mode: &mut RunMode<'_>,
+    source: &S,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err(RunModeError::NotBuilt {
+            what: "a program's native library on this platform (NATIVE.md W5)",
+        });
+    }
+    let opened = if let Some(natives) = memory.natives.take() {
+        load_library_opened(mode, natives, memory)
+    } else {
+        load_library(mode, source, memory)
+    };
+    match opened {
+        Ok(loaded) if cfg!(target_os = "linux") && loaded.inits > 0 => Err(RunModeError::NotBuilt {
+            what: "lazy native library initializers on Linux (images with C initializers must load eagerly)",
+        }),
+        other => other,
+    }
 }
 
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
@@ -4468,6 +4541,758 @@ mod boot_image_rt_tests {
         // copied and flushed through `flush_range`.
         let func: extern "C" fn() -> u64 = unsafe { core::mem::transmute(code.base()) };
         assert_eq!(func(), 42);
+    }
+}
+
+/// Deterministic simulation proof of `BZBI01` boot-image loading combined with `NativeStart::Eager`
+/// and `NativeStart::Lazy` (both `words = []` and `words != []`): single `dlopen` before
+/// `load_boot_image`, handle reuse on `Act::Native` without duplicate `dlopen`, eager `ready`
+/// ordering after `Act::Native`, and deadlock freedom across every failure path (Rule 43).
+#[cfg(test)]
+mod boot_image_native_dst {
+    use blaze_sim::{Broke, Config, Tape, check, control};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Plant {
+        None,
+        /// Planted bug: call `dlopen` a second time on `Act::Native` instead of reusing the
+        /// pre-opened handle installed before `load_boot_image`.
+        DuplicateDlopen,
+        /// Planted bug: load `BZBI01` before opening the native library (breaks `outside` lookup).
+        LoadImageBeforeOpen,
+        /// Planted bug: release `ready` before `Act::Native` binds `words` under `Eager`.
+        ReleaseReadyBeforeActNative,
+        /// Planted bug: omit `EagerOpenGate::drop`'s `open_ask.put(None)` on early control failure.
+        SkipDropWake,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum InitStep {
+        WaitOpenAsk,
+        DoOpen,
+        WaitReady,
+        RunInits,
+        RunEntryLazy,
+        JoinControl,
+        Done,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CtrlStep {
+        Setup,
+        WaitOpenAns,
+        LoadBootImage,
+        ActNative,
+        EventLoop,
+        Done,
+    }
+
+    fn run_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+        let is_eager = tape.below(2, "is_eager") == 0;
+        let has_words = tape.below(2, "has_words") == 0;
+        let early_fail = tape.below(5, "early_fail") == 0;
+        let open_fails = tape.below(4, "open_fails") == 0;
+        let load_image_fails = tape.below(4, "load_image_fails") == 0;
+        let load_native_fails = tape.below(4, "load_native_fails") == 0;
+
+        let mut open_ask: Option<Option<u32>> = None;
+        let mut open_ans: Option<bool> = None;
+        let mut ready: Option<bool> = None;
+        let mut stop_sent = false;
+        let mut gate_armed = is_eager;
+
+        let mut init_step = if is_eager { InitStep::WaitOpenAsk } else { InitStep::WaitReady };
+        let mut ctrl_step = CtrlStep::Setup;
+
+        let mut dlopen_count = 0u32;
+        let mut dlopen_on_init = false;
+        let mut preopened = false;
+        let mut boot_image_loaded = false;
+        let mut words_bound = false;
+        let mut bound_words_count = 0usize;
+        let mut ready_sent_before_words = false;
+        let mut inits_ran_after_words = false;
+        let mut lazy_inits_published = false;
+        let mut lazy_act_native_done = false;
+
+        for _ in 0..96 {
+            if init_step == InitStep::Done && ctrl_step == CtrlStep::Done {
+                if !early_fail && !open_fails && dlopen_count != 1 {
+                    return Err(Broke::Oracle("dlopen must run exactly once (no duplicate dlopen on Act::Native)".into()));
+                }
+                if !early_fail && is_eager && !dlopen_on_init {
+                    return Err(Broke::Oracle("eager dlopen must run on initial thread".into()));
+                }
+                if !early_fail && !open_fails && !load_image_fails && !boot_image_loaded {
+                    return Err(Broke::Oracle("boot image must be loaded after pre-open".into()));
+                }
+                if is_eager && ready_sent_before_words {
+                    return Err(Broke::Oracle("eager ready must wait for Act::Native to bind words before running inits".into()));
+                }
+                if !early_fail && !open_fails && !load_image_fails && !load_native_fails {
+                    let expected_words = if has_words { 2 } else { 0 };
+                    if !words_bound || bound_words_count != expected_words {
+                        return Err(Broke::Oracle("Act::Native must bind all declared words".into()));
+                    }
+                    if is_eager && !inits_ran_after_words {
+                        return Err(Broke::Oracle("eager ready must wait for Act::Native to bind words before running inits".into()));
+                    }
+                    if !is_eager && !lazy_inits_published {
+                        return Err(Broke::Oracle("lazy Act::Native must publish lazy initializers".into()));
+                    }
+                }
+                return Ok(());
+            }
+
+            let init_ready = match init_step {
+                InitStep::WaitOpenAsk => open_ask.is_some(),
+                InitStep::DoOpen | InitStep::RunInits => true,
+                InitStep::WaitReady => ready.is_some(),
+                InitStep::RunEntryLazy => lazy_act_native_done,
+                InitStep::JoinControl => ctrl_step == CtrlStep::Done,
+                InitStep::Done => false,
+            };
+            let ctrl_ready = match ctrl_step {
+                CtrlStep::Setup | CtrlStep::LoadBootImage | CtrlStep::ActNative => true,
+                CtrlStep::WaitOpenAns => open_ans.is_some(),
+                CtrlStep::EventLoop => stop_sent,
+                CtrlStep::Done => false,
+            };
+
+            if !init_ready && !ctrl_ready {
+                return Err(Broke::Oracle("deadlock between initial thread and control thread".into()));
+            }
+
+            let pick_init = match (init_ready, ctrl_ready) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) => tape.below(2, "turn") == 0,
+                (false, false) => unreachable!(),
+            };
+
+            if pick_init {
+                match init_step {
+                    InitStep::WaitOpenAsk => match open_ask.take() {
+                        Some(Some(_)) => init_step = InitStep::DoOpen,
+                        Some(None) => init_step = InitStep::WaitReady,
+                        None => return Err(Broke::Oracle("missing open_ask".into())),
+                    },
+                    InitStep::DoOpen => {
+                        dlopen_count += 1;
+                        dlopen_on_init = true;
+                        open_ans = Some(!open_fails);
+                        init_step = InitStep::WaitReady;
+                    }
+                    InitStep::WaitReady => match ready.take() {
+                        Some(true) => {
+                            init_step = if is_eager { InitStep::RunInits } else { InitStep::RunEntryLazy };
+                        }
+                        Some(false) => init_step = InitStep::JoinControl,
+                        None => return Err(Broke::Oracle("missing ready".into())),
+                    },
+                    InitStep::RunInits => {
+                        inits_ran_after_words = words_bound;
+                        stop_sent = true;
+                        init_step = InitStep::JoinControl;
+                    }
+                    InitStep::RunEntryLazy => {
+                        stop_sent = true;
+                        init_step = InitStep::JoinControl;
+                    }
+                    InitStep::JoinControl => {
+                        init_step = InitStep::Done;
+                    }
+                    InitStep::Done => {}
+                }
+            } else {
+                match ctrl_step {
+                    CtrlStep::Setup => {
+                        if early_fail {
+                            if gate_armed && plant != Plant::SkipDropWake {
+                                gate_armed = false;
+                                open_ask = Some(None);
+                            }
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        } else if plant == Plant::LoadImageBeforeOpen {
+                            ctrl_step = CtrlStep::LoadBootImage;
+                        } else if is_eager {
+                            gate_armed = false;
+                            open_ask = Some(Some(1));
+                            ctrl_step = CtrlStep::WaitOpenAns;
+                        } else {
+                            dlopen_count += 1;
+                            if open_fails {
+                                ready = Some(false);
+                                ctrl_step = CtrlStep::Done;
+                            } else {
+                                preopened = true;
+                                ctrl_step = CtrlStep::LoadBootImage;
+                            }
+                        }
+                    }
+                    CtrlStep::WaitOpenAns => match open_ans.take() {
+                        Some(true) => {
+                            preopened = true;
+                            ctrl_step = CtrlStep::LoadBootImage;
+                        }
+                        Some(false) => {
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        }
+                        None => return Err(Broke::Oracle("missing open_ans".into())),
+                    },
+                    CtrlStep::LoadBootImage => {
+                        if !preopened {
+                            return Err(Broke::Oracle("boot image loaded before native library was opened".into()));
+                        }
+                        boot_image_loaded = true;
+                        if load_image_fails {
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        } else if !is_eager {
+                            ready = Some(true);
+                            ctrl_step = CtrlStep::ActNative;
+                        } else {
+                            if plant == Plant::ReleaseReadyBeforeActNative {
+                                ready_sent_before_words = true;
+                                ready = Some(true);
+                            }
+                            ctrl_step = CtrlStep::ActNative;
+                        }
+                    }
+                    CtrlStep::ActNative => {
+                        if plant == Plant::DuplicateDlopen {
+                            dlopen_count += 1;
+                        }
+                        if load_native_fails {
+                            if is_eager {
+                                if ready.is_none() {
+                                    ready = Some(false);
+                                }
+                                ctrl_step = CtrlStep::Done;
+                            } else {
+                                lazy_act_native_done = true;
+                                ctrl_step = CtrlStep::Done;
+                            }
+                        } else {
+                            words_bound = true;
+                            bound_words_count = if has_words { 2 } else { 0 };
+                            if is_eager {
+                                if ready.is_none() {
+                                    ready = Some(true);
+                                }
+                                ctrl_step = CtrlStep::EventLoop;
+                            } else {
+                                lazy_inits_published = true;
+                                lazy_act_native_done = true;
+                                ctrl_step = CtrlStep::EventLoop;
+                            }
+                        }
+                    }
+                    CtrlStep::EventLoop => {
+                        ctrl_step = CtrlStep::Done;
+                    }
+                    CtrlStep::Done => {}
+                }
+            }
+        }
+        Err(Broke::Oracle("protocol did not finish within step bound".into()))
+    }
+
+    #[test]
+    fn bzbi01_native_handoff_is_single_open_ordered_and_deadlock_free() {
+        check(Config::cases(4_000), |tape| run_case(tape, Plant::None));
+    }
+
+    #[test]
+    fn bzbi01_native_handoff_planted_bugs_are_caught() {
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::DuplicateDlopen,
+            "dlopen must run exactly once (no duplicate dlopen on Act::Native)",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::LoadImageBeforeOpen,
+            "boot image loaded before native library was opened",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::ReleaseReadyBeforeActNative,
+            "eager ready must wait for Act::Native to bind words before running inits",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::SkipDropWake,
+            "deadlock between initial thread and control thread",
+            run_case,
+        );
+    }
+}
+
+/// Real `BZBI01` + real `DlNatives` tests covering `NativeStart::Eager` and `NativeStart::Lazy`,
+/// with both `words = []` and `words != []`, plus Rule-23 control without pre-open.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
+mod boot_image_native_tests {
+    use core::ffi::CStr;
+
+    use blaze_code::record::Symbol as CodeSymbol;
+    #[cfg(target_os = "macos")]
+    use blaze_export::native_dylib::write as write_native_lib;
+    #[cfg(target_os = "linux")]
+    use blaze_export::native_so::write as write_native_lib;
+    use blaze_launch::Slot;
+    use blaze_launch::wire::List;
+    use blaze_launch::wire::RecordId;
+    use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
+    use blaze_native::Platform;
+    use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
+    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source as native_lib_source};
+    use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+    use blaze_run::SlotId;
+
+    use super::bind::{Bind, BindError};
+    use super::{
+        Act, EagerOpenGate, Event, Folder, Layout, Memory, NativeMemory, NativeStart, RunMode, RunModeError,
+        boot_image_rt, load_eager_native, load_lazy_native, open_native_for_boot_image,
+    };
+    use crate::native_lib::{self, DlNatives, PATH_MOST, RecordFiles};
+
+    const ENTRY_SYM: CodeSymbol = CodeSymbol([0x11; 32]);
+    const EXTRA_WORD_SYM: WireSymbol = WireSymbol([0x22; 32]);
+    const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
+
+    #[cfg(target_os = "macos")]
+    const START: u64 = 0x4000;
+    #[cfg(target_os = "macos")]
+    const GOT_AT: u64 = 0x8000;
+    #[cfg(target_os = "macos")]
+    const DATA_AT: u64 = 0xC000;
+    #[cfg(target_os = "linux")]
+    const START: u64 = 0x1_0000;
+    #[cfg(target_os = "linux")]
+    const GOT_AT: u64 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const DATA_AT: u64 = 0x3_0000;
+    const WORDS_AT: u64 = DATA_AT + 0x30;
+    const MOV_W0_7: u32 = 0x5280_00E0;
+    const RET: u32 = 0xd65f_03c0;
+
+    /// Binder that resolves nothing — proves `c_seven` in `BZBI01` resolves ONLY through the
+    /// pre-opened `memory.natives` dylib handle.
+    struct EmptyBind;
+
+    impl Bind for EmptyBind {
+        fn address(&mut self, _name: &str, _cname: &CStr) -> Result<u64, BindError> {
+            Err(BindError::NotFound)
+        }
+    }
+
+    fn put32(bytes: &mut [u8], at: u64, value: u32) {
+        let i = usize::try_from(at - START).expect("offset fits usize");
+        bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], at: u64, value: u64) {
+        let i = usize::try_from(at - START).expect("offset fits usize");
+        bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn lib_system() -> Linked<'static> {
+        #[cfg(target_os = "macos")]
+        {
+            const STUB: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+            let Ok(Source::Stub(at)) = native_lib_source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+                panic!("`c` is named by its stub");
+            };
+            at.linked(STUB).unwrap_or_else(|e| panic!("the stub of `c`: {e}"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match native_lib_source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) {
+                Ok(Source::Linked(linked)) => linked,
+                other => panic!("`c` is glibc's: {other:?}"),
+            }
+        }
+    }
+
+    fn build_native_image(alloc: Alloc<'static>, word_count: u32, inits_count: u32) -> Image<'static> {
+        let words_len = 8 * u64::from(word_count);
+        let inits_at = WORDS_AT + words_len;
+        let inits_len = 8 * u64::from(inits_count);
+        let zero_at = inits_at + inits_len;
+
+        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, START, 12, 2),
+            (Region::Const, START + 12, 0, 0),
+            (Region::EhFrame, START + 12, 0, 3),
+            (Region::UnwindInfo, START + 12, 0, 2),
+            (Region::Got, GOT_AT, 8, 3),
+            (Region::Data, DATA_AT, 48, 3),
+            (Region::Words, WORDS_AT, words_len, 3),
+            (Region::Inits, inits_at, inits_len, 3),
+            (Region::ThreadVars, zero_at, 0, 3),
+            (Region::ThreadData, zero_at, 0, 0),
+            (Region::ThreadZero, zero_at, 0, 0),
+            (Region::Zero, zero_at, 16, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+
+        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        bytes.resize(usize::try_from(zero_at - START).expect("image size fits usize"), 0);
+        put32(&mut bytes, START, MOV_W0_7);
+        put32(&mut bytes, START + 4, RET);
+        put32(&mut bytes, START + 8, RET);
+        put32(&mut bytes, DATA_AT, native_lib::MAGIC);
+        put32(&mut bytes, DATA_AT + 4, word_count);
+        put32(&mut bytes, DATA_AT + 8, inits_count);
+        put32(&mut bytes, DATA_AT + 12, 0);
+        put64(&mut bytes, DATA_AT + 16, WORDS_AT);
+        put64(&mut bytes, DATA_AT + 24, inits_at);
+        put64(&mut bytes, DATA_AT + 32, zero_at);
+        put64(&mut bytes, DATA_AT + 40, zero_at);
+
+        let mut fixups: AVec<'static, Fixup> = Vec::new_in(alloc);
+        fixups.push(Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } });
+        if inits_count > 0 {
+            fixups.push(Fixup { at: inits_at, to: FixTo::rebase(START + 8) });
+        }
+
+        let mut imports: AVec<'static, Import<'static>> = Vec::new_in(alloc);
+        #[cfg(target_os = "macos")]
+        imports.push(Import { name: b"_puts", weak: false });
+        #[cfg(target_os = "linux")]
+        imports.push(Import { name: b"puts", weak: false });
+
+        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
+        #[cfg(target_os = "macos")]
+        {
+            exports.push((b"___blaze_native_v1", DATA_AT));
+            exports.push((b"_c_ret", START + 8));
+            exports.push((b"_c_seven", START));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            exports.push((b"__blaze_native_v1", DATA_AT));
+            exports.push((b"c_ret", START + 8));
+            exports.push((b"c_seven", START));
+        }
+
+        let mut words: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
+        if word_count == 2 {
+            #[cfg(target_os = "macos")]
+            {
+                words.push(b"_rust_entry_word");
+                words.push(b"_rust_extra_word");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                words.push(b"rust_entry_word");
+                words.push(b"rust_extra_word");
+            }
+        }
+
+        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+        libraries.push(lib_system());
+
+        Image {
+            #[cfg(target_os = "macos")]
+            platform: Platform::MacosArm64,
+            #[cfg(target_os = "linux")]
+            platform: Platform::LinuxArm64,
+            regions,
+            bytes,
+            file_start: START,
+            end: zero_at + 16,
+            fixups,
+            tls: Vec::new_in(alloc),
+            imports,
+            exports,
+            words,
+            inits: inits_count,
+            descriptor_at: DATA_AT,
+            libraries,
+            unwind: Vec::new_in(alloc),
+            frames: Vec::new_in(alloc),
+            eh_pointers: Vec::new_in(alloc),
+        }
+    }
+
+    fn write_native_record(folder: &std::path::Path, record: RecordId, word_count: u32, inits_count: u32, alloc: Alloc<'static>) {
+        let hex_bytes = blaze_hex::encode_array::<32, 64>(&record.0);
+        let ident = core::str::from_utf8(&hex_bytes).expect("hex utf8");
+        let img = build_native_image(alloc, word_count, inits_count);
+        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        write_native_lib(&img, ident, &mut bytes, alloc).unwrap_or_else(|e| panic!("native lib write failed: {e:?}"));
+        let mut path_buf = [0u8; PATH_MOST];
+        let len = native_lib::record_path(folder.as_os_str().as_encoded_bytes(), record, &mut path_buf).expect("record path");
+        let path = std::path::PathBuf::from(core::str::from_utf8(&path_buf[..len]).expect("path utf8"));
+        std::fs::write(&path, bytes.as_slice()).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
+
+    fn build_bzbi(entry_sym: [u8; 32], page: usize, layout: &Layout) -> std::vec::Vec<u8> {
+        let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        let c_seven_sym = CodeSymbol::of_name("c_seven").0;
+        let outside_name = b"c_seven";
+        let to_u32 = |v: usize| u32::try_from(v).expect("u32");
+
+        let mut buf = std::vec::Vec::with_capacity(512);
+        // Header (176 bytes).
+        buf.extend_from_slice(b"BZBI01\0\0");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // VERSION
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&[0u8; 32]); // digest placeholder (filled below)
+        buf.extend_from_slice(&entry_sym);
+        buf.extend_from_slice(&to_u32(page).to_le_bytes());
+        buf.extend_from_slice(&to_u32(area_start).to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // personality_slot
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // tls_ender_slot
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // tls_desc_static_index
+        buf.extend_from_slice(&0u32.to_le_bytes()); // tls_desc_area_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // code_exec_len
+        buf.extend_from_slice(&16u32.to_le_bytes()); // area_bytes_len
+        buf.extend_from_slice(&16u32.to_le_bytes()); // area_reserved_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // data_bytes_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // data_reserved_len
+        buf.extend_from_slice(&1u32.to_le_bytes()); // slot_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // static_count
+        buf.extend_from_slice(&1u32.to_le_bytes()); // outside_count
+        buf.extend_from_slice(&to_u32(outside_name.len()).to_le_bytes()); // outside_text_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // tls_var_count
+        buf.extend_from_slice(&1u32.to_le_bytes()); // fix_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unwind_count
+        buf.extend_from_slice(&to_u32(layout.words).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.address_words).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.outside).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.statics).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.stubs).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.thunks).to_le_bytes());
+        assert_eq!(buf.len(), 176);
+
+        let pad8 = |out: &mut std::vec::Vec<u8>| {
+            let padded = out.len().next_multiple_of(8);
+            out.resize(padded, 0);
+        };
+
+        // 1. area_bytes (16 bytes): [0..8] = `mov x0, #42; ret`, [8..16] = 0u64 rebased to `c_seven`.
+        buf.extend_from_slice(&0xd280_0540u32.to_le_bytes());
+        buf.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        pad8(&mut buf);
+
+        // 2. data_bytes (0 bytes).
+        // 3. slots (1 * 80 bytes): slot 0 = ENTRY_SYM bound at code_off 0..8, relro 8..16.
+        buf.extend_from_slice(&entry_sym);
+        buf.extend_from_slice(&[0x99u8; 32]); // record_id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // code_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // code_len
+        buf.extend_from_slice(&8u32.to_le_bytes()); // relro_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // relro_len
+        pad8(&mut buf);
+
+        // 4. statics (0 bytes).
+        // 5. outside (1 * 44 bytes): `c_seven`, strong.
+        buf.extend_from_slice(&c_seven_sym);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // name_off
+        buf.extend_from_slice(&to_u32(outside_name.len()).to_le_bytes()); // name_len
+        buf.push(0); // weak = false
+        buf.extend_from_slice(&[0u8; 3]); // pad
+        pad8(&mut buf);
+
+        // 6. outside_text (`c_seven`).
+        buf.extend_from_slice(outside_name);
+        pad8(&mut buf);
+
+        // 7. tls_vars (0 bytes).
+        // 8. fixes (1 * 12 bytes): Area[8..16] += Outside(0).
+        buf.extend_from_slice(&8u32.to_le_bytes()); // offset
+        buf.extend_from_slice(&0u32.to_le_bytes()); // index = 0
+        buf.push(0); // slab = Area
+        buf.push(2); // kind = Outside
+        buf.extend_from_slice(&[0u8; 2]); // pad
+        pad8(&mut buf);
+
+        // 9. unwind_spans (0 bytes).
+        let digest = blaze_blake3::hash(&buf);
+        buf[16..48].copy_from_slice(&digest);
+        buf
+    }
+
+    fn make_memory(shared_alloc: SharedAlloc<'static>) -> NativeMemory<'static, EmptyBind> {
+        let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
+        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+        let unwind = reg.writer().expect("unwind writer");
+        NativeMemory::new(EmptyBind, shared_alloc.local(), shared_alloc, unwind).expect("NativeMemory::new")
+    }
+
+    fn verify_loaded_image_and_words(
+        memory: &NativeMemory<'_, EmptyBind>,
+        loaded: native_lib::Loaded,
+        area_start: usize,
+        with_words: bool,
+    ) {
+        assert!(memory.natives.is_some(), "DlNatives handle must remain installed after Act::Native");
+
+        // Verify `c_seven` was resolved from the pre-opened native dylib during `load_boot_image`.
+        // SAFETY: `area_start + 8..area_start + 16` is the rebased `relro` word in `memory`'s live code mapping.
+        let c_seven_addr = unsafe { (memory.at(area_start + 8) as *const u64).read() };
+        assert_ne!(c_seven_addr, 0, "c_seven must resolve to a non-null dylib address");
+        // SAFETY: `c_seven_addr` points to `_c_seven`/`c_seven` (`mov w0, #7; ret`) in a dylib never closed.
+        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(c_seven_addr as usize) };
+        assert_eq!(c_seven(), 7, "rebased native dylib symbol must execute and return 7");
+
+        // Verify slot 0 kept its pre-placed `BZBI01` body (`mov x0, #42; ret`) and was NOT re-stubbed.
+        // SAFETY: `memory.word(SlotId(0))` points to the live 8-byte aligned slot 0 word in `memory`.
+        let slot0_word = unsafe { (memory.word(SlotId(0)) as *const u64).read() };
+        assert_eq!(slot0_word, memory.at(area_start), "BZBI01 slot 0 must keep its placed body");
+        // SAFETY: slot 0 thunk jumps to flushed `mov x0, #42; ret` while `memory` is alive.
+        let entry_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(memory.thunk(SlotId(0)) as usize) };
+        assert_eq!(entry_fn(), 42, "BZBI01 entry thunk must execute and return 42");
+
+        if with_words {
+            // Word 0 -> slot 0 (already in BZBI01); word 1 -> slot 1 (newly declared & stubbed by Act::Native).
+            // SAFETY: `loaded.base + WORDS_AT` is word 0 in the loaded dylib's writable `__blaze_words`.
+            let word0 = unsafe { ((loaded.base + WORDS_AT) as *const u64).read() };
+            // SAFETY: `loaded.base + WORDS_AT + 8` is word 1 in the loaded dylib's writable `__blaze_words`.
+            let word1 = unsafe { ((loaded.base + WORDS_AT + 8) as *const u64).read() };
+            assert_eq!(word0, memory.thunk(SlotId(0)), "word 0 must hold slot 0's thunk");
+            assert_eq!(word1, memory.thunk(SlotId(1)), "word 1 must hold slot 1's thunk");
+
+            // SAFETY: `memory.word(SlotId(1))` points to the live 8-byte aligned slot 1 word in `memory`.
+            let slot1_word = unsafe { (memory.word(SlotId(1)) as *const u64).read() };
+            let expected_stub1 = memory.at(memory.layout.stubs + crate::arch::STUB_HEAD + crate::arch::STUB);
+            assert_eq!(slot1_word, expected_stub1, "new native word slot 1 must be stubbed");
+        }
+    }
+
+    fn send_down_native(mode: &mut RunMode<'_>, lib_id: RecordId, with_words: bool, acts: &mut AVec<'_, Act>) {
+        let pairs = [
+            Declared { symbol: WireSymbol(ENTRY_SYM.0), slot: Slot(0) },
+            Declared { symbol: EXTRA_WORD_SYM, slot: Slot(1) },
+        ];
+        let words: &[Declared] = if with_words { &pairs } else { &[] };
+        let mut frame = std::vec::Vec::new();
+        Down::Native { library: lib_id, words: List::of(words) }.encode(1, &mut frame).expect("Down::Native encodes");
+        acts.clear();
+        mode.on(Event::Frame(&frame), acts).expect("Down::Native accepted");
+        assert_eq!(acts.as_slice(), &[Act::Native { record: lib_id }]);
+    }
+
+    #[test]
+    fn bzbi01_with_eager_and_lazy_native_empty_and_nonempty_words() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared_alloc = heap.shared();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-native-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
+        let bzbi_path = folder.join("boot.bzbi");
+        std::fs::write(&bzbi_path, build_bzbi(ENTRY_SYM.0, page, &layout))
+            .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
+        let bzbi_bytes = bzbi_path.as_os_str().as_encoded_bytes();
+        let source = Folder::new(folder.as_os_str().as_encoded_bytes());
+
+        // Rule 23 control: WITHOUT pre-opening the native library, `load_boot_image` fails to resolve `c_seven`.
+        {
+            let mut memory = make_memory(shared_alloc);
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory);
+            let expected_sym = CodeSymbol::of_name("c_seven");
+            assert!(
+                matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
+                "control without pre-open must fail on c_seven: {err:?}"
+            );
+        }
+
+        // Cases 1 & 2: `BZBI01` + `NativeStart::Eager`, with `words = []` and `words != []`.
+        for (lib_byte, with_words) in [(0x61u8, false), (0x62u8, true)] {
+            let lib_id = RecordId([lib_byte; 32]);
+            let word_count = if with_words { 2 } else { 0 };
+            write_native_record(&folder, lib_id, word_count, 1, alloc);
+
+            let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
+            let open_ans: crate::sys::Handoff<Result<DlNatives, RunModeError>> = crate::sys::Handoff::new();
+            let mut open_count = 0u32;
+
+            let loaded = std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    let local_alloc = shared_alloc.local();
+                    let mut memory = make_memory(shared_alloc);
+                    let mut mode = RunMode::new(local_alloc);
+                    let mut acts = Vec::new_in(local_alloc);
+                    mode.start(ENTRY_SYM, &mut acts).expect("start");
+                    let mut open_gate = EagerOpenGate { bridge: Some((&open_ask, &open_ans)) };
+
+                    open_native_for_boot_image(NativeStart::Eager(lib_id), &source, &mut open_gate, &mut memory)
+                        .expect("eager pre-open before BZBI01");
+                    boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+                        .expect("BZBI01 loads with pre-opened eager native library");
+
+                    send_down_native(&mut mode, lib_id, with_words, &mut acts);
+                    let loaded = load_eager_native(lib_id, &mut mode, &mut open_gate, &mut memory)
+                        .expect("Act::Native reuses pre-opened eager handle");
+                    verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
+                    loaded
+                });
+                if let Some(rec) = open_ask.take() {
+                    open_count += 1;
+                    assert_eq!(rec, lib_id);
+                    open_ans.put(DlNatives::open_record(source.folder(), rec));
+                }
+                handle.join().expect("scoped eager test thread")
+            });
+
+            assert_eq!(open_count, 1, "eager dlopen must happen exactly once on initial thread");
+            assert_eq!(loaded.record, lib_id);
+            assert_eq!(loaded.inits, 1);
+            native_lib::run_inits(loaded).expect("eager C initializer runs cleanly");
+        }
+
+        // Cases 3 & 4: `BZBI01` + `NativeStart::Lazy`, with `words = []` and `words != []`.
+        let lazy_inits: u32 = if cfg!(target_os = "linux") { 0 } else { 1 };
+        for (lib_byte, with_words) in [(0x63u8, false), (0x64u8, true)] {
+            let lib_id = RecordId([lib_byte; 32]);
+            let word_count = if with_words { 2 } else { 0 };
+            write_native_record(&folder, lib_id, word_count, lazy_inits, alloc);
+
+            let mut memory = make_memory(shared_alloc);
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let mut open_gate = EagerOpenGate { bridge: None };
+
+            open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
+                .expect("lazy pre-open before BZBI01");
+            boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZBI01 loads with pre-opened lazy native library");
+
+            send_down_native(&mut mode, lib_id, with_words, &mut acts);
+            let loaded = load_lazy_native(&mut mode, &source, &mut memory)
+                .expect("Act::Native reuses pre-opened lazy handle");
+            memory.shared.publish_lazy_inits(loaded);
+            assert_eq!(loaded.record, lib_id);
+            assert_eq!(loaded.inits, lazy_inits);
+            verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
+            native_lib::run_inits(loaded).expect("lazy C initializer runs cleanly");
+        }
+
+        drop(std::fs::remove_dir_all(&folder));
     }
 }
 

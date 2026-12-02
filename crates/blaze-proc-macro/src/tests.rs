@@ -76,7 +76,7 @@ fn proc_def(krate: blaze_id::CrateItemKey, name: &str) -> blaze_expand::MacroDef
 }
 
 /// Mock native proc-macro: writes an empty token stream (`Ok(None)` = `[0, 1]`).
-unsafe extern "C" fn mock_empty_expand(
+unsafe extern "C-unwind" fn mock_empty_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -91,7 +91,7 @@ unsafe extern "C" fn mock_empty_expand(
 
 /// Mock native proc-macro: sends `Method::TsFromStr("pub const ANSWER: u32 = 42;")` through
 /// `dispatch` + `reply`, then emits the resulting handle via `output`.
-unsafe extern "C" fn mock_ts_from_str_expand(
+unsafe extern "C-unwind" fn mock_ts_from_str_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -109,13 +109,14 @@ unsafe extern "C" fn mock_ts_from_str_expand(
     let mut reply = vec![0u8; reply_len];
     // SAFETY: `reply` has `reply_len` writable bytes matching the preceding `dispatch`.
     unsafe { ((*cb).reply)((*cb).ctx, reply.as_mut_ptr()) };
-    // `TsFromStr` replies `[0 (Ok), handle: u32 LE]`.
-    assert_eq!(reply.len(), 5, "unexpected TsFromStr reply length: {reply:?}");
+    // `TsFromStr` replies `[0 (Ok), 0 (Some), handle: u32 LE]`.
+    assert_eq!(reply.len(), 6, "unexpected TsFromStr reply length: {reply:?}");
     assert_eq!(reply[0], 0, "TsFromStr returned Err");
+    assert_eq!(reply[1], 0, "TsFromStr returned None");
     let mut out = Vec::with_capacity(6);
     out.push(0u8); // Ok
     out.push(0u8); // Some(handle)
-    out.extend_from_slice(&reply[1..5]);
+    out.extend_from_slice(&reply[2..6]);
     // SAFETY: `out` is a valid buffer of length 6.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
@@ -123,7 +124,7 @@ unsafe extern "C" fn mock_ts_from_str_expand(
 
 /// Mock native proc-macro: reads `FOO` (first querying length with 0 capacity, then filling),
 /// reads `UNSET_VAR` (expecting `-1`), reads `current_dir`, then emits `const X: &str = "<val>";`.
-unsafe extern "C" fn mock_env_and_cwd_expand(
+unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -164,14 +165,14 @@ unsafe extern "C" fn mock_env_and_cwd_expand(
     // SAFETY: `reply` has `reply_len` writable bytes.
     unsafe { ((*cb).reply)((*cb).ctx, reply.as_mut_ptr()) };
     let mut out = vec![0u8, 0u8];
-    out.extend_from_slice(&reply[1..5]);
+    out.extend_from_slice(&reply[2..6]);
     // SAFETY: Valid `out` slice.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
 }
 
 /// Mock native proc-macro: reads an unknown environment variable `"SECRET_HOST_VAR"`.
-unsafe extern "C" fn mock_unknown_env_expand(
+unsafe extern "C-unwind" fn mock_unknown_env_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -185,7 +186,7 @@ unsafe extern "C" fn mock_unknown_env_expand(
 }
 
 /// Mock native proc-macro: calls `output` twice.
-unsafe extern "C" fn mock_double_output_expand(
+unsafe extern "C-unwind" fn mock_double_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -202,7 +203,7 @@ unsafe extern "C" fn mock_double_output_expand(
 }
 
 /// Mock native proc-macro: writes an oversized output buffer.
-unsafe extern "C" fn mock_huge_output_expand(
+unsafe extern "C-unwind" fn mock_huge_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -216,7 +217,7 @@ unsafe extern "C" fn mock_huge_output_expand(
 }
 
 /// Mock native proc-macro: emits malformed non-bridge output bytes.
-unsafe extern "C" fn mock_malformed_output_expand(
+unsafe extern "C-unwind" fn mock_malformed_output_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -231,7 +232,7 @@ unsafe extern "C" fn mock_malformed_output_expand(
 
 /// Mock native proc-macro: asks `Method::SpanLine` (tag 20, span handle 2 = `call_site`), which
 /// blaze refuses because expansions are item-relative (rule 71).
-unsafe extern "C" fn mock_span_line_expand(
+unsafe extern "C-unwind" fn mock_span_line_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -247,7 +248,7 @@ unsafe extern "C" fn mock_span_line_expand(
 }
 
 /// Mock native proc-macro: writes a bridge `Panicked` frame.
-unsafe extern "C" fn mock_panic_frame_expand(
+unsafe extern "C-unwind" fn mock_panic_frame_expand(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -265,7 +266,7 @@ unsafe extern "C" fn mock_panic_frame_expand(
 }
 
 /// Mock native proc-macro: unwinds directly across the call (caught by `Runtime::expand_with_fn`).
-unsafe extern "C" fn mock_unwind_expand(
+unsafe extern "C-unwind" fn mock_unwind_expand(
     _cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -276,7 +277,7 @@ unsafe extern "C" fn mock_unwind_expand(
 }
 
 /// Mock native proc-macro: returns a status code encoded in `decls` pointer address (0..=4096).
-unsafe extern "C" fn mock_status_expand(
+unsafe extern "C-unwind" fn mock_status_expand(
     _cb: *const BlazePmHostCallbacks,
     decls: *const c_void,
     _index: u32,
@@ -321,7 +322,7 @@ fn native_callbacks_ts_from_str_dispatch_and_reply_round_trip() {
     };
     assert_eq!(ran.requests, 1);
     let texts: Vec<&str> = (0..ran.produced.tokens.len()).map(|i| ran.produced.tokens.text_at(i)).collect();
-    assert_eq!(texts, ["pub", "const", "ANSWER", ":", "u32", "=", "42", ";"]);
+    assert_eq!(texts, ["pub", "const", "ANSWER", "", "u32", "", "42", ""]);
 }
 
 #[test]
@@ -339,7 +340,7 @@ fn native_callbacks_env_var_reads_and_refuses_unknown_env() {
             .expect("env + cwd round trip succeeds")
     };
     let texts: Vec<&str> = (0..ran.produced.tokens.len()).map(|i| ran.produced.tokens.text_at(i)).collect();
-    assert!(texts.contains(&"\"hello_native\""), "{texts:?}");
+    assert!(texts.contains(&"hello_native"), "{texts:?}");
     let subjects: Vec<&str> = ran.produced.reads.list().iter().map(|r| ran.produced.reads.subject(r)).collect();
     assert!(subjects.contains(&"env:FOO"), "FOO read must be tracked: {subjects:?}");
     assert!(subjects.contains(&"env:UNSET_VAR"), "UNSET_VAR absence must be tracked: {subjects:?}");

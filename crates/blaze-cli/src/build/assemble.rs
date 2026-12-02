@@ -881,7 +881,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     crates: run_names::RunCrates<'_>,
     impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
     walk: &Walk<'_>,
-    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    maker: &Maker<'n, crate::code_pool::PoolGrant<crate::run_ids::Runnable>, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
     assemble_inputs: &[AssembleRowInput<'p>],
@@ -1149,7 +1149,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
 #[expect(clippy::too_many_arguments, reason = "serial row assembly decodes and materializes rows directly into ProgramIn vectors")]
 pub(super) fn assemble_rows_serial<'p, 'n>(
     walk: &Walk<'_>,
-    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    maker: &Maker<'n, crate::code_pool::PoolGrant<crate::run_ids::Runnable>, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
     assemble_inputs: &[AssembleRowInput<'p>],
@@ -1375,7 +1375,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
     list: &blaze_world::crate_list::CrateList<'_>,
     walk: &Walk<'_>,
-    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    maker: &Maker<'n, crate::code_pool::PoolGrant<crate::run_ids::Runnable>, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     lent: &'p blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &'p HomeCodeStore<'_, D>,

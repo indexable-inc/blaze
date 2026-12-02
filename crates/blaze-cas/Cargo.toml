@@ -17,6 +17,7 @@ doctest = false
 blaze-core.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
+blaze-hex.workspace = true
 blaze-ids.workspace = true
 # Integer conversions that say what they do, in place of `try_from(..).unwrap_or(..)`.
 blaze-int.workspace = true

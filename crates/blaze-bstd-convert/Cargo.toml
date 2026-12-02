@@ -1,5 +1,6 @@
 [package]
 name = "blaze-bstd-convert"
+workspace = "../../apps"
 description = "Sans-IO Rust-to-bstd converter and explicit state-machine compiler: replaces std and third-party crates with bstd/blaze-* toward zero external deps, compiles imperative/async IO into sans-IO state machines with exact live-variable analysis, and drives structured user decisions"
 publish = false
 

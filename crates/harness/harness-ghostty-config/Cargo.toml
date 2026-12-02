@@ -1,5 +1,6 @@
 [package]
 name = "harness-ghostty-config"
+workspace = "../../../apps"
 description = "Reads the user's Ghostty config live (includes, dark/light themes, palette, font, padding, cursor blink) so harness-native and harnessd look like the user's Ghostty"
 license = "Apache-2.0"
 publish = false

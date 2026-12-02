@@ -1,5 +1,6 @@
 [package]
 name = "site-snapshot"
+workspace = "../../../apps"
 description = "The build's step from content/*.flecs (and the HTML the TS build baked) to the snapshot, as a wasm module with a small C ABI: Flecs's C inside, no imports."
 publish = false
 

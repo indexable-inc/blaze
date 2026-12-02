@@ -38,7 +38,7 @@ use blaze_script::{
     TempDir, Value, exit, expect, fail,
     input::{self, Fields, Input, InputError},
     json,
-    ratchet::{Members, Tests, close_of, comment_end, ident_len, quote_end, string_end, word_end},
+    ratchet::{APPS_MANIFEST, Members, Tests, close_of, comment_end, ident_len, quote_end, string_end, word_end},
     regex::Regex,
     toml, universal_newlines,
 };
@@ -249,11 +249,14 @@ fn line_index_at(text: &str, byte_offset: usize) -> usize {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Inventory {
     total_members: usize,
+    w1_members: usize,
+    w2_members: Option<usize>,
     crates: usize,
     harness: usize,
     astlog: usize,
     site: usize,
     scripts: usize,
+    apps: usize,
     other: usize,
     std_allow_rust: usize,
     std_vendored: usize,
@@ -263,8 +266,12 @@ struct Inventory {
     orphans: usize,
 }
 
-fn expand_member_dirs(root: &Path, root_text: &str) -> Result<BTreeSet<String>, String> {
-    let members = Members::of(root_text);
+fn expand_member_dirs(
+    root: &Path,
+    ws_dir: &str,
+    manifest_text: &str,
+) -> Result<BTreeSet<String>, String> {
+    let members = Members::of_in(ws_dir, manifest_text);
     let mut out = BTreeSet::new();
     for glob in &members.globs {
         let glob = glob.trim_end_matches('/');
@@ -302,17 +309,48 @@ fn count_ledger_rows(root: &Path, rel: &str) -> Result<usize, String> {
         .count())
 }
 
-fn toml_string_array_len(table: toml::Node<'_, '_>, key: &str) -> Result<usize, String> {
+fn collect_toml_string_array(
+    file: &str,
+    table: toml::Node<'_, '_>,
+    key: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
     let Some(node) = table.get(key) else {
-        return Ok(0);
+        return Ok(());
     };
     if !node.is_array() {
         return Err(format!(
-            "Cargo.toml:{}: `[workspace.metadata.blaze].{key}` is not an array",
+            "{file}:{}: `[workspace.metadata.blaze].{key}` is not an array",
             node.line_col().0
         ));
     }
-    Ok(node.children().count())
+    for child in node.children() {
+        let Some(name) = child.as_str() else {
+            return Err(format!(
+                "{file}:{}: `[workspace.metadata.blaze].{key}` must contain strings",
+                child.line_col().0
+            ));
+        };
+        out.insert(name.to_owned());
+    }
+    Ok(())
+}
+
+fn collect_std_hygiene(
+    file: &str,
+    root_node: toml::Node<'_, '_>,
+    allow_rust: &mut BTreeSet<String>,
+    vendored: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let meta_blaze = root_node
+        .get("workspace")
+        .and_then(|w| w.get("metadata"))
+        .and_then(|m| m.get("blaze"));
+    if let Some(meta) = meta_blaze {
+        collect_toml_string_array(file, meta, "std-allow-rust", allow_rust)?;
+        collect_toml_string_array(file, meta, "std-vendored-upstream", vendored)?;
+    }
+    Ok(())
 }
 
 fn collect_inventory(root: &Path) -> Result<Inventory, String> {
@@ -321,8 +359,36 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
         let (line, col) = e.line_col(&root_text);
         format!("Cargo.toml:{line}:{col}: {}", e.what)
     })?;
-    let dirs = expand_member_dirs(root, &root_text)?;
-    let mut inv = Inventory { total_members: dirs.len(), ..Inventory::default() };
+    let w1_dirs = expand_member_dirs(root, "", &root_text)?;
+    let w1_members = w1_dirs.len();
+    let mut dirs = w1_dirs;
+    let mut allow_rust = BTreeSet::new();
+    let mut vendored = BTreeSet::new();
+    collect_std_hygiene("Cargo.toml", doc.root(), &mut allow_rust, &mut vendored)?;
+
+    let w2_members = if root.join(APPS_MANIFEST).is_file() {
+        let apps_text = read_utf8(root, APPS_MANIFEST)?;
+        let apps_doc = toml::read(&apps_text).map_err(|e| {
+            let (line, col) = e.line_col(&apps_text);
+            format!("{APPS_MANIFEST}:{line}:{col}: {}", e.what)
+        })?;
+        let w2_dirs = expand_member_dirs(root, "apps", &apps_text)?;
+        let count = w2_dirs.len();
+        dirs.extend(w2_dirs);
+        collect_std_hygiene(APPS_MANIFEST, apps_doc.root(), &mut allow_rust, &mut vendored)?;
+        Some(count)
+    } else {
+        None
+    };
+
+    let mut inv = Inventory {
+        total_members: dirs.len(),
+        w1_members,
+        w2_members,
+        std_allow_rust: allow_rust.len(),
+        std_vendored: vendored.len(),
+        ..Inventory::default()
+    };
     for dir in &dirs {
         if dir.starts_with("crates/harness/") {
             inv.harness += 1;
@@ -334,18 +400,11 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
             inv.site += 1;
         } else if dir == "scripts" {
             inv.scripts += 1;
+        } else if dir.starts_with("apps/") {
+            inv.apps += 1;
         } else {
             inv.other += 1;
         }
-    }
-    let meta_blaze = doc
-        .root()
-        .get("workspace")
-        .and_then(|w| w.get("metadata"))
-        .and_then(|m| m.get("blaze"));
-    if let Some(meta) = meta_blaze {
-        inv.std_allow_rust = toml_string_array_len(meta, "std-allow-rust")?;
-        inv.std_vendored = toml_string_array_len(meta, "std-vendored-upstream")?;
     }
     inv.bstd_clean = inv.total_members.saturating_sub(inv.std_allow_rust + inv.std_vendored);
     inv.homes = count_ledger_rows(root, HOMES_PATH)?;
@@ -780,24 +839,55 @@ fn render_reality(root: &Path) -> Result<String, String> {
 
     // (a) Workspace Inventory & Roles
     push_fmt(&mut out, format_args!("## Workspace Inventory & Roles\n"));
-    push_fmt(
-        &mut out,
-        format_args!(
-            "- **Members ({}):** `crates/*` {} · `crates/harness/*` {} · `tools/astlog/*` {} · `site/*` {} · `scripts` {}",
-            inv.total_members, inv.crates, inv.harness, inv.astlog, inv.site, inv.scripts
-        ),
-    );
-    if inv.other > 0 {
-        push_fmt(&mut out, format_args!(" · `other` {}", inv.other));
+    if let Some(w2_members) = inv.w2_members {
+        push_fmt(
+            &mut out,
+            format_args!(
+                "- **Members ({}):** W1 `Cargo.toml` (Stage-0 compiler) {} · W2 `{APPS_MANIFEST}` {}\n",
+                inv.total_members, inv.w1_members, w2_members
+            ),
+        );
+        push_fmt(
+            &mut out,
+            format_args!(
+                "- **Roles:** `crates/*` {} · `crates/harness/*` {} · `tools/astlog/*` {} · `site/*` {} · `scripts` {}",
+                inv.crates, inv.harness, inv.astlog, inv.site, inv.scripts
+            ),
+        );
+        if inv.apps > 0 {
+            push_fmt(&mut out, format_args!(" · `apps/*` {}", inv.apps));
+        }
+        if inv.other > 0 {
+            push_fmt(&mut out, format_args!(" · `other` {}", inv.other));
+        }
+        out.push('\n');
+        push_fmt(
+            &mut out,
+            format_args!(
+                "- **`std` hygiene (`Cargo.toml` + `{APPS_MANIFEST}`):** `bstd`-clean {} · `std-allow-rust` {} · `std-vendored-upstream` {}\n",
+                inv.bstd_clean, inv.std_allow_rust, inv.std_vendored
+            ),
+        );
+    } else {
+        push_fmt(
+            &mut out,
+            format_args!(
+                "- **Members ({}):** `crates/*` {} · `crates/harness/*` {} · `tools/astlog/*` {} · `site/*` {} · `scripts` {}",
+                inv.total_members, inv.crates, inv.harness, inv.astlog, inv.site, inv.scripts
+            ),
+        );
+        if inv.other > 0 {
+            push_fmt(&mut out, format_args!(" · `other` {}", inv.other));
+        }
+        out.push('\n');
+        push_fmt(
+            &mut out,
+            format_args!(
+                "- **`std` hygiene (`Cargo.toml`):** `bstd`-clean {} · `std-allow-rust` {} · `std-vendored-upstream` {}\n",
+                inv.bstd_clean, inv.std_allow_rust, inv.std_vendored
+            ),
+        );
     }
-    out.push('\n');
-    push_fmt(
-        &mut out,
-        format_args!(
-            "- **`std` hygiene (`Cargo.toml`):** `bstd`-clean {} · `std-allow-rust` {} · `std-vendored-upstream` {}\n",
-            inv.bstd_clean, inv.std_allow_rust, inv.std_vendored
-        ),
-    );
     push_fmt(
         &mut out,
         format_args!(
@@ -1307,6 +1397,77 @@ fn selftest() {
         &format!("stale cli.rs citation fails check: {moved_path:?}"),
     );
 
+    // 6. Dual-workspace (`Cargo.toml` W1 + `apps/Cargo.toml` W2) inventory, render <= 60 lines, and check.
+    let dual_tmp = TempDir::new("reality-dual-selftest-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    build_fixture_repo(dual_tmp.path());
+    put_file(
+        dual_tmp.path(),
+        "Cargo.toml",
+        r#"[workspace]
+members = [
+    "crates/*",
+    "scripts",
+]
+exclude = ["crates/harness", "crates/crate-b"]
+
+[workspace.metadata.blaze]
+std-allow-rust = ["crate-a", "scripts"]
+std-vendored-upstream = ["rustc_abi"]
+"#,
+    );
+    put_file(
+        dual_tmp.path(),
+        APPS_MANIFEST,
+        r#"[workspace]
+members = [
+    "../crates/crate-b",
+    "../crates/harness/h-app",
+    "../tools/astlog/cli",
+    "../site/renderer",
+    "demo-app",
+]
+exclude = ["../crates/harness"]
+
+[workspace.metadata.blaze]
+std-allow-rust = ["h-app"]
+"#,
+    );
+    put_file(
+        dual_tmp.path(),
+        "apps/demo-app/Cargo.toml",
+        "[package]\nname = \"demo-app\"\nversion = \"0.0.0\"\n",
+    );
+    let dual_inv = collect_inventory(dual_tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(
+        SCRIPT,
+        dual_inv.w1_members == 3
+            && dual_inv.w2_members == Some(5)
+            && dual_inv.total_members == 8
+            && dual_inv.crates == 3
+            && dual_inv.harness == 1
+            && dual_inv.astlog == 1
+            && dual_inv.site == 1
+            && dual_inv.scripts == 1
+            && dual_inv.apps == 1
+            && dual_inv.std_allow_rust == 3
+            && dual_inv.std_vendored == 1
+            && dual_inv.bstd_clean == 4,
+        &format!("dual-workspace inventory mismatch: {dual_inv:?}"),
+    );
+    let dual_lines = write_reality(dual_tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(SCRIPT, dual_lines <= MAX_LINES, &format!("dual-workspace output {dual_lines} <= {MAX_LINES}"));
+    let dual_rendered = read_utf8(dual_tmp.path(), OUTPUT_PATH).unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(
+        SCRIPT,
+        dual_rendered.contains("W1 `Cargo.toml` (Stage-0 compiler) 3")
+            && dual_rendered.contains("W2 `apps/Cargo.toml` 5")
+            && dual_rendered.contains("`apps/*` 1"),
+        &format!("dual-workspace rendering missing W1/W2 counts:\n{dual_rendered}"),
+    );
+    let dual_checked = check_reality(dual_tmp.path());
+    expect(SCRIPT, dual_checked == Ok(dual_lines), &format!("dual-workspace write passes check: {dual_checked:?}"));
+
+    drop(dual_tmp);
     drop(tmp);
     println!("{SCRIPT} selftest: ok");
 }

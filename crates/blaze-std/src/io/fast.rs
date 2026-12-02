@@ -130,7 +130,7 @@ impl Beside {
     /// What `driver` lets a world read and do without its lock.
     pub(super) fn of(driver: &Backend, trace_most: usize) -> Beside {
         let (time, files, has_disk) = match driver {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(native) => (Time::Native(native.clock()), native.inline_files(), false),
             Backend::Sim(_) => (Time::Locked, None, true),
             Backend::Guest(_) => (Time::Locked, None, false),

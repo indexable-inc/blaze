@@ -105,10 +105,3 @@ version = "0.3.28"
 
 [lints.rust]
 non_upper_case_globals = "allow"
-
-# blaze: on wasm, the zstd functions these bindings declare are libzstd-rs-sys's (the reference
-# zstd translated to Rust, exporting the same symbols), and no C is compiled (SOURCE.md).
-[target.'cfg(target_family = "wasm")'.dependencies.libzstd-rs-sys]
-path = "../libzstd-rs-sys"
-default-features = false
-features = ["rust-allocator", "export-symbols"]

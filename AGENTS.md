@@ -20,9 +20,9 @@ and execution at the hardware's floor.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
   unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
   + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** Fix suboptimal code on sight and admin-merge verified PRs; stop only for contested
-  tradeoffs or irreversible changes. Pick the best long-run design; rank options with Effort &
-  Impact bars (`Effort [███░░░░░░░] · Impact [█████████░]`).
+- **Autonomy:** When profiling/metrics/analysis shows an uncontested objective win (perf, memory,
+  types, dedup, correctness), implement, verify + smoke, and admin-merge PR unprompted. Rank options
+  with `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).

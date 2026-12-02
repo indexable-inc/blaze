@@ -3147,7 +3147,7 @@ mod owns {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn open_native_with_telemetry_configures_workers_in_one_shot() {
         use super::{ArgList, TelemetryOpts, Vars, open_native_with_telemetry, start_dir};

@@ -2,7 +2,7 @@
 
 //! This module contains types and functions to support formatting specific line ranges.
 
-use stdx::iter::IterExt;
+use crate::iter::IterExt;
 use std::alloc::{Allocator, Global};
 use std::collections::HashMap;
 use std::path::PathBuf;

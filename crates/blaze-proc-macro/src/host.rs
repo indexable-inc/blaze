@@ -87,7 +87,7 @@ pub struct BlazePmHostCallbacks {
 
 /// Function pointer signature of the `blaze_proc_macro_expand` symbol exported by a compiled
 /// native proc-macro shared library (`.dylib` on macOS, `.so` on Linux).
-pub type NativeExpandFn = unsafe extern "C" fn(
+pub type NativeExpandFn = unsafe extern "C-unwind" fn(
     *const BlazePmHostCallbacks,
     *const c_void,
     u32,

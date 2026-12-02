@@ -51,7 +51,7 @@ use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
 
-use blaze_cast::{i128_from_usize, u64_from_usize, usize_from_u32};
+use blaze_int::{Int, idx};
 use blaze_sql::Checked;
 use blaze_sql::ddl;
 use blaze_sql::desc::{Backend, Rendered, Returns, Slot, Storage, ValueRef};
@@ -782,7 +782,7 @@ impl Connection {
         for (placeholder, slot) in (1usize..).zip(slots.iter()) {
             match *slot {
                 Slot::Scalar { param } | Slot::ListItem { param, .. } => {
-                    if usize_from_u32(param) >= params.len() {
+                    if idx(param) >= params.len() {
                         return Err(refuse(PrepareDifference::SlotParam {
                             placeholder,
                             param,
@@ -798,7 +798,7 @@ impl Connection {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`.
         let sqlite_params = unsafe { ffi::sqlite3_bind_parameter_count(stmt) };
-        if i128::from(sqlite_params) != i128_from_usize(slots.len()) {
+        if i128::from(sqlite_params) != slots.len().widen_to::<i128>() {
             return Err(refuse(PrepareDifference::ParameterCount {
                 sqlite: sqlite_params,
                 slots: slots.len(),
@@ -821,7 +821,7 @@ impl Connection {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`.
         let sqlite_columns = unsafe { ffi::sqlite3_column_count(stmt) };
-        if i128::from(sqlite_columns) != i128_from_usize(columns.len()) {
+        if i128::from(sqlite_columns) != columns.len().widen_to::<i128>() {
             return Err(refuse(PrepareDifference::ColumnCount {
                 sqlite: sqlite_columns,
                 description: columns.len(),
@@ -1055,7 +1055,7 @@ impl<'c> Raw<'c> {
                     stmt,
                     k,
                     text.as_ptr().cast::<c_char>(),
-                    u64_from_usize(text.len()),
+                    text.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
                     TEXT_ENCODING,
                 ),
@@ -1063,7 +1063,7 @@ impl<'c> Raw<'c> {
                     stmt,
                     k,
                     bytes.as_ptr().cast(),
-                    u64_from_usize(bytes.len()),
+                    bytes.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
                 ),
             }
@@ -1124,7 +1124,7 @@ impl<'c> Raw<'c> {
             }
             class => Err(Error::StorageClass {
                 statement: self.text.copy(),
-                index: usize_from_u32(index),
+                index: idx(index),
                 class,
             }),
         }
@@ -1158,7 +1158,7 @@ impl<'c> Raw<'c> {
             RawValue::Text(bytes) => core::str::from_utf8(bytes).map_err(|source| Error::NotUtf8 {
                 statement: self.text.copy(),
                 column: Text::empty(),
-                index: usize_from_u32(index),
+                index: idx(index),
                 source,
             }),
             found @ (RawValue::Null
@@ -1184,7 +1184,7 @@ impl<'c> Raw<'c> {
         Error::ColumnType(ColumnTypeError {
             statement: self.text.copy(),
             column: Text::empty(),
-            index: usize_from_u32(index),
+            index: idx(index),
             expected: Expected { storage, nullable: false },
             got,
         })
@@ -1218,7 +1218,7 @@ impl Statement<'_> {
         if self.state != State::Ready {
             return Err(self.state_error(core::any::type_name_of_val(&Self::bind)));
         }
-        let placeholder = usize_from_u32(k);
+        let placeholder = idx(k);
         let no_placeholder = || Error::NoPlaceholder {
             statement: self.raw.text.copy(),
             placeholder,
@@ -1242,7 +1242,7 @@ impl Statement<'_> {
                 }));
             }
         };
-        let Some(shape) = self.params.get(usize_from_u32(param)) else {
+        let Some(shape) = self.params.get(idx(param)) else {
             return Err(Error::Prepare(PrepareError {
                 statement: self.raw.text.copy(),
                 difference: PrepareDifference::SlotParam {
@@ -1292,7 +1292,7 @@ impl Statement<'_> {
                             Slot::Scalar { param }
                             | Slot::ListItem { param, .. }
                             | Slot::Array { param },
-                        ) => self.params.get(usize_from_u32(*param)).map(|shape| shape.name.copy()),
+                        ) => self.params.get(idx(*param)).map(|shape| shape.name.copy()),
                         None => None,
                     };
                     return Err(Error::Unbound {
@@ -1340,10 +1340,10 @@ impl Statement<'_> {
         if self.state != State::Row {
             return Err(self.state_error(core::any::type_name_of_val(&Self::column)));
         }
-        let Some(shape) = self.columns.get(usize_from_u32(index)) else {
+        let Some(shape) = self.columns.get(idx(index)) else {
             return Err(Error::NoColumn {
                 statement: self.raw.text.copy(),
-                index: usize_from_u32(index),
+                index: idx(index),
                 width: self.columns.len(),
             });
         };
@@ -1354,7 +1354,7 @@ impl Statement<'_> {
             Error::ColumnType(ColumnTypeError {
                 statement: self.raw.text.copy(),
                 column: shape.name.copy(),
-                index: usize_from_u32(index),
+                index: idx(index),
                 expected,
                 got: found,
             })
@@ -1388,7 +1388,7 @@ impl Statement<'_> {
                         Error::NotUtf8 {
                             statement: self.raw.text.copy(),
                             column: shape.name.copy(),
-                            index: usize_from_u32(index),
+                            index: idx(index),
                             source,
                         }
                     })

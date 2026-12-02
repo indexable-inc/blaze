@@ -1,5 +1,6 @@
 [package]
 name = "blaze-fmt"
+workspace = "../../apps"
 description = "rustfmt owned by blaze: rustfmt's formatting over rust-analyzer's syntax trees, with no rustc crates"
 publish = false
 
@@ -27,8 +28,6 @@ blaze-core.workspace = true
 # Widths, legacy grapheme clusters and General_Category=Po, where rustfmt reads unicode-width
 # 0.1.14, unicode-segmentation and unicode-properties.
 blaze-unicode.workspace = true
-# The iterator adaptors (`stdx::iter`) and Myers line diff (`stdx::myers`); syntax brings stdx in already.
-stdx.workspace = true
 blaze-trace.workspace = true
 
 # The workspace's members, targets and editions (`workspace.rs` drives `layout` over the disk).

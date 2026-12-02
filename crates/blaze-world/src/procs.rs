@@ -80,15 +80,15 @@ impl MacroIdentity {
     /// different sources and dependency build-scripts) invalidates the proc-macro module key
     /// (rule 21). Refuses mismatched `wasm_graph` roots and unpinned reachable path dependencies
     /// with [`Unidentified::Closure`].
-    pub fn with_wasm_features<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
+    pub fn with_unit_features<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         mut self,
         lock: &Lock<'_>,
-        wasm_graph: &blaze_unit_graph::UnitGraph<'_>,
+        unit_graph: &blaze_unit_graph::UnitGraph<'_>,
         package: LockId,
         path_files: impl FnMut(LockId) -> Option<D>,
         alloc: A,
     ) -> Result<Self, Unidentified> {
-        let folded = blaze_proc_macro::module::deps_with_wasm_features(&self.deps, lock, wasm_graph, package, &self.features, path_files, alloc)
+        let folded = blaze_proc_macro::module::deps_with_unit_features(&self.deps, lock, unit_graph, package, &self.features, path_files, alloc)
             .map_err(Unidentified::Closure)?;
         self.deps.clear();
         self.deps.push_str(folded.as_str());

@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad-cloth"
+workspace = "../../apps"
 description = "SOTA parametric garment CAD, 2D pattern drafting, deterministic XPBD/isometric-bending shell physics, unified body + Blaze-CAD solid collision, Blender-free tailoring details, smooth skinning, verification checks, studio previews, and skinned glTF 2.0 export; no_std core, zero third-party deps"
 publish = false
 

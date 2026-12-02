@@ -44,6 +44,97 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
+std::thread_local! {
+    static ACTIVE_MANIFEST_PATH: core::cell::RefCell<Option<std::boxed::Box<str>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// RAII guard binding `--manifest-path` for the duration of a single CLI command on the current
+/// thread, restoring the previous value on drop (including early return or panic).
+pub(crate) struct ActiveManifestGuard {
+    prev: Option<std::boxed::Box<str>>,
+}
+
+impl ActiveManifestGuard {
+    pub(crate) fn enter(manifest_path: Option<&str>) -> Self {
+        let next = manifest_path.map(std::boxed::Box::<str>::from);
+        let prev = ACTIVE_MANIFEST_PATH.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), next));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveManifestGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_MANIFEST_PATH.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Returns the active command's `--manifest-path` copied into `frame`, if set.
+pub(crate) fn active_manifest_path<'f>(frame: &'f Frame) -> Option<&'f str> {
+    ACTIVE_MANIFEST_PATH.with(|cell| cell.borrow().as_deref().map(|s| &*frame.alloc_str(s)))
+}
+
+/// Normalizes a `--manifest-path` CLI argument to its anchor-relative start directory
+/// (e.g. `"Cargo.toml"` / `"./Cargo.toml"` -> `""`, `"apps/Cargo.toml"` / `"./apps/Cargo.toml"` -> `"apps"`).
+/// Refuses empty, rooted (`/..`), parent-escaping (`..`), or non-`Cargo.toml` paths by name (Rule 3).
+pub(crate) fn manifest_start_dir<'f>(manifest_path: &str, frame: &'f Frame) -> Result<&'f str, CliError> {
+    if manifest_path.is_empty() {
+        return Err(CliError::Usage("--manifest-path requires a path to a `Cargo.toml` file"));
+    }
+    if manifest_path.starts_with('/') {
+        return Err(CliError::Usage("--manifest-path must be relative to the checkout root (no leading `/`)"));
+    }
+    let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
+    for part in manifest_path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(CliError::Usage("--manifest-path cannot contain `..` (must stay beneath the checkout root)"));
+        }
+        parts.push(part);
+    }
+    if parts.last().copied() != Some("Cargo.toml") {
+        return Err(CliError::Usage("--manifest-path must name a `Cargo.toml` file"));
+    }
+    parts.pop();
+    if parts.is_empty() {
+        return Ok("");
+    }
+    let total = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    let mut joined = blaze_own::String::with_capacity_in(total, frame);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            joined.push('/');
+        }
+        joined.push_str(part);
+    }
+    Ok(joined.into_bump_str())
+}
+
+/// The anchor-relative lockfile path for a workspace rooted at `root_dir` (`""` -> `"Cargo.lock"`,
+/// `"apps"` -> `"apps/Cargo.lock"`).
+pub(crate) fn lock_path_for<'f>(root_dir: &str, frame: &'f Frame) -> &'f str {
+    if root_dir.is_empty() {
+        return LOCK;
+    }
+    let mut joined = blaze_own::String::with_capacity_in(root_dir.len() + 1 + LOCK.len(), frame);
+    joined.push_str(root_dir);
+    joined.push('/');
+    joined.push_str(LOCK);
+    joined.into_bump_str()
+}
+
+/// Parent directory of a manifest path returned by `Layout` (`"Cargo.toml"` -> `""`,
+/// `"apps/Cargo.toml"` -> `"apps"`).
+fn manifest_parent(path: &str) -> &str {
+    match path.strip_suffix("Cargo.toml") {
+        Some("") => "",
+        Some(dir) => dir.strip_suffix('/').unwrap_or(dir),
+        None => "",
+    }
+}
+
 /// 8: a member named in `std-vendored-upstream` meets the gate as [`StdMet::VendoredUpstream`];
 /// 7: any Rust-edition library is decided by its root marks ([`StdMet::CoreOnly`] beside
 /// [`StdMet::BelowBstd`]), and a shipped `blaze::std_use` hatch in the root refuses it;
@@ -126,7 +217,32 @@ pub fn lay<'f, 'l>(
     frame: &'f Frame,
     alloc: Alloc<'l>,
 ) -> Result<Laid<'f>, CliError> {
+    let manifest_path = active_manifest_path(frame);
+    lay_with_manifest(cx, root, stamps, rows, toolchain, heap, frame, alloc, manifest_path)
+}
+
+/// Read the workspace's layout from the checkout's root, starting at `manifest_path` when given
+/// (e.g. `Some("apps/Cargo.toml")` anchors `Layout` at `.` with `start = "apps"` and reads
+/// `"apps/Cargo.lock"` so `../crates/*` path dependencies resolve inside the anchor).
+#[expect(clippy::too_many_arguments, reason = "layout sweep handles, toolchain, heap, frame, alloc and optional manifest_path")]
+pub fn lay_with_manifest<'f, 'l>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    rows: &mut Rows<'_>,
+    // The toolchain the command opens, given by `main`: in the units' output (rule 75).
+    toolchain: blaze_toolchain::ToolchainId,
+    // The process's heap, handed from `main`: the lock and its plan are kept on it.
+    heap: &'static blaze_own::Heap,
+    frame: &'f Frame,
+    alloc: Alloc<'l>,
+    manifest_path: Option<&str>,
+) -> Result<Laid<'f>, CliError> {
     let cx = cx.span("units: the workspace's layout");
+    let start = match manifest_path {
+        Some(path) => manifest_start_dir(path, frame)?,
+        None => "",
+    };
     // Each manifest answered, in the order answered (a `ManifestId` is its index): its path,
     // its text ("" when none is there) and whether one is.
     let mut paths: Texts<&Frame> = Texts::new_in(frame);
@@ -136,7 +252,7 @@ pub fn lay<'f, 'l>(
         // The workspace's own members read their test, example and bench targets, and the
         // workspace's root `[patch.*]` and excluded/transitive path packages are discovered too;
         // a fetched dependency's layout never reads either.
-        let mut layout = match Layout::new("", alloc) {
+        let mut layout = match Layout::new(start, alloc) {
             Ok(layout) => layout.with_test_targets().with_path_packages(),
             Err(error) => return Ok(Err(error)),
         };
@@ -272,7 +388,14 @@ pub fn lay<'f, 'l>(
         }
     }
     // The lock, when a member reaches outside: one of the layout's reads, so an edit to it
-    // moves the units' source.
+    // moves the units' source. When `--manifest-path` starts at a nested workspace (e.g.
+    // `apps/Cargo.toml`), the lock lives beside that workspace root (`apps/Cargo.lock`).
+    let lock_dir = laid_units
+        .as_ref()
+        .and_then(|units| units.manifests.get(units.root.0 as usize))
+        .map(|manifest| manifest_parent(manifest.as_str()))
+        .unwrap_or(start);
+    let lock_path = lock_path_for(lock_dir, frame);
     let mut text = Bytes::new_in(frame, "Cargo.lock");
     let lock_text: Option<&[u8]> = match &facts {
         None => None,
@@ -282,7 +405,7 @@ pub fn lay<'f, 'l>(
             rows.members_read(own, frame);
             Some(own)
         }
-        Some((_, None)) => match sweep::read_manifest(&cx, root, stamps, LOCK, rows, &mut text)? {
+        Some((_, None)) => match sweep::read_manifest(&cx, root, stamps, lock_path, rows, &mut text)? {
             false => None,
             true => Some(frame.alloc_slice_copy(text.as_slice())),
         },
@@ -2748,5 +2871,151 @@ cc = { reason = "   " }
                 );
             },
         );
+    }
+
+    #[test]
+    fn manifest_start_dir_normalizes_valid_paths_and_refuses_invalid_ones() {
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let frame = cx.frame();
+
+        assert_eq!(manifest_start_dir("Cargo.toml", frame).expect("root"), "");
+        assert_eq!(manifest_start_dir("./Cargo.toml", frame).expect("dot root"), "");
+        assert_eq!(manifest_start_dir("apps/Cargo.toml", frame).expect("apps"), "apps");
+        assert_eq!(manifest_start_dir("./apps//Cargo.toml", frame).expect("apps messy"), "apps");
+        assert_eq!(manifest_start_dir("apps/sub/Cargo.toml", frame).expect("nested"), "apps/sub");
+
+        assert_eq!(lock_path_for("", frame), "Cargo.lock");
+        assert_eq!(lock_path_for("apps", frame), "apps/Cargo.lock");
+        assert_eq!(lock_path_for("apps/sub", frame), "apps/sub/Cargo.lock");
+
+        for bad in ["", "/abs/Cargo.toml", "../Cargo.toml", "apps/../Cargo.toml", "apps", "apps/Other.toml"] {
+            assert!(
+                matches!(manifest_start_dir(bad, frame), Err(CliError::Usage(_))),
+                "expected Usage error for invalid --manifest-path `{bad}`"
+            );
+        }
+    }
+
+    /// `--manifest-path apps/Cargo.toml` anchors `Layout::new("apps", alloc)` at the repository
+    /// root `.`, resolves `../crates/*` path dependencies inside the anchor (as non-member path
+    /// packages), and reads `apps/Cargo.lock` instead of root `Cargo.lock`.
+    #[test]
+    fn manifest_path_apps_workspace_resolves_parent_path_deps_and_apps_lockfile() {
+        const ROOT_WS: &str = "[workspace]\nmembers = [\"crates/shared\"]\nresolver = \"2\"\n";
+        const ROOT_LOCK: &str = "version = 4\n\n[[package]]\nname = \"shared\"\nversion = \"0.1.0\"\n";
+        const SHARED_TOML: &str = "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const APPS_WS: &str = "\
+[workspace]
+members = [\"demo\"]
+resolver = \"2\"
+
+[workspace.dependencies]
+shared = { path = \"../crates/shared\" }
+";
+        const DEMO_TOML: &str = "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+shared.workspace = true
+";
+        const APPS_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"demo\"
+version = \"0.1.0\"
+dependencies = [
+ \"shared\",
+]
+
+[[package]]
+name = \"shared\"
+version = \"0.1.0\"
+";
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("repo").expect("a path")).expect("open");
+        let put = |path: &str, text: &str| {
+            root.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+        };
+        put("Cargo.toml", ROOT_WS);
+        put("Cargo.lock", ROOT_LOCK);
+        put("crates/shared/Cargo.toml", SHARED_TOML);
+        put("crates/shared/src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+        put("apps/Cargo.toml", APPS_WS);
+        put("apps/Cargo.lock", APPS_LOCK);
+        put("apps/demo/Cargo.toml", DEMO_TOML);
+        put("apps/demo/src/main.rs", "fn main() { let _ = shared::answer(); }\n");
+
+        let erased = blaze_own::Erased::new(frame);
+        let heap = blaze_own::testing::heap();
+        let mut rows = Rows::new_in(frame);
+        let laid = lay_with_manifest(
+            &cx,
+            &root,
+            &FromMeta { swept_at_ns: 0 },
+            &mut rows,
+            blaze_toolchain::ToolchainId([0; 32]),
+            heap,
+            frame,
+            erased.handle(),
+            Some("apps/Cargo.toml"),
+        )
+        .expect("apps workspace layout");
+
+        assert!(
+            laid.root.findings.is_empty(),
+            "apps/Cargo.toml layout must have zero findings: {:?}",
+            core::str::from_utf8(&laid.root.messages)
+        );
+        let [(member_name, _)] = laid.members.as_slice() else {
+            panic!("expected 1 workspace member (`demo`), got {}", laid.members.len());
+        };
+        assert_eq!(*member_name, Name::manifest(b"apps/demo/Cargo.toml"));
+        assert!(
+            laid.path_roots.iter().any(|(path, _)| *path == "crates/shared/src/lib.rs"),
+            "../crates/shared path dep must resolve as checkout-relative path root: {:?}",
+            laid.path_roots
+        );
+        assert!(laid.lock.is_some(), "apps/Cargo.lock must be loaded");
+        let parts = laid.parts.as_ref().expect("apps/Cargo.lock must match demo + shared");
+        let dirs = parts.member_dirs();
+        assert!(
+            dirs.iter().any(|d| d.dir.as_str() == "apps/demo" && d.kind == blaze_world::PathKind::Member),
+            "demo must be matched as PathKind::Member at apps/demo"
+        );
+        assert!(
+            dirs.iter().any(|d| d.dir.as_str() == "crates/shared" && d.kind == blaze_world::PathKind::External),
+            "shared must be matched as PathKind::External at crates/shared"
+        );
+        let read_paths: std::vec::Vec<&str> = rows.rows.iter().map(|leaf| rows.path(leaf)).collect();
+        assert!(read_paths.contains(&"apps/Cargo.lock"), "must read apps/Cargo.lock: {read_paths:?}");
+        assert!(!read_paths.contains(&"Cargo.lock"), "must not read root Cargo.lock: {read_paths:?}");
+
+        // Verify ActiveManifestGuard routes `lay(...)` to `apps/Cargo.toml` and restores on drop.
+        {
+            let _guard = ActiveManifestGuard::enter(Some("apps/Cargo.toml"));
+            let mut guarded_rows = Rows::new_in(frame);
+            let guarded = lay(
+                &cx,
+                &root,
+                &FromMeta { swept_at_ns: 0 },
+                &mut guarded_rows,
+                blaze_toolchain::ToolchainId([0; 32]),
+                heap,
+                frame,
+                erased.handle(),
+            )
+            .expect("guarded lay");
+            assert!(guarded.root.findings.is_empty());
+            let [(name, _)] = guarded.members.as_slice() else { panic!("one member under guard") };
+            assert_eq!(*name, Name::manifest(b"apps/demo/Cargo.toml"));
+        }
+        assert_eq!(active_manifest_path(frame), None, "guard must restore active manifest path on drop");
     }
 }

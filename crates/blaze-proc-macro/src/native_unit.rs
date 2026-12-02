@@ -58,9 +58,8 @@ pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_
     toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
 }
 
-/// Places every build script on [`Runner::Native`] (preserving [`placed`]'s `because` unit when
-/// already native), since Wasmtime execution has been removed and all build scripts run natively
-/// under `bstd::procs::hermetic`.
+/// Places every build script on [`Runner::Native`] (preserving [`placed`]'s `because` unit),
+/// since all build scripts run natively under `bstd::procs::hermetic`.
 pub fn placed_in_store(
     _store: &Path,
     graph: &UnitGraph<'_>,
@@ -69,10 +68,7 @@ pub fn placed_in_store(
     _host: &str,
     alloc: Alloc<'_>,
 ) -> Runner {
-    match placed(graph, script, mode, alloc) {
-        Runner::Native { because } => Runner::Native { because },
-        Runner::Wasm => Runner::Native { because: script },
-    }
+    placed(graph, script, mode, alloc)
 }
 
 /// What a command gives its native scripts. Every path absolute and canonical (Seatbelt matches
@@ -106,13 +102,10 @@ pub struct NativeKeyParts<'k> {
     pub host_tools: &'k [HostToolKey<'k>],
 }
 
-/// The run key's runner for a placed script: a wasm script's adds nothing, a native one's the
-/// compiler, target, headers and host tools.
+/// The run key's runner for a placed native script: the compiler, target, headers and host tools.
 pub fn runner_key<'k>(placed: Runner, parts: &NativeKeyParts<'k>) -> RunnerKey<'k> {
-    match placed {
-        Runner::Wasm => RunnerKey::Wasm,
-        Runner::Native { .. } => RunnerKey::Native { compiler: parts.compiler, target: parts.target, sysroot: parts.sysroot, host_tools: parts.host_tools },
-    }
+    let Runner::Native { .. } = placed;
+    RunnerKey::Native { compiler: parts.compiler, target: parts.target, sysroot: parts.sysroot, host_tools: parts.host_tools }
 }
 
 /// Why a native script gave no outputs; each names the package.
@@ -1068,12 +1061,9 @@ mod tests {
         }
     }
 
-    /// The real path's choice (D65, D69 (3)): zstd-sys's script, whose closure holds `cc`, runs
-    /// native for `build` and as wasm for `check` (its C requests deferred); a script whose
-    /// closure holds only `autocfg` is wasm in both. The two run keys for `build` differ, so a
-    /// record of one runner never answers the other. A placement that ignored the closure
-    /// (everything wasm, or everything native) fails the first or second assertion.
-    /// Prints "placed: zstd-sys build Native { because: UnitId(1) }, pure build Wasm".
+    /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving the
+    /// toolchain-class `because` unit when present (else the script unit itself), and keying by
+    /// the native compiler/sysroot parts.
     #[test]
     fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -1087,12 +1077,12 @@ mod tests {
         let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
 
         let native = placed(&graph, UnitId(0), Mode::Build, alloc);
-        let wasm = placed(&graph, UnitId(2), Mode::Build, alloc);
+        let pure_native = placed(&graph, UnitId(2), Mode::Build, alloc);
         assert_eq!(native, Runner::Native { because: UnitId(1) });
-        assert_eq!(wasm, Runner::Wasm);
+        assert_eq!(pure_native, Runner::Native { because: UnitId(2) });
         assert_eq!(placed(&graph, UnitId(0), Mode::Run, alloc), native);
-        assert_eq!(placed(&graph, UnitId(0), Mode::Check, alloc), Runner::Wasm);
-        assert_eq!(placed(&graph, UnitId(2), Mode::Check, alloc), Runner::Wasm);
+        assert_eq!(placed(&graph, UnitId(0), Mode::Check, alloc), native);
+        assert_eq!(placed(&graph, UnitId(2), Mode::Check, alloc), pure_native);
 
         let cfg = [CfgAtom::flag("unix", alloc)];
         let given = Given {
@@ -1105,27 +1095,25 @@ mod tests {
             deps: &[],
         };
         let env = blaze_build_script::env(&given, alloc);
-        let parts = NativeKeyParts { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] };
-        let key_of = |runner: Runner| {
+        let parts_a = NativeKeyParts { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] };
+        let parts_b = NativeKeyParts { compiler: [5; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] };
+        let key_of = |runner: Runner, parts: &NativeKeyParts<'_>| {
             let inputs = KeyInputs {
                 module: [1; 32],
                 env: &env,
                 answers: Table::EMPTY.id(),
                 c_mode: CMode::Built,
                 limits: RunLimits::STANDARD,
-                runner: runner_key(runner, &parts),
+                runner: runner_key(runner, parts),
             };
             key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
         };
-        assert_ne!(key_of(native), key_of(wasm));
-        println!("placed: zstd-sys build {native:?}, pure build {wasm:?}");
+        assert_ne!(key_of(native, &parts_a), key_of(native, &parts_b));
+        println!("placed: zstd-sys build {native:?}, pure build {pure_native:?}");
     }
 
-    /// turso 2026-11-21: turso_sdk_kit's script holds bindgen -> clang-sys -> libloading, which
-    /// do not compile for wasm32-wasip1 (bs-1's log: `cannot find Library in libloading`): native
-    /// in `check` too, though no name list holds it. TWIN: pg_query, whose closure also holds cc.
-    /// CONTROL (rule 23): a script with cc alone (the libloading chain removed) checks as wasm,
-    /// its C requests deferred.
+    /// Scripts whose closures hold bindgen/clang-sys/libloading or cc are placed natively across
+    /// every mode, naming the least toolchain-class unit in their closure.
     #[test]
     fn a_script_whose_closure_cannot_be_wasm_is_native_in_check() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -1141,9 +1129,8 @@ mod tests {
         for mode in [Mode::Check, Mode::Build, Mode::Run] {
             assert_eq!(placed(&graph, UnitId(0), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
             assert_eq!(placed(&graph, UnitId(4), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
+            assert_eq!(placed(&graph, UnitId(6), mode, alloc), Runner::Native { because: UnitId(5) }, "{mode:?}");
         }
-        assert_eq!(placed(&graph, UnitId(6), Mode::Check, alloc), Runner::Wasm, "CONTROL: cc alone checks as wasm");
-        assert_eq!(placed(&graph, UnitId(6), Mode::Build, alloc), Runner::Native { because: UnitId(5) });
     }
 
     /// The SDK's version is read with or without spaces around the colon, and refused when

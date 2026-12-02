@@ -1,5 +1,6 @@
 [package]
 name = "edit-applier"
+workspace = "../../../apps"
 description = "Apply sorted, non-overlapping byte-range edits to source files and render a unified diff"
 publish = false
 
@@ -9,10 +10,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-
-[dependencies]
-# The Myers diff `astlog fix` prints (`stdx::myers`).
-stdx.workspace = true
 
 [lints]
 workspace = true

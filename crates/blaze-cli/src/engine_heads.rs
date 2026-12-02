@@ -239,100 +239,19 @@ impl HeadsScope<'_, '_> {
     }
 }
 
-/// Per-phase cache of crate records opened through `EngineRecords` (`slots`: active members and
-/// their member dependencies) and snapshot presence checks (`present`: non-member dependencies),
-/// so `HeadsStage` avoids eagerly opening hundreds of external/toolchain `CrateScope` records on
-/// the coordinator.
-struct HeadsScopeCache<'r> {
-    slots: Vec<Option<(Input, crate::front_load::CrateRecords<'r>)>, Alloc<'static>>,
-    present: Vec<Option<crate::front_load::Unopened>, Alloc<'static>>,
-}
-
-impl<'r> HeadsScopeCache<'r> {
-    fn new(len: usize, alloc: Alloc<'static>) -> HeadsScopeCache<'r> {
-        let mut slots = Vec::with_capacity_in(len, alloc);
-        slots.resize(len, None);
-        let mut present = Vec::with_capacity_in(len, alloc);
-        present.resize(len, None);
-        HeadsScopeCache { slots, present }
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "coordinator record cache lookup")]
-    fn records_of(
-        &mut self,
-        read: &mut EngineRecords<'r>,
-        cx: &Cx,
-        store: &mut dyn crate::store::Store<'r>,
-        names: crate::engine_names::NamesInputs<'_, '_>,
-        list: &blaze_world::crate_list::CrateList<'static>,
-        at: usize,
-        g: Alloc<'static>,
-    ) -> Result<(Input, crate::front_load::CrateRecords<'r>), crate::engine_bodies::ScopeRefusal> {
-        if let Some(cached) = self.slots.get(at).copied().flatten() {
-            return Ok(cached);
-        }
-        let name = blaze_drive::key::crate_scope_name(&list.key(at));
-        let krate = CrateGraph::name(list, at);
-        let input = names.input_of(name).ok_or_else(|| crate::engine_bodies::ScopeRefusal::NoNamesRecord { krate, at, failed: names.failed(name) })?;
-        let records = read.scope_records(cx, store, &input, list.key(at), krate, g).map_err(|error| crate::engine_bodies::ScopeRefusal::Records { krate, at, error })?;
-        if let Some(slot) = self.slots.get_mut(at) {
-            *slot = Some((input, records));
-        }
-        Ok((input, records))
-    }
-
-    fn unopened_of(
-        &mut self,
-        snapshot: &crate::store::StoreSnapshot,
-        names: crate::engine_names::NamesInputs<'_, '_>,
-        list: &blaze_world::crate_list::CrateList<'static>,
-        at: usize,
-        unreadable: Option<&'static str>,
-    ) -> Result<Result<crate::front_load::Unopened, crate::engine_bodies::CutWhy>, CliError> {
-        if let Some(cached) = self.present.get(at).copied().flatten() {
-            return Ok(Ok(cached));
-        }
-        let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
-        let Some(input) = names.input_of(scope_name) else {
-            return Ok(Err(crate::engine_bodies::CutWhy::NoNamesRecord { failed: names.failed(scope_name) }));
-        };
-        let name = CrateGraph::name(list, at);
-        if unreadable.is_some_and(|planted| planted == name) {
-            return Ok(Err(crate::engine_bodies::CutWhy::Unreadable(
-                crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into(),
-            )));
-        }
-        let unopened = crate::front_load::Unopened { input, key: list.key(at), world_at: at, name, package: list.shown_from(at) };
-        match crate::front_load::present(snapshot, &unopened) {
-            Ok(Ok(())) => {
-                if let Some(slot) = self.present.get_mut(at) {
-                    *slot = Some(unopened);
-                }
-                Ok(Ok(unopened))
-            }
-            Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
-            Err(why) => Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
-                reading: "check scope's names record (front_load.rs `present`)",
-                of: name,
-                key: input.at,
-                why,
-            })),
-        }
-    }
-}
-
 /// Phase-wide lazy scope records for `Heads`: serves any crate already opened in
-/// [`HeadsScopeCache`] (active members) directly without re-reading the store, and opens every
-/// other scope crate at most once on demand from the shared request-wide [`ScopeRecords`].
+/// [`crate::front_load::CrateRecordsCache`] (active members) directly without re-reading the
+/// store, and opens every other scope crate at most once on demand from the shared request-wide
+/// [`ScopeRecords`].
 struct HeadsScopeRecords<'r, 's, 'l, 'p> {
     preopened: SVec<'p, Option<crate::front_load::CrateRecords<'r>>>,
     lazy: &'s crate::front_load::ScopeRecords<'l>,
 }
 
 impl<'r, 's, 'l, 'p> HeadsScopeRecords<'r, 's, 'l, 'p> {
-    fn new(cache: &HeadsScopeCache<'r>, lazy: &'s crate::front_load::ScopeRecords<'l>, crates: usize, at_phase: SharedAlloc<'p>) -> HeadsScopeRecords<'r, 's, 'l, 'p> {
+    fn new(cache: &crate::front_load::CrateRecordsCache<'r>, lazy: &'s crate::front_load::ScopeRecords<'l>, crates: usize, at_phase: SharedAlloc<'p>) -> HeadsScopeRecords<'r, 's, 'l, 'p> {
         let mut preopened = SVec::with_capacity_in(crates, at_phase);
-        preopened.extend(cache.slots.iter().map(|slot| slot.map(|(_, records)| records)));
+        preopened.extend(cache.slots().iter().map(|slot| slot.map(|(_, records)| records)));
         HeadsScopeRecords { preopened, lazy }
     }
 }
@@ -390,7 +309,7 @@ impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
 /// opening or validating their payloads until a worker actually queries them.
 #[expect(clippy::too_many_arguments, reason = "lazy check-scope builder for Heads stage")]
 fn scope_by_need_heads<'r, 'p>(
-    cache: &mut HeadsScopeCache<'r>,
+    cache: &mut crate::front_load::CrateRecordsCache<'r>,
     read: &mut EngineRecords<'r>,
     cx: &Cx,
     store: &mut dyn crate::store::Store<'r>,
@@ -1005,7 +924,7 @@ impl HeadsStage {
         let at_cells = self.scope_reads.tables_at_cells();
         let listings_plant = self.jobs.listings;
         let mut prev_deltas = core::mem::replace(&mut self.prev_impl_deltas, std::vec::Vec::new_in(Global));
-        let mut scope_cache: Option<HeadsScopeCache<'r>> = None;
+        let mut scope_cache: Option<crate::front_load::CrateRecordsCache<'r>> = None;
         let mut closed_jobs: SVec<'p, (usize, Job<'r, 'p>)> = SVec::new_in(at_phase);
         let mut pre_refused: SVec<'p, (usize, &'static str, SVec<'p, CellId>)> = SVec::new_in(at_phase);
         if !items.is_empty() && !tasks.is_empty()
@@ -1013,7 +932,7 @@ impl HeadsStage {
             && let Some(list) = kept.list(&cx, store, &graph, frame)?
             && kept.lazy_trees(handles.env, graph.out, list).is_ok()
         {
-            let cache = scope_cache.get_or_insert_with(|| HeadsScopeCache::new(CrateGraph::len(&list), g));
+            let cache = scope_cache.get_or_insert_with(|| crate::front_load::CrateRecordsCache::new(CrateGraph::len(&list), g));
             let mut by_name: SVec<'p, (Name, usize)> = SVec::with_capacity_in(CrateGraph::len(&list), at_phase);
             by_name.extend((0..CrateGraph::len(&list)).map(|at| (impl_tables_name(list.key(at)), at)));
             by_name.sort_unstable();
@@ -1120,7 +1039,7 @@ impl HeadsStage {
                 return Ok(());
             }
         };
-        let cache = scope_cache.get_or_insert_with(|| HeadsScopeCache::new(CrateGraph::len(&list), g));
+        let cache = scope_cache.get_or_insert_with(|| crate::front_load::CrateRecordsCache::new(CrateGraph::len(&list), g));
         // Each crate of the list by its tables' name.
         let mut by_name: SVec<'p, (Name, usize)> = SVec::with_capacity_in(CrateGraph::len(&list), at_phase);
         by_name.extend((0..CrateGraph::len(&list)).map(|at| (impl_tables_name(list.key(at)), at)));
@@ -1192,7 +1111,7 @@ impl HeadsStage {
         } else {
             &[]
         };
-        for (input, records) in cache.slots.iter().copied().flatten() {
+        for (input, records) in cache.slots().iter().copied().flatten() {
             listings.record_scope_key(records.key, input.at);
         }
         let lazy = heads_lazy.get_or_insert_with(|| crate::front_load::ScopeRecords::new(lazy_snap.as_ref(), CrateGraph::len(&list), heap));
@@ -4233,7 +4152,7 @@ pub(crate) fn names_read(view: View<'_, '_>, id: CellId) -> CellId {
 /// dependency's (its record whole), never missed.
 #[expect(clippy::too_many_arguments, reason = "phase-level member subjects lookup over active jobs")]
 fn member_subjects<'r, 'p, 'h>(
-    cache: &mut HeadsScopeCache<'r>,
+    cache: &mut crate::front_load::CrateRecordsCache<'r>,
     read: &mut EngineRecords<'r>,
     cx: &Cx,
     store: &mut dyn crate::store::Store<'r>,
@@ -4565,7 +4484,7 @@ impl HeadsStage {
         frame: &Frame,
         snapshot: &crate::store::StoreSnapshot,
         snapshot_owner: &crate::store::SharedSnapshot,
-        scope_cache: &mut Option<HeadsScopeCache<'r>>,
+        scope_cache: &mut Option<crate::front_load::CrateRecordsCache<'r>>,
         closed_jobs: &[(usize, Job<'r, 'p>)],
         at_cells: bool,
         lazy_snap: &'l crate::store::StoreSnapshot,
@@ -4632,7 +4551,7 @@ impl HeadsStage {
                 return Ok(SVec::new_in(at_phase));
             }
         };
-        let cache = scope_cache.get_or_insert_with(|| HeadsScopeCache::new(CrateGraph::len(&list), g));
+        let cache = scope_cache.get_or_insert_with(|| crate::front_load::CrateRecordsCache::new(CrateGraph::len(&list), g));
         let workers = usize::try_from(handles.workers.get()).unwrap_or(1).max(1);
         // 1. Only members whose module tree reaches an entered task's file have their check scope
         // built up front (with non-member dependencies deferred to [`HeadsScopeRecords`]); other
@@ -5117,7 +5036,7 @@ impl HeadsStage {
         // The request's crate listings, lent to every worker as the frozen heads are.
         let head_jobs = self.jobs;
         let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
-        for (input, records) in cache.slots.iter().copied().flatten() {
+        for (input, records) in cache.slots().iter().copied().flatten() {
             listings.record_scope_key(records.key, input.at);
         }
         let board = handles.board;

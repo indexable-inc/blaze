@@ -2,37 +2,28 @@
 //! unified `BZIR01` fast-path state, and bounded periodic CAS flushing for `blaze build`.
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::{
     self, BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Stepped, Walk, WalkEdgeCache,
 };
 use blaze_ladder::code_records::{CodeKey, entry_of};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
-use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
+use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
-use blaze_ladder::run::make_one::{EmitMode, Maker};
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
+use crate::code_pool::{
+    DepBodyIrPool, DepBodyIrRecord, PoolGrant, SerialMaker, UnifiedMakeOutcome, UnifiedScratch,
+    VerifyCandidate, try_make_unified,
+};
 use crate::code_store::HomeCodeStore;
 use crate::{CliError, run_package};
 
 use super::error::{ExportCliError, Ignore, box_err, owned_fmt, owned_str};
-
-/// Optional snapshot probe for fast-path BZIR01 / extended-head reuse: records any refusal via
-/// [`bstd::error::ignored`] instead of dropping a must-handle error in `Result::ok`.
-pub(super) fn snapshot_probe<'s>(snapshot: &'s crate::store::StoreSnapshot, key: blaze_drive::Key) -> Option<&'s [u8]> {
-    match snapshot.get(key) {
-        Ok(bytes) => bytes,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::SnapshotProbe);
-            None
-        }
-    }
-}
 
 /// Virtual reservation for the reusable per-row walk scratch frame (`record_verified_made`,
 /// `Walk::record_edges`, and unbuilt stub encoding). Reset before each use and trimmed above
@@ -169,92 +160,12 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
     Ok(())
 }
 
-/// Maximum in-memory newly encoded dep/toolchain `BZIR01` payload bytes retained for same-build
-/// reuse across workers and LTO before spilling only to post-walk CAS persistence (Rule 18).
-const MAX_INMEM_DEP_BZIR_BYTES: usize = 64 << 20;
-
-/// Maximum distinct `ItemKey`s tracked in [`DepBodyIrPool`]'s single-attempt dedup set (Rule 18).
-pub(super) const MAX_DEP_BZIR_ATTEMPTED: usize = 131_072;
-
-struct DepBodyIrPoolInner {
-    attempted: Set<ItemKey, FixedState, SharedAlloc<'static>>,
-    bytes: Map<
-        ItemKey,
-        blaze_own::Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
-        FixedState,
-        SharedAlloc<'static>,
-    >,
-    total_bytes: usize,
-}
-
-/// Thread-safe, bounded per-build cache and single-attempt gate for newly encoded `core`/`std`/dep
-/// `BZIR01` unified body IR records so parallel workers encode each missing `ItemKey` at most once
-/// and immediately share verified `BZIR01` bytes with sibling workers and LTO (Rules 11, 16, 18, 25).
-pub(super) struct DepBodyIrPool {
-    inner: blaze_core::lock::ReadLock<DepBodyIrPoolInner>,
-    shared: SharedAlloc<'static>,
-}
-
-impl DepBodyIrPool {
-    pub(super) fn new_in(shared: SharedAlloc<'static>) -> Self {
-        Self {
-            inner: blaze_core::lock::ReadLock::new(
-                "blaze build: dep bzir01 pool",
-                DepBodyIrPoolInner {
-                    attempted: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: Some(1024) }),
-                    bytes: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(1024) }),
-                    total_bytes: 0,
-                },
-            ),
-            shared,
-        }
-    }
-
-    /// Claims one-shot encoding ownership for `item`; returns `false` if already attempted or at cap.
-    pub(super) fn try_claim(&self, item: ItemKey) -> bool {
-        {
-            let guard = self.inner.read();
-            if guard.attempted.contains(&item) || guard.attempted.len() >= MAX_DEP_BZIR_ATTEMPTED {
-                return false;
-            }
-        }
-        let mut guard = self.inner.write();
-        if guard.attempted.len() >= MAX_DEP_BZIR_ATTEMPTED {
-            return false;
-        }
-        guard.attempted.insert(item)
-    }
-
-    /// Publishes verified `BZIR01` bytes for `item` into the bounded in-memory pool for same-build
-    /// reuse across subsequent monomorphizations and LTO rows.
-    pub(super) fn insert_bytes(&self, item: ItemKey, data: &[u8]) {
-        let mut guard = self.inner.write();
-        if guard.bytes.contains_key(&item) {
-            return;
-        }
-        let next_total = guard.total_bytes.saturating_add(data.len());
-        if next_total > MAX_INMEM_DEP_BZIR_BYTES {
-            return;
-        }
-        let mut copy = Vec::with_capacity_in(data.len(), self.shared);
-        copy.extend_from_slice(data);
-        guard.bytes.insert(item, blaze_own::Arc::new_in(copy, self.shared));
-        guard.total_bytes = next_total;
-    }
-
-    /// Returns a zero-copy shared handle to a newly encoded `BZIR01` buffer for `item`, if cached.
-    pub(super) fn get(&self, item: ItemKey) -> Option<blaze_own::Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>> {
-        let guard = self.inner.read();
-        guard.bytes.get(&item).map(blaze_own::Arc::clone)
-    }
-}
-
 /// Flushes buffered parallel-worker `core`/`std`/dependency `BZIR01` records into `Namespace::LOCAL`
 /// in deterministic ascending key order (Rule 25), deduplicating keys and registering exact program /
 /// toolchain GC roots without blocking the walk coordinator during parallel codegen (Rule 16).
 pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    puts: &mut Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    puts: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
     frame: &Frame,
@@ -426,7 +337,7 @@ pub(super) fn lir_stub_ptr_key(key: CodeKey) -> CodeKey {
 }
 
 /// Per-row inputs needed to derive a `BLZLIR02` key from a `BLZLRS01` `content_key` (Rule 21),
-/// bit-for-bit identical to `HomeLtoCache::lir_key` and `parallel_walk::NativeLirKeySpec`.
+/// bit-for-bit identical to `HomeLtoCache::lir_key` and `code_pool::LirKeySpec`.
 #[derive(Clone, Copy)]
 pub(super) struct LirKeyCtx<'a> {
     pub(super) producer_digest: [u8; 32],
@@ -1084,218 +995,12 @@ impl<'a> WalkEdgeRecorder<'a> {
     }
 }
 
-/// Probes `shared_front` non-blockingly for a cached `BZFZ`/`BZHV` frozen head containing an
-/// extended `BZHV` [`HeadView`] for `item` (never holding a singleflight claim on miss).
-pub(super) fn probe_shared_extended_head<'n>(
-    shared_front: &SharedLazyFrontHandle,
-    records: &'n blaze_ladder::front2::source::Records<'n>,
-    item: ItemKey,
-) -> Option<blaze_ladder::front2::program::lazy::shared::SharedBytes> {
-    use blaze_ladder::front2::heads::Want;
-    use blaze_ladder::front2::program::lazy::shared::SingleflightClaim;
-    use blaze_ladder::front2::tables::head::want_bytes;
-
-    let lib = records.key_beginning(item.0.to_be_bytes())?;
-    for want in [Want::Fn(lib), Want::Adt(lib), Want::Head(lib)] {
-        let key = want_bytes(want);
-        if !shared_front.contains_head(&key) {
-            continue;
-        }
-        match shared_front.claim_or_wait_head(&key, core::time::Duration::ZERO) {
-            SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
-                if crate::run_parent::open_extended_head_from_bzfz(bytes.as_slice(), item).is_some() {
-                    return Some(bytes);
-                }
-            }
-            SingleflightClaim::Claimed => {
-                shared_front.abandon_head_claim(&key);
-            }
-            SingleflightClaim::TimedOut => {}
-        }
-    }
-    None
-}
-
 /// Domain separator for persisted `BZTV` verified-entry cache pointers on `blaze build`.
 pub(super) const EXPORT_VERIFIED_DOMAIN: &str = "blaze build verified cache 1";
 
-/// Single shared Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) lowering path used by both
-/// serial ramp-up (`ExportUnifiedState::try_make`) and parallel workers
-/// (`ExportWorkerFactory::try_make_unified`, Rule 30).
-#[expect(clippy::too_many_arguments, reason = "shared Pillar #1 unified BZIR01 lowering over snapshot, dep pool, shared front, builder, and reusable frames")]
-pub(super) fn try_make_unified_impl<'n>(
-    sync_typed: crate::engine_body_record::SyncTypedFrom<'_>,
-    snapshot: &crate::store::StoreSnapshot,
-    dep_bzir_pool: Option<&DepBodyIrPool>,
-    shared_front: &SharedLazyFrontHandle,
-    records: &'n blaze_ladder::front2::source::Records<'n>,
-    builder: &blaze_ladder::code_records::Builder,
-    lto_machine: Option<ExportLtoMachine>,
-    emit_mode: EmitMode,
-    fn_frame_slot: &mut Option<Frame>,
-    scratch_frame_slot: &mut Option<Frame>,
-    tabled: ItemKey,
-    name: &[u8],
-    entry: &mut AVec<'_, u8>,
-    shared: SharedAlloc<'static>,
-    stats: &mut crate::run_parent::UnifiedFastPathStats,
-    hit_program_bzir: &mut Option<blaze_cas::Key>,
-) -> crate::parallel_walk::UnifiedMakeOutcome {
-    use crate::parallel_walk::UnifiedMakeOutcome;
-
-    let pooled_ir = dep_bzir_pool.and_then(|pool| pool.get(tabled));
-    let ir = if let Some(found) = crate::run_parent::lookup_verified_unified(
-        sync_typed.ids,
-        sync_typed.records,
-        tabled,
-        |key| snapshot_probe(snapshot, key),
-    ) {
-        if let Some((ir_key, blaze_ladder::code_records::CodeClass::Program)) = sync_typed.ids.dep_body_ir_key(tabled) {
-            *hit_program_bzir = Some(ir_key);
-        }
-        found
-    } else if let Some(arc) = pooled_ir.as_ref()
-        && let Ok(opened) = blaze_body::unified::open(arc.as_slice())
-        && opened.owner() == tabled
-    {
-        opened
-    } else {
-        stats.record_fallback();
-        return UnifiedMakeOutcome::Fallback;
-    };
-    let Ok(cat_frame) = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else {
-        stats.record_fallback();
-        return UnifiedMakeOutcome::Fallback;
-    };
-    let cat_erased = Erased::new(&cat_frame);
-    let cat_alloc = cat_erased.handle();
-    let mut head_keys: AVec<'_, ItemKey> = Vec::new_in(cat_alloc);
-    crate::run_parent::collect_unified_head_keys(ir, &mut head_keys);
-
-    let mut owned_heads: AVec<'_, (ItemKey, blaze_ladder::front2::program::lazy::shared::SharedBytes)> =
-        Vec::new_in(cat_alloc);
-    let mut cat_builder = blaze_ladder::unified::UnifiedCatalogBuilder::new_in(cat_alloc);
-    cat_builder.add_verified_body(ir);
-    for &hk in head_keys.iter() {
-        if let Some(head) = crate::run_parent::probe_cas_extended_head(
-            sync_typed.ids,
-            sync_typed.records,
-            hk,
-            |key| snapshot_probe(snapshot, key),
-        ) {
-            cat_builder.add_head_view(hk, head);
-        } else if let Some(shared_bytes) = probe_shared_extended_head(shared_front, records, hk) {
-            owned_heads.push((hk, shared_bytes));
-        }
-    }
-    for (hk, bytes) in owned_heads.iter() {
-        if let Some(head) = crate::run_parent::open_extended_head_from_bzfz(bytes.as_slice(), *hk) {
-            cat_builder.add_head_view(*hk, head);
-        }
-    }
-    let Ok(catalog) = cat_builder.build() else {
-        stats.record_fallback();
-        return UnifiedMakeOutcome::Fallback;
-    };
-    let fn_frame = match fn_frame_slot.as_mut() {
-        Some(f) => f,
-        None => {
-            let Ok(f) = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other) else {
-                stats.record_fallback();
-                return UnifiedMakeOutcome::Fallback;
-            };
-            fn_frame_slot.insert(f)
-        }
-    };
-    match emit_mode {
-        EmitMode::Full => {
-            if crate::run_parent::try_lower_unified_code_entry(
-                &catalog,
-                builder,
-                fn_frame,
-                tabled,
-                name,
-                entry,
-                stats,
-            ) {
-                UnifiedMakeOutcome::Made { captured_lir: None }
-            } else {
-                UnifiedMakeOutcome::Fallback
-            }
-        }
-        EmitMode::LirOnly => {
-            let Some(machine) = lto_machine else {
-                stats.record_fallback();
-                return UnifiedMakeOutcome::Fallback;
-            };
-            let Some(mut built) = crate::run_parent::try_lower_unified_built_lir(
-                &catalog,
-                builder.settings,
-                fn_frame,
-                tabled,
-                name,
-                shared,
-                stats,
-            ) else {
-                return UnifiedMakeOutcome::Fallback;
-            };
-            let sf = match scratch_frame_slot.as_mut() {
-                Some(f) => f,
-                None => match Frame::with_reserve(4 << 20, bstd::mem::Tag::Other) {
-                    Ok(f) => scratch_frame_slot.insert(f),
-                    Err(_) => {
-                        stats.record_fallback();
-                        return UnifiedMakeOutcome::Fallback;
-                    }
-                },
-            };
-            sf.reset();
-            let sc_erased = Erased::new(&*sf);
-            if blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(
-                &mut built,
-                machine,
-                sc_erased.handle(),
-            )
-            .is_err()
-            {
-                stats.record_fallback();
-                return UnifiedMakeOutcome::Fallback;
-            }
-            let Some(encoded_lir) = blaze_ladder::run::make_one::export_lto::encode_built_lir(
-                &built,
-                &[],
-                shared,
-            ) else {
-                stats.record_fallback();
-                return UnifiedMakeOutcome::Fallback;
-            };
-            let out_alloc = *entry.allocator();
-            let mut empty_decl = Vec::new_in(out_alloc);
-            let mut empty_calls = Vec::new_in(out_alloc);
-            let mut empty_vtables = Vec::new_in(out_alloc);
-            let empty_reads = blaze_ladder::code_records::reads::ReadList::empty(out_alloc);
-            let Ok(stub) = blaze_ladder::body_ids::make_lir_stub_entry(
-                &mut empty_decl,
-                &[],
-                &[],
-                &mut empty_calls,
-                &mut empty_vtables,
-                &empty_reads,
-                out_alloc,
-            ) else {
-                stats.record_fallback();
-                return UnifiedMakeOutcome::Fallback;
-            };
-            entry.clear();
-            entry.extend_from_slice(stub.as_slice());
-            UnifiedMakeOutcome::Made { captured_lir: Some(encoded_lir) }
-        }
-    }
-}
-
 /// Reusable Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path state for `blaze build`.
-/// Holds zero-copy CAS access (`SyncTypedFrom` + `StoreSnapshot`), builder settings, a lazily
-/// reserved per-function bump frame reset in O(1), optional `BLZLIR02` side-car capture for
+/// Holds zero-copy CAS access (`SyncTypedFrom` + `StoreSnapshot`), builder settings, reusable
+/// per-function bump frames reset in O(1), optional `BLZLIR02` side-car capture for
 /// `EmitMode::LirOnly`, and exact `unified_hits` vs. `legacy_fallback` telemetry.
 pub(super) struct ExportUnifiedState<'h, 't, 'n> {
     sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
@@ -1306,8 +1011,7 @@ pub(super) struct ExportUnifiedState<'h, 't, 'n> {
     builder: blaze_ladder::code_records::Builder,
     lto_machine: Option<ExportLtoMachine>,
     emit_mode: EmitMode,
-    fn_frame: Option<Frame>,
-    scratch_frame: Option<Frame>,
+    scratch: UnifiedScratch,
     captured_lir: Option<Vec<u8, SharedAlloc<'static>>>,
     hit_program_bzir: Option<blaze_cas::Key>,
     stats: crate::run_parent::UnifiedFastPathStats,
@@ -1336,8 +1040,7 @@ impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
             builder,
             lto_machine,
             emit_mode,
-            fn_frame: None,
-            scratch_frame: None,
+            scratch: UnifiedScratch::new(),
             captured_lir: None,
             hit_program_bzir: None,
             stats: crate::run_parent::UnifiedFastPathStats::default(),
@@ -1371,7 +1074,7 @@ impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
     pub(super) fn try_make(&mut self, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> bool {
         self.captured_lir = None;
         self.hit_program_bzir = None;
-        match try_make_unified_impl(
+        match try_make_unified(
             self.sync_typed,
             self.snapshot,
             Some(self.dep_bzir_pool),
@@ -1380,8 +1083,7 @@ impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
             &self.builder,
             self.lto_machine,
             self.emit_mode,
-            &mut self.fn_frame,
-            &mut self.scratch_frame,
+            &mut self.scratch,
             tabled,
             name,
             entry,
@@ -1389,11 +1091,11 @@ impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
             &mut self.stats,
             &mut self.hit_program_bzir,
         ) {
-            crate::parallel_walk::UnifiedMakeOutcome::Made { captured_lir } => {
+            UnifiedMakeOutcome::Made { captured_lir } => {
                 self.captured_lir = captured_lir;
                 true
             }
-            crate::parallel_walk::UnifiedMakeOutcome::Fallback => false,
+            UnifiedMakeOutcome::Fallback => false,
         }
     }
 }
@@ -1402,7 +1104,7 @@ impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
 /// `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast path before touching legacy `Maker`, and
 /// checks `VerifiedCache` (`BZTV`) in O(1) before ever running `verify_instance`.
 pub(super) struct LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> {
-    pub(super) maker: &'m mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    pub(super) maker: &'m mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     pub(super) shared: &'s SharedLazyFrontHandle,
     pub(super) enclosers: &'e crate::test_drive::suite_cache::LocalEnclosers,
     pub(super) ids: &'i crate::run_ids::RunIds<'id>,
@@ -1435,11 +1137,28 @@ impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> LazyVerifyMaker<'m, 'n, 's, 
             .and_then(|u| u.take_captured_lir())
             .or_else(|| self.maker.take_captured_lir())
     }
+
+    pub(super) fn make_order(
+        &mut self,
+        order: body_ids::Order,
+        proof: &crate::run_ids::Runnable,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), body_ids::WalkError<RunError>> {
+        if order.kind == RowKind::Instance
+            && let Some(unified) = self.unified.as_deref_mut()
+            && unified.try_make(order.tabled, name, entry)
+        {
+            return Ok(());
+        }
+        self.ensure_prepared();
+        self.maker.make_order(order, proof, name, entry)
+    }
 }
 
 impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_> {
     type Error = RunError;
-    type Grant = crate::run_ids::Runnable;
+    type Grant = PoolGrant<crate::run_ids::Runnable>;
 
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         if let Some(unified) = self.unified.as_deref_mut()
@@ -1489,18 +1208,18 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
 }
 
 /// Coordinator-side `Walk::begin` verifier that ONLY checks `VerifiedCache` in O(1) and defers
-/// every cache miss onto the parallel worker pool via [`crate::parallel_walk::NativeVerifyCandidate`].
+/// every cache miss onto the parallel worker pool via [`VerifyCandidate`].
 /// Holds no `&mut Maker`, statically preventing synchronous `Maker::verify` / `SharedTyping::check_one`
 /// stalls on the coordinator thread (Rule 16).
 pub(super) struct DeferredVerifyMaker<'v> {
     pub(super) verified: &'v crate::test_cache::VerifiedCache,
     pub(super) shared: SharedAlloc<'static>,
-    pub(super) deferred: Option<crate::parallel_walk::NativeVerifyCandidate>,
+    pub(super) deferred: Option<VerifyCandidate>,
 }
 
 impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
     type Error = RunError;
-    type Grant = crate::run_ids::Runnable;
+    type Grant = PoolGrant<crate::run_ids::Runnable>;
 
     fn make(&mut self, _grant: &Self::Grant, tabled: ItemKey, _name: &[u8], _entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         Err(RunError::OneBody {
@@ -1543,7 +1262,7 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
         }
         let mut entry_bytes = Vec::with_capacity_in(entry.len(), self.shared);
         entry_bytes.extend_from_slice(entry);
-        self.deferred = Some(crate::parallel_walk::NativeVerifyCandidate { key, under, entry_bytes });
+        self.deferred = Some(VerifyCandidate { key, under, entry_bytes });
         Ok(Some(blaze_ladder::code_records::reads::Verdict::Needs {
             kind: blaze_ladder::code_records::reads::ReadKind::Abi,
             item: tabled,
@@ -1553,7 +1272,7 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
 }
 
 /// Zero-IO [`blaze_ladder::code_records::CodeStore`] passed to [`Walk::finish`] when completing a
-/// worker-verified cache hit (`NativeWorkerSuccess::VerifiedHit`): the entry and its pointer are
+/// worker-verified cache hit (`CompileSuccess::VerifiedHit`): the entry and its pointer are
 /// already persisted and rooted in `HomeCodeStore` from `begin_row`, so `Walk::finish` advances
 /// `Walk` directly from `How::Making` to `How::Done` without a second `CodeStore::get` or a
 /// redundant `Walk::abandon` + `Walk::begin` re-key/re-walk (Rule 16).
@@ -1655,7 +1374,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         }
         Err(pend) => pend,
     };
-    if let Err(why) = pend.order().make(verify_maker, proof, walk.name(row), made_buf) {
+    if let Err(why) = verify_maker.make_order(pend.order(), proof, walk.name(row), made_buf) {
         let _ = verify_maker.take_captured_lir();
         let _ = walk.abandon::<RunError>(pend);
         return Err(why);

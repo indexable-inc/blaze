@@ -134,6 +134,13 @@ const CHECK_FLAGS: &[FlagSpec<'static>] = &[
 
 const CHECK_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root (keeps `..` path deps inside anchor)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
         long: "package",
         short: Some('p'),
         value_name: "SPEC",
@@ -265,6 +272,13 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const BUILD_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root (keeps `..` path deps inside anchor)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
     OptSpec {
         long: "package",
         short: Some('p'),
@@ -402,6 +416,13 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
 
 const RUN_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root (keeps `..` path deps inside anchor)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
         long: "package",
         short: Some('p'),
         value_name: "SPEC",
@@ -528,6 +549,13 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root (keeps `..` path deps inside anchor)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
     OptSpec {
         long: "package",
         short: Some('p'),
@@ -1157,6 +1185,25 @@ const MAN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const RPC_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "REQUEST_JSON",
+    help: "Canonical `blaze_api::Request` JSON object (reads from stdin when omitted)",
+    ..
+}];
+
+const RPC_CMD: CommandSpec<'static> = CommandSpec {
+    name: "rpc",
+    about: "Execute a typed JSON `blaze_api::Request` and emit canonical `blaze_api::Response` JSON on stdout",
+    usage_args: "[request-json]",
+    positionals: RPC_POSITIONALS,
+    examples: &[
+        "blaze rpc '{\"cmd\":\"check\",\"target\":{\"kind\":\"workspace\"}}'",
+        "echo '{\"cmd\":\"why\",\"query\":{\"kind\":\"summary\",\"limit\":10}}' | blaze rpc",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const VERSION_CMD: CommandSpec<'static> = CommandSpec {
     name: "version",
     about: "Print blaze and toolchain versions",
@@ -1366,6 +1413,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "prof", about: PROF_CMD.about, spec: &PROF_CMD, .. },
     SubcommandSpec { name: "query", about: QUERY_CMD.about, spec: &QUERY_CMD, .. },
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },
+    SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
     // Hidden internal commands
     SubcommandSpec {
@@ -1858,5 +1906,91 @@ mod tests {
         assert!(help.as_str().contains("--lib"));
         assert!(help.as_str().contains("--test <NAME>"));
         assert!(help.as_str().contains("--bin <NAME>"));
+    }
+
+    #[test]
+    fn manifest_path_option_parses_with_zero_aliases_across_core_commands() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        for sub in ["check", "build", "run", "test"] {
+            let entry = find_subcommand(sub).expect("core subcommand");
+            let opt = entry
+                .spec
+                .opts
+                .iter()
+                .find(|o| o.long == "manifest-path")
+                .expect("--manifest-path opt");
+            assert_eq!(opt.short, None, "{sub} --manifest-path must have zero short alias");
+            assert_eq!(
+                entry.spec.opts.iter().filter(|o| o.long.contains("manifest")).count(),
+                1,
+                "{sub} must define only canonical `--manifest-path` (zero aliases)"
+            );
+
+            let Ok(ParseOutcome::Matched(spaced)) =
+                parse_in(&BLAZE_APP, &[sub, "--manifest-path", "apps/Cargo.toml"], alloc)
+            else {
+                panic!("expected Matched for {sub} --manifest-path apps/Cargo.toml");
+            };
+            assert_eq!(spaced.opt("manifest-path"), Some("apps/Cargo.toml"));
+
+            let Ok(ParseOutcome::Matched(eq)) =
+                parse_in(&BLAZE_APP, &[sub, "--manifest-path=apps/Cargo.toml"], alloc)
+            else {
+                panic!("expected Matched for {sub} --manifest-path=apps/Cargo.toml");
+            };
+            assert_eq!(eq.opt("manifest-path"), Some("apps/Cargo.toml"));
+
+            assert!(matches!(
+                parse_in(&BLAZE_APP, &[sub, "--manifest", "apps/Cargo.toml"], alloc),
+                Err(CliError::UnknownFlag { flag: "manifest", .. })
+            ));
+            assert!(matches!(
+                parse_in(&BLAZE_APP, &[sub, "-m", "apps/Cargo.toml"], alloc),
+                Err(CliError::UnknownShort { flag: 'm' })
+            ));
+
+            let help = format_help_with_path_in(entry.spec, &["blaze", sub], false, alloc)
+                .expect("render help");
+            assert!(
+                help.as_str().contains("--manifest-path <PATH>"),
+                "{sub} help must document --manifest-path <PATH>:\n{}",
+                help.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_subcommand_parses_optional_json_positional_and_has_zero_aliases() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let entry = find_subcommand("rpc").expect("rpc subcommand");
+        assert!(entry.aliases.is_empty(), "rpc must have zero aliases");
+        assert!(entry.spec.flags.is_empty());
+        assert!(entry.spec.opts.is_empty());
+
+        let Ok(ParseOutcome::Matched(stdin_mode)) = parse_in(&BLAZE_APP, &["rpc"], alloc) else {
+            panic!("expected Matched for bare `blaze rpc` (stdin mode)");
+        };
+        assert_eq!(stdin_mode.positional(0), None);
+
+        let payload = "{\"cmd\":\"check\",\"target\":{\"kind\":\"workspace\"}}";
+        let Ok(ParseOutcome::Matched(arg_mode)) =
+            parse_in(&BLAZE_APP, &["rpc", payload], alloc)
+        else {
+            panic!("expected Matched for `blaze rpc <json>`");
+        };
+        assert_eq!(arg_mode.positional(0), Some(payload));
+
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["rpc", "--json"], alloc),
+            Err(CliError::UnknownFlag { flag: "json", .. })
+        ));
+
+        let mut usage = String::new_in(alloc);
+        render_usage(&mut usage).expect("usage");
+        assert!(usage.as_str().contains("rpc"));
+        let root_cli = to_cli_spec_in(None, alloc);
+        assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "rpc"));
     }
 }

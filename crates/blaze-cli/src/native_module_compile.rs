@@ -28,7 +28,7 @@ use blaze_fetch::{FileBytes, PackView};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
-use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Grant, Make, Pending, Read as BodyRead, RowKind, Scratch as WalkScratch, Stepped, Walk, each_item};
+use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Make, Pending, Read as BodyRead, RowKind, Scratch as WalkScratch, Stepped, Walk, each_item};
 use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, EntryView, MemoryStore, Settings, StoreError, TierName, make_getter_entry, statics};
 use blaze_ladder::crates::DirShelf;
 use blaze_ladder::front2::body_host::Sourced;
@@ -37,7 +37,7 @@ use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_ladder::run::closure::{AlwaysCheck, SharedTyping, WorkerEpochBudget};
-use blaze_ladder::run::make_one::{Maker, NamesRecords};
+use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm as SpecialEntryForm, MakerStart, Roots, run_roots};
 use blaze_ladder::symbols::{encode_instance, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol};
 use blaze_ladder::tls_index::{make_ender_entry, tls_ender_symbol};
@@ -1063,8 +1063,6 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
 #[derive(Clone, Copy)]
 struct SelfCompileGrant;
 
-impl Grant for SelfCompileGrant {}
-
 /// Maps fetched package records from `<store>/sources/<hex>` into a `Frame`.
 struct PackDir<'f> {
     folder: PathBuf,
@@ -1462,22 +1460,23 @@ struct NativeCompileFactory<'a, 'p> {
     heap: &'static blaze_own::Heap,
 }
 
-impl<'a, 'p> crate::parallel_walk::WorkerMakerFactory for NativeCompileFactory<'a, 'p> {
+impl<'a, 'p> crate::code_pool::WorkerSource for NativeCompileFactory<'a, 'p> {
     type Grant = SelfCompileGrant;
     type Typing<'w> = SharedTyping<AlwaysCheck>
     where
         Self: 'w;
     type PendingBatch = ();
 
-    fn make_epoch<'w>(
+    fn open_epoch<'w>(
         &'w self,
         _worker: usize,
         _wcx: &'w bstd::cx::Cx,
         frame: &'w Frame,
         shared_front: &SharedLazyFrontHandle,
+        _procs: crate::job_texts::Procs<'w>,
     ) -> Result<
-        Maker<'w, Self::Grant, Self::Typing<'w>>,
-        crate::parallel_walk::WorkerInitError,
+        crate::code_pool::WorkerEpochParts<'w, Self::Typing<'w>>,
+        crate::code_pool::WorkerInitError,
     > {
         let erased: &'w Erased<&'w Frame> = frame.alloc(Erased::new(frame));
         let alloc = erased.handle();
@@ -1489,39 +1488,38 @@ impl<'a, 'p> crate::parallel_walk::WorkerMakerFactory for NativeCompileFactory<'
         let worker_sources = WorkerNativeSources::new_in(self.sources, frame);
         let body_sources: &'w Sourced<'w, WorkerNativeSources<'a, 'p, 'w>> =
             frame.alloc(Sourced(worker_sources));
-        let nr = NamesRecords {
+        let names = NamesRecords {
             records,
             frame,
             lang_crates: self.lang_crates,
             body_sources: Some(body_sources),
             impl_shelf: None,
         };
-        let mut maker = Maker::of_start(
-            nr,
-            self.maker_entry,
-            self.maker_start,
-            SharedTyping::new(AlwaysCheck, shared_front, self.heap.alloc()),
-            &self.builder,
-            Some(crate::run_parent::command_make_watch()),
-            self.heap.alloc(),
-        );
-        if let Some(shim_crate) = self.shim_override {
-            // Register the injected native proc-macro shim crate as an export-override crate on
-            // EVERY worker epoch so `libc::getenv` binds to `blaze_native_pm_shim::getenv` ->
-            // `CURRENT_HOST -> env_var` regardless of which worker compiles a body.
-            maker.set_export_override_crates(&[shim_crate]);
-        }
-        Ok(maker)
+        let typing = SharedTyping::new(AlwaysCheck, shared_front, self.heap.alloc());
+        Ok(crate::code_pool::WorkerEpochParts { names, typing })
     }
 
-    fn take_pending<'w>(
-        &self,
-        _maker: &mut Maker<'w, Self::Grant, Self::Typing<'w>>,
-    ) -> Option<Self::PendingBatch>
-    where
-        Self: 'w,
-    {
-        None
+    fn builder(&self) -> &Builder {
+        &self.builder
+    }
+
+    fn maker_entry(&self) -> Option<ItemKey> {
+        self.maker_entry
+    }
+
+    fn maker_start(&self) -> MakerStart {
+        self.maker_start
+    }
+
+    fn make_watch(&self) -> Option<blaze_ladder::run::make_one::MakeWatch<'static>> {
+        Some(crate::run_parent::command_make_watch())
+    }
+
+    fn export_override_crates(&self) -> Option<&[usize]> {
+        // Register the injected native proc-macro shim crate as an export-override crate on
+        // EVERY worker epoch so `libc::getenv` binds to `blaze_native_pm_shim::getenv` ->
+        // `CURRENT_HOST -> env_var` regardless of which worker compiles a body.
+        self.shim_override.as_ref().map(core::slice::from_ref)
     }
 
     fn epoch_budget(&self) -> WorkerEpochBudget {
@@ -2038,7 +2036,7 @@ fn ensure_proc_macro_unit(
     )
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
     .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .with_wasm_features(lock, graph, unit.package, |dep_id| path_pkg_files_digest(checkout, members, dep_id), heap.alloc())
+    .with_unit_features(lock, graph, unit.package, |dep_id| path_pkg_files_digest(checkout, members, dep_id), heap.alloc())
     .map_err(|e| {
         let mut msg = blaze_own::String::new_in(heap.alloc());
         let _ = write!(msg, "proc-macro dep {} {} features not identified: {e}", unit.name.as_str(), unit.version.as_str());
@@ -3662,7 +3660,7 @@ fn compile_unit_in<'a>(
 
     let worker_budget = worker_budget_override
         .unwrap_or_else(|| usize::try_from(cx.workers()).unwrap_or(1))
-        .clamp(1, crate::parallel_walk::MAX_WORKERS);
+        .clamp(1, crate::code_pool::MAX_WORKERS);
 
     let bytes = emit_native_from_records(
         cx,
@@ -4096,13 +4094,13 @@ impl CodeStore for WaveCodeStore<'_, '_> {
 /// from [`SharedNativeCodeCache`] in O(1) without constructing a coordinator `RecordsProgram` or
 /// re-verifying immutable toolchain read lists serially on the coordinator thread.
 struct WaveVerifier<'m, 'r, 's> {
-    maker: &'m mut Maker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
+    maker: &'m mut crate::code_pool::SerialMaker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
     shared: Option<&'s SharedNativeCodeCache>,
 }
 
 impl Make for WaveVerifier<'_, '_, '_> {
     type Error = RunError;
-    type Grant = SelfCompileGrant;
+    type Grant = crate::code_pool::PoolGrant<SelfCompileGrant>;
 
     fn make(
         &mut self,
@@ -4523,7 +4521,7 @@ struct NativeSelfWalkHost<'w, 's, 'r, 'a> {
     ids: &'s NativeToolchainBodyIds<'a>,
     codes: &'w mut WaveCodeStore<'s, 'a>,
     builder: &'w Builder,
-    maker: &'w mut Maker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
+    maker: &'w mut crate::code_pool::SerialMaker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
     shared_front: &'w SharedLazyFrontHandle,
     scratch: &'w mut WalkScratch<'static>,
     root_count: usize,
@@ -4560,7 +4558,7 @@ impl NativeSelfWalkHost<'_, '_, '_, '_> {
     }
 }
 
-impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHost<'_, '_, '_, '_> {
+impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHost<'_, '_, '_, '_> {
     type Error = SelfCompileError;
 
     fn total_rows(&self) -> usize {
@@ -4610,7 +4608,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                 let name = self.walk.name(row);
                 let mut name_copy: AVec<'_, u8> = OwnVec::with_capacity_in(name.len(), self.heap.alloc());
                 name_copy.extend_from_slice(name);
-                match order.make(self.maker, &SelfCompileGrant, name_copy.as_slice(), &mut entry) {
+                match self.maker.make_order(order, &SelfCompileGrant, name_copy.as_slice(), &mut entry) {
                     Ok(()) => {
                         self.walk
                             .finish::<RunError>(pend, entry.as_slice(), self.ids, self.codes, &EntryForm, WALK_MOST, self.scratch)
@@ -4644,7 +4642,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
         }
     }
 
-    fn begin_row(&mut self, row: usize) -> Result<crate::parallel_walk::NativeBegin<SelfCompileGrant>, SelfCompileError> {
+    fn begin_row(&mut self, row: usize) -> Result<crate::code_pool::BatchWalkBegin<SelfCompileGrant>, SelfCompileError> {
         self.ensure_row_slots();
         let tabled = self.walk.tabled(row);
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
@@ -4670,20 +4668,21 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                     self.record_found(row, key);
                 }
                 self.done = self.done.saturating_add(1);
-                Ok(crate::parallel_walk::NativeBegin::Done)
+                Ok(crate::code_pool::BatchWalkBegin::Done)
             }
             Begun::Make(pend) => {
                 let order = pend.order();
+                let symbol = self.walk.symbol(row);
                 let raw_name = self.walk.name(row);
                 let mut name = OwnVec::with_capacity_in(raw_name.len(), self.shared);
                 name.extend_from_slice(raw_name);
                 if let Some(slot) = self.pending.get_mut(row) {
                     *slot = Some(pend);
                 }
-                Ok(crate::parallel_walk::NativeBegin::Dispatch(
-                    crate::parallel_walk::NativeJob {
+                Ok(crate::code_pool::BatchWalkBegin::Dispatch(
+                    crate::code_pool::CompileRequest {
                         row,
-                        tabled,
+                        symbol: symbol.0,
                         order,
                         proof: SelfCompileGrant,
                         name,
@@ -4696,7 +4695,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
         }
     }
 
-    fn finish_row(&mut self, done: crate::parallel_walk::NativeWorkerResult<()>) -> Result<(), SelfCompileError> {
+    fn finish_row(&mut self, done: crate::code_pool::CompileOutcome<()>) -> Result<(), SelfCompileError> {
         let row = done.row;
         let kind = self.walk.kind(row);
         let pend = self
@@ -4705,7 +4704,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
             .and_then(Option::take)
             .ok_or_else(|| SelfCompileError::Failed(std::format!("missing pending row {row}")))?;
         match done.result {
-            Ok(crate::parallel_walk::NativeWorkerSuccess::Made(entry_bytes)) => {
+            Ok(crate::code_pool::CompileSuccess::Made(entry_bytes)) => {
                 self.walk
                     .finish::<RunError>(pend, entry_bytes.as_slice(), self.ids, self.codes, &EntryForm, WALK_MOST, self.scratch)
                     .map_err(|e| SelfCompileError::Failed(std::format!("native walk finish: {e}")))?;
@@ -4716,17 +4715,17 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                 self.done = self.done.saturating_add(1);
                 Ok(())
             }
-            Ok(crate::parallel_walk::NativeWorkerSuccess::VerifiedHit { under, .. }) => {
+            Ok(crate::code_pool::CompileSuccess::VerifiedHit { under, .. }) => {
                 let _ = self.walk.abandon::<RunError>(pend);
                 self.record_found(row, under);
                 self.done = self.done.saturating_add(1);
                 Ok(())
             }
-            Err(crate::parallel_walk::NativeWorkerErr::ScopeOne(msg))
+            Err(crate::code_pool::CompileError::Refused(refusal))
                 if row >= self.root_count && kind == RowKind::Instance =>
             {
                 let _ = self.walk.abandon::<RunError>(pend);
-                let stub_msg = std::format!("blaze native module: called unbuilt function: {}", msg.as_str());
+                let stub_msg = std::format!("blaze native module: called unbuilt function: {}", refusal.walk.as_str());
                 let stub = make_unbuilt_stub_record(&stub_msg, self.heap.alloc())?;
                 let mut owned = OwnVec::with_capacity_in(stub.len(), self.shared);
                 owned.extend_from_slice(stub.as_slice());
@@ -4736,8 +4735,11 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                 self.done = self.done.saturating_add(1);
                 Ok(())
             }
-            Err(crate::parallel_walk::NativeWorkerErr::ScopeOne(msg))
-            | Err(crate::parallel_walk::NativeWorkerErr::Fatal(msg)) => {
+            Err(crate::code_pool::CompileError::Refused(refusal)) => {
+                let _ = self.walk.abandon::<RunError>(pend);
+                Err(SelfCompileError::Failed(std::string::String::from(refusal.walk.as_str())))
+            }
+            Err(crate::code_pool::CompileError::Fatal(msg)) => {
                 let _ = self.walk.abandon::<RunError>(pend);
                 Err(SelfCompileError::Failed(std::string::String::from(msg.as_str())))
             }
@@ -4746,7 +4748,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
 
     fn format_row_label(&self, row: usize, out: &mut crate::engine_status::Label) {
         let tabled = self.walk.tabled(row);
-        crate::parallel_walk::format_item_short_label(self.records, tabled, 36, out);
+        crate::code_pool::format_item_short_label(self.records, tabled, 36, out);
     }
 
     fn infra_error(&self, msg: core::fmt::Arguments<'_>) -> SelfCompileError {
@@ -4926,18 +4928,18 @@ fn emit_native_from_records<'a, 'p>(
         body_sources: Some(body_sources),
         impl_shelf: None,
     };
-    let mut coord_maker = Maker::of_start(
+    let mut coord_maker = crate::code_pool::CodePool::serial_maker::<SelfCompileGrant, _>(
         coord_nr,
         maker_entry,
         maker_start,
         SharedTyping::new(AlwaysCheck, shared_front, heap_alloc),
         &builder,
         Some(crate::run_parent::command_make_watch()),
+        Some(shared_front),
+        None,
+        shim_override.as_ref().map(core::slice::from_ref),
         heap_alloc,
     );
-    if let Some(shim_crate) = shim_override {
-        coord_maker.set_export_override_crates(&[shim_crate]);
-    }
 
     let mut host = NativeSelfWalkHost {
         walk: &mut walk,
@@ -4959,15 +4961,15 @@ fn emit_native_from_records<'a, 'p>(
     let mut next_row = 0usize;
     {
         let _walk_span = cx.span("native compile: closure walk");
-        crate::parallel_walk::run_native_walk(
+        crate::code_pool::CodePool::run_walk(
             cx,
             clock,
             &factory,
             shared_front,
-            worker_budget,
+            crate::job_texts::Procs::None,
+            crate::code_pool::BatchWalkConfig::for_workers(worker_budget, false),
             &mut next_row,
-            false,
-            crate::parallel_walk::WalkProgress::Slot {
+            crate::code_pool::WalkProgress::Slot {
                 handle: slot,
                 prefix: module_name,
                 phase: "compiling",

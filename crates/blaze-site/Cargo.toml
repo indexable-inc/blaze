@@ -1,5 +1,6 @@
 [package]
 name = "blaze-site"
+workspace = "../../apps"
 description = "Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` Blaze homepage engine over `blaze-ecs`, `blaze-ui`, `den` Slug GPU vector font rendering, trackpad pinch-to-zoom, and Rust-authored `gpu::emit` WebGPU & MSL 2.4 shaders"
 publish = false
 

@@ -1,5 +1,6 @@
 [package]
 name = "blaze-explore-wasm"
+workspace = "../../../apps"
 publish = false
 
 version.workspace = true

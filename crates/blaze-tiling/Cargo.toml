@@ -1,5 +1,6 @@
 [package]
 name = "blaze-tiling"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO binary-space-partitioning (BSP) workspace, tab, and pane tiling window manager on blaze-own explicit allocators"
 version = "0.0.0"
 edition = "2024"

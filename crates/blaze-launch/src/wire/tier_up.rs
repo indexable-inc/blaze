@@ -321,7 +321,7 @@ impl<'a> TierUpDown<'a> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_protocol::cbor;
+    use blaze_cbor as cbor;
 
     use super::*;
     use crate::Thread;

@@ -157,7 +157,7 @@ const RNG_SALT: u64 = 0x6273_7464_2e72_6e67;
 
 /// The driver inside an [`Io`].
 enum Backend {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     // alloc: once per process, the driver.
     Native(Box<blaze_core::Native>),
     // alloc: once per simulated world.
@@ -170,7 +170,7 @@ enum Backend {
 impl Backend {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.submit(effects),
             Backend::Sim(sim) => sim.submit(effects),
             Backend::Guest(guest) => guest.submit(effects),
@@ -179,7 +179,7 @@ impl Backend {
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.poll(out, until),
             Backend::Sim(sim) => sim.poll(out, until),
             Backend::Guest(guest) => guest.poll(out),
@@ -188,7 +188,7 @@ impl Backend {
 
     fn now(&self) -> Duration {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.now(),
             Backend::Sim(sim) => sim.now(),
             Backend::Guest(guest) => guest.now(),
@@ -197,7 +197,7 @@ impl Backend {
 
     fn wall_ns(&self) -> u64 {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.wall_ns(),
             Backend::Sim(sim) => sim.wall_ns(),
             Backend::Guest(guest) => guest.wall_ns(),
@@ -206,7 +206,7 @@ impl Backend {
 
     fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.boot(),
             Backend::Sim(sim) => Driver::boot(&**sim),
             // A guest's host table carries no boot: the guest says so, never a made-up one.
@@ -221,7 +221,7 @@ impl Backend {
     /// stream. A simulated world's streams are its [`SimHost`]'s ([`Io::write_out`]).
     fn write_out(&mut self, stream: Stream, parts: &[&[u8]]) -> Result<(), String> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::write_out(stream, parts),
             // alloc: an error's message.
             Backend::Sim(_) => Err(String::from("bstd: a simulated world's streams are its host's, and it has none")),
@@ -235,7 +235,7 @@ impl Backend {
     /// [`SimWorld::ttys`]), so its backend has none; the hosted wire does not carry it yet.
     fn tty(&mut self, stream: Stream) -> crate::term::Tty {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::tty::read(stream),
             Backend::Sim(_) | Backend::Guest(_) => crate::term::Tty::NotTerminal,
         }
@@ -249,7 +249,7 @@ impl Backend {
     /// that every later delay overflowed).
     fn idle_until(&mut self, until: Deadline) {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => {}
             // Every escaped effect completed inside its call: nothing is left to come.
             Backend::Guest(_) => {}
@@ -267,7 +267,7 @@ impl Backend {
     /// `main` drains ([`Io::drain`]), and a test's view.
     fn in_flight(&self) -> usize {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.in_flight(),
             Backend::Sim(sim) => sim.in_flight(),
             Backend::Guest(guest) => guest.in_flight(),
@@ -276,7 +276,7 @@ impl Backend {
 
     fn sim(&mut self) -> Option<&mut Sim> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => None,
             Backend::Sim(sim) => Some(sim),
             Backend::Guest(_) => None,
@@ -775,7 +775,7 @@ impl Io {
     /// itself. Its one home is [`Io::native_in`], which takes the root (`&blaze_core::Os`);
     /// this form goes in batch B1 (port27/bstd-capabilities.md) with its callers moved to
     /// `native_in` (an entry's `Os::process()`, a test's `bstd::test::native`).
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn native(world: NativeWorld<'_>) -> Result<Io, OpenError> {
         Io::native_in(blaze_core::Os::process(), world)
     }
@@ -1188,7 +1188,7 @@ impl Io {
         let mut world = self.world().lock();
         let World { driver, .. } = &mut *world;
         match driver {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => matches!(crate::rt::tty::read_fd(0), crate::term::Tty::Terminal(_)),
             Backend::Sim(_) | Backend::Guest(_) => false,
         }
@@ -1684,7 +1684,7 @@ impl Io {
     /// ([`crate::fs::Fs::home`]): this world's limits, no environment, no arguments, nothing
     /// above its root, one file thread. `None` when this world is not native: the simulation
     /// keeps every tree under its one root, and a hosted guest has no second tree.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn beside(&self, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         let Reach::Shared { world, .. } = &self.reach else { return None };
         if !matches!(world.lock().driver, Backend::Native(_)) {
@@ -1705,7 +1705,7 @@ impl Io {
     }
 
     /// No native driver on this target: no second tree.
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) fn beside(&self, _root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         None
     }
@@ -1719,7 +1719,7 @@ impl Io {
     pub(crate) fn keeps_journal(&self) -> bool {
         match &self.reach {
             Reach::Shared { world, .. } => match &world.lock().driver {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 Backend::Native(_) => cfg!(any(target_os = "macos", windows)),
                 Backend::Sim(sim) => sim.journal() != blaze_core::sim::Journal::None,
                 Backend::Guest(_) => false,
@@ -1852,9 +1852,9 @@ impl Io {
         if let Some(slot) = self.peer_temp {
             return world.lock().peer_temps.get(slot).and_then(|entry| entry.1);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let is_native = matches!(world.lock().driver, Backend::Native(_));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let is_native = false;
         if !is_native {
             return None;

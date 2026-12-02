@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-text-api"
+workspace = "../../../apps"
 description = "Words, glyph and picture content of primitives (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

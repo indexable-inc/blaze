@@ -652,7 +652,7 @@ impl ast::AstNode for NameLike {
 
 const _: () = {
     use ast::{Lifetime, Name, NameRef};
-    stdx::impl_from!(NameRef, Name, Lifetime for NameLike);
+    crate::util::impl_from!(NameRef, Name, Lifetime for NameLike);
 };
 
 #[derive(Debug, Clone, PartialEq)]

@@ -24,14 +24,7 @@ pub(crate) use bulk::entries;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 
-/// The calls WASI makes its own way or has none of (the wasm32-wasip1 seed).
-#[cfg(target_os = "wasi")]
-mod wasi;
-
-#[cfg(target_os = "wasi")]
-pub(crate) use wasi::{clone, copy_data, entries, seal, set_mode, set_times, stamps};
-
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 use std::{fs::File, io::Write as _};
 use std::{
     fs::OpenOptions,
@@ -85,13 +78,6 @@ fn writer() -> u32 {
 #[cfg(windows)]
 fn writer() -> u32 {
     std::process::id()
-}
-
-/// What tells this process's temporary names from every other's: WASI has no process ids
-/// (`std::process::id` panics there), so 64 random bits, drawn for each name.
-#[cfg(target_os = "wasi")]
-fn writer() -> u64 {
-    std::random::random(..)
 }
 
 /// `f` of a NUL-terminated copy of `path`, made in the thread's byte buffer.
@@ -154,7 +140,7 @@ fn root_child(name: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Res
 /// effect of theirs (a truncate, an append, a map) had made the folder: only the making knows
 /// it made one (the model's scenario (5), `sim/host/dir_names/tests.rs`). One directory sync
 /// per directory made, none where all are there.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|it| !it.as_os_str().is_empty()) else {
         return Ok(());
@@ -184,7 +170,7 @@ pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
 
 /// [`make_parent`] where no directory can be synced (Windows: [`crate::Effect::SyncDir`]
 /// fails there, naming that): the directories made, none durable.
-#[cfg(not(any(unix, target_os = "wasi")))]
+#[cfg(not(unix))]
 pub(crate) fn make_parent(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
@@ -210,7 +196,7 @@ pub(crate) fn making_parent<T>(
 /// Whether `from`, a rename's source, is there: a rename's `ENOENT` is of a missing source or
 /// of a missing directory of its target, and only the second makes directories (a rename of
 /// nothing fails and makes nothing, as [`crate::Effect::Rename`] says).
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn source_there(from: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(from) {
         Ok(_) => Ok(true),
@@ -243,7 +229,7 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
 
 /// `bytes` as the whole of `path`: written to a temporary file next to it, synced, renamed over
 /// it, and the directory synced, so the new name survives a crash.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
@@ -266,7 +252,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// file next to it and renamed over it, with no sync of the file or the directory. A reader
 /// sees the old file or the new; a crash may leave either, or the new name over any part of
 /// the bytes.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
@@ -284,7 +270,7 @@ pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// [`crate::Effect::RenameUnsynced`]: `from` renamed over `to`, neither directory synced;
 /// `from` is left as it was when the rename fails.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn rename_unsynced(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && source_there(from)? => {
@@ -296,7 +282,7 @@ pub(crate) fn rename_unsynced(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// `from` renamed to `to`, and `to`'s directory synced.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn commit_rename(from: &Path, to: &Path) -> io::Result<()> {
     if let Err(error) = std::fs::rename(from, to) {
         _ = std::fs::remove_file(from);
@@ -307,7 +293,7 @@ pub(crate) fn commit_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// `from` renamed over `to`, made the new name durably; `from` is left as it was when the
 /// rename fails.
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && source_there(from)? => {
@@ -603,7 +589,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 
 /// [`crate::Effect::SyncDir`]: the names in the directory at `path` made durable (`sync_all`
 /// is `F_FULLFSYNC` on Apple's systems).
-#[cfg(all(any(unix, target_os = "wasi"), not(target_os = "linux")))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     // durable: the effect is the sync its caller asked for.
     File::open(path)?.sync_all()
@@ -644,8 +630,6 @@ pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::write_all_at(&file, bytes, at);
-    #[cfg(target_os = "wasi")]
-    return std::os::wasi::fs::FileExt::write_all_at(&file, bytes, at);
     #[cfg(windows)]
     {
         let mut done = 0;
@@ -681,17 +665,6 @@ pub(crate) fn open_positional(path: &Path, write: bool, cache: crate::Cache) -> 
         /// the system's cache.
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         options.custom_flags(FILE_FLAG_NO_BUFFERING);
-    }
-    #[cfg(target_os = "wasi")]
-    if bypass {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            // alloc: an error path.
-            format!(
-                "{}: WASI (the wasm32-wasip1 seed) has no read or write around the page cache",
-                path.display()
-            ),
-        ));
     }
     let file = options.open(path)?;
     // macOS opens no file around its cache; `F_NOCACHE` on the descriptor keeps its reads and
@@ -764,11 +737,6 @@ fn read_at(file: &std::fs::File, buffer: &mut [u8], at: u64) -> io::Result<usize
     std::os::windows::fs::FileExt::seek_read(file, buffer, at)
 }
 
-#[cfg(target_os = "wasi")]
-fn read_at(file: &std::fs::File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::wasi::fs::FileExt::read_at(file, buffer, at)
-}
-
 #[cfg(unix)]
 fn write_at_once(file: &std::fs::File, bytes: &[u8], at: u64) -> io::Result<usize> {
     std::os::unix::fs::FileExt::write_at(file, bytes, at)
@@ -777,11 +745,6 @@ fn write_at_once(file: &std::fs::File, bytes: &[u8], at: u64) -> io::Result<usiz
 #[cfg(windows)]
 fn write_at_once(file: &std::fs::File, bytes: &[u8], at: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_write(file, bytes, at)
-}
-
-#[cfg(target_os = "wasi")]
-fn write_at_once(file: &std::fs::File, bytes: &[u8], at: u64) -> io::Result<usize> {
-    std::os::wasi::fs::FileExt::write_at(file, bytes, at)
 }
 
 /// [`crate::Effect::Mode`]: `path`'s permission bits set to `mode`, through a symbolic link
@@ -868,7 +831,7 @@ pub(crate) use crate::iocp::files::{
     clone, rename, rename_unsynced, seal, set_mode, set_times, write_atomically, write_unsynced,
 };
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(unix)]
 fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
@@ -1244,7 +1207,7 @@ fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> 
 /// [`crate::Effect::CopyData`] where no call copies a file's data extents is used here
 /// (Windows, the other Unixes): refused naming both files; nothing copies through memory
 /// instead. Windows would take `FSCTL_QUERY_ALLOCATED_RANGES` and a copy of each range.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "wasi")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn copy_data(from: &Path, to: &Path) -> io::Result<u64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

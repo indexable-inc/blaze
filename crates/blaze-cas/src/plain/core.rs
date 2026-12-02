@@ -2609,9 +2609,17 @@ fn parse_leaf(leaf: &str) -> Option<(u64, bool)> {
         (_, Some(hex)) => (hex, true),
         _ => return None,
     };
-    // Exactly 16 hex digits, read with no Result (blaze_format::hex, the one home): a sign or
-    // any other byte is no store file, as `write_hex_u64` never writes one.
-    blaze_format::hex::decode::<8>(hex).map(|id| (u64::from_be_bytes(id), log))
+    // Exactly 16 hex digits, read with `blaze_hex` (the one home): a sign or any other byte is
+    // no store file, as `write_hex_u64` never writes one.
+    match blaze_hex::decode_u64(hex.as_bytes()) {
+        Ok(id) => Some((id, log)),
+        Err(
+            blaze_hex::DecodeError::Length { .. }
+            | blaze_hex::DecodeError::NotADigit { .. }
+            | blaze_hex::DecodeError::OddLength { .. }
+            | blaze_hex::DecodeError::OutputTooSmall(..),
+        ) => None,
+    }
 }
 
 impl<A: Allocator + Clone> Plain<A> {

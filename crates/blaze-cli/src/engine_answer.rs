@@ -133,7 +133,17 @@ fn root_name_with<'f>(prefix: &str, input: &[u8], frame: &'f Frame) -> blaze_own
 
 /// The root the checkout's stored answer hangs from, whichever tools wrote it (the module's doc,
 /// "THE TOOLS"; a machine's path is hashed here alone: a root is local, never shared).
+/// When `--manifest-path` selects a nested workspace (e.g. `apps/Cargo.toml`), mix its normalized
+/// path into the root key so sibling workspaces sharing `.blaze/` never collide (Rule 21).
 pub(crate) fn root_name<'f>(checkout: &str, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    if let Some(manifest) = crate::units::active_manifest_path(frame) {
+        let mut key = blaze_own::Vec::new_in(frame);
+        key.extend_from_slice(checkout.as_bytes());
+        key.push(0);
+        key.extend_from_slice(b"manifest=");
+        key.extend_from_slice(manifest.as_bytes());
+        return root_name_with("engine.", key.as_slice(), frame);
+    }
     root_name_with("engine.", checkout.as_bytes(), frame)
 }
 

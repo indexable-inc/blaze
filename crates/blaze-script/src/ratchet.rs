@@ -35,6 +35,8 @@ const TEST_DIRS: [&str; 2] = ["tests", "benches"];
 const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
 /// The files whose out-of-line modules are beside them, not in a directory named for them.
 const ROOT_FILES: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", "build.rs"];
+/// The Workspace 2 manifest path (apps / everything else), from the checkout root.
+pub const APPS_MANIFEST: &str = "apps/Cargo.toml";
 
 /// The patterns that find test code, compiled once.
 pub struct Tests {
@@ -170,12 +172,17 @@ pub fn walk_with<T>(
     mut scan: impl FnMut(&File<'_>, &mut dyn FnMut(usize, T)),
 ) -> Counts<T> {
     let files = match scope {
-        // Only the root workspace's code: a directory under crates/ it does not hold (its own
+        // Only workspace members' code (Workspace 1 `Cargo.toml` and, when present, Workspace 2
+        // `apps/Cargo.toml`): a directory under crates/ neither workspace holds (its own
         // workspace, or a parked crate) is not built and not counted.
         CrateScope::Members => {
             let manifest = root.join("Cargo.toml");
             let Ok(text) = std::fs::read_to_string(&manifest) else { fail(script, &format!("{} could not be read", manifest.display())) };
-            let members = Members::of(&text);
+            let apps_manifest = root.join(APPS_MANIFEST);
+            let apps = apps_manifest.is_file().then(|| {
+                crate::read_text(&apps_manifest).unwrap_or_else(|| fail(script, "apps/Cargo.toml could not be read"))
+            });
+            let members = Workspaces::of(&text, apps.as_deref());
             rust_files(root).into_iter().filter(|parts| parts.len() < 2 || members.holds(&parts[..2].join("/"))).collect()
         }
         CrateScope::AllDirs => rust_files(root),
@@ -420,8 +427,9 @@ pub fn module_files(parts: &[String], name: &str) -> [String; 2] {
 
 /// The `.rs` files under crates/, sorted part by part, each as its parts from the root, none
 /// under a directory named `target`. Directories that are links are not entered.
-/// The root manifest's `[workspace]` `members` and `exclude` (each a path from the root; a
-/// member may end in `/*`, one directory level), read from the quoted strings of the two arrays.
+/// One workspace manifest's `[workspace]` `members` and `exclude` (each normalized to a path
+/// from the checkout root; a member may end in `/*`, one directory level), read from the quoted
+/// strings of the two arrays.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Members {
     pub globs: Vec<String>,
@@ -429,7 +437,15 @@ pub struct Members {
 }
 
 impl Members {
+    /// Parses `[workspace]` `members` and `exclude` from the root `Cargo.toml` text.
     pub fn of(manifest: &str) -> Members {
+        Members::of_in("", manifest)
+    }
+
+    /// Parses `[workspace]` `members` and `exclude` from a workspace manifest located in
+    /// `ws_dir` (from the checkout root: `""` for root `Cargo.toml`, `"apps"` for
+    /// `apps/Cargo.toml`), normalizing every path relative to the checkout root.
+    pub fn of_in(ws_dir: &str, manifest: &str) -> Members {
         let mut out = Members::default();
         // Which array the lines are in: none, `members` (true) or `exclude`; only under `[workspace]`.
         let (mut in_workspace, mut array): (bool, Option<bool>) = (false, None);
@@ -455,10 +471,39 @@ impl Members {
             let Some(members) = array else { continue };
             for (at, quoted) in rest.split('"').enumerate() {
                 if at % 2 == 1 {
+                    if quoted.starts_with('/') {
+                        continue;
+                    }
+                    let mut norm = ws_dir.trim_matches('/').to_owned();
+                    let mut escaped = false;
+                    for part in quoted.split('/') {
+                        match part {
+                            "" | "." => {}
+                            ".." => {
+                                if norm.is_empty() {
+                                    escaped = true;
+                                    break;
+                                }
+                                match norm.rfind('/') {
+                                    Some(slash) => norm.truncate(slash),
+                                    None => norm.clear(),
+                                }
+                            }
+                            other => {
+                                if !norm.is_empty() {
+                                    norm.push('/');
+                                }
+                                norm.push_str(other);
+                            }
+                        }
+                    }
+                    if escaped {
+                        continue;
+                    }
                     match members {
-                        true => out.globs.push(quoted.to_owned()),
+                        true => out.globs.push(norm),
                         false => {
-                            out.exclude.insert(quoted.to_owned());
+                            out.exclude.insert(norm);
                         }
                     }
                 }
@@ -477,6 +522,30 @@ impl Members {
                 Some(parent) => dir.rsplit_once('/').is_some_and(|(above, _)| above == parent),
                 None => glob == dir,
             })
+    }
+}
+
+/// Workspace 1 (`Cargo.toml`) and, when present, Workspace 2 (`apps/Cargo.toml`) unioned
+/// together: a directory is held if either workspace holds it, so an `exclude` in Workspace 1
+/// never hides a member of Workspace 2.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Workspaces {
+    pub root: Members,
+    pub apps: Option<Members>,
+}
+
+impl Workspaces {
+    /// Parses root `Cargo.toml` and, when present, `apps/Cargo.toml`.
+    pub fn of(root_manifest: &str, apps_manifest: Option<&str>) -> Workspaces {
+        Workspaces {
+            root: Members::of(root_manifest),
+            apps: apps_manifest.map(|text| Members::of_in("apps", text)),
+        }
+    }
+
+    /// Either workspace holds the directory `dir` (a path from the checkout root).
+    pub fn holds(&self, dir: &str) -> bool {
+        self.root.holds(dir) || self.apps.as_ref().is_some_and(|apps| apps.holds(dir))
     }
 }
 
@@ -876,8 +945,14 @@ pub fn base_tree(root: &Path, base: &str) -> Result<BaseTree, BaseError> {
     let tar = dir.path().join("base.tar");
     let tar_arg = tar.to_string_lossy().into_owned();
     let root_arg = root.to_string_lossy();
-    git(root, &["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", "crates", "tools"])
-        .map_err(failed("archive its tree"))?;
+    let has_apps = !git(root, &["-C", root_arg.as_ref(), "ls-tree", "--name-only", base, "--", APPS_MANIFEST])
+        .map_err(failed("list its tree"))?
+        .trim()
+        .is_empty();
+    let with_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
+    let without_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", "crates", "tools"];
+    let args: &[&str] = if has_apps { &with_apps } else { &without_apps };
+    git(root, args).map_err(failed("archive its tree"))?;
     let tree = BaseTree { dir };
     untar(&tar, &tree.root()).map_err(|why| BaseError::Archive { base: base.to_owned(), why })?;
     Ok(tree)

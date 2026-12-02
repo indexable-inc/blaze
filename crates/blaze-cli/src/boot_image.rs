@@ -236,13 +236,15 @@ pub(crate) fn host_page_size() -> usize {
 pub(crate) struct ImageKey(pub(crate) ContentId);
 
 impl ImageKey {
-    /// Key for a full `Held::Today` warm-boot image.
+    /// Key for a full `Held::Today` warm-boot image, mixing an optional native library record
+    /// digest into the BLAKE3 key (Rule 21: covers the native dylib resolving external symbols).
     pub(crate) fn full(
         certificate: &Certificate,
         head: StartHead,
         start_list_bytes: &[u8],
         geometry: Geometry,
         isa: Isa,
+        native_library: Option<[u8; 32]>,
     ) -> ImageKey {
         let list_id = ContentId::of("blaze-cli warm boot start list digest 1", start_list_bytes);
         let mut h = Hasher::new(FULL_KEY_DOMAIN);
@@ -252,16 +254,19 @@ impl ImageKey {
         h.id(&list_id);
         geometry.hash_into(&mut h);
         hash_isa(&mut h, isa);
+        hash_native_library(&mut h, native_library);
         ImageKey(h.finish())
     }
 
-    /// Key for a `Closed` prefix warm-boot image (`Held::Other`), surviving workspace edits.
+    /// Key for a `Closed` prefix warm-boot image (`Held::Other`), surviving workspace edits,
+    /// mixing an optional native library record digest into the BLAKE3 key (Rule 21).
     pub(crate) fn closed_prefix(
         closed_crates_digest: [u8; 32],
         head: StartHead,
         closed_groups: &[TodayGroup<'_>],
         geometry: Geometry,
         isa: Isa,
+        native_library: Option<[u8; 32]>,
     ) -> ImageKey {
         let mut h = Hasher::new(CLOSED_KEY_DOMAIN);
         h.update(&VERSION.to_le_bytes());
@@ -269,6 +274,7 @@ impl ImageKey {
         hash_head(&mut h, head);
         geometry.hash_into(&mut h);
         hash_isa(&mut h, isa);
+        hash_native_library(&mut h, native_library);
         let count = u64::try_from(closed_groups.len()).unwrap_or(u64::MAX);
         h.update(&count.to_le_bytes());
         for group in closed_groups {
@@ -336,6 +342,18 @@ fn hash_isa(h: &mut Hasher, isa: Isa) {
         blaze_emit::Os::Linux => 1,
     };
     h.update(&[u8::from(isa.lse), os_byte]);
+}
+
+fn hash_native_library(h: &mut Hasher, native_library: Option<[u8; 32]>) {
+    match native_library {
+        None => {
+            h.update(&[0]);
+        }
+        Some(digest) => {
+            h.update(&[1]);
+            h.update(&digest);
+        }
+    }
 }
 
 /// Which slab a static or relocation lives in.
@@ -2560,7 +2578,7 @@ mod tests {
         struct DummyMaker;
         impl blaze_ladder::body_ids::Make for DummyMaker {
             type Error = blaze_ladder::run::RunError;
-            type Grant = crate::run_ids::Runnable;
+            type Grant = crate::code_pool::PoolGrant<crate::run_ids::Runnable>;
             fn make(&mut self, _: &Self::Grant, _: blaze_typeck::ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
                 unreachable!()
             }
@@ -2671,5 +2689,36 @@ mod tests {
         );
         assert_eq!(view.slot(1).symbol, cold_sym);
         assert_eq!(view.slot(1).record_id, o0_cold_id, "cold symbol stays on -O0 record");
+    }
+
+    #[test]
+    fn image_key_mixes_native_library_digest() {
+        let cert = Certificate::for_tests([0x5au8; 32]);
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol([0x11u8; 32]) },
+            personality: None,
+        };
+        let geom = Geometry::for_page_size(16_384).expect("16K geometry");
+        let isa = Isa { lse: true, os: blaze_emit::Os::MacOs };
+        let start_list_bytes = b"sample-start-list-bytes";
+        let closed_digest = [0x33u8; 32];
+        let a = [0xaau8; 32];
+        let b = [0xbbu8; 32];
+
+        let full_none = ImageKey::full(&cert, head, start_list_bytes, geom, isa, None);
+        let full_a = ImageKey::full(&cert, head, start_list_bytes, geom, isa, Some(a));
+        let full_b = ImageKey::full(&cert, head, start_list_bytes, geom, isa, Some(b));
+        assert_ne!(full_a, full_none);
+        assert_ne!(full_b, full_none);
+        assert_ne!(full_a, full_b);
+        assert_eq!(full_a, ImageKey::full(&cert, head, start_list_bytes, geom, isa, Some(a)));
+
+        let closed_none = ImageKey::closed_prefix(closed_digest, head, &[], geom, isa, None);
+        let closed_a = ImageKey::closed_prefix(closed_digest, head, &[], geom, isa, Some(a));
+        let closed_b = ImageKey::closed_prefix(closed_digest, head, &[], geom, isa, Some(b));
+        assert_ne!(closed_a, closed_none);
+        assert_ne!(closed_b, closed_none);
+        assert_ne!(closed_a, closed_b);
+        assert_eq!(closed_a, ImageKey::closed_prefix(closed_digest, head, &[], geom, isa, Some(a)));
     }
 }

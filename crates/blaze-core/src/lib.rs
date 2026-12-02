@@ -15,9 +15,7 @@
 //! driver does. A process of [`Effect::Spawn`] in a sandbox is made
 //! by the [`Confine`] a driver is given; a driver given none refuses it.
 //!
-//! On Windows [`iocp::Iocp`]. On WASI (the wasm32-wasip1 seed, docs/future/bootstrap.md)
-//! [`threads::Threads`], which starts no thread there and makes each file call as it is
-//! submitted. Each target's is its [`Native`] driver.
+//! On Windows [`iocp::Iocp`]. Each target's is its [`Native`] driver.
 //!
 //! Unsafe code is the kernel's and the mappings' only (docs/v2/plan/design/unsafe.md): each
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
@@ -41,11 +39,8 @@
 // `#![blaze::sans_io]` marks a sans-IO core for `blaze::sans_io_core`; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// The system's random source (`std::random`): [`Effect::Random`] on every target, and on the
-// seed's target (docs/future/bootstrap.md) temporary names where there is no process id.
+// The system's random source (`std::random`): [`Effect::Random`] on every target.
 #![feature(random)]
-// The seed's: WASI's positional reads and writes (`std::os::wasi::fs::FileExt`).
-#![cfg_attr(target_os = "wasi", feature(wasi_ext))]
 
 pub mod atomic;
 pub mod boot;
@@ -2479,8 +2474,6 @@ pub type Native = uring::Uring;
 pub type Native = kqueue::Kqueue;
 #[cfg(windows)]
 pub type Native = iocp::Iocp;
-#[cfg(target_os = "wasi")]
-pub type Native = threads::Threads;
 
 /// This target's [`Native`] driver over `root`. `threads` sizes the pool kqueue and IOCP run
 /// file calls on; io_uring's off-ring errands start their own.

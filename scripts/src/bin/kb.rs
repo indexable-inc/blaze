@@ -57,7 +57,7 @@ Commands (one JSON object, unknown fields refused, Rule 42):
     fail_on_stale    compat alias for max_stale: 0 (default false)
     max_stale        optional max allowed stale fact entries (default null)
     max_facts_bytes  optional max byte size of facts.jsonl (default 65536; null disables)
-    strict_crates    validate crates against live workspace Cargo.toml members + "workspace" (default true)
+    strict_crates    validate crates against live workspace Cargo.toml (+ apps/Cargo.toml) members + "workspace" (default true)
 
   prune
     root           checkout root (default ".")
@@ -491,8 +491,10 @@ fn parse_opt_u64(
 }
 
 // ---------------------------------------------------------------------------
-// Workspace crate discovery (from root Cargo.toml)
+// Workspace crate discovery (from Cargo.toml + apps/Cargo.toml when present)
 // ---------------------------------------------------------------------------
+
+const APPS_WORKSPACE_DIR: &str = "apps";
 
 fn read_toml_file(path: &Path) -> Result<TomlTable, String> {
     let shown = path.display().to_string();
@@ -507,21 +509,25 @@ fn toml_strs(value: Option<&TomlValue>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-fn load_workspace_crates(root: &Path) -> Result<BTreeSet<String>, String> {
-    let root_manifest = root.join("Cargo.toml");
-    let top = read_toml_file(&root_manifest)?;
+fn load_workspace_crates_from(ws_dir: &Path, names: &mut BTreeSet<String>) -> Result<(), String> {
+    let ws_manifest = ws_dir.join("Cargo.toml");
+    let top = read_toml_file(&ws_manifest)?;
     let ws = match top.get("workspace") {
         Some(TomlValue::Map(ws)) if !ws.is_empty() => ws,
-        _ => return Err(format!("{} has no [workspace]", root_manifest.display())),
+        _ => return Err(format!("{} has no [workspace]", ws_manifest.display())),
     };
-    let root_s = root.to_string_lossy().into_owned();
+    if let Some(pkg) = top.get("package").and_then(TomlValue::as_map)
+        && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+    {
+        names.insert(name.to_owned());
+    }
+    let ws_dir_s = ws_dir.to_string_lossy().into_owned();
     let excluded: BTreeSet<String> = toml_strs(ws.get("exclude")).into_iter().map(normpath).collect();
-    let mut names = BTreeSet::new();
     for pattern in toml_strs(ws.get("members")) {
-        let mut paths = glob(&join(&root_s, pattern));
+        let mut paths = glob(&normpath(&join(&ws_dir_s, pattern)));
         paths.sort();
         for path in paths {
-            let rel = normpath(&relpath(&path, &root_s));
+            let rel = normpath(&relpath(&path, &ws_dir_s));
             let manifest = Path::new(&path).join("Cargo.toml");
             if excluded.contains(&rel) || !manifest.is_file() {
                 continue;
@@ -533,6 +539,16 @@ fn load_workspace_crates(root: &Path) -> Result<BTreeSet<String>, String> {
                 names.insert(name.to_owned());
             }
         }
+    }
+    Ok(())
+}
+
+fn load_workspace_crates(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    load_workspace_crates_from(root, &mut names)?;
+    let apps_dir = root.join(APPS_WORKSPACE_DIR);
+    if apps_dir.join("Cargo.toml").is_file() {
+        load_workspace_crates_from(&apps_dir, &mut names)?;
     }
     Ok(names)
 }
@@ -3259,6 +3275,106 @@ fn selftest() {
         &format!("pruned KB must pass strict check: {}", pruned_chk.render(&pruned_check_args)),
     );
 
+    // 7. Dual-workspace (`Cargo.toml` + `apps/Cargo.toml`) crate union for strict_crates: true.
+    let dual_tmp =
+        TempDir::new("kb-selftest-dual-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let dual_root = dual_tmp.path();
+    let dual_root_str = dual_root.to_string_lossy().into_owned();
+    selftest_write(
+        &dual_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/harness\", \"crates/w2-ui\", \"crates/parked\"]\n",
+    );
+    selftest_write(
+        &dual_root.join("apps/Cargo.toml"),
+        "[workspace]\nmembers = [\"../crates/w2-ui\", \"../crates/harness/harness\", \"demo-app\"]\nexclude = [\"../crates/harness\"]\n",
+    );
+    selftest_write(
+        &dual_root.join("crates/blaze-cli/Cargo.toml"),
+        "[package]\nname = \"blaze-cli\"\nversion = \"0.0.0\"\n",
+    );
+    selftest_write(
+        &dual_root.join("crates/w2-ui/Cargo.toml"),
+        "[package]\nname = \"w2-ui\"\nversion = \"0.0.0\"\n",
+    );
+    selftest_write(
+        &dual_root.join("crates/harness/harness/Cargo.toml"),
+        "[package]\nname = \"harness\"\nversion = \"0.0.0\"\n",
+    );
+    selftest_write(
+        &dual_root.join("apps/demo-app/Cargo.toml"),
+        "[package]\nname = \"demo-app\"\nversion = \"0.0.0\"\n",
+    );
+    selftest_write(
+        &dual_root.join("crates/parked/Cargo.toml"),
+        "[package]\nname = \"parked\"\nversion = \"0.0.0\"\n",
+    );
+    selftest_write(
+        &dual_root.join("crates/harness/harness/src/main.rs"),
+        "fn main() {}\n",
+    );
+    let dual_crates = load_workspace_crates(dual_root)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("dual load_workspace_crates failed: {e}")));
+    expect(
+        SCRIPT,
+        dual_crates.contains("blaze-cli")
+            && dual_crates.contains("w2-ui")
+            && dual_crates.contains("harness")
+            && dual_crates.contains("demo-app")
+            && !dual_crates.contains("parked"),
+        &format!("dual-workspace crate union mismatch: {dual_crates:?}"),
+    );
+    let add_harness = parse_add_ok(&json!({
+        "command": "add",
+        "root": dual_root_str,
+        "table": "facts",
+        "entry": {
+            "id": "dual-harness-fact",
+            "kind": "invariant",
+            "crates": ["harness", "w2-ui", "demo-app"],
+            "paths": ["crates/harness/harness/src/main.rs"],
+            "summary": "W2 crates stay valid under dual-workspace strict_crates",
+            "detail": "load_workspace_crates unions Cargo.toml and apps/Cargo.toml.",
+            "verified_commit": "abc1234",
+            "verified_date": "2026-12-01"
+        }
+    }));
+    let _msg = run_add(&add_harness)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("dual add harness fact failed: {e}")));
+    let dual_check_args = CheckArgs {
+        root: dual_root_str.clone(),
+        fail_on_stale: true,
+        max_stale: None,
+        max_facts_bytes: Some(DEFAULT_MAX_FACTS_BYTES),
+        strict_crates: true,
+    };
+    let dual_chk = run_check(&dual_check_args);
+    expect(
+        SCRIPT,
+        dual_chk.passed(&dual_check_args),
+        &format!("dual-workspace strict check must pass: {}", dual_chk.render(&dual_check_args)),
+    );
+    let add_parked = parse_add_ok(&json!({
+        "command": "add",
+        "root": dual_root_str,
+        "table": "facts",
+        "entry": {
+            "id": "dual-parked-refused",
+            "kind": "gotcha",
+            "crates": ["parked"],
+            "paths": ["crates/harness/harness/src/main.rs"],
+            "summary": "Excluded crate still refused",
+            "detail": "Parked crate is excluded from both W1 and W2.",
+            "verified_commit": "abc1234",
+            "verified_date": "2026-12-01"
+        }
+    }));
+    expect(
+        SCRIPT,
+        run_add(&add_parked).is_err(),
+        "crate excluded from both workspaces must still be refused",
+    );
+
+    drop(dual_tmp);
     drop(prune_tmp);
     drop(tmp);
     write_stdout(&format!("{SCRIPT} selftest: ok\n"));

@@ -336,9 +336,6 @@ fn compile_zstd() {
         config.file("zstd/lib/decompress/huf_decompress_amd64.S");
     }
 
-    // blaze: upstream's wasm-shim (its stdlib.h and string.h for C on wasm) is gone: no C is
-    // compiled for wasm, `main` returns first there (SOURCE.md).
-
     // Some extra parameters
     config.include("zstd/lib/");
     config.include("zstd/lib/common");
@@ -465,20 +462,12 @@ fn cargo_print(content: &dyn fmt::Display) {
 }
 
 fn main() {
-    // blaze: on wasm the functions come from libzstd-rs-sys, linked by `src/lib.rs`; no C is
-    // compiled and no host C compiler is asked for (SOURCE.md).
-    if env::var("CARGO_CFG_TARGET_FAMILY").map_or(false, |it| it.split(',').any(|it| it == "wasm")) {
-        cargo_print(&"rerun-if-changed=build.rs");
-        return;
-    }
     cargo_print(&"rerun-if-env-changed=ZSTD_SYS_USE_PKG_CONFIG");
     cargo_print(&"rerun-if-env-changed=ZSTD_SYS_NO_HIDE_SYMBOLS");
 
-    let target_arch =
-        std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
-    if target_arch == "wasm32" || target_os == "hermit" {
+    if target_os == "hermit" {
         cargo_print(&"rustc-cfg=feature=\"std\"");
     }
 

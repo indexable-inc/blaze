@@ -13,7 +13,6 @@ crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); 
 crates/blaze-cert	UNKNOWN: trait-goal certificates (certificates.md; runtime.md rows V1, X2); neither blaze-solve nor the check names it
 crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
-crates/blaze-facts	UNKNOWN: D119 rule 9's one question interface for the evaluator and the builder; neither blaze-consteval nor blaze-build names it, and no switch row opens it
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-item-merkle	library product (Arch-1): unified `#![no_std]` sans-IO item-keyed mmap Merkle store (`BZMN01`/`BZMT01`), verified by in-crate DSTs pending engine wiring
 crates/blaze-lint-defs	library product: every lint rustc knows, its groups, names, and CLI lint options (`rustc_lint_defs` data crate pending `blaze-lint` wiring)
@@ -25,14 +24,10 @@ crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engin
 crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
 crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product
 crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies
-crates/blaze-site-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-site; the site builds site/renderer/wasm (package site-wasm), and nothing in the tree builds this one
+crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
-crates/blaze-squeeze	measurement: examples/squeeze.rs measures cold-storage schemes for records (columns.md); off the build path by rule 51, nothing names it
 crates/blaze-state	library product: Option C queryable schema state & dual-version JIT ReloadHost library, pending harness/CLI wiring
-crates/blaze-ui-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-ui::WorkbenchApp; no build script or page in the tree names it
-crates/blaze-v2-proof	test support: named only by blaze-format's dev-dependencies (the old invalidation oracle's shared helpers)
-crates/const-ast	UNKNOWN: typed syntax views for const macros (docs/future/const-macros.md stage 2, #1441), a future design with no user
+crates/blaze-store-check	library product: BLAZE_VERIFY_STORE sampled store-hit verifier (`no_std`); sole former dep `blaze-v2-proof` deleted in Wave 3
 crates/harness/harness-native-shaders	shader module leaf: harness renderer shaders in Rust (`docs/future/gpu/shaders.md`), compiled separately from host binary via `harness-native-render`
-crates/rustc_abi	UNKNOWN: rustc's rustc_abi at the pinned toolchain; only vendor/rustc_type_ir names it, and no member reaches that fork
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
-crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen, blaze-graph)
+crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen)

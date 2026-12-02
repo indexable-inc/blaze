@@ -94,7 +94,16 @@ impl Source for LocalDir {
         for entry in entries {
             let entry = entry.map_err(|e| os("readdir", "a local source's directory", &e))?;
             let name = entry.file_name();
-            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(|it| blaze_format::hex::decode::<32>(it).map(ContentId)) {
+            if let Some(stem) = name.to_str().and_then(|it| it.strip_suffix(".seg")) {
+                let digest = match blaze_hex::decode_array::<32>(stem.as_bytes()) {
+                    Ok(bytes) => ContentId(bytes),
+                    Err(
+                        blaze_hex::DecodeError::Length { .. }
+                        | blaze_hex::DecodeError::NotADigit { .. }
+                        | blaze_hex::DecodeError::OddLength { .. }
+                        | blaze_hex::DecodeError::OutputTooSmall(..),
+                    ) => continue,
+                };
                 digests.push((digest, entry.metadata().map_err(|e| os("stat", "a local source's segment", &e))?.len()));
             }
         }

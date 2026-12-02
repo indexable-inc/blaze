@@ -460,7 +460,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         {
             let alloc = self.store.tys.alloc();
             let mut cache_guard = self.shared_import_cache.borrow_mut();
-            let import_cache = cache_guard.get_or_insert_with(|| crate::front2::tables::head::FrozenImportCache::new(alloc));
+            let import_cache = cache_guard.get_or_insert_with(|| {
+                crate::front2::tables::head::FrozenImportCache::with_shared_verified(alloc, self.verified_bridge)
+            });
             if super::try_import_need_from_shared(self.front.names, shared, &self.store, &self.front.keys, want, import_cache, alloc) {
                 return Ok(());
             }
@@ -560,36 +562,24 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         self.row(callee, of_trait)
     }
 
-    /// Fn `key`'s row, made once: its head facts as `program/tabled.rs` `row` reads them, with
-    /// no body (a body is `check_one`'s). Returns its index. A key the map does not know yet
-    /// is filed first (lazy/locate.rs), as `target_of` files it: its row path is read from
-    /// the key map.
-    fn row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get(&key) {
-            return Ok(i as usize);
+    /// Returns `true` iff `key` has a verified non-body-local origin in `self.front.keys`, so its
+    /// immutable `FnRow` head facts may be shared across parallel workers via `SharedLazyFront`.
+    fn is_non_local_fn_key(&self, key: ItemKey) -> bool {
+        match self.front.keys.origin(key) {
+            Some(Origin::Item(lib)) => !lib.is_inner(),
+            Some(Origin::Member { container, .. }) => self
+                .front
+                .keys
+                .library_in(self.front.names, *container)
+                .is_some_and(|lib| !lib.is_inner()),
+            None => false,
         }
-        self.locate(key)?;
-        let row_path = crate::front2::row_path::RowPath::of(self.front.names, &self.front.keys, &self.store, key)
-            .map_err(|no| LazyRefusal::Row { function: no.item.boxed(), refusal: Box::new(Front2Refusal::NoRowPath(no)) })?;
-        // `path` is for messages; the item's identifier, data, is `row_path.ident()` (rule 30).
-        let path = String::from(row_path.text());
-        let refuse = |refusal: Front2Refusal| LazyRefusal::Row { function: Box::from(path.as_str()), refusal: Box::new(refusal) };
-        // A ctor is the language's: tabled as one; the build makes its value.
-        if self.store.ctors.contains_key(&key) {
-            // Placed by the one rule (head_abi.rs `placed_ctor`): no `extern` block is asked.
-            let at = crate::front2::program::head_abi::placed_ctor(self.front.names, self.front.keys.library_in(self.front.names, key));
-            // A ctor is a safe Rust fn (head_abi.rs `head_abi`, the one home): unwinding, never
-            // nounwind, never tracked.
-            let ctor = head_abi(self.front.names, &self.store, key, || Box::from(path.as_str())).map_err(&refuse)?;
-            return Ok(self.push(key, FnKind::Ctor, ctor, false, blaze_lir::func::FnAttrs::default(), at, &path, "", None, None));
-        }
-        if !self.store.fns.contains_key(&key) {
-            let (_, want) = self.target_of(key)?;
-            self.make_want(want, key, "row")?;
-        }
-        // A trait impl's method inherits `#[track_caller]` from its trait's declaration
-        // (seam_rules.rs `track_caller`), so ensure the trait's members are filed whenever a
-        // trait-impl method is tabled (caller or callee), including on cold cached-`Typed` runs.
+    }
+
+    /// A trait impl's method inherits `#[track_caller]` from its trait's declaration
+    /// (`seam_rules.rs` `track_caller`), so ensure the trait's members are filed whenever a
+    /// trait-impl method is tabled (caller or callee), including on cold cached-`Typed` runs.
+    fn ensure_impl_trait_members(&mut self, key: ItemKey) -> Result<(), LazyRefusal> {
         let trait_members = match self.front.keys.origin(key) {
             Some(Origin::Member { container, kind: MemberKind::Fn, .. }) => self
                 .store
@@ -607,6 +597,100 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         {
             self.make_want(Want::Members(trait_lib), trait_, "row (trait members for impl method)")?;
         }
+        Ok(())
+    }
+
+    /// Fn `key`'s row, made once: its head facts as `program/tabled.rs` `row` reads them, with
+    /// no body (a body is `check_one`'s). Returns its index. A key the map does not know yet
+    /// is filed first (lazy/locate.rs), as `target_of` files it: its row path is read from
+    /// the key map.
+    fn row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
+        if let Some(&i) = self.rows.by_key.get(&key) {
+            return Ok(i as usize);
+        }
+        self.locate(key)?;
+        let shared = self.shared();
+        let cacheable_row = self.is_non_local_fn_key(key) && self.export_override_crates.is_empty();
+        if cacheable_row
+            && let Some(ref shared) = shared
+            && let Some(facts) = shared.get_fn_row_facts(key, of_trait)
+        {
+            if facts.kind == FnKind::Ctor {
+                if self.store.ctors.contains_key(&key) {
+                    let build = BuildAbi { abi: facts.abi, nounwind: facts.nounwind };
+                    return Ok(self.push(
+                        key,
+                        facts.kind,
+                        build,
+                        facts.track_caller,
+                        facts.fn_attrs,
+                        facts.at,
+                        facts.path.as_str(),
+                        facts.symbol.as_str(),
+                        facts.export.as_ref().map(|e| e.as_str()),
+                        facts.intrinsic,
+                    ));
+                }
+            } else {
+                if !self.store.fns.contains_key(&key) {
+                    let (_, want) = self.target_of(key)?;
+                    self.make_want(want, key, "row")?;
+                }
+                self.ensure_impl_trait_members(key)?;
+                if self.store.fns.contains_key(&key) {
+                    let build = BuildAbi { abi: facts.abi, nounwind: facts.nounwind };
+                    return Ok(self.push(
+                        key,
+                        facts.kind,
+                        build,
+                        facts.track_caller,
+                        facts.fn_attrs,
+                        facts.at,
+                        facts.path.as_str(),
+                        facts.symbol.as_str(),
+                        facts.export.as_ref().map(|e| e.as_str()),
+                        facts.intrinsic,
+                    ));
+                }
+            }
+        }
+        let row_path = crate::front2::row_path::RowPath::of(self.front.names, &self.front.keys, &self.store, key)
+            .map_err(|no| LazyRefusal::Row { function: no.item.boxed(), refusal: Box::new(Front2Refusal::NoRowPath(no)) })?;
+        // `path` is for messages; the item's identifier, data, is `row_path.ident()` (rule 30).
+        let path = String::from(row_path.text());
+        let refuse = |refusal: Front2Refusal| LazyRefusal::Row { function: Box::from(path.as_str()), refusal: Box::new(refusal) };
+        // A ctor is the language's: tabled as one; the build makes its value.
+        if self.store.ctors.contains_key(&key) {
+            // Placed by the one rule (head_abi.rs `placed_ctor`): no `extern` block is asked.
+            let at = crate::front2::program::head_abi::placed_ctor(self.front.names, self.front.keys.library_in(self.front.names, key));
+            // A ctor is a safe Rust fn (head_abi.rs `head_abi`, the one home): unwinding, never
+            // nounwind, never tracked.
+            let ctor = head_abi(self.front.names, &self.store, key, || Box::from(path.as_str())).map_err(&refuse)?;
+            if cacheable_row
+                && let Some(ref shared) = shared
+            {
+                let _ = shared.put_fn_row_facts(
+                    key,
+                    of_trait,
+                    FnKind::Ctor,
+                    ctor.abi,
+                    ctor.nounwind,
+                    false,
+                    blaze_lir::func::FnAttrs::default(),
+                    at,
+                    &path,
+                    "",
+                    None,
+                    None,
+                );
+            }
+            return Ok(self.push(key, FnKind::Ctor, ctor, false, blaze_lir::func::FnAttrs::default(), at, &path, "", None, None));
+        }
+        if !self.store.fns.contains_key(&key) {
+            let (_, want) = self.target_of(key)?;
+            self.make_want(want, key, "row")?;
+        }
+        self.ensure_impl_trait_members(key)?;
         let Some(head) = self.store.fns.get(&key) else {
             if let Some(why) = self.store.fn_gaps.get(&key) {
                 let mut text = blaze_own::String::new_in(self.alloc);
@@ -628,6 +712,24 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let local = |why: crate::front2::panic_entry::Refused| Front2Refusal::Attrs { function: Box::from(path.as_str()), why: why.form().into() };
         let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(&self.store, key));
         if let Some(llvm) = seam_rules::llvm_row(foreign, symbols.link_name.as_deref(), &path).map_err(&refuse)? {
+            if cacheable_row
+                && let Some(ref shared) = shared
+            {
+                let _ = shared.put_fn_row_facts(
+                    key,
+                    of_trait,
+                    llvm.kind,
+                    llvm.build.abi,
+                    llvm.build.nounwind,
+                    llvm.track_caller,
+                    symbols.fn_attrs,
+                    at,
+                    &path,
+                    llvm.symbol,
+                    symbols.export.as_deref(),
+                    Some(llvm.intrinsic),
+                );
+            }
             return Ok(self.push(key, llvm.kind, llvm.build, llvm.track_caller, symbols.fn_attrs, at, &path, llvm.symbol, symbols.export.as_deref(), Some(llvm.intrinsic)));
         }
         let declared_name = crate::front2::panic_entry::local_name(&self.store, key).map_err(local).map_err(&refuse)?;
@@ -707,6 +809,26 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         });
         // `#[rustc_nounwind]` makes any fn nounwind (core/src/panicking.rs:88-92), as tabled.rs.
         let build = BuildAbi { abi: own.abi, nounwind: own.nounwind || symbols.nounwind };
+        if cacheable_row
+            && alloc_shim.is_none()
+            && export_def.is_none()
+            && let Some(ref shared) = shared
+        {
+            let _ = shared.put_fn_row_facts(
+                key,
+                of_trait,
+                kind,
+                build.abi,
+                build.nounwind,
+                symbols.track_caller,
+                symbols.fn_attrs,
+                at,
+                &path,
+                symbol,
+                symbols.export.as_deref(),
+                intrinsic,
+            );
+        }
         Ok(self.push(key, kind, build, symbols.track_caller, symbols.fn_attrs, at, &path, symbol, symbols.export.as_deref(), intrinsic))
     }
 

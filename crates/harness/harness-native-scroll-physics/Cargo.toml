@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-scroll-physics"
+workspace = "../../../apps"
 description = "macOS scroll physics 1:1 with a default NSScrollView: AppKit's scroll animator, the Cates momentum coast and the per-surface engine, on bstd (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

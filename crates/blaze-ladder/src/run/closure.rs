@@ -17,6 +17,7 @@ use blaze_own::{AVec, Alloc, Vec, VecDeque};
 use blaze_typeck::{Checked, ItemKey};
 
 use crate::front2::program::lazy::SharedLazyFrontHandle;
+use crate::front2::program::lazy::shared::{SharedLazyFront, SingleflightClaim, TYPED_SINGLEFLIGHT_WAIT};
 use crate::front2::program::lazy::typed::{BodySource, Given, KeptBodies, RunChecked, TypedGap, is_local};
 use crate::run::make_one::{RecordsProgram, Typing, TypingCounts};
 use crate::run::RunError;
@@ -302,14 +303,31 @@ impl WorkerEpochBudget {
     }
 }
 
+/// RAII singleflight guard for checking one uncached non-local body in [`SharedTyping`]:
+/// guarantees [`SharedLazyFront::abandon_typed_claim`] runs on any error, early return, or unwind
+/// path unless the caller published via [`SharedLazyFront::put_typed_bytes`] (Rule 18).
+struct TypedClaimGuard<'a> {
+    shared: &'a SharedLazyFront,
+    key: ItemKey,
+}
+
+impl Drop for TypedClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.abandon_typed_claim(self.key);
+    }
+}
+
 /// Unified [`Typing`] adapter shared across native AOT export, LTO LIR,
 /// proc-macro self-compilation, and `build.rs` self-compilation (Rule 30).
 ///
 /// 1. Attaches the command-scoped [`SharedLazyFrontHandle`] to the worker's [`RecordsProgram`] on
 ///    every body check (zero thread-locals or ambient state).
-/// 2. Shares freshly typechecked dependency/toolchain [`Checked`] records through
-///    [`SharedLazyFront::get_typed_bytes`] / [`SharedLazyFront::put_typed_bytes`] so no body is
-///    typechecked more than once across parallel workers or worker epoch resets.
+/// 2. Deduplicates concurrent checks of uncached dependency/toolchain bodies via bounded
+///    singleflight ([`SharedLazyFront::claim_or_wait_typed`] + RAII [`TypedClaimGuard`]) so 13+
+///    workers never thundering-herd `program.check_one(key)` on the same body.
+/// 3. Shares canonical `checked_record::encode` bytes for both freshly checked bodies and
+///    `BodySource::Read` records in [`SharedLazyFront`] so sibling workers and epoch resets skip
+///    redundant CAS reads and decompression.
 pub struct SharedTyping<K> {
     pub kept: K,
     shared: SharedLazyFrontHandle,
@@ -338,20 +356,48 @@ impl<K> SharedTyping<K> {
     pub fn shared(&self) -> &SharedLazyFrontHandle {
         &self.shared
     }
-}
 
-impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
-    fn check_one(
+    /// Executes the singleflight-deduplicated check/read state machine for `key`:
+    /// - Fast path (`!is_local(key)`): hits [`SharedLazyFront::get_typed_bytes`] before touching
+    ///   `self.kept` (skipping CAS read and decompression on sibling workers / epoch resets).
+    /// - `BodySource::Run(Dependency | Toolchain)` (non-local): claims bounded singleflight via
+    ///   [`SharedLazyFront::claim_or_wait_typed`] with [`TYPED_SINGLEFLIGHT_WAIT`] and a RAII
+    ///   [`TypedClaimGuard`], so sibling workers wait and reuse the published bytes instead of
+    ///   re-running `run_check`.
+    /// - `BodySource::Read(checked)`: publishes canonical encoded bytes into `self.shared` for
+    ///   non-local keys so sibling workers skip CAS decompression, then hands `checked` to
+    ///   `use_typed`.
+    fn check_one_with<FRun, FTyped>(
         &mut self,
-        program: &mut RecordsProgram<'n>,
         key: ItemKey,
-    ) -> Result<Option<(usize, Checked<'static>)>, RunError> {
-        program.attach_shared(&self.shared);
+        run_check: FRun,
+        use_typed: FTyped,
+    ) -> Result<Option<(usize, Checked<'static>)>, RunError>
+    where
+        K: KeptBodies,
+        FRun: FnOnce(ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError>,
+        FTyped: FnOnce(ItemKey, Result<Checked<'static>, TypedGap>) -> Result<Option<(usize, Checked<'static>)>, RunError>,
+    {
+        self.check_one_with_ctx(&mut (), key, |(), k| run_check(k), |(), k, got| use_typed(k, got))
+    }
+
+    fn check_one_with_ctx<C, FRun, FTyped>(
+        &mut self,
+        ctx: &mut C,
+        key: ItemKey,
+        run_check: FRun,
+        use_typed: FTyped,
+    ) -> Result<Option<(usize, Checked<'static>)>, RunError>
+    where
+        K: KeptBodies,
+        FRun: FnOnce(&mut C, ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError>,
+        FTyped: FnOnce(&mut C, ItemKey, Result<Checked<'static>, TypedGap>) -> Result<Option<(usize, Checked<'static>)>, RunError>,
+    {
         if !is_local(key)
             && let Some(bytes) = self.shared.get_typed_bytes(key)
             && let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
         {
-            let made = program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?;
+            let made = use_typed(ctx, key, Ok(checked))?;
             if made.is_some() {
                 self.counts.read += 1;
             }
@@ -359,12 +405,30 @@ impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
         }
         match self.kept.source(key) {
             Ok(BodySource::Run(kind)) => {
-                let made = program.check_one(key)?;
+                let shareable = !is_local(key) && matches!(kind, RunChecked::Dependency | RunChecked::Toolchain);
+                let _claim_guard = if shareable {
+                    match self.shared.claim_or_wait_typed(key, TYPED_SINGLEFLIGHT_WAIT) {
+                        SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
+                            if let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc) {
+                                let made = use_typed(ctx, key, Ok(checked))?;
+                                if made.is_some() {
+                                    self.counts.read += 1;
+                                }
+                                return Ok(made);
+                            }
+                            None
+                        }
+                        SingleflightClaim::Claimed => Some(TypedClaimGuard { shared: &self.shared, key }),
+                        SingleflightClaim::TimedOut => None,
+                    }
+                } else {
+                    None
+                };
+                let made = run_check(ctx, key)?;
                 if let Some((_, ref checked)) = made {
                     self.counts.checked[kind.index()] += 1;
                     let mut should_persist = true;
-                    if !is_local(key)
-                        && matches!(kind, RunChecked::Dependency | RunChecked::Toolchain)
+                    if shareable
                         && let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc)
                     {
                         should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
@@ -376,14 +440,35 @@ impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
                 Ok(made)
             }
             Ok(BodySource::Read(checked)) => {
-                let made = program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?;
+                if !is_local(key)
+                    && let Ok(encoded) = blaze_typeck::checked_record::encode(&checked, self.alloc)
+                {
+                    let _ = self.shared.put_typed_bytes(key, encoded.as_slice());
+                }
+                let made = use_typed(ctx, key, Ok(checked))?;
                 if made.is_some() {
                     self.counts.read += 1;
                 }
                 Ok(made)
             }
-            Err(gap) => program.check_one_typed(key, &mut Given { key, got: Some(Err(gap)) }),
+            Err(gap) => use_typed(ctx, key, Err(gap)),
         }
+    }
+}
+
+impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
+    fn check_one(
+        &mut self,
+        program: &mut RecordsProgram<'n>,
+        key: ItemKey,
+    ) -> Result<Option<(usize, Checked<'static>)>, RunError> {
+        program.attach_shared(&self.shared);
+        self.check_one_with_ctx(
+            program,
+            key,
+            |prog, k| prog.check_one(k),
+            |prog, k, got| prog.check_one_typed(k, &mut Given { key: k, got: Some(got) }),
+        )
     }
 
     fn counts(&self) -> Option<TypingCounts> {
@@ -551,5 +636,188 @@ mod tests {
         let local = ItemKey(u128::from_be_bytes(bytes));
         assert!(is_local(local));
         assert!(matches!(ac.source(local), Ok(BodySource::Run(RunChecked::Local))));
+    }
+
+    fn empty_checked(alloc: Alloc<'static>) -> Checked<'static> {
+        use blaze_own::Soa;
+        use blaze_typeck::{Needs, PortableTys, ReadList, suggest::Suggests};
+        Checked {
+            types: PortableTys::new_in(alloc),
+            expr_ty: Vec::new_in(alloc),
+            pat_ty: Vec::new_in(alloc),
+            local_ty: Vec::new_in(alloc),
+            adjusts: Soa::new_in(alloc),
+            callees: Soa::new_in(alloc),
+            expr_defs: Soa::new_in(alloc),
+            const_args: Soa::new_in(alloc),
+            pat_const_args: Soa::new_in(alloc),
+            pat_defs: Soa::new_in(alloc),
+            union_pats: Soa::new_in(alloc),
+            fields: Soa::new_in(alloc),
+            captures: Soa::new_in(alloc),
+            capture_places: Soa::new_in(alloc),
+            capture_projs: Soa::new_in(alloc),
+            closures: Soa::new_in(alloc),
+            diags: Vec::new_in(alloc),
+            why: Vec::new_in(alloc),
+            reads: ReadList { rows: Soa::new_in(alloc) },
+            needs: Needs::new_in(alloc),
+            suggests: Suggests::new_in(alloc),
+            hidden: Vec::new_in(alloc),
+            promoted: Vec::new_in(alloc),
+            stalled: Vec::new_in(alloc),
+            coroutine_witnesses: Vec::new_in(alloc),
+            awaited: Vec::new_in(alloc),
+            selected: Vec::new_in(alloc),
+            fru_fields: Soa::new_in(alloc),
+            default_fields: Soa::new_in(alloc),
+            index_mut: Vec::new_in(alloc),
+            findings: Vec::new_in(alloc),
+            undecided: Vec::new_in(alloc),
+            inferred_output: None,
+            suspends: false,
+        }
+    }
+
+    #[test]
+    fn shared_typing_singleflight_deduplicates_concurrent_check_one_and_caches_read() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::time::Duration;
+        use std::sync::{Arc, Barrier};
+
+        let shared_alloc = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared = Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+
+        // 1. Concurrent thundering herd of 8 workers on one uncached dependency body:
+        //    `run_check` (`program.check_one`) must execute ONCE across all 8 threads!
+        let dep_key = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_0A01);
+        let threads = 8usize;
+        let barrier = Barrier::new(threads);
+        let check_calls = AtomicUsize::new(0);
+        let keep_calls = AtomicUsize::new(0);
+        let read_counts = AtomicUsize::new(0);
+        let checked_counts = AtomicUsize::new(0);
+
+        struct CountingDepKept<'a> {
+            keeps: &'a AtomicUsize,
+        }
+        impl KeptBodies for CountingDepKept<'_> {
+            fn source(&mut self, _key: ItemKey) -> Result<BodySource, TypedGap> {
+                Ok(BodySource::Run(RunChecked::Dependency))
+            }
+            fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) {
+                self.keeps.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let s = Arc::clone(&shared);
+                let b = &barrier;
+                let checks = &check_calls;
+                let keeps = &keep_calls;
+                let reads = &read_counts;
+                let checked = &checked_counts;
+                scope.spawn(move || {
+                    let thread_alloc = blaze_own::testing::heap().alloc();
+                    let mut typing = SharedTyping::new(CountingDepKept { keeps }, &s, thread_alloc);
+                    b.wait();
+                    let out = typing
+                        .check_one_with(
+                            dep_key,
+                            |_k| {
+                                checks.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(8));
+                                Ok(Some((1, empty_checked(thread_alloc))))
+                            },
+                            |_k, got| Ok(Some((1, got.expect("typed bytes decoded")))),
+                        )
+                        .expect("check_one_with succeeds");
+                    assert!(out.is_some());
+                    reads.fetch_add(typing.counts().read as usize, Ordering::SeqCst);
+                    checked.fetch_add(
+                        typing.counts().checked[RunChecked::Dependency.index()] as usize,
+                        Ordering::SeqCst,
+                    );
+                });
+            }
+        });
+
+        assert_eq!(check_calls.load(Ordering::SeqCst), 1, "singleflight must call check_one exactly once across 8 concurrent threads");
+        assert_eq!(keep_calls.load(Ordering::SeqCst), 1, "keep_checked must persist once");
+        assert_eq!(checked_counts.load(Ordering::SeqCst), 1);
+        assert_eq!(read_counts.load(Ordering::SeqCst), threads - 1);
+        assert_eq!(shared.typed_len(), 1);
+        assert!(shared.stats().typed_singleflight_hits >= 1);
+
+        // 2. RAII abandon guard releases singleflight claim immediately when `run_check` fails.
+        let fail_key = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_0A02);
+        let mut failing_typing = SharedTyping::new(AlwaysCheck, &shared, alloc);
+        let err = failing_typing.check_one_with(
+            fail_key,
+            |k| Err(RunError::OneBody { key: k, why: "synthetic check error" }),
+            |_k, _| panic!("unexpected use_typed on error"),
+        );
+        assert!(err.is_err());
+
+        // A sibling thread immediately claims and succeeds without waiting for lease expiry.
+        let s2 = Arc::clone(&shared);
+        let recovered = std::thread::spawn(move || {
+            let thread_alloc = blaze_own::testing::heap().alloc();
+            let mut typing = SharedTyping::new(AlwaysCheck, &s2, thread_alloc);
+            typing
+                .check_one_with(
+                    fail_key,
+                    |_k| Ok(Some((2, empty_checked(thread_alloc)))),
+                    |_k, _| panic!("should run check after prior owner abandoned"),
+                )
+                .is_ok()
+        })
+        .join()
+        .expect("recovery thread");
+        assert!(recovered, "RAII TypedClaimGuard must abandon claim on error");
+
+        // 3. `BodySource::Read` caches canonical encoded bytes in `SharedLazyFront` so sibling
+        //    workers hit `SharedLazyFront` and never call `KeptBodies::source` again.
+        let read_key = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_0A03);
+        let source_calls = AtomicUsize::new(0);
+        struct CountingReadKept<'a> {
+            calls: &'a AtomicUsize,
+            alloc: Alloc<'static>,
+        }
+        impl KeptBodies for CountingReadKept<'_> {
+            fn source(&mut self, _key: ItemKey) -> Result<BodySource, TypedGap> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BodySource::Read(empty_checked(self.alloc)))
+            }
+        }
+
+        let mut worker1 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
+        let r1 = worker1
+            .check_one_with(
+                read_key,
+                |_k| panic!("BodySource::Read must not run check_one"),
+                |_k, got| Ok(Some((3, got.expect("read checked")))),
+            )
+            .expect("worker1 read");
+        assert!(r1.is_some());
+        assert_eq!(source_calls.load(Ordering::SeqCst), 1);
+
+        let mut worker2 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
+        let r2 = worker2
+            .check_one_with(
+                read_key,
+                |_k| panic!("cached BodySource::Read must not run check_one"),
+                |_k, got| Ok(Some((3, got.expect("shared cached checked")))),
+            )
+            .expect("worker2 shared hit");
+        assert!(r2.is_some());
+        assert_eq!(
+            source_calls.load(Ordering::SeqCst),
+            1,
+            "sibling worker must hit SharedLazyFront cached BodySource::Read without calling KeptBodies::source"
+        );
+        assert_eq!(worker2.counts().read, 1);
     }
 }
