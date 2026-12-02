@@ -1445,13 +1445,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         for i in 0..own.params().count() {
             self.universal(Region::Param(i));
         }
-        for &p in sc.seen.iter() {
-            self.param_origin(p);
-        }
+        let head_tys = facts.region_tys().unwrap_or(self.tys);
         let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
             Ok(b) => b,
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
         };
+        self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &sc.closure_rows, &mut sc.seen, e)?;
         let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
         let res = {
             let who = CallOwner {
@@ -1588,9 +1587,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 seeded_uni.extend_from_slice(seed);
                 (None, &[])
             };
-            for &p in sc.seen.iter() {
-                self.param_origin(p);
-            }
+            let head_tys = facts.region_tys().unwrap_or(self.tys);
+            self.seed_owner_params(head_tys, own_opt.map(|own| own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let output = match out_match {
                 Some((ty, col)) => Typed { ty, col },
@@ -1887,13 +1885,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             for i in 0..own.params().count() {
                 self.universal(Region::Param(i));
             }
-            for &p in sc.seen.iter() {
-                self.param_origin(p);
-            }
+            let head_tys = facts.region_tys().unwrap_or(self.tys);
             let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
                 Ok(b) => b,
                 Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
             };
+            self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &sc.closure_rows, &mut sc.seen, e)?;
             let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
@@ -2063,13 +2060,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             for i in 0..own.params().count() {
                 self.universal(Region::Param(i));
             }
-            for &p in sc.seen.iter() {
-                self.param_origin(p);
-            }
+            let head_tys = facts.region_tys().unwrap_or(self.tys);
             let bounds: &[ClauseView<'_>] = match facts.regions().clauses(owner) {
                 Ok(b) => b,
                 Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
             };
+            self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
             let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
@@ -2334,7 +2330,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 return self.refuse(Form::Malformed, e);
             }
             let list = match self.node(t, e)? {
-                PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
                     stack.push(c);
                     None
                 }
@@ -2367,9 +2363,41 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         Ok(None)
     }
 
+    /// Ensures every caller type parameter reachable by `blaze-borrow` through `CallOwner` —
+    /// from the call's own values/generics (`seen`), laid closure signatures (`closure_rows`),
+    /// the owner's `where` bounds (`bounds`, e.g. `F: ScopeFacts<Name = N>`), or the owner's
+    /// signature (`own_sig`) — has a `ρ_P` in `self.param_origs` before `CallOwner` borrows it.
+    fn seed_owner_params(
+        &mut self,
+        head_tys: blaze_typeck::PTys<'_>,
+        own_sig: Option<PTy>,
+        bounds: &[ClauseView<'_>],
+        closure_rows: &[(u32, PTy, u32, u32, u32, u32)],
+        seen: &mut Vec<u32, A>,
+        e: ExprId,
+    ) -> Result<(), Refusal> {
+        for &(_, sig_ty, _, _, _, _) in closure_rows {
+            self.note_params(sig_ty, e, seen)?;
+        }
+        for cv in bounds {
+            self.note_params_in(head_tys, cv.col.ty(), e, seen)?;
+        }
+        if let Some(sig_ty) = own_sig {
+            self.note_params_in(head_tys, sig_ty, e, seen)?;
+        }
+        for &p in seen.iter() {
+            self.param_origin(p);
+        }
+        Ok(())
+    }
+
     /// Each type parameter of the caller `t` holds, into `seen` (their `ρ_P` are made before
     /// the call: `Owner::param` only reads).
     fn note_params(&self, t: PTy, e: ExprId, seen: &mut Vec<u32, A>) -> Result<(), Refusal> {
+        self.note_params_in(self.tys, t, e, seen)
+    }
+
+    fn note_params_in(&self, tys: blaze_typeck::PTys<'_>, t: PTy, e: ExprId, seen: &mut Vec<u32, A>) -> Result<(), Refusal> {
         let mut stack = crate::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
@@ -2377,14 +2405,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             if steps > MOST_POSITIONS {
                 return self.refuse(Form::Malformed, e);
             }
-            let list = match self.node(t, e)? {
+            let Ok(node) = tys.node(t) else { return self.refuse(Form::Malformed, e) };
+            let list = match node {
                 PNode::Param(p) => {
                     if !seen.contains(&p) {
                         seen.push(p);
                     }
                     None
                 }
-                PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
                     stack.push(c);
                     None
                 }
@@ -2405,7 +2434,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 _ => None,
             };
             if let Some(l) = list {
-                for &c in self.list(l, e)? {
+                let Ok(items) = tys.list(l) else { return self.refuse(Form::Malformed, e) };
+                for &c in items {
                     stack.push(c);
                 }
             }
@@ -2454,7 +2484,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     }
                     None
                 }
-                PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
                     stack.push(c);
                     None
                 }

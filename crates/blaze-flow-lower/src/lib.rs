@@ -4004,6 +4004,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    /// `parent` projected onto the partial-borrow field bitmask `mask` (`Proj::Fields`),
+    /// registering the new place row in `self.lin` (`Slot::Ref`: a borrow-view projection never
+    /// owns a separate linear value) and `self.pinfo`.
+    fn project_fields(&mut self, parent: Place, mask: blaze_flow::view_borrows::FieldMask) -> Place {
+        let p = self.b.project_fields(parent, mask);
+        if let Some(h) = self.lin.as_mut() {
+            h.place_ty(p, None);
+        }
+        let pi = self.info(parent);
+        self.ensure_pinfo(p, PInfo { start: pi.start, len: pi.len, exact: false, deref: 0, union_field: 0, parent: parent.0, local: pi.local });
+        p
+    }
+
     /// Borrow `p` with an optional partial-borrow `FieldView`:
     /// - Whole / `None`: plain `self.borrow(p, ...)`.
     /// - Empty (`&self.{}`): one `Shared` loan on `Proj::Fields(EMPTY)` (conflicts with nothing).
@@ -4030,12 +4043,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let shared_mask = FieldMask(v.shared_only().0);
         let mut_mask = FieldMask(v.writable.0);
         if mut_mask.is_empty() {
-            let p_view = self.b.project_fields(p, shared_mask);
+            let p_view = self.project_fields(p, shared_mask);
             let loan = self.borrow_place(p_view, p, pty, BorrowKind::Shared, t, e)?;
             return Ok((loan, false));
         }
         if shared_mask.is_empty() {
-            let p_view = self.b.project_fields(p, mut_mask);
+            let p_view = self.project_fields(p, mut_mask);
             let loan = self.borrow_place(p_view, p, pty, kind, t, e)?;
             return Ok((loan, kind == BorrowKind::TwoPhase));
         }
@@ -4047,12 +4060,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return self.refuse(Form::Malformed, e);
         }
         let primary_origin = self.origs[ti.start as usize];
-        let p_shared = self.b.project_fields(p, shared_mask);
+        let p_shared = self.project_fields(p, shared_mask);
         let t_s = self.b.add_local();
         let o_s = self.b.origin(false);
-        self.b.borrow(self.b.local(t_s.0), BorrowKind::Shared, p_shared, o_s, self.span(e));
+        let start = self.origs.len() as u32;
+        self.origs.push(o_s);
+        self.set_local(t_s, TyD { wrap: Some(Mutbl::Not), ty: pty.ty }, start, 1);
+        self.name_local(t_s, Identity::Temp(e, Role::Borrow));
+        self.b.borrow(self.place_of(t_s), BorrowKind::Shared, p_shared, o_s, self.span(e));
         self.b.subset(o_s, primary_origin);
-        let p_mut = self.b.project_fields(p, mut_mask);
+        let p_mut = self.project_fields(p, mut_mask);
         let loan = self.borrow_place(p_mut, p, pty, kind, t, e)?;
         Ok((loan, kind == BorrowKind::TwoPhase))
     }

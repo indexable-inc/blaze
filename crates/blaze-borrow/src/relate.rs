@@ -571,7 +571,9 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
             (RegAt::Unbound { param, .. }, RegAt::Unbound { .. }) => return Err(self.malformed(node, Bad::Unconstrained { index: param })),
         };
-        if !self.no_bound_pair
+        let allow_bound_pair = !self.no_bound_pair
+            || matches!(self.binder_v, BinderCtx::FnPtr(Variance::In) | BinderCtx::Dynamic(Variance::In));
+        if allow_bound_pair
             && let (Reg::Bound { binder: x, var: y }, Reg::Bound { binder: p, var: q }) = (a, b)
         {
             let ka = BoundAt { env: ea, binder: x, var: y };
