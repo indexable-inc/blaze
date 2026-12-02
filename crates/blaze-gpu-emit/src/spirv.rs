@@ -28,7 +28,10 @@ use blaze_lir::{
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::{
+    bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::EmitError,
+    gpu_fuel::LoopFuelPlan,
+    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
     structurize::{Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -152,6 +155,7 @@ const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
 const OP_UNREACHABLE: u16 = 255;
+const OP_ARRAY_LENGTH: u16 = 268;
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
@@ -284,11 +288,40 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SpirvModule<'
     }
 }
 
-/// Emits a valid **SPIR-V 1.6** binary module for `func` into a branded [`SpirvModule<'id>`]
-/// (zero stored allocators).
+/// Emits a **verified safe** SPIR-V 1.6 binary module from a Rule-74 [`VerifiedSafeGpuKernel`]
+/// proof token (bounds clamping + loop fuel + uniformity verified once).
 pub fn emit_spirv<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: SpirvOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<SpirvModule<'id>, EmitError> {
+    emit_spirv_inner(
+        kernel.view(),
+        kernel.conv(),
+        kernel.structured(),
+        Some(kernel.bounds()),
+        Some(kernel.fuel()),
+        opts,
+        alloc,
+    )
+}
+
+/// Explicit alias for [`emit_spirv`] emphasizing safe verified emission.
+#[inline]
+pub fn emit_spirv_safe<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: SpirvOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<SpirvModule<'id>, EmitError> {
+    emit_spirv(kernel, opts, alloc)
+}
+
+/// Emits an **unhardened** SPIR-V 1.6 binary module without [`VerifiedSafeGpuKernel`] safety
+/// verification. Requires an explicit [`UnsafeUncheckedGpuOptOut`] audit marker (Rule 73).
+pub fn emit_spirv_unchecked_opt_out<'id, A: Allocator>(
     func: Verified<'_>,
     opts: SpirvOpts<'_>,
+    _opt_out: UnsafeUncheckedGpuOptOut,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SpirvModule<'id>, EmitError> {
     let view = func.view();
@@ -297,8 +330,20 @@ pub fn emit_spirv<'id, A: Allocator>(
     if !matches!(conv, Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) {
         return Err(EmitError::UnsupportedConv(conv));
     }
-
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
+    emit_spirv_inner(view, conv, &structured, None, None, opts, alloc)
+}
+
+fn emit_spirv_inner<'id, 'c, A: Allocator>(
+    view: View<'_>,
+    conv: Conv,
+    structured: &StructuredCfg<'c>,
+    bounds: Option<&BoundsPlan<'c>>,
+    fuel: Option<&LoopFuelPlan<'c>>,
+    opts: SpirvOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<SpirvModule<'id>, EmitError> {
+    let sig = view.sig(SigId(view.head.sig));
 
     let mut used_builtins = [false; 9];
     let mut uses_f16 = false;
@@ -395,7 +440,9 @@ pub fn emit_spirv<'id, A: Allocator>(
     {
         let mut ctx = SpvCtx {
             view,
-            cfg: &structured,
+            cfg: structured,
+            bounds,
+            fuel,
             conv,
             next_id: &mut next_id,
             glsl_ext_id,
@@ -412,6 +459,9 @@ pub fn emit_spirv<'id, A: Allocator>(
             builtin_vars: [0; 9],
             out_var: 0,
             out_ty: Ty::NONE,
+            fuel_var: 0,
+            fn_ret_ty_id: 0,
+            void_ty_id: 0,
             cur_terminated: false,
         };
 
@@ -583,6 +633,21 @@ pub fn emit_spirv<'id, A: Allocator>(
         } else {
             void_ty
         };
+        ctx.void_ty_id = void_ty;
+        ctx.fn_ret_ty_id = fn_ret_ty;
+
+        // Allocate 1-register thread-local GPU loop fuel variable ONLY if needed.
+        if let Some(fplan) = fuel
+            && fplan.needs_fuel_counter()
+        {
+            let u32_ty = ctx.intern_u32(alloc);
+            let ptr_ty = ctx.intern_ptr(STORAGE_FUNCTION, u32_ty, alloc);
+            let fvar = ctx.fresh_id();
+            emit_inst_words(ctx.sec_func_vars, alloc, OP_VARIABLE, &[ptr_ty, fvar, STORAGE_FUNCTION]);
+            let c_init = ctx.intern_const_u32(fplan.initial_fuel, alloc);
+            emit_inst_words(ctx.sec_body, alloc, OP_STORE, &[fvar, c_init]);
+            ctx.fuel_var = fvar;
+        }
 
         let mut fn_param_tys = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
         if conv == Conv::GpuDevice {
@@ -774,9 +839,11 @@ struct SpvScope {
     target_label: u32,
 }
 
-struct SpvCtx<'a, 'v, 'id> {
+struct SpvCtx<'a, 'v, 'id, 'c> {
     view: View<'v>,
-    cfg: &'a StructuredCfg<'id>,
+    cfg: &'a StructuredCfg<'c>,
+    bounds: Option<&'a BoundsPlan<'c>>,
+    fuel: Option<&'a LoopFuelPlan<'c>>,
     conv: Conv,
     next_id: &'a mut u32,
     glsl_ext_id: u32,
@@ -793,10 +860,13 @@ struct SpvCtx<'a, 'v, 'id> {
     builtin_vars: [u32; 9],
     out_var: u32,
     out_ty: Ty,
+    fuel_var: u32,
+    fn_ret_ty_id: u32,
+    void_ty_id: u32,
     cur_terminated: bool,
 }
 
-impl<'a, 'v, 'id> SpvCtx<'a, 'v, 'id> {
+impl<'a, 'v, 'id, 'c> SpvCtx<'a, 'v, 'id, 'c> {
     fn fresh_id(&mut self) -> u32 {
         let id = *self.next_id;
         *self.next_id = id.wrapping_add(1);
@@ -1211,7 +1281,7 @@ impl<'a, 'v, 'id> SpvCtx<'a, 'v, 'id> {
                 self.cur_terminated = false;
                 self.emit_stmt(after, alloc)?;
             }
-            Stmt::Loop { header: _, body, has_multilevel_exit: _ } => {
+            Stmt::Loop { header, body, has_multilevel_exit: _ } => {
                 let hdr_lbl = self.fresh_id();
                 let body_lbl = self.fresh_id();
                 let cont_lbl = self.fresh_id();
@@ -1233,7 +1303,36 @@ impl<'a, 'v, 'id> SpvCtx<'a, 'v, 'id> {
                 }
 
                 emit_inst_words(self.sec_body, alloc, OP_LABEL, &[cont_lbl]);
-                emit_inst_words(self.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                if self.fuel_var != 0 && self.fuel.is_some_and(|f| f.loop_needs_fuel(header)) {
+                    let u32_ty = self.intern_u32(alloc);
+                    let bool_ty = self.intern_bool(alloc);
+                    let c0 = self.intern_const_u32(0, alloc);
+                    let c1 = self.intern_const_u32(1, alloc);
+                    let f0 = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, f0, self.fuel_var]);
+                    let f1 = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_I_SUB, &[u32_ty, f1, f0, c1]);
+                    emit_inst_words(self.sec_body, alloc, OP_STORE, &[self.fuel_var, f1]);
+                    let exhausted = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_I_EQUAL, &[bool_ty, exhausted, f1, c0]);
+                    let exit_lbl = self.fresh_id();
+                    let keep_lbl = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_SELECTION_MERGE, &[keep_lbl, 0]);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH_CONDITIONAL, &[exhausted, exit_lbl, keep_lbl]);
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[exit_lbl]);
+                    if self.conv == Conv::GpuDevice && self.fn_ret_ty_id != self.void_ty_id {
+                        let nv = self.intern_const_null(self.fn_ret_ty_id, alloc);
+                        emit_inst_words(self.sec_body, alloc, OP_RETURN_VALUE, &[nv]);
+                    } else {
+                        emit_inst_words(self.sec_body, alloc, OP_RETURN, &[]);
+                    }
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[keep_lbl]);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                } else {
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH, &[hdr_lbl]);
+                }
 
                 emit_inst_words(self.sec_body, alloc, OP_LABEL, &[merge_lbl]);
                 self.cur_terminated = false;
@@ -1555,55 +1654,67 @@ impl<'a, 'v, 'id> SpvCtx<'a, 'v, 'id> {
             }
             Op::Load => {
                 let (ptr, offset) = (o.value(), o.offset());
-                let word_idx = (offset.max(0) as u32) / 4;
-                if let Some((sc, root_var, wrapped)) = self.resolve_ptr_var(ptr) {
-                    let u32_ty = self.intern_u32(alloc);
-                    let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
-                    let idx_c = self.intern_const_u32(word_idx, alloc);
-                    let gep = self.fresh_id();
-                    if wrapped {
-                        let zero_c = self.intern_const_u32(0, alloc);
-                        emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, idx_c]);
-                    } else {
-                        emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, idx_c]);
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_load(id, ty, plan, bplan, alloc)?;
+                } else {
+                    let word_idx = (offset.max(0) as u32) / 4;
+                    if let Some((sc, root_var, wrapped)) = self.resolve_ptr_var(ptr) {
+                        let u32_ty = self.intern_u32(alloc);
+                        let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
+                        let idx_c = self.intern_const_u32(word_idx, alloc);
+                        let gep = self.fresh_id();
+                        if wrapped {
+                            let zero_c = self.intern_const_u32(0, alloc);
+                            emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, idx_c]);
+                        } else {
+                            emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, idx_c]);
+                        }
+                        let raw = self.fresh_id();
+                        emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
+                        let spv_ty = self.intern_lir_ty(ty, alloc)?;
+                        let val_id = if spv_ty == u32_ty {
+                            raw
+                        } else {
+                            let bc = self.fresh_id();
+                            emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
+                            bc
+                        };
+                        self.store_val(id, val_id, alloc);
                     }
-                    let raw = self.fresh_id();
-                    emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
-                    let spv_ty = self.intern_lir_ty(ty, alloc)?;
-                    let val_id = if spv_ty == u32_ty {
-                        raw
-                    } else {
-                        let bc = self.fresh_id();
-                        emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
-                        bc
-                    };
-                    self.store_val(id, val_id, alloc);
                 }
             }
             Op::Store => {
                 let (val, ptr, offset) = (o.value(), o.value(), o.offset());
-                let word_idx = (offset.max(0) as u32) / 4;
-                if let Some((sc, root_var, wrapped)) = self.resolve_ptr_var(ptr) {
-                    let u32_ty = self.intern_u32(alloc);
-                    let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
-                    let idx_c = self.intern_const_u32(word_idx, alloc);
-                    let gep = self.fresh_id();
-                    if wrapped {
-                        let zero_c = self.intern_const_u32(0, alloc);
-                        emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, idx_c]);
-                    } else {
-                        emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, idx_c]);
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_store(val, plan, bplan, alloc)?;
+                } else {
+                    let word_idx = (offset.max(0) as u32) / 4;
+                    if let Some((sc, root_var, wrapped)) = self.resolve_ptr_var(ptr) {
+                        let u32_ty = self.intern_u32(alloc);
+                        let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
+                        let idx_c = self.intern_const_u32(word_idx, alloc);
+                        let gep = self.fresh_id();
+                        if wrapped {
+                            let zero_c = self.intern_const_u32(0, alloc);
+                            emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, idx_c]);
+                        } else {
+                            emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, idx_c]);
+                        }
+                        let ssa = self.load_val(val, alloc)?;
+                        let val_spv_ty = self.intern_lir_ty(self.view.ty(val), alloc)?;
+                        let raw = if val_spv_ty == u32_ty {
+                            ssa
+                        } else {
+                            let bc = self.fresh_id();
+                            emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[u32_ty, bc, ssa]);
+                            bc
+                        };
+                        emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw]);
                     }
-                    let ssa = self.load_val(val, alloc)?;
-                    let val_spv_ty = self.intern_lir_ty(self.view.ty(val), alloc)?;
-                    let raw = if val_spv_ty == u32_ty {
-                        ssa
-                    } else {
-                        let bc = self.fresh_id();
-                        emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[u32_ty, bc, ssa]);
-                        bc
-                    };
-                    emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw]);
                 }
             }
             Op::Splat => {
@@ -1907,6 +2018,330 @@ impl<'a, 'v, 'id> SpvCtx<'a, 'v, 'id> {
         }
         Ok(())
     }
+
+    fn resolve_plan_root(&self, root: PtrRoot) -> Option<(u32, u32, bool)> {
+        match root {
+            PtrRoot::Slot { slot, is_shared, .. } => {
+                let sc = if is_shared { STORAGE_WORKGROUP } else { STORAGE_FUNCTION };
+                Some((sc, self.slot_vars[slot as usize], false))
+            }
+            PtrRoot::Param { inst, space, .. } => {
+                let sc = addr_space_to_spv(space);
+                let wrapped = sc != STORAGE_WORKGROUP;
+                let var = self.val_vars[inst as usize];
+                (var != 0).then_some((sc, var, wrapped))
+            }
+        }
+    }
+
+    fn emit_spv_raw_word_index<A: Allocator>(
+        &mut self,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<u32, EmitError> {
+        let u32_ty = self.intern_u32(alloc);
+        let dyn_offs = bplan.dyn_offsets(plan.dyn_offsets);
+        if dyn_offs.is_empty() {
+            let word_idx = (plan.const_byte_offset.max(0) as u32) / 4;
+            return Ok(self.intern_const_u32(word_idx, alloc));
+        }
+
+        let mut acc: Option<u32> = None;
+        for &dv in dyn_offs {
+            let raw_v = self.load_val(dv, alloc)?;
+            let dv_ty = self.view.ty(dv);
+            let as_u32 = if dv_ty.elem() == Scalar::I64 {
+                let cvt = self.fresh_id();
+                emit_inst_words(self.sec_body, alloc, OP_U_CONVERT, &[u32_ty, cvt, raw_v]);
+                cvt
+            } else {
+                let bc = self.fresh_id();
+                emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[u32_ty, bc, raw_v]);
+                bc
+            };
+            acc = Some(match acc {
+                None => as_u32,
+                Some(prev) => {
+                    let sum = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_I_ADD, &[u32_ty, sum, prev, as_u32]);
+                    sum
+                }
+            });
+        }
+        let mut byte_off = acc.unwrap_or_else(|| self.intern_const_u32(0, alloc));
+        if plan.const_byte_offset != 0 {
+            let c_off = self.intern_const_u32(plan.const_byte_offset as u32, alloc);
+            let sum = self.fresh_id();
+            emit_inst_words(self.sec_body, alloc, OP_I_ADD, &[u32_ty, sum, byte_off, c_off]);
+            byte_off = sum;
+        }
+        let c2 = self.intern_const_u32(2, alloc);
+        let word_idx = self.fresh_id();
+        emit_inst_words(self.sec_body, alloc, OP_SHIFT_RIGHT_LOGICAL, &[u32_ty, word_idx, byte_off, c2]);
+        Ok(word_idx)
+    }
+
+    fn emit_safe_load<A: Allocator>(
+        &mut self,
+        id: u32,
+        ty: Ty,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let Some((sc, root_var, wrapped)) = self.resolve_plan_root(plan.root) else {
+            return Ok(());
+        };
+        let u32_ty = self.intern_u32(alloc);
+        let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
+        let spv_ty = self.intern_lir_ty(ty, alloc)?;
+        let raw_idx = self.emit_spv_raw_word_index(plan, bplan, alloc)?;
+
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                let gep = self.fresh_id();
+                if wrapped {
+                    let zero_c = self.intern_const_u32(0, alloc);
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, raw_idx]);
+                } else {
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, raw_idx]);
+                }
+                let raw = self.fresh_id();
+                emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
+                let val_id = if spv_ty == u32_ty {
+                    raw
+                } else {
+                    let bc = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
+                    bc
+                };
+                self.store_val(id, val_id, alloc);
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_word = match plan.root {
+                    PtrRoot::Slot { size_bytes, .. } => size_bytes.div_ceil(4).max(1) - 1,
+                    PtrRoot::Param { space: AddrSpace::Shared, .. } => ((len_bytes / 4).max(1) - 1).min(255),
+                    PtrRoot::Param { .. } => (len_bytes / 4).max(1) - 1,
+                };
+                let c_max = self.intern_const_u32(max_word, alloc);
+                let safe_idx = self.fresh_id();
+                emit_inst_words(
+                    self.sec_body,
+                    alloc,
+                    OP_EXT_INST,
+                    &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, c_max],
+                );
+                let gep = self.fresh_id();
+                if wrapped {
+                    let zero_c = self.intern_const_u32(0, alloc);
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, safe_idx]);
+                } else {
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, safe_idx]);
+                }
+                let raw = self.fresh_id();
+                emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
+                let val_id = if spv_ty == u32_ty {
+                    raw
+                } else {
+                    let bc = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
+                    bc
+                };
+                self.store_val(id, val_id, alloc);
+            }
+            BoundsAction::ClampDynamic => {
+                if wrapped {
+                    // Initialize output to zero first so empty buffers deterministically yield 0.
+                    let zero_val = self.intern_const_null(spv_ty, alloc);
+                    self.store_val(id, zero_val, alloc);
+
+                    let bool_ty = self.intern_bool(alloc);
+                    let c0 = self.intern_const_u32(0, alloc);
+                    let c1 = self.intern_const_u32(1, alloc);
+                    let arr_len = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ARRAY_LENGTH, &[u32_ty, arr_len, root_var, 0]);
+                    let max1 = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, max1, self.glsl_ext_id, GLSL_UMAX, arr_len, c1],
+                    );
+                    let last = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_I_SUB, &[u32_ty, last, max1, c1]);
+                    let safe_idx = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, last],
+                    );
+                    let non_empty = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_U_GREATER_THAN, &[bool_ty, non_empty, arr_len, c0]);
+
+                    let ok_lbl = self.fresh_id();
+                    let merge_lbl = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH_CONDITIONAL, &[non_empty, ok_lbl, merge_lbl]);
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[ok_lbl]);
+                    let gep = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, c0, safe_idx]);
+                    let raw = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
+                    let val_id = if spv_ty == u32_ty {
+                        raw
+                    } else {
+                        let bc = self.fresh_id();
+                        emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
+                        bc
+                    };
+                    self.store_val(id, val_id, alloc);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+                    self.cur_terminated = false;
+                } else {
+                    let c_max = self.intern_const_u32(255, alloc);
+                    let safe_idx = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, c_max],
+                    );
+                    let gep = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, safe_idx]);
+                    let raw = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_LOAD, &[u32_ty, raw, gep]);
+                    let val_id = if spv_ty == u32_ty {
+                        raw
+                    } else {
+                        let bc = self.fresh_id();
+                        emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[spv_ty, bc, raw]);
+                        bc
+                    };
+                    self.store_val(id, val_id, alloc);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_safe_store<A: Allocator>(
+        &mut self,
+        val: blaze_lir::Value,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let Some((sc, root_var, wrapped)) = self.resolve_plan_root(plan.root) else {
+            return Ok(());
+        };
+        let u32_ty = self.intern_u32(alloc);
+        let elem_ptr_ty = self.intern_ptr(sc, u32_ty, alloc);
+        let raw_idx = self.emit_spv_raw_word_index(plan, bplan, alloc)?;
+        let ssa = self.load_val(val, alloc)?;
+        let val_spv_ty = self.intern_lir_ty(self.view.ty(val), alloc)?;
+        let raw_val = if val_spv_ty == u32_ty {
+            ssa
+        } else {
+            let bc = self.fresh_id();
+            emit_inst_words(self.sec_body, alloc, OP_BITCAST, &[u32_ty, bc, ssa]);
+            bc
+        };
+
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                let gep = self.fresh_id();
+                if wrapped {
+                    let zero_c = self.intern_const_u32(0, alloc);
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, raw_idx]);
+                } else {
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, raw_idx]);
+                }
+                emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw_val]);
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_word = match plan.root {
+                    PtrRoot::Slot { size_bytes, .. } => size_bytes.div_ceil(4).max(1) - 1,
+                    PtrRoot::Param { space: AddrSpace::Shared, .. } => ((len_bytes / 4).max(1) - 1).min(255),
+                    PtrRoot::Param { .. } => (len_bytes / 4).max(1) - 1,
+                };
+                let c_max = self.intern_const_u32(max_word, alloc);
+                let safe_idx = self.fresh_id();
+                emit_inst_words(
+                    self.sec_body,
+                    alloc,
+                    OP_EXT_INST,
+                    &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, c_max],
+                );
+                let gep = self.fresh_id();
+                if wrapped {
+                    let zero_c = self.intern_const_u32(0, alloc);
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, zero_c, safe_idx]);
+                } else {
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, safe_idx]);
+                }
+                emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw_val]);
+            }
+            BoundsAction::ClampDynamic => {
+                if wrapped {
+                    let bool_ty = self.intern_bool(alloc);
+                    let c0 = self.intern_const_u32(0, alloc);
+                    let c1 = self.intern_const_u32(1, alloc);
+                    let arr_len = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ARRAY_LENGTH, &[u32_ty, arr_len, root_var, 0]);
+                    let max1 = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, max1, self.glsl_ext_id, GLSL_UMAX, arr_len, c1],
+                    );
+                    let last = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_I_SUB, &[u32_ty, last, max1, c1]);
+                    let safe_idx = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, last],
+                    );
+                    let non_empty = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_U_GREATER_THAN, &[bool_ty, non_empty, arr_len, c0]);
+
+                    let ok_lbl = self.fresh_id();
+                    let merge_lbl = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH_CONDITIONAL, &[non_empty, ok_lbl, merge_lbl]);
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[ok_lbl]);
+                    let gep = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, c0, safe_idx]);
+                    emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw_val]);
+                    emit_inst_words(self.sec_body, alloc, OP_BRANCH, &[merge_lbl]);
+
+                    emit_inst_words(self.sec_body, alloc, OP_LABEL, &[merge_lbl]);
+                    self.cur_terminated = false;
+                } else {
+                    let c_max = self.intern_const_u32(255, alloc);
+                    let safe_idx = self.fresh_id();
+                    emit_inst_words(
+                        self.sec_body,
+                        alloc,
+                        OP_EXT_INST,
+                        &[u32_ty, safe_idx, self.glsl_ext_id, GLSL_UMIN, raw_idx, c_max],
+                    );
+                    let gep = self.fresh_id();
+                    emit_inst_words(self.sec_body, alloc, OP_ACCESS_CHAIN, &[elem_ptr_ty, gep, root_var, safe_idx]);
+                    emit_inst_words(self.sec_body, alloc, OP_STORE, &[gep, raw_val]);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // =================================================================================================
@@ -1987,6 +2422,7 @@ fn result_id_slot(opcode: u16) -> Option<usize> {
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_ARRAY_LENGTH
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_COMPOSITE_INSERT
@@ -2421,7 +2857,7 @@ pub fn validate_spirv<'id, A: Allocator>(
                 // Record SSA ID uses for core value instructions inside blocks.
                 if in_block {
                     match opcode {
-                        OP_LOAD => {
+                        OP_LOAD | OP_ARRAY_LENGTH => {
                             if wc >= 4 {
                                 fn_uses.push(alloc, (at, opcode, inst[3], cur_block, instruction_count));
                             }

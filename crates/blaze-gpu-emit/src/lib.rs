@@ -1,4 +1,10 @@
 //! Blaze-native SOTA GPU code generation (`blaze-gpu-emit`):
+//! - **Safe GPU Shaders REQUIRED by Default** via Rule-74 proof token
+//!   [`VerifiedSafeGpuKernel`] + deterministic BLAKE3 [`GpuSafetyCert`] ([`safe_kernel`]):
+//!   - WGSL-grade uniformity & convergent-barrier / convergent-call verification ([`uniformity`]).
+//!   - `Pod` buffer element, raw-pointer rejection & branchless bounds clamping ([`bounds`]).
+//!   - Static bounded-iteration proof (0% overhead) & 1-register thread-local GPU loop-fuel
+//!     instrumentation including mandatory ray-traversal loop fuel ([`gpu_fuel`]).
 //! - Ramsey "Beyond Relooper" CFG structurizer ([`structurize`]) over [`blaze_lir::Verified`] LIR
 //!   reusing [`blaze_lir::cfg::CfgAnalysis`] & [`blaze_lir::cfg::LoopAnalysis`] directly.
 //! - Direct **Metal 4 / MSL 4.1** emitter ([`msl`]).
@@ -23,25 +29,44 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod bounds;
 pub mod error;
+pub mod gpu_fuel;
 pub mod msl;
 pub mod plant;
+pub mod safe_kernel;
 pub mod spirv;
 pub mod structurize;
+pub mod uniformity;
 pub mod wgsl;
 
 #[cfg(test)]
 mod tests;
 
+pub use bounds::{
+    BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot, analyze_gpu_bounds,
+    analyze_gpu_bounds_planted, is_pod_gpu_ty,
+};
 pub use error::EmitError;
-pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl};
-pub use plant::StructurizePlant;
+pub use gpu_fuel::{
+    IvRange, LoopFuelAction, LoopFuelPlan, analyze_gpu_loops, analyze_gpu_loops_planted,
+};
+pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl, emit_msl_safe, emit_msl_unchecked_opt_out};
+pub use plant::{SafetyPlant, StructurizePlant};
+pub use safe_kernel::{
+    BufferSpec, GpuSafetyCert, GpuSafetyError, GpuSafetyPolicy, UnsafeUncheckedGpuOptOut,
+    VerifiedSafeGpuKernel, verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted,
+};
 pub use spirv::{
     BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvOpts, SpirvStats,
-    SpirvValidationError, emit_spirv, validate_spirv,
+    SpirvValidationError, emit_spirv, emit_spirv_safe, emit_spirv_unchecked_opt_out,
+    validate_spirv,
 };
 pub use structurize::{
     EdgeMove, JumpKind, MAX_SCOPE_DEPTH, RangeU32, Stmt, StmtId, StructuredCfg, StructurizeError,
     SwitchArm, structurize, structurize_planted,
 };
-pub use wgsl::{WgslOpts, emit_wgsl};
+pub use uniformity::{
+    Uniformity, UniformityReport, verify_uniformity, verify_uniformity_planted,
+};
+pub use wgsl::{WgslOpts, emit_wgsl, emit_wgsl_safe, emit_wgsl_unchecked_opt_out};

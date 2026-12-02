@@ -6,7 +6,7 @@ use core::fmt;
 use blaze_lir::{Op, Ty, func::Conv};
 use blaze_own::{BrandedAlloc, UnmanagedString};
 
-use crate::structurize::StructurizeError;
+use crate::{safe_kernel::GpuSafetyError, structurize::StructurizeError};
 
 /// Typed emission error returned by the Metal 4 / MSL 4.1, SPIR-V 1.6, and WGSL backends (Rule 3: never
 /// silently fall back or ignore an unsupported construct).
@@ -14,6 +14,8 @@ use crate::structurize::StructurizeError;
 pub enum EmitError {
     /// CFG structurization failed (e.g. irreducible loop).
     Structurize(StructurizeError),
+    /// Safe GPU verification failed (uniformity, bounds/Pod, or loop-fuel violation).
+    Safety(GpuSafetyError),
     /// Calling convention is not a GPU shader/kernel/device convention.
     UnsupportedConv(Conv),
     /// LIR type has no representation in this GPU shading target (e.g. `i128`, `f128`, scalable).
@@ -33,10 +35,18 @@ impl From<StructurizeError> for EmitError {
     }
 }
 
+impl From<GpuSafetyError> for EmitError {
+    #[inline]
+    fn from(err: GpuSafetyError) -> Self {
+        Self::Safety(err)
+    }
+}
+
 impl fmt::Display for EmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Structurize(e) => write!(f, "{e}"),
+            Self::Safety(e) => write!(f, "{e}"),
             Self::UnsupportedConv(c) => write!(f, "non-GPU calling convention `{}` refused by GPU emitter", c.name()),
             Self::UnsupportedType { ty, target } => write!(f, "LIR type {ty:?} unsupported on {target}"),
             Self::UnsupportedOp { inst, op, target } => {

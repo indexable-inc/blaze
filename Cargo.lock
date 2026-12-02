@@ -943,6 +943,7 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
  "blaze-fixed",
  "blaze-lir",
  "blaze-own",

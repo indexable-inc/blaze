@@ -15,7 +15,10 @@ use blaze_lir::{
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::{
+    bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::{EmitError, push_hex_u32, push_i64, push_indent, push_u32, push_u64},
+    gpu_fuel::LoopFuelPlan,
+    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
     structurize::{JumpKind, Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -41,11 +44,40 @@ impl<'a> WgslOpts<'a> {
     }
 }
 
-/// Emits a complete **WGSL** module for `func` into a branded [`UnmanagedString<'id>`] (zero
-/// stored allocators).
+/// Emits a **verified safe** WGSL module from a Rule-74 [`VerifiedSafeGpuKernel`] proof token
+/// (bounds clamping + loop fuel + uniformity verified once).
 pub fn emit_wgsl<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: WgslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    emit_wgsl_inner(
+        kernel.view(),
+        kernel.conv(),
+        kernel.structured(),
+        Some(kernel.bounds()),
+        Some(kernel.fuel()),
+        opts,
+        alloc,
+    )
+}
+
+/// Explicit alias for [`emit_wgsl`] emphasizing safe verified emission.
+#[inline]
+pub fn emit_wgsl_safe<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: WgslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    emit_wgsl(kernel, opts, alloc)
+}
+
+/// Emits an **unhardened** WGSL module without [`VerifiedSafeGpuKernel`] safety verification.
+/// Requires an explicit [`UnsafeUncheckedGpuOptOut`] audit marker (Rule 73).
+pub fn emit_wgsl_unchecked_opt_out<'id, A: Allocator>(
     func: Verified<'_>,
     opts: WgslOpts<'_>,
+    _opt_out: UnsafeUncheckedGpuOptOut,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
     let view = func.view();
@@ -54,8 +86,20 @@ pub fn emit_wgsl<'id, A: Allocator>(
     if !matches!(conv, Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) {
         return Err(EmitError::UnsupportedConv(conv));
     }
-
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
+    emit_wgsl_inner(view, conv, &structured, None, None, opts, alloc)
+}
+
+fn emit_wgsl_inner<'id, 'c, A: Allocator>(
+    view: View<'_>,
+    conv: Conv,
+    structured: &StructuredCfg<'c>,
+    bounds: Option<&BoundsPlan<'c>>,
+    fuel: Option<&LoopFuelPlan<'c>>,
+    opts: WgslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    let sig = view.sig(SigId(view.head.sig));
 
     let mut used_builtins = [false; 9];
     let mut uses_subgroups = false;
@@ -88,14 +132,23 @@ pub fn emit_wgsl<'id, A: Allocator>(
         }
     }
 
+    let ret_ty = match sig.rets.len() {
+        0 => Ty::NONE,
+        1 => Ty(sig.rets[0].ty),
+        _ => return Err(EmitError::InvalidOperand { inst: 0, what: "multi-return GPU entry" }),
+    };
+
     let mut out = LinearGuard::new(UnmanagedString::new(), |s: UnmanagedString<'id>| s.free(alloc));
     let mut scopes = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, WgslScope>| v.free(alloc));
 
     {
         let mut ctx = WgslCtx {
             view,
-            cfg: &structured,
+            cfg: structured,
+            bounds,
+            fuel,
             conv,
+            ret_ty,
             out: &mut out,
             scopes: &mut scopes,
             next_scope_id: 1,
@@ -235,11 +288,6 @@ pub fn emit_wgsl<'id, A: Allocator>(
         }
         ctx.out.push(alloc, ')');
 
-        let ret_ty = match sig.rets.len() {
-            0 => Ty::NONE,
-            1 => Ty(sig.rets[0].ty),
-            _ => return Err(EmitError::InvalidOperand { inst: 0, what: "multi-return GPU entry" }),
-        };
         if ret_ty != Ty::NONE {
             ctx.out.push_str(alloc, " -> ");
             match conv {
@@ -272,6 +320,15 @@ pub fn emit_wgsl<'id, A: Allocator>(
             ctx.out.push_str(alloc, "  var _bz_br: u32 = 0u;\n");
         }
 
+        // 1-register thread-local GPU loop fuel (emitted ONLY if at least one loop needs fuel!).
+        if let Some(fplan) = fuel
+            && fplan.needs_fuel_counter()
+        {
+            ctx.out.push_str(alloc, "  var _bz_gpu_fuel: u32 = ");
+            push_u32(ctx.out, alloc, fplan.initial_fuel);
+            ctx.out.push_str(alloc, "u;\n");
+        }
+
         for inst in 0..view.len() {
             if entry_params.contains(&inst) {
                 continue;
@@ -299,16 +356,19 @@ struct WgslScope {
     id: u32,
 }
 
-struct WgslCtx<'a, 'v, 'id> {
+struct WgslCtx<'a, 'v, 'id, 'c> {
     view: View<'v>,
-    cfg: &'a StructuredCfg<'id>,
+    cfg: &'a StructuredCfg<'c>,
+    bounds: Option<&'a BoundsPlan<'c>>,
+    fuel: Option<&'a LoopFuelPlan<'c>>,
     conv: Conv,
+    ret_ty: Ty,
     out: &'a mut UnmanagedString<'id>,
     scopes: &'a mut UnmanagedVec<'id, WgslScope>,
     next_scope_id: u32,
 }
 
-impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
+impl<'a, 'v, 'id, 'c> WgslCtx<'a, 'v, 'id, 'c> {
     fn fresh_scope_id(&mut self) -> u32 {
         let id = self.next_scope_id;
         self.next_scope_id = id.wrapping_add(1);
@@ -420,6 +480,53 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
         Ok(())
     }
 
+    fn write_zero_init<A: Allocator>(&mut self, ty: Ty, alloc: &BrandedAlloc<'id, A>) -> Result<(), EmitError> {
+        match ty.form() {
+            Form::Scalar => match ty.elem() {
+                Scalar::I1 => self.out.push_str(alloc, "false"),
+                Scalar::I8 | Scalar::I16 | Scalar::I32 => self.out.push_str(alloc, "0i"),
+                Scalar::I64 => self.out.push_str(alloc, "0u"),
+                Scalar::F16 => self.out.push_str(alloc, "0.0h"),
+                Scalar::F32 => self.out.push_str(alloc, "0.0f"),
+                _ => return Err(EmitError::UnsupportedType { ty, target: TARGET }),
+            },
+            Form::Vector => {
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, "()");
+            }
+            _ => return Err(EmitError::UnsupportedType { ty, target: TARGET }),
+        }
+        Ok(())
+    }
+
+    fn emit_early_return<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) -> Result<(), EmitError> {
+        if self.ret_ty == Ty::NONE {
+            self.out.push_str(alloc, "return;");
+        } else {
+            self.out.push_str(alloc, "return ");
+            self.write_zero_init(self.ret_ty, alloc)?;
+            self.out.push(alloc, ';');
+        }
+        Ok(())
+    }
+
+    fn emit_fuel_tick<A: Allocator>(
+        &mut self,
+        target: Block,
+        indent: u32,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        if let Some(fplan) = self.fuel
+            && fplan.loop_needs_fuel(target)
+        {
+            push_indent(self.out, alloc, indent);
+            self.out.push_str(alloc, "_bz_gpu_fuel -= 1u; if (_bz_gpu_fuel == 0u) { ");
+            self.emit_early_return(alloc)?;
+            self.out.push_str(alloc, " }\n");
+        }
+        Ok(())
+    }
+
     fn emit_stmt<A: Allocator>(
         &mut self,
         id: StmtId,
@@ -465,7 +572,7 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
                 }
                 self.emit_stmt(after, indent, alloc)?;
             }
-            Stmt::Loop { header: _, body, has_multilevel_exit } => {
+            Stmt::Loop { header, body, has_multilevel_exit } => {
                 let scope_id = self.fresh_scope_id();
                 self.scopes.push(alloc, WgslScope { id: scope_id });
                 push_indent(self.out, alloc, indent);
@@ -475,7 +582,14 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
                     push_indent(self.out, alloc, indent + 1);
                     self.out.push_str(alloc, "if (_bz_br == ");
                     push_u32(self.out, alloc, scope_id);
-                    self.out.push_str(alloc, "u) { _bz_br = 0u; continue; }\n");
+                    self.out.push_str(alloc, "u) {\n");
+                    push_indent(self.out, alloc, indent + 2);
+                    self.out.push_str(alloc, "_bz_br = 0u;\n");
+                    self.emit_fuel_tick(header, indent + 2, alloc)?;
+                    push_indent(self.out, alloc, indent + 2);
+                    self.out.push_str(alloc, "continue;\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
                 }
                 push_indent(self.out, alloc, indent + 1);
                 self.out.push_str(alloc, "break;\n");
@@ -520,15 +634,19 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
                     self.out.push_str(alloc, "}\n");
                 }
             }
-            Stmt::Jump { kind, depth, target: _, moves } => {
+            Stmt::Jump { kind, depth, target, moves } => {
                 self.emit_moves(moves, indent, alloc)?;
-                push_indent(self.out, alloc, indent);
                 if depth == 0 {
+                    if kind == JumpKind::Continue {
+                        self.emit_fuel_tick(target, indent, alloc)?;
+                    }
+                    push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, match kind {
                         JumpKind::Break => "break;\n",
                         JumpKind::Continue => "continue;\n",
                     });
                 } else {
+                    push_indent(self.out, alloc, indent);
                     let idx = self.scopes.len().saturating_sub(1 + depth as usize);
                     let target_id = self.scopes.as_slice()[idx].id;
                     self.out.push_str(alloc, "_bz_br = ");
@@ -553,7 +671,8 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
             }
             Stmt::Trap(_) | Stmt::Unreachable => {
                 push_indent(self.out, alloc, indent);
-                self.out.push_str(alloc, "return;\n");
+                self.emit_early_return(alloc)?;
+                self.out.push(alloc, '\n');
             }
         }
         Ok(())
@@ -811,30 +930,42 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
             }
             Op::Load => {
                 let (ptr, offset) = (o.value(), o.offset());
-                let word_idx = (offset.max(0) as u32) / 4;
-                let (is_slot, root) = self.resolve_ptr_root(ptr).unwrap_or((false, ptr.0));
-                self.emit_lhs(indent, id, alloc);
-                self.out.push_str(alloc, "bitcast<");
-                self.write_ty(ty, alloc)?;
-                self.out.push_str(alloc, ">(");
-                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
-                push_u32(self.out, alloc, root);
-                self.out.push(alloc, '[');
-                push_u32(self.out, alloc, word_idx);
-                self.out.push_str(alloc, "]);\n");
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_load(indent, id, ty, plan, bplan, alloc)?;
+                } else {
+                    let word_idx = (offset.max(0) as u32) / 4;
+                    let (is_slot, root) = self.resolve_ptr_root(ptr).unwrap_or((false, ptr.0));
+                    self.emit_lhs(indent, id, alloc);
+                    self.out.push_str(alloc, "bitcast<");
+                    self.write_ty(ty, alloc)?;
+                    self.out.push_str(alloc, ">(");
+                    self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                    push_u32(self.out, alloc, root);
+                    self.out.push(alloc, '[');
+                    push_u32(self.out, alloc, word_idx);
+                    self.out.push_str(alloc, "]);\n");
+                }
             }
             Op::Store => {
                 let (val, ptr, offset) = (o.value(), o.value(), o.offset());
-                let word_idx = (offset.max(0) as u32) / 4;
-                let (is_slot, root) = self.resolve_ptr_root(ptr).unwrap_or((false, ptr.0));
-                push_indent(self.out, alloc, indent);
-                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
-                push_u32(self.out, alloc, root);
-                self.out.push(alloc, '[');
-                push_u32(self.out, alloc, word_idx);
-                self.out.push_str(alloc, "] = bitcast<u32>(v");
-                push_u32(self.out, alloc, val.0);
-                self.out.push_str(alloc, ");\n");
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_store(indent, val, plan, bplan, alloc)?;
+                } else {
+                    let word_idx = (offset.max(0) as u32) / 4;
+                    let (is_slot, root) = self.resolve_ptr_root(ptr).unwrap_or((false, ptr.0));
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                    push_u32(self.out, alloc, root);
+                    self.out.push(alloc, '[');
+                    push_u32(self.out, alloc, word_idx);
+                    self.out.push_str(alloc, "] = bitcast<u32>(v");
+                    push_u32(self.out, alloc, val.0);
+                    self.out.push_str(alloc, ");\n");
+                }
             }
             Op::Extract => {
                 let (vec, lane) = (o.value(), o.imm());
@@ -1056,6 +1187,222 @@ impl<'a, 'v, 'id> WgslCtx<'a, 'v, 'id> {
             }
             other => {
                 return Err(EmitError::UnsupportedOp { inst: id, op: other, target: TARGET });
+            }
+        }
+        Ok(())
+    }
+
+    fn write_wgsl_word_index<A: Allocator>(
+        &mut self,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) {
+        let dyn_offs = bplan.dyn_offsets(plan.dyn_offsets);
+        if dyn_offs.is_empty() {
+            let word_idx = (plan.const_byte_offset.max(0) as u32) / 4;
+            push_u32(self.out, alloc, word_idx);
+            self.out.push(alloc, 'u');
+            return;
+        }
+        self.out.push(alloc, '(');
+        if dyn_offs.len() > 1 || plan.const_byte_offset != 0 {
+            self.out.push(alloc, '(');
+        }
+        for (i, &dv) in dyn_offs.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(alloc, " + ");
+            }
+            if self.view.ty(dv).elem() == Scalar::I64 {
+                self.out.push(alloc, 'v');
+                push_u32(self.out, alloc, dv.0);
+            } else {
+                self.out.push_str(alloc, "bitcast<u32>(v");
+                push_u32(self.out, alloc, dv.0);
+                self.out.push(alloc, ')');
+            }
+        }
+        if plan.const_byte_offset > 0 {
+            self.out.push_str(alloc, " + ");
+            push_u64(self.out, alloc, plan.const_byte_offset as u64);
+            self.out.push(alloc, 'u');
+        } else if plan.const_byte_offset < 0 {
+            self.out.push_str(alloc, " - ");
+            push_u64(self.out, alloc, plan.const_byte_offset.unsigned_abs());
+            self.out.push(alloc, 'u');
+        }
+        if dyn_offs.len() > 1 || plan.const_byte_offset != 0 {
+            self.out.push(alloc, ')');
+        }
+        self.out.push_str(alloc, " >> 2u)");
+    }
+
+    fn wgsl_static_max_word(root: PtrRoot, len_bytes: Option<u32>) -> Option<u32> {
+        match root {
+            PtrRoot::Slot { size_bytes, .. } => Some(size_bytes.div_ceil(4).max(1) - 1),
+            PtrRoot::Param { space: AddrSpace::Constant | AddrSpace::Param, .. } => Some(15),
+            PtrRoot::Param { space: AddrSpace::Shared, .. } => Some(255),
+            PtrRoot::Param { .. } => len_bytes.map(|b| (b / 4).max(1) - 1),
+        }
+    }
+
+    fn emit_safe_load<A: Allocator>(
+        &mut self,
+        indent: u32,
+        id: u32,
+        ty: Ty,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let (is_slot, root_id) = match plan.root {
+            PtrRoot::Slot { slot, .. } => (true, slot),
+            PtrRoot::Param { inst, .. } => (false, inst),
+        };
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                // 0% clamping overhead: statically proven in-bounds!
+                self.emit_lhs(indent, id, alloc);
+                self.out.push_str(alloc, "bitcast<");
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, ">(");
+                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                push_u32(self.out, alloc, root_id);
+                self.out.push(alloc, '[');
+                self.write_wgsl_word_index(plan, bplan, alloc);
+                self.out.push_str(alloc, "]);\n");
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_word = Self::wgsl_static_max_word(plan.root, Some(len_bytes)).unwrap_or(0);
+                self.emit_lhs(indent, id, alloc);
+                self.out.push_str(alloc, "bitcast<");
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, ">(");
+                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                push_u32(self.out, alloc, root_id);
+                self.out.push_str(alloc, "[min(");
+                self.write_wgsl_word_index(plan, bplan, alloc);
+                self.out.push_str(alloc, ", ");
+                push_u32(self.out, alloc, max_word);
+                self.out.push_str(alloc, "u)]);\n");
+            }
+            BoundsAction::ClampDynamic => {
+                if let Some(max_word) = Self::wgsl_static_max_word(plan.root, None) {
+                    // Fixed-length WGSL uniform / workgroup array: branchless static clamp!
+                    self.emit_lhs(indent, id, alloc);
+                    self.out.push_str(alloc, "bitcast<");
+                    self.write_ty(ty, alloc)?;
+                    self.out.push_str(alloc, ">(");
+                    self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, "[min(");
+                    self.write_wgsl_word_index(plan, bplan, alloc);
+                    self.out.push_str(alloc, ", ");
+                    push_u32(self.out, alloc, max_word);
+                    self.out.push_str(alloc, "u)]);\n");
+                } else {
+                    // Runtime-sized storage buffer: `arrayLength(&v{root})` + empty-buffer safe guard!
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, "{\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "let _bz_len = arrayLength(&v");
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, ");\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "if (_bz_len > 0u) {\n");
+                    self.emit_lhs(indent + 2, id, alloc);
+                    self.out.push_str(alloc, "bitcast<");
+                    self.write_ty(ty, alloc)?;
+                    self.out.push_str(alloc, ">(v");
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, "[min(");
+                    self.write_wgsl_word_index(plan, bplan, alloc);
+                    self.out.push_str(alloc, ", max(_bz_len, 1u) - 1u)]);\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "} else {\n");
+                    self.emit_lhs(indent + 2, id, alloc);
+                    self.write_zero_init(ty, alloc)?;
+                    self.out.push_str(alloc, ";\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, "}\n");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_safe_store<A: Allocator>(
+        &mut self,
+        indent: u32,
+        val: blaze_lir::Value,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let (is_slot, root_id) = match plan.root {
+            PtrRoot::Slot { slot, .. } => (true, slot),
+            PtrRoot::Param { inst, .. } => (false, inst),
+        };
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                push_indent(self.out, alloc, indent);
+                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                push_u32(self.out, alloc, root_id);
+                self.out.push(alloc, '[');
+                self.write_wgsl_word_index(plan, bplan, alloc);
+                self.out.push_str(alloc, "] = bitcast<u32>(v");
+                push_u32(self.out, alloc, val.0);
+                self.out.push_str(alloc, ");\n");
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_word = Self::wgsl_static_max_word(plan.root, Some(len_bytes)).unwrap_or(0);
+                push_indent(self.out, alloc, indent);
+                self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                push_u32(self.out, alloc, root_id);
+                self.out.push_str(alloc, "[min(");
+                self.write_wgsl_word_index(plan, bplan, alloc);
+                self.out.push_str(alloc, ", ");
+                push_u32(self.out, alloc, max_word);
+                self.out.push_str(alloc, "u)] = bitcast<u32>(v");
+                push_u32(self.out, alloc, val.0);
+                self.out.push_str(alloc, ");\n");
+            }
+            BoundsAction::ClampDynamic => {
+                if let Some(max_word) = Self::wgsl_static_max_word(plan.root, None) {
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, if is_slot { "ss" } else { "v" });
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, "[min(");
+                    self.write_wgsl_word_index(plan, bplan, alloc);
+                    self.out.push_str(alloc, ", ");
+                    push_u32(self.out, alloc, max_word);
+                    self.out.push_str(alloc, "u)] = bitcast<u32>(v");
+                    push_u32(self.out, alloc, val.0);
+                    self.out.push_str(alloc, ");\n");
+                } else {
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, "{\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "let _bz_len = arrayLength(&v");
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, ");\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "if (_bz_len > 0u) {\n");
+                    push_indent(self.out, alloc, indent + 2);
+                    self.out.push(alloc, 'v');
+                    push_u32(self.out, alloc, root_id);
+                    self.out.push_str(alloc, "[min(");
+                    self.write_wgsl_word_index(plan, bplan, alloc);
+                    self.out.push_str(alloc, ", max(_bz_len, 1u) - 1u)] = bitcast<u32>(v");
+                    push_u32(self.out, alloc, val.0);
+                    self.out.push_str(alloc, ");\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, "}\n");
+                }
             }
         }
         Ok(())
