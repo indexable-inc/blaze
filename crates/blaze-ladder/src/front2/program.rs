@@ -397,9 +397,10 @@ struct Made<'n> {
 /// each looked up once in [`Front2Program::make`], a refusal stopping the program by the item's
 /// name there, so those answers never meet a lookup that fails. `Clone`: its `clone`, the
 /// builtin clone's (blaze-ladder clone_shim.rs).
-const SEAM_LANGS: [LangItem; 12] = [
+const SEAM_LANGS: [LangItem; 13] = [
     LangItem::Drop,
     LangItem::DropWith,
+    LangItem::Provide,
     LangItem::Deref,
     LangItem::DerefMut,
     LangItem::Fn,
@@ -2287,7 +2288,7 @@ impl FrontEnd for Front2Program<'_> {
         if let Some(c) = self.store.ctors.get(&key) {
             let header = tc::FnPtrHeader::RUST;
             let (inputs, output, types) = (&c.inputs[..], c.output, self.tys.view());
-            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], param_views: &[], inputs, output, types, using_params: &[], explicit_empty_using: false, return_region: None, param_regions: &[] };
+            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], param_views: &[], inputs, output, types, using_params: &[], explicit_empty_using: false, return_region: None, return_regions: &[], param_regions: &[] };
         }
         let f = &self.store.fns[&key];
         FnSig {
@@ -2304,7 +2305,8 @@ impl FrontEnd for Front2Program<'_> {
             types: self.tys.view(),
             using_params: &f.using_params,
             explicit_empty_using: f.explicit_empty_using,
-            return_region: f.return_region,
+            return_region: f.return_regions.first().copied(),
+            return_regions: &f.return_regions,
             param_regions: &f.param_regions,
         }
     }
@@ -2380,6 +2382,24 @@ impl FrontEnd for Front2Program<'_> {
 
     fn adt_is_linear(&self, adt: ItemKey) -> bool {
         self.store.adts.get(&adt).is_some_and(|r| r.linear.linear())
+    }
+
+    fn adt_is_bump_alloc(
+        &self,
+        i: usize,
+        adt: ItemKey,
+        alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        if self.store.adts.get(&adt).is_some_and(|r| r.linear.bump_alloc()) {
+            return Ok(true);
+        }
+        if let Some(bump_tr) = self.lang_named("blaze_bump_alloc") {
+            let keys = self.in_world(i, |w| tc::drop_with_impls(w, bump_tr, tc::Shape::Adt(adt), alloc))??;
+            if !keys.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn drop_with_types(&self) -> PTys<'_> {

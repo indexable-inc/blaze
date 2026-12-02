@@ -34,7 +34,8 @@ mod tests;
 pub use elaborate::{ElabError, Plant, elaborate, elaborate_planted};
 pub use facts::{
     DropFacts, DropState, DropWithCallee, DropWithContextPass, DropWithCtxTy, DropWithPlan, Field,
-    InitsDropFacts, MoveInitState, NeedsDrop, Part, PartState, VariantDrop,
+    InitsDropFacts, MoveInitState, NeedsDrop, Part, PartState, StructuralArm, StructuralDropNode,
+    StructuralDropTree, StructuralField, StructuralProj, VariantDrop,
 };
 
 fn no_drop_with(_: blaze_body::Stmt) -> DropWithPlan {
@@ -62,6 +63,7 @@ where
         needs_drop,
         project_ty,
         drop_with: no_drop_with as fn(blaze_body::Stmt) -> DropWithPlan,
+        structural: StructuralDropTree::default(),
     };
     elaborate(body, &facts, alloc)
 }
@@ -76,6 +78,7 @@ pub fn elaborate_with_inits_drop_with<A: core::alloc::Allocator + Copy, N, P, D>
     needs_drop: N,
     project_ty: P,
     drop_with: D,
+    structural: StructuralDropTree<'_>,
     alloc: A,
 ) -> Result<blaze_body::Body<A>, ElabError>
 where
@@ -83,6 +86,14 @@ where
     P: Fn(blaze_body::body::PTy, blaze_body::Proj) -> Option<blaze_body::body::PTy>,
     D: Fn(blaze_body::Stmt) -> DropWithPlan,
 {
-    let facts = InitsDropFacts { states, bool_ty, tys: Some(tys), needs_drop, project_ty, drop_with };
+    let facts = InitsDropFacts {
+        states,
+        bool_ty,
+        tys: Some(tys),
+        needs_drop,
+        project_ty,
+        drop_with,
+        structural,
+    };
     elaborate(body, &facts, alloc)
 }

@@ -6768,10 +6768,8 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             tys,
             |ty| classify_needs_drop_iter(&*program, i, verified, tys, ty, fn_alloc),
             |ty, proj_step| project_body_ty(verified, tys, ty, proj_step),
-            |stmt| match dw_plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0) {
-                Ok(idx) => dw_plans[idx].1,
-                Err(_) => blaze_body_drops::DropWithPlan::Normal,
-            },
+            |stmt| dw_plans.plan_for(stmt),
+            dw_plans.tree(),
             fn_alloc,
         )
         .ok()?;

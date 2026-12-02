@@ -20,6 +20,8 @@
 //!   changed functions trigger forward postings lookup (`Postings`), and undone edits hit
 //!   previously filed `BZTR` passes via `Effect::Look`.
 
+use core::fmt::Write as _;
+
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
 use blaze_code::datum::DatumView;
@@ -1396,24 +1398,101 @@ impl ReadSource for FsEnvReadSource<'_> {
     }
 }
 
+/// Exact cause behind a static purity rejection from [`check_record_purity_detail`] or
+/// [`check_datum_purity_detail`]. Zero-allocation in the pure fast path; formatted once per
+/// impure function or datum so `not kept` lines always name the exact offending symbol or instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PurityDetail<'a> {
+    Symbol(&'a str),
+    WeakOutside(&'a str),
+    UnnamedOutside,
+    Svc,
+    Mrs(u32),
+    Malformed,
+}
+
+/// Formats a [`PurityDetail`] into an owned display string for `not kept` diagnostics.
+pub(crate) fn format_purity_detail(detail: PurityDetail<'_>, alloc: Alloc<'static>) -> AString<'static> {
+    let mut out = String::new_in(alloc);
+    match detail {
+        PurityDetail::Symbol(name) => out.push_str(name),
+        PurityDetail::WeakOutside(name) => {
+            let _ = write!(out, "weak extern `{name}`");
+        }
+        PurityDetail::UnnamedOutside => out.push_str("unnamed foreign symbol"),
+        PurityDetail::Svc => out.push_str("aarch64 svc"),
+        PurityDetail::Mrs(sysreg) => {
+            let _ = write!(out, "aarch64 mrs(0x{sysreg:08x})");
+        }
+        PurityDetail::Malformed => out.push_str("malformed record"),
+    }
+    out
+}
+
+/// Narrow static purity grant for specific pinned-toolchain `std` items whose C targets are
+/// provably deterministic/isolated in `blaze test` ONLY at those exact `std` items (rule 21).
+///
+/// Never granted to user crates or arbitrary `std` items:
+/// - [`StdPurityGrant::StdEnvEnviron`] (`std::sys::env::unix::environ` in the pinned toolchain):
+///   permits `_NSGetEnviron` (macOS) / `environ` (Linux). Its private `std` callers without other
+///   taints are `std::sys::provider::given` (`__BLAZE_PROVIDER`, seeded from the test key) and
+///   `std::sys::provider::caps` (`__BLAZE_GRANTS`, covered by `TestId`). `std::env::vars()` calls
+///   `walked()` (`WeakOutside("__blaze_environ_walked") -> Untraced`), `std::env::var()` calls
+///   `getenv` (`Foreign`), and process spawns call `posix_spawn`/`fork` (`Foreign`).
+/// - [`StdPurityGrant::StdFdWrite`] (`std::sys::fd::unix::FileDesc::{write, write_vectored}` in
+///   the pinned toolchain): permits `write` / `writev`. Opening any file, socket, or pipe already
+///   enters `open`/`openat`/`socket`/`pipe` (`Foreign`/`Network`), so a pure test reaches
+///   `FileDesc::write` only via `Stdout`/`Stderr` (`println!`/`eprintln!`/`dbg!`), writing solely
+///   to its own captured test pipes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StdPurityGrant {
+    None,
+    StdEnvEnviron,
+    StdFdWrite,
+}
+
+impl StdPurityGrant {
+    fn permits(self, symbol: &str) -> bool {
+        match self {
+            StdPurityGrant::None => false,
+            StdPurityGrant::StdEnvEnviron => matches!(symbol, "_NSGetEnviron" | "environ"),
+            StdPurityGrant::StdFdWrite => matches!(symbol, "write" | "writev"),
+        }
+    }
+}
+
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
 /// (no wall clock, filesystem, environment, randomness, network, threads, process spawn, or
-/// unknown foreign calls). Any impure or unknown target returns the specific [`NotKept`] reason.
-pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
+/// unknown foreign calls), honoring an optional pinned-toolchain [`StdPurityGrant`]. Any impure or
+/// unknown target returns the specific [`NotKept`] reason together with its exact [`PurityDetail`].
+pub(crate) fn check_record_purity_with_grant<'a>(
+    bytes: &'a [u8],
+    grant: StdPurityGrant,
+) -> Result<(), (NotKept, PurityDetail<'a>)> {
     let Ok(view) = CodeView::read(bytes) else {
-        return Err(NotKept::Untraced);
+        return Err((NotKept::Untraced, PurityDetail::Malformed));
     };
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
             // Weak extern symbol presence depends on the host libc/runtime version, so a test can
             // branch on whether the weak address is null even for allowlisted names.
-            Space::WeakOutside => return Err(NotKept::Untraced),
+            Space::WeakOutside => {
+                let detail = match view.name(target.symbol) {
+                    Some(name) => PurityDetail::WeakOutside(name),
+                    None => PurityDetail::UnnamedOutside,
+                };
+                return Err((NotKept::Untraced, detail));
+            }
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
-                    return Err(NotKept::Foreign);
+                    return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
                 };
-                classify_outside_symbol(name)?;
+                if !grant.permits(name)
+                    && let Err(why) = classify_outside_symbol(name)
+                {
+                    return Err((why, PurityDetail::Symbol(name)));
+                }
             }
             _ => {}
         }
@@ -1427,7 +1506,7 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
             let inst = u32::from_le_bytes(chunk);
             // `svc #imm`: bits [31:21] == 0b11010100000, bits [4:0] == 0b00001
             if (inst & 0xFFE0_001F) == 0xD400_0001 {
-                return Err(NotKept::Foreign);
+                return Err((NotKept::Foreign, PurityDetail::Svc));
             }
             // `mrs Xt, sysreg`: bits [31:20] == 0xD53
             if (inst & 0xFFF0_0000) == 0xD530_0000 {
@@ -1437,9 +1516,9 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
                     0xD53B_D040 | 0xD53B_D060 | 0xD53B_4200 | 0xD53B_4400 | 0xD53B_4420 => {}
                     // Architectural timers (`cntfrq_el0`, `cntpct_el0`, `cntvct_el0`, `cntpctss_el0`, `cntvctss_el0`).
                     0xD53B_E000 | 0xD53B_E020 | 0xD53B_E040 | 0xD53B_E0A0 | 0xD53B_E0C0 => {
-                        return Err(NotKept::Clock);
+                        return Err((NotKept::Clock, PurityDetail::Mrs(sysreg)));
                     }
-                    _ => return Err(NotKept::Foreign),
+                    _ => return Err((NotKept::Foreign, PurityDetail::Mrs(sysreg))),
                 }
             }
         }
@@ -1447,28 +1526,56 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
     Ok(())
 }
 
+/// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
+/// without any pinned-toolchain `std` grant.
+pub(crate) fn check_record_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotKept, PurityDetail<'a>)> {
+    check_record_purity_with_grant(bytes, StdPurityGrant::None)
+}
+
+/// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure.
+#[cfg(test)]
+pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
+    check_record_purity_detail(bytes).map_err(|(why, _)| why)
+}
+
 /// Checks whether a static, thread-local, or vtable [`DatumView`] references only provably pure
-/// external C symbols (no function pointers to foreign C code or addresses of foreign C globals).
-pub(crate) fn check_datum_purity(bytes: &[u8]) -> Result<(), NotKept> {
+/// external C symbols (no function pointers to foreign C code or addresses of foreign C globals),
+/// returning the exact [`PurityDetail`] on rejection.
+pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotKept, PurityDetail<'a>)> {
     let Ok(view) = DatumView::read(bytes) else {
-        return Err(NotKept::Untraced);
+        return Err((NotKept::Untraced, PurityDetail::Malformed));
     };
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
             // Weak extern symbol presence depends on the host libc/runtime version, so a test can
             // branch on whether the weak address is null even for allowlisted names.
-            Space::WeakOutside => return Err(NotKept::Untraced),
+            Space::WeakOutside => {
+                let detail = match view.name(target.symbol) {
+                    Some(name) => PurityDetail::WeakOutside(name),
+                    None => PurityDetail::UnnamedOutside,
+                };
+                return Err((NotKept::Untraced, detail));
+            }
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
-                    return Err(NotKept::Foreign);
+                    return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
                 };
-                classify_outside_symbol(name)?;
+                if let Err(why) = classify_outside_symbol(name) {
+                    return Err((why, PurityDetail::Symbol(name)));
+                }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Checks whether a static, thread-local, or vtable [`DatumView`] references only provably pure
+/// external C symbols.
+#[cfg(test)]
+pub(crate) fn check_datum_purity(bytes: &[u8]) -> Result<(), NotKept> {
+    check_datum_purity_detail(bytes).map_err(|(why, _)| why)
 }
 
 pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
@@ -3716,6 +3823,123 @@ mod tests {
             assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
             // `svc #0x80` -> Foreign
             assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        }
+    }
+
+    #[test]
+    fn check_record_purity_with_grant_allows_only_audited_std_symbols_and_names_foreign_offender() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ret = [0xc0, 0x03, 0x5f, 0xd6];
+        let build_record = |outside: &str| {
+            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            rec.code.extend_from_slice(&ret);
+            let _ = rec.outside(outside);
+            let sealed = rec.seal().expect("seal CodeRecord");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            out
+        };
+        let build_weak_record = |outside: &str| {
+            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            rec.code.extend_from_slice(&ret);
+            let _ = rec.weak_outside(outside);
+            let sealed = rec.seal().expect("seal weak CodeRecord");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            out
+        };
+
+        // 1. Pure memory/allocator/sync primitives are ALWAYS allowed without any grant.
+        for sym in [
+            "malloc",
+            "free",
+            "realloc",
+            "calloc",
+            "posix_memalign",
+            "memcpy",
+            "memmove",
+            "memset",
+            "memcmp",
+            "memchr",
+            "bcmp",
+            "strlen",
+            "os_unfair_lock_lock",
+            "pthread_key_create",
+        ] {
+            let rec = build_record(sym);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                Ok(()),
+                "pure runtime primitive `{sym}` must stay cacheable"
+            );
+        }
+
+        // 2. Without a pinned-toolchain std grant, `_NSGetEnviron`, `environ`, `write`, `writev`,
+        //    and all arbitrary C FFI calls (`pcre2_compile_8`, `open`, `getenv`, `CCRandomGenerateBytes`)
+        //    MUST be refused AND name the exact offending foreign symbol.
+        for sym in [
+            "_NSGetEnviron",
+            "environ",
+            "write",
+            "writev",
+            "CCRandomGenerateBytes",
+            "getrandom",
+            "getenv",
+            "open",
+            "openat",
+            "pcre2_compile_8",
+        ] {
+            let rec = build_record(sym);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::None),
+                Err((NotKept::Foreign, PurityDetail::Symbol(sym))),
+                "user/ungranted call to `{sym}` must be refused by exact symbol name"
+            );
+        }
+        assert_eq!(
+            check_record_purity_detail(&build_record("clock_gettime")),
+            Err((NotKept::Clock, PurityDetail::Symbol("clock_gettime"))),
+        );
+        assert_eq!(
+            check_record_purity_detail(&build_record("socket")),
+            Err((NotKept::Network, PurityDetail::Symbol("socket"))),
+        );
+        assert_eq!(
+            check_record_purity_detail(&build_record("pthread_create")),
+            Err((NotKept::Threads, PurityDetail::Symbol("pthread_create"))),
+        );
+        let weak_rec = build_weak_record("getrandom");
+        assert_eq!(
+            check_record_purity_detail(&weak_rec),
+            Err((NotKept::Untraced, PurityDetail::WeakOutside("getrandom"))),
+        );
+        assert_eq!(
+            format_purity_detail(PurityDetail::WeakOutside("getrandom"), alloc).as_str(),
+            "weak extern `getrandom`"
+        );
+
+        // 3. `StdPurityGrant::StdEnvEnviron` permits ONLY `_NSGetEnviron`/`environ`, never `getenv`/`open`/`pcre2_compile_8`/`write`.
+        assert_eq!(check_record_purity_with_grant(&build_record("_NSGetEnviron"), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(&build_record("environ"), StdPurityGrant::StdEnvEnviron), Ok(()));
+        for refused in ["getenv", "CCRandomGenerateBytes", "write", "open", "pcre2_compile_8"] {
+            let rec = build_record(refused);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdEnvEnviron),
+                Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
+                "StdEnvEnviron must never permit `{refused}`"
+            );
+        }
+
+        // 4. `StdPurityGrant::StdFdWrite` permits ONLY `write`/`writev`, never `open`/`read`/`_NSGetEnviron`/`pcre2_compile_8`.
+        assert_eq!(check_record_purity_with_grant(&build_record("write"), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(&build_record("writev"), StdPurityGrant::StdFdWrite), Ok(()));
+        for refused in ["open", "openat", "read", "_NSGetEnviron", "pcre2_compile_8"] {
+            let rec = build_record(refused);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdFdWrite),
+                Err((NotKept::Foreign, PurityDetail::Symbol(refused))),
+                "StdFdWrite must never permit `{refused}`"
+            );
         }
     }
 

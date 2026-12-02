@@ -701,7 +701,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 types: self.types(),
                 using_params: &f.using_params,
                 explicit_empty_using: f.explicit_empty_using,
-                return_region: f.return_region,
+                return_region: f.return_regions.first().copied(),
+                return_regions: &f.return_regions,
                 param_regions: &f.param_regions,
             }));
         }
@@ -721,6 +722,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 using_params: &[],
                 explicit_empty_using: false,
                 return_region: None,
+                return_regions: &[],
                 param_regions: &[],
             }));
         }

@@ -114,7 +114,7 @@ pub(crate) struct TestEnded<'e> {
     pub output: Captured<'e>,
 }
 
-/// What a failure's report says beyond the exit.
+/// What a failure's report says beyond the exit (plus any not-kept detail for impure passes).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Detail<'e> {
     /// A panic's item-relative place (rule 71).
@@ -125,10 +125,12 @@ pub(crate) struct Detail<'e> {
     pub refusal: Option<(Refusal, &'e str)>,
     /// With `Exit::NoReport`: how many bytes of a report came before it tore.
     pub torn: u64,
+    /// Optional finer detail when `ran.keep.is_err()` (e.g. offending foreign C symbol name).
+    pub not_kept_detail: Option<&'e str>,
 }
 
 impl Detail<'_> {
-    pub(crate) const NONE: Detail<'static> = Detail { place: None, at: None, refusal: None, torn: 0 };
+    pub(crate) const NONE: Detail<'static> = Detail { place: None, at: None, refusal: None, torn: 0, not_kept_detail: None };
 }
 
 /// What happened. `'r`: records the driver keeps mapped for the whole command; `'e`: this
@@ -468,6 +470,9 @@ pub(crate) struct TestLoop<'a, 'r> {
     /// target and path independently, including when one package name prefixes another.
     inventory_rows: Option<AVec<'a, (TestId, u32)>>,
     entries: AVec<'a, Entry<'r>>,
+    /// Per-entry owned detail strings for `Outcome::Passed { kept: Err(_), .. }` (indexed by
+    /// entry index in `entries`), attached right before calling `report::summary_with`.
+    not_kept_details: AVec<'a, (usize, AString<'a>)>,
     details: AVec<'a, (u32, AVec<'a, u8>)>,
     not_run: AVec<'a, NotRun<'r>>,
     /// The reason borrows the stopped child's instance only while it is printed into this
@@ -496,6 +501,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             current: None,
             inventory_rows: None,
             entries: Vec::new_in(alloc),
+            not_kept_details: Vec::new_in(alloc),
             details: Vec::new_in(alloc),
             not_run: Vec::new_in(alloc),
             not_built: Vec::new_in(alloc),
@@ -823,7 +829,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             }
         }
         match plant {
-            Plant::NotRunAsPass => self.entries.push(Entry { test, path, outcome: Outcome::Passed { ran: plan::Missed::NoRecord, kept: Ok(()) } }),
+            Plant::NotRunAsPass => self.entries.push(Entry { test, path, outcome: Outcome::Passed { ran: plan::Missed::NoRecord, kept: Ok(()) }, not_kept_detail: None }),
             Plant::None | Plant::KeepFailures => match why {
                 RefusalReason::BeforeStart(why) => self.not_run.push(NotRun { test, path, why: why.words() }),
                 RefusalReason::Stopped(cause) => {
@@ -914,10 +920,15 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                         let asks = current.keep_asks(ended);
                         let owner = current.owner(test)?;
                         current.changes.push(Change { suite: owner, test, last: Some(Last::NotKept(why)), micros: ended.ran.micros, asks: Some(asks) });
+                        if let Some(detail) = ended.detail.not_kept_detail
+                            && !detail.is_empty()
+                        {
+                            self.not_kept_details.push((self.entries.len(), String::from_str_in(detail, alloc)));
+                        }
                     }
                     (Outcome::Passed { .. }, _) | (Outcome::Cached(_) | Outcome::Ignored | Outcome::Bench, _) => {}
                 }
-                self.entries.push(Entry { test, path, outcome });
+                self.entries.push(Entry { test, path, outcome, not_kept_detail: None });
             }
         }
         Ok(())
@@ -959,6 +970,44 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         self.open(SuiteId(current.suite.0 + 1), out)
     }
 
+    pub(crate) fn path_of_row(&self, row: u32) -> Option<&'r str> {
+        let current = self.current.as_ref()?;
+        current.asked.get(usize::try_from(row).ok()?).map(|a| a.path)
+    }
+
+    pub(crate) fn entries(&self) -> &[Entry<'r>] {
+        self.entries.as_slice()
+    }
+
+    pub(crate) fn not_run(&self) -> &[NotRun<'r>] {
+        self.not_run.as_slice()
+    }
+
+    pub(crate) fn not_built_len(&self) -> usize {
+        self.not_built.len()
+    }
+
+    pub(crate) fn not_built_at(&self, idx: usize) -> Option<(TestId, &'r str, &str)> {
+        self.not_built.get(idx).map(|row| (row.test, row.path, row.group.as_str()))
+    }
+
+    pub(crate) fn owner_of_test(&self, test: TestId) -> Option<SuiteId> {
+        self.current.as_ref()?.owner(test).ok()
+    }
+
+    /// Builds a slice of [`Entry`] values with any recorded `not_kept_detail` strings attached
+    /// (borrowing from `self.not_kept_details`).
+    fn report_entries<'s>(&'s self) -> AVec<'a, Entry<'s>> {
+        let mut out = Vec::with_capacity_in(self.entries.len(), self.alloc);
+        out.extend_from_slice(self.entries.as_slice());
+        for (idx, detail) in self.not_kept_details.iter() {
+            if let Some(entry) = out.get_mut(*idx) {
+                entry.not_kept_detail = Some(detail.as_str());
+            }
+        }
+        out
+    }
+
     /// Interleave the shared reporter's ordinary results with first-call refusals in
     /// identity order. The ordinary result lines and accounting fields stay verbatim.
     fn ordered_summary(&self, out: &mut AVec<'_, u8>) -> Result<(), LoopError> {
@@ -976,15 +1025,22 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             refused.push(NotRun { test: *test, path, why: if json { why.as_str() } else { "" } });
             order.push((*path, *test, Some(true), why.as_str()));
         }
+        let mut has_not_kept = false;
         for entry in &self.entries {
-            if json || matches!(entry.outcome, Outcome::Failed { .. } | Outcome::Passed { kept: Err(_), .. }) {
+            let is_not_kept = matches!(entry.outcome, Outcome::Passed { kept: Err(_), .. });
+            if is_not_kept {
+                has_not_kept = true;
+            }
+            if json || matches!(entry.outcome, Outcome::Failed { .. }) || (style.verbose && is_not_kept) {
                 order.push((entry.path, entry.test, None, ""));
             }
         }
         let mut rendered = String::new_in(self.alloc);
-        report::summary_with(&mut rendered, style, &self.entries, self.filtered, &self.flaky, &refused, self.alloc)?;
+        let entries = self.report_entries();
+        report::summary_with(&mut rendered, style, &entries, self.filtered, &self.flaky, &refused, self.alloc)?;
         // summary_with emits the refusals first and the ordinary rows second, each sorted
-        // by (path, test), then flaky findings and one closing line. Both iterators borrow
+        // by (path, test), then flaky findings and one closing line (plus an optional collapsed
+        // `note` footer when `!json && !style.verbose && has_not_kept`). Both iterators borrow
         // the same buffer. Consume one line per typed row without inspecting child output.
         let mut refusals = rendered.as_str().split_inclusive('\n');
         let mut ordinary = refusals.clone().skip(refused.len());
@@ -1043,6 +1099,10 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             }
             out.push(b'\n');
         }
+        if !json && !style.verbose && has_not_kept {
+            let note = ordinary.next().ok_or(LoopError::SummaryShape)?;
+            out.extend_from_slice(note.as_bytes());
+        }
         if ordinary.next().is_some() {
             return Err(LoopError::SummaryShape);
         }
@@ -1056,16 +1116,22 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             .map_err(|_| LoopError::UnknownTest { test })
     }
 
-    /// Closes the summary in `text` (whose last line is the counts line): in the text form the
-    /// failed and not-run tests grouped by cause go just above it, so a whole run's verdict sits
-    /// in its last lines (at most 2 + 2 * ([`GROUPS_SHOWN`] + 1) before the counts); when the
-    /// filters matched no test the counts line says FAILED and why.
+    /// Closes the summary in `text` (whose last line is the counts line, optionally followed by
+    /// one collapsed `note  ... not cached (...) · pass --verbose to list` footer line): in the
+    /// text form the failed and not-run tests grouped by cause go just above the counts line, so
+    /// a whole run's verdict sits in its last lines (at most 2 + 2 * ([`GROUPS_SHOWN`] + 1)
+    /// before the counts); when the filters matched no test the counts line says FAILED and why.
     fn close(&self, text: &mut AVec<'a, u8>, matched_none: bool) -> Result<(), LoopError> {
         let style = self.config.style;
         let json = style.format == Format::Json;
-        let body = text.len().checked_sub(1).filter(|&end| text.get(end) == Some(&b'\n')).ok_or(LoopError::SummaryShape)?;
-        let at = text.get(..body).and_then(|head| head.iter().rposition(|&b| b == b'\n')).map_or(0, |at| at + 1);
-        let mut last = text.split_off(at);
+        let mut last = pop_last_line(text)?;
+        let trailing_note = if !json && is_not_kept_note(last.as_slice()) {
+            let note = last;
+            last = pop_last_line(text)?;
+            Some(note)
+        } else {
+            None
+        };
         if !json {
             self.groups(text)?;
         }
@@ -1094,6 +1160,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             close.map_err(|_| LoopError::Report(ReportError::Write))?;
         }
         text.extend_from_slice(last.as_slice());
+        if let Some(note) = trailing_note {
+            text.extend_from_slice(note.as_slice());
+        }
         Ok(())
     }
 
@@ -1132,30 +1201,86 @@ impl<'a, 'r> TestLoop<'a, 'r> {
     }
 
     /// The summary of a request blaze stopped before every test had an outcome (a fault of
-    /// the suite's, test_drive.rs `DriveError::OneStopped`): the outcomes so far, grouped as
-    /// [`TestLoop::close`] groups them, and a line saying the counts are partial. The driver
-    /// prints it before the command's error, so the run's verdict is in its last lines.
+    /// the suite's, test_drive.rs `DriveError::OneStopped` or `Ctrl-C`): NEVER emits green
+    /// `test result: ok.`; prints amber/red `test result: INCOMPLETE (N passed before abort)`
+    /// (plus any failure/not-run groupings and optional collapsed `note` footer) so the run's
+    /// aborted verdict is unmistakable right above the single crisp error line.
     pub(crate) fn stopped_summary(&self) -> Result<AVec<'a, u8>, LoopError> {
         let mut text = Vec::new_in(self.alloc);
         if self.config.list {
             return Ok(text);
         }
+        let style = self.config.style;
         let mut refused = Vec::with_capacity_in(self.not_run.len() + self.not_built.len(), self.alloc);
         refused.extend(self.not_run.iter().copied());
         for row in &self.not_built {
             refused.push(NotRun { test: row.test, path: row.path, why: row.why.as_str() });
         }
-        report::summary_with(&mut Text(&mut text), self.config.style, &self.entries, self.filtered, &self.flaky, &refused, self.alloc)?;
+        let entries = self.report_entries();
+        report::summary_with(&mut Text(&mut text), style, &entries, self.filtered, &self.flaky, &refused, self.alloc)?;
         self.close(&mut text, false)?;
         let had = self.entries.len() + refused.len();
-        let written = match self.config.style.format {
-            Format::Text => fmt::write(
-                &mut Text(&mut text),
-                format_args!("blaze test stopped before every test had an outcome: the counts above are of the {had} that had one (the error below says why)\n"),
-            ),
-            Format::Json => fmt::write(&mut Text(&mut text), format_args!("{{\"event\":\"stopped\",\"had_outcome\":{had}}}\n")),
-        };
-        written.map_err(|_| LoopError::Report(ReportError::Write))?;
+        let mut passed = 0u32;
+        let mut failed = 0u32;
+        for entry in &self.entries {
+            match entry.outcome {
+                Outcome::Passed { .. } | Outcome::Cached(_) => passed = passed.saturating_add(1),
+                Outcome::Failed { .. } => failed = failed.saturating_add(1),
+                Outcome::Ignored | Outcome::Bench => {}
+            }
+        }
+        let not_run = refused.len();
+        match style.format {
+            Format::Text => {
+                let last = pop_last_line(&mut text)?;
+                let trailing_note = if is_not_kept_note(last.as_slice()) {
+                    let _ = pop_last_line(&mut text)?;
+                    Some(last)
+                } else {
+                    None
+                };
+                let label = match (style.colour, failed > 0 || not_run > 0) {
+                    (true, false) => "\x1b[1;33mINCOMPLETE\x1b[0m",
+                    (true, true) => "\x1b[1;31mINCOMPLETE\x1b[0m",
+                    (false, _) => "INCOMPLETE",
+                };
+                let written = match (failed, not_run) {
+                    (0, 0) => fmt::write(
+                        &mut Text(&mut text),
+                        format_args!("test result: {label} ({passed} passed before abort)\n"),
+                    ),
+                    (f, 0) => fmt::write(
+                        &mut Text(&mut text),
+                        format_args!("test result: {label} ({passed} passed, {f} failed before abort)\n"),
+                    ),
+                    (0, nr) => fmt::write(
+                        &mut Text(&mut text),
+                        format_args!("test result: {label} ({passed} passed, {nr} not run before abort)\n"),
+                    ),
+                    (f, nr) => fmt::write(
+                        &mut Text(&mut text),
+                        format_args!("test result: {label} ({passed} passed, {f} failed, {nr} not run before abort)\n"),
+                    ),
+                };
+                written.map_err(|_| LoopError::Report(ReportError::Write))?;
+                if let Some(note) = trailing_note {
+                    text.extend_from_slice(note.as_slice());
+                }
+            }
+            Format::Json => {
+                let mut last = pop_last_line(&mut text)?;
+                let from = b"\"result\":\"ok\"";
+                if let Some(found) = last.windows(from.len()).position(|w| w == from) {
+                    let tail = last.split_off(found + from.len());
+                    last.truncate(found);
+                    last.extend_from_slice(b"\"result\":\"incomplete\"");
+                    last.extend_from_slice(tail.as_slice());
+                }
+                text.extend_from_slice(last.as_slice());
+                fmt::write(&mut Text(&mut text), format_args!("{{\"event\":\"stopped\",\"had_outcome\":{had}}}\n"))
+                    .map_err(|_| LoopError::Report(ReportError::Write))?;
+            }
+        }
         Ok(text)
     }
 
@@ -1171,7 +1296,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             };
             written.map_err(|_| LoopError::Report(ReportError::Write))?;
         } else if self.inventory_rows.is_none() && self.not_built.is_empty() {
-            report::summary_with(&mut Text(&mut text), self.config.style, &self.entries, self.filtered, &self.flaky, &self.not_run, self.alloc)?;
+            let entries = self.report_entries();
+            report::summary_with(&mut Text(&mut text), self.config.style, &entries, self.filtered, &self.flaky, &self.not_run, self.alloc)?;
         } else {
             self.ordered_summary(&mut text)?;
         }
@@ -1206,6 +1332,21 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         out.push(Effect::Done { status });
         Ok(())
     }
+}
+
+/// Pops the final `\n`-terminated line from `text`.
+fn pop_last_line<'a>(text: &mut AVec<'a, u8>) -> Result<AVec<'a, u8>, LoopError> {
+    let body = text.len().checked_sub(1).filter(|&end| text.get(end) == Some(&b'\n')).ok_or(LoopError::SummaryShape)?;
+    let at = text.get(..body).and_then(|head| head.iter().rposition(|&b| b == b'\n')).map_or(0, |at| at + 1);
+    Ok(text.split_off(at))
+}
+
+/// Whether `line` is the collapsed `note  <N> tests not cached (...) · pass --verbose to list`
+/// footer line emitted by `blaze_run::report` when `!style.verbose`.
+fn is_not_kept_note(line: &[u8]) -> bool {
+    let a = b"not cached (";
+    let b = b"--verbose to list";
+    line.windows(a.len()).any(|w| w == a) && line.windows(b.len()).any(|w| w == b)
 }
 
 /// One kind's block of [`TestLoop::groups`]: a header, then one line per cause (count, cause,
@@ -1697,5 +1838,285 @@ mod filtered_cache_tests {
             Ok(())
         })();
         assert_eq!(res, Ok(()));
+    }
+
+    #[test]
+    fn not_kept_entries_collapse_into_single_footer_note_by_default_and_list_individually_with_verbose() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tests = [
+            mk_asked(0x41, "ripgrep::flags::t0"),
+            mk_asked(0x42, "ripgrep::flags::t1"),
+            mk_asked(0x43, "ripgrep::flags::t2"),
+            mk_asked(0x44, "ripgrep::flags::t3"),
+            mk_asked(0x45, "ripgrep::flags::t4"),
+        ];
+        let run_with_style = |style: Style| -> std::string::String {
+            let cfg = LoopConfig { style, ..mk_config() };
+            let mut machine = TestLoop::new(cfg, alloc).expect("TestLoop::new");
+            let mut asked = Vec::new_in(alloc);
+            for t in tests {
+                asked.push(t);
+            }
+            let owners = [SuiteId(0); 5];
+            let heads = [Head::EMPTY];
+            let mut out: AVec<'static, Effect<'static>> = Vec::new_in(alloc);
+            machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+            machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).expect("checked");
+            let mut printed = std::string::String::new();
+            while !out.is_empty() {
+                let mut effects = core::mem::replace(&mut out, Vec::new_in(alloc));
+                for effect in effects.drain(..) {
+                    match effect {
+                        Effect::Run { test, .. } => {
+                            let ended = TestEnded {
+                                test,
+                                ran: Ran { exit: Exit::Returned, keep: Err(blaze_run::plan::NotKept::Foreign), micros: 15 },
+                                detail: Detail::NONE,
+                                asks: &[],
+                                reads: &[],
+                                address: None,
+                                held: AtAddress::EMPTY,
+                                output: Captured::NONE,
+                            };
+                            machine.step(Event::Ended(ended), Nanos(15), &mut out).expect("ended");
+                        }
+                        Effect::Print { text } => {
+                            printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            printed
+        };
+
+        // Default (`verbose: false`): zero individual `not kept` spam lines, one crisp footer note.
+        let collapsed = run_with_style(Style::text(100, false));
+        assert!(!collapsed.contains("not kept ripgrep::"), "default must collapse not kept spam:\n{collapsed}");
+        assert!(
+            collapsed.contains("note  5 tests not cached (entered foreign code) · pass --verbose to list\n"),
+            "missing collapsed footer note:\n{collapsed}"
+        );
+        assert!(collapsed.contains("test result: ok. ran 5: 5 passed, 0 failed;"), "{collapsed}");
+
+        // Verbose (`--verbose` / `-v`): lists every individual `not kept` line, no footer hint.
+        let verbose = run_with_style(Style::text_verbose(100, false));
+        for idx in 0..5 {
+            let line = std::format!("not kept ripgrep::flags::t{idx}: entered foreign code\n");
+            assert!(verbose.contains(&line), "verbose missing {line:?}:\n{verbose}");
+        }
+        assert!(!verbose.contains("pass --verbose to list"), "verbose must not print collapse hint:\n{verbose}");
+    }
+
+    #[test]
+    fn stopped_summary_emits_incomplete_never_green_ok() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let t0 = mk_asked(0x51, "ripgrep::t0");
+        let t1 = mk_asked(0x52, "ripgrep::t1");
+        let t2 = mk_asked(0x53, "ripgrep::t2");
+
+        // Case 1: 2 passed (1 not kept) before abort — colored and plain must BOTH emit INCOMPLETE
+        // and NEVER emit green `test result: ok.`.
+        for (colour, want_line) in [
+            (true, "test result: \x1b[1;33mINCOMPLETE\x1b[0m (2 passed before abort)\n"),
+            (false, "test result: INCOMPLETE (2 passed before abort)\n"),
+        ] {
+            let cfg = LoopConfig { style: Style::text(100, colour), ..mk_config() };
+            let mut machine = TestLoop::new(cfg, alloc).expect("TestLoop::new");
+            let mut asked = Vec::new_in(alloc);
+            asked.push(t0);
+            asked.push(t1);
+            asked.push(t2);
+            let owners = [SuiteId(0); 3];
+            let heads = [Head::EMPTY];
+            let mut out: AVec<'static, Effect<'static>> = Vec::new_in(alloc);
+            machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+            machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).expect("checked");
+            // Complete t0 (kept) and t1 (not kept), leave t2 unfinished -> abort!
+            machine
+                .step(
+                    Event::Ended(TestEnded {
+                        test: t0.test,
+                        ran: Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
+                        detail: Detail::NONE,
+                        asks: &[],
+                        reads: &[],
+                        address: Some(Address([0x11; 32])),
+                        held: AtAddress::EMPTY,
+                        output: Captured::NONE,
+                    }),
+                    Nanos(10),
+                    &mut out,
+                )
+                .expect("t0 ended");
+            machine
+                .step(
+                    Event::Ended(TestEnded {
+                        test: t1.test,
+                        ran: Ran { exit: Exit::Returned, keep: Err(blaze_run::plan::NotKept::Foreign), micros: 12 },
+                        detail: Detail::NONE,
+                        asks: &[],
+                        reads: &[],
+                        address: None,
+                        held: AtAddress::EMPTY,
+                        output: Captured::NONE,
+                    }),
+                    Nanos(22),
+                    &mut out,
+                )
+                .expect("t1 ended");
+
+            let bytes = machine.stopped_summary().expect("stopped_summary");
+            let text = core::str::from_utf8(bytes.as_slice()).expect("utf8");
+            assert!(!text.contains("test result: ok"), "must NEVER print test result: ok on abort:\n{text}");
+            assert!(!text.contains("\x1b[32mok"), "must NEVER print green ok on abort:\n{text}");
+            assert!(text.contains(want_line), "missing expected INCOMPLETE line {want_line:?}:\n{text}");
+            assert!(text.contains("1 test not cached (entered foreign code)"), "collapsed note preserved:\n{text}");
+            if !colour {
+                assert!(!text.contains('\x1b'), "plain mode must emit zero ANSI escapes:\n{text}");
+            }
+        }
+
+        // Case 2: 1 passed + 1 failed before abort -> red INCOMPLETE with both counts.
+        let cfg = LoopConfig { style: Style::text(100, true), ..mk_config() };
+        let mut machine = TestLoop::new(cfg, alloc).expect("TestLoop::new");
+        let mut asked = Vec::new_in(alloc);
+        asked.push(t0);
+        asked.push(t1);
+        asked.push(t2);
+        let owners = [SuiteId(0); 3];
+        let heads = [Head::EMPTY];
+        let mut out: AVec<'static, Effect<'static>> = Vec::new_in(alloc);
+        machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+        machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).expect("checked");
+        machine
+            .step(
+                Event::Ended(TestEnded {
+                    test: t0.test,
+                    ran: Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
+                    detail: Detail::NONE,
+                    asks: &[],
+                    reads: &[],
+                    address: Some(Address([0x11; 32])),
+                    held: AtAddress::EMPTY,
+                    output: Captured::NONE,
+                }),
+                Nanos(10),
+                &mut out,
+            )
+            .expect("t0 ended");
+        machine
+            .step(
+                Event::Ended(TestEnded {
+                    test: t1.test,
+                    ran: Ran { exit: Exit::Panicked { text: "boom" }, keep: Ok(()), micros: 12 },
+                    detail: Detail::NONE,
+                    asks: &[],
+                    reads: &[],
+                    address: Some(Address([0x22; 32])),
+                    held: AtAddress::EMPTY,
+                    output: Captured::NONE,
+                }),
+                Nanos(22),
+                &mut out,
+            )
+            .expect("t1 ended");
+        let bytes = machine.stopped_summary().expect("stopped_summary");
+        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8");
+        assert!(
+            text.contains("test result: \x1b[1;31mINCOMPLETE\x1b[0m (1 passed, 1 failed before abort)\n"),
+            "expected red INCOMPLETE with pass+fail counts:\n{text}"
+        );
+    }
+
+    #[test]
+    fn not_kept_detail_flows_through_test_loop_summary() {
+        let run_case = |style: Style| -> Result<std::string::String, &'static str> {
+            let alloc = blaze_own::testing::heap().alloc();
+            let test_foreign = mk_asked(0x41, "rg::pcre2_test");
+            let test_pure = mk_asked(0x42, "rg::pure_test");
+            let cfg = LoopConfig { style, ..mk_config() };
+            let mut machine = TestLoop::new(cfg, alloc).map_err(|_| "TestLoop::new failed")?;
+            let mut asked = Vec::new_in(alloc);
+            asked.push(test_foreign);
+            asked.push(test_pure);
+            let owners = [SuiteId(0), SuiteId(0)];
+            let mut out: AVec<'static, Effect<'static>> = Vec::new_in(alloc);
+            let p_buf = postings::encode(&[], alloc).map_err(|_| "encode empty postings")?;
+            let empty_postings = Postings::open(p_buf.as_slice()).map_err(|_| "open empty postings")?;
+            machine
+                .begin_inventory(asked, &owners, &[], empty_postings, &[], 0, Nanos(0), &mut out)
+                .map_err(|_| "begin_inventory failed")?;
+            machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).map_err(|_| "Checked failed")?;
+
+            let mut printed = std::string::String::new();
+            let mut done = false;
+            while !out.is_empty() {
+                let mut effects = core::mem::replace(&mut out, Vec::new_in(alloc));
+                for effect in effects.drain(..) {
+                    match effect {
+                        Effect::Run { test, .. } if test == test_foreign.test => {
+                            let ended = TestEnded {
+                                test,
+                                ran: Ran { exit: Exit::Returned, keep: Err(blaze_run::plan::NotKept::Foreign), micros: 15 },
+                                detail: Detail { not_kept_detail: Some("pcre2_compile_8"), ..Detail::NONE },
+                                asks: &[],
+                                reads: &[],
+                                address: None,
+                                held: AtAddress::EMPTY,
+                                output: Captured::NONE,
+                            };
+                            machine.step(Event::Ended(ended), Nanos(15), &mut out).map_err(|_| "Ended foreign failed")?;
+                        }
+                        Effect::Run { test, .. } if test == test_pure.test => {
+                            let asks = [Ask::Fn(FnName([0xe2; 32]))];
+                            let ended = TestEnded {
+                                test,
+                                ran: Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
+                                detail: Detail::NONE,
+                                asks: &asks,
+                                reads: &[],
+                                address: Some(Address([0x42; 32])),
+                                held: AtAddress::EMPTY,
+                                output: Captured::NONE,
+                            };
+                            machine.step(Event::Ended(ended), Nanos(25), &mut out).map_err(|_| "Ended pure failed")?;
+                        }
+                        Effect::Print { text } => {
+                            if let Ok(s) = core::str::from_utf8(text.as_slice()) {
+                                printed.push_str(s);
+                            }
+                        }
+                        Effect::Done { status } => {
+                            assert_eq!(status.passed, 2);
+                            assert_eq!(status.failed, 0);
+                            done = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(done, "loop must complete");
+            Ok(printed)
+        };
+
+        // Default collapsed footer names the exact foreign symbol.
+        let collapsed = run_case(Style::text(100, false)).expect("collapsed run");
+        assert!(
+            collapsed.contains("note  1 test not cached (entered foreign code: pcre2_compile_8) · pass --verbose to list\n"),
+            "collapsed footer must name the exact offending foreign symbol, got:\n{collapsed}"
+        );
+        assert!(!collapsed.contains("not kept rg::"), "collapsed mode must not emit per-test lines:\n{collapsed}");
+
+        // Verbose lists the individual test with the exact offending foreign symbol.
+        let verbose = run_case(Style::text_verbose(100, false)).expect("verbose run");
+        assert!(
+            verbose.contains("not kept rg::pcre2_test: entered foreign code: pcre2_compile_8\n"),
+            "verbose summary must name the exact offending foreign symbol, got:\n{verbose}"
+        );
+        assert!(
+            !verbose.contains("not kept rg::pure_test"),
+            "pure test must stay kept, got:\n{verbose}"
+        );
     }
 }

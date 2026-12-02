@@ -252,20 +252,21 @@ pub(crate) fn command(
         let bg_live = if status_every.is_none() && bg.paths() { Some(bg) } else { None };
         check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, crate::engine_check::StartScope::Bin(select), bg_live, |standing, phases, _rng| {
             let (root, frame) = (standing.checkout, standing.frame);
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, true) {
+                write_start_profile(cx, root, phases, frame)?;
+                watch.see(blaze_screen::Step::Says);
+                return Ok(status);
+            }
             let select = run_package::Select { member: standing.member, ..select };
             let picked = match standing.picked {
                 Some(picked) => picked,
                 None => run_package::pick(cx, root, select, frame)?,
             };
+            crate::check_cancelled()?;
             let picked_target = bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin);
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
             match mode {
                 BuildMode::JitOnCall => {
-                    if standing.errors > 0 {
-                        write_start_profile(cx, root, phases, frame)?;
-                        watch.see(blaze_screen::Step::Says);
-                        return Ok(standing.status);
-                    }
                     let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);

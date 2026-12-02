@@ -1296,6 +1296,7 @@ impl LinearMarks {
     const LINEAR: u8 = 1;
     const MUST_HANDLE: u8 = 1 << 1;
     const HOLDS: u8 = 1 << 2;
+    const BUMP_ALLOC: u8 = 1 << 3;
 
     /// The mark `path` (an attribute's path as written) adds, if any.
     fn attribute(&mut self, path: &str) {
@@ -1307,6 +1308,9 @@ impl LinearMarks {
         }
         if is_blaze_attr(path, "holds") {
             self.0 |= Self::HOLDS;
+        }
+        if is_blaze_attr(path, "bump_alloc") {
+            self.0 |= Self::BUMP_ALLOC;
         }
     }
 
@@ -1327,12 +1331,18 @@ impl LinearMarks {
         self.0 & Self::HOLDS != 0
     }
 
+    /// `#[blaze::bump_alloc]`: bulk-reclaimed bump/arena allocator whose `DropWith` calls on
+    /// `!needs_drop` payloads can be elided to 0 instructions.
+    pub fn bump_alloc(self) -> bool {
+        self.0 & Self::BUMP_ALLOC != 0
+    }
+
     pub(super) fn byte(self) -> u8 {
         self.0
     }
 
     pub(super) fn from_byte(byte: u8) -> Option<Self> {
-        (byte & !(Self::LINEAR | Self::MUST_HANDLE | Self::HOLDS) == 0).then_some(Self(byte))
+        (byte & !(Self::LINEAR | Self::MUST_HANDLE | Self::HOLDS | Self::BUMP_ALLOC) == 0).then_some(Self(byte))
     }
 }
 
@@ -1660,9 +1670,11 @@ pub struct FnHead<'n> {
     pub using_params: blaze_own::Vec<tc::UsingParam, Alloc<'static>>,
     /// True when the signature wrote an explicit empty `using {}` clause.
     pub explicit_empty_using: bool,
-    /// Optional lexical region annotation on the return type (`-> T in r`).
-    pub return_region: Option<Name>,
-    /// Optional lexical region annotations on parameter types (`(param_index, region_name)`).
+    /// Lexical region annotations on the return type (`-> T in r` or `-> (A in r1, B in r2)`),
+    /// in left-to-right source order.
+    pub return_regions: blaze_own::Vec<Name, Alloc<'static>>,
+    /// Lexical region annotations on parameter types (`(param_index, region_name)`), including
+    /// multiple regions per parameter.
     pub param_regions: blaze_own::Vec<(u32, Name), Alloc<'static>>,
     pub has_body: bool,
     /// The names its body's types are read with, as its signature was: the module, every
@@ -4298,7 +4310,7 @@ impl<'n> Store<'n> {
                 output: bool_ty,
                 using_params: blaze_own::Vec::new_in(alloc),
                 explicit_empty_using: false,
-                return_region: None,
+                return_regions: blaze_own::Vec::new_in(alloc),
                 param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
@@ -4474,7 +4486,7 @@ impl<'n> Store<'n> {
                 output: bool_ty,
                 using_params: blaze_own::Vec::new_in(alloc),
                 explicit_empty_using: false,
-                return_region: None,
+                return_regions: blaze_own::Vec::new_in(alloc),
                 param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
@@ -6647,7 +6659,7 @@ impl<'n> Store<'n> {
                             effect_type_params: blaze_own::Vec::new_in(head_alloc),
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
                             header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
-                            using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
+                            using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_regions: blaze_own::Vec::new_in(head_alloc), param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
                         };
                         self.fns.insert(mk, row);
@@ -6915,7 +6927,7 @@ impl<'n> Store<'n> {
                 output,
                 using_params: blaze_own::Vec::new_in(head_alloc),
                 explicit_empty_using: false,
-                return_region: None,
+                return_regions: blaze_own::Vec::new_in(head_alloc),
                 param_regions: blaze_own::Vec::new_in(head_alloc),
                 has_body: true,
                 module,
@@ -7516,7 +7528,7 @@ impl<'n> Store<'n> {
                 effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
                 header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
-                using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
+                using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_regions: blaze_own::Vec::new_in(head_alloc), param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
             };
             self.fns.insert(mk, row);
@@ -7825,7 +7837,7 @@ impl<'n> Store<'n> {
                     output: ty,
                     using_params: blaze_own::Vec::new_in(head_alloc),
                     explicit_empty_using: false,
-                    return_region: None,
+                    return_regions: blaze_own::Vec::new_in(head_alloc),
                     param_regions: blaze_own::Vec::new_in(head_alloc),
                     has_body: true,
                     module: env.module,
@@ -8131,10 +8143,10 @@ impl<'n> Store<'n> {
                 });
             }
             if let Some(tid) = prm.ty {
-                let mut regs = [Name(0); 4];
+                let mut regs = [Name(0); 8];
                 let n = blaze_lower::typeck::collect_type_regions(v, tid, &mut regs)?;
-                if n > 0 {
-                    param_regions.push((input_ix as u32, regs[0]));
+                for &reg in &regs[..n] {
+                    param_regions.push((input_ix as u32, reg));
                 }
             }
             inputs.push(ty);
@@ -8262,14 +8274,12 @@ impl<'n> Store<'n> {
                 intern(&mut self.tys, PNode::Tuple(List::EMPTY))?
             }
         };
-        let return_region = match ret {
-            Some(t) => {
-                let mut regs = [Name(0); 4];
-                let n = blaze_lower::typeck::collect_type_regions(&rv, t, &mut regs)?;
-                (n > 0).then_some(regs[0])
-            }
-            None => None,
-        };
+        let mut return_regions: blaze_own::Vec<Name, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        if let Some(t) = ret {
+            let mut regs = [Name(0); 8];
+            let n = blaze_lower::typeck::collect_type_regions(&rv, t, &mut regs)?;
+            return_regions.extend_from_slice(&regs[..n]);
+        }
         // Filed with the bounds' misses once the predicates are made (below); none is kept for
         // a head refused between here and there.
         self.type_misses.remove(&key);
@@ -8610,7 +8620,7 @@ impl<'n> Store<'n> {
                 output,
                 using_params,
                 explicit_empty_using,
-                return_region,
+                return_regions,
                 param_regions,
                 has_body,
                 module,

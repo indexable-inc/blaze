@@ -416,6 +416,7 @@ crates/blaze-cli/src/native_sysroot.rs	STAGE_NAMES_EXP_MAGIC	none
 crates/blaze-cli/src/native_sysroot.rs	SYSROOT_META_MAGIC	none
 crates/blaze-cli/src/run_ids.rs	SHARD_MAGIC	none
 crates/blaze-cli/src/run_ids.rs	SHARD_VERSION	none
+crates/blaze-cli/src/test_suite_cache.rs	BOOT_FRONTIER_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWL_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWS_MAGIC	none
 crates/blaze-gpu-emit/src/spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic

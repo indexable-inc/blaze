@@ -14,12 +14,48 @@ const NEW: NewFront<'static> = NewFront {
     overflow: blaze_build::OverflowChecks::Off,
 };
 
-const HEAD: &str = r#"#![feature(no_core, lang_items)]
+const HEAD: &str = r#"#![feature(no_core, lang_items, unboxed_closures, rustc_attrs)]
 #![no_core]
 #![no_main]
 
 #[lang = "sized"]
 pub trait Sized {}
+
+#[lang = "unsize"]
+pub trait Unsize<T: ?Sized> {}
+
+#[lang = "coerce_unsized"]
+pub trait CoerceUnsized<T: ?Sized> {}
+
+impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+
+#[lang = "dispatch_from_dyn"]
+pub trait DispatchFromDyn<T> {}
+
+impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> DispatchFromDyn<&'a U> for &'a T {}
+
+#[lang = "tuple_trait"]
+pub trait Tuple {}
+
+#[lang = "fn_once"]
+#[rustc_paren_sugar]
+pub trait FnOnce<Args: Tuple> {
+    #[lang = "fn_once_output"]
+    type Output;
+    extern "rust-call" fn call_once(self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn_mut"]
+#[rustc_paren_sugar]
+pub trait FnMut<Args: Tuple>: FnOnce<Args> {
+    extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn"]
+#[rustc_paren_sugar]
+pub trait Fn<Args: Tuple>: FnMut<Args> {
+    extern "rust-call" fn call(&self, args: Args) -> Self::Output;
+}
 
 #[lang = "copy"]
 pub trait Copy {}
@@ -566,4 +602,311 @@ pub extern "C" fn main() -> i32 {
 "#,
     );
     assert!(esc_call.is_err(), "expected RegionEscape on caller-region value escaping local region, got: {esc_call:?}");
+}
+
+#[test]
+fn g1_receiver_owner_disambiguates_coexisting_regions_and_prevents_inner_hijack_live() {
+    // 1. Two coexisting regions `r1` and `r2` + outer `out` shadowed by inner `tmp`:
+    //    `a.grow()` binds directly to `a`'s owning region (`r1` / `out`) — never `AmbiguousCapability`
+    //    and never hijacked by shorter-lived inner `tmp`!
+    let got = run_main(
+        r#"
+struct GrowBuf {
+    acc: u32,
+}
+
+impl GrowBuf {
+    fn grow(&mut self, delta: u32) using alloc: &HeapCtx {
+        self.acc += delta + alloc.tag;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    // Coexisting regions r1 (tag 10) and r2 (tag 20) — zero AmbiguousCapability!
+    let coexist = {
+        region r1 = HeapCtx::new(10);
+        region r2 = HeapCtx::new(20);
+        let mut a: GrowBuf in r1 = GrowBuf { acc: 0 };
+        let mut b: GrowBuf in r2 = GrowBuf { acc: 0 };
+        a.grow(1); // +1 + 10 = 11
+        b.grow(2); // +2 + 20 = 22
+        a.acc + b.acc // 33
+    };
+
+    // Outer `out` (tag 30) with inner `tmp` (tag 99): `a.grow` MUST use `out`, NOT `tmp`!
+    let nested = {
+        region out = HeapCtx::new(30);
+        let mut a: GrowBuf in out = GrowBuf { acc: 0 };
+        {
+            region tmp = HeapCtx::new(99);
+            a.grow(5); // +5 + 30 = 35 (NOT 104!)
+            let _ = tmp.tag;
+        }
+        a.acc // 35
+    };
+
+    // 33 + 35 = 68
+    (coexist + nested) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(68), "expected G1 receiver-owner disambiguation & UAF prevention => 68: {got:?}");
+
+    // 2. Reject passing explicit shorter-lived `&tmp` to grow longer-lived `a`!
+    let bad_explicit = run_main(
+        r#"
+struct GrowBuf {
+    acc: u32,
+}
+
+impl GrowBuf {
+    fn grow_in(&mut self, alloc: &HeapCtx) {
+        self.acc += alloc.tag;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    region out = HeapCtx::new(1);
+    let mut a: GrowBuf in out = GrowBuf { acc: 0 };
+    {
+        region tmp = HeapCtx::new(2);
+        a.grow_in(&tmp);
+    }
+    a.acc as i32
+}
+"#,
+    );
+    assert!(
+        bad_explicit.is_err(),
+        "expected RegionEscape when passing explicit shorter-lived `&tmp` to grow `a`, got: {bad_explicit:?}"
+    );
+}
+
+#[test]
+fn g2_provide_coercion_arena_and_heap_supply_alloc_handle_live() {
+    let got = run_main(
+        r#"
+#[blaze::provide]
+pub trait Provide<C> {
+    fn provide(&self) -> C;
+}
+
+pub struct AllocHandle {
+    pub kind: u32,
+}
+impl Copy for AllocHandle {}
+
+impl Provide<AllocHandle> for Arena {
+    fn provide(&self) -> AllocHandle {
+        self.record_alloc();
+        AllocHandle { kind: 11 }
+    }
+}
+
+impl Provide<AllocHandle> for HeapCtx {
+    fn provide(&self) -> AllocHandle {
+        AllocHandle { kind: self.tag }
+    }
+}
+
+struct MiniVec {
+    sum: u32,
+}
+
+impl MiniVec {
+    fn push(&mut self, v: u32) using alloc: AllocHandle {
+        self.sum += v + alloc.kind;
+    }
+}
+
+fn via_ref_arena(v: u32) -> u32 using a: &Arena {
+    let mut mv = MiniVec { sum: 0 };
+    mv.push(v); // Provide<&Arena -> Arena::provide(&*a)> => v + 11
+    mv.sum
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let resets = Counter::new();
+    let from_arena = {
+        region tmp = Arena::new(&resets);
+        let mut v: MiniVec in tmp = MiniVec { sum: 0 };
+        v.push(4); // 4 + 11 = 15
+        let r = via_ref_arena(6); // 6 + 11 = 17
+        v.sum + r // 32
+    };
+    let from_heap = {
+        region h = HeapCtx::new(20);
+        let mut v: MiniVec in h = MiniVec { sum: 0 };
+        v.push(5); // 5 + 20 = 25
+        v.sum // 25
+    };
+    // 32 + 25 + resets(1) = 58
+    (from_arena + from_heap + resets.get()) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(58), "expected G2 Provide<AllocHandle> for Arena + Heap + &Arena => 58: {got:?}");
+}
+
+#[test]
+fn g5_trait_using_parity_closures_and_dyn_vtable_live() {
+    // 1. Positive: trait impl with `using`, generic bound call, `&dyn` vtable call, and closure
+    //    capturing outer `using` capability (both direct and via `Provide<AllocHandle>`).
+    let got = run_main(
+        r#"
+#[blaze::provide]
+pub trait Provide<C> {
+    fn provide(&self) -> C;
+}
+
+pub struct AllocHandle {
+    pub kind: u32,
+}
+impl Copy for AllocHandle {}
+
+impl Provide<AllocHandle> for HeapCtx {
+    fn provide(&self) -> AllocHandle {
+        AllocHandle { kind: self.tag }
+    }
+}
+
+trait CloneIn {
+    fn clone_in(&self, base: u32) -> u32 using alloc: AllocHandle;
+}
+
+struct Item {
+    val: u32,
+}
+
+impl CloneIn for Item {
+    fn clone_in(&self, base: u32) -> u32 using alloc: AllocHandle {
+        self.val + base + alloc.kind
+    }
+}
+
+fn call_generic<T: CloneIn>(x: &T, base: u32) -> u32 using alloc: AllocHandle {
+    x.clone_in(base)
+}
+
+fn call_dyn(x: &dyn CloneIn, base: u32) -> u32 using alloc: AllocHandle {
+    x.clone_in(base)
+}
+
+fn add_with_alloc(x: u32) -> u32 using alloc: AllocHandle {
+    x + alloc.kind
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    region h = HeapCtx::new(10);
+    let item = Item { val: 3 };
+    let a = call_generic(&item, 2); // 3 + 2 + 10 = 15
+    let obj: &dyn CloneIn = &item;
+    let b = call_dyn(obj, 4); // 3 + 4 + 10 = 17
+    let f = |x: u32| add_with_alloc(x);
+    let c = f(7) + f(8); // (7 + 10) + (8 + 10) = 35
+    // 15 + 17 + 35 = 67
+    (a + b + c) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(67), "expected G5 trait using + dyn vtable + closure capture => 67: {got:?}");
+
+    // 2. Negative: impl with explicit param instead of `using` MUST be rejected!
+    let bad_impl = run_main(
+        r#"
+trait NeedsUsing {
+    fn work(&self) -> u32 using h: &HeapCtx;
+}
+
+struct Bad;
+impl NeedsUsing for Bad {
+    fn work(&self, h: &HeapCtx) -> u32 {
+        h.tag
+    }
+}
+
+fn call_needs<T: NeedsUsing>(x: &T) -> u32 using h: &HeapCtx {
+    x.work()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    region h = HeapCtx::new(1);
+    call_needs(&Bad) as i32
+}
+"#,
+    );
+    assert!(bad_impl.is_err(), "expected MethodSignatureMismatch for impl missing `using`, got: {bad_impl:?}");
+}
+
+#[test]
+fn multi_region_return_and_param_sig_runs_cleanly() {
+    let got = run_main(
+        r#"
+pub struct AuxCtx {
+    pub tag: u32,
+    pub drops: Counter,
+}
+
+#[blaze::linear]
+pub struct AuxBuf {
+    pub id: u32,
+}
+
+impl<'a> DropWith<&'a AuxCtx> for AuxBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a AuxCtx) {
+        let AuxBuf { id: _ } = self;
+        cx.drops.add(1);
+    }
+}
+
+#[blaze::consumes]
+fn consume_aux(b: AuxBuf) -> u32 {
+    let AuxBuf { id } = b;
+    id
+}
+
+fn make_pair(a: u32, b: u32) -> (ArenaNode in r1, ArenaNode in r2) using r1: &HeapCtx, r2: &HeapCtx {
+    let x: ArenaNode in r1 = ArenaNode { val: a + r1.tag };
+    let y: ArenaNode in r2 = ArenaNode { val: b + r2.tag };
+    (x, y)
+}
+
+fn make_buf_pair(a: u32, b: u32) -> (Buf in r1, AuxBuf in r2) using r1: &HeapCtx, r2: &AuxCtx {
+    let x: Buf in r1 = Buf { id: a + r1.tag };
+    let y: AuxBuf in r2 = AuxBuf { id: b + r2.tag };
+    (x, y)
+}
+
+fn sum_pair(p: (ArenaNode in r1, ArenaNode in r2)) -> u32 using r1: &HeapCtx, r2: &HeapCtx {
+    p.0.val + p.1.val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let s1 = {
+        let h1 = HeapCtx::new(10);
+        let h2 = HeapCtx::new(20);
+        with r1 = &h1, r2 = &h2 {
+            let pair = make_pair(5, 7);
+            sum_pair(pair) // 15 + 27 = 42
+        }
+    };
+    let s2 = {
+        region r1 = HeapCtx::new(10);
+        region r2 = AuxCtx { tag: 20, drops: Counter::new() };
+        let (b1, b2) = make_buf_pair(1, 2);
+        consume_buf(b1) + consume_aux(b2) // 11 + 22 = 33
+    };
+    // 42 + 33 = 75
+    (s1 + s2) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(75), "expected multi-region return & param sig `(Buf in r1, AuxBuf in r2)` => 75: {got:?}");
 }

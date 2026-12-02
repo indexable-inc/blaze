@@ -746,6 +746,7 @@ pub(crate) fn warm_toolchain(
         let mut check_opts = opts();
         check_opts.fresh = fresh;
         let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
+        crate::check_cancelled()?;
         let tc_hex = blaze_toolchain::PINNED.hex();
         out.line(
             cx,
@@ -1049,12 +1050,6 @@ pub(crate) struct Edge<'f> {
     pub(crate) is_remote: bool,
     /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` across Stages 1, 2, and 3.
     pub(crate) unsafe_policy: crate::names::UnsafePolicy,
-    /// The check's stop and status signals (blaze-core run_signals.rs `Asked`), `None` for `why`.
-    /// Owned here, not by `edge`'s frame, so a start drops them once its check has answered:
-    /// the program's run and a suite's pool take the parent's signals themselves (D103), and
-    /// both refuse while this is held (`SignalError::AlreadyHeld`).
-    #[cfg(unix)]
-    pub(crate) signals: Option<bstd::procs::Asked>,
 }
 
 /// Folds [`crate::names::UnsafePolicy`], CLI unsafe-script allowlist flags, and any active
@@ -1338,6 +1333,7 @@ fn edge_at<'l, R>(
         None => bstd::mem::format_in!(frame, "{}", flags.dir.unwrap_or(".")),
     };
     let mut shown = print::Shown::new(caps, view, shown_root.as_str(), frame);
+    shown.command = flags.rerun_command_in(frame);
     shown.each = flags.each;
     shown.verbose = flags.verbose;
     // `check` owns stdout for the request, so a standing answer may transfer its persisted
@@ -1345,29 +1341,29 @@ fn edge_at<'l, R>(
     // `Shown::ready_to_replay` and therefore never publishes a view it did not print.
     shown.output_only = true;
     phases.mark_cx(cx, "open checkout: the environment and the printer", frame);
-    // The check's stop and status signals, caught until it answers (engine_status.rs);
-    // `why` answers from the stored answer at once, and keeps the default ones.
-    #[cfg(unix)]
-    let asked = match why {
-        None => Some(bstd::procs::Asked::hold().map_err(EngineCheckError::Signals)?),
+    // Read stop/status requests from the ONE unified `CommandInterrupt` installed at `main.rs`
+    // entry (Rule 30: no per-command `Asked::hold()` conflicting with `test`/`run`/`build`).
+    // `why` answers from the stored answer at once and leaves signal requests unwatched.
+    let requests = match why {
+        None => bstd::procs::CancelToken::active().requests(),
         Some(_) => None,
     };
-    #[cfg(unix)]
-    let requests = asked.as_ref().map(bstd::procs::Asked::requests);
-    #[cfg(not(unix))]
-    let requests = None;
     let status = crate::engine_status::Asking {
         requests,
         every: flags.status_every.map(|seconds| core::time::Duration::from_secs(u64::from(seconds.get()))),
         plant: crate::engine_status::Plant::None,
     };
+    #[cfg(test)]
+    let edge_toolchain = TEST_TOOLCHAIN.with(|cell| cell.get()).unwrap_or(blaze_toolchain::PINNED);
+    #[cfg(not(test))]
+    let edge_toolchain = blaze_toolchain::PINNED;
     // One request's options; `--fix` asks two requests of the one edge.
     let opts = || Opts {
         status,
         tools,
         producers,
         workers,
-        toolchain: blaze_toolchain::PINNED,
+        toolchain: edge_toolchain,
         heap,
         place,
         fresh: false,
@@ -1387,13 +1383,49 @@ fn edge_at<'l, R>(
         unsafe_script_cli,
         allow_all_unsafe_scripts,
     };
-    // `requests` is `&'static` (the handlers' one board), so the guard moves into the edge.
     let edge = Edge {
         root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
-        #[cfg(unix)]
-        signals: asked,
     };
     then(edge, phases)
+}
+
+/// The one `edge` for `check_command`, `engine_start`, `build`, and `ci_command`!
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TOOLCHAIN: core::cell::Cell<Option<blaze_toolchain::ToolchainId>> = const { core::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `edge(...)` resolving `toolchain` to `id` (fixture shelf) instead of
+/// `blaze_toolchain::PINNED`, for hermetic in-process CLI command tests.
+#[cfg(test)]
+pub(crate) fn with_test_toolchain<R>(id: blaze_toolchain::ToolchainId, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<blaze_toolchain::ToolchainId>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TOOLCHAIN.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_TOOLCHAIN.with(|cell| cell.replace(Some(id)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a downstream start command (`run` / `test` / `build` / `ci`) must skip opening
+/// `CrateScope` records and return the check's failure status directly.
+///
+/// - Any task-level check failure (`failures > 0`, including `error[unsafe-blocked]` or a failed
+///   `MacroModule` / `Script` / `CrateScope` task) leaves required `CrateScope` rows absent from
+///   the answer: ALL start commands (`test`, `run`, `build`, `ci`) stop cleanly with exit code 1
+///   instead of cascading into `RunNamesError::NotAnswered`.
+/// - Body/lint errors with zero task failures (`errors > 0 && failures == 0`) stop `build`
+///   (`stop_on_errors = true`), while `run` and `test` continue to D151's call gate
+///   (`stop_on_errors = false`) so uncalled broken bodies do not block clean runs/tests.
+pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Status, stop_on_errors: bool) -> Option<Status> {
+    if failures > 0 || (stop_on_errors && errors > 0) {
+        Some(if status.0 == Status::OK.0 { Status::FAILED } else { status })
+    } else {
+        None
+    }
 }
 
 /// What a start reads after its check (section R, "THE CONTRACT OF E3"): the answer the check
@@ -1421,6 +1453,10 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) names: &'r dyn Fn(Name) -> Option<blaze_drive::Input>,
     /// How many errors the check printed (the summary line is already out).
     pub(crate) errors: u32,
+    /// How many task/check failures the check printed (e.g. `error[unsafe-blocked]`, failed
+    /// `MacroModule` / `Script` / `CrateScope` tasks). When nonzero, downstream `run` / `test` /
+    /// `build` / `ci` return cleanly without querying missing `CrateScope` rows.
+    pub(crate) failures: u32,
     /// The check's exit status: what `run` and `test` say when nothing starts.
     pub(crate) status: Status,
     /// The edge's handles: where the command runs and with what.
@@ -3271,6 +3307,7 @@ pub(crate) fn open_pinned_standing<R>(
         graph,
         names: &input,
         errors: 0,
+        failures: 0,
         status: Status::OK,
         checkout: &root,
         place,
@@ -4369,9 +4406,6 @@ fn check_and_open<R>(
 ) -> Result<R, CliError> {
     let request = request_frame()?;
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, None, &request, |edge, phases| {
-        #[cfg(unix)]
-        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, signals, .. } = edge;
-        #[cfg(not(unix))]
         let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
         let mut fixes_applied: u32 = 0;
         let mut files_fixed: u32 = 0;
@@ -4500,11 +4534,7 @@ fn check_and_open<R>(
         let toolchain = opts.toolchain;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         let checked = check_live(cx, fs, host, rng, args, net, root, opts, unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
-        // The check has answered: its signals go back before the start, which takes the
-        // parent's own (D103: run_loop.rs `Held::hold`; a suite's pool, test_drive.rs
-        // `Signals`, once for the suite). Held into the start, the first run is refused.
-        #[cfg(unix)]
-        drop(signals);
+        crate::check_cancelled()?;
         let errors = shown.counts.errors;
         // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
         // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never
@@ -4598,6 +4628,7 @@ fn check_and_open<R>(
                     graph,
                     names: &input,
                     errors,
+                    failures: checked.failures,
                     status: checked.status,
                     checkout: root,
                     place,
@@ -4830,6 +4861,9 @@ pub(crate) const REQUEST_FRAME: usize = 64 << 30;
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {
     pub(crate) status: Status,
+    /// Task-level and printed failure count (`shown.counts.failures + tally.failures`), including
+    /// `error[unsafe-blocked]` refusals and failed `MacroModule` / `Script` / `CrateScope` tasks.
+    pub(crate) failures: u32,
     /// The tasks planned.
     pub(crate) tasks: u32,
     /// The tasks the engine entered.
@@ -7896,6 +7930,7 @@ fn checking<'f, 's: 'f>(
         kept.extend(because.iter().copied());
         Ok(blaze_own::Box::new_in(Checked {
             status,
+            failures: shown.counts.failures.saturating_add(tally.failures),
             tasks: u32::try_from(planned.len()).unwrap_or(u32::MAX),
             entered: report.entered,
             phases: ran,
@@ -8341,6 +8376,7 @@ fn print_answer<'m, 'f, 'a>(
     let (ran_stages, not_stages) = crate::check_coverage(names.is_some(), bodies_whole, bodies_whole && tally.borrows == 0, frame);
     let coverage = (!not_stages.is_empty()).then_some(blaze_report::frame::Coverage { ran: &ran_stages, not: &not_stages });
     let silent_clean = shown.quiet_when_clean
+        && shown.counts.failures == 0
         && shown.counts.errors == 0
         && shown.counts.warnings == 0
         && unchecked == 0
@@ -8431,7 +8467,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     (request_mem, heap): (&core::cell::OnceCell<crate::engine_phase_mem::RequestMem>, &'static blaze_own::Heap),
     frame: &'f Frame,
     out: &Out,
-) -> Result<(Status, crate::engine_lines::Tally), CliError> {
+) -> Result<(Status, crate::engine_lines::Tally, u32), CliError> {
     let (chosen, now_places, journal_counts) = journal;
     let facts = pointer.facts;
     // A rendered view is immutable under its semantic lines key and presentation.  A hit
@@ -8473,6 +8509,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     let (ran_stages, not_stages) = crate::check_coverage(facts.printed.names, whole, whole && tally.borrows == 0, frame);
     let coverage = (!not_stages.is_empty()).then_some(blaze_report::frame::Coverage { ran: &ran_stages, not: &not_stages });
     let silent_clean = shown.quiet_when_clean
+        && shown.counts.failures == 0
         && shown.counts.errors == 0
         && shown.counts.warnings == 0
         && tally.unchecked == 0
@@ -8533,7 +8570,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         store.renew(&to_renew, toolchain)?;
     }
     crate::store::Store::after_answer(store, cx, &mut blaze_drive::profile::Profile::default())?;
-    Ok((status, tally))
+    Ok((status, tally, shown.counts.failures.saturating_add(tally.failures)))
 }
 
 /// The certificate's profile and its [`Checked`]: a call of its own, so the result's lists and
@@ -8543,7 +8580,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
 fn certificate_checked(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    (status, tally): (Status, crate::engine_lines::Tally),
+    (status, tally, failures): (Status, crate::engine_lines::Tally, u32),
     sweep_counts: crate::journal_sweep::SweepCounts,
     journal_counts: &crate::journal_checkpoint::Counts,
     cleanup: &crate::store::roots::CleanupLine,
@@ -8565,6 +8602,7 @@ fn certificate_checked(
     // it) and has no lifetime, so its lists are on the process heap; boxed there ([`BoxedChecked`]).
     Ok(blaze_own::Box::new_in(Checked {
         status,
+        failures,
         tasks: 0,
         entered: 0,
         phases: blaze_own::Vec::new_in(heap.alloc()),

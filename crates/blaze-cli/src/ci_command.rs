@@ -996,6 +996,7 @@ pub(crate) fn run(
         ci_args.fix,
         |ci, phases, rng| {
             let frame = ci.frame;
+            crate::check_cancelled()?;
             let (mut items, mut summary) = collect_check_items(cx, ci.checkout, ci.shown, ci.checked, ci_args.allow_incomplete, frame)?;
             summary.fixes_applied = ci.fixes_applied;
             summary.files_fixed = ci.files_fixed;
@@ -1024,9 +1025,10 @@ pub(crate) fn run(
                 }
             }
 
-            // Phase 2: tests (unless --no-test or check failed before UnitGraph).
+            // Phase 2: tests (unless --no-test, check had task failures, or check failed before UnitGraph).
             if !ci_args.no_test
                 && let Some(standing) = ci.standing
+                && crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false).is_none()
             {
                 if github_mode {
                     out.line(cx, "::group::blaze test")?;
@@ -1049,7 +1051,7 @@ pub(crate) fn run(
                 };
                 let silent = blaze_screen::Unwatched;
                 let test_res = crate::engine_start::run_tests_status(
-                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent,
+                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent, false,
                 );
                 // The group is closed after `test_res` is taken apart, so a refused write never
                 // returns with the test result (and the error it may hold) still unhandled.

@@ -24,8 +24,9 @@ use blaze_report::frame::Choice;
 use blaze_report::frame::plain::View;
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
-    Caps, Command, LEAVE_ALT_EMERGENCY, LineBuf, RunStatus, RunStatusOpts, StatusFrame, StatusVerb, Step, Unwatched,
-    Watch, encode_status, write_command_line, write_elapsed_secs, write_status_line,
+    Caps, Command, LEAVE_ALT_EMERGENCY, LineBuf, OSC_PROGRESS_CLEAR, OscProgress, RunStatus, RunStatusOpts,
+    StatusFrame, StatusVerb, Step, Unwatched, Watch, encode_status, supports_osc_progress_with_tmux,
+    write_command_line, write_elapsed_secs, write_osc_progress, write_status_line,
 };
 use bstd::clock::{Clock, Instant};
 use bstd::cx::CxSpawn;
@@ -161,7 +162,10 @@ impl LineOpts {
             },
             ..Config::DEFAULT
         };
-        let terminal = terminal::detect(&config, var, on_terminal, Some(cols));
+        let mut terminal = terminal::detect(&config, var, on_terminal, Some(cols));
+        terminal.progress = live
+            && config.progress == terminal::Auto::Auto
+            && supports_osc_progress_with_tmux(var, on_terminal, config.tmux_passthrough);
         LineOpts {
             live,
             alt_screen,
@@ -346,9 +350,12 @@ struct Shared<'a> {
     frame_buf: FrameBuf,
     /// Whether the alternate screen is allowed by environment (`BLAZE_UI` not `"inline"`/`"plain"`).
     allow_alt_screen: bool,
-    /// Whether `EnterAltScreen` has been written to `err` and not yet balanced by `LeaveAltScreen`
-    /// or [`LEAVE_ALT_EMERGENCY`].
+    /// Whether `EnterAltScreen` or `EnterTestTui` has been written to `err` and not yet balanced
+    /// by `LeaveAltScreen` or [`LEAVE_ALT_EMERGENCY`].
     alt_screen_written: bool,
+    /// Whether an active OSC 9;4 progress bar was emitted and must be cleared (`\x1b]9;4;0\x07`)
+    /// on exit, error, Ctrl-C, or panic unwind.
+    osc_progress_written: bool,
     /// The first failure; nothing more is written after it.
     failed: Option<RunLineError>,
 }
@@ -356,9 +363,9 @@ struct Shared<'a> {
 impl Shared<'_> {
     /// The frame due now, if any, written.
     fn due(&mut self, cx: &Cx) {
-        let Shared { core, err, terminal, frame_buf, alt_screen_written, failed, .. } = self;
+        let Shared { core, err, terminal, frame_buf, alt_screen_written, osc_progress_written, failed, .. } = self;
         if let Some(frame) = core.frame() {
-            put(cx, err, terminal, frame_buf, alt_screen_written, failed, &frame);
+            put(cx, err, terminal, frame_buf, alt_screen_written, osc_progress_written, failed, &frame);
         }
     }
 
@@ -379,22 +386,28 @@ impl Shared<'_> {
 /// (`failed.is_some()`), further draws are skipped; however, [`StatusFrame::LeaveAltScreen`] is
 /// ALWAYS attempted while `*alt_screen_written` is true so the terminal is never left stuck in
 /// the alternate screen.
+#[expect(clippy::too_many_arguments, reason = "internal frame writer keeping lock borrows split")]
 fn put(
     cx: &Cx,
     err: &Out,
     terminal: &Terminal,
     frame_buf: &mut FrameBuf,
     alt_screen_written: &mut bool,
+    osc_progress_written: &mut bool,
     failed: &mut Option<RunLineError>,
     frame: &StatusFrame<'_>,
 ) {
     let is_leave_alt = matches!(frame, StatusFrame::LeaveAltScreen);
+    let is_clear = matches!(frame, StatusFrame::LeaveAltScreen | StatusFrame::Erase | StatusFrame::EraseLines(_));
     if failed.is_some() && !(is_leave_alt && *alt_screen_written) {
         return;
     }
-    if matches!(frame, StatusFrame::EnterAltScreen(_)) {
+    if matches!(frame, StatusFrame::EnterAltScreen(_) | StatusFrame::EnterTestTui(_)) {
         // Mark entered before writing so even a partial write triggers emergency restore on drop.
         *alt_screen_written = true;
+    }
+    if terminal.progress && !is_clear {
+        *osc_progress_written = true;
     }
     frame_buf.clear();
     if encode_status(frame, terminal, frame_buf).is_err() {
@@ -402,6 +415,7 @@ fn put(
             && err.write_all(cx, LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx)).is_ok()
         {
             *alt_screen_written = false;
+            *osc_progress_written = false;
         }
         if failed.is_none() {
             *failed = Some(RunLineError::Encode);
@@ -412,6 +426,9 @@ fn put(
         Ok(()) => {
             if is_leave_alt {
                 *alt_screen_written = false;
+            }
+            if is_clear {
+                *osc_progress_written = false;
             }
         }
         Err(why) => {
@@ -469,19 +486,30 @@ impl Line<'_> {
         self.erased.notify_all();
     }
 
-    /// The line over: erased (or alternate screen left) if on the terminal, the ticker told to
-    /// end, the first failure returned. A second call writes nothing once the terminal is clean.
+    /// The line over: erased (or alternate screen left) if on the terminal, OSC 9;4 cleared,
+    /// the ticker told to end, the first failure returned. A second call writes nothing once the
+    /// terminal is clean.
     fn finish(&self, cx: &Cx) -> Result<(), RunLineError> {
         let mut shared = self.shared.lock();
-        let Shared { core, err, terminal, frame_buf, alt_screen_written, failed, .. } = &mut *shared;
+        let Shared { core, err, terminal, frame_buf, alt_screen_written, osc_progress_written, failed, .. } = &mut *shared;
         if let Some(frame) = core.finish() {
-            put(cx, err, terminal, frame_buf, alt_screen_written, failed, &frame);
+            put(cx, err, terminal, frame_buf, alt_screen_written, osc_progress_written, failed, &frame);
         }
-        // Guarantee the alternate screen is ALWAYS left on normal exit, error `?`, and panic
-        // unwind even if a prior error or failed write left `alt_screen_written` set.
+        // Guarantee the alternate screen and OSC 9;4 progress bar are ALWAYS cleared on normal
+        // exit, error `?`, Ctrl-C, and panic unwind even if a prior error left flags set.
         if *alt_screen_written {
             _ = err.write_all(cx, LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
             *alt_screen_written = false;
+            *osc_progress_written = false;
+        } else if *osc_progress_written {
+            let mut clear_buf = LineBuf::<64>::new();
+            let bytes = if write_osc_progress(&mut clear_buf, OscProgress::Clear, true, terminal.tmux).is_ok() {
+                clear_buf.as_bytes()
+            } else {
+                OSC_PROGRESS_CLEAR
+            };
+            _ = err.write_all(cx, bytes).and_then(|()| err.flush(cx));
+            *osc_progress_written = false;
         }
         self.woken.notify_all();
         self.erased.notify_all();
@@ -852,6 +880,7 @@ impl Watch for PlainBuildSink<'_, '_> {
             | Step::Waits
             | Step::Answers
             | Step::ProgressCap(_)
+            | Step::TestTui(_)
             | Step::Workers(_) => {}
         }
     }
@@ -950,6 +979,7 @@ pub(crate) fn watched_run<R>(
                 frame_buf: FrameBuf::new(FRAME_BYTES),
                 allow_alt_screen,
                 alt_screen_written: false,
+                osc_progress_written: false,
                 failed: None,
             },
         ),
@@ -1426,5 +1456,100 @@ mod tests {
             stderr.contains("blaze build: finished checking in 5.0s\n"),
             "missing finished checking line: {stderr:?}"
         );
+    }
+
+    #[test]
+    fn test_tui_ghostty_osc94_loading_cached_vs_compiling_and_clear_on_unwind() {
+        let io = Io::simulated(SimWorld::new(54, Limits::USUAL));
+        io.script(|host| {
+            host.ttys[1] = Tty::Terminal(Some(Size { cols: 140, rows: 24 }));
+        })
+        .expect("sim host");
+        let cx = io.cx(Duration::from_secs(5), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let ghostty_env = |k: &str| match k {
+            "GHOSTTY_RESOURCES_DIR" => Some(String::from("/Applications/Ghostty.app/Contents/Resources")),
+            "COLORTERM" => Some(String::from("truecolor")),
+            "LANG" => Some(String::from("en_US.UTF-8")),
+            _ => None,
+        };
+        let opts = LineOpts::new(&ghostty_env, &err, Choice::Auto, Command::Test, View::Person, false);
+        assert!(opts.live);
+        assert!(opts.terminal.progress, "Ghostty TTY must enable OSC 9;4 progress");
+
+        // CI / NO_COLOR / non-TTY must strictly disable OSC 9;4 even under Ghostty.
+        let ci_opts = LineOpts::new(
+            &|k| match k {
+                "GHOSTTY_RESOURCES_DIR" => Some(String::from("/r")),
+                "CI" => Some(String::from("true")),
+                _ => None,
+            },
+            &err,
+            Choice::Auto,
+            Command::Test,
+            View::Person,
+            false,
+        );
+        assert!(!ci_opts.live && !ci_opts.terminal.progress);
+        let nocolor_opts = LineOpts::new(
+            &|k| match k {
+                "GHOSTTY_RESOURCES_DIR" => Some(String::from("/r")),
+                "NO_COLOR" => Some(String::from("1")),
+                _ => None,
+            },
+            &err,
+            Choice::Auto,
+            Command::Test,
+            View::Person,
+            false,
+        );
+        assert!(!nocolor_opts.terminal.progress, "NO_COLOR must disable OSC 9;4 progress");
+
+        // Drive Step::TestTui with cached JIT load (`loading cached`), then new compile (`compiling`),
+        // then simulate a panic unwind to verify LeaveAltScreen + OSC 9;4 clear on Drop.
+        let mut snap = blaze_screen::TestTuiSnapshot::EMPTY;
+        snap.target = blaze_screen::FixedStr::new("ripgrep");
+        snap.total_tests = 20;
+        snap.passed = 5;
+        snap.worker_slots = 8;
+        snap.push_suite(blaze_screen::SuiteRow::new("ripgrep/bin/rg", 20));
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watched(&cx, &err, &clock, opts, |watch, _bg| {
+                clock.sleep(&cx, Duration::from_millis(200)).expect("sleep past 150ms grace");
+                watch.see(Step::TestTui(&snap));
+                watch.see(Step::Answered(blaze_screen::Answered::Found));
+                watch.see(Step::Resolving { path: Some("ripgrep::flags::parse") });
+                clock.sleep(&cx, Duration::from_millis(80)).expect("tick");
+                watch.see(Step::TestTui(&snap));
+                let mid = io
+                    .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+                    .expect("sim host");
+                assert!(mid.contains("\x1b[?1049h"), "expected EnterTestTui alt-screen");
+                assert!(mid.contains("\x1b]9;4;1;25\x07"), "expected OSC 9;4 Normal(25): {mid:?}");
+                assert!(mid.contains("loading cached"), "made==0 && found>0 must show loading cached: {mid:?}");
+                assert!(!mid.contains("compiling"), "must NOT show compiling when made==0");
+
+                // Now compile a new symbol -> switches honestly to "compiling".
+                watch.see(Step::Answered(blaze_screen::Answered::Made));
+                clock.sleep(&cx, Duration::from_millis(80)).expect("tick");
+                watch.see(Step::TestTui(&snap));
+                let mid2 = io
+                    .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+                    .expect("sim host");
+                assert!(mid2.contains("compiling"), "made>0 must show compiling: {mid2:?}");
+                panic!("simulated abort during blaze test");
+            })
+        }));
+        assert!(caught.is_err());
+
+        let stderr = io
+            .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+            .expect("sim host");
+        let enter_pos = stderr.rfind("\x1b[?1049h").expect("entered alt-screen");
+        let leave_pos = stderr.rfind("\x1b[?1049l").expect("Over::drop must leave alt-screen");
+        let clear_pos = stderr.rfind("\x1b]9;4;0\x07").expect("Over::drop must emit OSC 9;4 clear");
+        assert!(leave_pos > enter_pos && clear_pos > enter_pos);
     }
 }

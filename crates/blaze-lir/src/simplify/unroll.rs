@@ -102,7 +102,11 @@ struct UnrollPlan<A: Allocator> {
     iv_ty: Ty,
     iv_init: u32,
     bound: u32,
-    /// Loop exit comparison (`IntCond::Ult` for `i < bound`, `IntCond::Ule` for `i <= bound`).
+    /// Loop exit comparison instruction (`Op::Icmp`) and condition (`IntCond::Ult` / `IntCond::Ule`).
+    cond_val: u32,
+    /// `true` iff a `HeaderBody` body instruction or reduction element reads `cond_val`, which is
+    /// provably `true` (`i1 1`) on every unrolled iteration (`iv + u < u_end <= bound`).
+    header_cond_used: bool,
     cmp_cond: IntCond,
     pre_args: Vec<u32, A>,
     reductions: Vec<ScalarReduction, A>,
@@ -366,7 +370,11 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 }
                 Op::Call
                 | Op::CallIndirect
+                | Op::TargetIntrinsic
+                | Op::Asm
                 | Op::Store
+                | Op::MaskedStore
+                | Op::Scatter
                 | Op::Memcpy
                 | Op::Memmove
                 | Op::Memset
@@ -375,6 +383,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 | Op::AtomicRmw
                 | Op::Cmpxchg
                 | Op::Fence
+                | Op::SlotLive
+                | Op::SlotDead
                 | Op::Trap => {
                     body_ok = false;
                     break;
@@ -438,14 +448,18 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                     None
                 };
                 if let Some(elem_val) = elem_opt {
-                    // Ensure accumulator param is ONLY read by its own reduction update!
+                    // Ensure neither the accumulator param nor its update is read by any other
+                    // body instruction (e.g. an `Op::Assume` guard over `acc2`): an `AssocInt`
+                    // split turns `acc` into 4 partial lane accumulators, and `is_red_upd` omits
+                    // `back_v` from `body_insts`, so any in-body reader of `p_inst` or `back_v`
+                    // must stay on the sequential `RedKind::Serial` path (or decline).
                     let mut other_use = false;
                     for inst in body_start..body_end {
                         if inst == bi {
                             continue;
                         }
                         for_each_use(view, inst, |v| {
-                            if v == p_inst {
+                            if v == p_inst || v == back_v {
                                 other_use = true;
                             }
                         });
@@ -507,6 +521,11 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         let exit_blk_id = match shape {
             ScalarLoopShape::SingleBlock { exit, .. } | ScalarLoopShape::HeaderBody { exit, .. } => exit,
         };
+        // In `HeaderBody`, `u_red` always jumps to `orig_header_new`, so `orig_header_new` still
+        // dominates `exit` and header parameters may remain live outside the loop. In `SingleBlock`,
+        // `u_red` branches directly to `orig_exit_new` when `has_tail` is false, bypassing
+        // `orig_header_new`, so no `header` parameter may be read directly outside the loop.
+        let header_dominates_exit = matches!(shape, ScalarLoopShape::HeaderBody { .. });
         for b in 0..blocks {
             let b_u32 = to_u32(b);
             if is_loop_blk(b_u32) {
@@ -517,7 +536,9 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 // on an edge out of a block past the loop escapes as surely as an operand does.
                 for_each_use(view, inst, |v| {
                     let vi = to_idx(v);
-                    if is_loop_blk(at(&inst_block, vi)) && !(vi >= h_params.start && vi < h_params.end) {
+                    if is_loop_blk(at(&inst_block, vi))
+                        && !(header_dominates_exit && vi >= h_params.start && vi < h_params.end)
+                    {
                         if can_promote_exit
                             && b_u32 >= exit_blk_id
                             && let Some(ridx) = reductions.iter().position(|r| r.update_inst == v)
@@ -681,24 +702,66 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             }
         }
 
-        // Collect pure body instructions to replicate 4x (exclude iv_next, cond_val, unit_loads, and reduction updates).
+        // Collect pure body instructions to replicate 4x (exclude iv_next, cond_val, unit_loads,
+        // and reduction updates) and prove by construction that every operand read inside `u_loop`
+        // (including `Op::Assume` guards and `red.elem_val`s) is either loop-invariant (dominates
+        // `preheader` and therefore `u_loop`) or explicitly mapped in `local_maps[u]` before use
+        // (never falling through to `outer_fixups` pointing at the scalar tail block!).
+        let mut avail_in_u_loop = filled(len, false, &alloc);
+        for v in 0..len {
+            if !is_loop_blk(at(&inst_block, v)) {
+                set_at(&mut avail_in_u_loop, v, true);
+            }
+        }
+        set_at(&mut avail_in_u_loop, to_idx(iv_inst), true);
+        for red in &reductions {
+            set_at(&mut avail_in_u_loop, to_idx(red.param_inst), true);
+        }
+        for ul in &unit_loads {
+            set_at(&mut avail_in_u_loop, to_idx(ul.inst), true);
+        }
+        // In `HeaderBody`, `cond_val` (`i < bound` / `i <= bound`) is mathematically `true` on every
+        // unrolled iteration (`iv + u < u_end <= bound`), so `u_loop` maps it to `const i1 1`.
+        // In `SingleBlock`, `cond_val` tests `i_next < bound`, which can be `false` on `u = 3`, so
+        // it stays unavailable in `u_loop` and any body instruction reading it declines unrolling.
+        if matches!(shape, ScalarLoopShape::HeaderBody { .. }) {
+            set_at(&mut avail_in_u_loop, ci, true);
+        }
+        let mut header_cond_used = false;
         let mut body_insts: Vec<u32, A> = Vec::new_in(alloc);
         for inst in body_start..body_end {
             if inst == iv_next_idx || inst == ci || at(&is_red_upd, inst) || at(&is_unit_load_or_addr, inst) {
                 continue;
             }
-            // Also make sure no replicated instruction depends on `iv_next_inst` directly!
-            let mut uses_iv_next = false;
+            let mut all_avail = true;
             for_each_use(view, inst, |v| {
-                if v == iv_next_inst {
-                    uses_iv_next = true;
+                let vi = to_idx(v);
+                if !at(&avail_in_u_loop, vi) {
+                    all_avail = false;
+                } else if vi == ci {
+                    header_cond_used = true;
                 }
             });
-            if uses_iv_next {
+            if !all_avail {
                 body_ok = false;
                 break;
             }
+            set_at(&mut avail_in_u_loop, inst, true);
             body_insts.push(to_u32(inst));
+        }
+        if body_ok {
+            for red in &reductions {
+                if red.kind != RedKind::Serial {
+                    let ei = to_idx(red.elem_val);
+                    if !at(&avail_in_u_loop, ei) {
+                        body_ok = false;
+                        break;
+                    }
+                    if ei == ci {
+                        header_cond_used = true;
+                    }
+                }
+            }
         }
         if !body_ok {
             continue;
@@ -713,6 +776,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             iv_ty,
             iv_init,
             bound,
+            cond_val,
+            header_cond_used,
             cmp_cond,
             pre_args,
             reductions,
@@ -860,6 +925,11 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             } else {
                 push_bin_emit(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv_init_emit, EmitVal::New(u_cnt), &mut outer_fixups)
             };
+            let header_cond_true = if plan.header_cond_used {
+                push_iconst(&mut func, Ty::I1, 1)
+            } else {
+                NONE
+            };
 
             let mut needs_iv_u = plan.reductions.iter().any(|r| r.kind != RedKind::Serial && r.elem_val == plan.iv_inst);
             if !needs_iv_u {
@@ -989,6 +1059,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             for lm in &mut local_maps {
                 for (dst, &src) in lm.iter_mut().zip(val_map.iter()) {
                     *dst = src;
+                }
+                if plan.header_cond_used {
+                    set_at(lm, to_idx(plan.cond_val), header_cond_true);
                 }
             }
 
@@ -1154,11 +1227,16 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                                 let mut cur = at(&cur_fadd, ridx);
                                 for u in pair {
                                     if let Some(lm) = local_maps.get(u) {
-                                        let elem_v = at(lm, to_idx(red.elem_val));
-                                        let idx = to_u32(func.extra.len());
-                                        func.extra.push(cur);
-                                        func.extra.push(elem_v);
-                                        cur = push_inst(&mut func, red.op, red.flags, red.ty, idx);
+                                        let elem_v = EmitVal::resolve(lm, red.elem_val);
+                                        cur = push_bin_emit(
+                                            &mut func,
+                                            red.op,
+                                            red.flags,
+                                            red.ty,
+                                            EmitVal::New(cur),
+                                            elem_v,
+                                            &mut outer_fixups,
+                                        );
                                     }
                                 }
                                 set_at(&mut cur_fadd, ridx, cur);
@@ -1169,9 +1247,17 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                             RedKind::AssocInt => {
                                 for u in pair {
                                     if let Some(lm) = local_maps.get(u) {
-                                        let elem_v = at(lm, to_idx(red.elem_val));
+                                        let elem_v = EmitVal::resolve(lm, red.elem_val);
                                         let acc_u = acc_params.get(ridx).and_then(|row| row.get(u)).copied().unwrap_or(NONE);
-                                        let next_v = push_bin(&mut func, red.op, red.ty, acc_u, elem_v);
+                                        let next_v = push_bin_emit(
+                                            &mut func,
+                                            red.op,
+                                            Flags::NONE,
+                                            red.ty,
+                                            EmitVal::New(acc_u),
+                                            elem_v,
+                                            &mut outer_fixups,
+                                        );
                                         if let Some(row) = u_next_accs.get_mut(ridx) {
                                             set_at(row, u, next_v);
                                         }
@@ -3191,6 +3277,364 @@ mod tests {
             Rewire::DropExitParams,
             "does not dominate",
             rotation_agrees,
+        );
+    }
+
+    /// Regression test (Rule 54): `HeaderBody` scalar loop whose body contains `Op::Assume(keep)`
+    /// reading the header's exit-guard `icmp` (`cond_val`). Before the fix, `cond_val` was omitted
+    /// from `local_maps` and fell through to `outer_fixups`, wiring `u_loop`'s `assume` to the
+    /// scalar tail's `icmp` ("`assume`: a use its value does not dominate"). Now `u_loop` binds
+    /// `cond_val` to `const i1 1` (provably true on `iv + u < u_end <= bound`) and unrolls cleanly.
+    #[test]
+    fn scalar_unroll_header_body_with_assume_on_header_cond_verifies_and_matches_eval() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        b.jump((header, &[z, z]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        b.assume(keep);
+        let c10 = b.iconst(Ty::I64, 10);
+        let c1 = b.iconst(Ty::I64, 1);
+        let q = b.binary(Op::Udiv, Flags::NONE, i, c10);
+        let acc2 = b.binary(Op::Add, Flags::NONE, acc, q);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        b.jump((header, &[i2, acc2]));
+
+        b.begin(exit);
+        b.ret(&[acc]);
+        let func = b.finish_checked().unwrap();
+
+        let out = unroll_scalar_loops(func.view(), TestHeap).expect("unroll must verify");
+        assert_eq!(out.stats.loops_unrolled, 1, "HeaderBody loop with assume(keep) must still unroll 4x");
+        assert!(verify(out.func.view()).is_ok());
+
+        for &nv in &[0u128, 1, 2, 3, 4, 5, 7, 8, 9, 15, 33] {
+            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+                panic!("orig eval at n={nv}");
+            };
+            let Outcome::Returned(b_res) = eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+                panic!("unroll eval at n={nv}");
+            };
+            assert_eq!(a, b_res, "unroll mismatch at n={nv}");
+        }
+    }
+
+    /// Regression test (Rule 54): covers the full dominance-violation class in `unroll_scalar_loops`:
+    /// 1. `SingleBlock` body with `Op::Assume(keep)` reading the back-edge `cond_val`;
+    /// 2. `HeaderBody` body with `Op::Assume(pred(acc2))` reading the reduction update `acc2`;
+    /// 3. `SingleBlock` exit directly reading a `header` parameter (`i` / `acc`) after `u_red`
+    ///    would otherwise bypass `orig_header_new`.
+    #[test]
+    fn scalar_unroll_handles_assume_on_cond_red_update_and_single_block_header_escape() {
+        // Case 1: SingleBlock with `assume(keep)` reading `cond_val` (`i2 < n`).
+        {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, loop_b, exit_b] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let z = b.iconst(Ty::I64, 0);
+            b.jump((loop_b, &[z, z]));
+
+            b.begin(loop_b);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let c1 = b.iconst(Ty::I64, 1);
+            let acc2 = b.binary(Op::Add, Flags::NONE, acc, i);
+            let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+            let keep = b.icmp(IntCond::Ult, i2, n);
+            let not_keep = b.unary(Op::Not, Flags::NONE, keep);
+            let taut = b.binary(Op::Or, Flags::NONE, keep, not_keep);
+            b.assume(taut);
+            b.br(Flags::NONE, keep, (loop_b, &[i2, acc2]), (exit_b, &[acc2]));
+
+            b.begin(exit_b);
+            let res = b.param(Ty::I64);
+            b.ret(&[res]);
+            let func = b.finish_checked().unwrap();
+
+            let out = unroll_scalar_loops(func.view(), TestHeap).expect("SingleBlock assume(cond_val) must verify");
+            assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock reading cond_val must decline cleanly");
+            assert!(verify(out.func.view()).is_ok());
+            agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock assume(cond_val)");
+        }
+
+        // Case 2: HeaderBody with `assume` on `acc2` (`red.update_inst`).
+        {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let z = b.iconst(Ty::I64, 0);
+            b.jump((header, &[z, z]));
+
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let keep = b.icmp(IntCond::Ult, i, n);
+            b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+            b.begin(body);
+            let c1 = b.iconst(Ty::I64, 1);
+            let lim = b.iconst(Ty::I64, 1_000_000);
+            let acc2 = b.binary(Op::Add, Flags::NONE, acc, i);
+            let ok = b.icmp(IntCond::Ult, acc2, lim);
+            b.assume(ok);
+            let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+            b.jump((header, &[i2, acc2]));
+
+            b.begin(exit);
+            b.ret(&[acc]);
+            let func = b.finish_checked().unwrap();
+
+            let out = unroll_scalar_loops(func.view(), TestHeap).expect("HeaderBody assume(acc2) must verify");
+            assert!(verify(out.func.view()).is_ok());
+            agree_on(&func, &out.func, &[0, 1, 3, 4, 5, 9, 17], "HeaderBody assume(acc2)");
+        }
+
+        // Case 3: SingleBlock whose `exit` directly uses `header` param `i` in `Op::Assume` / `ret`.
+        {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, loop_b, exit_b] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let z = b.iconst(Ty::I64, 0);
+            b.jump((loop_b, &[z, z]));
+
+            b.begin(loop_b);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let c1 = b.iconst(Ty::I64, 1);
+            let acc2 = b.binary(Op::Add, Flags::NONE, acc, i);
+            let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+            let keep = b.icmp(IntCond::Ult, i2, n);
+            b.br(Flags::NONE, keep, (loop_b, &[i2, acc2]), (exit_b, &[]));
+
+            b.begin(exit_b);
+            let ok = b.icmp(IntCond::Ule, i, n);
+            b.assume(ok);
+            let out_v = b.binary(Op::Add, Flags::NONE, acc2, i);
+            b.ret(&[out_v]);
+            let func = b.finish_checked().unwrap();
+
+            let out = unroll_scalar_loops(func.view(), TestHeap).expect("SingleBlock header-param escape must verify");
+            assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock with header param escaping to exit must decline");
+            assert!(verify(out.func.view()).is_ok());
+            agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock header-param escape");
+        }
+    }
+
+    /// Property test (`blaze-sim`, Rule 43): generates random `HeaderBody` and `SingleBlock`
+    /// scalar reduction loops containing `Op::Assume` guards over every loop SSA source
+    /// (`cond_val`, `iv`, `iv_next`, `acc`, `acc2`, and loop-invariant values) and optional
+    /// escaping uses in `exit`. Verifies `unroll_scalar_loops` succeeds with valid LIR on 100%
+    /// of cases and preserves exact evaluator semantics across edge trip counts.
+    #[test]
+    fn scalar_unroll_with_assumes_and_guards_blaze_sim_property() {
+        blaze_sim::check(
+            Config::cases(256).must_reach(&[
+                "unrolled header_body with assume",
+                "unrolled single_block with assume",
+                "declined guarded loop",
+            ]),
+            |tape: &Tape| -> Result<(), Broke> {
+                let single_block = tape.coin("single_block shape");
+                let use_ule = tape.coin("use Ule instead of Ult");
+                let use_i32 = tape.coin("use i32 iv/acc");
+                let red_op = *tape
+                    .pick(&[Op::Add, Op::Xor, Op::Or, Op::And], "reduction op")
+                    .ok_or_else(|| Broke::Harness(format!("empty reduction op slice")))?;
+                let assume_src = tape.below(6, "assume operand source");
+                let second_assume = tape.coin("emit second assume");
+                let escape_hparam = tape.coin("exit reads header param directly");
+                let elem_uses_iv_next = tape.coin("elem reads iv_next");
+
+                let ty = if use_i32 { Ty::I32 } else { Ty::I64 };
+                let cond = if use_ule { IntCond::Ule } else { IntCond::Ult };
+
+                let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
+                b.set_signature(sig);
+
+                let func = if !single_block {
+                    let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+                    b.begin(entry);
+                    let n = b.param(ty);
+                    let z = b.iconst(ty, 0);
+                    let seed = b.iconst(ty, 7);
+                    let big = b.iconst(ty, 10_000);
+                    b.jump((header, &[z, seed]));
+
+                    b.begin(header);
+                    let i = b.param(ty);
+                    let acc = b.param(ty);
+                    let keep = b.icmp(cond, i, n);
+                    b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+                    b.begin(body);
+                    let c1 = b.iconst(ty, 1);
+                    let c3 = b.iconst(ty, 3);
+                    let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+                    let src_i = if elem_uses_iv_next { i2 } else { i };
+                    let elem = b.binary(Op::Xor, Flags::NONE, src_i, c3);
+                    let acc2 = b.binary(red_op, Flags::NONE, acc, elem);
+
+                    // Emit tautological/valid `Op::Assume` referencing the chosen SSA source.
+                    match assume_src {
+                        0 => b.assume(keep),
+                        1 => {
+                            let c = b.icmp(IntCond::Ule, i, n);
+                            b.assume(c);
+                        }
+                        2 => {
+                            let c = b.icmp(IntCond::Ult, i2, big);
+                            b.assume(c);
+                        }
+                        3 => {
+                            let c = b.icmp(IntCond::Eq, acc, acc);
+                            b.assume(c);
+                        }
+                        4 => {
+                            let c = b.icmp(IntCond::Eq, acc2, acc2);
+                            b.assume(c);
+                        }
+                        _ => {
+                            let c = b.icmp(IntCond::Ult, n, big);
+                            b.assume(c);
+                        }
+                    }
+                    if second_assume {
+                        let ok = b.icmp(IntCond::Ult, i, big);
+                        b.assume(ok);
+                    }
+                    b.jump((header, &[i2, acc2]));
+
+                    b.begin(exit);
+                    let out_v = if escape_hparam {
+                        b.binary(Op::Xor, Flags::NONE, acc, i)
+                    } else {
+                        acc
+                    };
+                    b.ret(&[out_v]);
+                    b.finish_checked()
+                        .map_err(|e| Broke::Harness(format!("header_body build failed: {e}")))?
+                } else {
+                    let [entry, loop_b, exit_b] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+                    b.begin(entry);
+                    let n = b.param(ty);
+                    let z = b.iconst(ty, 0);
+                    let seed = b.iconst(ty, 7);
+                    let big = b.iconst(ty, 10_000);
+                    b.jump((loop_b, &[z, seed]));
+
+                    b.begin(loop_b);
+                    let i = b.param(ty);
+                    let acc = b.param(ty);
+                    let c1 = b.iconst(ty, 1);
+                    let c3 = b.iconst(ty, 3);
+                    let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+                    let src_i = if elem_uses_iv_next { i2 } else { i };
+                    let elem = b.binary(Op::Xor, Flags::NONE, src_i, c3);
+                    let acc2 = b.binary(red_op, Flags::NONE, acc, elem);
+                    let keep = b.icmp(cond, i2, n);
+
+                    match assume_src {
+                        0 => {
+                            let nk = b.unary(Op::Not, Flags::NONE, keep);
+                            let taut = b.binary(Op::Or, Flags::NONE, keep, nk);
+                            b.assume(taut);
+                        }
+                        1 => {
+                            let c = b.icmp(IntCond::Ult, i, big);
+                            b.assume(c);
+                        }
+                        2 => {
+                            let c = b.icmp(IntCond::Ult, i2, big);
+                            b.assume(c);
+                        }
+                        3 => {
+                            let c = b.icmp(IntCond::Eq, acc, acc);
+                            b.assume(c);
+                        }
+                        4 => {
+                            let c = b.icmp(IntCond::Eq, acc2, acc2);
+                            b.assume(c);
+                        }
+                        _ => {
+                            let c = b.icmp(IntCond::Ult, n, big);
+                            b.assume(c);
+                        }
+                    }
+                    if second_assume {
+                        let ok = b.icmp(IntCond::Ult, i, big);
+                        b.assume(ok);
+                    }
+                    b.br(Flags::NONE, keep, (loop_b, &[i2, acc2]), (exit_b, &[acc2]));
+
+                    b.begin(exit_b);
+                    let res = b.param(ty);
+                    let out_v = if escape_hparam {
+                        let ok = b.icmp(IntCond::Ult, i, big);
+                        b.assume(ok);
+                        b.binary(Op::Xor, Flags::NONE, res, i)
+                    } else {
+                        res
+                    };
+                    b.ret(&[out_v]);
+                    b.finish_checked()
+                        .map_err(|e| Broke::Harness(format!("single_block build failed: {e}")))?
+                };
+
+                let out = unroll_scalar_loops(func.view(), TestHeap).map_err(|why| {
+                    Broke::Oracle(format!("unroll_scalar_loops failed: {why:?}\n{}", crate::print(func.view())))
+                })?;
+                verify(out.func.view()).map_err(|why| {
+                    Broke::Oracle(format!("unrolled function failed verify: {why}\n{}", crate::print(out.func.view())))
+                })?;
+                if out.stats.loops_unrolled > 0 {
+                    if single_block {
+                        tape.reached("unrolled single_block with assume");
+                    } else {
+                        tape.reached("unrolled header_body with assume");
+                    }
+                } else {
+                    tape.reached("declined guarded loop");
+                }
+
+                let trip_counts: &[u128] = if single_block { &[1, 2, 3, 4, 5, 8, 9, 13] } else { &[0, 1, 2, 3, 4, 5, 8, 9, 13] };
+                for &nv in trip_counts {
+                    let a = eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap)
+                        .map_err(|e| Broke::Harness(format!("orig eval err: {e:?}")))?;
+                    if matches!(a, Outcome::Undefined { .. } | Outcome::OutOfFuel) {
+                        continue;
+                    }
+                    let b_res = eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap)
+                        .map_err(|e| Broke::Oracle(format!("unroll eval err: {e:?}")))?;
+                    if a != b_res {
+                        return Err(Broke::Oracle(format!(
+                            "eval mismatch at n={nv}: orig={a:?} unroll={b_res:?}\n{}",
+                            crate::print(func.view())
+                        )));
+                    }
+                }
+                Ok(())
+            },
         );
     }
 }

@@ -142,6 +142,10 @@ pub struct Fx {
     legacy: Vec<(ItemKey, Vec<u32>)>,
     /// Declared partial-borrow field views `(param_idx, FieldView)` per fn ([`Fx::set_param_views`]).
     param_views: Vec<(ItemKey, Vec<(u16, blaze_ty::view_ty::FieldView)>)>,
+    /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
+    fn_using: Vec<(ItemKey, Vec<crate::world::UsingParam>)>,
+    /// Declared return region `-> T in r` per fn ([`Fx::set_return_region`]).
+    fn_return_region: Vec<(ItemKey, Name)>,
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
     /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
     hidden_members: Vec<(ItemKey, Name)>,
@@ -220,6 +224,8 @@ impl Fx {
             attrs: Vec::new(),
             legacy: Vec::new(),
             param_views: Vec::new(),
+            fn_using: Vec::new(),
+            fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
         }
     }
@@ -807,14 +813,31 @@ impl Fx {
         self.adt_row(item).map(|a| Adt { kind: a.kind, generics: a.generics, variants: &a.variants, fields: &a.fields, types: self.t.view() })
     }
 
+    pub fn set_using_params(&mut self, item: ItemKey, params: &[crate::world::UsingParam]) {
+        self.fn_using.push((item, params.to_vec()));
+    }
+
+    pub fn set_return_region(&mut self, item: ItemKey, name: &str) {
+        self.fn_return_region.push((item, Name::of(name)));
+    }
+
+    fn using_of(&self, item: ItemKey) -> &[crate::world::UsingParam] {
+        self.fn_using.iter().find(|(k, _)| *k == item).map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    fn return_region_of(&self, item: ItemKey) -> Option<Name> {
+        self.fn_return_region.iter().find(|(k, _)| *k == item).map(|&(_, n)| n)
+    }
+
     pub fn sig_of(&self, item: ItemKey) -> Option<FnSig<'_>> {
         self.fn_row(item).map(|f| FnSig { parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
-        using_params: &[],
+        using_params: self.using_of(item),
         explicit_empty_using: false,
-        return_region: None,
+        return_region: self.return_region_of(item),
+        return_regions: &[],
         param_regions: &[],
         param_views: self.param_views_of(item),
         inputs: &f.inputs,
@@ -1025,9 +1048,10 @@ impl World for Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
-        using_params: &[],
+        using_params: self.using_of(item),
         explicit_empty_using: false,
-        return_region: None,
+        return_region: self.return_region_of(item),
+        return_regions: &[],
         param_regions: &[],
         param_views: self.param_views_of(item),
         inputs: &f.inputs,
@@ -1258,6 +1282,9 @@ pub struct Bb {
     mut_method_bases: Vec<(ExprId, Name)>,
     /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
     record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
+    region_stmts: Vec<StmtId>,
+    with_stmts: Vec<StmtId>,
+    pat_regions: Vec<(PatId, Name)>,
     pub t: PortableTys<'static>,
 }
 
@@ -1295,6 +1322,9 @@ impl Bb {
             for_indices_loops: Vec::new(),
             mut_method_bases: Vec::new(),
             record_expr_schemas: Vec::new(),
+            region_stmts: Vec::new(),
+            with_stmts: Vec::new(),
+            pat_regions: Vec::new(),
             t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
         }
     }
@@ -1725,6 +1755,24 @@ impl Bb {
         self.e(Expr::ConstBlock { stmts: List { start, len: stmts.len() as u32 }, tail, scope: ScopeId(0) })
     }
 
+    /// Marks `let` statement `s` as a lexical `region [mut] r = init;` statement.
+    pub fn mark_region(&mut self, s: StmtId) {
+        self.region_stmts.push(s);
+        self.region_stmts.sort_unstable();
+    }
+
+    /// Marks `let` statement `s` as a lexical `with cap = init;` statement.
+    pub fn mark_with(&mut self, s: StmtId) {
+        self.with_stmts.push(s);
+        self.with_stmts.sort_unstable();
+    }
+
+    /// Attaches an explicit `T in r` region annotation to pattern `p`.
+    pub fn pat_in_region(&mut self, p: PatId, region: &str) {
+        self.pat_regions.push((p, Name::of(region)));
+        self.pat_regions.sort_unstable_by_key(|&(pat, _)| pat);
+    }
+
     pub fn view(&self, owner: ItemKey, root: ExprId) -> BodyView<'_> {
         BodyView {
             owner,
@@ -1770,10 +1818,10 @@ impl Bb {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
-            region_stmts: &[],
-            with_stmts: &[],
+            region_stmts: &self.region_stmts,
+            with_stmts: &self.with_stmts,
             with_blocks: &[],
-            pat_regions: &[],
+            pat_regions: &self.pat_regions,
             expr_regions: &[],
         }
     }

@@ -19,8 +19,10 @@ mod caps;
 mod command;
 mod dashboard;
 mod encode;
+mod osc_progress;
 mod run_line;
 pub mod split_pane;
+mod test_tui;
 
 #[cfg(test)]
 mod dashboard_tests;
@@ -34,6 +36,9 @@ pub use dashboard::{
     WAIT_DETAIL_BYTES, WORKER_LABEL_BYTES, WaitReason, WorkerLane, bar_eighths, elapsed_heat_token,
 };
 pub use encode::encode_status;
+pub use osc_progress::{
+    OSC_PROGRESS_CLEAR, OscProgress, supports_osc_progress, supports_osc_progress_with_tmux, write_osc_progress,
+};
 pub use run_line::{
     ALT_SCREEN_QUIET_MS, ActiveGroupRef, ActiveItemRef, Activity, Answered, HINT_BYTES, ITEM_LABEL_BYTES,
     LEAVE_ALT_EMERGENCY, LineBuf, MAX_GROUP_ITEMS, PATH_BYTES, RUN_EVERY_MS, RUN_QUIET_MS, RunStatus,
@@ -46,4 +51,12 @@ pub use split_pane::{
     MIN_DOCK_ROWS, MIN_SPLIT_COLS, MIN_SPLIT_ROWS, MIN_TOP_ROWS, OUTPUT_RING_CAP, OutputRing, PaneSize,
     SPLIT_GRACE_MS, SplitGeometry, SplitMode, SplitPane, SplitPaneOpts, SplitSink, SplitStep, WORKER_SYM_BYTES,
     WorkerSlot, split_pane_allowed,
+};
+pub use test_tui::{
+    CompletedTestKind, CompletedTestRow, FAIL_REASON_BYTES, FailedPreview, MAX_FAILED_PREVIEW,
+    MAX_RECENT_COMPLETED, MAX_RUNNING_TESTS, MAX_SUITES, RecentTestRow, RunningSlotKind, RunningTestSlot,
+    SLOW_TEST_ALERT_MS, SLOW_TEST_WARN_MS, SUITE_NAME_BYTES, SuiteRow, SuiteState, TEST_NAME_BYTES,
+    TestOutcome, TestTui, TestTuiAction, TestTuiFrame, TestTuiLayout, TestTuiOpts, TestTuiSnapshot,
+    encode_test_tui_action, encode_test_tui_frame, format_completed_test_line, format_test_summary_line,
+    test_elapsed_heat_token,
 };

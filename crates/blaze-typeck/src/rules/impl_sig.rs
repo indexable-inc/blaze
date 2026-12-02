@@ -95,6 +95,38 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 },
             );
         }
+        // G5: Validate `using` capability clause parity (`using_params` count/positions and
+        // `return_region` presence). Pairwise parameter types (including trailing `using` params)
+        // are checked in step 5 below.
+        if impl_sig.using_params.len() != trait_sig.using_params.len() {
+            let expected = u32::try_from(trait_sig.using_params.len()).unwrap_or(u32::MAX);
+            let got = u32::try_from(impl_sig.using_params.len()).unwrap_or(u32::MAX);
+            self.diag(DiagCode::MethodSignatureMismatch, root_at, About::Count { expected, got, found: None });
+            return Ok(());
+        }
+        for (iu, tu) in impl_sig.using_params.iter().zip(trait_sig.using_params.iter()) {
+            if iu.param_index != tu.param_index {
+                self.diag(
+                    DiagCode::MethodSignatureMismatch,
+                    root_at,
+                    About::Rule {
+                        rule: "items.impl.trait",
+                        says: "impl method `using` capability parameter position does not match trait",
+                    },
+                );
+                return Ok(());
+            }
+        }
+        if impl_sig.return_region.is_some() != trait_sig.return_region.is_some() {
+            self.diag(
+                DiagCode::MethodSignatureMismatch,
+                root_at,
+                About::Rule {
+                    rule: "items.impl.trait",
+                    says: "impl method return region annotation (`-> T in r`) does not match trait",
+                },
+            );
+        }
 
         let impl_consts = self.reads.const_params(owner)?;
         let trait_consts = self.reads.const_params(trait_assoc.item)?;
@@ -576,7 +608,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Tests whether `goal` holds with certainty in the current probe env without leaving any
     /// state behind.
-    fn goal_holds_certain(&mut self, goal: Goal) -> Result<bool, Stop> {
+    pub(super) fn goal_holds_certain(&mut self, goal: Goal) -> Result<bool, Stop> {
         self.probe(|m| {
             m.ty.register(crate::ty::Obligation { goal, cause: Cause::Body })?;
             m.ty.select_all(&mut m.reads)?;

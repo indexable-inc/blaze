@@ -673,6 +673,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
                 micros: 10,
                 how: blaze_run::zygote::How::Reported(blaze_run::zygote::Said::Returned),
                 keep: Ok(()),
+                not_kept_detail: None,
                 text: "",
                 entered: &[],
                 reads: &[],

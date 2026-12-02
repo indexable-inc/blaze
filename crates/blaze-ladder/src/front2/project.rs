@@ -1390,6 +1390,7 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
                 || p == "core::ptr::without_provenance_mut"
                 || (p.starts_with("core::ptr::non_null::") && p.ends_with("::without_provenance"))
                 || (p.starts_with("core::fmt::") && p.contains("Arguments") && p.ends_with("::from_str"))
+                || (p.starts_with("core::sync::atomic::") && p.ends_with("::as_ptr"))
         })
     }
 

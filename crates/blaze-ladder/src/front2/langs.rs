@@ -12,7 +12,7 @@ use super::index::Index;
 use crate::resolve::{Kind, Ns};
 
 /// The lang items that are traits: what `TraitDef::lang` may be.
-pub const TRAITS: [LangItem; 58] = [
+pub const TRAITS: [LangItem; 59] = [
     LangItem::Sized,
     LangItem::MetaSized,
     LangItem::PointeeSized,
@@ -71,6 +71,7 @@ pub const TRAITS: [LangItem; 58] = [
     LangItem::TryAsDyn,
     LangItem::Request,
     LangItem::DropWith,
+    LangItem::Provide,
 ];
 
 /// The trait lang item `#[lang = "name"]` declares, if `name` is one.
@@ -276,6 +277,7 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::Soa => "blaze_soa",
         LangItem::UnmanagedSoa => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
+        LangItem::Provide => "blaze_provide",
     })
 }
 
@@ -284,4 +286,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 110] = LangItem::ALL;
+pub const ALL: [LangItem; 111] = LangItem::ALL;

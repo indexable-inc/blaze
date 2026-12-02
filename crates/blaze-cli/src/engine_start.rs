@@ -384,13 +384,24 @@ pub(crate) fn command(
     let checking_label = checking_target(&flags, env, cx.frame());
     let mut doctest_pkgs: std::vec::Vec<std::string::String> = std::vec::Vec::new();
     let mut check_errors: u32 = 0;
+    let mut check_blocked = false;
     let lined = crate::run_line::watched_run(cx, err, clock, line, status_opts, |watch, bg, status_out| {
         status_out.checking(checking_label.as_str());
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
         let bg_live = if line.live { Some(bg) } else { None };
         check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
+            crate::check_cancelled()?;
             check_errors = standing.errors;
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false) {
+                check_blocked = true;
+                watch.see(blaze_screen::Step::Says);
+                if let Err(why) = write_start_profile(cx, root, phases, frame) {
+                    let said_as = if command == Command::Run { "run" } else { "test" };
+                    return Err(first_of(cx, err, said_as, why, Ok::<_, CliError>(status)));
+                }
+                return Ok(status);
+            }
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
@@ -413,7 +424,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose)
                             }
                         }
                         Err(e) => Err(e),
@@ -436,7 +447,7 @@ pub(crate) fn command(
         })
     });
     let status = lined.map_err(CliError::RunLine)??;
-    if include_doctests && check_errors == 0 {
+    if include_doctests && check_errors == 0 && !check_blocked {
         let pkg_refs: std::vec::Vec<&str> = doctest_pkgs.iter().map(std::string::String::as_str).collect();
         let doc_summary = crate::doctest::run_doctests_for_checkout(
             cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only,
@@ -2263,6 +2274,7 @@ fn save_test_inventory_cache<D: blaze_core::Driver>(
 /// the body ids, then each suite under the lazy parent (test_drive.rs `run_suites`). A test
 /// that calls a body whose check does not run (D151) is NOT RUN naming that body; the others run.
 #[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
+#[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
 pub(crate) fn run_tests(
     cx: &Cx,
     standing: Standing<'_, '_>,
@@ -2273,8 +2285,9 @@ pub(crate) fn run_tests(
     rng: &mut bstd::rng::Rng,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
+    verbose: bool,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -2291,6 +2304,7 @@ pub(crate) fn run_tests_status(
     rng: &mut bstd::rng::Rng,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
+    verbose: bool,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
@@ -2353,7 +2367,10 @@ pub(crate) fn run_tests_status(
     plan.width = plan.width.min(workers.max(1));
     let width = out.size().map_or(80, |size| size.cols.clamp(4, 120));
     let style = match args.format {
-        blaze_run::report::Format::Text => blaze_run::report::Style::text(width, out.is_terminal()),
+        blaze_run::report::Format::Text => blaze_run::report::Style {
+            verbose,
+            ..blaze_run::report::Style::text(width, out.is_terminal())
+        },
         blaze_run::report::Format::Json => blaze_run::report::Style::json(),
     };
     let suites = u32::try_from(inventory.suites.len()).map_err(|_| CliError::Text { what: "more than u32::MAX test units in this request" })?;
@@ -2636,6 +2653,7 @@ pub(crate) fn run_tests_status(
                 let ran = dirty
                     .with_grants_wire(test_grants_wire.as_deref())
                     .with_backing_heads(backing_heads)
+                    .with_nocapture(args.nocapture)
                     .run(
                         cx, launch.fs, launch.env, launch.host, clock, rng, launch.out, launch.err,
                         runnable.as_slice(), bin_suites.as_slice(), &ids, typed, certificate, config, launch.args, lent, root, procs, heap, watch, frame,
@@ -2704,6 +2722,29 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(bin, whole);
         assert_ne!(bin, a);
+    }
+
+    #[test]
+    fn check_blocks_start_stops_all_commands_on_task_failures_without_breaking_d151() {
+        let code = |errors: u32, failures: u32, status: super::Status, stop_on_errors: bool| -> Option<u8> {
+            crate::engine_check::check_blocks_start(errors, failures, status, stop_on_errors).map(|s| s.0)
+        };
+
+        // `error[unsafe-blocked]` or failed `MacroModule` / `CrateScope`: 1 failure, 0 errors.
+        // Every downstream runner (`test`, `run`, `build`, `ci`) must exit cleanly with status 1
+        // before querying missing `CrateScope` rows.
+        assert_eq!(code(0, 1, super::Status::FAILED, false), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::OK, false), Some(super::Status::FAILED.0));
+
+        // Body-level compile errors with zero task failures: `build` stops (`stop_on_errors = true`),
+        // while `test` / `run` proceed to D151's per-call gate (`stop_on_errors = false`).
+        assert_eq!(code(2, 0, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(2, 0, super::Status::FAILED, false), None);
+
+        // Clean check: all commands proceed.
+        assert_eq!(code(0, 0, super::Status::OK, false), None);
+        assert_eq!(code(0, 0, super::Status::OK, true), None);
     }
 
     #[test]

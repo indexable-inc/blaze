@@ -222,7 +222,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     root_count: usize,
     walk: &mut Walk<'a>,
     next_row: &mut usize,
-    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    _lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &mut HomeCodeStore<'_, D>,
     row_lir_keys: &mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
     pending_typed_batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
@@ -277,7 +277,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         ids: &'h crate::run_ids::RunIds<'i>,
         builder: &'h blaze_ladder::code_records::Builder,
         walk: &'h mut Walk<'a>,
-        lent: &'h blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
         codes: &'h mut HomeCodeStore<'c, D>,
         row_lir_keys: &'h mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
         pending_typed_batches: &'h mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
@@ -313,37 +312,21 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
 
     impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
         fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
-            match self.put_flusher.record_and_maybe_flush(added, self.lent) {
-                Ok(committed) => {
-                    if committed {
-                        self.codes.commits = self.codes.commits.saturating_add(1);
-                    }
-                    Ok(())
-                }
+            match self.put_flusher.record_and_maybe_flush(added, self.codes) {
+                Ok(_committed) => Ok(()),
                 Err(why) => {
                     self.store_failed = true;
-                    Err(box_err(
-                        ExportCliError::KeepStore { class: "periodic export walk store commit", why },
-                        self.heap,
-                    ))
+                    Err(box_err(ExportCliError::KeepCode(why), self.heap))
                 }
             }
         }
 
         fn flush_staged_puts(&mut self) -> Result<(), CliError> {
-            match self.put_flusher.flush(self.lent) {
-                Ok(committed) => {
-                    if committed {
-                        self.codes.commits = self.codes.commits.saturating_add(1);
-                    }
-                    Ok(())
-                }
+            match self.put_flusher.flush(self.codes) {
+                Ok(_committed) => Ok(()),
                 Err(why) => {
                     self.store_failed = true;
-                    Err(box_err(
-                        ExportCliError::KeepStore { class: "export walk closing store commit", why },
-                        self.heap,
-                    ))
+                    Err(box_err(ExportCliError::KeepCode(why), self.heap))
                 }
             }
         }
@@ -518,9 +501,35 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                     }
                     let made_bytes = self.made_buf.as_slice();
                     let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                    if lir_only_instance && !is_stub {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!("LIR-only export_walk produced non-BLZLRS01 entry for row {row} (Rule 3)"),
+                                    self.frame,
+                                    self.heap.alloc(),
+                                ),
+                            },
+                            self.heap,
+                        ));
+                    }
                     let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
                     copied.extend_from_slice(made_bytes);
                     if is_stub {
+                        if lir_only_instance && captured_lir.is_none() {
+                            return Err(box_err(
+                                ExportCliError::Walk {
+                                    symbol: symbol.0,
+                                    shown: owned_fmt(
+                                        format_args!("LIR-only export_walk produced unkeyed BLZLRS01 stub without BLZLIR02 payload for row {row} (Rule 3)"),
+                                        self.frame,
+                                        self.heap.alloc(),
+                                    ),
+                                },
+                                self.heap,
+                            ));
+                        }
                         self.outcomes.push(RowOutcome::LirStub { stub: copied, lir: captured_lir });
                     } else {
                         self.outcomes.push(RowOutcome::Unkeyed(copied));
@@ -895,6 +904,23 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                     let instance_key = pend.key();
                     let lir_only_instance =
                         kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
+                    if lir_only_instance && (!is_stub || done.lir_bytes.is_none()) {
+                        let _ = self.walk.abandon::<RunError>(pend);
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!(
+                                        "LIR-only export_walk worker returned missing stub/BLZLIR02 for row {row} (is_stub={is_stub}, has_lir={}, Rule 3)",
+                                        done.lir_bytes.is_some()
+                                    ),
+                                    self.frame,
+                                    self.heap.alloc(),
+                                ),
+                            },
+                            self.heap,
+                        ));
+                    }
                     let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
                     let (finish_res, resolved_lir_key) = {
                         let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
@@ -1081,6 +1107,10 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 self.heap,
             )
         }
+
+        fn cancelled(&self, by: bstd::procs::By) -> CliError {
+            box_err(ExportCliError::Interrupted(by), self.heap)
+        }
     }
 
     let mut host = ExportWalkHost {
@@ -1094,7 +1124,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         ids,
         builder,
         walk,
-        lent,
         codes,
         row_lir_keys,
         pending_typed_batches,
@@ -1493,6 +1522,22 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     }
                     let made_bytes = serial_made_buf.as_slice();
                     let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                    if lir_only_instance && (!is_stub || captured_lir.is_none()) {
+                        return Err(box_err(
+                            ExportCliError::Walk {
+                                symbol: symbol.0,
+                                shown: owned_fmt(
+                                    format_args!(
+                                        "LIR-only serial export_walk returned missing stub/BLZLIR02 for row {row} (is_stub={is_stub}, has_lir={}, Rule 3)",
+                                        captured_lir.is_some()
+                                    ),
+                                    inputs.frame,
+                                    inputs.heap.alloc(),
+                                ),
+                            },
+                            inputs.heap,
+                        ));
+                    }
                     let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), inputs.heap.shared());
                     copied.extend_from_slice(made_bytes);
                     if is_stub {

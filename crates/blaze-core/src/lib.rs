@@ -146,6 +146,8 @@ pub mod shared;
 pub mod reserve;
 #[allow(unsafe_code, reason = "sigaction of SIGINT, SIGQUIT and SIGTERM in the run parent, and of the stop and status signals of a command that answers, each call behind a safe function")]
 pub mod run_signals;
+#[allow(unsafe_code, reason = "unified process-wide CommandInterrupt: sigaction, self-pipe wake_fd, and async-signal-safe kill/write/raise behind safe functions")]
+pub mod interrupt;
 pub mod signal;
 pub mod sim;
 pub mod site;

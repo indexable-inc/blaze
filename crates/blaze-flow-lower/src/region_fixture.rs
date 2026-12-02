@@ -376,6 +376,12 @@ impl Decls {
             }
             heads.push(leak(adt, head));
         }
+        for &(tr, count) in self.traits.iter() {
+            if !heads.iter().any(|r| r.0 == tr) {
+                let head = HeadRegions::new_in(params_of(tr, count, &[], &[]), a);
+                heads.push(leak(tr, head));
+            }
+        }
         let mut assocs: vec::Vec<(ItemKey, Name, &'static RegionCol<Alloc<'static>>)> = vec::Vec::new();
         for (imp, name, ty, slots) in self.assocs.iter() {
             let t = import(from, *ty, into);

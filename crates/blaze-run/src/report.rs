@@ -79,19 +79,26 @@ pub struct Style {
     pub format: Format,
     /// The terminal's columns: the rule closing a failure's output is this wide (4 to 120).
     pub width: u16,
-    /// Whether `FAILED`, `FLAKY` and `ok` are coloured (ANSI SGR).
+    /// Whether `FAILED`, `FLAKY`, `ok` and `note` are coloured (ANSI SGR).
     pub colour: bool,
     /// The most of a failure's output shown: its last bytes, cut at a character's start.
     pub shown: usize,
+    /// Whether individual `not kept <test>: <reason>` lines are listed (`--verbose` / `-v`).
+    /// When `false` (the default), passes not kept are collapsed into one grouped footer note.
+    pub verbose: bool,
 }
 
 impl Style {
     pub const fn text(width: u16, colour: bool) -> Style {
-        Style { format: Format::Text, width, colour, shown: DEFAULT_SHOWN }
+        Style { format: Format::Text, width, colour, shown: DEFAULT_SHOWN, verbose: false }
+    }
+
+    pub const fn text_verbose(width: u16, colour: bool) -> Style {
+        Style { format: Format::Text, width, colour, shown: DEFAULT_SHOWN, verbose: true }
     }
 
     pub const fn json() -> Style {
-        Style { format: Format::Json, width: 0, colour: false, shown: DEFAULT_SHOWN }
+        Style { format: Format::Json, width: 0, colour: false, shown: DEFAULT_SHOWN, verbose: false }
     }
 }
 
@@ -102,6 +109,9 @@ pub struct Entry<'r> {
     /// As printed: `module::name`.
     pub path: &'r str,
     pub outcome: Outcome,
+    /// Optional finer detail when `outcome` is `Outcome::Passed { kept: Err(_), .. }` (e.g. the
+    /// exact offending foreign C symbol name like `"pcre2_compile_8"`). `None` when none was recorded.
+    pub not_kept_detail: Option<&'r str>,
 }
 
 /// One failure, as it ends.
@@ -152,6 +162,7 @@ impl core::error::Error for ReportError {}
 const RED: &str = "1;31";
 const GREEN: &str = "32";
 const YELLOW: &str = "33";
+const CYAN: &str = "36";
 
 const NOT_KEPT: [NotKept; 8] = [
     NotKept::Clock,
@@ -557,8 +568,15 @@ fn summary_text(
                 paint(out, style, RED, "FAILED")?;
                 writeln!(out, " {}: {}", entry.path, Why(why))?;
             }
-            Outcome::Passed { kept: Err(why), .. } => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
-            Outcome::Cached(_) | Outcome::Passed { kept: Ok(()), .. } | Outcome::Ignored | Outcome::Bench => {}
+            Outcome::Passed { kept: Err(why), .. } if style.verbose => match entry.not_kept_detail {
+                Some(detail) if !detail.is_empty() => writeln!(out, "not kept {}: {}: {detail}", entry.path, NotKeptWords(why))?,
+                _ => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
+            },
+            Outcome::Passed { kept: Err(_), .. }
+            | Outcome::Cached(_)
+            | Outcome::Passed { kept: Ok(()), .. }
+            | Outcome::Ignored
+            | Outcome::Bench => {}
         }
     }
     for (at, path) in findings.iter().zip(paths) {
@@ -611,7 +629,73 @@ fn summary_text(
     if counts.not_run > 0 {
         write!(out, "; {} could not be run yet", counts.not_run)?;
     }
-    out.write_char('\n')
+    out.write_char('\n')?;
+    if !style.verbose && counts.not_kept_total() > 0 {
+        write_not_kept_note(out, style, entries, by_path, counts)?;
+    }
+    Ok(())
+}
+
+/// One collapsed footer note grouping all passes not kept by reason (default non-verbose mode),
+/// including unique offending detail names (e.g. exact foreign symbol) in deterministic path order.
+fn write_not_kept_note(
+    out: &mut dyn Write,
+    style: Style,
+    entries: &[Entry<'_>],
+    by_path: &[u32],
+    counts: &Counts,
+) -> fmt::Result {
+    let total = counts.not_kept_total();
+    let noun = if total == 1 { "test" } else { "tests" };
+    let distinct = counts.not_kept.iter().filter(|&&n| n > 0).count();
+    paint(out, style, CYAN, "note")?;
+    write!(out, "  {total} {noun} not cached (")?;
+    let mut first = true;
+    for (why, n) in NOT_KEPT.iter().zip(counts.not_kept) {
+        if n == 0 {
+            continue;
+        }
+        if !first {
+            out.write_str(", ")?;
+        }
+        first = false;
+        if distinct == 1 {
+            write!(out, "{}", NotKeptWords(*why))?;
+        } else {
+            write!(out, "{n} {}", NotKeptWords(*why))?;
+        }
+        let mut details: [&str; 3] = [""; 3];
+        let mut shown = 0usize;
+        let mut more = false;
+        for &at in by_path {
+            let entry = &entries[at as usize];
+            if matches!(entry.outcome, Outcome::Passed { kept: Err(w), .. } if w == *why)
+                && let Some(detail) = entry.not_kept_detail
+                && !detail.is_empty()
+                && !details[..shown].contains(&detail)
+            {
+                if shown < details.len() {
+                    details[shown] = detail;
+                    shown += 1;
+                } else {
+                    more = true;
+                }
+            }
+        }
+        if shown > 0 {
+            out.write_str(": ")?;
+            for (i, detail) in details[..shown].iter().enumerate() {
+                if i > 0 {
+                    out.write_str(", ")?;
+                }
+                out.write_str(detail)?;
+            }
+            if more {
+                out.write_str(", ...")?;
+            }
+        }
+    }
+    out.write_str(") · pass --verbose to list\n")
 }
 
 #[allow(clippy::too_many_arguments, reason = "the summary's parts, each sorted once by `summary`")]

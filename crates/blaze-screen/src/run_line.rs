@@ -22,7 +22,8 @@ use core::fmt;
 
 use crate::caps::Caps;
 use crate::command::Command;
-use crate::dashboard::{DashboardFrame, DashboardSnapshot, LayoutMode, ThroughputRing};
+use crate::dashboard::{DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, ThroughputRing};
+use crate::test_tui::{TestTuiFrame, TestTuiLayout, TestTuiSnapshot, compact_inline_rows};
 
 /// Nothing is drawn before the work has gone on this long: a fast command (< 150 ms,
 /// such as warm `blaze check` or warm `blaze run hello-world`) prints nothing at all,
@@ -33,7 +34,7 @@ pub const RUN_QUIET_MS: u64 = 150;
 pub const ALT_SCREEN_QUIET_MS: u64 = 200;
 /// Emergency raw escape sequence restoring the primary screen, cursor visibility, autowrap,
 /// and clearing OSC 9;4 progress (for signal handlers and panic hooks without a `Terminal`).
-pub const LEAVE_ALT_EMERGENCY: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0;0\x07";
+pub const LEAVE_ALT_EMERGENCY: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07";
 /// The live status is redrawn at most this often.
 pub const RUN_EVERY_MS: u64 = 50;
 /// The bytes of an item's path the single-line status keeps: its end, the part that names the item.
@@ -212,6 +213,8 @@ pub enum Step<'a> {
     ProgressCap(u8),
     /// Full-screen adaptive dashboard snapshot (fixed-capacity, zero-allocation).
     Dashboard(&'a DashboardSnapshot),
+    /// Live `blaze test` TUI snapshot (fixed-capacity, zero-allocation).
+    TestTui(&'a TestTuiSnapshot),
     /// Total worker pool size / core count for the current build.
     Workers(u16),
     /// The command is about to write a line of its own: nothing live until the next event.
@@ -331,6 +334,14 @@ pub enum StatusFrame<'a> {
     /// Redraws the adaptive full-screen dashboard in place on the alternate screen and updates
     /// OSC 9;4 progress.
     DrawDashboard(DashboardFrame<'a>),
+    /// Enters the alternate screen, renders the live `blaze test` split-pane TUI, and updates
+    /// OSC 9;4 progress.
+    EnterTestTui(TestTuiFrame<'a>),
+    /// Redraws the live `blaze test` split-pane TUI in place on the alternate screen and updates
+    /// OSC 9;4 progress.
+    DrawTestTui(TestTuiFrame<'a>),
+    /// Compact inline multi-line `blaze test` TUI block for narrow terminals or `BLAZE_UI=inline`.
+    DrawTestInline { frame: TestTuiFrame<'a>, prev_rows: u16 },
     /// Leaves the alternate screen, restores cursor/autowrap, and clears OSC 9;4 progress.
     LeaveAltScreen,
     /// Single-line erase (`\x1b[K`), preserving any text before the cursor.
@@ -476,6 +487,12 @@ struct StoredDashboard {
     recorded_at_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StoredTestTui {
+    snapshot: TestTuiSnapshot,
+    recorded_at_ms: u64,
+}
+
 /// The live status's core (the module's doc). Times are the injected clock's milliseconds since
 /// the command began; a time earlier than one already seen is taken as that one.
 #[derive(Clone, Debug)]
@@ -490,6 +507,8 @@ pub struct RunStatus {
     activity: Option<StoredActivity>,
     /// Full-screen adaptive dashboard snapshot when reporting rich telemetry.
     dashboard: Option<StoredDashboard>,
+    /// Live `blaze test` TUI snapshot when running tests.
+    test_tui: Option<StoredTestTui>,
     /// 24-bucket throughput ring tracking recent items/s and sparkline history.
     throughput: ThroughputRing,
     /// Total worker pool size / cores from [`Step::Workers`] or [`DashboardSnapshot`].
@@ -535,6 +554,7 @@ impl RunStatus {
             progress: None,
             activity: None,
             dashboard: None,
+            test_tui: None,
             throughput: ThroughputRing::EMPTY,
             total_workers: 0,
             target: [0; TARGET_BYTES],
@@ -609,24 +629,48 @@ impl RunStatus {
                 self.progress = None;
                 self.activity = None;
                 self.dashboard = None;
+                self.test_tui = None;
                 self.progress_cap = 10;
                 self.item = false;
                 self.path_len = 0;
             }
-            Step::Placed { rows } => self.found = self.found.saturating_add(rows),
-            Step::Resolving { path } => {
-                self.progress = None;
-                self.activity = None;
-                self.dashboard = None;
-                self.item = true;
-                self.keep_path(path.unwrap_or(""));
+            Step::Placed { rows } => {
+                self.found = self.found.saturating_add(rows);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_found = stored.snapshot.jit_found.saturating_add(rows).max(self.found);
+                }
             }
-            Step::Answered(Answered::Found) => self.found = self.found.saturating_add(1),
-            Step::Answered(Answered::Made | Answered::Unkeyed) => self.made = self.made.saturating_add(1),
+            Step::Resolving { path } => {
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_active = true;
+                    if let Some(sym) = path {
+                        stored.snapshot.jit_symbol = FixedStr::new(sym);
+                    }
+                } else {
+                    self.progress = None;
+                    self.activity = None;
+                    self.dashboard = None;
+                    self.item = true;
+                    self.keep_path(path.unwrap_or(""));
+                }
+            }
+            Step::Answered(Answered::Found) => {
+                self.found = self.found.saturating_add(1);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_found = stored.snapshot.jit_found.saturating_add(1).max(self.found);
+                }
+            }
+            Step::Answered(Answered::Made | Answered::Unkeyed) => {
+                self.made = self.made.saturating_add(1);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_made = stored.snapshot.jit_made.saturating_add(1).max(self.made);
+                }
+            }
             Step::Started => {
                 self.progress = None;
                 self.activity = None;
                 self.dashboard = None;
+                self.test_tui = None;
                 self.started = true;
                 self.waiting_since = None;
             }
@@ -636,12 +680,14 @@ impl RunStatus {
                 self.progress = Some((stage, done, total));
                 self.activity = None;
                 self.dashboard = None;
+                self.test_tui = None;
                 self.item = false;
                 self.keep_path(detail.unwrap_or(""));
             }
             Step::Activity(activity) => {
                 self.activity = Some(StoredActivity::from_ref(activity, self.now));
                 self.dashboard = None;
+                self.test_tui = None;
                 self.progress = None;
                 self.item = false;
             }
@@ -657,6 +703,25 @@ impl RunStatus {
                 }
                 self.throughput.record(self.now, snapshot.done);
                 self.dashboard = Some(StoredDashboard { snapshot: *snapshot, recorded_at_ms: self.now });
+                self.test_tui = None;
+                self.activity = None;
+                self.progress = None;
+                self.item = false;
+            }
+            Step::TestTui(snapshot) => {
+                let mut snap = *snapshot;
+                snap.jit_made = snap.jit_made.max(self.made);
+                snap.jit_found = snap.jit_found.max(self.found);
+                if let Some(prev) = &self.test_tui {
+                    if !snap.jit_active {
+                        snap.jit_active = prev.snapshot.jit_active;
+                    }
+                    if snap.jit_symbol.is_empty() {
+                        snap.jit_symbol = prev.snapshot.jit_symbol;
+                    }
+                }
+                self.test_tui = Some(StoredTestTui { snapshot: snap, recorded_at_ms: self.now });
+                self.dashboard = None;
                 self.activity = None;
                 self.progress = None;
                 self.item = false;
@@ -688,16 +753,21 @@ impl RunStatus {
         self.path_cut = from > 0;
     }
 
-    /// Whether the current state wants the full-screen alt-screen dashboard (active dashboard
-    /// snapshot, no child process running, and terminal dimensions at least Medium `60x14`).
+    /// Whether the current state wants the full-screen alt-screen dashboard or Test TUI.
     fn wants_alt_screen(&self) -> bool {
-        !self.started
-            && self.dashboard.is_some()
-            && LayoutMode::for_size(self.caps.cols, self.caps.rows).uses_alt_screen()
+        if self.started {
+            return false;
+        }
+        if self.test_tui.is_some() {
+            return TestTuiLayout::for_size(self.caps.cols, self.caps.rows).uses_alt_screen();
+        }
+        self.dashboard.is_some() && LayoutMode::for_size(self.caps.cols, self.caps.rows).uses_alt_screen()
     }
 
     fn quiet_ms(&self) -> u64 {
-        if self.wants_alt_screen() {
+        if self.test_tui.is_some() {
+            RUN_QUIET_MS
+        } else if self.wants_alt_screen() {
             ALT_SCREEN_QUIET_MS
         } else {
             RUN_QUIET_MS
@@ -745,6 +815,22 @@ impl RunStatus {
             }
         }
         count.min(self.max_group_rows())
+    }
+
+    /// The live `blaze test` TUI frame as it would be drawn now, when a [`Step::TestTui`]
+    /// snapshot is active.
+    pub fn test_tui_frame(&self, prev_inline_rows: u16) -> Option<TestTuiFrame<'_>> {
+        let stored = self.test_tui.as_ref()?;
+        let drift_ms = self.now.saturating_sub(stored.recorded_at_ms);
+        Some(TestTuiFrame {
+            snapshot: &stored.snapshot,
+            elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
+            drift_ms,
+            prev_inline_rows,
+            cols: self.caps.cols,
+            rows: self.caps.rows,
+            unicode: self.caps.unicode,
+        })
     }
 
     /// The full-screen dashboard frame as it would be drawn now, when a [`Step::Dashboard`]
@@ -812,6 +898,13 @@ impl RunStatus {
             let prev_inline_rows = core::mem::replace(&mut self.drawn_rows, 0);
             self.in_alt_screen = true;
             let inline_to_erase = if entering { prev_inline_rows } else { 0 };
+            if let Some(tui) = self.test_tui_frame(inline_to_erase) {
+                return Some(if entering {
+                    StatusFrame::EnterTestTui(tui)
+                } else {
+                    StatusFrame::DrawTestTui(tui)
+                });
+            }
             if let Some(dash) = self.dashboard_frame(inline_to_erase) {
                 return Some(if entering {
                     StatusFrame::EnterAltScreen(dash)
@@ -823,8 +916,15 @@ impl RunStatus {
 
         let prev_rows = self.drawn_rows;
         // Use structured inline TUI block when activity is present (or Compact fallback of
-        // `Step::Dashboard`) and no child owns the terminal.
+        // `Step::Dashboard` / `Step::TestTui`) and no child owns the terminal.
         if !self.started {
+            if let Some(stored) = &self.test_tui {
+                let new_rows = compact_inline_rows(&stored.snapshot, self.caps.rows);
+                self.drawn_rows = new_rows;
+                if let Some(frame) = self.test_tui_frame(prev_rows) {
+                    return Some(StatusFrame::DrawTestInline { frame, prev_rows });
+                }
+            }
             if let Some(act) = &self.activity {
                 let kept = usize::from(act.group_count).min(self.max_group_rows());
                 self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
@@ -1015,7 +1115,7 @@ impl RunStatus {
         let has_path = self.item || self.progress.is_some();
         let path = core::str::from_utf8(&self.path[..self.path_len]).ok().filter(|path| has_path && !path.is_empty());
         let (word, progress) = match (self.item, self.progress, self.stage) {
-            (true, _, _) => ("compiling", None),
+            (true, _, _) => (if self.made == 0 && self.found > 0 { "loading cached" } else { "compiling" }, None),
             (false, Some((stage, done, total)), _) => (stage, Some((done, total))),
             (false, None, Some(stage)) => (stage.word(), None),
             (false, None, None) => ("starting", None),
@@ -1829,5 +1929,71 @@ mod tests {
             "bar must not show 100% while tasks are still active: {:?}",
             rows2[0].as_str()
         );
+    }
+
+    #[test]
+    fn loading_cached_jit_label_and_test_tui_step_lifecycle() {
+        // 1. Single-line StatusLine shows "loading cached" when made == 0 && found > 0, and
+        // "compiling" once made > 0.
+        let mut line = status(100);
+        line.see(200, Step::Answered(Answered::Found));
+        line.see(200, Step::Resolving { path: Some("ripgrep::flags::parse") });
+        let cached = shown(line.line(), &Terminal::PIPE);
+        assert!(cached.as_str().contains("loading cached"), "expected loading cached, got: {:?}", cached.as_str());
+        assert!(!cached.as_str().contains("compiling"), "must not say compiling when made == 0: {:?}", cached.as_str());
+
+        line.see(250, Step::Answered(Answered::Made));
+        let compiling = shown(line.line(), &Terminal::PIPE);
+        assert!(compiling.as_str().contains("compiling"), "expected compiling when made > 0: {:?}", compiling.as_str());
+
+        // 2. Step::TestTui through RunStatus respects < 150 ms zero-flash, enters alt-screen,
+        // carries JIT counters, emits OSC 9;4, and leaves cleanly on Step::Says and finish().
+        let mut rs = RunStatus::new(RunStatusOpts {
+            caps: Caps { live: true, cols: 140, rows: 24, unicode: true },
+            command: Command::Test,
+        });
+        let mut snap = TestTuiSnapshot::EMPTY;
+        snap.target = FixedStr::new("ripgrep");
+        snap.total_tests = 10;
+        snap.worker_slots = 8;
+        snap.push_suite(crate::SuiteRow::new("ripgrep/bin/rg", 10));
+        rs.see(100, Step::TestTui(&snap));
+        assert_eq!(rs.frame(), None, "must stay silent below 150ms");
+
+        rs.see(160, Step::Answered(Answered::Found));
+        rs.see(160, Step::Resolving { path: Some("rg::main") });
+        let Some(StatusFrame::EnterTestTui(enter)) = rs.frame() else {
+            panic!("expected EnterTestTui at 160ms");
+        };
+        assert_eq!(enter.snapshot.jit_found, 1);
+        assert_eq!(enter.snapshot.jit_made, 0);
+        assert_eq!(enter.snapshot.jit_phase_label(), "loading cached");
+
+        let ghostty = Terminal {
+            caps: blaze_report::Caps { color: true, links: false, width: Some(140) },
+            progress: true,
+            ..Terminal::PIPE
+        };
+        let mut raw = LineBuf::<65_536>::new();
+        encode_status(&StatusFrame::EnterTestTui(enter), &ghostty, &mut raw).expect("fits");
+        assert!(raw.as_str().contains("\x1b[?1049h"));
+        assert!(raw.as_str().contains("\x1b]9;4;1;0\x07"));
+
+        rs.see(220, Step::Says);
+        let leave = rs.frame().expect("LeaveAltScreen on Says");
+        assert_eq!(leave, StatusFrame::LeaveAltScreen);
+        let mut leave_raw = LineBuf::<256>::new();
+        encode_status(&leave, &ghostty, &mut leave_raw).expect("fits");
+        assert_eq!(leave_raw.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
+
+        // 3. Narrow terminal (< 60 cols) uses compact inline DrawTestInline without alt-screen.
+        let mut narrow = RunStatus::new(RunStatusOpts {
+            caps: Caps { live: true, cols: 52, rows: 10, unicode: true },
+            command: Command::Test,
+        });
+        narrow.see(200, Step::TestTui(&snap));
+        assert!(matches!(narrow.frame(), Some(StatusFrame::DrawTestInline { .. })));
+        assert!(!narrow.in_alt_screen());
+        assert!(matches!(narrow.finish(), Some(StatusFrame::Erase | StatusFrame::EraseLines(_))));
     }
 }

@@ -337,8 +337,11 @@ pub struct FnSig<'w> {
     pub using_params: &'w [UsingParam],
     /// True when `using {}` (explicitly empty / pure / sans-IO capability set) was written.
     pub explicit_empty_using: bool,
-    /// Explicit region name attached to the return type (`-> Ast in out`), if any.
+    /// Explicit region name attached to the return type (`-> Ast in out`), if any (first of `return_regions`).
     pub return_region: Option<Name>,
+    /// All explicit region names attached to the return type (`-> (Vec<A> in r1, Vec<B> in r2)`),
+    /// in left-to-right source order.
+    pub return_regions: &'w [Name],
     /// Explicit region names attached to input parameters `(param_index, region_name)`.
     pub param_regions: &'w [(u32, Name)],
     /// Declared (or inferred) partial-borrow field views per parameter index (`(param_idx, view)`),
@@ -1655,6 +1658,13 @@ impl Tabled for FnSig<'_> {
             }
             None => h.tag(0),
         }
+        if !self.return_regions.is_empty() {
+            h.tag(0x52);
+            h.u64(self.return_regions.len() as u64);
+            for &r in self.return_regions {
+                h.u64(r.0);
+            }
+        }
         h.u64(self.param_regions.len() as u64);
         for &(idx, r) in self.param_regions {
             h.u32(idx);
@@ -2547,6 +2557,13 @@ impl ContentHash for FnSig<'_> {
                 h.u64(r.0);
             }
             None => h.tag(0),
+        }
+        if !self.return_regions.is_empty() {
+            h.tag(0x52);
+            h.u64(self.return_regions.len() as u64);
+            for &r in self.return_regions {
+                h.u64(r.0);
+            }
         }
         h.u64(self.param_regions.len() as u64);
         for &(idx, r) in self.param_regions {

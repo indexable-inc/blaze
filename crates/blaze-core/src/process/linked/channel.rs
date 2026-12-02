@@ -308,12 +308,28 @@ impl DeadlineFd {
     }
 
     /// Waits for `events` by `deadline`, returning the `revents` set when ready or `None` on
-    /// deadline.
+    /// deadline or when the process's active [`crate::interrupt::CommandInterrupt`] self-pipe
+    /// wakes.
     fn poll_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
-        let mut poll = [PollFd::new(Fd::new(self.fd.as_raw_fd()), events)];
-        // wakes: the kernel, when the peer writes, reads or closes, or the deadline.
-        match crate::wait::readable(self.what, &mut poll, deadline.finite(), clock) {
-            Ok(Waited::Ready(_)) => Ok(Some(poll[0].found())),
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        let mut poll = [
+            PollFd::new(Fd::new(self.fd.as_raw_fd()), events),
+            PollFd::new(Fd::new(interrupt_fd.unwrap_or(-1)), PollEvents::IN),
+        ];
+        let count = if interrupt_fd.is_some() { 2 } else { 1 };
+        // wakes: the kernel, when the peer writes, reads or closes, a stop signal rings the
+        // command interrupt self-pipe, or the deadline.
+        match crate::wait::readable(self.what, &mut poll[..count], deadline.finite(), clock) {
+            Ok(Waited::Ready(_)) => {
+                let rev = poll[0].found();
+                if rev != PollEvents::NONE {
+                    Ok(Some(rev))
+                } else {
+                    // Woken by command interrupt self-pipe: return promptly so caller observes
+                    // cancellation immediately without sleeping to the full deadline.
+                    Ok(None)
+                }
+            }
             Ok(Waited::Deadline) => Ok(None),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
@@ -455,8 +471,9 @@ impl Channel {
     }
 
     /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
-    /// `want_write`) AND an optional [`WakePipe`] (`PollEvents::IN` on its read end). Returns
-    /// `(ready, woken)` where `woken` is `true` when `wake` signaled.
+    /// `want_write`), an optional [`WakePipe`] (`PollEvents::IN` on its read end), and the
+    /// process's active [`crate::interrupt::CommandInterrupt`] self-pipe (`wake_fd`). Returns
+    /// `(ready, woken)` where `woken` is `true` when `wake` or the command interrupt pipe signaled.
     pub fn wait_ready_or_wake(
         &self,
         want_read: bool,
@@ -488,10 +505,12 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        if (events == PollEvents::NONE && wake.is_none() && extra_read.is_none()) || deadline.passed(clock.now()) {
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        if (events == PollEvents::NONE && wake.is_none() && extra_read.is_none() && interrupt_fd.is_none()) || deadline.passed(clock.now()) {
             return Ok(PollReady::default());
         }
         let mut poll = [
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
             PollFd::new(Fd::new(-1), PollEvents::NONE),
             PollFd::new(Fd::new(-1), PollEvents::NONE),
             PollFd::new(Fd::new(-1), PollEvents::NONE),
@@ -521,8 +540,16 @@ impl Channel {
         } else {
             None
         };
+        let interrupt_idx = if let Some(fd) = interrupt_fd {
+            poll[count] = PollFd::new(Fd::new(fd), PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
         // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, `extra_read`
-        // receives child PTY output, or `deadline` passes.
+        // receives child PTY output, a stop signal rings the command interrupt self-pipe, or `deadline` passes.
         match crate::wait::readable(self.end.what, &mut poll[..count], deadline.finite(), clock) {
             Ok(Waited::Ready(_)) => {
                 let hup_mask = (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits();
@@ -537,12 +564,13 @@ impl Channel {
                     }
                     None => ChannelReady::default(),
                 };
-                let woken = wake_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
+                let worker_woken = wake_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
+                let interrupt_woken = interrupt_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
                 let extra_readable = extra_idx.is_some_and(|i| {
                     let rev = poll[i].found();
                     rev.contains(PollEvents::IN) || (rev.bits() & hup_mask != 0)
                 });
-                Ok(PollReady { channel, woken, extra_readable })
+                Ok(PollReady { channel, woken: worker_woken || interrupt_woken, extra_readable })
             }
             Ok(Waited::Deadline) => Ok(PollReady::default()),
             Err(error) => Err(ChannelError::Os {

@@ -230,6 +230,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
             return Err(refuse(LinkOp::Watch, os_of(&error)));
         }
     };
+    let interrupt_pgid = link.own_group.then(|| crate::interrupt::register_child_target(-spawned.pid));
     let child = LinkedChild {
         pid: spawned.pid,
         // clone: once per linked start, the program's path its errors name.
@@ -242,6 +243,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         #[cfg(target_os = "macos")]
         watch,
         listed,
+        interrupt_pgid,
     };
     Ok(Started { child, stdout: spawned.stdout, stderr: spawned.stderr })
 }

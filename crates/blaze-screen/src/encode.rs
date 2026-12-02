@@ -7,12 +7,11 @@
 use core::fmt;
 use core::fmt::Write as _;
 
-use blaze_report::{
-    palette::Token,
-    terminal::{Progress, Terminal},
-};
+use blaze_report::{palette::Token, terminal::Terminal};
 
+use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine, WorkKind};
+use crate::test_tui::{TestTuiAction, encode_test_tui_action};
 
 /// The run's live line ([`crate::RunStatus`]) as the bytes a terminal takes, onto `out`.
 ///
@@ -24,30 +23,87 @@ use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine
 /// it is. An erase is EL from the cursor: what the draw wrote, and nothing before it.
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
-        StatusFrame::Erase => out.write_str("\x1b[K"),
-        StatusFrame::EraseLines(rows) => encode_erase_lines(*rows, out),
+        StatusFrame::Erase => {
+            out.write_str("\x1b[K")?;
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+        }
+        StatusFrame::EraseLines(rows) => {
+            encode_erase_lines(*rows, out)?;
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+        }
         StatusFrame::Draw(line) => {
             out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
             status_text(line, terminal, out)?;
-            out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")
+            out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")?;
+            write_osc_progress(out, line_osc_progress(line), terminal.progress, terminal.tmux)
         }
-        StatusFrame::DrawBlock(block) => encode_block(block, terminal, out),
+        StatusFrame::DrawBlock(block) => {
+            encode_block(block, terminal, out)?;
+            write_osc_progress(out, block_osc_progress(block), terminal.progress, terminal.tmux)
+        }
         StatusFrame::EnterAltScreen(dash) => {
             if dash.prev_inline_rows > 0 {
                 encode_erase_lines(dash.prev_inline_rows, out)?;
             }
             out.write_str("\x1b[?1049h\x1b[?25l")?;
             crate::dashboard::encode_dashboard(dash, terminal, out)?;
-            write_osc94_progress(terminal, Progress::Normal(dash.progress_percent()), out)
+            let osc = if dash.snapshot.total == 0 {
+                OscProgress::Indeterminate
+            } else {
+                OscProgress::Normal(dash.progress_percent())
+            };
+            write_osc_progress(out, osc, terminal.progress, terminal.tmux)
         }
         StatusFrame::DrawDashboard(dash) => {
             crate::dashboard::encode_dashboard(dash, terminal, out)?;
-            write_osc94_progress(terminal, Progress::Normal(dash.progress_percent()), out)
+            let osc = if dash.snapshot.total == 0 {
+                OscProgress::Indeterminate
+            } else {
+                OscProgress::Normal(dash.progress_percent())
+            };
+            write_osc_progress(out, osc, terminal.progress, terminal.tmux)
+        }
+        StatusFrame::EnterTestTui(tui) => {
+            encode_test_tui_action(&TestTuiAction::EnterAltScreen(*tui), terminal, out)
+        }
+        StatusFrame::DrawTestTui(tui) => {
+            encode_test_tui_action(&TestTuiAction::DrawAltScreen(*tui), terminal, out)
+        }
+        StatusFrame::DrawTestInline { frame, prev_rows } => {
+            encode_test_tui_action(&TestTuiAction::DrawInline { frame: *frame, prev_rows: *prev_rows }, terminal, out)
         }
         StatusFrame::LeaveAltScreen => {
             out.write_str("\x1b[?25h\x1b[?7h\x1b[?1049l")?;
-            write_osc94_progress(terminal, Progress::Clear, out)
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
         }
+    }
+}
+
+fn line_osc_progress(line: &StatusLine<'_>) -> OscProgress {
+    match line.progress {
+        Some((done, total)) if total > 0 => {
+            let pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
+                .unwrap_or(100)
+                .min(100);
+            OscProgress::Normal(pct)
+        }
+        _ => OscProgress::Indeterminate,
+    }
+}
+
+fn block_osc_progress(block: &StatusBlock<'_>) -> OscProgress {
+    match block.progress {
+        Some((done, total)) if total > 0 => {
+            let cap = block.progress_cap.min(10).saturating_mul(10);
+            let mut pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
+                .unwrap_or(100)
+                .min(cap);
+            if block.active > 0 && done >= total && pct >= 100 {
+                pct = 99;
+            }
+            OscProgress::Normal(pct)
+        }
+        _ => OscProgress::Indeterminate,
     }
 }
 
@@ -60,26 +116,6 @@ fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
         out.write_str("\r\n\x1b[2K")?;
     }
     write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
-}
-
-/// Zero-allocation `#![no_std]` emitter for OSC 9;4 native terminal progress matching
-/// `blaze_report::terminal::Terminal::progress_into` (including tmux passthrough).
-fn write_osc94_progress(terminal: &Terminal, progress: Progress, out: &mut dyn fmt::Write) -> fmt::Result {
-    if !terminal.progress {
-        return Ok(());
-    }
-    let (state, percent) = match progress {
-        Progress::Clear => (0u8, 0u8),
-        Progress::Normal(it) => (1, it.min(100)),
-        Progress::Error(it) => (2, it.min(100)),
-        Progress::Indeterminate => (3, 0),
-        Progress::Paused(it) => (4, it.min(100)),
-    };
-    if terminal.tmux {
-        write!(out, "\x1bPtmux;\x1b\x1b]9;4;{state};{percent}\x07\x1b\\")
-    } else {
-        write!(out, "\x1b]9;4;{state};{percent}\x07")
-    }
 }
 
 /// Formats `ms` as a compact live timer (`0.4s`, `42.1s`, `2m05s`).

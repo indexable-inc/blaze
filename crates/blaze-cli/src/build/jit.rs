@@ -560,6 +560,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let loop_res: Result<(), CliError> = (|| {
         let _span = cx.span("build: pgo pre-warm");
         while row < walk.len() && steps < max_steps && !wanted.is_empty() {
+            crate::check_cancelled()?;
             if cx.check().is_err() {
                 break;
             }

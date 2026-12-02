@@ -37,14 +37,14 @@
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
 use blaze_flow_lower::linear::{
-    Callee, DropWithNeedKind, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
+    Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
     LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
 };
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
-use super::super::drop_with::{self, ImplPattern};
+use super::super::drop_with::{self, CandidateBinding, ImplPattern, MatchedNeed, MultiResolveOutcome};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
@@ -118,10 +118,156 @@ impl Summaries<'_> {
 }
 
 /// View of [`Summaries`] paired with the head store's type table so [`LinearFacts`] can match
-/// `DropWith<C>` impl patterns without copying types.
+/// multi-impl and structural composite `DropWith<C>` patterns cleanly.
 struct LinearView<'a, 's> {
     s: &'a Summaries<'a>,
     store_tys: tc::PTys<'s>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> LinearView<'a, '_> {
+    /// Whether `ty` (in `tys`) holds any linear value according to `self.s`.
+    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match tys.node(ty) {
+            Ok(tc::PNode::Adt(k, args)) => {
+                let Some(n) = self.s.node(k) else {
+                    return false;
+                };
+                if n.adt.mark == Mark::Linear || n.adt.holds.fixed & HOLDS_LINEAR != 0 {
+                    return true;
+                }
+                if n.adt.holds.args != 0
+                    && let Ok(list) = tys.list(args)
+                {
+                    for (j, &a) in list.iter().enumerate().take(64) {
+                        if n.adt.holds.args & (1u64 << j) != 0 && self.ty_holds_linear(tys, a, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
+                tys.list(l).is_ok_and(|sl| sl.iter().any(|&e| self.ty_holds_linear(tys, e, depth + 1)))
+            }
+            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => {
+                self.ty_holds_linear(tys, e, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Recursively resolves `DropWith<C>` (direct multi-impl or structural composite) for `ty` in
+    /// `work_tys` against `candidates`.
+    fn resolve_ty_in_work(
+        &self,
+        work_tys: &mut tc::PortableTys<'a>,
+        ty: tc::PTy,
+        candidates: &[CandidateBinding],
+        scratch: &mut AVec<'a, tc::drop_with::ScopeBinding>,
+        depth: u32,
+    ) -> Option<Result<(), LinearKind>> {
+        if depth > 16 {
+            return None;
+        }
+        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
+        let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(self.alloc);
+        drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs, self.alloc);
+        if !needs.is_empty() {
+            return Some(
+                match drop_with::select_need_for_candidates(
+                    needs.as_slice(),
+                    candidates,
+                    self.store_tys,
+                    work_tys.view(),
+                    scratch,
+                ) {
+                    MultiResolveOutcome::Resolved { .. } => Ok(()),
+                    MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
+                    MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
+                    MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
+                    MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
+                },
+            );
+        }
+
+        // Non-linear sibling field inside a composite needs no `DropWith` context.
+        if !self.ty_holds_linear(work_tys.view(), ty, 0) {
+            return if depth == 0 { None } else { Some(Ok(())) };
+        }
+
+        // Structural composite auto-`DropWith<C>`: decompose structs, enums, tuples, records, arrays.
+        let node = work_tys.view().node(ty).ok()?;
+        match node {
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+                let mut elems: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                elems.extend_from_slice(work_tys.view().list(l).ok()?);
+                let mut saw_linear = false;
+                for &elem in elems.iter() {
+                    if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                        continue;
+                    }
+                    saw_linear = true;
+                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)? {
+                        Ok(()) => {}
+                        Err(k) => return Some(Err(k)),
+                    }
+                }
+                if saw_linear || depth > 0 { Some(Ok(())) } else { None }
+            }
+            tc::PNode::Array(elem, _) => {
+                if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                    return if depth == 0 { None } else { Some(Ok(())) };
+                }
+                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)
+            }
+            tc::PNode::Adt(adt_k, args) => {
+                let n = self.s.node(adt_k)?;
+                // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear.
+                if n.adt.mark == Mark::Linear {
+                    return None;
+                }
+                if n.inert {
+                    return if depth == 0 { None } else { Some(Ok(())) };
+                }
+                let (v_start, v_count) = n.variants?;
+                let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                subst_args.extend_from_slice(work_tys.view().list(args).ok()?);
+                let mut saw_linear = false;
+                for v in v_start..v_start + v_count {
+                    let (f_start, f_count) = self.s.variants[v as usize];
+                    for f in f_start..f_start + f_count {
+                        let (raw_fty, f_holds) = self.s.fields[f as usize];
+                        if f_holds.fixed & HOLDS_LINEAR == 0 && f_holds.args == 0 {
+                            continue;
+                        }
+                        let fty = drop_with::copy_ty_into_portable(
+                            None,
+                            self.store_tys,
+                            raw_fty,
+                            subst_args.as_slice(),
+                            work_tys,
+                            self.alloc,
+                            0,
+                        )?;
+                        if !self.ty_holds_linear(work_tys.view(), fty, 0) {
+                            continue;
+                        }
+                        saw_linear = true;
+                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, depth + 1)? {
+                            Ok(()) => {}
+                            Err(k) => return Some(Err(k)),
+                        }
+                    }
+                }
+                if saw_linear || depth > 0 { Some(Ok(())) } else { None }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl LinearFacts for LinearView<'_, '_> {
@@ -161,18 +307,35 @@ impl LinearFacts for LinearView<'_, '_> {
         self.s.consumes_params
     }
 
-    fn drop_with_context_kind(&self, tys: tc::PTys<'_>, self_ty: tc::PTy) -> Option<DropWithNeedKind> {
-        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
-        let matched = drop_with::resolve_need(&lookup, self.store_tys, tys, self_ty)?;
-        Some(matched.kind.to_linear_kind())
+    fn may_have_drop_with(&self, _tys: tc::PTys<'_>, _self_ty: tc::PTy) -> bool {
+        !self.s.drop_with_impls.is_empty()
     }
 
-    fn drop_with_binding_matches(&self, tys: tc::PTys<'_>, self_ty: tc::PTy, binding_base_ty: tc::PTy) -> bool {
-        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
-        let Some(matched) = drop_with::resolve_need(&lookup, self.store_tys, tys, self_ty) else {
-            return false;
-        };
-        drop_with::binding_matches(&matched, self.store_tys, tys, binding_base_ty)
+    fn resolve_drop_with(
+        &self,
+        tys: tc::PTys<'_>,
+        self_ty: tc::PTy,
+        candidates: &[DropWithCandidate],
+    ) -> Option<Result<(), LinearKind>> {
+        if self.s.drop_with_impls.is_empty() {
+            return None;
+        }
+        let mut work_tys = tc::PortableTys::new_in(self.alloc);
+        let root_ty = drop_with::copy_ty_into_portable(None, tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
+        let mut work_cands: AVec<'_, CandidateBinding> = AVec::with_capacity_in(candidates.len(), self.alloc);
+        for c in candidates {
+            if let Some(bt) = drop_with::copy_ty_into_portable(None, tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
+                work_cands.push(CandidateBinding {
+                    local: c.local,
+                    base_ty: bt,
+                    form: c.form,
+                    initialized: c.initialized,
+                    borrow: c.borrow,
+                });
+            }
+        }
+        let mut scratch = AVec::new_in(self.alloc);
+        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.as_slice(), &mut scratch, 0)
     }
 }
 
@@ -338,11 +501,20 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     // Gather `DropWith<C>` impl patterns for every reached ADT and 2-tuple so `check_linear` can
     // resolve contextual teardown via `blaze_typeck::rules::drop_with::resolve_drop_with_context`.
     if let Some(dw_tr) = langs.drop_with {
-        let mut shapes: AVec<'a, tc::Shape> = AVec::with_capacity_in(g.s.nodes.len() + 1, alloc);
+        let mut shapes: AVec<'a, tc::Shape> = AVec::with_capacity_in(g.s.nodes.len() + 4, alloc);
         for n in g.s.nodes.iter() {
             shapes.push(tc::Shape::Adt(n.key));
         }
         shapes.push(tc::Shape::Tuple(2));
+        shapes.push(tc::Shape::Array);
+        for &t in seen.iter() {
+            if let Ok(tc::PNode::Tuple(l)) = tys.node(t)
+                && let Ok(sl) = tys.list(l)
+                && let Ok(arity) = u32::try_from(sl.len())
+            {
+                shapes.push(tc::Shape::Tuple(arity));
+            }
+        }
         shapes.sort_unstable();
         shapes.dedup();
         for &shape in shapes.iter() {
@@ -706,6 +878,9 @@ fn file_reads(s: &Summaries<'_>, reads: &mut AVec<'_, Read>) {
             dh.u32(p.generics);
             dh.u32(p.self_ty.0);
             dh.u32(p.ctx_ty.0);
+            for d in p.delegates {
+                dh.u32(d.map_or(u32::MAX, |t| t.0));
+            }
         }
         reads.push(Read {
             fact: Fact { kind: FactKind::BorrowAdt, key: n.key.0, detail: DROP_WITH_DETAIL },
@@ -970,7 +1145,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
-    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view() };
+    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view(), alloc };
     let refused = match check_linear(&view, done, &lowering, &linear_view, show, alloc) {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {

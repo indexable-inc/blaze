@@ -34,7 +34,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_body::body::{ExprId, ItemKey, Mutbl, NONE, PNode, PTy, Role};
+use blaze_body::body::{ExprId, ItemKey, Mutbl, NONE, PNode, PTy, PTys, Role};
 use blaze_body::{
     AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BorrowKind,
     BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Loan, Local, LocalDecl, LocalKind,
@@ -44,7 +44,7 @@ use blaze_body::{
 
 use crate::facts::{
     DropFacts, DropState, DropWithCallee, DropWithContextPass, DropWithCtxTy, DropWithPlan, Field,
-    NeedsDrop, Part, PartState,
+    NeedsDrop, Part, PartState, StructuralDropNode, StructuralDropTree, StructuralProj,
 };
 
 /// Why a body could not be elaborated, naming the row.
@@ -118,6 +118,9 @@ pub fn elaborate_planted<F: DropFacts, A: Allocator + Copy>(
         drop_with_callees: Vec::new_in(alloc),
         ctx_ref_temps: Vec::new_in(alloc),
         ret_temps: Vec::new_in(alloc),
+        struct_nodes: Vec::new_in(alloc),
+        struct_seq: Vec::new_in(alloc),
+        struct_arms: Vec::new_in(alloc),
         pending: Vec::new_in(alloc),
         deferred_drop_with: Vec::new_in(alloc),
         emitted_input_loans: 0,
@@ -188,6 +191,17 @@ struct DropWithSpec {
     ret_place: Place,
 }
 
+/// Compiled structural teardown node inside `Elab` (all places, specs, flags, and discr temps
+/// already allocated during `plan`).
+#[derive(Clone, Copy)]
+enum CompiledNode {
+    Elide,
+    NormalDrop { place: Place, flag: Option<u32> },
+    DropWith { place: Place, spec: u32, flag: Option<u32> },
+    Seq { start: u32, end: u32 },
+    Enum { place: Place, discr: Place, start: u32, end: u32 },
+}
+
 /// What a statement row becomes.
 #[derive(Clone, Copy)]
 enum Plan {
@@ -202,6 +216,8 @@ enum Plan {
     Enum { discr: Place, start: u32, end: u32 },
     /// Contextual `DropWith<C>` teardown (`drop_withs[spec]`), optionally guarded by `flag`.
     DropWith { spec: u32, flag: Option<u32> },
+    /// Compiler-synthesized structural teardown (`struct_nodes[root]`), optionally guarded by `flag`.
+    Structural { root: u32, flag: Option<u32> },
 }
 
 /// A block made by the pass, filled after the input block that made it.
@@ -221,6 +237,25 @@ enum Pending {
         flag: u32,
         place: Place,
         spec: u32,
+        target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    },
+    /// A deferred compiler-synthesized structural teardown block (`struct_nodes[root]`).
+    Structural {
+        block: Block,
+        root: u32,
+        target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    },
+    /// The guarded side of a flag test for a structural teardown: clear the flag, then tear down.
+    GuardedStructural {
+        block: Block,
+        flag: u32,
+        root: u32,
         target: Block,
         unwind: Unwind,
         kind: BlockKind,
@@ -255,6 +290,10 @@ struct Elab<'v, 'f, F: DropFacts, A: Allocator + Copy> {
     ctx_ref_temps: Vec<(PTy, Local, Place), A>,
     /// Reusable unit return temporaries for `DropWith<C>` calls, keyed by `unit_ty`.
     ret_temps: Vec<(PTy, Place), A>,
+    /// Compiled structural teardown tree nodes, child sequences, and enum arms.
+    struct_nodes: Vec<CompiledNode, A>,
+    struct_seq: Vec<u32, A>,
+    struct_arms: Vec<(u128, u32), A>,
     pending: Vec<Pending, A>,
     /// `DropWith` blocks deferred until all input blocks (and their original loans) have been copied.
     deferred_drop_with: Vec<Pending, A>,
@@ -534,6 +573,23 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     }
                 };
             }
+            DropWithPlan::Elide => {
+                return Ok(Plan::Remove);
+            }
+            DropWithPlan::Structural { root } => {
+                let flag = match self.facts.at(stmt) {
+                    DropState::Uninit => return Ok(Plan::Remove),
+                    DropState::Init => None,
+                    DropState::Maybe => Some(self.flag_for(place)?),
+                    DropState::Partial(_) | DropState::Enum { .. } => None,
+                };
+                let tree = self.facts.structural_drops();
+                let compiled_root = self.compile_structural_node(stmt, place, tree, root, None, 0)?;
+                if matches!(self.struct_nodes.get(compiled_root as usize), Some(CompiledNode::Elide)) {
+                    return Ok(Plan::Remove);
+                }
+                return Ok(Plan::Structural { root: compiled_root, flag });
+            }
             DropWithPlan::Elaborate {
                 callee,
                 context_local,
@@ -548,72 +604,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                         return Err(ElabError::BadPart { stmt });
                     }
                 };
-                let (callee_id, resolved_ctx_ty) = match callee {
-                    DropWithCallee::Interned(id) => (id, None),
-                    DropWithCallee::Method { key, self_ty, ctx_ty } => {
-                        let resolved = match ctx_ty {
-                            DropWithCtxTy::Direct(t) => t,
-                            DropWithCtxTy::SharedRef(base) => self
-                                .b
-                                .intern_ty(PNode::Ref(Mutbl::Not, base))
-                                .map_err(ElabError::Build)?,
-                            DropWithCtxTy::MutRef(base) => self
-                                .b
-                                .intern_ty(PNode::Ref(Mutbl::Mut, base))
-                                .map_err(ElabError::Build)?,
-                        };
-                        let id = if let Some(&(_, _, _, existing)) = self
-                            .drop_with_callees
-                            .iter()
-                            .find(|&&(k, s, c, _)| k == key && s == self_ty && c == resolved)
-                        {
-                            existing
-                        } else {
-                            let args = self
-                                .b
-                                .intern_list(&[self_ty, resolved])
-                                .map_err(ElabError::Build)?;
-                            let id = self.b.callee(Callee::Method { key, args });
-                            self.drop_with_callees.push((key, self_ty, resolved, id));
-                            id
-                        };
-                        (id, Some(resolved))
-                    }
-                };
-                let arg = match pass {
-                    DropWithContextPass::Borrow { borrow_mut, context_ref_ty } => {
-                        let Some(ref_ty) = context_ref_ty.or(resolved_ctx_ty) else {
-                            return Err(ElabError::BadPart { stmt });
-                        };
-                        let ctx_place = self.b.local_place(context_local);
-                        let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
-                        DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
-                    }
-                    DropWithContextPass::Reborrow { borrow_mut, context_ref_ty } => {
-                        let Some(ref_ty) = context_ref_ty.or(resolved_ctx_ty) else {
-                            return Err(ElabError::BadPart { stmt });
-                        };
-                        let base_place = self.b.local_place(context_local);
-                        let ctx_place = self.b.project(base_place, Proj::Deref);
-                        let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
-                        DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
-                    }
-                    DropWithContextPass::CopyLocal => {
-                        let ctx_place = self.b.local_place(context_local);
-                        DropWithArg::Copy { ctx_place }
-                    }
-                };
-                let ret_ty = match unit_ty {
-                    Some(t) => t,
-                    None => {
-                        let empty = self.b.intern_list(&[]).map_err(ElabError::Build)?;
-                        self.b.intern_ty(PNode::Tuple(empty)).map_err(ElabError::Build)?
-                    }
-                };
-                let ret_place = self.ret_temp(ret_ty);
-                let spec = u32::try_from(self.drop_withs.len())
-                    .map_err(|_| ElabError::BadPart { stmt })?;
-                self.drop_withs.push(DropWithSpec { callee: callee_id, arg, ret_place });
+                let spec = self.build_drop_with_spec(stmt, callee, context_local, pass, unit_ty, None)?;
                 return Ok(Plan::DropWith { spec, flag });
             }
         }
@@ -664,6 +655,267 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
         let place = self.b.local_place(local);
         self.ctx_ref_temps.push((ty, local, place));
         (local, place)
+    }
+
+    /// Imports a `PTy` from `src` (the structural drop tree's type table) into `self.b`'s overlay.
+    fn import_tree_ty(&mut self, src: PTys<'_>, ty: PTy, depth: u32) -> Result<PTy, ElabError> {
+        if depth > 64 {
+            return Err(ElabError::BadPart { stmt: Stmt(0) });
+        }
+        let node = src.node(ty).map_err(|_| ElabError::BadPart { stmt: Stmt(0) })?;
+        let mapped = match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Param(_)
+            | PNode::ConstParam(_)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_) => node,
+            PNode::Ref(m, inner) => PNode::Ref(m, self.import_tree_ty(src, inner, depth + 1)?),
+            PNode::OutRef(inner) => PNode::OutRef(self.import_tree_ty(src, inner, depth + 1)?),
+            PNode::Ptr(m, inner) => PNode::Ptr(m, self.import_tree_ty(src, inner, depth + 1)?),
+            PNode::Slice(inner) => PNode::Slice(self.import_tree_ty(src, inner, depth + 1)?),
+            PNode::Array(elem, len) => {
+                let elem = self.import_tree_ty(src, elem, depth + 1)?;
+                let len = self.import_tree_ty(src, len, depth + 1)?;
+                PNode::Array(elem, len)
+            }
+            PNode::ConstValue { ty: ct, bits } => {
+                let ct = self.import_tree_ty(src, ct, depth + 1)?;
+                PNode::ConstValue { ty: ct, bits }
+            }
+            PNode::Future(e, a, b) => {
+                let a = self.import_tree_ty(src, a, depth + 1)?;
+                let b = self.import_tree_ty(src, b, depth + 1)?;
+                PNode::Future(e, a, b)
+            }
+            PNode::Pat(base, list) => {
+                let base = self.import_tree_ty(src, base, depth + 1)?;
+                let list = self.import_tree_list(src, list, depth + 1)?;
+                PNode::Pat(base, list)
+            }
+            PNode::Tuple(list) => PNode::Tuple(self.import_tree_list(src, list, depth + 1)?),
+            PNode::Record(s, list) => PNode::Record(s, self.import_tree_list(src, list, depth + 1)?),
+            PNode::Union(list) => PNode::Union(self.import_tree_list(src, list, depth + 1)?),
+            PNode::Adt(k, list) => PNode::Adt(k, self.import_tree_list(src, list, depth + 1)?),
+            PNode::FnDef(k, list) => PNode::FnDef(k, self.import_tree_list(src, list, depth + 1)?),
+            PNode::FnPtr(list, hdr) => PNode::FnPtr(self.import_tree_list(src, list, depth + 1)?, hdr),
+            PNode::Closure { owner, ordinal, args } => PNode::Closure {
+                owner,
+                ordinal,
+                args: self.import_tree_list(src, args, depth + 1)?,
+            },
+            PNode::Coroutine { owner, ordinal, args } => PNode::Coroutine {
+                owner,
+                ordinal,
+                args: self.import_tree_list(src, args, depth + 1)?,
+            },
+            PNode::Alias { trait_, name, args } => PNode::Alias {
+                trait_,
+                name,
+                args: self.import_tree_list(src, args, depth + 1)?,
+            },
+            PNode::Opaque(k, list) => PNode::Opaque(k, self.import_tree_list(src, list, depth + 1)?),
+            PNode::Dynamic(list) => PNode::Dynamic(self.import_tree_list(src, list, depth + 1)?),
+            PNode::ExTrait(k, list) => PNode::ExTrait(k, self.import_tree_list(src, list, depth + 1)?),
+            PNode::ExProj { trait_, name, args, term } => {
+                let args = self.import_tree_list(src, args, depth + 1)?;
+                let term = self.import_tree_ty(src, term, depth + 1)?;
+                PNode::ExProj { trait_, name, args, term }
+            }
+        };
+        self.b.intern_ty(mapped).map_err(ElabError::Build)
+    }
+
+    fn import_tree_list(&mut self, src: PTys<'_>, list: blaze_body::body::List, depth: u32) -> Result<blaze_body::body::List, ElabError> {
+        let items = src.list(list).map_err(|_| ElabError::BadPart { stmt: Stmt(0) })?;
+        let mut mapped: Vec<PTy, A> = Vec::with_capacity_in(items.len(), self.alloc);
+        for &it in items {
+            mapped.push(self.import_tree_ty(src, it, depth)?);
+        }
+        self.b.intern_list(mapped.as_slice()).map_err(ElabError::Build)
+    }
+
+    fn import_opt_ty(&mut self, tree_tys: Option<PTys<'_>>, ty: PTy) -> Result<PTy, ElabError> {
+        match tree_tys {
+            Some(src) => self.import_tree_ty(src, ty, 0),
+            None => Ok(ty),
+        }
+    }
+
+    /// Builds a deduplicated `DropWithSpec` for either a direct `DropWithPlan::Elaborate` or a
+    /// `StructuralDropNode::DropWith`.
+    fn build_drop_with_spec(
+        &mut self,
+        stmt: Stmt,
+        callee: DropWithCallee,
+        context_local: Local,
+        pass: DropWithContextPass,
+        unit_ty: Option<PTy>,
+        tree_tys: Option<PTys<'_>>,
+    ) -> Result<u32, ElabError> {
+        let (callee_id, resolved_ctx_ty) = match callee {
+            DropWithCallee::Interned(id) => (id, None),
+            DropWithCallee::Method { key, self_ty, ctx_ty } => {
+                let self_ty = self.import_opt_ty(tree_tys, self_ty)?;
+                let resolved = match ctx_ty {
+                    DropWithCtxTy::Direct(t) => self.import_opt_ty(tree_tys, t)?,
+                    DropWithCtxTy::SharedRef(base) => {
+                        let base = self.import_opt_ty(tree_tys, base)?;
+                        self.b.intern_ty(PNode::Ref(Mutbl::Not, base)).map_err(ElabError::Build)?
+                    }
+                    DropWithCtxTy::MutRef(base) => {
+                        let base = self.import_opt_ty(tree_tys, base)?;
+                        self.b.intern_ty(PNode::Ref(Mutbl::Mut, base)).map_err(ElabError::Build)?
+                    }
+                };
+                let id = if let Some(&(_, _, _, existing)) = self
+                    .drop_with_callees
+                    .iter()
+                    .find(|&&(k, s, c, _)| k == key && s == self_ty && c == resolved)
+                {
+                    existing
+                } else {
+                    let args = self.b.intern_list(&[self_ty, resolved]).map_err(ElabError::Build)?;
+                    let id = self.b.callee(Callee::Method { key, args });
+                    self.drop_with_callees.push((key, self_ty, resolved, id));
+                    id
+                };
+                (id, Some(resolved))
+            }
+        };
+        let arg = match pass {
+            DropWithContextPass::Borrow { borrow_mut, context_ref_ty } => {
+                let ref_ty = match context_ref_ty {
+                    Some(t) => Some(self.import_opt_ty(tree_tys, t)?),
+                    None => resolved_ctx_ty,
+                };
+                let Some(ref_ty) = ref_ty else {
+                    return Err(ElabError::BadPart { stmt });
+                };
+                let ctx_place = self.b.local_place(context_local);
+                let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
+                DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
+            }
+            DropWithContextPass::Reborrow { borrow_mut, context_ref_ty } => {
+                let ref_ty = match context_ref_ty {
+                    Some(t) => Some(self.import_opt_ty(tree_tys, t)?),
+                    None => resolved_ctx_ty,
+                };
+                let Some(ref_ty) = ref_ty else {
+                    return Err(ElabError::BadPart { stmt });
+                };
+                let base_place = self.b.local_place(context_local);
+                let ctx_place = self.b.project(base_place, Proj::Deref);
+                let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
+                DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
+            }
+            DropWithContextPass::CopyLocal => {
+                let ctx_place = self.b.local_place(context_local);
+                DropWithArg::Copy { ctx_place }
+            }
+        };
+        let ret_ty = match unit_ty {
+            Some(t) => self.import_opt_ty(tree_tys, t)?,
+            None => {
+                let empty = self.b.intern_list(&[]).map_err(ElabError::Build)?;
+                self.b.intern_ty(PNode::Tuple(empty)).map_err(ElabError::Build)?
+            }
+        };
+        let ret_place = self.ret_temp(ret_ty);
+        let spec = u32::try_from(self.drop_withs.len()).map_err(|_| ElabError::BadPart { stmt })?;
+        self.drop_withs.push(DropWithSpec { callee: callee_id, arg, ret_place });
+        Ok(spec)
+    }
+
+    /// Recursively compiles a [`StructuralDropNode`] at `place` into `self.struct_nodes`,
+    /// projecting all child places and interning all types/callees/temps up front during `plan`.
+    fn compile_structural_node(
+        &mut self,
+        stmt: Stmt,
+        place: Place,
+        tree: StructuralDropTree<'_>,
+        node_idx: u32,
+        node_flag: Option<u32>,
+        depth: u32,
+    ) -> Result<u32, ElabError> {
+        if depth > 32 {
+            return Err(ElabError::BadPart { stmt });
+        }
+        let Some(&node) = tree.nodes.get(node_idx as usize) else {
+            return Err(ElabError::BadPart { stmt });
+        };
+        let compiled = match node {
+            StructuralDropNode::Elide => CompiledNode::Elide,
+            StructuralDropNode::NormalDrop => CompiledNode::NormalDrop { place, flag: node_flag },
+            StructuralDropNode::DropWith { callee, context_local, pass, unit_ty } => {
+                let spec = self.build_drop_with_spec(stmt, callee, context_local, pass, unit_ty, tree.types)?;
+                CompiledNode::DropWith { place, spec, flag: node_flag }
+            }
+            StructuralDropNode::Fields { start, end } => {
+                let slice = tree.fields.get(start as usize..end as usize).ok_or(ElabError::BadPart { stmt })?;
+                let mut child_ids: Vec<u32, A> = Vec::with_capacity_in(slice.len(), self.alloc);
+                for f in slice {
+                    let proj = match f.proj {
+                        StructuralProj::Field { index, ty } => {
+                            let ty = self.import_opt_ty(tree.types, ty)?;
+                            Proj::Field { index, ty }
+                        }
+                        StructuralProj::ConstIndex { offset, min_length } => {
+                            Proj::ConstIndex { offset, min_length, from_end: false }
+                        }
+                    };
+                    let child_place = self.b.project(place, proj);
+                    let cflag = if f.maybe_flag { Some(self.flag_for(child_place)?) } else { None };
+                    let cid = self.compile_structural_node(stmt, child_place, tree, f.node, cflag, depth + 1)?;
+                    if !matches!(self.struct_nodes.get(cid as usize), Some(CompiledNode::Elide)) {
+                        child_ids.push(cid);
+                    }
+                }
+                if child_ids.is_empty() {
+                    CompiledNode::Elide
+                } else if child_ids.len() == 1 && node_flag.is_none() {
+                    return Ok(child_ids[0]);
+                } else {
+                    let seq_start = u32::try_from(self.struct_seq.len()).map_err(|_| ElabError::BadPart { stmt })?;
+                    self.struct_seq.extend_from_slice(child_ids.as_slice());
+                    let seq_end = u32::try_from(self.struct_seq.len()).map_err(|_| ElabError::BadPart { stmt })?;
+                    CompiledNode::Seq { start: seq_start, end: seq_end }
+                }
+            }
+            StructuralDropNode::Enum { discr_ty, start, end } => {
+                let slice = tree.arms.get(start as usize..end as usize).ok_or(ElabError::BadPart { stmt })?;
+                let mut compiled_arms: Vec<(u128, u32), A> = Vec::with_capacity_in(slice.len(), self.alloc);
+                for arm in slice {
+                    let vp = self.b.project(place, Proj::Downcast(arm.variant));
+                    let cid = self.compile_structural_node(stmt, vp, tree, arm.node, None, depth + 1)?;
+                    if !matches!(self.struct_nodes.get(cid as usize), Some(CompiledNode::Elide)) {
+                        compiled_arms.push((arm.discr, cid));
+                    }
+                }
+                if compiled_arms.is_empty() {
+                    CompiledNode::Elide
+                } else {
+                    let discr_ty = self.import_opt_ty(tree.types, discr_ty)?;
+                    let decl = LocalDecl { ty: discr_ty, kind: LocalKind::Temp(ExprId(NONE), Role::Value), mutbl: Mutbl::Mut };
+                    let discr_local = self.b.new_local(decl);
+                    let discr = self.b.local_place(discr_local);
+                    let arm_start = u32::try_from(self.struct_arms.len()).map_err(|_| ElabError::BadPart { stmt })?;
+                    self.struct_arms.extend_from_slice(compiled_arms.as_slice());
+                    let arm_end = u32::try_from(self.struct_arms.len()).map_err(|_| ElabError::BadPart { stmt })?;
+                    CompiledNode::Enum { place, discr, start: arm_start, end: arm_end }
+                }
+            }
+        };
+        let id = u32::try_from(self.struct_nodes.len()).map_err(|_| ElabError::BadPart { stmt })?;
+        self.struct_nodes.push(compiled);
+        Ok(id)
     }
 
     /// Allocates or reuses a return-value temporary local of type `ty` for a `DropWith::drop_with` call.
@@ -1162,8 +1414,223 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     }
                 }
             }
+            Some(Plan::Structural { root, flag }) => {
+                self.clear_under(place, None, flag, span);
+                match flag {
+                    None => {
+                        let dw_block = self.b.new_block(kind);
+                        self.b.terminate(StmtKind::Goto(dw_block), span);
+                        self.deferred_drop_with.push(Pending::Structural {
+                            block: dw_block,
+                            root,
+                            target,
+                            unwind,
+                            kind,
+                            span,
+                        });
+                    }
+                    Some(f) => {
+                        let Some(flag_row) = usize::try_from(f).ok().and_then(|i| self.flags.get(i)) else {
+                            return Err(ElabError::Copy { table: Table::Stmts, row: s.0 });
+                        };
+                        let flag_place = flag_row.flag;
+                        let guarded = self.b.new_block(kind);
+                        let cases = self.b.cases(&[(0, target)]);
+                        let on = Operand::Copy(flag_place);
+                        self.b.terminate(StmtKind::Switch { on, cases, otherwise: guarded }, span);
+                        self.deferred_drop_with.push(Pending::GuardedStructural {
+                            block: guarded,
+                            flag: f,
+                            root,
+                            target,
+                            unwind,
+                            kind,
+                            span,
+                        });
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Emits a compiled structural teardown node (`self.struct_nodes[root]`) into the currently
+    /// open block, pushing any newly created continuation/arm/ladder blocks onto
+    /// `self.deferred_drop_with`.
+    fn emit_structural(
+        &mut self,
+        root: u32,
+        target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    ) {
+        let Some(node) = self.struct_nodes.get(root as usize).copied() else {
+            self.b.terminate(StmtKind::Goto(target), span);
+            return;
+        };
+        match node {
+            CompiledNode::Elide => {
+                self.b.terminate(StmtKind::Goto(target), span);
+            }
+            CompiledNode::NormalDrop { place, flag } => {
+                let drop_uw = match kind {
+                    BlockKind::Cleanup => Unwind::Terminate,
+                    BlockKind::Normal => unwind,
+                };
+                match flag {
+                    None => {
+                        self.b.terminate(StmtKind::Drop { place, target, unwind: drop_uw }, span);
+                    }
+                    Some(f) => {
+                        let Some(flag_row) = self.flags.get(f as usize) else {
+                            self.b.terminate(StmtKind::Goto(target), span);
+                            return;
+                        };
+                        let flag_place = flag_row.flag;
+                        let guarded = self.b.new_block(kind);
+                        let cases = self.b.cases(&[(0, target)]);
+                        self.b.terminate(StmtKind::Switch { on: Operand::Copy(flag_place), cases, otherwise: guarded }, span);
+                        self.deferred_drop_with.push(Pending::Guarded {
+                            block: guarded,
+                            flag: f,
+                            place,
+                            target,
+                            unwind: drop_uw,
+                            span,
+                        });
+                    }
+                }
+            }
+            CompiledNode::DropWith { place, spec, flag } => match flag {
+                None => {
+                    self.emit_drop_with(place, spec, target, unwind, kind, span);
+                }
+                Some(f) => {
+                    let Some(flag_row) = self.flags.get(f as usize) else {
+                        self.b.terminate(StmtKind::Goto(target), span);
+                        return;
+                    };
+                    let flag_place = flag_row.flag;
+                    let guarded = self.b.new_block(kind);
+                    let cases = self.b.cases(&[(0, target)]);
+                    self.b.terminate(StmtKind::Switch { on: Operand::Copy(flag_place), cases, otherwise: guarded }, span);
+                    self.deferred_drop_with.push(Pending::GuardedDropWith {
+                        block: guarded,
+                        flag: f,
+                        place,
+                        spec,
+                        target,
+                        unwind,
+                        kind,
+                        span,
+                    });
+                }
+            },
+            CompiledNode::Seq { start, end } => {
+                let n = (end - start) as usize;
+                if n == 0 {
+                    self.b.terminate(StmtKind::Goto(target), span);
+                    return;
+                }
+                if n == 1 {
+                    let Some(&only) = self.struct_seq.get(start as usize) else {
+                        self.b.terminate(StmtKind::Goto(target), span);
+                        return;
+                    };
+                    self.emit_structural(only, target, unwind, kind, span);
+                    return;
+                }
+                let ladder = kind == BlockKind::Normal && matches!(unwind, Unwind::Continue | Unwind::Cleanup(_));
+                self.blocks.clear();
+                for _ in 1..n {
+                    let b = self.b.new_block(kind);
+                    self.blocks.push(b);
+                }
+                let rungs = self.blocks.len();
+                let mut bottom = target;
+                if ladder {
+                    for _ in 1..n {
+                        let b = self.b.new_block(BlockKind::Cleanup);
+                        self.blocks.push(b);
+                    }
+                    bottom = match unwind {
+                        Unwind::Cleanup(c) => c,
+                        _ => self.b.new_block(BlockKind::Cleanup),
+                    };
+                }
+                // Schedule steps 1..n and all unwind rungs BEFORE emitting step 0 (which may recurse).
+                let first_child = self.struct_seq.get(start as usize).copied().unwrap_or(0);
+                let first_to = self.blocks.first().copied().unwrap_or(target);
+                let first_uw = if ladder {
+                    self.blocks.get(rungs).copied().map_or(unwind, Unwind::Cleanup)
+                } else {
+                    unwind
+                };
+                for k in 1..n {
+                    let Some(&child) = self.struct_seq.get(start as usize + k) else { continue };
+                    let Some(&block) = self.blocks.get(k - 1) else { continue };
+                    let to = if k + 1 < n { self.blocks.get(k).copied().unwrap_or(target) } else { target };
+                    let uw = if ladder && k + 1 < n {
+                        self.blocks.get(rungs + k).copied().map_or(unwind, Unwind::Cleanup)
+                    } else {
+                        unwind
+                    };
+                    self.deferred_drop_with.push(Pending::Structural {
+                        block,
+                        root: child,
+                        target: to,
+                        unwind: uw,
+                        kind,
+                        span,
+                    });
+                }
+                if ladder {
+                    for k in 0..n.saturating_sub(1) {
+                        let Some(&child) = self.struct_seq.get(start as usize + k + 1) else { continue };
+                        let Some(&block) = self.blocks.get(rungs + k) else { continue };
+                        let to = if k + 1 < n - 1 {
+                            self.blocks.get(rungs + k + 1).copied().unwrap_or(bottom)
+                        } else {
+                            bottom
+                        };
+                        self.deferred_drop_with.push(Pending::Structural {
+                            block,
+                            root: child,
+                            target: to,
+                            unwind: Unwind::Terminate,
+                            kind: BlockKind::Cleanup,
+                            span,
+                        });
+                    }
+                    if unwind == Unwind::Continue {
+                        self.deferred_drop_with.push(Pending::Resume { block: bottom, span });
+                    }
+                }
+                self.emit_structural(first_child, first_to, first_uw, kind, span);
+            }
+            CompiledNode::Enum { place, discr, start, end } => {
+                self.b.assign(discr, Value::Discriminant(place), span);
+                self.cases.clear();
+                for ai in start..end {
+                    let Some(&(discr_val, child)) = self.struct_arms.get(ai as usize) else {
+                        continue;
+                    };
+                    let arm_block = self.b.new_block(kind);
+                    self.cases.push((discr_val, arm_block));
+                    self.deferred_drop_with.push(Pending::Structural {
+                        block: arm_block,
+                        root: child,
+                        target,
+                        unwind,
+                        kind,
+                        span,
+                    });
+                }
+                let cases = self.b.cases(&self.cases);
+                self.b.terminate(StmtKind::Switch { on: Operand::Copy(discr), cases, otherwise: target }, span);
+            }
+        }
     }
 
     /// Emits contextual teardown (`DropWith<C>`) in the currently open block: borrows the context
@@ -1311,6 +1778,17 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     self.set(fi, false, span);
                 }
                 self.emit_drop_with(place, spec, target, unwind, kind, span);
+            }
+            Pending::Structural { block, root, target, unwind, kind, span } => {
+                self.b.start(block);
+                self.emit_structural(root, target, unwind, kind, span);
+            }
+            Pending::GuardedStructural { block, flag, root, target, unwind, kind, span } => {
+                self.b.start(block);
+                if let Ok(fi) = usize::try_from(flag) {
+                    self.set(fi, false, span);
+                }
+                self.emit_structural(root, target, unwind, kind, span);
             }
             Pending::CallReturn { block, dest, in_args, target, span } => {
                 self.b.start(block);

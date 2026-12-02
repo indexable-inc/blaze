@@ -2533,12 +2533,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         if self.checked.captures.column::<1>().contains(&p) {
             return Ok(false);
         }
-        // Any binding borrowed as an implicit `using` argument needs a stack slot for its address.
+        // Any binding borrowed as an implicit `using` argument (including `Provide::provide(&local)`)
+        // needs a stack slot for its address.
         if self
             .checked
             .call_using_args
             .iter()
-            .any(|a| a.binding == p && matches!(a.pass, UsingPassMode::Borrow { .. }))
+            .any(|a| {
+                a.binding == p
+                    && matches!(
+                        a.pass,
+                        UsingPassMode::Borrow { .. } | UsingPassMode::Convert { reborrow: false, .. }
+                    )
+            })
         {
             return Ok(false);
         }
@@ -7923,57 +7930,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         if abi == Abi::RustCall && !overloaded {
             self.spread_tuple(&mut reprs, &mut passes)?;
         }
-        let using_args_slice = self.checked.call_using_args_of(e);
-        if !using_args_slice.is_empty() {
-            let mut using_args = Vec::with_capacity_in(using_args_slice.len(), self.alloc);
-            using_args.extend_from_slice(using_args_slice);
-            for arg in using_args {
-                match arg.pass {
-                    UsingPassMode::CopyLocal => {
-                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
-                            self.push_val(v, None);
-                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
-                            self.moved(e, arg.binding)?;
-                            let at = self.home(home);
-                            let v = self.load(repr, at);
-                            self.push_val(v, None);
-                        } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
-                            self.push_val(V::None, None);
-                        } else {
-                            return Err(malformed("a `using` capability local used before its binding"));
-                        }
-                    }
-                    UsingPassMode::Borrow { .. } => {
-                        if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
-                            let at = self.home(home);
-                            let addr = self.address(at);
-                            self.push_val(V::Scalar(addr), None);
-                        } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
-                            let at = self.uncaptured_zst_place(arg.binding)?;
-                            let addr = self.address(at);
-                            self.push_val(V::Scalar(addr), None);
-                        } else {
-                            return Err(malformed("a borrowed `using` capability local without a stack slot"));
-                        }
-                    }
-                    UsingPassMode::Reborrow { .. } => {
-                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
-                            self.push_val(v, None);
-                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
-                            let at = self.home(home);
-                            let v = self.load(repr, at);
-                            self.push_val(v, None);
-                        } else {
-                            return Err(malformed("a reborrowed `using` capability local used before its binding"));
-                        }
-                    }
-                }
-                let g = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
-                let repr = self.repr_at(e, arg.target_ty)?;
-                reprs.push(repr);
-                passes.push(self.pass(g, repr, abi, Some(item))?);
-            }
-        }
+        self.emit_call_using_args(e, item, abi, &mut reprs, &mut passes)?;
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
@@ -7984,6 +7941,132 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
             self.dead_block();
             self.push_val(V::None, None);
+        }
+        Ok(())
+    }
+
+    /// Emits any resolved trailing `using` capability arguments for call or dynamic call `e`
+    /// onto `self.vals`, appending their representations and ABI passes to `reprs` and `passes`.
+    fn emit_call_using_args(
+        &mut self,
+        e: ExprId,
+        item: ItemKey,
+        abi: Abi,
+        reprs: &mut blaze_own::Vec<Repr, A>,
+        passes: &mut blaze_own::Vec<Pass, A>,
+    ) -> Result<(), BuildError> {
+        let using_args_slice = self.checked.call_using_args_of(e);
+        if using_args_slice.is_empty() {
+            return Ok(());
+        }
+        let mut using_args = Vec::with_capacity_in(using_args_slice.len(), self.alloc);
+        using_args.extend_from_slice(using_args_slice);
+        for arg in using_args {
+            match arg.pass {
+                UsingPassMode::CopyLocal => {
+                    if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                        self.push_val(v, None);
+                    } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        self.moved(e, arg.binding)?;
+                        let at = self.home(home);
+                        let v = self.load(repr, at);
+                        self.push_val(v, None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        self.push_val(V::None, None);
+                    } else {
+                        return Err(malformed("a `using` capability local used before its binding"));
+                    }
+                }
+                UsingPassMode::Borrow { .. } => {
+                    if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        let at = self.uncaptured_zst_place(arg.binding)?;
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else {
+                        return Err(malformed("a borrowed `using` capability local without a stack slot"));
+                    }
+                }
+                UsingPassMode::Reborrow { .. } => {
+                    if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                        self.push_val(v, None);
+                    } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let v = self.load(repr, at);
+                        self.push_val(v, None);
+                    } else {
+                        return Err(malformed("a reborrowed `using` capability local used before its binding"));
+                    }
+                }
+                UsingPassMode::Convert { fn_key, reborrow } => {
+                    let binding_ty = self
+                        .checked
+                        .local_ty
+                        .get(arg.binding.ix())
+                        .copied()
+                        .ok_or(malformed("a `using` capability local past `local_ty`"))?;
+                    let g_binding = self.ground_ty(binding_ty).map_err(|error| Self::ty_err(e, error))?;
+                    let g_provider = if reborrow {
+                        match self.ground_node(g_binding).map_err(|error| Self::ty_err(e, error))? {
+                            PNode::Ref(_, inner) => inner,
+                            _ => return Err(malformed("a reborrowed `Provide` capability local that is not a reference")),
+                        }
+                    } else {
+                        g_binding
+                    };
+                    if reborrow {
+                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                            self.push_val(v, None);
+                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                            let at = self.home(home);
+                            let v = self.load(repr, at);
+                            self.push_val(v, None);
+                        } else {
+                            return Err(malformed("a reborrowed `Provide` capability local used before its binding"));
+                        }
+                    } else if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        let at = self.uncaptured_zst_place(arg.binding)?;
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else {
+                        return Err(malformed("a `Provide` capability local without a stack slot"));
+                    }
+                    let g_target = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
+                    let g_ref_provider = self
+                        .ground
+                        .intern(PNode::Ref(Mutbl::Not, g_provider))
+                        .map_err(|_| malformed("the ground table is full"))?;
+                    let arepr = self.repr(g_ref_provider).map_err(|error| Self::ty_err(e, error))?;
+                    let rrepr = self.repr(g_target).map_err(|error| Self::ty_err(e, error))?;
+                    let p_abi = self.adts.abi(fn_key).ok_or(BuildError::NoAbi { item: fn_key })?;
+                    let apass = self.pass(g_ref_provider, arepr, p_abi, Some(fn_key))?;
+                    let rpass = self.pass(g_target, rrepr, p_abi, Some(fn_key))?;
+                    let p_args = self
+                        .ground
+                        .intern_list(&[g_provider, g_target])
+                        .map_err(|_| malformed("the ground table is full"))?;
+                    self.call_instance(
+                        Some(e),
+                        Instance { item: fn_key, args: p_args },
+                        &[arepr],
+                        &[apass],
+                        None,
+                        rrepr,
+                        rpass,
+                    )?;
+                }
+            }
+            let g = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
+            let repr = self.repr_at(e, arg.target_ty)?;
+            reprs.push(repr);
+            passes.push(self.pass(g, repr, abi, Some(item))?);
         }
         Ok(())
     }
@@ -8112,6 +8195,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             (data, vt)
         };
         let _ = data;
+        // G5: Thread any resolved `using` capability arguments through the `dyn Trait` vtable call.
+        self.emit_call_using_args(e, item, abi, &mut reprs, &mut passes)?;
         let off = 8 * (crate::vtable::HEADER_WORDS + slot);
         let off = i32::try_from(off).map_err(|_| malformed("a vtable slot past 2^31 bytes"))?;
         let f = self.b.load(Ty::PTR, Flags::NONE, vt, off, MemAttrs::aligned(3));

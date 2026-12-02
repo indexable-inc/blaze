@@ -1743,7 +1743,15 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
             sim = lent.into_store().into_driver();
         }
 
-        // --- Phase 3: Advance clock past LEASE_NS + GRACE_NS and run foreground GC sweep ---
+        // --- Phase 3: Advance past young-segment protection (`WINDOW`) + LEASE_NS/GRACE_NS and run foreground GC sweep ---
+        for g in 0..=blaze_cas::plain::WINDOW {
+            let bump_lent = open_reached(sim, boot, nonce)?;
+            nonce += 1;
+            let k = CasKey(ContentId::of("dst lir gc bump", &g.to_le_bytes()));
+            dst_try!(bump_lent.put(&k, Namespace::LOCAL, ReservedTag::Code.tag(), b"bump"), "put gc bump");
+            dst_try!(bump_lent.commit(), "commit gc bump");
+            sim = bump_lent.into_store().into_driver();
+        }
         sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + Duration::from_secs(60));
         {
             let gc_lent = open_reached(sim, boot, nonce)?;
@@ -2114,6 +2122,26 @@ fn export_put_flusher_commits_at_batch_threshold_and_flushes_remainder() {
     use blaze_keyed::kind::ReservedTag;
     use crate::store::plain_place::{Facts, config, open};
 
+    #[derive(Clone, Copy)]
+    enum FlusherIgnore {
+        TestPanic,
+    }
+    impl bstd::error::Why for FlusherIgnore {
+        fn id(self) -> &'static str {
+            "test-panic: export_put_flusher test panics on unexpected store error"
+        }
+    }
+    fn expect_ok<T, #[blaze::linear] E: fmt::Display>(res: Result<T, E>, what: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = std::format!("{what}: {e}");
+                bstd::error::ignored(e, FlusherIgnore::TestPanic);
+                panic!("{msg}");
+            }
+        }
+    }
+
     assert_eq!(EXPORT_PUT_FLUSH_BATCH, 4096);
 
     let heap = blaze_own::testing::heap();
@@ -2126,11 +2154,12 @@ fn export_put_flusher_commits_at_batch_threshold_and_flushes_remainder() {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        open(sim, cfg, alloc).expect("open store")
+        expect_ok(open(sim, cfg, alloc), "open store")
     };
 
     let sim = Sim::new(404, Faults::default());
     let lent = open_proc(sim, 1);
+    let mut codes = HomeCodeStore::new(&lent);
     let mut flusher = ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH);
 
     let k1 = CasKey(ContentId::of("export put flusher test", b"rec-1"));
@@ -2139,40 +2168,41 @@ fn export_put_flusher_commits_at_batch_threshold_and_flushes_remainder() {
     let tag = ReservedTag::Code.tag();
 
     // Accumulating up to `EXPORT_PUT_FLUSH_BATCH - 1` must NOT trigger a commit yet.
-    lent.put(&k1, Namespace::LOCAL, tag, b"code-record-1").expect("put k1");
-    assert!(!flusher.record_and_maybe_flush(EXPORT_PUT_FLUSH_BATCH - 1, &lent).expect("below threshold"));
+    expect_ok(lent.put(&k1, Namespace::LOCAL, tag, b"code-record-1"), "put k1");
+    assert!(!expect_ok(flusher.record_and_maybe_flush(EXPORT_PUT_FLUSH_BATCH - 1, &mut codes), "below threshold"));
     assert_eq!(flusher.unflushed_puts, EXPORT_PUT_FLUSH_BATCH - 1);
     assert!(lent.needs_commit());
     assert_eq!(lent.counts().commits, 0);
 
-    // Reaching `EXPORT_PUT_FLUSH_BATCH` triggers `lent.commit()` and resets `unflushed_puts`.
-    lent.put(&k2, Namespace::LOCAL, tag, b"code-record-2").expect("put k2");
-    assert!(flusher.record_and_maybe_flush(1, &lent).expect("at threshold"));
+    // Reaching `EXPORT_PUT_FLUSH_BATCH` triggers `codes.commit_and_pin_if_needed()` and resets `unflushed_puts`.
+    expect_ok(lent.put(&k2, Namespace::LOCAL, tag, b"code-record-2"), "put k2");
+    assert!(expect_ok(flusher.record_and_maybe_flush(1, &mut codes), "at threshold"));
     assert_eq!(flusher.unflushed_puts, 0);
     assert!(!lent.needs_commit());
     assert_eq!(lent.counts().commits, 1);
 
     // Partial remainder below threshold is committed on explicit walk-exit flush.
-    lent.put(&k3, Namespace::LOCAL, tag, b"code-record-3").expect("put k3");
-    assert!(!flusher.record_and_maybe_flush(1, &lent).expect("remainder below threshold"));
+    expect_ok(lent.put(&k3, Namespace::LOCAL, tag, b"code-record-3"), "put k3");
+    assert!(!expect_ok(flusher.record_and_maybe_flush(1, &mut codes), "remainder below threshold"));
     assert_eq!(flusher.unflushed_puts, 1);
     assert!(lent.needs_commit());
-    assert!(flusher.flush(&lent).expect("closing flush"));
+    assert!(expect_ok(flusher.flush(&mut codes), "closing flush"));
     assert_eq!(flusher.unflushed_puts, 0);
     assert!(!lent.needs_commit());
     assert_eq!(lent.counts().commits, 2);
 
     // Repeated flush with `unflushed_puts == 0` is a no-op (zero extra commits).
-    assert!(!flusher.flush(&lent).expect("noop flush"));
+    assert!(!expect_ok(flusher.flush(&mut codes), "noop flush"));
     assert_eq!(lent.counts().commits, 2);
 
     // Reopen store without calling closing `after_answer` (simulating mid-build exit/cancel):
     // all periodically and exit-flushed records are durable in CAS.
+    drop(codes);
     let sim = lent.into_store().into_driver();
     let verify = open_proc(sim, 2);
-    assert_eq!(verify.get(&k1).expect("get k1").map(|l| l.bytes), Some(&b"code-record-1"[..]));
-    assert_eq!(verify.get(&k2).expect("get k2").map(|l| l.bytes), Some(&b"code-record-2"[..]));
-    assert_eq!(verify.get(&k3).expect("get k3").map(|l| l.bytes), Some(&b"code-record-3"[..]));
+    assert_eq!(expect_ok(verify.get(&k1), "get k1").map(|l| l.bytes), Some(&b"code-record-1"[..]));
+    assert_eq!(expect_ok(verify.get(&k2), "get k2").map(|l| l.bytes), Some(&b"code-record-2"[..]));
+    assert_eq!(expect_ok(verify.get(&k3), "get k3").map(|l| l.bytes), Some(&b"code-record-3"[..]));
 }
 
 #[test]
@@ -2276,4 +2306,277 @@ fn jit_root_budget_commits_boot_tables_once() {
     // Rule 23 control: skipping JitRootBudget::commit_boot_only sweeps all four boot records.
     let (c_ids, c_native, c_pgo_ptr, c_pgo_rec, c_canary) = run_jit_budget(false);
     assert!(!c_ids && !c_native && !c_pgo_ptr && !c_pgo_rec && !c_canary);
+}
+
+/// Regression DST + planted-bug control (Rules 23, 43, 51): proves that `BLZLIR02` payloads
+/// produced or observed during `export_walk` (both warm `LirOnlyCodeStore::pointed` ->
+/// `has_and_reach_code` hits AND cold `LirOnlyCodeStore::put` -> `put_lir_payload` flushed by
+/// `ExportPutFlusher`) survive mid-walk concurrent GC compaction and are always readable in
+/// `lent` by `HomeLtoCache` (`NoFallbackLirBuilder` never hits `ExportLtoError::MissingBuiltLir`).
+#[test]
+fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_lir() {
+    use core::time::Duration;
+    use blaze_cas::Key as CasKey;
+    use blaze_cas::plain::{GRACE_NS, LEASE_NS, Lent, Liveness, Settings as StoreSettings};
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_emit::{Isa, Os};
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::ReservedTag;
+    use blaze_ladder::body_ids::Read;
+    use blaze_ladder::code_records::{CodeClass, CodeStore};
+    use crate::start_list::{Certificate, ListName, Today};
+    use crate::store::plain_place::{Facts, StoreAlloc, config, open};
+
+    #[derive(Clone)]
+    struct SharedSim(std::rc::Rc<core::cell::RefCell<Sim>>);
+
+    impl blaze_core::Driver for SharedSim {
+        fn submit(&mut self, effects: &mut std::vec::Vec<blaze_core::Effect>) {
+            self.0.borrow_mut().submit(effects);
+        }
+        fn poll(&mut self, out: &mut std::vec::Vec<blaze_core::Completion>, until: blaze_core::wait::Deadline) -> usize {
+            self.0.borrow_mut().poll(out, until)
+        }
+        fn in_flight(&self) -> usize {
+            self.0.borrow().in_flight()
+        }
+        fn now(&self) -> Duration {
+            self.0.borrow().now()
+        }
+        fn wall_ns(&self) -> u64 {
+            self.0.borrow().wall_ns()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum DstIgnore {
+        OracleWords,
+    }
+    impl bstd::error::Why for DstIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                DstIgnore::OracleWords => "oracle-words: DST oracle formats store error into its failure message",
+            }
+        }
+    }
+    fn told<#[blaze::linear] E: fmt::Display>(alloc: Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> AString<'static> {
+        let words = bstd::mem::format_in!(alloc, "{what}: {e}");
+        bstd::error::ignored(e, DstIgnore::OracleWords);
+        words
+    }
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let machine = export_lto_machine(Isa { os: Os::MacOs, lse: true });
+    let producer = [0x5Au8; 32];
+    let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
+
+    macro_rules! dst_try {
+        ($expr:expr, $what:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(e) => return Err(told(alloc, $what, e)),
+            }
+        };
+    }
+
+    let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, boot: u64, nonce: u64| -> Result<Lent<SharedSim, StoreAlloc>, AString<'static>> {
+        let mut settings = StoreSettings::default();
+        settings.durable = true;
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &settings,
+            Facts { boot: Some(boot), nonce },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        Ok(dst_try!(open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc), "open store"))
+    };
+
+    let stub_for = |id: u32| -> AVec<'static, u8> {
+        let mut out = Vec::with_capacity_in(32, alloc);
+        out.extend_from_slice(LIR_STUB_MAGIC);
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(b"export-walk-stub");
+        out
+    };
+    let lir_for = |id: u32| -> AVec<'static, u8> {
+        let mut out = Vec::with_capacity_in(64, alloc);
+        out.extend_from_slice(b"BLZLIR02");
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend((0..32u8).map(|k| k.wrapping_add(id as u8).wrapping_mul(13)));
+        out
+    };
+    let inst_key_for = |id: u32| -> CodeKey {
+        CodeKey(ContentId::of("dst export_walk lir inst", &id.to_le_bytes()))
+    };
+    let ctx_for = |id: u32| -> LirKeyCtx<'_> {
+        LirKeyCtx {
+            producer_digest: producer,
+            machine,
+            symbol: CodeSymbol(ContentId::of("dst export_walk lir sym", &id.to_le_bytes()).0),
+            body_key: ContentId::of("dst export_walk lir body", &id.to_le_bytes()).0,
+            reads: &reads,
+        }
+    };
+
+    let run_scenario = |seed: u64, plant_skip_lir_pinning: bool| -> Result<(), AString<'static>> {
+        let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(seed, Faults::default())));
+        let boot = 1u64;
+        let mut nonce = 1u64;
+
+        // Seed 2 pre-existing unrooted `BLZLIR02` + `BLZLRS01` rows (ids 0, 1) in an old segment
+        // whose lease + grace have expired so concurrent GC is allowed to sweep them mid-walk.
+        let warm_ids = [0u32, 1u32];
+        let cold_ids = [2u32, 3u32, 4u32, 5u32];
+        {
+            let lent_seed = open_reached(&sim, boot, nonce)?;
+            nonce += 1;
+            let mut codes_seed = HomeCodeStore::new(&lent_seed);
+            for id in warm_ids {
+                let stub = stub_for(id);
+                let lir = lir_for(id);
+                let content = blaze_ladder::code_records::content_key(stub.as_slice());
+                let inst = inst_key_for(id);
+                let ctx = ctx_for(id);
+                let mut store = LirOnlyCodeStore::new(&mut codes_seed, true, Some(ctx));
+                store.stage_lir(None, lir.as_slice());
+                dst_try!(store.put(CodeClass::Program, content, stub.as_slice()), "seed put");
+                dst_try!(store.point(CodeClass::Program, inst, content), "seed point");
+            }
+            dst_try!(codes_seed.commit_and_pin(CodeKey(ContentId([0; 32]))), "seed commit");
+        }
+        // Advance past lease + grace so the seeded unrooted segments become eligible for GC sweep,
+        // and create enough dummy generations past young-window (`WINDOW = 16`) so compaction sweeps them.
+        sim.borrow_mut().advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + Duration::from_secs(60));
+        for g in 0..20u32 {
+            let lent_bump = open_reached(&sim, boot, nonce)?;
+            nonce += 1;
+            let k = CasKey(ContentId::of("dst gen bump", &g.to_le_bytes()));
+            dst_try!(
+                lent_bump.put(&k, blaze_cas::plain::Namespace::LOCAL, ReservedTag::Code.tag(), b"bump"),
+                "bump put"
+            );
+            dst_try!(lent_bump.commit(), "bump commit");
+        }
+        sim.borrow_mut().advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + Duration::from_secs(60));
+
+        // Open the build process (`export_walk`).
+        let lent_build = open_reached(&sim, boot, nonce)?;
+        nonce += 1;
+        let ids_table = CasKey(ContentId::of("dst export_walk lir ids", &seed.to_le_bytes()));
+        dst_try!(
+            lent_build.put(&ids_table, blaze_cas::plain::Namespace::LOCAL, ReservedTag::Drive.tag(), b"ids"),
+            "put ids"
+        );
+        let mut codes = HomeCodeStore::new(&lent_build);
+        if plant_skip_lir_pinning {
+            codes.disable_lir_pinning_for_test();
+        }
+        let mut flusher = ExportPutFlusher::new(2);
+
+        // 1. Warm hits via `LirOnlyCodeStore::pointed` (`has_and_reach_code`).
+        let mut expected_lir_keys: AVec<'static, (u32, CasKey)> = Vec::new_in(alloc);
+        for id in warm_ids {
+            let stub = stub_for(id);
+            let expected_content = blaze_ladder::code_records::content_key(stub.as_slice());
+            let inst = inst_key_for(id);
+            let ctx = ctx_for(id);
+            let store = LirOnlyCodeStore::new(&mut codes, true, Some(ctx));
+            let got = dst_try!(store.pointed(inst), "warm pointed");
+            if got != Some(expected_content) {
+                return Err(bstd::mem::format_in!(alloc, "warm id {id}: expected hit {expected_content:?}, got {got:?}"));
+            }
+            let Some(lir_key) = store.resolved_lir_key() else {
+                return Err(bstd::mem::format_in!(alloc, "warm id {id}: missing resolved lir key"));
+            };
+            expected_lir_keys.push((id, CasKey(ContentId(lir_key))));
+        }
+
+        // 2. Concurrent GC runs mid-walk and sweeps the unrooted warm segment!
+        {
+            let lent_gc = open_reached(&sim, boot, nonce)?;
+            nonce += 1;
+            let _ = dst_try!(lent_gc.compact_foreground(32), "mid-walk gc 1");
+        }
+
+        // 3. Cold `export_walk` writes `cold_ids` via `LirOnlyCodeStore::put` + periodic
+        //    `ExportPutFlusher` commits (adopting GC's manifest mid-walk!).
+        for id in cold_ids {
+            let stub = stub_for(id);
+            let lir = lir_for(id);
+            let content = blaze_ladder::code_records::content_key(stub.as_slice());
+            let inst = inst_key_for(id);
+            let ctx = ctx_for(id);
+            let lir_key = {
+                let mut store = LirOnlyCodeStore::new(&mut codes, true, Some(ctx));
+                store.stage_lir(None, lir.as_slice());
+                dst_try!(store.put(CodeClass::Program, content, stub.as_slice()), "cold put");
+                dst_try!(store.point(CodeClass::Program, inst, content), "cold point");
+                let Some(lk) = store.resolved_lir_key() else {
+                    return Err(bstd::mem::format_in!(alloc, "cold id {id}: missing resolved lir key"));
+                };
+                lk
+            };
+            expected_lir_keys.push((id, CasKey(ContentId(lir_key))));
+            dst_try!(flusher.record_and_maybe_flush(2, &mut codes), "periodic flush");
+        }
+        dst_try!(flusher.flush(&mut codes), "walk exit flush");
+
+        // 4. Mirror `checkpoint_export_roots`: `ensure_persisted`, root, closing `commit_and_pin`,
+        //    and post-commit adopted-flip restore check.
+        let _ = dst_try!(codes.ensure_persisted(), "ensure_persisted");
+        let walked = codes.reached();
+        let tool_made = codes.toolchain_made();
+        let shape = ContentId::of("dst export_walk lir shape", &seed.to_le_bytes());
+        let today = Today {
+            certificate: Certificate::for_tests([0x77; 32]),
+            name: ListName::of(&shape),
+            tables: [ids_table, ids_table],
+        };
+        let kept = keep_export_roots(&lent_build, &today, blaze_toolchain::PINNED, &walked, &tool_made);
+        let _ = dst_try!(kept.program, "keep program root");
+        let _ = dst_try!(kept.toolchain, "keep toolchain root");
+        let gen_before = lent_build.generation();
+        if lent_build.needs_commit() {
+            dst_try!(codes.commit_and_pin(CodeKey(ContentId([0; 32]))), "closing commit");
+            if lent_build.generation() > gen_before.saturating_add(1) {
+                let restored = dst_try!(codes.ensure_persisted(), "post-commit ensure_persisted");
+                if restored > 0 && lent_build.needs_commit() {
+                    dst_try!(codes.commit_and_pin(CodeKey(ContentId([0; 32]))), "post-restore commit");
+                }
+            }
+        }
+
+        // 5. Export LTO oracle (`HomeLtoCache::get_slice_with` -> `lent.get`): EVERY walked
+        //    `BLZLIR02` payload MUST be present with exact bytes (zero `MissingBuiltLir`!).
+        for &(id, lir_cas_key) in expected_lir_keys.as_slice() {
+            let expected = lir_for(id);
+            match dst_try!(lent_build.get(&lir_cas_key), "lto read BLZLIR02") {
+                Some(rec) if ReservedTag::Code.is(rec.tag) && rec.bytes == expected.as_slice() => {}
+                Some(_) => return Err(bstd::mem::format_in!(alloc, "id {id}: BLZLIR02 tag/bytes corrupt")),
+                None => {
+                    return Err(bstd::mem::format_in!(
+                        alloc,
+                        "id {id}: MissingBuiltLir — BLZLIR02 payload vanished across mid-walk concurrent GC"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Fixed protocol MUST preserve 100% of BLZLIR02 payloads across mid-walk concurrent GC.
+    for seed in 0..8u64 {
+        run_scenario(seed, false)
+            .unwrap_or_else(|why| panic!("export_walk BLZLIR02 DST failed on seed {seed}: {why}"));
+    }
+
+    // Planted-bug control (Rules 23, 43): disabling BLZLIR02 pinning MUST be caught by the oracle!
+    let caught = run_scenario(0, true);
+    assert!(
+        caught.is_err(),
+        "control failed: oracle did not catch MissingBuiltLir when BLZLIR02 pinning is disabled"
+    );
 }

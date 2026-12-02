@@ -138,12 +138,15 @@ pub(crate) mod trusted {
         let hex = toolchain.hex();
         let set = blaze_remote::published::set::SetName::new(hex.as_str(), crate::graph::TRIPLE).map_err(published::PublishedError::Set)?;
         let alloc = *lent.alloc();
+        crate::check_cancelled()?;
         let mut walked = std::vec::Vec::new_in(alloc);
         published::walk_toolchain(lent, toolchain, &mut walked)?;
+        crate::check_cancelled()?;
         let counts = published::summarize_toolchain_records(&walked);
         let dir = fs.open_dir(cx, &Path::new(origin)?)?;
         let set_dir = folder::set_dir(cx, &dir, &set)?;
         let plan = folder::plan(cx, &set_dir, &set, &walked, &signer, alloc)?;
+        crate::check_cancelled()?;
         let objects = if plan.unchanged { 0 } else { folder::write(cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX)? };
         let id = set.id();
         let [public, tool, target] = set.dir();

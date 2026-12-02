@@ -42,7 +42,7 @@ use blaze_own::Alloc;
 use bstd::Cx;
 use bstd::Deadline;
 use blaze_screen::Step;
-use bstd::procs::{ChannelError, Exit, GRACE, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write, whole_messages};
+use bstd::procs::{ChannelError, Exit, ForegroundGuard, GRACE, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write, whole_messages};
 
 use crate::run_parent::{Needs, ParentError, Resolve, TICK, WRITE_BOUND, status_of};
 
@@ -173,8 +173,10 @@ pub(crate) fn run_program<'a, R: Resolve + ?Sized>(
     resolve.watch().see(Step::Started);
     // Inherited streams: no pipes are given.
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
-    // A hold refused returns here: the child's drop kills and reaps it (bstd `Run`).
-    let mut held = Held::hold().map_err(LoopError::Signals)?;
+    // Enter foreground-child mode on the unified `CommandInterrupt` (or standalone `Held` in
+    // isolated tests): interactive child owns Ctrl-C / Ctrl-\ while SIGTERM wakes `poll()` via
+    // `wake_fd` and relays with bounded `GRACE` (D103).
+    let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
     let mut inbox = blaze_own::Vec::new_in(alloc);
     let mut out = std::vec::Vec::new_in(alloc);
     let ran = drive(child, needs, resolve, ahead, &Bounds::run(), &mut held, &mut inbox, &mut out);
@@ -937,5 +939,45 @@ mod tests {
             .expect("large >1 MiB ahead across real channel must never deadlock");
         assert_eq!(ran, Ran { status: 0, served: 3, torn: None, terminated: false });
         assert_eq!(&child.peer_got[..ahead.len()], &ahead[..], "all >1 MiB of ahead arrived byte-for-byte");
+    }
+
+    /// Proves `ForegroundGuard::enter()` coexists cleanly with an already-installed
+    /// `CommandInterrupt` (never returning `SignalError::AlreadyHeld`): while the foreground
+    /// interactive child runs, `SIGINT` is forwarded/ignored by the parent and `SIGTERM` is taken
+    /// by `ParentSignals::take_terminate`; once dropped, `CommandInterrupt` resumes cancelling on
+    /// 1st `SIGINT`.
+    #[cfg(unix)]
+    #[test]
+    fn foreground_guard_coexists_with_command_interrupt_and_relays_sigterm() {
+        use blaze_sys::posix::signal as sig;
+        use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts, ForegroundGuard};
+
+        // Ensure SIGINT and SIGTERM start as SIG_DFL (e.g. if an older test runner spawned us
+        // with SIG_IGN inherited across execve).
+        // SAFETY: SIG_DFL is always valid for SIGINT and SIGTERM.
+        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+        let _ = unsafe { sig::set_action(sig::SIGTERM, &sig::sigaction::DEFAULT) };
+
+        let Ok(cmd) = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) else {
+            panic!("install CommandInterrupt");
+        };
+        let token = cmd.token();
+        {
+            let Ok(mut fg) = ForegroundGuard::enter() else {
+                panic!("ForegroundGuard must coexist with CommandInterrupt");
+            };
+            let _ = sig::raise_signal(sig::SIGINT);
+            assert!(!token.is_cancelled(), "SIGINT while foreground child runs must not cancel parent");
+            assert!(!fg.take_terminate(Duration::ZERO));
+
+            let _ = sig::raise_signal(sig::SIGTERM);
+            assert!(fg.take_terminate(Duration::ZERO), "SIGTERM must be delivered to run_loop Relay");
+            assert!(!fg.take_terminate(Duration::ZERO), "SIGTERM taken once");
+        }
+        // Back in Command mode after ForegroundGuard drops: 1st SIGINT cancels immediately.
+        let _ = sig::raise_signal(sig::SIGINT);
+        assert!(token.is_cancelled());
+        assert_eq!(token.reason(), Some(By::Interrupt));
+        assert_eq!(token.exit_code(), Some(130));
     }
 }
