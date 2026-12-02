@@ -74,6 +74,11 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
     /// [`HomeCodeStore::ensure_persisted`] can rewrite any swept pointer before `keep_program`
     /// roots it.
     lent_pointers: RefCell<Map<[u8; 32], CasKey, BuildKeyHasher, StoreAlloc>>,
+    /// Newly put `ReservedTag::Code` content keys sitting in `lent`'s uncommitted arena; pinned
+    /// into `lent_entries` (borrowing the newly committed segment mmap) on every mid-command
+    /// commit so concurrent background GC cannot leave a `lent_pointers` target missing before
+    /// `ensure_persisted` runs.
+    pending_puts: OwnVec<CasKey, StoreAlloc>,
     /// Test-only switch for the DST planted-bug control (`SkipLentEntries`).
     #[cfg(test)]
     use_lent_entries: bool,
@@ -96,9 +101,36 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             reached: RefCell::new(std::vec::Vec::new_in(alloc)), toolchain: std::vec::Vec::new_in(alloc),
             lent_entries,
             lent_pointers,
+            pending_puts: OwnVec::new_in(alloc),
             #[cfg(test)]
             use_lent_entries: true,
         }
+    }
+
+    fn pin_committed(&self, key: CodeKey, cas: CasKey) -> Result<(), StoreError> {
+        if self.lent_entries.borrow().contains_key(&cas.0.0) {
+            return Ok(());
+        }
+        match self.lent.get_committed(&cas).map_err(|error| refused(key, error))? {
+            CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
+                self.lent_entries.borrow_mut().insert(cas.0.0, lend.bytes);
+            }
+            CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
+        }
+        Ok(())
+    }
+
+    fn commit_and_pin(&mut self, key: CodeKey) -> Result<(), StoreError> {
+        self.lent.commit().map_err(|error| refused(key, error))?;
+        self.commits += 1;
+        let mut idx = 0usize;
+        while idx < self.pending_puts.len() {
+            let cas = self.pending_puts[idx];
+            self.pin_committed(CodeKey(cas.0), cas)?;
+            idx += 1;
+        }
+        self.pending_puts.clear();
+        Ok(())
     }
 
     /// Test-only control (rule 23): disables `lent_entries` lookup so the DST oracle proves
@@ -126,8 +158,7 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
                 return Ok(0);
             }
             if self.lent.needs_commit() {
-                self.lent.commit().map_err(|error| refused(sentinel, error))?;
-                self.commits += 1;
+                self.commit_and_pin(sentinel)?;
             }
         }
         if self.lent.generation() == self.opened_gen {
@@ -148,8 +179,7 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
                 Some(_) => return Err(StoreError::Failed { key: code, what: "a record under a code key is filed under another tag than ReservedTag::Code: not a code entry" }),
                 None => {
                     if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-                        self.lent.commit().map_err(|error| refused(code, error))?;
-                        self.commits += 1;
+                        self.commit_and_pin(code)?;
                     }
                     self.lent.put(&cas, Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(code, error))?;
                     restored += 1;
@@ -171,8 +201,7 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             };
             if needs_point {
                 if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-                    self.lent.commit().map_err(|error| refused(code, error))?;
-                    self.commits += 1;
+                    self.commit_and_pin(code)?;
                 }
                 self.lent.point(ReservedTag::Code.tag(), &cas, &target).map_err(|error| refused(code, error))?;
                 restored += 1;
@@ -226,6 +255,46 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         reached.extend_from_slice(keys);
         Ok(())
     }
+
+    /// Persists a `BLZLIR02` pre-LTO payload under [`ReservedTag::Code`] (`Namespace::PUBLIC` iff
+    /// `class == CodeClass::Toolchain && TRUSTED_BUILDER`, else `Namespace::LOCAL`), committing if
+    /// the arena passed `COMMIT_BYTES`, and roots it under `class` (`keep_program` or
+    /// `keep_toolchain`) matching `Walk::end`'s exact classification (Rules 21, 51).
+    pub(crate) fn put_lir_payload(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.lent.uncommitted_bytes() > COMMIT_BYTES {
+            self.lent.commit().map_err(|error| refused(key, error))?;
+            self.commits += 1;
+        }
+        let ns = if class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER {
+            Namespace::PUBLIC
+        } else {
+            Namespace::LOCAL
+        };
+        let wrote = self.lent.put(&CasKey(key.0), ns, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
+        if wrote == Put::Same {
+            match self.lent.get_committed(&CasKey(key.0)).map_err(|error| refused(key, error))? {
+                CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
+                    self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
+                }
+                CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
+            }
+        }
+        self.wrote(class, key, &[CasKey(key.0)])
+    }
+
+    /// O(1) index-only check whether `key` exists under [`ReservedTag::Code`]: when present,
+    /// records `key` as reached so closing GC roots keep the payload alive, and returns `Ok(true)`.
+    /// Returns `Ok(false)` when absent or filed under another tag.
+    pub(crate) fn has_and_reach_code(&self, key: CodeKey) -> Result<bool, StoreError> {
+        let cas = CasKey(key.0);
+        match self.lent.tag_of(&cas).map_err(|error| refused(key, error))? {
+            Some(tag) if ReservedTag::Code.is(tag) => {
+                self.reach(key, &[cas])?;
+                Ok(true)
+            }
+            Some(_) | None => Ok(false),
+        }
+    }
 }
 
 /// The store's refusal for `key` as the ladder's typed error: two values stay `TwoValues`
@@ -272,21 +341,18 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
 
     fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.lent.commit().map_err(|error| refused(key, error))?;
-            self.commits += 1;
+            self.commit_and_pin(key)?;
         }
-        let wrote = self.lent.put(&CasKey(key.0), Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
+        let cas = CasKey(key.0);
+        let wrote = self.lent.put(&cas, Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
         if wrote == Put::Same {
             // The store refusing the committed read of the entry it just answered `Same` for is
             // its fault, named with the key (rule 3), never read as "not kept in place".
-            match self.lent.get_committed(&CasKey(key.0)).map_err(|error| refused(key, error))? {
-                CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
-                    self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
-                }
-                CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
-            }
+            self.pin_committed(key, cas)?;
+        } else {
+            self.pending_puts.push(cas);
         }
-        self.wrote(class, key, &[CasKey(key.0)])
+        self.wrote(class, key, &[cas])
     }
 
     /// The content key the code key `key` points at (`Lent::pointed`, the newest commit's
@@ -306,6 +372,7 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
             // does not follow a pointer), so both are this run's.
             Ok(Some(target)) => {
                 self.reach(key, &[CasKey(key.0), target])?;
+                self.pin_committed(key, target)?;
                 self.lent_pointers.borrow_mut().insert(key.0.0, target);
                 Ok(Some(CodeKey(target.0)))
             }
@@ -323,12 +390,13 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
     /// that entry, unless a commit came between the two (then the entry is durable first).
     fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.lent.commit().map_err(|error| refused(key, error))?;
-            self.commits += 1;
+            self.commit_and_pin(key)?;
         }
-        self.lent.point(ReservedTag::Code.tag(),&CasKey(key.0), &CasKey(content.0)).map_err(|error| refused(key, error))?;
-        self.lent_pointers.borrow_mut().insert(key.0.0, CasKey(content.0));
-        self.wrote(class, key, &[CasKey(key.0), CasKey(content.0)])
+        let target = CasKey(content.0);
+        self.lent.point(ReservedTag::Code.tag(),&CasKey(key.0), &target).map_err(|error| refused(key, error))?;
+        self.pin_committed(key, target)?;
+        self.lent_pointers.borrow_mut().insert(key.0.0, target);
+        self.wrote(class, key, &[CasKey(key.0), target])
     }
 }
 

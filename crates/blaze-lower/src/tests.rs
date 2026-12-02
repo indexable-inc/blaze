@@ -1,9 +1,7 @@
 //! The lowering's tests: each form's dump, the desugarings against rustc's expansions, the
 //! scopes, the record-equality property, the depth bound and the planted bug's control.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-use std::{format, vec};
+use std::{format, string::String, thread, vec, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Tape};
@@ -191,25 +189,28 @@ fn every_signature_form_dumps() {
 /// with every `cfg` true keeps all six.
 #[test]
 fn a_block_item_whose_cfg_is_false_is_no_row() {
-    let items = |text: &str| -> StdVec<String> {
+    let with_items = |text: &str, f: &dyn Fn(&[&str])| {
+        let alloc = blaze_own::testing::heap().alloc();
         let l = body(text);
         let v = l.view();
-        let mut out = StdVec::new();
+        let mut out = blaze_own::Vec::new_in(alloc);
         for s in 0..v.scopes.len() {
             let scope = v.scope(ScopeId(s as u32)).expect("a scope the lowering wrote");
             for i in scope.items.start..scope.items.start + scope.items.len {
                 let row = v.row(RowIdx(i)).expect("a local item's row");
                 let item = v.local_item(row).expect("a local item");
-                out.push(String::from(v.text_at(item.range).expect("its text")));
+                out.push(v.text_at(item.range).expect("its text"));
             }
         }
-        out
+        f(out.as_slice());
     };
     let text = "fn f() -> u32 {\n    #[cfg(windows)]\n    use libc::open64 as open;\n    #[cfg(unix)]\n    use libc::open;\n    #[allow(dead_code)] #[cfg(windows)] fn g() -> u32 { 9 }\n    #[cfg_attr(unix, cfg(windows))] struct S;\n    /// A doc comment.\n    #[cfg(windows)] const C: u32 = 1;\n    #[inline] fn g() -> u32 { 3 }\n    g()\n}";
-    let got = items(text);
-    assert_eq!(got, vec![String::from("#[cfg(unix)]\n    use libc::open;"), String::from("#[inline] fn g() -> u32 { 3 }")], "the kept items of {text}");
-    let all = items(&text.replace("windows", "unix"));
-    assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    with_items(text, &|got| {
+        assert_eq!(got, &["#[cfg(unix)]\n    use libc::open;", "#[inline] fn g() -> u32 { 3 }"], "the kept items of {text}");
+    });
+    with_items(&text.replace("windows", "unix"), &|all| {
+        assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -430,7 +431,8 @@ fn postfix_do_lowers_to_typeck_expr_do() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = PortableTys::new_in(alloc);
     for (text, want_dos) in [
         ("fn f(x: R) { x.do; }", 1usize),
         ("fn f(dir: D, opts: O) { dir.open_write(opts).do.flush().do; }", 2usize),
@@ -438,7 +440,7 @@ fn postfix_do_lowers_to_typeck_expr_do() {
     ] {
         let l = body(text);
         assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, alloc).expect(text);
         let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
         assert_eq!(dos, want_dos, "{text}: exprs={:?}", b.exprs);
         assert_eq!(b.coroutine, None, "{text}: `.do` does not wrap in async coroutine");
@@ -464,11 +466,12 @@ fn defer_block_lowers_to_typeck_expr_defer() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = PortableTys::new_in(alloc);
     let text = "fn f(x: R) { defer { x.do; }; }";
     let l = body(text);
     assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, alloc).expect(text);
     let defers = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Defer(_))).count();
     let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
     assert_eq!((defers, dos), (1, 1), "{text}: exprs={:?}", b.exprs);
@@ -707,16 +710,16 @@ fn steps_of(text: &str) -> StdVec<parser::OutlineStep<'static>> {
 /// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
 /// enough (the parser recurses on nesting; the lowering and the dump do not).
 fn deep(text: &str) -> usize {
-    let steps = std::thread::scope(|s| {
-        std::thread::Builder::new()
+    let steps = thread::scope(|s| {
+        thread::Builder::new()
             .stack_size(1 << 30)
             .spawn_scoped(s, || steps_of(text))
             .expect("a thread for the parse")
             .join()
             .expect("the parse")
     });
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
+    thread::scope(|s| {
+        thread::Builder::new()
             .stack_size(256 << 10)
             .spawn_scoped(s, move || {
                 let pe = crate::parser_edition(Edition::E2024);

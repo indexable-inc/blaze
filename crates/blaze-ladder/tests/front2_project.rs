@@ -3,7 +3,7 @@
 //! literal has type `&'static str`, so `let x: u8 = "a";` is a mismatch (E0308). His `main`
 //! must come back clean with its read list's digest; the bad body with exactly one E0308 whose
 //! range is item-relative and covers the literal. Prints each part's cost: names, the world,
-//! the first body, the next. Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! the first body, the next. Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -30,7 +30,7 @@ fn bad() {
 fn own_bodies_checked_with_item_relative_diagnostics() {
     let start = Instant::now();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

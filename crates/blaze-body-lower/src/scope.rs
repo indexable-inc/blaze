@@ -94,8 +94,47 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// exit ([`Self::emit_exit`]).
     pub(crate) fn pop_scope(&mut self) {
         if let Some(m) = self.marks.pop() {
-            self.sched.truncate(m as usize);
+            let cut = m as usize;
+            self.sched.truncate(cut);
+            while self.defers.last().is_some_and(|&(at, _)| at >= cut) {
+                self.defers.pop();
+            }
         }
+    }
+
+    /// Runs registered `defer { expr }` blocks registered at or above schedule length `to`,
+    /// in LIFO order, without removing them from `self.defers` (other exit paths may also run them).
+    pub(crate) fn emit_defers_from(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
+        if self.in_defer || self.defers.is_empty() {
+            return Ok(());
+        }
+        let mut todo: Vec<ExprId, A> = Vec::new_in(self.alloc);
+        for &(at, expr) in self.defers.iter().rev() {
+            if at >= to {
+                todo.push(expr);
+            } else {
+                break;
+            }
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        self.in_defer = true;
+        for expr in todo.iter().copied() {
+            let m = self.open();
+            let res = self.discard(expr);
+            if let Err(e) = res {
+                self.in_defer = false;
+                return Err(e);
+            }
+            if let Err(e) = self.emit_exit_raw(m, span) {
+                self.in_defer = false;
+                return Err(e);
+            }
+            self.pop_scope();
+        }
+        self.in_defer = false;
+        Ok(())
     }
 
     /// A new temporary's storage begins and it joins the innermost scope; a temporary of an
@@ -176,10 +215,16 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    /// The exit rows from here down to schedule length `to`: each entry above it, last first,
-    /// dropped when its type needs drop (that drop unwinding to the chain below it), then its
-    /// storage ended. The schedule is not changed.
+    /// The exit rows from here down to schedule length `to`: any registered `defer` blocks at or
+    /// above `to` run in LIFO order first, then each entry above `to`, last first, is dropped
+    /// when its type needs drop (that drop unwinding to the chain below it), then its storage
+    /// ended. The schedule is not changed.
     pub(crate) fn emit_exit(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
+        self.emit_defers_from(to, span)?;
+        self.emit_exit_raw(to, span)
+    }
+
+    fn emit_exit_raw(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
         let mut i = self.sched.len();
         while i > to {
             i -= 1;
@@ -201,6 +246,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// on the normal path, and the ones above `to` (its tail's temporaries) stay live in the
     /// enclosing scope.
     pub(crate) fn exit_keeping_tail(&mut self, from: usize, to: usize, span: Span) -> Result<(), LowerError> {
+        self.emit_defers_from(from, span)?;
+        while self.defers.last().is_some_and(|&(at, _)| at >= from) {
+            self.defers.pop();
+        }
         let mut i = to;
         while i > from {
             i -= 1;

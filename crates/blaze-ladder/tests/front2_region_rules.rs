@@ -4,7 +4,7 @@
 //! region record each head files (`store.regions`). The flow lowering's fixtures
 //! (blaze-flow-lower sig_alias_tests.rs, sig_assoc_tests.rs, trait_ties_tests.rs, ...) lay
 //! these same columns by hand; this file is what makes them true of the real producer. Needs
-//! the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_head_records.rs
+//! the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_head_records.rs
 //! does.
 //!
 //! The numbering (crates/blaze-typeck/src/regions.rs `Numbering`): `Param(i)` is the
@@ -74,7 +74,7 @@ struct Laid {
 /// The toolchain on its shelf.
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

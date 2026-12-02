@@ -77,7 +77,7 @@ fn a_projection_tied_to_two_joined_positions_is_a_recorded_stricter_step() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/joined/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {

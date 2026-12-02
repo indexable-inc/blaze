@@ -20,8 +20,14 @@
 
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, CoroutineOf, coroutine_of};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
-use blaze_typeck::{PNode, PTy, PortableTys};
+use blaze_typeck::{ItemKey, List, PNode, PTy, PortableTys};
+
+#[inline]
+fn coro_key(of: CoroutineOf) -> (ItemKey, List, u32) {
+    (of.owner, of.owner_args, of.ordinal)
+}
 
 /// The refusal of a coroutine whose state holds itself by value.
 pub(crate) const HOLDS_ITSELF: &str = "a coroutine whose state holds itself (E0733: recursion in an async fn requires boxing)";
@@ -142,18 +148,23 @@ fn collect_coroutines<'a>(
     for &r in roots {
         todo.push((r, Walk::Inline));
     }
-    // Every ground type entered, sorted by `PTy`, storing the strongest `Walk` mode already run.
-    let mut seen: Vec<(PTy, Walk), Alloc<'a>> = Vec::new_in(alloc);
+    // Every ground type entered, storing the strongest `Walk` mode already run (O(1) per type).
+    let mut seen: Map<PTy, Walk, FixedState, Alloc<'a>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    let mut out_seen: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
+        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
     while let Some((t, mode)) = todo.pop() {
-        match seen.binary_search_by_key(&t, |&(ty, _)| ty) {
-            Ok(at) => {
-                if seen[at].1 >= mode {
+        match seen.get_mut(&t) {
+            Some(prev) => {
+                if *prev >= mode {
                     continue;
                 }
-                seen[at].1 = mode;
+                *prev = mode;
             }
-            Err(at) => seen.insert_shift(at, (t, mode)),
+            None => {
+                seen.insert(t, mode);
+            }
         }
         let node = ground.view().node(t).map_err(past)?;
         match node {
@@ -285,10 +296,12 @@ fn collect_coroutines<'a>(
                 let of = coroutine_of(ground.view(), t).ok_or(BuildError::Malformed {
                     what: "a coroutine node `coroutine_of` does not read (held_coroutines)",
                 })?;
-                if !out.iter().any(|o| *o == of) {
+                let key = coro_key(of);
+                if !out_seen.contains(&key) {
                     if out.len() >= MOST_HELD {
                         return Err(BuildError::UnsupportedSig { what: "a value holding more than 4096 coroutines by value" });
                     }
+                    out_seen.insert(key);
                     out.push(of);
                 }
                 if through_ptrs {
@@ -337,26 +350,38 @@ pub(crate) fn layout_order<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<CoroutineOf, Alloc<'a>>, OrderError<'a>> {
     let mut order: Vec<CoroutineOf, Alloc<'a>> = Vec::new_in(alloc);
+    let mut ordered: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
+        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut on_stack: Set<(ItemKey, List, u32), FixedState, Alloc<'a>> =
+        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut stack: Vec<Frame<'a>, Alloc<'a>> = Vec::new_in(alloc);
     for &root in roots {
-        if order.iter().any(|o| *o == root) {
+        let root_key = coro_key(root);
+        if ordered.contains(&root_key) {
             continue;
         }
         let Some(held) = held_by(root).map_err(OrderError::Build)? else { continue };
+        on_stack.insert(root_key);
         stack.push(Frame { of: root, held, next: 0 });
         while let Some(top) = stack.last_mut() {
             let Some(&child) = top.held.get(top.next) else {
                 // Every coroutine its state holds is ordered: this one is next.
                 let of = top.of;
                 stack.pop();
+                let of_key = coro_key(of);
+                on_stack.remove(&of_key);
                 if order.len() >= MOST_HELD {
                     return Err(OrderError::Build(BuildError::UnsupportedSig { what: "more than 4096 coroutine states demanded by one instance" }));
                 }
+                ordered.insert(of_key);
                 order.push(of);
                 continue;
             };
             top.next += 1;
-            if let Some(at) = stack.iter().position(|f| f.of == child) {
+            let child_key = coro_key(child);
+            if on_stack.contains(&child_key)
+                && let Some(at) = stack.iter().position(|f| f.of == child)
+            {
                 // The cycle, item by item: from the first frame that is `child` to the top,
                 // then `child` again.
                 let mut cycle: Vec<CoroutineOf, Alloc<'a>> = Vec::with_capacity_in(stack.len() - at + 1, alloc);
@@ -364,13 +389,14 @@ pub(crate) fn layout_order<'a>(
                 cycle.push(child);
                 return Err(OrderError::HoldsItself(cycle));
             }
-            if order.iter().any(|o| *o == child) {
+            if ordered.contains(&child_key) {
                 continue;
             }
             if stack.len() >= MOST_HELD {
                 return Err(OrderError::Build(BuildError::UnsupportedSig { what: "more than 4096 futures held one inside another by value" }));
             }
             let Some(held) = held_by(child).map_err(OrderError::Build)? else { continue };
+            on_stack.insert(child_key);
             stack.push(Frame { of: child, held, next: 0 });
         }
     }

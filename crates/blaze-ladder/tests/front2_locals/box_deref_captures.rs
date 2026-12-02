@@ -144,7 +144,7 @@ struct Verdict {
 fn check_borrow_cases(wanted: &[&'static str]) -> AVec<'static, Verdict> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/boxcap/src/main.rs";
     let files = [(root.to_owned(), BORROW_SOURCE.to_owned())];
     let user = UserCrate {

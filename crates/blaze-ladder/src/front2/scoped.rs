@@ -490,20 +490,22 @@ mod tests {
         let body = ItemKey(key(b"body"));
         let item = "fn f(x: bool) { outer!(check!(x)); }";
         let expansion = "if x { extern crate dep as __d ; let _m = __d :: unit ! ( ) ; }";
-        let mut text = std::string::String::from(item);
+        let mut text = blaze_own::AString::new_in(alloc);
+        text.push_str(item);
         text.push_str(expansion);
         let blocks = body_blocks(krate, body, item, alloc).unwrap_or_else(|| panic!("the item scans whole"));
         let calls = [nth(item, "check!(x)", 0)];
-        let expansions = blaze_lower::Expansions { text: &text, item_len: u32::try_from(item.len()).unwrap_or(u32::MAX), starts: &[0], calls: &calls };
-        assert_eq!(blocks.expansion_module(expansions, nth(&text, "__d :: unit ! ( )", 0)), Err(UNFILED_BLOCK));
+        let expansions = blaze_lower::Expansions { text: text.as_str(), item_len: u32::try_from(item.len()).unwrap_or(u32::MAX), starts: &[0], calls: &calls };
+        assert_eq!(blocks.expansion_module(expansions, nth(text.as_str(), "__d :: unit ! ( )", 0)), Err(UNFILED_BLOCK));
 
         let const_item = "const C: () = check!(x);";
-        let mut const_text = std::string::String::from(const_item);
+        let mut const_text = blaze_own::AString::new_in(alloc);
+        const_text.push_str(const_item);
         const_text.push_str(expansion);
         let const_blocks = body_blocks(krate, body, const_item, alloc).unwrap_or_else(|| panic!("the const scans whole"));
         let const_calls = [nth(const_item, "check!(x)", 0)];
         let const_expansions = blaze_lower::Expansions {
-            text: &const_text,
+            text: const_text.as_str(),
             item_len: u32::try_from(const_item.len()).unwrap_or(u32::MAX),
             starts: &[0],
             calls: &const_calls,
@@ -511,7 +513,7 @@ mod tests {
         let head_mod = const_blocks.hand.head_module.expect("top-level const call must have a head module");
         let call_key = key_of(krate, head_mod, "MacroCall", "", 0);
         assert_eq!(
-            const_blocks.expansion_module(const_expansions, nth(&const_text, "__d :: unit ! ( )", 0)),
+            const_blocks.expansion_module(const_expansions, nth(const_text.as_str(), "__d :: unit ! ( )", 0)),
             Ok(Some(expansion_block(krate, call_key, 0))),
             "a top-level const initializer macro call is filed under the head calls module",
         );

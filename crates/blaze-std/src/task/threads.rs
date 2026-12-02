@@ -579,11 +579,26 @@ struct GroupState {
     background: Lock<VecDeque<JobPtr, Global>>,
 }
 
+/// Maximum foreground groups cached inline on [`Shared`] (64 groups covers 1024 cores at 16
+/// workers/group) for O(1) lock-free round-robin with zero extra heap allocation.
+const FG_GROUPS_INLINE: usize = 64;
+
+/// A task returned by [`Pool::find_next`], tagged with whether it came from a shared injection queue.
+struct FoundJob {
+    job: JobPtr,
+    from_inject: bool,
+}
+
 /// The pool's shared state, made from the machine's topology when the pool is first asked
 /// anything about its workers ([`Pool::shared`]).
 struct Shared {
     workers: Vec<Padded<Worker>, Global>,
     groups: Vec<GroupState, Global>,
+    /// Indices of `Class::Foreground` groups (or all groups if none is foreground), cached inline
+    /// up to [`FG_GROUPS_INLINE`] so outside foreground spawns stay on P-core groups on hybrid
+    /// Apple Silicon while remaining symmetric across all groups on uniform 128-core servers.
+    fg_groups: [u32; FG_GROUPS_INLINE],
+    fg_group_count: u32,
     idle: Idle,
     /// Monotonic bitmap of started worker threads (up to 512 workers): paired with
     /// [`Idle::parked_mask`] so [`Pool::notify`] wakes a started parked worker in O(1).
@@ -814,9 +829,31 @@ impl Pool {
             first += len;
         }
         let group_count = u32::try_from(groups.len()).unwrap_or(1);
+        let mut fg_groups = [0u32; FG_GROUPS_INLINE];
+        let mut fg_group_count = 0u32;
+        for (at, group) in groups.iter().enumerate() {
+            if group.class == Class::Foreground {
+                let idx = usize::try_from(fg_group_count).unwrap_or(FG_GROUPS_INLINE);
+                if let Some(slot) = fg_groups.get_mut(idx) {
+                    *slot = u32::try_from(at).unwrap_or(0);
+                }
+                fg_group_count = fg_group_count.saturating_add(1);
+            }
+        }
+        if fg_group_count == 0 {
+            for at in 0..groups.len() {
+                let idx = usize::try_from(fg_group_count).unwrap_or(FG_GROUPS_INLINE);
+                if let Some(slot) = fg_groups.get_mut(idx) {
+                    *slot = u32::try_from(at).unwrap_or(0);
+                }
+                fg_group_count = fg_group_count.saturating_add(1);
+            }
+        }
         Shared {
             workers,
             groups,
+            fg_groups,
+            fg_group_count,
             idle: Idle::unstarted_for(count, group_count, plants.idle),
             started_mask: [const { Padded(AtomicU64::new(0)) }; BITMAP_WORDS],
             stop: Padded(AtomicBool::new(false)),
@@ -913,15 +950,16 @@ impl Pool {
         self.shared().workers[at as usize].0.class
     }
 
-    /// Spawns `job` onto a specific L3-cache `group` (modulo `self.groups()`), waking a worker
-    /// inside that exact group first so all sub-tasks spawned by `job` stay L3-cache-warm on the
-    /// same CCX / cluster.
+    /// Spawns `job` onto a specific L3-cache `group` (modulo foreground groups for
+    /// [`Class::Foreground`], or onto a background group for [`Class::Background`]), waking a
+    /// worker inside that exact group first so sub-tasks stay L3-cache-warm on the same cluster.
     pub(crate) fn spawn_in_group(&self, group: u32, class: Class, job: JobPtr) -> Result<(), Full> {
-        let count = self.groups();
-        let target = group % count;
         let target = match class {
-            Class::Foreground => target,
-            Class::Background => self.background_group(target),
+            Class::Foreground => self.foreground_group(group),
+            Class::Background => {
+                let count = self.groups();
+                self.background_group(group % count)
+            }
         };
         self.inject(target, class, job)?;
         self.notify(target);
@@ -953,19 +991,47 @@ impl Pool {
                 self.inject(group, class, job)?;
                 group
             }
-            (Here::Outside, _) => {
+            (Here::Outside, Class::Foreground) => {
                 let next = shared.next_group.0.fetch_add(1, Ordering::Relaxed);
-                let group = next % u32::try_from(shared.groups.len()).unwrap_or(1).max(1);
-                let group = match class {
-                    Class::Foreground => group,
-                    Class::Background => self.background_group(group),
-                };
+                let group = self.foreground_group(next);
+                self.inject(group, class, job)?;
+                group
+            }
+            (Here::Outside, Class::Background) => {
+                let next = shared.next_group.0.fetch_add(1, Ordering::Relaxed);
+                let count = u32::try_from(shared.groups.len()).unwrap_or(1).max(1);
+                let group = self.background_group(next % count);
                 self.inject(group, class, job)?;
                 group
             }
         };
         self.notify(near);
         Ok(())
+    }
+
+    /// The group an outside foreground spawn `ticket` goes to: round-robined exclusively across
+    /// `Class::Foreground` groups (P-cores on hybrid Apple Silicon; every group symmetrically on
+    /// uniform 128-core Graviton/EPYC servers), or across all groups when none is foreground.
+    fn foreground_group(&self, ticket: u32) -> u32 {
+        let shared = self.shared();
+        let count = shared.fg_group_count;
+        if count == 0 {
+            return 0;
+        }
+        let nth = ticket % count;
+        if let Some(&group) = usize::try_from(nth).ok().and_then(|idx| shared.fg_groups.get(idx)) {
+            return group;
+        }
+        let mut seen = 0u32;
+        for (at, group) in shared.groups.iter().enumerate() {
+            if group.class == Class::Foreground {
+                if seen == nth {
+                    return u32::try_from(at).unwrap_or(0);
+                }
+                seen = seen.saturating_add(1);
+            }
+        }
+        nth % u32::try_from(shared.groups.len()).unwrap_or(1).max(1)
     }
 
     /// The group a background task from `group` goes to: `group` if it is a background group,
@@ -1253,12 +1319,14 @@ impl Pool {
             if worker.mark.reserved() {
                 if searching {
                     searching = false;
-                    shared.idle.leave_search();
+                    if shared.idle.leave_search() && self.visible(at) {
+                        self.notify(worker.group);
+                    }
                 }
                 self.take_mailbox(at);
                 continue;
             }
-            if let Some(job) = self.find(at, &mut searching) {
+            if let Some(found) = self.find_next(at, &mut searching) {
                 looks = 0;
                 if searching {
                     searching = false;
@@ -1269,7 +1337,7 @@ impl Pool {
                     if !busy {
                         // Reserved meanwhile: the mailbox goes first; the found task waits
                         // on this worker's deque, or runs after it when the deque is full.
-                        let job = match worker.deque.push(job.0) {
+                        let job = match worker.deque.push(found.job.0) {
                             Ok(()) => None,
                             Err(job) => Some(JobPtr(job)),
                         };
@@ -1279,8 +1347,13 @@ impl Pool {
                         }
                         continue;
                     }
+                } else if found.from_inject && self.any_inject_queued() {
+                    // A non-searching worker popped from a shared injection queue while more
+                    // injected work remains: ensure a searcher is awake so remaining tasks do
+                    // not starve behind this task until `PARK_SLICE`.
+                    self.notify(worker.group);
                 }
-                self.run_job(at, job);
+                self.run_job(at, found.job);
                 continue;
             }
             if shared.stop.0.load(Ordering::Acquire) {
@@ -1295,14 +1368,21 @@ impl Pool {
                 continue;
             }
             looks = 0;
+            let was_searching = searching;
             if !shared.idle.to_park_at(at_idx, &worker.mark, searching) {
-                // Reserved: the mailbox, at the loop's top.
+                // Reserved: the mailbox, at the loop's top. If this worker was the last
+                // searcher and other work is visible, wake a replacement searcher first.
                 searching = false;
+                if was_searching && shared.idle.has_no_searchers() && self.visible(at) {
+                    self.notify(worker.group);
+                }
                 continue;
             }
             searching = false;
             // The re-check after the fence: every queue once more (task/idle.rs).
-            let woke = if self.visible(at) || shared.stop.0.load(Ordering::Acquire) {
+            let woke = if self.visible(at) {
+                shared.idle.abort_park_at(at_idx, &worker.mark, was_searching)
+            } else if shared.stop.0.load(Ordering::Acquire) {
                 shared.idle.back_at(at_idx, &worker.mark)
             } else {
                 // Honor any pending cross-thread spare-frame trim/cool request before entering OS
@@ -1340,12 +1420,18 @@ impl Pool {
 
     /// The next task for worker `at`, in the module doc's order. `searching` says whether it
     /// is counted a searcher; it asks to become one before it steals.
+    #[cfg(all(test, not(blaze_check)))]
     fn find(&self, at: u32, searching: &mut bool) -> Option<JobPtr> {
+        self.find_next(at, searching).map(|found| found.job)
+    }
+
+    /// Like [`Pool::find`], preserving whether the returned job came from a shared injection queue.
+    fn find_next(&self, at: u32, searching: &mut bool) -> Option<FoundJob> {
         let shared = self.shared();
         let worker = &shared.workers[at as usize].0;
         let own = &shared.groups[worker.group as usize];
         if let Some(job) = self.own(at) {
-            return Some(job);
+            return Some(FoundJob { job, from_inject: false });
         }
         let classes = match (worker.class, self.0.plants.find) {
             (Class::Foreground, FindPlant::BackgroundFirst) => [Class::Background, Class::Foreground],
@@ -1353,7 +1439,7 @@ impl Pool {
             (Class::Background, _) => [Class::Background, Class::Foreground],
         };
         if let Some(job) = take(own, classes[0]) {
-            return Some(job);
+            return Some(FoundJob { job, from_inject: true });
         }
         if !*searching {
             if !shared.idle.begin_search(&worker.mark) {
@@ -1414,7 +1500,7 @@ impl Pool {
                         Steal::Taken(job) => {
                             let counter = if at_group == me { &worker.stole_near } else { &worker.stole_far };
                             counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-                            return Some(JobPtr(job));
+                            return Some(FoundJob { job: JobPtr(job), from_inject: false });
                         }
                         Steal::Empty | Steal::Lost => {}
                     }
@@ -1426,17 +1512,24 @@ impl Pool {
             if at_group != me
                 && let Some(job) = take(group, classes[0])
             {
-                return Some(job);
+                return Some(FoundJob { job, from_inject: true });
             }
         }
         for step in 0..groups {
             if let Some(group) = shared.groups.get((me + step) % groups)
                 && let Some(job) = take(group, classes[1])
             {
-                return Some(job);
+                return Some(FoundJob { job, from_inject: true });
             }
         }
         None
+    }
+
+    /// Lock-free check whether any group's injection queue currently holds a task.
+    fn any_inject_queued(&self) -> bool {
+        self.shared().groups.iter().any(|group| {
+            group.fg_len.0.load(Ordering::Acquire) != 0 || group.bg_len.0.load(Ordering::Acquire) != 0
+        })
     }
 
     /// Whether any task is visible to worker `at`: the idle protocol's re-check (100% lock-free).
@@ -1628,5 +1721,59 @@ mod scale_128_tests {
         assert!(queued.done());
         assert!(saw_in_task.load(Ordering::SeqCst), "Pool::run_job must enter a blaze_reclaim task");
         assert!(!blaze_reclaim::in_task(), "reclaim guard drops when run_job finishes");
+    }
+
+    #[test]
+    fn outside_foreground_spawns_route_exclusively_to_foreground_groups() {
+        // Hybrid Apple Silicon shape: two P-core Foreground groups + one E-core Background group.
+        let hybrid_topo = Topology::groups(&[(Class::Foreground, 4), (Class::Foreground, 4), (Class::Background, 4)]);
+        let hybrid = Pool::new(&hybrid_topo, Monotonic::new(), Plants::NONE, no_threads);
+        let io = Io::sim(37);
+        let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("frame");
+        let cx = Cx::root_on(Deadline::after(io.now(), Duration::from_secs(60)), frame, io.clone(), hybrid.clone());
+        let tally = Tally::new(cx.canceller());
+        let mut handles: [Option<super::Queued<()>>; 60] = [const { None }; 60];
+        for slot in &mut handles {
+            // SAFETY: body borrows nothing; every job is drained and run below before handles drop.
+            let (queued, ptr) = unsafe { job::<_, ()>("fg_hybrid", &tally, Start::Open, |_here: Here| Ran::Made(())) };
+            assert!(hybrid.spawn(Here::Outside, Class::Foreground, ptr).is_ok());
+            *slot = Some(queued);
+        }
+        let shared = hybrid.shared();
+        assert_eq!(shared.groups[0].fg_len.0.load(Ordering::Acquire), 30, "P-core group 0 gets half");
+        assert_eq!(shared.groups[1].fg_len.0.load(Ordering::Acquire), 30, "P-core group 1 gets half");
+        assert_eq!(shared.groups[2].fg_len.0.load(Ordering::Acquire), 0, "E-core Background group gets zero foreground tasks");
+        for group in &shared.groups {
+            while let Some(ptr) = super::take(group, Class::Foreground) {
+                hybrid.run_job(0, ptr);
+            }
+        }
+        for handle in handles.iter().flatten() {
+            assert!(handle.done());
+        }
+
+        // Uniform 128-core server shape: 8 Foreground groups of 16 workers distribute symmetrically.
+        let uniform_topo = Topology::groups(&[(Class::Foreground, 16); 8]);
+        let uniform = Pool::new(&uniform_topo, Monotonic::new(), Plants::NONE, no_threads);
+        let u_frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("frame");
+        let u_cx = Cx::root_on(Deadline::after(io.now(), Duration::from_secs(60)), u_frame, io, uniform.clone());
+        let u_tally = Tally::new(u_cx.canceller());
+        let mut u_handles: [Option<super::Queued<()>>; 64] = [const { None }; 64];
+        for slot in &mut u_handles {
+            // SAFETY: body borrows nothing; every job is drained and run below before handles drop.
+            let (queued, ptr) = unsafe { job::<_, ()>("fg_uniform", &u_tally, Start::Open, |_here: Here| Ran::Made(())) };
+            assert!(uniform.spawn(Here::Outside, Class::Foreground, ptr).is_ok());
+            *slot = Some(queued);
+        }
+        let u_shared = uniform.shared();
+        for (idx, group) in u_shared.groups.iter().enumerate() {
+            assert_eq!(group.fg_len.0.load(Ordering::Acquire), 8, "uniform group {idx} must get symmetric share");
+            while let Some(ptr) = super::take(group, Class::Foreground) {
+                uniform.run_job(0, ptr);
+            }
+        }
+        for handle in u_handles.iter().flatten() {
+            assert!(handle.done());
+        }
     }
 }

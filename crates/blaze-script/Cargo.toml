@@ -31,6 +31,8 @@ blaze-unicode.workspace = true
 blaze-pins.workspace = true
 # A build directory's 32-digit id checked (`engine::is_build_id`).
 blaze-hex.workspace = true
+# Home shelf entry names (`blaze_paths::home::names`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 # The property test of `regex` against a backtracking reference.

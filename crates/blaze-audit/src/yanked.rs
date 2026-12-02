@@ -38,7 +38,10 @@ fn line_of(value: &blaze_data::Value<alloc::alloc::Global>) -> Result<Line<'_>, 
     Ok(Line {
         name: c.field("name")?.text()?,
         vers: c.field("vers")?.text()?,
-        yanked: c.opt::<bool>("yanked")?.unwrap_or(false),
+        yanked: match c.field_opt("yanked")? {
+            Some(field) if !field.is_null() => field.get::<bool>()?,
+            _ => false,
+        },
     })
 }
 

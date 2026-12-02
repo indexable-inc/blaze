@@ -15,16 +15,16 @@ pub(crate) enum Allowed<T> {
 
 impl<T: Clone + PartialEq> Allowed<T> {
     /// Nothing at all.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state")]
+    #[blaze::nonblocking(trusted = "empty Arc<[T]> allocation never blocks")]
     pub(crate) fn nothing() -> Allowed<T> {
         // alloc: once per capability that reaches nothing, an empty list's count.
         Allowed::Only(Arc::from(Vec::new()))
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::nopanic(trusted = "capability key PartialEq impls never panic")]
+    #[blaze::noalloc(trusted = "capability key PartialEq impls never allocate")]
+    #[blaze::nonblocking(trusted = "capability key PartialEq impls never block")]
     pub(crate) fn allows(&self, thing: &T) -> bool {
         match self {
             Allowed::Any => true,
@@ -42,11 +42,16 @@ impl<T: Clone + PartialEq> Allowed<T> {
 
     /// Only those of `things` this allows already. Under [`Plant::OnlyWidens`] it is `things`
     /// as given, allowed before or not: the planted bug of the narrowing tests.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "capability key Clone impls and Arc<[T]> allocation never block")]
     pub(crate) fn only(&self, things: &[T], plant: Plant) -> Allowed<T> {
-        let kept = things.iter().filter(|thing| plant == Plant::OnlyWidens || self.allows(thing));
         // alloc: once per narrowing, the things kept.
-        Allowed::Only(kept.cloned().collect())
+        let mut kept = Vec::new();
+        for thing in things {
+            if plant == Plant::OnlyWidens || self.allows(thing) {
+                kept.push(thing.clone());
+            }
+        }
+        Allowed::Only(Arc::from(kept))
     }
 
     /// Only `thing`, if this allows it already.

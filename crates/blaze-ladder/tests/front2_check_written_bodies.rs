@@ -26,7 +26,7 @@
 //! `WRITTEN BODIES: <n> bodies reached, E0308 in the written main and in deep; derived eq: Holds <codes>, Fine clean`
 //! (<n> is 4 listed + `main`'s launcher's local fns + `mid` + `deep`; printed, not asserted.)
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -118,7 +118,7 @@ struct Seen {
 #[test]
 fn every_written_body_is_checked_over_records() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let placed: Vec<(String, String)> = vec![("/project/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

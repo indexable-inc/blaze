@@ -243,18 +243,42 @@ fn the_gate_gives_each_grain_its_own_proof() {
     assert!(Checked::Clean.runs(main.item).is_ok_and(|proof| proof.covers(main.item, symbol)), "control: a clean verdict runs");
 }
 
+/// Helper: returns `(dir_row_offset, shard_start_offset, shard_len)` for shard 0 of a bundled
+/// `BZRM` v6 table (`flags == 1`), and updates shard 0's `dir.key` after mutating shard bytes.
+fn bundled_first_shard(bytes: &[u8]) -> (usize, usize, usize) {
+    let n_crates = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let n_today = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let n_shards = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+    let n_digests = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    assert!(n_shards > 0, "expected at least one shard");
+    let dir_start = HEADER + n_crates * CRATE_ROW + n_digests * CRATE_DIGEST_ROW;
+    let shard_start = dir_start + n_shards * SHARD_DIR_ROW + n_today * READ;
+    let shard_len = u32::from_le_bytes([bytes[dir_start + 12], bytes[dir_start + 13], bytes[dir_start + 14], bytes[dir_start + 15]]) as usize;
+    (dir_start, shard_start, shard_len)
+}
+
+fn reseal_first_shard_key(bytes: &mut [u8], dir_start: usize, shard_start: usize, shard_len: usize) {
+    let key = ContentId::of(SHARD_KEY_DOMAIN, &bytes[shard_start..shard_start + shard_len]);
+    bytes[dir_start + 16..dir_start + 48].copy_from_slice(&key.0);
+}
+
 /// An `Errors` verdict with no error is no verdict (finding 13): the table's read refuses that
-/// row by name. CONTROL: the same row with one error reads as `Errors` of one.
+/// row by name. CONTROL: the same row with one error reads as `Errors` of one; mutating without
+/// updating the shard's manifest digest fails `TableError::ShardDigest`.
 #[test]
 fn an_errors_row_with_no_error_is_refused() {
     let heap = blaze_own::testing::heap();
     let mut bytes = ids(ToolchainId([7; 32]), &table([1; 32])).write(heap.alloc()).to_vec();
-    let crates = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let row = HEADER + crates * CRATE_ROW;
+    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bytes);
+    let row = shard_start + SHARD_HEADER;
     bytes[row + 56] = VerdictTag::Errors as u8;
     bytes[row + 60..row + 64].copy_from_slice(&0u32.to_le_bytes());
+    // Without resealing `dir.key`, digest verification catches the tamper immediately.
+    assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::ShardDigest { .. })), "tampered shard: digest refused");
+    reseal_first_shard_key(&mut bytes, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::NoErrors { at: 0 })), "no error: refused");
     bytes[row + 60..row + 64].copy_from_slice(&1u32.to_le_bytes());
+    reseal_first_shard_key(&mut bytes, dir_start, shard_start, shard_len);
     let read = bstd::test::expect_ok(RunIds::read(&bytes, blaze_own::testing::bump()));
     assert_eq!(read.checked(main_body().item), Some(Checked::Errors { errors: NonZeroU32::MIN, first: 0 }), "control: one error");
 }
@@ -469,18 +493,21 @@ fn a_written_table_reads_back_equal() {
     assert_ne!(&built[0].write(heap.alloc())[..], &built[1].write(heap.alloc())[..], "control: two tables, two byte strings");
 }
 
-/// `put` files the table at `table_key(cert, ..)`, the bytes `write` gives; a store with no
-/// table at a certificate is `Ok(None)` from `from_record` (the caller answers in full), never a
-/// table guessed.
+/// `put` writes dirty `BZRC` radix shards + the thin `BZRM` manifest at `table_key(cert, ..)`
+/// + `index_beside(manifest_key, &all_shard_keys)`; a store with no table at a certificate is
+/// `Ok(None)` from `from_record`, never a table guessed.
 #[test]
 fn a_table_is_put_at_its_certificate_and_absent_is_none() {
-    struct Puts(std::vec::Vec<(Key, std::vec::Vec<u8>)>);
+    struct Puts {
+        records: std::vec::Vec<(Key, std::vec::Vec<u8>)>,
+        beside: std::vec::Vec<(Key, std::vec::Vec<Key>)>,
+    }
     impl<'m> Store<'m> for Puts {
         fn get(&mut self, _cx: &Cx, _key: Key) -> Result<Option<crate::store::Held<'m>>, CliError> {
             Ok(None)
         }
         fn put(&mut self, _cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
-            self.0.push((key, bytes.to_vec()));
+            self.records.push((key, bytes.to_vec()));
             Ok(())
         }
         fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
@@ -494,20 +521,21 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
         fn keep_with_toolchain(&mut self, _key: Key) -> Result<(), CliError> {
             Ok(())
         }
-        fn index_beside(&mut self, _cx: &Cx, _owner: Key, _keys: &[Key]) -> Result<(), CliError> {
+        fn index_beside(&mut self, _cx: &Cx, owner: Key, keys: &[Key]) -> Result<(), CliError> {
+            self.beside.push((owner, keys.to_vec()));
             Ok(())
         }
         fn put_parts(&mut self, _cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
-            self.0.push((key, parts.concat()));
+            self.records.push((key, parts.concat()));
             Ok(())
         }
         fn put_record(&mut self, _cx: &Cx, key: Key, _tag: blaze_keyed::kind::Tag, _owner: &[&[u8]], bytes: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
-            self.0.push((key, bytes.to_vec()));
+            self.records.push((key, bytes.to_vec()));
             Ok(blaze_keyed::store::Put::Written)
         }
         fn kept(&self) -> crate::store::StoreKept {
-            let bytes = self.0.iter().map(|(_, bytes)| bytes.len() as u64).sum();
-            crate::store::StoreKept { copies: self.0.len() as u64, copy_bytes: bytes, held_bytes: bytes, kept_arenas: 0 }
+            let bytes = self.records.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+            crate::store::StoreKept { copies: self.records.len() as u64, copy_bytes: bytes, held_bytes: bytes, kept_arenas: 0 }
         }
     }
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
@@ -516,12 +544,20 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
     let tools = tools();
     let ids = ids(ToolchainId([7; 32]), &table([1; 32]));
     let cert = Key(ContentId([0x77; 32]));
-    let mut store = Puts(std::vec::Vec::new());
+    let manifest_key = table_key(cert, ToolchainId([7; 32]), &tools);
+    let mut store = Puts { records: std::vec::Vec::new(), beside: std::vec::Vec::new() };
     bstd::test::expect_ok(ids.put(&cx, &mut store, cert, &tools, heap.alloc()));
-    assert_eq!(store.0.len(), 1, "one put");
-    assert_eq!(store.0[0].0, table_key(cert, ToolchainId([7; 32]), &tools));
-    assert_eq!(&store.0[0].1[..], &ids.write(heap.alloc())[..]);
-    assert_ne!(table_key(cert, ToolchainId([8; 32]), &tools), store.0[0].0, "control: the toolchain is in the key");
+    let n_shards = ids.shard_dir().len();
+    assert_eq!(n_shards, 1, "single body occupies 1 radix shard");
+    assert_eq!(store.records.len(), n_shards + 1, "puts 1 dirty BZRC shard + 1 thin BZRM manifest");
+    assert_eq!(store.records[0].0, ids.shard_dir()[0].key, "shard stored under its BZRC digest key");
+    assert_eq!(&store.records[0].1[0..4], b"BZRC", "shard magic");
+    assert_eq!(store.records[1].0, manifest_key, "manifest stored under table_key");
+    assert_eq!(&store.records[1].1[..], &ids.write_manifest(heap.alloc())[..], "manifest bytes match write_manifest (flags = 0)");
+    assert_eq!(store.beside.len(), 1, "index_beside written once for manifest");
+    assert_eq!(store.beside[0].0, manifest_key);
+    assert_eq!(store.beside[0].1, std::vec![ids.shard_dir()[0].key]);
+    assert_ne!(table_key(cert, ToolchainId([8; 32]), &tools), manifest_key, "control: the toolchain is in the key");
     match RunIds::from_record(&cx, &mut Empty, cert, ToolchainId([7; 32]), &tools, blaze_own::testing::bump()) {
         Ok(None) => {}
         Ok(Some(_)) => panic!("a table was read from an empty store"),
@@ -1221,18 +1257,19 @@ fn a_planted_cap_is_a_typed_error() {
     assert!(usual.runnable(item(member(0), 1)).is_ok(), "control: the usual cap folds 3 reads");
 }
 
-/// A table of the last form (a body row's read run at bytes 48..56, now zero) is a typed
-/// error, never a row read with a run it no longer has. CONTROL: the table itself reads.
+/// A table with non-zero body-row padding bytes (49..56) or header reserved bytes (32..40) is a
+/// typed error, never accepted silently. CONTROL: the table itself reads.
 #[test]
 fn a_body_row_of_the_last_form_is_a_typed_error() {
     let heap = blaze_own::testing::heap();
     let bytes = ids(ToolchainId([7; 32]), &table([1; 32])).write(heap.alloc()).to_vec();
-    let crates = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bytes);
     let mut old = bytes.clone();
-    old[HEADER + crates * CRATE_ROW + 52] = 1;
+    old[shard_start + SHARD_HEADER + 52] = 1;
+    reseal_first_shard_key(&mut old, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&old, blaze_own::testing::bump()).err(), Some(TableError::BodyPadding { at: 0 })), "a body row's zero bytes");
     let mut header = bytes.clone();
-    header[28] = 1;
+    header[32] = 1;
     assert!(matches!(RunIds::read(&header, blaze_own::testing::bump()).err(), Some(TableError::Padding)), "the header's zero bytes");
     assert!(RunIds::read(&bytes, blaze_own::testing::bump()).is_ok(), "control");
 }
@@ -1499,4 +1536,542 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
         Err(other) => panic!("planted control: expected ViewOfAnotherUnit, got: {other}"),
         Ok(_) => panic!("planted control: colliding Target/Macro views unexpectedly passed"),
     }
+}
+
+// --- Sharded `BZRM` v6 + `BZRC` v1 bounded ItemKey-radix tests ---
+
+/// Helper oracle for sharded delta tests: tracks changed names, optional `page_bits` Bloom mask,
+/// and `unit_graph_unchanged` flag.
+struct ShardedTestOracle<'a> {
+    changed: &'a [Name],
+    page_bits: u8,
+    unit_graph_unchanged: bool,
+}
+
+impl ReuseOracle for ShardedTestOracle<'_> {
+    fn unchanged(&self, name: Name) -> bool {
+        !self.changed.contains(&name)
+    }
+
+    fn changed_page_mask(&self) -> Option<(u8, [u64; 8])> {
+        if self.page_bits == 0 {
+            return None;
+        }
+        let mut mask = [0u64; 8];
+        for &n in self.changed {
+            mark_page_bit(&mut mask, n, self.page_bits);
+        }
+        Some((self.page_bits, mask))
+    }
+
+    fn unit_graph_unchanged(&self) -> bool {
+        self.unit_graph_unchanged
+    }
+}
+
+/// Counting `Store` wrapper over a real `CommandStore` so tests can count exact `put` calls on delta writes.
+struct CountingStore<'a, 'm, 'r, D: blaze_core::Driver, S: crate::store::Sharing> {
+    inner: &'a mut crate::store::CommandStore<'m, 'r, D, S>,
+    puts: std::vec::Vec<Key>,
+    beside_calls: std::vec::Vec<(Key, usize)>,
+}
+
+impl<'m, D: blaze_core::Driver, S: crate::store::Sharing> Store<'m> for CountingStore<'_, 'm, '_, D, S> {
+    fn snapshot(&self) -> Result<Option<crate::store::SharedSnapshot>, CliError> {
+        self.inner.snapshot()
+    }
+    fn commit_for_body_reads(&mut self) -> Result<crate::store::SharedSnapshot, CliError> {
+        self.inner.commit_for_body_reads()
+    }
+    fn get(&mut self, cx: &Cx, key: Key) -> Result<Option<crate::store::Held<'m>>, CliError> {
+        self.inner.get(cx, key)
+    }
+    fn put(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+        self.puts.push(key);
+        self.inner.put(cx, key, bytes)
+    }
+    fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
+        self.puts.push(key);
+        self.inner.put_parts(cx, key, parts)
+    }
+    fn put_record(&mut self, cx: &Cx, key: Key, tag: blaze_keyed::kind::Tag, owner: &[&[u8]], bytes: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
+        self.puts.push(key);
+        self.inner.put_record(cx, key, tag, owner, bytes)
+    }
+    fn index_beside(&mut self, cx: &Cx, owner: Key, keys: &[Key]) -> Result<(), CliError> {
+        self.beside_calls.push((owner, keys.len()));
+        self.inner.index_beside(cx, owner, keys)
+    }
+    fn map_all(&mut self, cx: &Cx) -> Result<(), CliError> {
+        self.inner.map_all(cx)
+    }
+    fn after_answer(&mut self, cx: &Cx, profile: &mut Profile) -> Result<(), CliError> {
+        self.inner.after_answer(cx, profile)
+    }
+    fn public_crates(&mut self, subjects: &[ContentId]) {
+        self.inner.public_crates(subjects);
+    }
+    fn toolchain_crates(&mut self, subjects: &[ContentId]) {
+        self.inner.toolchain_crates(subjects);
+    }
+    fn keep_with_toolchain(&mut self, key: Key) -> Result<(), CliError> {
+        self.inner.keep_with_toolchain(key)
+    }
+    fn kept(&self) -> crate::store::StoreKept {
+        self.inner.kept()
+    }
+}
+
+/// Answer backing a large single workspace crate (`APP`) with `N` distinct body checks.
+struct BigCrateAnswer {
+    lib_rs: Name,
+    pkg: Name,
+    checks: std::vec::Vec<(Name, ItemKey, ContentId, Checked)>,
+    scope_out: ContentId,
+    body_reads: core::cell::Cell<usize>,
+}
+
+impl BigCrateAnswer {
+    fn new(n: usize) -> Self {
+        let pkg = Name::manifest(b"big/Cargo.toml");
+        let lib_rs = Name::file(b"big/src/lib.rs");
+        let mut checks = std::vec::Vec::with_capacity(n);
+        for i in 0..n {
+            let chk = Name::new(Kind::BodyCheck, ContentId::of("big crate check", &(i as u64).to_le_bytes()));
+            let it = item(APP, (i as u64) + 1);
+            let key = ContentId::of("big crate key", &(i as u64).to_le_bytes());
+            checks.push((chk, it, key, Checked::Clean));
+        }
+        Self { pkg, lib_rs, checks, scope_out: ContentId([0xaa; 32]), body_reads: core::cell::Cell::new(0) }
+    }
+
+    fn edges(&self) -> std::vec::Vec<Edge> {
+        let mut e = std::vec::Vec::new();
+        e.push(Edge::Walked(Name::units()));
+        e.push(Edge::Part { parent: Name::units(), child: self.pkg });
+        e.push(Edge::Walked(self.pkg));
+        e.push(Edge::Part { parent: self.pkg, child: self.lib_rs });
+        e.push(Edge::Walked(self.lib_rs));
+        for &(chk, _, _, _) in &self.checks {
+            e.push(Edge::Part { parent: self.lib_rs, child: chk });
+        }
+        e.sort_unstable();
+        e.dedup();
+        e
+    }
+
+    fn workspace_bodies(&self) -> std::vec::Vec<WorkspaceBody> {
+        self.checks
+            .iter()
+            .enumerate()
+            .map(|(i, &(chk, it, _, _))| WorkspaceBody {
+                item: it,
+                check: chk,
+                text: ContentId::of("big crate text", &(i as u64).to_le_bytes()),
+                file: self.lib_rs,
+            })
+            .collect()
+    }
+}
+
+impl Today for BigCrateAnswer {
+    fn out(&self, name: Name) -> Option<ContentId> {
+        (name == blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([APP; 32])))).then_some(self.scope_out)
+    }
+    fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
+        None
+    }
+}
+
+impl Answer for BigCrateAnswer {
+    fn open(&mut self, _cx: &Cx, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>) -> Result<bool, RunIdsError<'static>> {
+        let rust = blaze_drive::Locate::File { edition: 2 };
+        let src = blaze_drive::Locate::Source(ContentId([0x40; 32]));
+        if name == Name::units() {
+            seen(Seen::Part(blaze_drive::Part { name: self.pkg, locate: src, place: 0 }))?;
+        } else if name == self.pkg {
+            seen(Seen::Part(blaze_drive::Part { name: self.lib_rs, locate: rust, place: 0 }))?;
+        } else if name == self.lib_rs {
+            for &(chk, _, _, _) in &self.checks {
+                seen(Seen::Part(blaze_drive::Part { name: chk, locate: src, place: 0 }))?;
+            }
+        } else {
+            return Ok(false);
+        }
+        seen(Seen::Payload(&[]))?;
+        Ok(true)
+    }
+    fn body(
+        &mut self,
+        _cx: &Cx,
+        check: Name,
+        _tool: Tool,
+        _known: Option<(ContentId, Name)>,
+        out: &mut BodyScratch<'_>,
+    ) -> Result<Option<BodyFacts>, RunIdsError<'static>> {
+        self.body_reads.set(self.body_reads.get() + 1);
+        out.clear();
+        let Some((i, &(_, it, key, checked))) = self.checks.iter().enumerate().find(|(_, (c, _, _, _))| *c == check) else {
+            return Ok(None);
+        };
+        out.covers.push(it);
+        Ok(Some(BodyFacts {
+            key,
+            checked,
+            text: ContentId::of("big crate text", &(i as u64).to_le_bytes()),
+            file: self.lib_rs,
+        }))
+    }
+    fn skipped(&self, _file: Name) -> bool {
+        false
+    }
+}
+
+/// CRITICAL INVARIANT (Rule 60): a single large workspace crate (512 bodies in ONE crate `APP`)
+/// splits cleanly across bounded `ItemKey`-radix buckets (NEVER 1 shard per crate!).
+/// Editing 1 body mounts ZERO non-intersecting shards, writes ONLY 1 dirty `BZRC` shard + 1 thin
+/// `BZRM` manifest, produces 100% byte-identical output to a fresh build, and updates
+/// `crate_bodies_digest(prefix)` in O(log C) with ZERO shard mounts!
+#[test]
+fn sharded_single_large_crate_one_edit_writes_one_shard_and_zero_unchanged_mounts() {
+    let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+    let fs = io.need_fs().expect("fs");
+    let err = io.need_err().expect("err");
+    let clock = io.need_clock().expect("clock");
+    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let heap = blaze_own::testing::heap();
+    let lent = home
+        .open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 71 }, heap.alloc())
+        .expect("open store");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut cmd_store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("command store");
+
+    let tools = tools();
+    let tc = ToolchainId([7; 32]);
+    let crates = table([1; 32]);
+    let page_bits = 12u8;
+    let mut ans = BigCrateAnswer::new(512);
+    let edges = ans.edges();
+    let bodies = ans.workspace_bodies();
+    let unit = UnitRoot {
+        root: ans.lib_rs,
+        view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
+        prefix: [APP; 8],
+        test_atom: blaze_expand::Tri::No,
+    };
+
+    let base_ids = bstd::test::expect_ok(RunIds::new_with_page_bits(
+        &cx, tc, &crates, None, &tools, &bodies, &edges, &mut ans, None, page_bits, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    let total_shards = base_ids.shard_dir().len();
+    assert!(total_shards > 128, "single 512-body crate must split across >128 radix shards, got {total_shards}");
+    let cert1 = Key(ContentId([0x11; 32]));
+    bstd::test::expect_ok(base_ids.put(&cx, &mut cmd_store, cert1, &tools, heap.alloc()));
+    cmd_store.commit_puts().expect("commit v1");
+    let snap = cmd_store.snapshot().expect("snapshot").expect("some snapshot");
+
+    // Lazy read over committed snapshot mounts 0 shards up front, and `crate_bodies_digest` mounts 0 shards!
+    let prev_ids = bstd::test::expect_ok(RunIds::from_record_with_snapshot(
+        &cx, &mut cmd_store, &snap, cert1, tc, &tools, blaze_own::testing::bump(),
+    ))
+    .expect("v1 manifest exists");
+    assert_eq!(prev_ids.mounted_shard_count(), 0, "lazy read must mount 0 shards up front");
+    let base_digest = prev_ids.crate_bodies_digest([APP; 8]).expect("manifest has APP digest");
+    assert_eq!(prev_ids.mounted_shard_count(), 0, "crate_bodies_digest must mount 0 shards");
+    assert_eq!(base_digest, base_ids.crate_bodies_digest([APP; 8]).expect("base digest"));
+
+    // Edit exactly 1 body (`checks[0]`) and build sharded delta over `snap`.
+    let edited_chk = ans.checks[0].0;
+    ans.checks[0].2 = ContentId([0xfe; 32]);
+    ans.checks[0].3 = Checked::Incomplete { rule: 77 };
+    ans.body_reads.set(0);
+    let changed = [edited_chk];
+    let oracle = ShardedTestOracle { changed: &changed, page_bits, unit_graph_unchanged: true };
+
+    let delta_ids = bstd::test::expect_ok(RunIds::build_sharded_delta(
+        &cx, tc, &crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(ans.body_reads.get(), 1, "only the 1 edited BodyCheck is queried");
+    assert_eq!(delta_ids.dirty_shard_count(), 1, "1-body edit marks EXACTLY 1 radix shard dirty");
+    assert_eq!(delta_ids.mounted_shard_count(), 1, "reused clean shards remain unmounted in delta_ids");
+    assert!(
+        prev_ids.mounted_shard_count() < total_shards / 4,
+        "Bloom page_mask must skip >75% of shards without mounting (mounted {} of {total_shards})",
+        prev_ids.mounted_shard_count()
+    );
+
+    // `put` writes ONLY the 1 dirty `BZRC` shard + 1 thin `BZRM` manifest + `index_beside` of ALL shards!
+    let cert2 = Key(ContentId([0x22; 32]));
+    let mut counting = CountingStore { inner: &mut cmd_store, puts: std::vec::Vec::new(), beside_calls: std::vec::Vec::new() };
+    bstd::test::expect_ok(delta_ids.put(&cx, &mut counting, cert2, &tools, heap.alloc()));
+    assert_eq!(counting.puts.len(), 2, "put writes ONLY 1 dirty BZRC shard + 1 thin BZRM manifest");
+    assert_eq!(counting.beside_calls.len(), 1, "index_beside written once");
+    assert_eq!(counting.beside_calls[0].1, total_shards, "index_beside keeps ALL shards (dirty + reused)");
+
+    // Fresh build must be 100% byte-identical (manifest + all shards + crate_bodies_digest)!
+    let fresh_bodies = ans.workspace_bodies();
+    let fresh_ids = bstd::test::expect_ok(RunIds::new_with_page_bits(
+        &cx, tc, &crates, None, &tools, &fresh_bodies, &edges, &mut ans, None, page_bits, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(delta_ids.crate_bodies_digest([APP; 8]), fresh_ids.crate_bodies_digest([APP; 8]), "incremental additive crate_bodies_digest matches fresh");
+    assert_ne!(delta_ids.crate_bodies_digest([APP; 8]), Some(base_digest), "crate_bodies_digest reflects edited body");
+    assert_eq!(delta_ids.write_manifest(heap.alloc()).as_slice(), fresh_ids.write_manifest(heap.alloc()).as_slice(), "external BZRM manifest byte-identical to fresh");
+    assert_eq!(delta_ids.write(heap.alloc()).as_slice(), fresh_ids.write(heap.alloc()).as_slice(), "bundled BZRM+BZRC byte-identical to fresh");
+}
+
+/// Decoupling the `UnitGraph` cliff: when `!reuse.unit_graph_unchanged()` (e.g., a locked dep's
+/// pack files changed) with 0 workspace body edits, `build_sharded_delta` recomputes locked dep
+/// closures while mounting ZERO and writing ZERO workspace `BZRC` shards!
+#[test]
+fn sharded_delta_decouples_unit_graph_change_without_remounting_workspace_shards() {
+    let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+    let fs = io.need_fs().expect("fs");
+    let err = io.need_err().expect("err");
+    let clock = io.need_clock().expect("clock");
+    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let heap = blaze_own::testing::heap();
+    let lent = home
+        .open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 72 }, heap.alloc())
+        .expect("open store");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut cmd_store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("command store");
+
+    let tools = tools();
+    let tc = ToolchainId([7; 32]);
+    let page_bits = 12u8;
+    let mut ans = BigCrateAnswer::new(128);
+    let edges = ans.edges();
+    let bodies = ans.workspace_bodies();
+    let unit = UnitRoot {
+        root: ans.lib_rs,
+        view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
+        prefix: [APP; 8],
+        test_atom: blaze_expand::Tri::No,
+    };
+
+    let base_crates = table([1; 32]);
+    let base_ids = bstd::test::expect_ok(RunIds::new_with_page_bits(
+        &cx, tc, &base_crates, None, &tools, &bodies, &edges, &mut ans, None, page_bits, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    let cert1 = Key(ContentId([0x31; 32]));
+    bstd::test::expect_ok(base_ids.put(&cx, &mut cmd_store, cert1, &tools, heap.alloc()));
+    cmd_store.commit_puts().expect("commit");
+    let snap = cmd_store.snapshot().expect("snapshot").expect("some snapshot");
+    let prev_ids = bstd::test::expect_ok(RunIds::from_record_with_snapshot(
+        &cx, &mut cmd_store, &snap, cert1, tc, &tools, blaze_own::testing::bump(),
+    ))
+    .expect("prev");
+
+    // Locked dep `DEP_A` pack files moved -> `UnitGraph` changed (`unit_graph_unchanged = false`),
+    // 0 workspace edits (`changed = &[]`).
+    let moved_crates = table([9; 32]);
+    let oracle = ShardedTestOracle { changed: &[], page_bits, unit_graph_unchanged: false };
+    ans.body_reads.set(0);
+    let delta_ids = bstd::test::expect_ok(RunIds::build_sharded_delta(
+        &cx, tc, &moved_crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(ans.body_reads.get(), 0, "0 workspace BodyChecks queried");
+    assert_eq!(prev_ids.mounted_shard_count(), 0, "0 workspace shards mounted when UnitGraph changed");
+    assert_eq!(delta_ids.dirty_shard_count(), 0, "0 workspace shards marked dirty");
+    assert_eq!(delta_ids.mounted_shard_count(), 0, "0 workspace shards mounted in delta");
+    assert_ne!(
+        delta_ids.body_check(item(DEP_A, 9)).expect("dep_a").reads[0].digest,
+        prev_ids.body_check(item(DEP_A, 9)).expect("dep_a prev").reads[0].digest,
+        "locked dep closure digest updated when UnitGraph changed",
+    );
+    let fresh_ids = bstd::test::expect_ok(RunIds::new_with_page_bits(
+        &cx, tc, &moved_crates, None, &tools, &bodies, &edges, &mut ans, None, page_bits, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(delta_ids.write(heap.alloc()).as_slice(), fresh_ids.write(heap.alloc()).as_slice(), "UnitGraph-changed delta byte-identical to fresh");
+}
+
+/// Corruption, tamper, bucket-mismatch, unsorted-shard, missing-shard, and external-without-snapshot
+/// checks on `BZRM` v6 + `BZRC` v1.
+#[test]
+fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
+    let heap = blaze_own::testing::heap();
+    let built = ids(ToolchainId([7; 32]), &table([1; 32]));
+
+    // 1. External manifest (`flags = 0`, `n_shards > 0`) passed to `RunIds::read` is refused.
+    let ext = built.write_manifest(heap.alloc()).to_vec();
+    assert!(
+        matches!(RunIds::read(&ext, blaze_own::testing::bump()), Err(TableError::ExternalShardsNeedSnapshot)),
+        "external BZRM without StoreSnapshot must fail closed"
+    );
+
+    let bundled = built.write(heap.alloc()).to_vec();
+    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bundled);
+
+    // 2. Corrupt BZRC magic (with resealed digest) -> ShardHeader.
+    let mut bad_magic = bundled.clone();
+    bad_magic[shard_start] ^= 0xff;
+    reseal_first_shard_key(&mut bad_magic, dir_start, shard_start, shard_len);
+    assert!(matches!(RunIds::read(&bad_magic, blaze_own::testing::bump()), Err(TableError::ShardHeader { .. })));
+
+    // 3. Wrong BZRC bucket byte (with resealed digest) -> ShardHeader.
+    let mut bad_bucket = bundled.clone();
+    bad_bucket[shard_start + 8] ^= 1;
+    reseal_first_shard_key(&mut bad_bucket, dir_start, shard_start, shard_len);
+    assert!(matches!(RunIds::read(&bad_bucket, blaze_own::testing::bump()), Err(TableError::ShardHeader { .. })));
+
+    // 4. Body row whose ItemKey hashes to a different radix bucket -> ShardBucketMismatch.
+    let mut wrong_row_bucket = bundled.clone();
+    let orig_bucket = wrong_row_bucket[shard_start + 8];
+    let mut alt_low = 100u64;
+    while body_bucket(item(APP, alt_low)) == orig_bucket {
+        alt_low += 1;
+    }
+    wrong_row_bucket[shard_start + SHARD_HEADER..shard_start + SHARD_HEADER + 16]
+        .copy_from_slice(&item(APP, alt_low).0.to_be_bytes());
+    reseal_first_shard_key(&mut wrong_row_bucket, dir_start, shard_start, shard_len);
+    assert!(matches!(RunIds::read(&wrong_row_bucket, blaze_own::testing::bump()), Err(TableError::ShardBucketMismatch { .. })));
+
+    // 5. Unsorted body rows inside one BZRC shard -> Unsorted("body rows").
+    let target_bucket = body_bucket(item(APP, 1));
+    let mut second_low = 2u64;
+    while body_bucket(item(APP, second_low)) != target_bucket {
+        second_low += 1;
+    }
+    let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+    let two_bodies = [
+        WorkspaceBody { item: item(APP, 1), check: Name::new(Kind::BodyCheck, ContentId([1; 32])), text: ContentId([1; 32]), file: Name::file(b"a.rs") },
+        WorkspaceBody { item: item(APP, second_low), check: Name::new(Kind::BodyCheck, ContentId([2; 32])), text: ContentId([2; 32]), file: Name::file(b"a.rs") },
+    ];
+    let two_ids = bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools(), &two_bodies, &[], &mut Cleanly, None, Most::USUAL, blaze_own::testing::bump()));
+    let mut two_bytes = two_ids.write(heap.alloc()).to_vec();
+    let (d2, s2, l2) = bundled_first_shard(&two_bytes);
+    let r0_start = s2 + SHARD_HEADER;
+    let r1_start = r0_start + BODY_ROW;
+    let row0 = two_bytes[r0_start..r0_start + BODY_ROW].to_vec();
+    let row1 = two_bytes[r1_start..r1_start + BODY_ROW].to_vec();
+    two_bytes[r0_start..r0_start + BODY_ROW].copy_from_slice(&row1);
+    two_bytes[r1_start..r1_start + BODY_ROW].copy_from_slice(&row0);
+    reseal_first_shard_key(&mut two_bytes, d2, s2, l2);
+    assert!(matches!(RunIds::read(&two_bytes, blaze_own::testing::bump()), Err(TableError::Unsorted { what: "body rows", at: 1 })));
+
+    // 6. Missing shard in StoreSnapshot -> MissingShard on lazy mount.
+    let fs = io.need_fs().expect("fs");
+    let err = io.need_err().expect("err");
+    let clock = io.need_clock().expect("clock");
+    let home = crate::store::Home::of(&cx, &fs, Some("/h2")).expect("home");
+    let lent = home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 73 }, heap.alloc()).expect("open");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut cmd_store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("store");
+    let manifest_key = table_key(Key(ContentId([0x44; 32])), ToolchainId([7; 32]), &tools());
+    // Put ONLY the external manifest, intentionally omitting the BZRC shard!
+    cmd_store.put(&cx, manifest_key, &ext).expect("put manifest only");
+    cmd_store.commit_puts().expect("commit");
+    let snap = cmd_store.snapshot().expect("snap").expect("some");
+    let loaded = bstd::test::expect_ok(RunIds::read_with_snapshot(&ext, &snap, blaze_own::testing::bump()));
+    assert!(matches!(loaded.verify_all_shards(), Err(TableError::MissingShard { .. })), "missing shard refused on lazy mount");
+}
+
+/// GC reachability under `Liveness::Reached`: both `roots::keep_program` (via `today.tables`
+/// beside index) and `roots::keep_run_ids_anchor` (via manifest + beside index) keep EVERY
+/// reused and freshly-written `BZRC` radix shard alive across `compact_foreground` sweeps!
+/// CONTROL: an unrooted `BZRC` shard IS swept by `Liveness::Reached`.
+#[test]
+fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
+    use blaze_cas::Key as CasKey;
+    use blaze_cas::plain::{Liveness, Settings};
+    use blaze_core::sim::{Faults, Sim};
+    use crate::start_list::{Certificate, ListName, Today as ListToday};
+    use crate::store::plain_place::{Facts, config, open};
+    use crate::store::roots::{keep_program, keep_run_ids_anchor};
+
+    let io = Io::simulated(SimWorld::new(74, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+    let err = io.need_err().expect("err");
+    let clock = io.need_clock().expect("clock");
+    let heap = blaze_own::testing::heap();
+
+    let sim = Sim::new(74, Faults::default());
+    let dir = blaze_core::FileName::new("gc_store").expect("dir");
+    let mut cfg = config(dir, &Settings::default(), Facts { boot: Some(1), nonce: 7400 }, heap.alloc());
+    cfg.liveness = Liveness::Reached;
+    let lent = open(sim, cfg, heap.alloc()).expect("open reached store");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut cmd_store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("cmd store");
+
+    let tools = tools();
+    let tc = ToolchainId([7; 32]);
+    let crates = table([1; 32]);
+    let page_bits = 12u8;
+    let mut ans = BigCrateAnswer::new(64);
+    let edges = ans.edges();
+    let bodies = ans.workspace_bodies();
+    let unit = UnitRoot {
+        root: ans.lib_rs,
+        view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
+        prefix: [APP; 8],
+        test_atom: blaze_expand::Tri::No,
+    };
+
+    // 1. Put v1 sharded RunIds + commit + root via `keep_program` (today.tables[0]).
+    let v1 = bstd::test::expect_ok(RunIds::new_with_page_bits(
+        &cx, tc, &crates, None, &tools, &bodies, &edges, &mut ans, None, page_bits, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    let cert1 = Key(ContentId([0x51; 32]));
+    let table1 = table_key(cert1, tc, &tools);
+    bstd::test::expect_ok(v1.put(&cx, &mut cmd_store, cert1, &tools, heap.alloc()));
+    let dummy_names = Key(ContentId([0x52; 32]));
+    cmd_store.put(&cx, dummy_names, b"names").expect("put names");
+    cmd_store.commit_puts().expect("commit v1");
+
+    let today1 = ListToday {
+        certificate: Certificate::for_tests([0x51; 32]),
+        name: ListName::of(&ContentId([0x51; 32])),
+        tables: [CasKey(table1.0), CasKey(dummy_names.0)],
+    };
+    let _ = keep_program(&lent, &today1, None, &[]).expect("keep_program v1");
+
+    // 2. Put an UNROOTED control shard (must be swept by Liveness::Reached!).
+    let unrooted_key = Key(ContentId::of("unrooted shard control", b"garbage"));
+    let mut unrooted_payload = std::vec::Vec::with_capacity(64 * 1024);
+    unrooted_payload.resize(64 * 1024, 0xcd);
+    cmd_store.put(&cx, unrooted_key, &unrooted_payload).expect("put unrooted");
+    cmd_store.commit_puts().expect("commit unrooted");
+
+    // 3. Build v2 sharded delta (1 dirty shard + all other shards reused from v1!), put + commit +
+    //    root via `keep_run_ids_anchor`!
+    let snap1 = cmd_store.snapshot().expect("snap1").expect("some");
+    let prev = bstd::test::expect_ok(RunIds::from_record_with_snapshot(&cx, &mut cmd_store, &snap1, cert1, tc, &tools, blaze_own::testing::bump())).expect("prev");
+    let edited = ans.checks[0].0;
+    ans.checks[0].2 = ContentId([0xee; 32]);
+    let changed = [edited];
+    let oracle = ShardedTestOracle { changed: &changed, page_bits, unit_graph_unchanged: true };
+    let v2 = bstd::test::expect_ok(RunIds::build_sharded_delta(
+        &cx, tc, &crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev, &oracle, Some(&snap1), Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(v2.dirty_shard_count(), 1);
+    let cert2 = Key(ContentId([0x61; 32]));
+    let table2 = table_key(cert2, tc, &tools);
+    bstd::test::expect_ok(v2.put(&cx, &mut cmd_store, cert2, &tools, heap.alloc()));
+    let anchor_key = CasKey(ContentId([0x62; 32]));
+    cmd_store.put(&cx, Key(anchor_key.0), b"anchor").expect("put anchor");
+    cmd_store.commit_puts().expect("commit v2");
+    let _ = keep_run_ids_anchor(&lent, CasKey(ContentId([0x63; 32])), anchor_key, CasKey(table2.0)).expect("keep_run_ids_anchor v2");
+    lent.commit().expect("commit roots");
+
+    // Drop the old snapshot so no lease holds unrooted segments, then compact aggressively under Liveness::Reached.
+    drop(snap1);
+    let _ = lent.compact_foreground(16).expect("compact foreground");
+
+    // 4. Verify BOTH v1 (via `keep_program`) and v2 (via `keep_run_ids_anchor`) mount ALL shards cleanly!
+    let snap_after = cmd_store.snapshot().expect("snap after").expect("some");
+    let v1_after = bstd::test::expect_ok(RunIds::from_record_with_snapshot(&cx, &mut cmd_store, &snap_after, cert1, tc, &tools, blaze_own::testing::bump())).expect("v1 survived GC");
+    bstd::test::expect_ok(v1_after.verify_all_shards());
+    let v2_after = bstd::test::expect_ok(RunIds::from_record_with_snapshot(&cx, &mut cmd_store, &snap_after, cert2, tc, &tools, blaze_own::testing::bump())).expect("v2 survived GC");
+    bstd::test::expect_ok(v2_after.verify_all_shards());
+    assert_eq!(v2_after.body_check(ans.checks[0].1).expect("edited body").key, ContentId([0xee; 32]));
+
+    // 5. Planted control: unrooted segment record WAS swept by `Liveness::Reached`.
+    assert!(snap_after.get(unrooted_key).expect("get unrooted").is_none(), "control: unrooted record swept by Liveness::Reached");
 }

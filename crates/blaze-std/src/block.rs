@@ -98,7 +98,7 @@ impl BlockSize {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn divides(self, other: BlockSize) -> bool {
-        other.get() % self.get() == 0
+        matches!(other.get().checked_rem(self.get()), Some(0))
     }
 }
 
@@ -192,7 +192,9 @@ impl Plants for BlockPlant {}
 
 fn whole(addr: usize, len: usize, size: BlockSize, plant: impl Planted<BlockPlant>) -> Result<(), Misaligned> {
     let n = size.get() as usize;
-    match (addr % n == 0 && len % n == 0 && len > 0) || plant.has(BlockPlant::AlignmentNotEnforced) {
+    match (addr.checked_rem(n) == Some(0) && len.checked_rem(n) == Some(0) && len > 0)
+        || plant.has(BlockPlant::AlignmentNotEnforced)
+    {
         true => Ok(()),
         false => Err(Misaligned { addr, len, size }),
     }
@@ -240,7 +242,7 @@ impl<'a> Aligned<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks(self.bytes.len() as u64 / of.bytes())
+        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
     }
 }
 
@@ -333,7 +335,7 @@ impl<'a> AlignedMut<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks(self.bytes.len() as u64 / of.bytes())
+        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
     }
 }
 
@@ -426,7 +428,7 @@ impl DeviceFacts {
     #[blaze::noalloc]
     pub fn bytes(&self) -> u64 {
         // Checked at `new`.
-        self.size.0 * self.logical.bytes()
+        self.size.0.wrapping_mul(self.logical.bytes())
     }
 }
 

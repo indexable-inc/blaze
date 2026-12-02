@@ -27,8 +27,10 @@ mod uses;
 mod resolve_tests;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
-    process::ExitCode,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -57,15 +59,15 @@ use blaze_proc_macro::{
 };
 use blaze_surface::Edition;
 
-use common::{expansion_records, modules, package_dir, package_of, sources};
+use common::{RunError, expansion_records, modules, package_dir, package_of, sources};
 use uses::{Bound, Uses};
 
 /// A git macro crate's commit and folder in its repository, from the identity the bootstrap
 /// builder wrote beside its module (`git <commit> <path>`).
 fn git_of(store: &Path, name: &str, version: &str) -> Option<(String, String)> {
-    let dirs = std::fs::read_dir(store.join("proc-macro/modules")).ok()?;
+    let dirs = fs::read_dir(store.join("proc-macro/modules")).ok()?;
     dirs.flatten().find_map(|dir| {
-        let identity = std::fs::read_to_string(dir.path().join("identity")).ok()?;
+        let identity = fs::read_to_string(dir.path().join("identity")).ok()?;
         let field = |key: &str| identity.lines().find_map(|line| line.strip_prefix(key).and_then(|it| it.strip_prefix(' ')));
         if field("name")? != name || field("version")? != version {
             return None;
@@ -654,7 +656,7 @@ fn add(into: &mut FileStats, s: FileStats) {
     into.unhandled += s.unhandled;
 }
 
-fn main() -> ExitCode {
+fn main() -> Result<(), RunError> {
     let args: Vec<String> = std::env::args().collect();
     // `--no-proc-macros`: register no macro crate, so every procedural macro call is left
     // unresolved: the "before" of the bodies' check.
@@ -664,12 +666,18 @@ fn main() -> ExitCode {
         _ => panic!("usage: tempo_pipeline <checkout> <module store> <unit list> <out> [--no-proc-macros]"),
     };
     let (checkout, store, out) = (Path::new(checkout), Path::new(store), PathBuf::from(out));
-    let lock_text = std::fs::read_to_string(checkout.join("Cargo.lock")).expect("the checkout's lock");
-    let lock = read_lock(&lock_text);
-    let mut built = modules(store, checkout);
     // The process heap, named once at the entry: the runtime's, and every allocator the file
     // loop hands down.
+    let read_text = |path: &Path| fs::read_to_string(path);
     let heap = blaze_own::Heap::process();
+    let lock_text = read_text(&checkout.join("Cargo.lock")).expect("the checkout's lock");
+    let lock = read_lock(&lock_text);
+    // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
+    // example's own `read_lock` above is the interim builder's copy, for its distances only.
+    let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc())
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("the checkout's Cargo.lock: {e}")))?;
+    let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
+    let mut built = modules(store, checkout, &locked, heap.alloc())?;
     let runtime = Runtime::new(heap).expect("the runtime");
     let records = expansion_records(&out);
     let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
@@ -678,13 +686,9 @@ fn main() -> ExitCode {
         limits: Limits::STANDARD,
         comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
     });
-    // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
-    // example's own `read_lock` above is the interim builder's copy, for its distances only.
-    let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc()).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));
-    let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
     let mut macros = Vec::new();
     let mut labels = HashMap::new();
-    let unit_list = std::fs::read_to_string(units).expect("the unit list");
+    let unit_list = read_text(Path::new(units)).expect("the unit list");
     let mut registered = 0;
     for line in unit_list.lines().filter(|_| !without).filter_map(|l| l.trim().strip_prefix("proc-macro u")).filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
         let mut words = line.split_whitespace().skip(1);
@@ -703,7 +707,8 @@ fn main() -> ExitCode {
         let git = git_of(store, name, version);
         let source = if lock[package].path {
             let dir = package_dir(checkout, name).expect("the path crate's folder");
-            digest = package_files_digest_in(&dir, blaze_own::testing::heap().alloc()).expect("its files");
+            digest = package_files_digest_in(&dir, heap.alloc())
+                .map_err(|e| RunError::new(heap.alloc(), format_args!("its files ({}): {e}", dir.display())))?;
             Source::Path { files_sha256: digest.as_str() }
         } else if let Some((commit, path)) = &git {
             Source::Git { commit, path }
@@ -718,12 +723,10 @@ fn main() -> ExitCode {
         let exports = match procs.exports(key) {
             Ok(Some(exports)) => exports,
             Ok(None) => {
-                eprintln!("macro crate {name} {version}: not registered in runner");
-                return ExitCode::FAILURE;
+                return Err(RunError::new(heap.alloc(), format_args!("macro crate {name} {version}: not registered in runner")));
             }
             Err(error) => {
-                eprintln!("macro crate {name} {version}: {error}");
-                return ExitCode::FAILURE;
+                return Err(RunError::new(heap.alloc(), format_args!("macro crate {name} {version}: {error}")));
             }
         };
         for e in exports {
@@ -741,7 +744,7 @@ fn main() -> ExitCode {
         ambiguous: Mutex::new(BTreeMap::new()),
         through_use: Mutex::new(BTreeMap::new()),
     };
-    let root_manifest = std::fs::read_to_string(checkout.join("Cargo.toml")).unwrap_or_default();
+    let root_manifest = read_text(&checkout.join("Cargo.toml")).unwrap_or_default();
     let files = sources(checkout);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(12));
     for pass in ["first pass", "second pass (records)"] {
@@ -758,11 +761,11 @@ fn main() -> ExitCode {
                     loop {
                         let at = next.fetch_add(1, Ordering::Relaxed);
                         let Some(path) = files.get(at) else { break };
-                        let Ok(text) = std::fs::read_to_string(path) else { continue };
+                        let Ok(text) = read_text(path) else { continue };
                         let package = Arc::new(package_of(checkout, path));
                         let blaze_proc_macro::sandbox::Files::Member { workspace, root } = &package.files else { unreachable!("package_of gives a member") };
                         let dir = workspace.join(root.seen().folder());
-                        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+                        let manifest = read_text(&dir.join("Cargo.toml")).unwrap_or_default();
                         let edition = edition_of(&manifest, &root_manifest);
                         let pkg_name = match package.env.get("CARGO_PKG_NAME") {
                             blaze_proc_macro::package_env::EnvAnswer::Set(name) => name.to_owned(),
@@ -850,19 +853,22 @@ fn main() -> ExitCode {
             refused: a.refused + t.refused,
             failed: a.failed + t.failed,
         });
-        println!("== {pass}: {files_n} files of the workspace's packages, {:.2?} on {threads} threads; {records_n} records", elapsed);
-        println!(
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "== {pass}: {files_n} files of the workspace's packages, {:.2?} on {threads} threads; {records_n} records", elapsed);
+        let _ = writeln!(
+            stdout,
             "  driver: item macro calls expanded {}, unsupported {}, failed {}, too deep {}; body calls expanded {}",
             stats.macro_calls_expanded, stats.macro_calls_unsupported, stats.macro_calls_failed, stats.macro_calls_too_deep, stats.body_calls_expanded
         );
         {
             let most = MOST_IN_A_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            println!("  deepest item expansion chain {}; most item expansions in one file {} ({})", DEEPEST.load(Ordering::Relaxed), most.0, most.1);
+            let _ = writeln!(stdout, "  deepest item expansion chain {}; most item expansions in one file {} ({})", DEEPEST.load(Ordering::Relaxed), most.0, most.1);
         }
         if let Some(b) = BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * c as f64 / s as f64 };
             for (i, from) in ["of a file's items", "of an expansion's items", "of items declared in bodies"].iter().enumerate() {
-                println!(
+                let _ = writeln!(
+                    stdout,
                     "  bodies {from}: {} bodies: {} clean ({:.1}%), {} turned off by cfg",
                     b.seen[i],
                     b.clean[i],
@@ -871,14 +877,15 @@ fn main() -> ExitCode {
                 );
             }
             let mut causes: Vec<_> = b.first.iter().collect();
-            causes.sort_by_key(|(_, n)| std::cmp::Reverse(n[0] + n[1] + n[2]));
+            causes.sort_by_key(|(_, n)| core::cmp::Reverse(n[0] + n[1] + n[2]));
             let non_macro: u64 = b.first.iter().filter(|(c, _)| !c.starts_with("lower: a macro call")).map(|(_, n)| n[0] + n[1] + n[2]).sum();
-            println!("  bodies stopped by anything but an unexpanded macro call: {non_macro}");
+            let _ = writeln!(stdout, "  bodies stopped by anything but an unexpanded macro call: {non_macro}");
             for (cause, n) in causes.iter().take(12) {
-                println!("    first cause {cause}: {} / {} / {}", n[0], n[1], n[2]);
+                let _ = writeln!(stdout, "    first cause {cause}: {} / {} / {}", n[0], n[1], n[2]);
             }
         }
-        println!(
+        let _ = writeln!(
+            stdout,
             "  proc-macro calls {}: output {} (panicked {}, an error emitted {}), refused {}, limit {}, failed {}",
             sum.calls, sum.produced, sum.panics, sum.errors, sum.refused, sum.limit, sum.failed
         );
@@ -898,18 +905,18 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let mut by_cause: BTreeMap<String, (u64, String)> = BTreeMap::new();
-            println!("  results kept: {:?}", procs.keep_all().map_err(|error| error.to_string()));
+            let mut by_cause: BTreeMap<Cow<'static, str>, (u64, String)> = BTreeMap::new();
+            let _ = writeln!(stdout, "  results kept: {:?}", procs.keep_all().map_err(|error| error.to_string()));
             for finding in procs.take_findings() {
                 let cause = match &finding {
-                    Finding::MissingModule { .. } => "missing module".to_owned(),
-                    Finding::Unloadable { .. } => "module does not load".to_owned(),
-                    Finding::Compiled(_) => "compiled record refused".to_owned(),
-                    Finding::UnknownCrate { .. } => "unregistered crate".to_owned(),
-                    Finding::NoSuchMacro { .. } => "no such macro in its module".to_owned(),
-                    Finding::Call { error, .. } => format!("call: {:?}", error.error.host_error().why),
-                    Finding::Record { .. } => "record".to_owned(),
-                    Finding::PatchBug(_) => "comptime patch bug".to_owned(),
+                    Finding::MissingModule { .. } => Cow::Borrowed("missing module"),
+                    Finding::Unloadable { .. } => Cow::Borrowed("module does not load"),
+                    Finding::Compiled(_) => Cow::Borrowed("compiled record refused"),
+                    Finding::UnknownCrate { .. } => Cow::Borrowed("unregistered crate"),
+                    Finding::NoSuchMacro { .. } => Cow::Borrowed("no such macro in its module"),
+                    Finding::Call { error, .. } => Cow::Owned(format!("call: {:?}", error.error.host_error().why)),
+                    Finding::Record { .. } => Cow::Borrowed("record"),
+                    Finding::PatchBug(_) => Cow::Borrowed("comptime patch bug"),
                 };
                 let e = by_cause.entry(cause).or_insert((0, finding.to_string()));
                 e.0 += 1;
@@ -933,5 +940,5 @@ fn main() -> ExitCode {
             show("failed expansions, by what and path", &failed);
         }
     }
-    ExitCode::SUCCESS
+    Ok(())
 }

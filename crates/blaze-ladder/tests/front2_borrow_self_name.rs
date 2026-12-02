@@ -22,7 +22,7 @@
 //!   (rustc accepts it); the same elision guess would report a false E0515 here.
 //!
 //! NOT YET RUN (written 2026-11-21 by a write-only lane). Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`.
+//! `$HOME/.blaze/toolchain`.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
@@ -52,7 +52,7 @@ fn a_borrow_returned_through_self_name_is_found_by_the_borrow_check() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/selfname/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {

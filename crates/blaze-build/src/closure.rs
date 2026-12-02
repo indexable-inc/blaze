@@ -192,7 +192,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 continue;
             }
             let (p, by) = (f.base, f.how);
-            let (home, prepr) = self.slots.get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
+            let (home, prepr) = self.pat_state.slots().get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
             let src = self.home(home);
             match by {
                 CaptureKind::ByRef | CaptureKind::ByMutRef => {
@@ -487,8 +487,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         if which != FnTrait::FnOnce && fields.iter().any(|f| f.how == CaptureKind::ByValue) {
             // An `Fn` async move closure whose by-value captures are drop-free and `Freeze`
-            // (zero `UnsafeCell`, never mutated, never double-dropped — e.g. `wasmtime::new_epoch`'s
-            // `UpdateDeadline` enum) can soundly copy each capture from `&env` into the coroutine
+            // (zero `UnsafeCell`, never mutated, never double-dropped — e.g. a small `Copy`-like
+            // enum) can soundly copy each capture from `&env` into the coroutine
             // state when the closure environment and coroutine environment hold the same type.
             let mut copyable_ref_call = parts.kind == FnTrait::Fn;
             if copyable_ref_call {

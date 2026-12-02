@@ -83,10 +83,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             }
             Stmt::Let { pat, init, else_, .. } => {
                 if self.is_super_let(s) {
-                    if else_.is_some() {
-                        return self.refuse_pat(Construct::SuperLet, pat);
-                    }
-                    return self.super_let_stmt(pat, init, block);
+                    return self.super_let_stmt(pat, init, else_, block);
                 }
                 match else_ {
                     Some(diverge) => self.let_else_stmt(pat, init, diverge),
@@ -146,15 +143,40 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    /// `super let pat = init;`: bindings outlive `block`, placed in the scope a temporary of
-    /// `block`'s value would live in (the extending `let`'s block scope if `block` is an
-    /// extending expression of a `let`, else the scope immediately enclosing `block`).
-    fn super_let_stmt(&mut self, pat: PatId, init: Option<ExprId>, block: ExprId) -> Result<(), LowerError> {
+    /// `super let pat = init [else { diverge }];`: bindings outlive `block`, placed in the scope
+    /// a temporary of `block`'s value would live in (the extending `let`'s block scope if `block`
+    /// is an extending expression of a `let`, else the scope immediately enclosing `block`).
+    fn super_let_stmt(
+        &mut self,
+        pat: PatId,
+        init: Option<ExprId>,
+        else_: Option<ExprId>,
+        block: ExprId,
+    ) -> Result<(), LowerError> {
         let span = self.pat_span(pat);
         let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
-        match init {
-            None => self.declare_uninit(pat, &mut out)?,
-            Some(init) => {
+        match (init, else_) {
+            (None, None) => self.declare_uninit(pat, &mut out)?,
+            (None, Some(_)) => return self.refuse_pat(Construct::Malformed, pat),
+            (Some(init), Some(diverge)) => {
+                let tm = self.open();
+                let ty = self.adjusted_ty(init)?;
+                let p = self.place(init)?;
+                let eb = self.b.new_block(BlockKind::Normal);
+                let after = self.b.new_block(BlockKind::Normal);
+                self.match_and_bind(pat, p, ty, eb, init, &mut out)?;
+                self.emit_exit(tm, span)?;
+                self.goto(after, span);
+                self.b.start(eb);
+                self.emit_exit(tm, span)?;
+                self.pop_scope();
+                let else_ty = self.adjusted_ty(diverge)?;
+                let dead = self.scratch(diverge, else_ty);
+                self.lower_into(dead, diverge)?;
+                self.b.terminate(StmtKind::Unreachable, self.span(diverge));
+                self.b.start(after);
+            }
+            (Some(init), None) => {
                 self.open();
                 let prev = core::mem::replace(&mut self.extended, Vec::new_in(self.alloc));
                 let prev_blocks = core::mem::replace(&mut self.extended_blocks, Vec::new_in(self.alloc));

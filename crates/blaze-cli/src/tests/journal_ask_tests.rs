@@ -15,9 +15,12 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::*;
 
+const FSEVENTS_COOKIE: &blaze_paths::ConstPath = &blaze_paths::checkout::paths::FSEVENTS.join("cookie-1");
+const JOURNAL_SOCK: &blaze_paths::ConstPath = &blaze_paths::home::paths::JOURNAL.join("helper.sock");
+
 /// The names either side may tell: folders and the files under them, a name that is a prefix of
 /// another but no folder of it (`ab` beside `a`), the checkout itself, and blaze's own traffic.
-const NAMES: [&str; 11] = ["", "a", "a/b", "a/b/c.rs", "a/d.rs", "ab", "ab/c.rs", "z.rs", ".blaze/v2/fsevents/cookie-1", ".blaze/v2/journal/helper.sock", ".blaze"];
+const NAMES: [&str; 11] = ["", "a", "a/b", "a/b/c.rs", "a/d.rs", "ab", "ab/c.rs", "z.rs", FSEVENTS_COOKIE.as_str(), JOURNAL_SOCK.as_str(), blaze_paths::ROOT];
 
 fn test_frame() -> Frame {
     Frame::with_reserve(crate::engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("a test frame")
@@ -36,7 +39,7 @@ fn side(tape: &Tape, label: &'static str) -> StdVec<&'static str> {
 fn alone(ours: &[&'static str], theirs: &[&'static str]) -> BTreeSet<&'static str> {
     // The socket is under the home since 2026-11-21: an old checkout's `.blaze/v2/journal` is
     // a name like any other.
-    let own = |name: &str| name.is_empty() || name.starts_with(".blaze/v2/fsevents");
+    let own = |name: &str| name.is_empty() || name.starts_with(blaze_paths::checkout::FSEVENTS);
     ours.iter().copied().filter(|name| !own(name)).filter(|name| !theirs.iter().any(|other| !own(other) && since::covers(other, name))).collect()
 }
 

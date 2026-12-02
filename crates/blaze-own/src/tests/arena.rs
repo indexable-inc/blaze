@@ -151,12 +151,12 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                     }
                     2 => {
                         let at = tape.index(len + 1, "at");
-                        ours.insert(&arena, at, Token::new(v));
+                        ours.insert_shift(&arena, at, Token::new(v));
                         model.insert(at, v);
                     }
                     3 if len > 0 => {
                         let at = tape.index(len, "at");
-                        same("remove", [ours.remove(at).value].into_iter(), [model.remove(at)].into_iter())?;
+                        same("remove", [ours.remove_shift(at).value].into_iter(), [model.remove(at)].into_iter())?;
                     }
                     4 => {
                         let m = tape.below(3, "m") + 2;
@@ -566,7 +566,7 @@ fn frame_vec_refusals_keep_the_contents() {
     let counted = Erased::new(CountingBump::new(&inline));
     let arena = Arena::of_frame(&counted);
     let mut v = FrameVec::<u64>::try_from_iter_in(&arena, [10, 20, 30, 40]).expect("four fit");
-    let refused = v.try_insert(&arena, 1, 15).expect_err("a fifth does not");
+    let refused = v.try_insert_shift(&arena, 1, 15).expect_err("a fifth does not");
     assert_eq!(refused.value, 15);
     assert!(matches!(refused.why, AllocFailure::Refused { .. }));
     assert_eq!(v.as_slice(), [10, 20, 30, 40]);
@@ -598,8 +598,8 @@ fn frame_vec_refusals_keep_the_contents() {
     assert_eq!(v.as_slice(), [10, 21, 31, 40]);
     v.try_replace_range(&arena, 1..3, [20, 30]).expect("two for two needs no room");
     // The ones that need no room still work.
-    assert_eq!(v.remove(0), 10);
-    v.try_insert(&arena, 0, 5).expect("the room `remove` left");
+    assert_eq!(v.remove_shift(0), 10);
+    v.try_insert_shift(&arena, 0, 5).expect("the room `remove_shift` left");
     assert_eq!(v.as_slice(), [5, 20, 30, 40]);
     counted.inner().assert_never_freed();
 }

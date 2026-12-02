@@ -69,9 +69,6 @@ exclude = [
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
-    # Patched below; its own tests need dev-dependencies blaze has no use for.
-    # Patched below; its own tests need dev-dependencies blaze has no use for (vendor/wasmtime/SOURCE.md).
-    "vendor/wasmtime",
     # blaze's zstd, picked per target: patched below (vendor/zstd-sys/SOURCE.md); libzstd-rs-sys
     # is its wasm implementation, built only there (vendor/libzstd-rs-sys/SOURCE.md).
     "vendor/zstd-sys",
@@ -123,6 +120,7 @@ std-allow-rust = [
     "blaze-check",
     "blaze-cli",
     "blaze-code",
+    "blaze-compute-quic",
     "blaze-consteval",
     "blaze-core",
     "blaze-ctx",
@@ -132,6 +130,7 @@ std-allow-rust = [
     "blaze-export",
     "blaze-fetch",
     "blaze-file-items",
+    "blaze-fixed",
     "blaze-fmt",
     "blaze-format",
     "blaze-format-core",
@@ -140,6 +139,7 @@ std-allow-rust = [
     "blaze-ids",
     "blaze-inproc",
     "blaze-inproc-rt",
+    "blaze-item-merkle",
     "blaze-keyed",
     "blaze-ladder",
     "blaze-launch",
@@ -150,6 +150,7 @@ std-allow-rust = [
     "blaze-machine",
     "blaze-manifest",
     "blaze-mem",
+    "blaze-native-macro",
     "blaze-new",
     "blaze-own",
     "blaze-pg",
@@ -175,7 +176,6 @@ std-allow-rust = [
     "blaze-typeck",
     "blaze-url",
     "blaze-v2-proof",
-    "blaze-wasi",
     "blaze-watch",
     "blaze-world",
     "edit-applier",
@@ -299,6 +299,7 @@ rustc_lexer.opt-level = 3
 # Hot compiler pipeline and crypto crates run inside integration tests (variadic_call,
 # native_so_descriptor, impls, sha512): opt-level = 2 cuts debug test runtime by ~10x while
 # keeping dev rebuilds fast.
+blaze-fixed.opt-level = 2
 blaze-own.opt-level = 2
 blaze-ids.opt-level = 2
 blaze-lower.opt-level = 2
@@ -433,9 +434,6 @@ cranelift-codegen = { path = "vendor/cranelift-codegen" }
 # libzstd-rs-sys, zstd's dev branch after 1.5.7 in Rust, whose bytes match C's as the fixtures
 # pin (vendor/zstd-sys/SOURCE.md).
 zstd-sys = { path = "vendor/zstd-sys" }
-# `std` without virtual memory builds, for the wasm seed's Pulley; native code is upstream's
-# (vendor/wasmtime/SOURCE.md).
-wasmtime = { path = "vendor/wasmtime" }
 # For one release: its trampolines assembled from .S by cc, not `global_asm!`, which stage 0 drops
 # (#1659); removed when stage 0 is a release built after 8498b0dfc1 (vendor/corosensei/SOURCE.md).
 corosensei = { path = "vendor/corosensei" }
@@ -493,6 +491,7 @@ blaze-producers = { path = "crates/blaze-producers" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per crate by cargo's rules, sans-IO: the unit graph of the new layer.
 blaze-units = { path = "crates/blaze-units" }
 blaze-facts = { path = "crates/blaze-facts" }
+blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-fmt = { path = "crates/blaze-fmt" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-graph = { path = "crates/blaze-graph" }
@@ -537,6 +536,7 @@ blaze-html = { path = "crates/blaze-html" }
 # blaze's sans-IO HTTP/1.1 and HTTP/3 cores and their drivers on blaze-core's effects.
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-ids = { path = "crates/blaze-ids" }
+blaze-paths = { path = "crates/blaze-paths" } # Single home for `.blaze/` home-shelf & checkout paths (rule 30).
 # An item's portable identity: its key, the `Portable` bound and the tables that outlive a snapshot (docs/v2/plan/design/bottom.md, section 3 "Identity and keys").
 blaze-id = { path = "crates/blaze-id" }
 blaze-impls = { path = "crates/blaze-impls" } # The impl index, lang items and crate graph records (docs/v2/plan/design/bottom.md).
@@ -559,6 +559,7 @@ blaze-consteval = { path = "crates/blaze-consteval" } # The constant evaluator (
 blaze-effects = { path = "crates/blaze-effects" } # The effect summary per item and its check (effect-check.md).
 blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 machine code.
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
+blaze-llvm = { path = "crates/blaze-llvm" } # One-way LIR -> LLVM IR -> native obj -> CodeRecord optimizing tier via confined blaze-opt helper.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
 blaze-world = { path = "crates/blaze-world" } # One world for run and check: the unit graph made into the names library's inputs.
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
@@ -615,6 +616,8 @@ blaze-sqlite = { path = "crates/blaze-sqlite" }
 blaze-pg = { path = "crates/blaze-pg" }
 # C SQLite itself, built from the amalgamation; blaze-sqlite is its only user and takes nothing of rusqlite.
 libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
+# Explicit queryable schema state roots, schema diff/auto-migration, VfsTxGate, and quiescent ReloadHost.
+blaze-state = { path = "crates/blaze-state" }
 # bstd, blaze's own standard library (docs/v2/plan/design/std.md).
 blaze-std = { path = "crates/blaze-std" }
 blaze-store-check = { path = "crates/blaze-store-check" }
@@ -626,6 +629,9 @@ blaze-inproc = { path = "crates/blaze-inproc" }
 blaze-launch = { path = "crates/blaze-launch" }
 blaze-launch-rt = { path = "crates/blaze-launch-rt" }
 blaze-inproc-rt = { path = "crates/blaze-inproc-rt" }
+blaze-compute-quic = { path = "crates/blaze-compute-quic" }
+blaze-item-merkle = { path = "crates/blaze-item-merkle" }
+blaze-native-macro = { path = "crates/blaze-native-macro" }
 # The session memo the front end runs on, and its attributes.
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-mem = { path = "crates/blaze-mem" }
@@ -655,6 +661,8 @@ blaze-arrow-ipc = { path = "crates/blaze-arrow-ipc" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-cbor = { path = "crates/blaze-cbor" } # Deterministic CBOR (RFC 8949 4.2.1): the one home; blaze-watch takes it from here.
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
+blaze-codemod = { path = "crates/blaze-codemod" }
+blaze-ws-query = { path = "crates/blaze-ws-query" }
 blaze-ctx = { path = "crates/blaze-ctx" } # Hierarchical 3-level repo context engine and hybrid search emitting compact blaze-tab over BLAKE3/CBOR.
 # Compile-time code on blaze's own execution path (D175): grants, the protocol's two machines, the equality harness.
 blaze-comptime = { path = "crates/blaze-comptime" }
@@ -686,8 +694,6 @@ blaze-ui-wasm = { path = "crates/blaze-ui-wasm" } # Zero-import no_std wasm32 C-
 blaze-v2-proof = { path = "crates/blaze-v2-proof" }
 blaze-vim = { path = "crates/blaze-vim" } # Pure no_std, sans-IO Vim modal editing engine with pluggable text objects.
 blaze-vt = { path = "crates/blaze-vt" } # bstd::vt: a sans-IO terminal emulator core with ghostty's coverage (docs/v2/plan/design/vt.md).
-# WASI preview 1 for wasm guests at both pointer widths.
-blaze-wasi = { path = "crates/blaze-wasi" }
 # blaze's own RFC 8878 Zstandard with raw-content dictionaries and XXH64: no_std, sans-IO, zero-unsafe, bounded.
 blaze-zstd = { path = "crates/blaze-zstd" }
 intern = { path = "crates/intern", version = "0.0.0" }
@@ -766,13 +772,6 @@ anyhow = "1.0.104"
 # time; x86_64 detects AVX-512 at run time without a feature. `wasm32_simd`: its SIMD128 code
 # (Rust, no C) on wasm32, the seed's; it does nothing on any other target.
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
-# The runtime a proc macro's wasm32-wasip1 module runs on, in process (rule `proc-macros-on-wasm`,
-# crates/blaze-macro-eval/src/wasm.rs). `=`: the release whose Cranelift is 0.137.1,
-# so the patched `vendor/cranelift-codegen` is the only Cranelift in the tree. No component
-# model, async, GC, WASI crates or pooling allocator: blaze answers the module's imports itself.
-# No `parallel-compilation`: it compiles on rayon's pool, and a second pool beside blaze's
-# deadlocked the self-build (blaze_graph::par is the one pool). `vendor/wasmtime` by the patch above.
-wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 # The stackful fibers blaze-graph's scheduler parks a waiting job on.
 corosensei = "0.3.4"
 crossbeam-deque = "0.8.8"

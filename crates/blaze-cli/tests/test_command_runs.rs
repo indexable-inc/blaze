@@ -1053,7 +1053,7 @@ fn impure_clock() {
         //    cold code records over the exact same check records.
         let listed = run(dir, home, &["--", "--list"]);
         assert_eq!(listed.code, Some(0), "{}", evidence("warm check via --list", &listed));
-        let store_dir = home.join(".blaze/v2/store");
+        let store_dir = home.join(blaze_paths::home::STORE);
         let checked_snapshot = home.join("store_checked_snapshot");
         copy_dir_files(&store_dir, &checked_snapshot);
 

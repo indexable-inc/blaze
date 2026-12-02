@@ -351,6 +351,205 @@ pub fn crate_record_in<'a, S: Sink>(
     Ok((record, Made { files, bytes, cache: None }))
 }
 
+/// One streaming event emitted by [`stream_tar_gz_strip_first`] after stripping the leading
+/// top-level archive folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TarGzEvent<'a> {
+    /// A directory relative to the stripped root.
+    Dir { path: &'a str },
+    /// Start of a regular file relative to the stripped root.
+    FileStart { path: &'a str, mode: u32, size: u64 },
+    /// A chunk of bytes belonging to the most recent [`TarGzEvent::FileStart`].
+    FileData { bytes: &'a [u8] },
+    /// End of the current regular file's byte stream.
+    FileEnd,
+    /// A symbolic link relative to the stripped root whose target stays inside the stripped tree.
+    Symlink { path: &'a str, target: &'a str },
+}
+
+/// Failure returned by [`stream_tar_gz_strip_first`]: either archive/security validation failed
+/// ([`TarGzError::Unpack`]) or the caller's sink returned an error ([`TarGzError::Callback`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TarGzError<E> {
+    Unpack(UnpackError),
+    Callback(E),
+}
+
+/// Validates that a stripped relative path contains no leading/trailing slash, NUL, empty
+/// segment, `.`, or `..` component, and fits within `most_path`.
+fn check_stripped_rel(rel: &str, most_path: u16) -> bool {
+    if rel.len() > usize::from(most_path) || rel.starts_with('/') || rel.ends_with('/') || rel.as_bytes().contains(&0) {
+        return false;
+    }
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streams a single-member `.tar.gz` archive (such as a GitHub codeload commit tarball), stripping
+/// its shared top-level directory component (`<repo>-<sha>/`), enforcing [`Limits`], and rejecting
+/// path traversal (`..`, absolute paths, inconsistent top-level folders, hard links, and symlinks
+/// escaping the stripped root).
+pub fn stream_tar_gz_strip_first<'a, E, F>(
+    archive: &[u8],
+    limits: &Limits,
+    alloc: Alloc<'a>,
+    on_event: &mut F,
+) -> Result<Made, TarGzError<E>>
+where
+    F: FnMut(TarGzEvent<'_>) -> Result<(), E>,
+{
+    let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
+    let tar_limits = blaze_tar::Limits {
+        most_path: u32::from(limits.pack.most_path),
+        most_meta: 64 << 10,
+        most_entry: limits.pack.most_bytes,
+        most_total: limits.pack.most_bytes,
+        most_entries: limits.pack.most_files.saturating_mul(2).saturating_add(64),
+        links: Links::Inside,
+    };
+    let mut reader = Reader::new_in(tar_limits, alloc);
+    let mut gzip = GzipDecoder::new_in(inflate, alloc);
+    let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut top_folder: Option<Vec<u8, Alloc<'a>>> = None;
+    let mut fed_at = 0usize;
+    let mut in_file = false;
+    let mut ended = false;
+    let mut files = 0u32;
+    let mut total_bytes = 0u64;
+
+    loop {
+        piece.clear();
+        let input = &archive[fed_at..(fed_at + PIECE).min(archive.len())];
+        let fed = gzip.feed(input, &mut piece).map_err(|e| TarGzError::Unpack(UnpackError::Gzip(e)))?;
+        fed_at += fed.consumed;
+        let mut at = 0usize;
+        while !ended && at < piece.len() {
+            let step = reader.step(&piece[at..]).map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
+            at += step.consumed;
+            match step.event {
+                None => break,
+                Some(Event::End) => {
+                    if in_file {
+                        on_event(TarGzEvent::FileEnd).map_err(TarGzError::Callback)?;
+                        in_file = false;
+                    }
+                    ended = true;
+                }
+                Some(Event::Data { bytes, .. }) => {
+                    if in_file && !bytes.is_empty() {
+                        on_event(TarGzEvent::FileData { bytes }).map_err(TarGzError::Callback)?;
+                    }
+                }
+                Some(Event::Entry(entry)) => {
+                    if in_file {
+                        on_event(TarGzEvent::FileEnd).map_err(TarGzError::Callback)?;
+                        in_file = false;
+                    }
+                    let outside = || TarGzError::Unpack(UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) });
+                    if entry.path.is_empty() || entry.path.starts_with('/') || entry.path.as_bytes().contains(&0) {
+                        return Err(outside());
+                    }
+                    let (first, rest) = match entry.path.split_once('/') {
+                        Some((head, tail)) => (head, tail),
+                        None => (entry.path, ""),
+                    };
+                    if first.is_empty() || first == "." || first == ".." {
+                        return Err(outside());
+                    }
+                    let folder = match &mut top_folder {
+                        Some(saved) => {
+                            let saved_str = core::str::from_utf8(saved.as_slice()).map_err(|_| outside())?;
+                            if first != saved_str {
+                                return Err(outside());
+                            }
+                            saved_str
+                        }
+                        slot @ None => {
+                            let mut saved = Vec::new_in(alloc);
+                            saved
+                                .try_reserve(first.len())
+                                .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
+                            saved.extend_from_slice(first.as_bytes());
+                            let saved_ref = slot.insert(saved);
+                            core::str::from_utf8(saved_ref.as_slice()).map_err(|_| outside())?
+                        }
+                    };
+                    let rel = rest.trim_end_matches('/');
+                    if !rel.is_empty() && !check_stripped_rel(rel, limits.pack.most_path) {
+                        return Err(outside());
+                    }
+                    match entry.kind {
+                        TarKind::Dir => {
+                            if !rel.is_empty() {
+                                on_event(TarGzEvent::Dir { path: rel }).map_err(TarGzError::Callback)?;
+                            }
+                        }
+                        TarKind::File => {
+                            if rel.is_empty() {
+                                return Err(outside());
+                            }
+                            files = files
+                                .checked_add(1)
+                                .filter(|&n| n <= limits.pack.most_files)
+                                .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::FilesOver {
+                                    most: limits.pack.most_files,
+                                })))?;
+                            total_bytes = total_bytes
+                                .checked_add(entry.size)
+                                .filter(|&n| n <= limits.pack.most_bytes)
+                                .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::BytesOver {
+                                    most: limits.pack.most_bytes,
+                                })))?;
+                            on_event(TarGzEvent::FileStart { path: rel, mode: entry.mode, size: entry.size })
+                                .map_err(TarGzError::Callback)?;
+                            in_file = true;
+                        }
+                        TarKind::Symlink { target, resolved } => {
+                            let stays = !target.starts_with('/')
+                                && !target.as_bytes().contains(&0)
+                                && (resolved == folder
+                                    || resolved.strip_prefix(folder).is_some_and(|r| r.starts_with('/')));
+                            if !stays || rel.is_empty() {
+                                return Err(outside());
+                            }
+                            files = files
+                                .checked_add(1)
+                                .filter(|&n| n <= limits.pack.most_files)
+                                .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::FilesOver {
+                                    most: limits.pack.most_files,
+                                })))?;
+                            on_event(TarGzEvent::Symlink { path: rel, target }).map_err(TarGzError::Callback)?;
+                        }
+                        TarKind::HardLink { .. } => {
+                            return Err(TarGzError::Unpack(UnpackError::HardLink {
+                                path: Cut::of(entry.path.as_bytes()),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        if fed.done || input.is_empty() {
+            break;
+        }
+    }
+    gzip.finish().map_err(|e| TarGzError::Unpack(UnpackError::Gzip(e)))?;
+    let extra = archive.len() as u64 - gzip.stream_len();
+    if extra != 0 {
+        return Err(TarGzError::Unpack(UnpackError::AfterGzip { extra }));
+    }
+    drop(piece);
+    reader.finish().map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
+    if in_file {
+        on_event(TarGzEvent::FileEnd).map_err(TarGzError::Callback)?;
+    }
+    Ok(Made { files, bytes: total_bytes, cache: None })
+}
+
 /// One tar entry into `builder`, the one rule of every archive a record is made from (a
 /// `.crate`, a native input's tar): with `folder`, every entry must lie under it and it is
 /// stripped; without, the entries' own paths are kept (blaze-tar has already refused absolute

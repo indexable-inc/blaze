@@ -11,19 +11,21 @@
 //!   inflates generated code (rule 16).
 
 use core::fmt;
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use core::net::{IpAddr, SocketAddr};
 
 use blaze_machine::{Handler, Perform};
 use blaze_own::{Alloc, Brand, Vec};
 
+use super::{
+    DriverVec, OsError, OsErrorKind, OsRead as _, OsWrite as _, TcpListener, TcpStream, fmt_into,
+};
 use crate::Address;
 use crate::handle::{
     Conn as ConnHandle, ConnKind, ExitKind, HandleError, HandleTable, HandleTableOpts,
     LeakedHandles, Listener, ListenerKind, TaskId,
 };
 use crate::request::net::{
-    Accept, CloseConn, Connect, Listen, NetError, RecvInto, SendFrom, Unlisten,
+    Accept, CloseConn, Connect, Listen, NetError, RecvInto, SendFrom, Unlisten, share_address,
 };
 use crate::request::{BufError, ByteLen, DmaBuf, FilledBuf};
 
@@ -147,10 +149,9 @@ impl<'a> InMemoryDirectNet<'a> {
         tok
     }
 
-    fn alloc_ephemeral_port(&mut self, ip: std::net::IpAddr) -> Result<u16, NetError> {
+    fn alloc_ephemeral_port(&mut self, ip: IpAddr) -> Result<u16, NetError> {
         const START: u16 = 49_152;
-        const SPAN: u32 = (u16::MAX as u32) - (START as u32) + 1;
-        for _ in 0..SPAN {
+        for _ in START..=u16::MAX {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == u16::MAX { START } else { port + 1 };
             let candidate = Address::Tcp(SocketAddr::new(ip, port));
@@ -160,7 +161,7 @@ impl<'a> InMemoryDirectNet<'a> {
         }
         Err(NetError::Io {
             addr: Some(Address::Tcp(SocketAddr::new(ip, 0))),
-            message: "no ephemeral port available in in-memory network".to_owned(),
+            message: "no ephemeral port available in in-memory network".into(),
         })
     }
 
@@ -179,8 +180,9 @@ impl<'a> InMemoryDirectNet<'a> {
         let removed = self.conns.remove_swap(idx);
         if let Some(peer_tok) = removed.peer
             && let Some(peer_idx) = self.find_conn_idx(peer_tok)
+            && let Some(peer) = self.conns.get_mut(peer_idx)
         {
-            self.conns[peer_idx].peer = None;
+            peer.peer = None;
         }
         true
     }
@@ -195,28 +197,28 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
                     Address::Tcp(SocketAddr::new(sock.ip(), port))
                 } else {
                     if self.listeners.as_slice().iter().any(|l| &l.addr == addr) {
-                        return Err(NetError::AddressInUse { addr: addr.clone() });
+                        return Err(NetError::AddressInUse { addr: share_address(addr) });
                     }
                     Address::Tcp(*sock)
                 }
             }
             Address::Unix(_) => {
                 if self.listeners.as_slice().iter().any(|l| &l.addr == addr) {
-                    return Err(NetError::AddressInUse { addr: addr.clone() });
+                    return Err(NetError::AddressInUse { addr: share_address(addr) });
                 }
-                addr.clone()
+                share_address(addr)
             }
             Address::Inherited { .. } => {
                 return Err(NetError::Io {
-                    addr: Some(addr.clone()),
-                    message: "inherited sockets are not supported by InMemoryDirectNet".to_owned(),
+                    addr: Some(share_address(addr)),
+                    message: "inherited sockets are not supported by InMemoryDirectNet".into(),
                 });
             }
         };
         let token = self.alloc_token();
         self.listeners.push(MemListener {
             token,
-            addr: bound.clone(),
+            addr: share_address(&bound),
             pending: Vec::new_in(self.alloc),
         });
         Ok((token, bound))
@@ -226,28 +228,31 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         let Some(idx) = self.find_listener_idx(listener) else {
             return Err(NetError::Closed);
         };
-        if self.listeners[idx].pending.is_empty() {
-            let addr = self.listeners[idx].addr.clone();
+        let Some(entry) = self.listeners.get_mut(idx) else {
+            return Err(NetError::Closed);
+        };
+        if entry.pending.is_empty() {
+            let addr = share_address(&entry.addr);
             return Err(NetError::Io {
                 addr: Some(addr),
-                message: "no pending connection queued on in-memory listener".to_owned(),
+                message: "no pending connection queued on in-memory listener".into(),
             });
         }
-        let (server_tok, peer_addr) = self.listeners[idx].pending.remove_shift(0);
+        let (server_tok, peer_addr) = entry.pending.remove_shift(0);
         Ok((server_tok, peer_addr))
     }
 
     fn connect(&mut self, addr: &Address) -> Result<u64, NetError> {
         let Some(listener_idx) = self.listeners.as_slice().iter().position(|l| &l.addr == addr)
         else {
-            return Err(NetError::ConnectionRefused { addr: addr.clone() });
+            return Err(NetError::ConnectionRefused { addr: share_address(addr) });
         };
         let peer_addr = match addr {
             Address::Tcp(sock) => {
                 let port = self.alloc_ephemeral_port(sock.ip())?;
                 Address::Tcp(SocketAddr::new(sock.ip(), port))
             }
-            Address::Unix(_) | Address::Inherited { .. } => addr.clone(),
+            Address::Unix(_) | Address::Inherited { .. } => share_address(addr),
         };
         let client_tok = self.alloc_token();
         let server_tok = self.alloc_token();
@@ -263,7 +268,9 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
             inbox: Vec::new_in(self.alloc),
             read_pos: 0,
         });
-        self.listeners[listener_idx].pending.push((server_tok, peer_addr));
+        if let Some(listener) = self.listeners.get_mut(listener_idx) {
+            listener.pending.push((server_tok, peer_addr));
+        }
         Ok(client_tok)
     }
 
@@ -271,14 +278,14 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         let Some(idx) = self.find_conn_idx(conn) else {
             return Err(NetError::Closed);
         };
-        let Some(peer_tok) = self.conns[idx].peer else {
+        let Some(peer_tok) = self.conns.get(idx).and_then(|c| c.peer) else {
             return Err(NetError::BrokenPipe {
-                message: "peer closed in-memory connection".to_owned(),
+                message: "peer closed in-memory connection".into(),
             });
         };
         let Some(peer_idx) = self.find_conn_idx(peer_tok) else {
             return Err(NetError::BrokenPipe {
-                message: "peer closed in-memory connection".to_owned(),
+                message: "peer closed in-memory connection".into(),
             });
         };
         if src.is_empty() {
@@ -288,7 +295,9 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         if let Some(cap) = self.max_write_chunk {
             n = n.min(cap);
         }
-        self.conns[peer_idx].inbox.extend_from_slice(&src[..n]);
+        if let (Some(peer), Some(chunk)) = (self.conns.get_mut(peer_idx), src.get(..n)) {
+            peer.inbox.extend_from_slice(chunk);
+        }
         Ok(n)
     }
 
@@ -296,26 +305,33 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         let Some(idx) = self.find_conn_idx(conn) else {
             return Err(NetError::Closed);
         };
-        let avail = self.conns[idx].inbox.len().saturating_sub(self.conns[idx].read_pos);
+        let max_read_chunk = self.max_read_chunk;
+        let Some(entry) = self.conns.get_mut(idx) else {
+            return Err(NetError::Closed);
+        };
+        let avail = entry.inbox.len().saturating_sub(entry.read_pos);
         if avail == 0 {
-            if self.conns[idx].peer.is_none() {
+            if entry.peer.is_none() {
                 return Ok(0);
             }
             return Err(NetError::Io {
                 addr: None,
-                message: "in-memory connection has no buffered bytes ready to read".to_owned(),
+                message: "in-memory connection has no buffered bytes ready to read".into(),
             });
         }
         if dst.is_empty() {
             return Ok(0);
         }
         let mut n = avail.min(dst.len());
-        if let Some(cap) = self.max_read_chunk {
+        if let Some(cap) = max_read_chunk {
             n = n.min(cap);
         }
-        let entry = &mut self.conns[idx];
         let start = entry.read_pos;
-        dst[..n].copy_from_slice(&entry.inbox.as_slice()[start..start + n]);
+        if let (Some(dst_slice), Some(src_slice)) =
+            (dst.get_mut(..n), entry.inbox.as_slice().get(start..start + n))
+        {
+            dst_slice.copy_from_slice(src_slice);
+        }
         entry.read_pos += n;
         if entry.read_pos == entry.inbox.len() {
             entry.inbox.clear();
@@ -344,12 +360,12 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
 // 2. Real OS TCP loopback backend (`NativeDirectNet`) — zero `Effect`/`Done`
 // ---------------------------------------------------------------------------
 
-/// Zero-`Effect`/`Done`-bridge [`DirectNetBackend`] backed directly by OS
-/// `std::net::{TcpListener, TcpStream}` sockets inside bounded slot tables.
+/// Zero-`Effect`/`Done`-bridge [`DirectNetBackend`] backed directly by OS TCP sockets inside
+/// bounded slot tables.
 #[derive(Debug)]
 pub struct NativeDirectNet {
-    listeners: std::vec::Vec<Option<(u64, TcpListener)>>,
-    conns: std::vec::Vec<Option<(u64, TcpStream)>>,
+    listeners: DriverVec<Option<(u64, TcpListener)>>,
+    conns: DriverVec<Option<(u64, TcpStream)>>,
     max_listeners: usize,
     max_conns: usize,
     next_token: u64,
@@ -370,8 +386,8 @@ impl NativeDirectNet {
     /// Creates a native OS TCP backend with explicit listener and connection table caps.
     pub fn with_limits(max_listeners: usize, max_conns: usize) -> Self {
         Self {
-            listeners: std::vec::Vec::new(),
-            conns: std::vec::Vec::new(),
+            listeners: DriverVec::default(),
+            conns: DriverVec::default(),
             max_listeners,
             max_conns,
             next_token: 1,
@@ -400,41 +416,38 @@ impl NativeDirectNet {
         match addr {
             Address::Tcp(sock) => Ok(*sock),
             Address::Unix(_) | Address::Inherited { .. } => Err(NetError::Io {
-                addr: Some(addr.clone()),
-                // alloc: an error path.
-                message: format!("NativeDirectNet supports TCP addresses only, got {addr}"),
+                addr: Some(share_address(addr)),
+                message: fmt_into(format_args!(
+                    "NativeDirectNet supports TCP addresses only, got {addr}"
+                )),
             }),
         }
     }
 
-    fn map_io_err(addr: Option<Address>, err: std::io::Error) -> NetError {
+    fn map_io_err(addr: Option<Address>, err: OsError) -> NetError {
         match err.kind() {
-            std::io::ErrorKind::ConnectionRefused => match addr {
+            OsErrorKind::ConnectionRefused => match addr {
                 Some(addr) => NetError::ConnectionRefused { addr },
                 None => NetError::Io {
                     addr: None,
-                    // alloc: an error path.
-                    message: format!("{err}"),
+                    message: fmt_into(format_args!("{err}")),
                 },
             },
-            std::io::ErrorKind::AddrInUse => match addr {
+            OsErrorKind::AddrInUse => match addr {
                 Some(addr) => NetError::AddressInUse { addr },
                 None => NetError::Io {
                     addr: None,
-                    // alloc: an error path.
-                    message: format!("{err}"),
+                    message: fmt_into(format_args!("{err}")),
                 },
             },
-            std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted => {
-                // alloc: an error path.
-                NetError::BrokenPipe { message: format!("{err}") }
+            OsErrorKind::BrokenPipe
+            | OsErrorKind::ConnectionReset
+            | OsErrorKind::ConnectionAborted => {
+                NetError::BrokenPipe { message: fmt_into(format_args!("{err}")) }
             }
             _ => NetError::Io {
                 addr,
-                // alloc: an error path.
-                message: format!("{err}"),
+                message: fmt_into(format_args!("{err}")),
             },
         }
     }
@@ -448,8 +461,10 @@ impl NativeDirectNet {
         if self.listeners.len() >= self.max_listeners {
             return Err(NetError::Io {
                 addr: None,
-                // alloc: an error path.
-                message: format!("native listener table full at cap {}", self.max_listeners),
+                message: fmt_into(format_args!(
+                    "native listener table full at cap {}",
+                    self.max_listeners
+                )),
             });
         }
         self.listeners.push(Some((tok, listener)));
@@ -465,8 +480,10 @@ impl NativeDirectNet {
         if self.conns.len() >= self.max_conns {
             return Err(NetError::Io {
                 addr: None,
-                // alloc: an error path.
-                message: format!("native connection table full at cap {}", self.max_conns),
+                message: fmt_into(format_args!(
+                    "native connection table full at cap {}",
+                    self.max_conns
+                )),
             });
         }
         self.conns.push(Some((tok, stream)));
@@ -498,12 +515,18 @@ impl DirectNetBackend for NativeDirectNet {
     #[inline(never)]
     fn listen(&mut self, addr: &Address) -> Result<(u64, Address), NetError> {
         let sock = Self::require_tcp(addr)?;
-        let listener =
-            TcpListener::bind(sock).map_err(|e| Self::map_io_err(Some(addr.clone()), e))?;
+        #[cfg(unix)]
+        let listener = crate::sockopt::listen_tcp(sock, crate::sockopt::Tcp::DEFAULT.get())
+            .map_err(|e| Self::map_io_err(Some(share_address(addr)), e))?;
+        #[cfg(not(unix))]
+        let listener: TcpListener = return Err(Self::map_io_err(
+            Some(share_address(addr)),
+            OsError::from(OsErrorKind::Unsupported),
+        ));
         let bound = listener
             .local_addr()
             .map(Address::Tcp)
-            .map_err(|e| Self::map_io_err(Some(addr.clone()), e))?;
+            .map_err(|e| Self::map_io_err(Some(share_address(addr)), e))?;
         let token = self.insert_listener(listener)?;
         Ok((token, bound))
     }
@@ -519,7 +542,7 @@ impl DirectNetBackend for NativeDirectNet {
                     let tok = self.insert_conn(stream)?;
                     return Ok((tok, Address::Tcp(peer)));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(e) if e.kind() == OsErrorKind::Interrupted => {
                     last_err = Some(e);
                 }
                 Err(e) => return Err(Self::map_io_err(None, e)),
@@ -527,16 +550,21 @@ impl DirectNetBackend for NativeDirectNet {
         }
         Err(Self::map_io_err(
             None,
-            last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            last_err.unwrap_or_else(|| OsError::from(OsErrorKind::Interrupted)),
         ))
     }
 
     #[inline(never)]
     fn connect(&mut self, addr: &Address) -> Result<u64, NetError> {
         let sock = Self::require_tcp(addr)?;
-        let stream =
-            TcpStream::connect(sock).map_err(|e| Self::map_io_err(Some(addr.clone()), e))?;
-        _ = stream.set_nodelay(true);
+        #[cfg(unix)]
+        let stream = crate::sockopt::connect_tcp(sock, &crate::sockopt::Tcp::DEFAULT)
+            .map_err(|e| Self::map_io_err(Some(share_address(addr)), e))?;
+        #[cfg(not(unix))]
+        let stream: TcpStream = return Err(Self::map_io_err(
+            Some(share_address(addr)),
+            OsError::from(OsErrorKind::Unsupported),
+        ));
         self.insert_conn(stream)
     }
 
@@ -547,7 +575,7 @@ impl DirectNetBackend for NativeDirectNet {
         for _ in 0..MAX_EINTR_RETRIES {
             match stream.write(src) {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(e) if e.kind() == OsErrorKind::Interrupted => {
                     last_err = Some(e);
                 }
                 Err(e) => return Err(Self::map_io_err(None, e)),
@@ -555,7 +583,7 @@ impl DirectNetBackend for NativeDirectNet {
         }
         Err(Self::map_io_err(
             None,
-            last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            last_err.unwrap_or_else(|| OsError::from(OsErrorKind::Interrupted)),
         ))
     }
 
@@ -566,7 +594,7 @@ impl DirectNetBackend for NativeDirectNet {
         for _ in 0..MAX_EINTR_RETRIES {
             match stream.read(dst) {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(e) if e.kind() == OsErrorKind::Interrupted => {
                     last_err = Some(e);
                 }
                 Err(e) => return Err(Self::map_io_err(None, e)),
@@ -574,7 +602,7 @@ impl DirectNetBackend for NativeDirectNet {
         }
         Err(Self::map_io_err(
             None,
-            last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            last_err.unwrap_or_else(|| OsError::from(OsErrorKind::Interrupted)),
         ))
     }
 
@@ -684,14 +712,9 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         let mut leaked_conns: Vec<u64, Alloc<'io>> = Vec::new_in(self.alloc);
         let mut leaked_listeners: Vec<u64, Alloc<'io>> = Vec::new_in(self.alloc);
 
-        let conn_count = self
-            .conns
-            .reclaim_task(self.task, ExitKind::Cancelled, |tok| leaked_conns.push(tok))
-            .expect("cancelled reclaim is infallible");
-        let listener_count = self
-            .listeners
-            .reclaim_task(self.task, ExitKind::Cancelled, |tok| leaked_listeners.push(tok))
-            .expect("cancelled reclaim is infallible");
+        let conn_count = self.conns.reclaim_cancelled(self.task, |tok| leaked_conns.push(tok));
+        let listener_count =
+            self.listeners.reclaim_cancelled(self.task, |tok| leaked_listeners.push(tok));
 
         for &tok in leaked_conns.as_slice() {
             _ = self.backend.close_conn(tok);
@@ -750,7 +773,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: Accept<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DirectNetHandlerError> {
-        let Accept { listener } = req;
+        let listener = req.into_listener();
         let token = match self.listeners.get(listener) {
             Ok(&tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -808,12 +831,15 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         }
         let mut sent = 0usize;
         while sent < total {
-            match self.backend.send(token, &buf.as_slice()[sent..]) {
+            let Some(remaining) = buf.as_slice().get(sent..) else {
+                break;
+            };
+            match self.backend.send(token, remaining) {
                 Ok(0) => {
                     return Ok(Err(BufError {
                         buf,
                         error: NetError::BrokenPipe {
-                            message: "connection closed during send (wrote 0 bytes)".to_owned(),
+                            message: "connection closed during send (wrote 0 bytes)".into(),
                         },
                     }));
                 }
@@ -847,7 +873,10 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
                 if !pre_sized {
                     buf.bytes.truncate(filled);
                 }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(filled as u32) }))
+                Ok(Ok(FilledBuf {
+                    buf,
+                    filled: ByteLen(u32::try_from(filled).unwrap_or(u32::MAX)),
+                }))
             }
             Err(error) => {
                 if !pre_sized {
@@ -863,7 +892,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: CloseConn<'io>,
     ) -> Result<Result<(), NetError>, DirectNetHandlerError> {
-        let CloseConn { conn } = req;
+        let conn = req.into_conn();
         let token = match self.conns.remove(conn, self.task) {
             Ok(tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -876,7 +905,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: Unlisten<'io>,
     ) -> Result<Result<(), NetError>, DirectNetHandlerError> {
-        let Unlisten { listener } = req;
+        let listener = req.into_listener();
         let token = match self.listeners.remove(listener, self.task) {
             Ok(tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -925,7 +954,7 @@ impl_direct_net_handler!([], Unlisten<'io>, Result<(), NetError>, exec_unlisten)
 mod tests {
     use blaze_machine::{Handler, Perform};
     use blaze_own::testing::heap;
-    use blaze_own::{Alloc, with_brand};
+    use blaze_own::{Alloc, Vec, with_brand};
 
     use super::{
         DirectNetBackend, DirectNetHandler, DirectNetHandlerError, InMemoryDirectNet,
@@ -944,8 +973,8 @@ mod tests {
         conn: &ConnHandle<'io>,
         expected_len: usize,
         alloc: Alloc<'static>,
-    ) -> std::vec::Vec<u8> {
-        let mut out = std::vec::Vec::with_capacity(expected_len);
+    ) -> Vec<u8, Alloc<'static>> {
+        let mut out = Vec::with_capacity_in(expected_len, alloc);
         let mut buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
         while out.len() < expected_len {
             let remaining = (expected_len - out.len()).min(64);
@@ -971,9 +1000,9 @@ mod tests {
         request_payload: &[u8],
         reply_payload: &[u8],
         alloc: Alloc<'static>,
-    ) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
-        let mut server_got = std::vec::Vec::new();
-        let mut client_got = std::vec::Vec::new();
+    ) -> (Vec<u8, Alloc<'static>>, Vec<u8, Alloc<'static>>) {
+        let mut server_got = Vec::new_in(alloc);
+        let mut client_got = Vec::new_in(alloc);
 
         with_brand(|brand| {
             let mut handler = DirectNetHandler::new(backend, TaskId(801), brand, alloc);
@@ -1101,10 +1130,14 @@ mod tests {
     #[test]
     fn direct_net_handler_native_matches_in_memory_byte_for_byte() {
         let h = heap();
-        let request_payload: std::vec::Vec<u8> =
-            (0..257usize).map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8).collect();
-        let reply_payload: std::vec::Vec<u8> =
-            (0..193usize).map(|i| ((i.wrapping_mul(53).wrapping_add(29)) & 0xFF) as u8).collect();
+        let mut request_payload = [0u8; 257];
+        for (i, slot) in request_payload.iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8;
+        }
+        let mut reply_payload = [0u8; 193];
+        for (i, slot) in reply_payload.iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(53).wrapping_add(29)) & 0xFF) as u8;
+        }
 
         // Exercise short-write and short-read chunk caps in InMemoryDirectNet.
         let mut in_mem = InMemoryDirectNet::new(h.alloc())
@@ -1117,13 +1150,13 @@ mod tests {
         let (nat_server_got, nat_client_got) =
             run_echo_framing_sequence(&mut native, &request_payload, &reply_payload, h.alloc());
 
-        assert_eq!(mem_server_got, request_payload);
-        assert_eq!(nat_server_got, request_payload);
-        assert_eq!(mem_server_got, nat_server_got);
+        assert_eq!(mem_server_got.as_slice(), &request_payload[..]);
+        assert_eq!(nat_server_got.as_slice(), &request_payload[..]);
+        assert_eq!(mem_server_got.as_slice(), nat_server_got.as_slice());
 
-        assert_eq!(mem_client_got, reply_payload);
-        assert_eq!(nat_client_got, reply_payload);
-        assert_eq!(mem_client_got, nat_client_got);
+        assert_eq!(mem_client_got.as_slice(), &reply_payload[..]);
+        assert_eq!(nat_client_got.as_slice(), &reply_payload[..]);
+        assert_eq!(mem_client_got.as_slice(), nat_client_got.as_slice());
 
         assert_eq!(in_mem.open_conn_count(), 0);
         assert_eq!(in_mem.open_listener_count(), 0);

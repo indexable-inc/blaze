@@ -19,8 +19,8 @@
 
 use core::fmt;
 
-use blaze_own::FixedVec;
-use blaze_own::planted::{NoPlant, Planted, Plants};
+use crate::fixed::FixedVec;
+use crate::planted::{NoPlant, Planted, Plants};
 
 /// Hard upper bound on states in one verified [`MachineGraph`] (rule 18 `bounded-progress`).
 pub const MAX_GRAPH_STATES: usize = 256;
@@ -219,14 +219,7 @@ impl Plants for GraphPlant {}
 
 #[inline]
 fn find_state_idx(states: &[StateNode], id: StateId) -> Option<usize> {
-    let mut i = 0;
-    while i < states.len() {
-        if states[i].id == id {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    states.iter().position(|s| s.id == id)
 }
 
 #[inline]
@@ -272,12 +265,11 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     }
 
     // Check duplicate state ids.
-    for i in 0..n {
-        let id = graph.states[i].id;
-        for j in (i + 1)..n {
-            if graph.states[j].id == id {
-                return Err(GraphError::DuplicateStateId(id));
-            }
+    for (i, state) in graph.states.iter().enumerate() {
+        if let Some(rest) = graph.states.get(i + 1..)
+            && rest.iter().any(|other| other.id == state.id)
+        {
+            return Err(GraphError::DuplicateStateId(state.id));
         }
     }
 
@@ -313,13 +305,18 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut reachable = [false; MAX_GRAPH_STATES];
     let mut worklist: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    reachable[entry_idx] = true;
+    if let Some(slot) = reachable.get_mut(entry_idx) {
+        *slot = true;
+    }
     if worklist.push(entry_idx).is_err() {
-        unreachable!("n <= MAX_GRAPH_STATES and entry_idx is pushed once");
+        return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
 
     while let Some(u) = worklist.pop() {
-        let u_id = graph.states[u].id;
+        let Some(u_state) = graph.states.get(u) else {
+            continue;
+        };
+        let u_id = u_state.id;
         for edge in graph.edges {
             if edge.from != u_id {
                 continue;
@@ -327,12 +324,14 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
             match edge.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
                     let Some(v) = find_state_idx(graph.states, to) else {
-                        unreachable!("edge targets validated above");
+                        return Err(GraphError::InvalidEdgeTarget { from: u_id, to });
                     };
-                    if !reachable[v] {
-                        reachable[v] = true;
+                    if let Some(slot) = reachable.get_mut(v)
+                        && !*slot
+                    {
+                        *slot = true;
                         if worklist.push(v).is_err() {
-                            unreachable!("each state index is pushed at most once");
+                            return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
                         }
                     }
                 }
@@ -342,7 +341,7 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     }
 
     for (idx, state) in graph.states.iter().enumerate() {
-        if !reachable[idx] {
+        if !reachable.get(idx).copied().unwrap_or(false) {
             return Err(GraphError::UnreachableState(state.id));
         }
     }
@@ -356,26 +355,32 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     let mut can_escape = [false; MAX_GRAPH_STATES];
 
     for (idx, state) in graph.states.iter().enumerate() {
-        if state.loop_state {
-            can_escape[idx] = true;
+        if state.loop_state
+            && let Some(slot) = can_escape.get_mut(idx)
+        {
+            *slot = true;
         }
     }
 
     for edge in graph.edges {
         let Some(u) = find_state_idx(graph.states, edge.from) else {
-            unreachable!("edge sources validated above");
+            return Err(GraphError::InvalidEdgeSource(edge.from));
         };
-        has_outgoing[u] = true;
+        if let Some(slot) = has_outgoing.get_mut(u) {
+            *slot = true;
+        }
         match edge.kind {
             EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => {
-                can_escape[u] = true;
+                if let Some(slot) = can_escape.get_mut(u) {
+                    *slot = true;
+                }
             }
             EdgeKind::Ask { .. } | EdgeKind::CancelCleanup { .. } => {}
         }
     }
 
     for (idx, state) in graph.states.iter().enumerate() {
-        if !has_outgoing[idx] {
+        if !has_outgoing.get(idx).copied().unwrap_or(false) {
             return Err(GraphError::DeadEnd(state.id));
         }
     }
@@ -388,13 +393,17 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
                 match edge.kind {
                     EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
                         let Some(u) = find_state_idx(graph.states, edge.from) else {
-                            unreachable!("edge sources validated above");
+                            return Err(GraphError::InvalidEdgeSource(edge.from));
                         };
                         let Some(v) = find_state_idx(graph.states, to) else {
-                            unreachable!("edge targets validated above");
+                            return Err(GraphError::InvalidEdgeTarget { from: edge.from, to });
                         };
-                        if !can_escape[u] && can_escape[v] {
-                            can_escape[u] = true;
+                        let v_can = can_escape.get(v).copied().unwrap_or(false);
+                        if v_can
+                            && let Some(u_slot) = can_escape.get_mut(u)
+                            && !*u_slot
+                        {
+                            *u_slot = true;
                             changed = true;
                         }
                     }
@@ -408,16 +417,21 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
 
         // If any state cannot reach a terminal or explicit loop_state, walk forward
         // at most `n` steps to pinpoint a state actually lying on the unmarked cycle.
-        for start in 0..n {
-            if !can_escape[start] {
+        for (start, start_state) in graph.states.iter().enumerate() {
+            if !can_escape.get(start).copied().unwrap_or(false) {
                 let mut seen = [false; MAX_GRAPH_STATES];
                 let mut cur = start;
                 for _ in 0..=n {
-                    if seen[cur] {
-                        return Err(GraphError::UnmarkedCycle(graph.states[cur].id));
+                    let Some(cur_state) = graph.states.get(cur) else {
+                        return Err(GraphError::UnmarkedCycle(start_state.id));
+                    };
+                    if let Some(seen_slot) = seen.get_mut(cur) {
+                        if *seen_slot {
+                            return Err(GraphError::UnmarkedCycle(cur_state.id));
+                        }
+                        *seen_slot = true;
                     }
-                    seen[cur] = true;
-                    let cur_id = graph.states[cur].id;
+                    let cur_id = cur_state.id;
                     let mut next = None;
                     for edge in graph.edges {
                         if edge.from != cur_id {
@@ -432,11 +446,11 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
                         }
                     }
                     let Some(next_idx) = next else {
-                        unreachable!("non-escaping state has outgoing non-terminal edge");
+                        return Err(GraphError::DeadEnd(cur_id));
                     };
                     cur = next_idx;
                 }
-                return Err(GraphError::UnmarkedCycle(graph.states[start].id));
+                return Err(GraphError::UnmarkedCycle(start_state.id));
             }
         }
     }
@@ -448,15 +462,23 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut known_mask: [Option<u32>; MAX_GRAPH_STATES] = [None; MAX_GRAPH_STATES];
     worklist.clear();
-    known_mask[entry_idx] = Some(graph.states[entry_idx].initial_handles);
+    let Some(entry_state) = graph.states.get(entry_idx) else {
+        return Err(GraphError::InvalidEntry(graph.entry));
+    };
+    if let Some(slot) = known_mask.get_mut(entry_idx) {
+        *slot = Some(entry_state.initial_handles);
+    }
     if worklist.push(entry_idx).is_err() {
-        unreachable!("n <= MAX_GRAPH_STATES and entry_idx is pushed once");
+        return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
 
     while let Some(u) = worklist.pop() {
-        let u_id = graph.states[u].id;
-        let Some(mask) = known_mask[u] else {
-            unreachable!("every state in worklist has a known handle mask");
+        let Some(u_state) = graph.states.get(u) else {
+            continue;
+        };
+        let u_id = u_state.id;
+        let Some(mask) = known_mask.get(u).copied().flatten() else {
+            continue;
         };
         for edge in graph.edges {
             if edge.from != u_id {
@@ -466,13 +488,16 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
             match edge.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
                     let Some(v) = find_state_idx(graph.states, to) else {
-                        unreachable!("edge targets validated above");
+                        return Err(GraphError::InvalidEdgeTarget { from: u_id, to });
                     };
-                    match known_mask[v] {
+                    let Some(slot) = known_mask.get_mut(v) else {
+                        return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
+                    };
+                    match *slot {
                         None => {
-                            known_mask[v] = Some(next_mask);
+                            *slot = Some(next_mask);
                             if worklist.push(v).is_err() {
-                                unreachable!("each state index is pushed at most once");
+                                return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
                             }
                         }
                         Some(prev) => {
@@ -525,14 +550,16 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
                 match edge.kind {
                     EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
                         let Some(u) = find_state_idx(graph.states, edge.from) else {
-                            unreachable!("edge sources validated above");
+                            return Err(GraphError::InvalidEdgeSource(edge.from));
                         };
                         let Some(v) = find_state_idx(graph.states, to) else {
-                            unreachable!("edge targets validated above");
+                            return Err(GraphError::InvalidEdgeTarget { from: edge.from, to });
                         };
-                        let cand = max_depth[v].saturating_add(1);
-                        if cand > max_depth[u] {
-                            max_depth[u] = cand;
+                        let cand = max_depth.get(v).copied().unwrap_or(0).saturating_add(1);
+                        if let Some(u_depth) = max_depth.get_mut(u)
+                            && cand > *u_depth
+                        {
+                            *u_depth = cand;
                             changed = true;
                         }
                     }
@@ -544,17 +571,18 @@ pub fn verify_graph_with<P: Planted<GraphPlant>>(
             }
         }
 
-        let n_u32 = n as u32;
+        let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
         for edge in graph.edges {
             if let EdgeKind::CancelCleanup { to } = edge.kind {
                 let Some(v) = find_state_idx(graph.states, to) else {
-                    unreachable!("edge targets validated above");
+                    return Err(GraphError::InvalidEdgeTarget { from: edge.from, to });
                 };
-                let steps = if max_depth[v] >= n_u32 {
+                let v_depth = max_depth.get(v).copied().unwrap_or(0);
+                let steps = if v_depth >= n_u32 {
                     // Target can reach a non-terminal cycle -> unbounded cleanup loop.
                     graph.grace_max_steps.saturating_add(1)
                 } else {
-                    max_depth[v].saturating_add(1)
+                    v_depth.saturating_add(1)
                 };
                 if steps > graph.grace_max_steps {
                     return Err(GraphError::UnboundedCancelCleanup {
@@ -589,8 +617,8 @@ fn write_lean_ident(out: &mut impl fmt::Write, raw: &str) -> fmt::Result {
 }
 
 fn state_name(graph: &MachineGraph<'_>, id: StateId) -> Result<&'static str, fmt::Error> {
-    let idx = find_state_idx(graph.states, id).ok_or(fmt::Error)?;
-    Ok(graph.states[idx].name)
+    let state = graph.states.iter().find(|s| s.id == id).ok_or(fmt::Error)?;
+    Ok(state.name)
 }
 
 fn write_next_mask(out: &mut impl fmt::Write, op: HandleOp) -> fmt::Result {

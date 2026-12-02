@@ -8,7 +8,7 @@
 //! The result of dereferencing an expression with type `Box<T>` ...".
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec};
 use core::alloc::Allocator;
 
 use crate::bits::{self, BitWorklist, BlockBits};
@@ -445,41 +445,43 @@ pub fn inits<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Res
         }
     }
     // Compute RPO of basic blocks reachable from `eb` via iterative DFS.
-    let mut seen = Vec::with_capacity_in(nb, alloc);
-    seen.resize(nb, false);
-    let mut rpo = Vec::with_capacity_in(nb, alloc);
+    // Single SoA slab holds `(rpo_buf, rank, seen)` for all `nb` blocks.
+    let mut block_rpo: Soa<(u32, u32, u8), A> = Soa::from_elem_in((0u32, u32::MAX, 0u8), nb, alloc);
+    let (rpo_buf, rank, seen) = block_rpo.columns_mut();
+    let mut k = 0usize;
     let mut dfs = Vec::with_capacity_in(nb, alloc);
-    seen[eb] = true;
+    seen[eb] = 1;
     dfs.push((eb as u32, 0u32));
     while let Some((node, next)) = dfs.last_mut() {
         let b = Block(*node);
         if let Some(t) = flow.nth_block_succ(b, *next) {
             *next += 1;
             let ti = t.index();
-            if !seen[ti] {
-                seen[ti] = true;
+            if seen[ti] == 0 {
+                seen[ti] = 1;
                 dfs.push((t.0, 0u32));
             }
         } else {
-            rpo.push(*node);
+            if let Some(slot) = rpo_buf.get_mut(k) {
+                *slot = *node;
+                k += 1;
+            }
             dfs.pop();
         }
     }
     drop(dfs);
-    drop(seen);
+    let rpo = match rpo_buf.get_mut(..k) {
+        Some(s) => s,
+        None => &mut [],
+    };
     rpo.reverse();
-    let k = rpo.len();
-    let mut rank = Vec::with_capacity_in(nb, alloc);
-    rank.resize(nb, u32::MAX);
     for (r, &b) in rpo.iter().enumerate() {
         rank[b as usize] = r as u32;
     }
 
     let w = init.words();
-    let mut cur_init = Vec::with_capacity_in(w, alloc);
-    cur_init.resize(w, 0u64);
-    let mut cur_uninit = Vec::with_capacity_in(w, alloc);
-    cur_uninit.resize(w, 0u64);
+    let mut cur: Soa<(u64, u64), A> = Soa::from_elem_in((0u64, 0u64), w, alloc);
+    let (cur_init, cur_uninit) = cur.columns_mut();
     let mut worklist = BitWorklist::new_in(k, alloc);
     worklist.push(rank[eb] as usize);
 
@@ -502,21 +504,21 @@ pub fn inits<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Res
         cur_init.copy_from_slice(init.row(blk));
         cur_uninit.copy_from_slice(uninit.row(blk));
         for s in range.start..range.end {
-            transfer_with(&subtrees, flow, Stmt(s), &mut cur_init, &mut cur_uninit);
+            transfer_with(&subtrees, flow, Stmt(s), cur_init, cur_uninit);
         }
         flow.for_each_block_succ(blk, |tb| {
             let t = tb.index();
             let changed = if !reached[t] {
                 reached[t] = true;
-                init.row_mut(tb).copy_from_slice(&cur_init);
-                uninit.row_mut(tb).copy_from_slice(&cur_uninit);
+                init.row_mut(tb).copy_from_slice(&*cur_init);
+                uninit.row_mut(tb).copy_from_slice(&*cur_uninit);
                 true
             } else if plant == Plant::MovesIntersect {
-                bits::intersect_into(init.row_mut(tb), &cur_init)
-                    | bits::intersect_into(uninit.row_mut(tb), &cur_uninit)
+                bits::intersect_into(init.row_mut(tb), &*cur_init)
+                    | bits::intersect_into(uninit.row_mut(tb), &*cur_uninit)
             } else {
-                bits::union_into(init.row_mut(tb), &cur_init)
-                    | bits::union_into(uninit.row_mut(tb), &cur_uninit)
+                bits::union_into(init.row_mut(tb), &*cur_init)
+                    | bits::union_into(uninit.row_mut(tb), &*cur_uninit)
             };
             if changed {
                 worklist.push(rank[t] as usize);

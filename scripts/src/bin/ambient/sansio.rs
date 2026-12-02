@@ -1263,11 +1263,10 @@ const REACHED_LIST: &str = "tools/ratchets/reached.txt";
 
 /// The crates D170 and D173 exempt from `bare`, by crate (its directory under `crates/`), each
 /// with why. Nothing else is skipped: a reached crate not here is held to the rule.
-const EXEMPT: [(&str, &str); 4] = [
+const EXEMPT: [(&str, &str); 3] = [
     ("blaze-alloc-count", "the allocation counter: a test tool that never ships in the binary (D170, exempt from C1)"),
     ("blaze-check", "the model checker: a test tool that never ships in the binary (D170, exempt from C1)"),
     ("blaze-http", "the driver that hosts the vendored cryptography and QUIC (rustls, ring, quinn-proto with bytes), not edited without the owner's word (D170, D173)"),
-    ("blaze-wasi", "hosts Wasmtime for proc macros and build scripts until decision D175's switch (WebAssembly is a bridge)"),
 ];
 
 /// One reached crate: its direct third-party packages' count and the crates it names.
@@ -1948,14 +1947,14 @@ pub(super) fn selftest() {
         ("hosted", false, false, false),
         ("std-linked", true, false, true),
         ("third", true, false, false),
-        ("uses-wasi", true, false, false),
-        ("blaze-wasi", false, true, false),
+        ("uses-http", true, false, false),
+        ("blaze-http", false, true, false),
     ] {
         counts.insert(krate.to_owned(), facts(no_std, alloc, extern_std));
     }
     let reached = parse_reached(
         "# header\ncrates/top\t0\tcrates/leaf,crates/allocs\ncrates/leaf\t0\t-\ncrates/allocs\t0\t-\ncrates/hosted\t0\t-\n\
-         crates/std-linked\t0\t-\ncrates/third\t2\t-\ncrates/blaze-wasi\t5\t-\ncrates/uses-wasi\t0\tcrates/blaze-wasi\n",
+         crates/std-linked\t0\t-\ncrates/third\t2\t-\ncrates/blaze-http\t5\t-\ncrates/uses-http\t0\tcrates/blaze-http\n",
     )
     .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let verdicts = bare_crates(&counts, &reached);
@@ -1966,7 +1965,7 @@ pub(super) fn selftest() {
         ("std-linked", Err(NotBare::ExternStd { at: "crates/x/src/lib.rs:2".to_owned() })),
         ("third", Err(NotBare::ThirdParty { count: 2 })),
         ("top", Err(NotBare::Dep { krate: "allocs".to_owned() })),
-        ("uses-wasi", Ok(())),
+        ("uses-http", Ok(())),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -1974,7 +1973,7 @@ pub(super) fn selftest() {
     expect(verdicts == want, &format!("the bare verdicts:\n  found  {verdicts:?}\n  wanted {want:?}"));
     add_bare(&mut counts, &verdicts);
     expect(counts.get("top").is_some_and(|it| it.row()[Col::Bare.at()] == 1), "a crate that is not bare is 1 in `bare`");
-    expect(counts.get("blaze-wasi").is_some_and(|it| it.row()[Col::Bare.at()] == 0), "an exempt crate is 0 in `bare`");
+    expect(counts.get("blaze-http").is_some_and(|it| it.row()[Col::Bare.at()] == 0), "an exempt crate is 0 in `bare`");
     expect(
         bare_summary(&counts, &verdicts).starts_with("7 crates reached") && bare_summary(&counts, &verdicts).contains("6 no_std, 2 no_std without alloc"),
         &bare_summary(&counts, &verdicts),

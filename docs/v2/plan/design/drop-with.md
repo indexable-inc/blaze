@@ -345,7 +345,7 @@ them reaches.
 | `.push(x)` / `.try_push(x)` | 29,419 / 819 | `.push(&arena, x)` / `.try_push(&arena, x)` (refusal `Refused<T>`, `.why` the failure) | MECHANICAL |
 | `.extend(it)` / `.extend_from_slice(s)` | 1,893 / 5,802 | `.extend(&arena, it)` / `.extend_from_slice(&arena, s)` | MECHANICAL |
 | `.insert(i, x)` (vec, map, set) | 3,084 | `.insert(&arena, ..)` | MECHANICAL |
-| `.reserve(n)` / `.try_reserve[_exact](n)` | 241 / 395 | `(&arena, n)` | MECHANICAL |
+| `.reserve(n)` / `.try_reserve(n)` / `.try_reserve_exact(n)` | 241 / 395 | `(&arena, n)` | MECHANICAL |
 | `.resize(n, v)` / `.append(&mut o)` / `.split_off(i)` | 772 / 117 / 42 | the arena first | MECHANICAL |
 | `.push_str(s)` | 2,665 | `.push_str(&arena, s)` | MECHANICAL |
 | `.push_back` / `.push_front` | 269 | the arena first (`FrameDeque`) | MECHANICAL |
@@ -380,7 +380,7 @@ measured file); the rest was syntax.
 
 ## Implementation status
 
-- **Built (`crates/blaze-own`, uncompiled):** the arena family a port uses:
+- **Built (`crates/blaze-own` — arena family):**
   - `Arena<'a>` and `FrameVec`'s Vec surface with the arena first;
   - `FrameBox`, `FrameString`/`FrameSink`, `frame_format!`, `FrameDeque`,
     `FrameSortedMap`/`FrameSortedSet` and `FrameTexts`/`FrameLists`;
@@ -389,29 +389,37 @@ measured file); the rest was syntax.
   - `blaze_hash::FrameMap`/`FrameSet` with `entry` and `with_capacity_in`;
   - blaze-text's one-call arena text forms;
   - bstd's `arena` module and `test::with_arena`;
-  - ports of `blaze-tokens`, `blaze-expand`'s token record and `blaze-cond`.
-
+  - ports of `blaze-tokens`, `blaze-expand`'s token record and `blaze-cond`;
   - `FrameVec<u8>::sink(&arena)`, a `FrameBytes` with its `blaze_format::cursor::Put` impl;
   - `ToValue` for `FrameVec`, `FrameString`, `FrameBox`, `FrameSortedMap` and `FrameSortedSet`.
 
   `Alloc::arena`/`expect_arena` are deleted (owner, 17:04).
 - **Not built:** an arena B-tree (decided against: see the type row), arena forms of `Soa` and
   `Paths`, and `ToValue` for `FrameMap` / `FrameSet` (their hash order would reach the value).
-- **Built (`crates/blaze-own`):** `Brand<'id>`, `with_brand`, `BrandedAlloc<'id, A>`,
-  `BrandedBump<'id, A>`, `DropWith<C>` (with impls for `Option<T>`, `Result<T, E>`, `(T, U)`),
-  sealed `LenIdx` (`u16`, `u32`, `usize`), `FrameVec<'id, T, I = u32>`,
-  `#[blaze::linear] UnmanagedVec<'id, T, I = u32>`, `Small*` / `Large*` aliases, and the
-  compressed-pointer tier (`ArenaBase<'id, A>`, 4-byte `Ref32<'id, T>`, 8-byte
-  `ArenaVec<'id, T, I = u16>`).
-- **Built (front end):** the `#[blaze::capability]` check on `#![blaze::sans_io]` ADTs
-  (`crates/blaze-typeck/src/rules/capability.rs`, lint `blaze::capability_in_sans_io`).
-- **Built (front end, 2026-11-27, D233, uncompiled):** the linearity check (linear.md
-  "Status"): a `#[blaze::linear]` value such as `UnmanagedVec` left at a drop point is refused
-  with "needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built", whatever
-  contexts are in scope. `DropWith` carries `#[blaze::drop_with]` (known, unchecked) so the
-  elaboration can find the trait by mark.
-- **Planned (front end):** drop-elaboration unique-binding resolution for
-  `DropWith<C>` (specified in linear.md "Status": one candidate binding per drop point, chosen
-  once and recorded on the flow, zero or two refused by name), comptime reflection `DropWith`
-  derivation over `fields_of` / `variants_of`, and the optional `let v = .. with(cx);`
-  disambiguator.
+- **Built (`crates/blaze-own` — branded & unmanaged tier):**
+  - `Brand<'id>`, `with_brand`, `#[blaze::capability] BrandedAlloc<'id, A>`,
+    `#[blaze::capability] BrandedBump<'id, A>`, and `#[blaze::capability] ArenaBase<'id, A>`.
+    (`Alloc` and `SharedAlloc` are intentionally **not** marked `#[blaze::capability]` yet
+    because 342 legacy `#![blaze::sans_io]` files still store `AVec` until migrated to
+    `FrameVec` / `UnmanagedVec`; marking them happens once that migration finishes.)
+  - `DropWith<C>` (marked `#[blaze::drop_with]`, with impls for `Option<T>`, `Result<T, E>`,
+    `(T, U)`), sealed `LenIdx` (`u16`, `u32`, `usize`).
+  - `FrameVec<'id, T, I = u32>`, `#[blaze::linear] UnmanagedVec<'id, T, I = u32>` (including
+    `try_clone_in`/`clone_in`, `try_from_slice_in`/`from_slice_in`, `try_resize`/`resize`,
+    `try_extend_from_iter`/`extend_from_iter`, `Ord`/`PartialOrd`, and panic-safe reverse-order
+    `free_elements_with` for nested `DropWith` elements), plus `Small*` / `Large*` aliases.
+  - `FrameString<'id, I = u32>` and `#[blaze::linear] UnmanagedString<'id, I = u32>` (`16 B`
+    default, `12 B` `SmallFrameString`/`SmallUnmanagedString`, `24 B` `Large*`, zero stored
+    allocator, `DropWith<&BrandedAlloc<'id, A>>`).
+  - Compressed-pointer tier (`ArenaBase<'id, A>`, 4-byte `Ref32<'id, T>`, 8-byte
+    `ArenaVec<'id, T, I = u16>`).
+- **Built (front end & MIR):**
+  - The `#[blaze::capability]` check on `#![blaze::sans_io]` ADTs and `#[blaze::handle]` types,
+    including generic capability-parameter checks (`crates/blaze-typeck/src/rules/capability.rs`,
+    lint `blaze::capability_in_sans_io`).
+  - Linearity check (D233, `linear.md` "Status") + unique-binding lexical scope resolver for
+    `DropWith<C>` (`crates/blaze-typeck/src/rules/drop_with.rs`) and MIR `DropWith<C>` drop
+    elaboration (`crates/blaze-body-drops`).
+- **Planned (front end):** comptime reflection `DropWith` derivation over `fields_of` /
+  `variants_of`, migrating legacy `#![blaze::sans_io]` `AVec` fields so `Alloc` / `SharedAlloc`
+  can be marked `#[blaze::capability]`, and the optional `let v = .. with(cx);` disambiguator.

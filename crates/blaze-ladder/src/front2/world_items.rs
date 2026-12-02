@@ -57,6 +57,10 @@ pub enum Fill {
     /// body must be checked and filed into `Store::hidden` before a `Reveal::All` question can
     /// read its hidden type.
     DefineOpaque(ItemKey),
+    /// A body whose closures or coroutines are named by a foreign type (e.g. an RPIT or closure
+    /// passed across workers or warm code-cache hits) and must be filed into `Store::closures`
+    /// and `Store::hidden` before a `Reveal::All` question can read them.
+    OwnerBody(ItemKey),
 }
 
 /// A question this front end cannot answer yet, by the item it is about.
@@ -458,7 +462,7 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
         let made = match fill {
             Fill::Impls(trait_, shape, seen) => trait_question(self.names, &mut heads, b, trait_, shape, seen, BuildOrder::AsAsked),
             Fill::Inherent(shape, name) => inherent_question(self.names, &mut heads, b, shape, name, BuildOrder::AsAsked),
-            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) => return self.fill(fill),
+            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => return self.fill(fill),
         };
         // Under the one ask, an import its question met refused is the question's gap.
         if let Some(refused) = self.store.asks.take_refused() {
@@ -1192,6 +1196,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         use super::opaque_auto::{CoroutineAnswer, Reveal};
         let why = match self.store.hidden.coroutine(owner, ordinal) {
             CoroutineAnswer::Facts(f) if f.is == tc::InteriorIs::Exact || matches!(self.reveal, Reveal::InBody) => return Ok(Some(f)),
+            CoroutineAnswer::Unfiled if matches!(self.reveal, Reveal::All) => return self.fill(Fill::OwnerBody(owner)),
             CoroutineAnswer::Facts(_) => "its flow was refused, so only its check's superset interior is filed, which decides no auto trait outside a body check",
             other => other.why().unwrap_or("no facts were given"),
         };
@@ -1201,11 +1206,17 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// A closure of another body: its kind and signature from its owner's checked record, filed
     /// in the store where that check finished clean ([`super::foreign_closures`]; typeck.md "A
     /// closure's identity"). The checker records the question with its answer's digest, so it
-    /// is in this body's read list (rule 21). An owner with no clean record, or an ordinal it
-    /// does not hold, is a gap naming the owner by its path and the ordinal (rule 19).
+    /// is in this body's read list (rule 21). In post-analysis `Reveal::All` mode (JIT / AOT
+    /// across workers or warm code-cache hits), an unfiled owner is requested via
+    /// [`Fill::OwnerBody`] so its closures are filed on demand; otherwise an owner with no clean
+    /// record, or an ordinal it does not hold, is a gap naming the owner by its path and the
+    /// ordinal (rule 19).
     fn closure_once(&self, owner: ItemKey, ordinal: u32) -> Fetch<Option<(tc::ClosureFacts<'_>, Option<tc::PTy>)>> {
         match self.store.closures.with_captures(owner, ordinal) {
             Ok((kind, sig, env)) => Ok(Some((tc::ClosureFacts { kind, sig, types: self.store.tys.view() }, env))),
+            Err(super::foreign_closures::Missing::NotChecked) if matches!(self.reveal, super::opaque_auto::Reveal::All) => {
+                self.fill(Fill::OwnerBody(owner))
+            }
             Err(why) => {
                 let path = super::check::key_shown_in(self.names, self.keys, self.store, owner);
                 let text = format!("{}", super::foreign_closures::gap_text(owner, &path, ordinal, why)).into_boxed_str();
@@ -1225,12 +1236,13 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, and `#![blaze::sans_io]` marks.
+            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, `#![blaze::sans_io]`, and `#[blaze::coarse_key]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
             let sans_io = if a.sans_io { TypeAttrs::SANS_IO } else { 0 };
-            let base = args | capability | handle | sans_io;
+            let coarse_key = if a.coarse_key { TypeAttrs::COARSE_KEY } else { 0 };
+            let base = args | capability | handle | sans_io | coarse_key;
             // `repr(packed)` in any form (`packed(N)`, `C, packed`): the layout's own fact
             // (`ReprAttrs::packed`), answered for the capture analysis (TypeAttrs::PACKED).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };

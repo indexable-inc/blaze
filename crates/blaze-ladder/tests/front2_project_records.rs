@@ -157,7 +157,7 @@ struct Compared {
 /// each by (file, chain) over both. Panics, naming the body, where the two differ.
 fn compare(label: &str, files: &[(String, String)]) -> Compared {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let placed: Vec<(String, String)> = files.iter().map(|(path, text)| (format!("/project/{path}"), text.clone())).collect();
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

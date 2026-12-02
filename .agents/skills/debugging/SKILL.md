@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/v2/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/v2/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -10,8 +10,8 @@ description: "How to find out why a blaze run did what it did from what it recor
 ## ask-the-profile-first (rule 17)
 
 Every check already records each phase's tasks planned and entered, its wasted entries and why tasks
-were entered, in `.blaze/v2/profile.txt` in the checkout; `blaze run` writes its start to
-`.blaze/v2/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
+were entered, in `.blaze/profile.txt` in the checkout; `blaze run` writes its start to
+`.blaze/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
 unfinished: `slow-is-p0-traced`). A why question (slow, rerunning, memory-hungry, idle workers,
 hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>` or a stack
 sample of the hang, and quotes them. A guess or a fresh experiment comes only after the lines can't
@@ -24,10 +24,18 @@ does, that something works, passes, is merged or is running) rests on evidence f
 the rows of a query, a command's output, a test's result, the lines of code read. Quote or name that
 evidence beside the claim. What you have not looked at is said as such: "not measured", "I have not
 checked", or "my guess, unverified:", and a guess is followed by the check that would settle it, run
-before the next claim builds on it. Never turn a prior about how such systems usually behave (Rust
-release builds are LLVM-bound, a daemon restart loses state, this error usually means that) or a
-label on a status line (a task kind named `codegen` is not LLVM) into a sentence in the indicative.
-A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
+before the next claim builds on it. **Base-rate calibration (truth-seeking over optimism):**
+condition every forecast, ETA, and confidence level on your actual hit/miss rate in the current task
+— if the last N attempts each uncovered an unexpected failure, say so plainly and treat untested
+steps as carrying real risk. Never call an unverified fix "the last bug" or give a tight
+single-point ETA over unverified steps; separate **verified facts** from **untested gates** and name
+what could still fail. **Adversarial pre-flight falsification:** before committing to a slow build,
+long run, or broad claim, spend seconds actively trying to *disprove* it with the cheapest probe
+available — enumerate *all* failure instances, stubs, or callers (not just the first crash) and
+verify prerequisites hold before paying the full cost. Never turn a prior about how such systems
+usually behave (Rust release builds are LLVM-bound, a daemon restart loses state, this error usually
+means that) or a label on a status line (a task kind named `codegen` is not LLVM) into a sentence in
+the indicative. A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
 (`ask-the-profile-first`); a works has its command and exit status, of the program itself being run:
 that it compiled or passed a check says only that it compiled (`proof-before-merge`). A pass counts
 only with proof that the check ran: the count of tests that ran (not `test result: ok`, which a
@@ -47,13 +55,19 @@ measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target:
+**ms > seconds > minutes**. If verifying a single change takes minutes (e.g. a full AOT
+self-rebuild, cache-busting recompiles, or an end-to-end suite that fails only at the very end),
+STOP immediately and build a faster loop first — an isolated unit/DST repro (ms), targeted crate
+test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
+cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
+up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
+verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
 
 ## alarm-on-any-compile-failure (rule 90)
 

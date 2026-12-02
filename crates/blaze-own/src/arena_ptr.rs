@@ -66,7 +66,9 @@ const fn min_non_zero_cap<T>() -> usize {
 ///
 /// There is intentionally no `reset(&mut self)` reusing `'id`, because previously handed-out
 /// [`Ref32<'id, T>`] handles would otherwise become dangling or type-confused. To reclaim memory,
-/// drop `ArenaBase` and enter a fresh [`with_brand`](crate::with_brand) scope.
+/// drop `ArenaBase` and enter a fresh [`with_brand`](crate::with_brand) scope. Marked
+/// `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store an arena directly.
+#[blaze::capability]
 pub struct ArenaBase<'id, A: Allocator> {
     base: NonNull<u8>,
     /// Total allocated slab bytes (including the 8-byte reserved slot 0), or `0` if empty.
@@ -331,7 +333,7 @@ pub struct ArenaVecIdx<'id, T, I: LenIdx> {
     off: u32,
     len: I,
     cap: I,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
     _owns: PhantomData<T>,
 }
 
@@ -352,7 +354,7 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
             off: 0,
             len: I::ZERO,
             cap: if is_zst::<T>() { I::MAX } else { I::ZERO },
-            _brand: Brand::PHANTOM,
+            _brand: PhantomData,
             _owns: PhantomData,
         }
     }
@@ -360,8 +362,8 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// Creates an empty `ArenaVec` with room for at least `capacity` elements in `arena`.
     #[inline]
     pub fn try_with_capacity_in<A: Allocator>(
-        capacity: usize,
         arena: &ArenaBase<'id, A>,
+        capacity: usize,
     ) -> Result<Self, AllocFailure> {
         let mut vec = Self::new();
         vec.try_reserve_exact(arena, capacity)?;
@@ -372,8 +374,8 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// [`AllocFailure`] on overflow or arena exhaustion.
     #[inline]
     #[track_caller]
-    pub fn with_capacity_in<A: Allocator>(capacity: usize, arena: &ArenaBase<'id, A>) -> Self {
-        match Self::try_with_capacity_in(capacity, arena) {
+    pub fn with_capacity_in<A: Allocator>(arena: &ArenaBase<'id, A>, capacity: usize) -> Self {
+        match Self::try_with_capacity_in(arena, capacity) {
             Ok(vec) => vec,
             Err(failure) => fail(failure),
         }
@@ -622,7 +624,7 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     }
 
     /// Shortens the vector to `len`, dropping excess elements in place.
-    pub fn truncate<A: Allocator>(&mut self, len: usize, arena: &ArenaBase<'id, A>) {
+    pub fn truncate<A: Allocator>(&mut self, arena: &ArenaBase<'id, A>, len: usize) {
         let cur = self.len();
         if len >= cur {
             return;
@@ -643,15 +645,15 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// Drops all elements in place, resetting `len` to 0 while keeping capacity in `arena`.
     #[inline]
     pub fn clear<A: Allocator>(&mut self, arena: &ArenaBase<'id, A>) {
-        self.truncate(0, arena);
+        self.truncate(arena, 0);
     }
 
     /// Removes the element at `index` in O(1) by swapping in the last element.
     #[inline]
     #[track_caller]
-    pub fn swap_remove<A: Allocator>(&mut self, index: usize, arena: &ArenaBase<'id, A>) -> T {
+    pub fn remove_swap<A: Allocator>(&mut self, arena: &ArenaBase<'id, A>, index: usize) -> T {
         let len = self.len();
-        assert!(index < len, "swap_remove index (is {index}) should be < len (is {len})");
+        assert!(index < len, "remove_swap index (is {index}) should be < len (is {len})");
         let last = len - 1;
         let ptr = self.data_ptr(arena).as_ptr();
         // SAFETY: `index < len`, so slot `index` holds an initialized `T`.
@@ -779,7 +781,7 @@ mod tests {
 
             // Two independent 8-byte ArenaVecs mutated simultaneously via disjoint `&mut v1`, `&mut v2`.
             let mut v1 = ArenaVec::<u64>::new();
-            let mut v2 = ArenaVecIdx::<u32, u32>::with_capacity_in(8, &arena);
+            let mut v2 = ArenaVecIdx::<u32, u32>::with_capacity_in(&arena, 8);
 
             for i in 0..40u64 {
                 v1.push(&arena, i * 3);
@@ -796,10 +798,10 @@ mod tests {
             assert_eq!(v1.as_slice(&arena)[39], 117);
             assert_eq!(v2.as_slice(&arena), &[10, 20, 30, 400]);
 
-            assert_eq!(v1.swap_remove(0, &arena), 777);
+            assert_eq!(v1.remove_swap(&arena, 0), 777);
             assert_eq!(v1.as_slice(&arena)[0], 117);
             assert_eq!(v1.pop(&arena), Some(114));
-            v1.truncate(5, &arena);
+            v1.truncate(&arena, 5);
             assert_eq!(v1.len(), 5);
 
             // Drop elements cleanly through DropWith<&ArenaBase>.
@@ -809,7 +811,7 @@ mod tests {
             }
             assert_eq!(tracked.as_slice(&arena)[11].val, 11);
             assert_eq!(drops.get(), 0);
-            tracked.truncate(8, &arena);
+            tracked.truncate(&arena, 8);
             assert_eq!(drops.get(), 4);
             tracked.drop_with(&arena);
             assert_eq!(drops.get(), 12);
@@ -824,7 +826,7 @@ mod tests {
             assert_eq!(arena.used_bytes(), used_before);
 
             // u16 overflow refuses cleanly without truncation.
-            let err = ArenaVec::<u32>::try_with_capacity_in(u16::MAX as usize + 1, &arena)
+            let err = ArenaVec::<u32>::try_with_capacity_in(&arena, u16::MAX as usize + 1)
                 .unwrap_err();
             assert!(matches!(err, AllocFailure::CapacityOverflow { .. }));
         });

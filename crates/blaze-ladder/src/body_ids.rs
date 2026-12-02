@@ -69,17 +69,786 @@
 
 use core::fmt;
 
-use blaze_code::record::{MAGIC, Symbol};
+use blaze_code::datum::DatumView;
+use blaze_code::record::{MAGIC, RecordError, Symbol};
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_run::parent::Read;
 use blaze_typeck::ItemKey;
 
-use crate::code_records::reads::Verdict;
+use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
-use crate::code_records::{Builder, CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, triple};
+use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, VtableDatum, triple};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
+
+/// Magic + format version for lightweight LIR-only walk entries (`BLZLRS01`): carries all
+/// walk-facing declarations, direct call-graph edges, vtable datums, and canonical read-list rows
+/// without emitting throwaway `TierName::Reference` machine code on cold `--release` AOT walks.
+///
+/// Store isolation invariant (Rule 21 & Rule 51): a `BLZLRS01` stub has no machine code and must
+/// never be stored into `HomeCodeStore` under a `TierName::Reference` key.
+pub const LIR_STUB_MAGIC: &[u8; 8] = b"BLZLRS01";
+
+/// Encodes a canonical `BLZLRS01` LIR-only walk entry carrying `declared`, `statics`, `tls`,
+/// sorted/deduped `direct_calls`, `vtables`, and canonical `reads` (no machine code).
+///
+/// Layout (little-endian):
+/// - `LIR_STUB_MAGIC` (8B)
+/// - `ENTRY_FORM` (4B)
+/// - `declared`: count (u32), then each `(tabled: 16B, name_len: u32, name: [u8])`, sorted & deduped
+/// - `statics`: count (u32), then each `ItemKey` (16B), ascending & unique
+/// - `tls`: count (u32), then each `ItemKey` (16B), ascending & unique
+/// - `direct_calls`: count (u32), then each `[u8; 32]` (32B), ascending & unique
+/// - `vtables`: count (u32), then each `(symbol: 32B, datum_len: u32, datum: [u8])`, ascending & unique
+/// - `reads`: count (u32), then each `(question_len: u32, question: [u8], answer: 32B)`, ascending & unique
+#[expect(clippy::too_many_arguments, reason = "encodes every canonical section of a BLZLRS01 LIR-only walk stub")]
+pub fn make_lir_stub_entry<'a, 'd>(
+    declared: &mut AVec<'_, Declared<'d>>,
+    statics: &[ItemKey],
+    tls: &[ItemKey],
+    direct_calls: &mut AVec<'_, [u8; 32]>,
+    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    reads: &ReadList<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, CodeRecordError> {
+    declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
+    declared.dedup();
+    direct_calls.sort_unstable();
+    direct_calls.dedup();
+    vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
+    vtables.dedup_by(|a, b| a.symbol == b.symbol);
+
+    let len32 = |n: usize, what: &'static str| {
+        u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }))
+    };
+
+    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+    out.extend_from_slice(LIR_STUB_MAGIC);
+    out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+
+    out.extend_from_slice(&len32(declared.len(), "LIR stub's declared instances")?.to_le_bytes());
+    for d in declared.iter() {
+        out.extend_from_slice(&d.tabled.0.to_le_bytes());
+        out.extend_from_slice(&len32(d.name.len(), "LIR stub's declared instance name")?.to_le_bytes());
+        out.extend_from_slice(d.name);
+    }
+
+    crate::code_records::put_statics(statics, &mut out, alloc)
+        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    crate::code_records::put_statics(tls, &mut out, alloc)
+        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+
+    out.extend_from_slice(&len32(direct_calls.len(), "LIR stub's direct calls")?.to_le_bytes());
+    for sym in direct_calls.iter() {
+        out.extend_from_slice(sym);
+    }
+
+    out.extend_from_slice(&len32(vtables.len(), "LIR stub's vtables")?.to_le_bytes());
+    for v in vtables.iter() {
+        out.extend_from_slice(&v.symbol.0);
+        out.extend_from_slice(&len32(v.datum.len(), "LIR stub's vtable datum")?.to_le_bytes());
+        out.extend_from_slice(v.datum);
+    }
+
+    out.extend_from_slice(&len32(reads.len(), "LIR stub's read list")?.to_le_bytes());
+    for (question, answer) in reads.rows() {
+        out.extend_from_slice(&len32(question.len(), "LIR stub's read-list question")?.to_le_bytes());
+        out.extend_from_slice(question);
+        out.extend_from_slice(&answer.0);
+    }
+    Ok(out)
+}
+
+/// Zero-copy validated view over a `BLZLRS01` LIR-only walk stub.
+#[derive(Clone, Copy)]
+pub struct LirStubView<'b> {
+    declared: &'b [u8],
+    declared_count: u32,
+    statics: &'b [u8],
+    thread_locals: &'b [u8],
+    direct_calls: &'b [u8],
+    direct_calls_count: u32,
+    vtables: &'b [u8],
+    vtables_count: u32,
+    reads: &'b [u8],
+    reads_count: u32,
+}
+
+struct StubCursor<'b> {
+    bytes: &'b [u8],
+    at: usize,
+}
+
+impl<'b> StubCursor<'b> {
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], EntryError> {
+        let end = self.at.checked_add(n).ok_or(EntryError::Truncated { what })?;
+        let out = self.bytes.get(self.at..end).ok_or(EntryError::Truncated { what })?;
+        self.at = end;
+        Ok(out)
+    }
+
+    fn take_array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], EntryError> {
+        let slice = self.take(N, what)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn u32(&mut self, what: &'static str) -> Result<u32, EntryError> {
+        Ok(u32::from_le_bytes(self.take_array::<4>(what)?))
+    }
+
+    fn len(&mut self, what: &'static str) -> Result<usize, EntryError> {
+        usize::try_from(self.u32(what)?).map_err(|_| EntryError::Truncated { what })
+    }
+
+    fn declared(&mut self) -> Result<Declared<'b>, EntryError> {
+        let key = u128::from_le_bytes(self.take_array::<16>("LIR stub declared instance's fn")?);
+        let len = self.len("LIR stub declared instance's name length")?;
+        let name = self.take(len, "LIR stub declared instance's name")?;
+        Ok(Declared { tabled: ItemKey(key), name })
+    }
+
+    fn statics_block(&mut self, what: &'static str) -> Result<&'b [u8], EntryError> {
+        let count = self.len(what)?;
+        let byte_len = count.checked_mul(16).ok_or(EntryError::Truncated { what })?;
+        let keys = self.take(byte_len, what)?;
+        let mut last: Option<u128> = None;
+        for chunk in keys.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            let key = u128::from_le_bytes(arr);
+            if last.is_some_and(|before| before >= key) {
+                return Err(EntryError::StaticsOrder);
+            }
+            last = Some(key);
+        }
+        Ok(keys)
+    }
+
+    fn vtable_raw(&mut self) -> Result<(Symbol, &'b [u8]), EntryError> {
+        let sym = self.take_array::<32>("LIR stub vtable symbol")?;
+        let len = self.len("LIR stub vtable datum length")?;
+        let bytes = self.take(len, "LIR stub vtable datum")?;
+        Ok((Symbol(sym), bytes))
+    }
+
+    fn read_row(&mut self) -> Result<(&'b [u8], ContentId), EntryError> {
+        let len = self.len("LIR stub read-list question length")?;
+        let question = self.take(len, "LIR stub read-list question")?;
+        let answer = self.take_array::<32>("LIR stub read-list answer")?;
+        Ok((question, ContentId(answer)))
+    }
+}
+
+impl<'b> LirStubView<'b> {
+    /// Validates and decodes `bytes` as a `BLZLRS01` LIR-only walk stub in place.
+    pub fn read(bytes: &'b [u8]) -> Result<LirStubView<'b>, EntryError> {
+        let mut c = StubCursor { bytes, at: 0 };
+        if c.take(8, "LIR stub magic")? != LIR_STUB_MAGIC {
+            return Err(EntryError::Magic);
+        }
+        let form = c.u32("LIR stub form")?;
+        if form != ENTRY_FORM {
+            return Err(EntryError::Form { found: form });
+        }
+
+        let declared_count = c.u32("LIR stub declared count")?;
+        let declared_start = c.at;
+        for _ in 0..declared_count {
+            let _ = c.declared()?;
+        }
+        let declared = bytes
+            .get(declared_start..c.at)
+            .ok_or(EntryError::Truncated { what: "LIR stub declared instances" })?;
+
+        let statics = c.statics_block("LIR stub declared statics")?;
+        let thread_locals = c.statics_block("LIR stub declared thread-locals")?;
+
+        let direct_calls_count = c.u32("LIR stub direct calls count")?;
+        let dc_usize = usize::try_from(direct_calls_count).map_err(|_| EntryError::Truncated { what: "LIR stub direct calls" })?;
+        let dc_bytes = dc_usize.checked_mul(32).ok_or(EntryError::Truncated { what: "LIR stub direct calls" })?;
+        let direct_calls = c.take(dc_bytes, "LIR stub direct calls")?;
+        let mut last_call: Option<[u8; 32]> = None;
+        for chunk in direct_calls.chunks_exact(32) {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(chunk);
+            if last_call.is_some_and(|before| before >= sym) {
+                return Err(EntryError::VtablesOrder);
+            }
+            last_call = Some(sym);
+        }
+
+        let vtables_count = c.u32("LIR stub vtables count")?;
+        let vtables_start = c.at;
+        let mut last_vtable: Option<[u8; 32]> = None;
+        for _ in 0..vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw()?;
+            let _ = DatumView::read(datum_bytes).map_err(EntryError::VtableDatum)?;
+            if last_vtable.is_some_and(|before| before >= symbol.0) {
+                return Err(EntryError::VtablesOrder);
+            }
+            last_vtable = Some(symbol.0);
+        }
+        let vtables = bytes
+            .get(vtables_start..c.at)
+            .ok_or(EntryError::Truncated { what: "LIR stub vtables" })?;
+
+        let reads_count = c.u32("LIR stub read-list count")?;
+        let reads_start = c.at;
+        let mut last_q: Option<&[u8]> = None;
+        for _ in 0..reads_count {
+            let (question, _) = c.read_row()?;
+            if last_q.is_some_and(|before| before >= question) {
+                return Err(EntryError::ReadsOrder);
+            }
+            last_q = Some(question);
+        }
+        if c.at != bytes.len() {
+            return Err(EntryError::Trailing);
+        }
+        let reads = bytes
+            .get(reads_start..)
+            .ok_or(EntryError::Truncated { what: "LIR stub read list" })?;
+        Ok(LirStubView {
+            declared,
+            declared_count,
+            statics,
+            thread_locals,
+            direct_calls,
+            direct_calls_count,
+            vtables,
+            vtables_count,
+            reads,
+            reads_count,
+        })
+    }
+
+    pub fn declared_count(&self) -> u32 {
+        self.declared_count
+    }
+
+    pub fn each_declared<E>(
+        &self,
+        mut each: impl FnMut(Declared<'b>) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.declared, at: 0 };
+        for _ in 0..self.declared_count {
+            each(c.declared().map_err(&malformed)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn each_static(&self, mut each: impl FnMut(ItemKey)) {
+        for chunk in self.statics.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            each(ItemKey(u128::from_le_bytes(arr)));
+        }
+    }
+
+    pub fn each_thread_local(&self, mut each: impl FnMut(ItemKey)) {
+        for chunk in self.thread_locals.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            each(ItemKey(u128::from_le_bytes(arr)));
+        }
+    }
+
+    pub fn direct_calls_count(&self) -> u32 {
+        self.direct_calls_count
+    }
+
+    /// Raw packed `[u8; 32]` bytes of sorted, deduplicated direct `Space::Func` callee symbols.
+    pub fn direct_calls_bytes(&self) -> &'b [u8] {
+        self.direct_calls
+    }
+
+    pub fn each_direct_call(&self, mut each: impl FnMut([u8; 32])) {
+        for chunk in self.direct_calls.chunks_exact(32) {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(chunk);
+            each(sym);
+        }
+    }
+
+    pub fn vtables_count(&self) -> u32 {
+        self.vtables_count
+    }
+
+    pub fn each_vtable<E>(
+        &self,
+        mut each: impl FnMut(Symbol, DatumView<'b>) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.vtables, at: 0 };
+        for _ in 0..self.vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw().map_err(&malformed)?;
+            let datum = DatumView::read(datum_bytes).map_err(EntryError::VtableDatum).map_err(&malformed)?;
+            each(symbol, datum)?;
+        }
+        Ok(())
+    }
+
+    /// Iterates every carried `(vtable_symbol, raw_datum_bytes)` slice without re-parsing datums.
+    pub fn each_vtable_bytes<E>(
+        &self,
+        mut each: impl FnMut(Symbol, &'b [u8]) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.vtables, at: 0 };
+        for _ in 0..self.vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw().map_err(&malformed)?;
+            each(symbol, datum_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn reads_count(&self) -> u32 {
+        self.reads_count
+    }
+
+    /// Canonical read-list payload bytes (the `reads_count` rows, in `EntryView`'s exact wire form).
+    pub fn reads_raw_bytes(&self) -> &'b [u8] {
+        self.reads
+    }
+
+    pub fn reads(&self) -> impl Iterator<Item = Result<(&'b [u8], ContentId), EntryError>> + 'b {
+        let mut c = StubCursor { bytes: self.reads, at: 0 };
+        (0..self.reads_count).map(move |_| c.read_row())
+    }
+}
+
+/// Magic + format version for canonical incremental call-graph edge caches (`BLZCEG01`):
+/// maps each visited row's `(Symbol, content_digest)` to its sorted, deduplicated outgoing
+/// edges (callees, statics, vtables, thread-locals) so unchanged functions expand their
+/// reachability frontier in `O(deg)` without decoding stored entries or re-running
+/// [`Make::verify_keyed`].
+pub const CALL_EDGES_MAGIC: &[u8; 8] = b"BLZCEG01";
+
+/// Zero-copy borrowed view over one visited row's canonical sorted outgoing edge list inside a
+/// [`WalkEdgeCache`].
+#[derive(Clone, Copy)]
+pub struct CallEdges<'b> {
+    callees: &'b [(ItemKey, u32, u32)],
+    names: &'b [u8],
+    statics: &'b [ItemKey],
+    vtables: &'b [Symbol],
+    thread_locals: &'b [ItemKey],
+}
+
+impl<'b> CallEdges<'b> {
+    /// Count of declared `RowKind::Instance` callee edges.
+    pub fn callees_len(&self) -> usize {
+        self.callees.len()
+    }
+
+    /// The `idx`-th canonical callee `(tabled_fn, instance_name_bytes)`, in ascending
+    /// `(tabled_fn, instance_name_bytes)` order.
+    pub fn callee(&self, idx: usize) -> Option<(ItemKey, &'b [u8])> {
+        let &(tabled, at, len) = self.callees.get(idx)?;
+        let start = usize::try_from(at).ok()?;
+        let n = usize::try_from(len).ok()?;
+        let end = start.checked_add(n)?;
+        let name = self.names.get(start..end)?;
+        Some((tabled, name))
+    }
+
+    /// Canonical sorted, deduplicated declared `RowKind::Static` items.
+    pub fn statics(&self) -> &'b [ItemKey] {
+        self.statics
+    }
+
+    /// Canonical sorted, deduplicated referenced vtable symbols.
+    pub fn vtables(&self) -> &'b [Symbol] {
+        self.vtables
+    }
+
+    /// Canonical sorted, deduplicated declared `RowKind::ThreadLocal` items.
+    pub fn thread_locals(&self) -> &'b [ItemKey] {
+        self.thread_locals
+    }
+
+    /// Total outgoing edge degree across callees, statics, vtables, and thread-locals.
+    pub fn degree(&self) -> usize {
+        self.callees
+            .len()
+            .saturating_add(self.statics.len())
+            .saturating_add(self.vtables.len())
+            .saturating_add(self.thread_locals.len())
+    }
+
+    /// `true` iff this row has zero outgoing edges.
+    pub fn is_empty(&self) -> bool {
+        self.degree() == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EdgeEntry {
+    symbol: Symbol,
+    content_digest: [u8; 32],
+    callees: (u32, u32),
+    statics: (u32, u32),
+    vtables: (u32, u32),
+    thread_locals: (u32, u32),
+}
+
+/// Compact, deterministic, zero-copy incremental call-graph edge index keyed by
+/// `(Symbol, content_digest)`.
+///
+/// Stores every visited row's canonical sorted outgoing edge list in flat caller-allocated
+/// arenas so [`Walk::begin_from_cached_edges`] expands unchanged rows in `O(deg)` without
+/// decoding bodies or invoking [`Make::verify_keyed`].
+pub struct WalkEdgeCache<'a> {
+    entries: AVec<'a, EdgeEntry>,
+    callee_rows: AVec<'a, (ItemKey, u32, u32)>,
+    name_arena: AVec<'a, u8>,
+    statics: AVec<'a, ItemKey>,
+    vtables: AVec<'a, Symbol>,
+    thread_locals: AVec<'a, ItemKey>,
+    index: Map<([u8; 32], [u8; 32]), u32, FixedState, Alloc<'a>>,
+}
+
+fn slice_range<T>(buf: &[T], range: (u32, u32)) -> Option<&[T]> {
+    let start = usize::try_from(range.0).ok()?;
+    let len = usize::try_from(range.1).ok()?;
+    let end = start.checked_add(len)?;
+    buf.get(start..end)
+}
+
+impl<'a> WalkEdgeCache<'a> {
+    /// Creates an empty edge cache backed by `alloc`.
+    pub fn new_in(alloc: Alloc<'a>) -> WalkEdgeCache<'a> {
+        WalkEdgeCache {
+            entries: Vec::new_in(alloc),
+            callee_rows: Vec::new_in(alloc),
+            name_arena: Vec::new_in(alloc),
+            statics: Vec::new_in(alloc),
+            vtables: Vec::new_in(alloc),
+            thread_locals: Vec::new_in(alloc),
+            index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        }
+    }
+
+    /// Number of cached `(Symbol, content_digest)` rows.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` iff no rows are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up the canonical outgoing [`CallEdges`] for `(symbol, content_digest)` in `O(1)`
+    /// with zero allocation and zero decoding.
+    pub fn get(&self, symbol: Symbol, content_digest: [u8; 32]) -> Option<CallEdges<'_>> {
+        let &entry_idx_u32 = self.index.get(&(symbol.0, content_digest))?;
+        let entry_idx = usize::try_from(entry_idx_u32).ok()?;
+        let entry = self.entries.get(entry_idx)?;
+        let callees = slice_range(self.callee_rows.as_slice(), entry.callees)?;
+        let statics = slice_range(self.statics.as_slice(), entry.statics)?;
+        let vtables = slice_range(self.vtables.as_slice(), entry.vtables)?;
+        let thread_locals = slice_range(self.thread_locals.as_slice(), entry.thread_locals)?;
+        Some(CallEdges {
+            callees,
+            names: self.name_arena.as_slice(),
+            statics,
+            vtables,
+            thread_locals,
+        })
+    }
+
+    /// Records the canonical sorted, deduplicated outgoing edge list for `(symbol, content_digest)`.
+    /// Returns `Ok(false)` if `(symbol, content_digest)` is already indexed (content-addressed
+    /// immutability, Rule 21), or `Ok(true)` when newly inserted.
+    #[expect(clippy::too_many_arguments, reason = "inserts one canonical (symbol, content_digest) edge row across all four edge categories")]
+    pub fn insert(
+        &mut self,
+        symbol: Symbol,
+        content_digest: [u8; 32],
+        callees: &[(ItemKey, &[u8])],
+        statics: &[ItemKey],
+        vtables: &[Symbol],
+        thread_locals: &[ItemKey],
+        scratch: Alloc<'_>,
+    ) -> Result<bool, EntryError> {
+        let key = (symbol.0, content_digest);
+        if self.index.contains_key(&key) {
+            return Ok(false);
+        }
+
+        let mut sorted_callees: AVec<'_, (ItemKey, &[u8])> = Vec::with_capacity_in(callees.len(), scratch);
+        sorted_callees.extend_from_slice(callees);
+        sorted_callees.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        sorted_callees.dedup();
+
+        let mut sorted_statics: AVec<'_, ItemKey> = Vec::with_capacity_in(statics.len(), scratch);
+        sorted_statics.extend_from_slice(statics);
+        sorted_statics.sort_unstable();
+        sorted_statics.dedup();
+
+        let mut sorted_vtables: AVec<'_, Symbol> = Vec::with_capacity_in(vtables.len(), scratch);
+        sorted_vtables.extend_from_slice(vtables);
+        sorted_vtables.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        sorted_vtables.dedup();
+
+        let mut sorted_tls: AVec<'_, ItemKey> = Vec::with_capacity_in(thread_locals.len(), scratch);
+        sorted_tls.extend_from_slice(thread_locals);
+        sorted_tls.sort_unstable();
+        sorted_tls.dedup();
+
+        let callee_start = u32::try_from(self.callee_rows.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache callee rows" })?;
+        let callee_len = u32::try_from(sorted_callees.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache callee count" })?;
+        let static_start = u32::try_from(self.statics.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache statics" })?;
+        let static_len = u32::try_from(sorted_statics.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache statics count" })?;
+        let vtable_start = u32::try_from(self.vtables.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache vtables" })?;
+        let vtable_len = u32::try_from(sorted_vtables.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache vtables count" })?;
+        let tls_start = u32::try_from(self.thread_locals.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache thread-locals" })?;
+        let tls_len = u32::try_from(sorted_tls.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache thread-locals count" })?;
+        let entry_idx = u32::try_from(self.entries.len())
+            .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache entry count" })?;
+
+        let mut total_name_bytes = self.name_arena.len();
+        for &(_, name) in sorted_callees.iter() {
+            let Some(next) = total_name_bytes.checked_add(name.len()) else {
+                return Err(EntryError::Truncated { what: "WalkEdgeCache name arena" });
+            };
+            if u32::try_from(next).is_err() || u32::try_from(name.len()).is_err() {
+                return Err(EntryError::Truncated { what: "WalkEdgeCache name arena" });
+            }
+            total_name_bytes = next;
+        }
+
+        for &(tabled, name) in sorted_callees.iter() {
+            let at = u32::try_from(self.name_arena.len())
+                .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache name offset" })?;
+            let len = u32::try_from(name.len())
+                .map_err(|_| EntryError::Truncated { what: "WalkEdgeCache name length" })?;
+            self.name_arena.extend_from_slice(name);
+            self.callee_rows.push((tabled, at, len));
+        }
+        self.statics.extend_from_slice(sorted_statics.as_slice());
+        self.vtables.extend_from_slice(sorted_vtables.as_slice());
+        self.thread_locals.extend_from_slice(sorted_tls.as_slice());
+        self.entries.push(EdgeEntry {
+            symbol,
+            content_digest,
+            callees: (callee_start, callee_len),
+            statics: (static_start, static_len),
+            vtables: (vtable_start, vtable_len),
+            thread_locals: (tls_start, tls_len),
+        });
+        self.index.insert(key, entry_idx);
+        Ok(true)
+    }
+
+    /// Encodes the entire edge cache into a deterministic `BLZCEG01` byte image (entries sorted
+    /// ascending by `(symbol, content_digest)`, Rule 25).
+    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, EntryError> {
+        let mut order: AVec<'b, usize> = Vec::with_capacity_in(self.entries.len(), alloc);
+        for i in 0..self.entries.len() {
+            order.push(i);
+        }
+        order.sort_unstable_by(|&a, &b| {
+            let ea = self.entries.get(a);
+            let eb = self.entries.get(b);
+            match (ea, eb) {
+                (Some(la), Some(lb)) => la
+                    .symbol
+                    .0
+                    .cmp(&lb.symbol.0)
+                    .then_with(|| la.content_digest.cmp(&lb.content_digest)),
+                _ => a.cmp(&b),
+            }
+        });
+
+        let mut out: AVec<'b, u8> = Vec::new_in(alloc);
+        out.extend_from_slice(CALL_EDGES_MAGIC);
+        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+        let entry_count = u32::try_from(order.len())
+            .map_err(|_| EntryError::Truncated { what: "BLZCEG01 entry count" })?;
+        out.extend_from_slice(&entry_count.to_le_bytes());
+
+        for &idx in order.iter() {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            out.extend_from_slice(&entry.symbol.0);
+            out.extend_from_slice(&entry.content_digest);
+
+            let callees = slice_range(self.callee_rows.as_slice(), entry.callees)
+                .ok_or(EntryError::Truncated { what: "BLZCEG01 callees" })?;
+            let callee_count = u32::try_from(callees.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee count" })?;
+            out.extend_from_slice(&callee_count.to_le_bytes());
+            for &(tabled, at, len) in callees {
+                let start = usize::try_from(at)
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name offset" })?;
+                let n = usize::try_from(len)
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name length" })?;
+                let end = start
+                    .checked_add(n)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name end" })?;
+                let name = self
+                    .name_arena
+                    .get(start..end)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name" })?;
+                out.extend_from_slice(&tabled.0.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(name);
+            }
+
+            let statics = slice_range(self.statics.as_slice(), entry.statics)
+                .ok_or(EntryError::Truncated { what: "BLZCEG01 statics" })?;
+            let statics_count = u32::try_from(statics.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 statics count" })?;
+            out.extend_from_slice(&statics_count.to_le_bytes());
+            for &item in statics {
+                out.extend_from_slice(&item.0.to_le_bytes());
+            }
+
+            let vtables = slice_range(self.vtables.as_slice(), entry.vtables)
+                .ok_or(EntryError::Truncated { what: "BLZCEG01 vtables" })?;
+            let vtables_count = u32::try_from(vtables.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 vtables count" })?;
+            out.extend_from_slice(&vtables_count.to_le_bytes());
+            for &vsym in vtables {
+                out.extend_from_slice(&vsym.0);
+            }
+
+            let tls = slice_range(self.thread_locals.as_slice(), entry.thread_locals)
+                .ok_or(EntryError::Truncated { what: "BLZCEG01 thread-locals" })?;
+            let tls_count = u32::try_from(tls.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 thread-locals count" })?;
+            out.extend_from_slice(&tls_count.to_le_bytes());
+            for &item in tls {
+                out.extend_from_slice(&item.0.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Validates and decodes a canonical `BLZCEG01` byte image into a [`WalkEdgeCache`],
+    /// rejecting any magic/form mismatch, truncation, out-of-order entries, or trailing bytes
+    /// (Rule 3).
+    pub fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<WalkEdgeCache<'a>, EntryError> {
+        let mut c = StubCursor { bytes, at: 0 };
+        if c.take(8, "BLZCEG01 magic")? != CALL_EDGES_MAGIC {
+            return Err(EntryError::Magic);
+        }
+        let form = c.u32("BLZCEG01 form")?;
+        if form != ENTRY_FORM {
+            return Err(EntryError::Form { found: form });
+        }
+        let entry_count = c.len("BLZCEG01 entry count")?;
+        let mut cache = WalkEdgeCache::new_in(alloc);
+        let mut last_key: Option<([u8; 32], [u8; 32])> = None;
+
+        for _ in 0..entry_count {
+            let sym = Symbol(c.take_array::<32>("BLZCEG01 symbol")?);
+            let digest = c.take_array::<32>("BLZCEG01 content digest")?;
+            let key = (sym.0, digest);
+            if last_key.is_some_and(|before| before >= key) {
+                return Err(EntryError::VtablesOrder);
+            }
+            last_key = Some(key);
+
+            let callee_count = c.len("BLZCEG01 callee count")?;
+            let callee_start = u32::try_from(cache.callee_rows.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee start" })?;
+            let callee_len = u32::try_from(callee_count)
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee count" })?;
+            let mut last_callee: Option<(ItemKey, &[u8])> = None;
+            for _ in 0..callee_count {
+                let d = c.declared()?;
+                if last_callee.is_some_and(|before| before >= (d.tabled, d.name)) {
+                    return Err(EntryError::VtablesOrder);
+                }
+                last_callee = Some((d.tabled, d.name));
+                let at = u32::try_from(cache.name_arena.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name offset" })?;
+                let len = u32::try_from(d.name.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name length" })?;
+                cache.name_arena.extend_from_slice(d.name);
+                cache.callee_rows.push((d.tabled, at, len));
+            }
+
+            let statics_raw = c.statics_block("BLZCEG01 statics")?;
+            let static_start = u32::try_from(cache.statics.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 statics start" })?;
+            let static_count = statics_raw.len() / 16;
+            let static_len = u32::try_from(static_count)
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 statics count" })?;
+            for chunk in statics_raw.chunks_exact(16) {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(chunk);
+                cache.statics.push(ItemKey(u128::from_le_bytes(arr)));
+            }
+
+            let vtable_count = c.len("BLZCEG01 vtables count")?;
+            let vtable_bytes = vtable_count
+                .checked_mul(32)
+                .ok_or(EntryError::Truncated { what: "BLZCEG01 vtables" })?;
+            let vtables_raw = c.take(vtable_bytes, "BLZCEG01 vtables")?;
+            let vtable_start = u32::try_from(cache.vtables.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 vtables start" })?;
+            let vtable_len = u32::try_from(vtable_count)
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 vtables count" })?;
+            let mut last_vt: Option<[u8; 32]> = None;
+            for chunk in vtables_raw.chunks_exact(32) {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(chunk);
+                if last_vt.is_some_and(|before| before >= arr) {
+                    return Err(EntryError::VtablesOrder);
+                }
+                last_vt = Some(arr);
+                cache.vtables.push(Symbol(arr));
+            }
+
+            let tls_raw = c.statics_block("BLZCEG01 thread-locals")?;
+            let tls_start = u32::try_from(cache.thread_locals.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 thread-locals start" })?;
+            let tls_count = tls_raw.len() / 16;
+            let tls_len = u32::try_from(tls_count)
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 thread-locals count" })?;
+            for chunk in tls_raw.chunks_exact(16) {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(chunk);
+                cache.thread_locals.push(ItemKey(u128::from_le_bytes(arr)));
+            }
+
+            let entry_idx = u32::try_from(cache.entries.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 entry index" })?;
+            cache.entries.push(EdgeEntry {
+                symbol: sym,
+                content_digest: digest,
+                callees: (callee_start, callee_len),
+                statics: (static_start, static_len),
+                vtables: (vtable_start, vtable_len),
+                thread_locals: (tls_start, tls_len),
+            });
+            cache.index.insert(key, entry_idx);
+        }
+
+        if c.at != bytes.len() {
+            return Err(EntryError::Trailing);
+        }
+        Ok(cache)
+    }
+}
 
 /// Version 3 (F20): an entry found under its key is taken only when its read list holds today,
 /// and a key names its entry through a pointer to the entry's content key. Every key of version
@@ -396,6 +1165,19 @@ impl Form for EntryForm {
             view.each_static(|item| out.push_static(item));
             return Ok(());
         }
+        if entry.starts_with(LIR_STUB_MAGIC) {
+            let view = LirStubView::read(entry)?;
+            view.each_declared(
+                |d| {
+                    out.push(d.tabled, d.name);
+                    Ok(())
+                },
+                |e| e,
+            )?;
+            view.each_static(|item| out.push_static(item));
+            view.each_thread_local(|item| out.push_thread_local(item));
+            return Ok(());
+        }
         let view = EntryView::read(entry)?;
         view.each_declared(
             |d| {
@@ -409,11 +1191,14 @@ impl Form for EntryForm {
         Ok(())
     }
 
-    /// A code entry's read-list rows (code_records.rs `EntryView::reads_count`); a static's
-    /// entry carries none (the module doc's OPEN).
+    /// A code entry's (or `BLZLRS01` LIR-only stub's) read-list rows; a static's entry carries
+    /// none (the module doc's OPEN).
     fn reads(&self, entry: &[u8]) -> Result<u32, EntryError> {
         if entry.starts_with(&STATIC_ENTRY_MAGIC[..]) {
             return Ok(0);
+        }
+        if entry.starts_with(LIR_STUB_MAGIC) {
+            return Ok(LirStubView::read(entry)?.reads_count());
         }
         Ok(EntryView::read(entry)?.reads_count())
     }
@@ -774,35 +1559,43 @@ impl fmt::Display for Counts {
     }
 }
 
+blaze_own::soa! {
+    /// One row of [`Walk`]'s per-instance table (8 columns packed into one allocation).
+    #[derive(Clone, Copy)]
+    struct WalkRow, WalkRows, WalkRowRef {
+        symbol: Symbol => symbols / symbols_mut,
+        /// A fn instance's tabled fn; a static's own item.
+        tabled: ItemKey => tabled / tabled_mut,
+        kind: RowKind => kinds / kinds_mut,
+        /// Each name's (start, length) in `arena`.
+        name: (u32, u32) => names / names_mut,
+        /// Each row's state, its key in it once stepped with one ([`Stepped`]): the one home of a
+        /// row's key.
+        how: How => how / how_mut,
+        /// Each row's (start, length) in `edges`: the rows its entry declares, set when the row
+        /// stops being [`How::Waiting`] (empty until then).
+        declares: (u32, u32) => declares / declares_mut,
+        /// Each row's declarer: the row whose step first reached it ([`NO_ROW`] for a root). The
+        /// rows by their declarers are a tree: the chain an error names, and the recursion depth.
+        declarer: u32 => declarer / declarer_mut,
+        /// Each fn instance row's recursion depth: 1 + the depth of the nearest row on its declarer
+        /// chain that instantiates the same item (0 when none does); 0 for a static's row.
+        depth: u32 => depth / depth_mut,
+    }
+}
+
 /// The record walk's table (the module doc, "The table"): columns, row `n` the `n`th instance
 /// reached.
 pub struct Walk<'a> {
     alloc: Alloc<'a>,
-    symbols: AVec<'a, Symbol>,
-    /// A fn instance's tabled fn; a static's own item.
-    tabled: AVec<'a, ItemKey>,
-    kinds: AVec<'a, RowKind>,
-    /// Each name's (start, length) in `arena`.
-    names: AVec<'a, (u32, u32)>,
-    /// Each row's state, its key in it once stepped with one ([`Stepped`]): the one home of a
-    /// row's key.
-    how: AVec<'a, How>,
+    rows: WalkRows<Alloc<'a>>,
     arena: AVec<'a, u8>,
-    /// Each row's (start, length) in `edges`: the rows its entry declares, set when the row
-    /// stops being [`How::Waiting`] (empty until then).
-    declares: AVec<'a, (u32, u32)>,
     /// The declared rows of every row done, in each entry's order.
     edges: AVec<'a, u32>,
-    /// Open addressing over `symbols` by a symbol's first eight bytes (a symbol is a content
+    /// Open addressing over `rows.symbols()` by a symbol's first eight bytes (a symbol is a content
     /// digest: its bytes are the hash, so the table has no seed); 0 is empty, else the row + 1.
     /// A power of two long, at most half full.
     slots: AVec<'a, u32>,
-    /// Each row's declarer: the row whose step first reached it ([`NO_ROW`] for a root). The
-    /// rows by their declarers are a tree: the chain an error names, and the recursion depth.
-    declarer: AVec<'a, u32>,
-    /// Each fn instance row's recursion depth: 1 + the depth of the nearest row on its declarer
-    /// chain that instantiates the same item (0 when none does); 0 for a static's row.
-    depth: AVec<'a, u32>,
     /// The deepest an item may instantiate itself down one declarer chain: rustc's
     /// `recursion_limit` ([`DEFAULT_RECURSION_LIMIT`] until [`Walk::set_recursion_limit`]).
     recursion_limit: u32,
@@ -811,6 +1604,9 @@ pub struct Walk<'a> {
     /// [`Counts::verified`] and [`Counts::stale_reads`].
     verified: usize,
     stale_reads: usize,
+    /// Rows expanded in `O(deg)` directly from [`WalkEdgeCache`] via
+    /// [`Walk::begin_from_cached_edges`] without decoding stored entries or verifying read lists.
+    edge_cache_hits: usize,
     /// [`Counts::first_moved`].
     first_moved: Option<(ItemKey, Verdict)>,
 }
@@ -869,23 +1665,23 @@ impl<'a> Walk<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Walk<'a> {
         Walk {
             alloc,
-            symbols: Vec::new_in(alloc),
-            tabled: Vec::new_in(alloc),
-            kinds: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            how: Vec::new_in(alloc),
+            rows: WalkRows::new_in(alloc),
             arena: Vec::new_in(alloc),
-            declares: Vec::new_in(alloc),
             edges: Vec::new_in(alloc),
             slots: Vec::new_in(alloc),
-            declarer: Vec::new_in(alloc),
-            depth: Vec::new_in(alloc),
             recursion_limit: DEFAULT_RECURSION_LIMIT,
             most_name_items: 0,
             verified: 0,
             stale_reads: 0,
+            edge_cache_hits: 0,
             first_moved: None,
         }
+    }
+
+    /// Number of rows expanded straight from [`WalkEdgeCache`] via
+    /// [`Walk::begin_from_cached_edges`] with zero entry decoding and zero `verify_keyed` calls.
+    pub fn edge_cache_hits(&self) -> usize {
+        self.edge_cache_hits
     }
 
     /// The crate's `#![recursion_limit]` (rustc's limit on how deep one item instantiates
@@ -896,16 +1692,16 @@ impl<'a> Walk<'a> {
 
     /// Row `row`'s declarer: the row whose step first reached it; `None` for a root.
     pub fn declarer(&self, row: usize) -> Option<usize> {
-        match self.declarer[row] {
+        match self.rows.declarer()[row] {
             NO_ROW => None,
-            d => Some(d as usize),
+            d => usize::try_from(d).ok(),
         }
     }
 
     /// The rows row `row`'s entry declares, in the entry's order; empty while it is
     /// [`How::Waiting`].
     pub fn declared(&self, row: usize) -> &[u32] {
-        let (at, len) = self.declares[row];
+        let (at, len) = self.rows.declares()[row];
         &self.edges[at as usize..(at + len) as usize]
     }
 
@@ -928,7 +1724,7 @@ impl<'a> Walk<'a> {
     /// extra callee discovered during export LTO) so [`local_enclosers_of`] can still trace the
     /// declarer chain for body-local functions.
     pub fn root_from<E>(&mut self, declarer: usize, entry: (ItemKey, &[u8]), most: usize) -> Result<usize, WalkError<E>> {
-        let by = (declarer < self.symbols.len()).then(|| u32::try_from(declarer).ok()).flatten().unwrap_or(NO_ROW);
+        let by = (declarer < self.rows.len()).then(|| u32::try_from(declarer).ok()).flatten().unwrap_or(NO_ROW);
         self.reach(entry.0, entry.1, RowKind::Instance, most, by)
     }
 
@@ -946,45 +1742,45 @@ impl<'a> Walk<'a> {
 
     /// Whether row `row` is a fn instance or a static.
     pub fn kind(&self, row: usize) -> RowKind {
-        self.kinds[row]
+        self.rows.kinds()[row]
     }
 
     /// Instances reached.
     pub fn len(&self) -> usize {
-        self.symbols.len()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.symbols.is_empty()
+        self.rows.is_empty()
     }
 
     pub fn symbol(&self, row: usize) -> Symbol {
-        self.symbols[row]
+        self.rows.symbols()[row]
     }
 
     /// Row `row`'s key; `None` for an instance made without one, or not stepped yet.
     pub fn key(&self, row: usize) -> Option<CodeKey> {
-        match self.how[row] {
+        match self.rows.how()[row] {
             How::Done(stepped) => stepped.key(),
             How::Waiting | How::Making => None,
         }
     }
 
     pub fn tabled(&self, row: usize) -> ItemKey {
-        self.tabled[row]
+        self.rows.tabled()[row]
     }
 
     pub fn name(&self, row: usize) -> &[u8] {
-        let (at, len) = self.names[row];
+        let (at, len) = self.rows.names()[row];
         &self.arena[at as usize..(at + len) as usize]
     }
 
     pub fn how(&self, row: usize) -> How {
-        self.how[row]
+        self.rows.how()[row]
     }
 
     pub fn counts(&self) -> Counts {
-        let longest_name = self.names.iter().map(|&(_, len)| len as usize).max().unwrap_or(0);
+        let longest_name = self.rows.names().iter().map(|&(_, len)| usize::try_from(len).unwrap_or(usize::MAX)).max().unwrap_or(0);
         let mut c = Counts {
             reached: self.len(),
             longest_name,
@@ -995,7 +1791,7 @@ impl<'a> Walk<'a> {
             first_moved: self.first_moved,
             ..Counts::default()
         };
-        for how in self.how.iter() {
+        for how in self.rows.how().iter() {
             match how {
                 How::Waiting | How::Making => {}
                 How::Done(Stepped::Found(_)) => c.found += 1,
@@ -1016,11 +1812,12 @@ impl<'a> Walk<'a> {
     /// The row of `symbol`, or the empty slot it would take.
     fn find(&self, symbol: &Symbol) -> Result<usize, usize> {
         let mask = self.slots.len() - 1;
+        let symbols = self.rows.symbols();
         let mut at = Walk::slot_of(symbol, mask);
         loop {
             match self.slots[at] {
                 0 => return Err(at),
-                n if self.symbols[n as usize - 1] == *symbol => return Ok(n as usize - 1),
+                n if symbols[n as usize - 1] == *symbol => return Ok(n as usize - 1),
                 _ => at = (at + 1) & mask,
             }
         }
@@ -1032,10 +1829,12 @@ impl<'a> Walk<'a> {
         let mut slots: AVec<'a, u32> = Vec::with_capacity_in(len, self.alloc);
         slots.resize(len, 0);
         self.slots = slots;
-        for row in 0..self.symbols.len() {
-            let symbol = self.symbols[row];
-            if let Err(at) = self.find(&symbol) {
-                self.slots[at] = row as u32 + 1;
+        for row in 0..self.rows.len() {
+            if let Some(&symbol) = self.rows.symbols().get(row)
+                && let Err(at) = self.find(&symbol)
+                && let Some(slot) = self.slots.get_mut(at)
+            {
+                *slot = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
             }
         }
     }
@@ -1053,12 +1852,17 @@ impl<'a> Walk<'a> {
     /// the chain (a declarer is always an older row, so it ends).
     fn depth_of(&self, item: ItemKey, declarer: u32) -> u32 {
         let mut at = declarer;
+        let kinds = self.rows.kinds();
+        let depths = self.rows.depth();
+        let declarers = self.rows.declarer();
         while at != NO_ROW {
-            let row = at as usize;
-            if self.kinds[row] == RowKind::Instance && Walk::item_of(self.name(row)) == Some(item) {
-                return self.depth[row] + 1;
+            let Ok(row) = usize::try_from(at) else {
+                break;
+            };
+            if kinds.get(row).copied() == Some(RowKind::Instance) && Walk::item_of(self.name(row)) == Some(item) {
+                return depths.get(row).copied().unwrap_or(0).saturating_add(1);
             }
-            at = self.declarer[row];
+            at = declarers.get(row).copied().unwrap_or(NO_ROW);
         }
         0
     }
@@ -1066,7 +1870,9 @@ impl<'a> Walk<'a> {
     /// The instance `name` tabled as `tabled` (or the static `tabled`, named by [`static_name`]),
     /// reached from row `declarer` ([`NO_ROW`] for a root): a new row, or the one it has.
     fn reach<E>(&mut self, tabled: ItemKey, name: &[u8], kind: RowKind, most: usize, declarer: u32) -> Result<usize, WalkError<E>> {
-        let declarer_fn = (declarer != NO_ROW).then(|| self.tabled[declarer as usize]);
+        let declarer_fn = (declarer != NO_ROW)
+            .then(|| usize::try_from(declarer).ok().and_then(|d| self.rows.tabled().get(d).copied()))
+            .flatten();
         if name.len() > WALK_MOST_NAME {
             let mut heads = [None; 3];
             let mut n = 0;
@@ -1080,7 +1886,7 @@ impl<'a> Walk<'a> {
             });
             return Err(WalkError::NameTooLarge { tabled, declarer: declarer_fn, bytes: name.len(), most: WALK_MOST_NAME, heads });
         }
-        if (self.symbols.len() + 1) * 2 > self.slots.len() {
+        if (self.rows.len() + 1) * 2 > self.slots.len() {
             self.grow();
         }
         let symbol = match kind {
@@ -1089,9 +1895,9 @@ impl<'a> Walk<'a> {
             RowKind::ThreadLocal => tls_symbol(tabled),
         };
         match self.find(&symbol) {
-            Ok(row) if self.tabled[row] == tabled => Ok(row),
-            Ok(row) => Err(WalkError::TwoTabled { symbol, first: self.tabled[row], second: tabled }),
-            Err(_) if self.symbols.len() >= most => Err(WalkError::Cap { most }),
+            Ok(row) if self.rows.tabled().get(row).copied() == Some(tabled) => Ok(row),
+            Ok(row) => Err(WalkError::TwoTabled { symbol, first: self.rows.tabled()[row], second: tabled }),
+            Err(_) if self.rows.len() >= most => Err(WalkError::Cap { most }),
             Err(_) if self.arena.len() + name.len() > u32::MAX as usize => Err(WalkError::ArenaFull { tabled, bytes: self.arena.len(), adding: name.len() }),
             Err(at) => {
                 let depth = match (kind, Walk::item_of(name)) {
@@ -1104,17 +1910,23 @@ impl<'a> Walk<'a> {
                     }
                     _ => 0,
                 };
-                let row = self.symbols.len();
-                self.declarer.push(declarer);
-                self.depth.push(depth);
-                self.slots[at] = row as u32 + 1;
-                self.symbols.push(symbol);
-                self.tabled.push(tabled);
-                self.kinds.push(kind);
-                self.names.push((self.arena.len() as u32, name.len() as u32));
+                let row = self.rows.len();
+                let name_at = u32::try_from(self.arena.len()).unwrap_or(u32::MAX);
+                let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+                if let Some(slot) = self.slots.get_mut(at) {
+                    *slot = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
+                }
+                self.rows.push(WalkRow {
+                    symbol,
+                    tabled,
+                    kind,
+                    name: (name_at, name_len),
+                    how: How::Waiting,
+                    declares: (0, 0),
+                    declarer,
+                    depth,
+                });
                 self.arena.extend_from_slice(name);
-                self.how.push(How::Waiting);
-                self.declares.push((0, 0));
                 Ok(row)
             }
         }
@@ -1143,7 +1955,7 @@ impl<'a> Walk<'a> {
         let mut scratch = Scratch::new_in(self.alloc);
         let grant = Fixture(());
         while at < self.len() {
-            if self.how[at] == How::Waiting {
+            if self.rows.how().get(at).copied() == Some(How::Waiting) {
                 self.one(at, ids, store, builder, producer, make, &grant, form, most, &mut scratch)?;
             }
             at += 1;
@@ -1187,7 +1999,9 @@ impl<'a> Walk<'a> {
         };
         let Scratch { name, made, declared, .. } = scratch;
         if let Err(why) = pending.order.make(make, grant, name.as_slice(), made) {
-            self.how[pending.row()] = How::Waiting;
+            if let Some(slot) = self.rows.how_mut().get_mut(pending.row()) {
+                *slot = How::Waiting;
+            }
             return Err(why);
         }
         let stepped = self.end(pending, made.as_slice(), ids, store, form, most, declared)?;
@@ -1222,6 +2036,167 @@ impl<'a> Walk<'a> {
         })
     }
 
+    /// Steps a `How::Waiting` row whose content key `key` was already verified for today's run
+    /// (e.g. a placed `TodayGroup` or boot-image overlay row, Rule 74 `verify-once`): reads ONLY
+    /// the entry's declared edges from `Walk::found(store, key)` and expands them into `self` with
+    /// **zero** key recomputation and **zero** `Make::verify` calls.
+    pub fn step_placed<E>(
+        &mut self,
+        row: usize,
+        key: CodeKey,
+        store: &dyn CodeStore,
+        form: &dyn Form,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Stepped, WalkError<E>> {
+        match self.rows.how().get(row).copied() {
+            Some(How::Done(stepped)) => return Ok(stepped),
+            Some(How::Making) => {
+                let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+                return Err(WalkError::Making { tabled });
+            }
+            Some(How::Waiting) | None => {}
+        }
+        let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+        let (under, bytes) = Walk::found(store, key)
+            .map_err(WalkError::Store)?
+            .ok_or(WalkError::Store(StoreError::Failed {
+                key,
+                what: "a placed row's verified content key has no entry in the store",
+            }))?;
+        scratch.declared.clear();
+        form.declared(bytes, &mut scratch.declared)
+            .map_err(|why| WalkError::Entry { tabled, found: true, why })?;
+        let stepped = Stepped::Found(under);
+        self.reach_declared(row, stepped, most, &scratch.declared)?;
+        Ok(stepped)
+    }
+
+    /// Incremental [`Walk::begin`] accelerated by a [`WalkEdgeCache`]: when row `row` is keyed,
+    /// its store pointer resolves to a content digest `under`, and `edge_cache` holds
+    /// `(symbol, under.0.0)`, expands row `row`'s reachability frontier in `O(deg)` directly from
+    /// cached canonical [`CallEdges`] with **zero** `CodeStore::get`, **zero** entry decoding
+    /// (`Form::reads` / `Form::declared`), and **zero** [`Make::verify_keyed`] calls.
+    ///
+    /// On any edge-cache miss or unkeyed row, runs the exact same lookup/verify/make path as
+    /// [`Walk::begin`] without recomputing the row's key.
+    #[expect(clippy::too_many_arguments, reason = "extends Walk::begin with the caller's WalkEdgeCache without breaking Walk::begin callers")]
+    pub fn begin_from_cached_edges<'w, M: Make>(
+        &'w mut self,
+        row: usize,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        builder: &Builder,
+        producer: &ProducerId<CodeBuilder>,
+        verify: &mut M,
+        form: &dyn Form,
+        edge_cache: &WalkEdgeCache<'_>,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Begun<'w>, WalkError<M::Error>> {
+        Ok(match self.start_from_cached_edges(row, ids, store, builder, producer, verify, form, edge_cache, most, scratch)? {
+            Began::Stepped(stepped) => Begun::Stepped(One { stepped, declared: self.declared(row) }),
+            Began::Make(pending) => Begun::Make(pending),
+        })
+    }
+
+    /// [`Walk::begin_from_cached_edges`]'s work, returning [`Began`] with no borrow of `self`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors Walk::start with an added WalkEdgeCache parameter")]
+    fn start_from_cached_edges<M: Make>(
+        &mut self,
+        row: usize,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        builder: &Builder,
+        producer: &ProducerId<CodeBuilder>,
+        verify: &mut M,
+        form: &dyn Form,
+        edge_cache: &WalkEdgeCache<'_>,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Began, WalkError<M::Error>> {
+        match self.rows.how().get(row).copied() {
+            Some(How::Done(stepped)) => return Ok(Began::Stepped(stepped)),
+            Some(How::Making) => {
+                let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+                return Err(WalkError::Making { tabled });
+            }
+            Some(How::Waiting) | None => {}
+        }
+        let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+        let symbol = self.rows.symbols().get(row).copied().unwrap_or(Symbol([0u8; 32]));
+        let keyed = self.key_row(row, ids, builder, producer, scratch)?;
+        if let Ok(key) = keyed
+            && let Some(under) = store.pointed(key).map_err(WalkError::Store)?
+            && let Some(edges) = edge_cache.get(symbol, under.0.0)
+        {
+            let stepped = Stepped::Found(under);
+            self.reach_cached_edges(row, stepped, most, edges)?;
+            self.edge_cache_hits = self.edge_cache_hits.saturating_add(1);
+            return Ok(Began::Stepped(stepped));
+        }
+        self.start_after_keyed(row, tabled, keyed, ids, store, verify, form, most, scratch)
+    }
+
+    /// Records the canonical sorted outgoing edges of completed, keyed row `row` (plus any
+    /// vtable symbols referenced by its entry) into `cache` under `(symbol, content_digest)`.
+    ///
+    /// Returns `Ok(false)` if `row` is not yet done, is unkeyed, or is already indexed in `cache`.
+    pub fn record_edges(
+        &self,
+        row: usize,
+        vtables: &[Symbol],
+        cache: &mut WalkEdgeCache<'_>,
+        scratch: Alloc<'_>,
+    ) -> Result<bool, EntryError> {
+        let Some(content_key) = self.key(row) else {
+            return Ok(false);
+        };
+        let Some(&symbol) = self.rows.symbols().get(row) else {
+            return Ok(false);
+        };
+        let declared_rows = self.declared(row);
+        let kinds = self.rows.kinds();
+        let tabled_col = self.rows.tabled();
+        let names = self.rows.names();
+        let mut callees: AVec<'_, (ItemKey, &[u8])> = Vec::with_capacity_in(declared_rows.len(), scratch);
+        let mut statics: AVec<'_, ItemKey> = Vec::new_in(scratch);
+        let mut thread_locals: AVec<'_, ItemKey> = Vec::new_in(scratch);
+        for &child_u32 in declared_rows {
+            let Ok(child) = usize::try_from(child_u32) else {
+                continue;
+            };
+            let Some(&kind) = kinds.get(child) else {
+                continue;
+            };
+            let Some(&child_tabled) = tabled_col.get(child) else {
+                continue;
+            };
+            match kind {
+                RowKind::Instance => {
+                    if let Some(&(at, len)) = names.get(child)
+                        && let (Ok(start), Ok(n)) = (usize::try_from(at), usize::try_from(len))
+                        && let Some(end) = start.checked_add(n)
+                        && let Some(name_slice) = self.arena.get(start..end)
+                    {
+                        callees.push((child_tabled, name_slice));
+                    }
+                }
+                RowKind::Static => statics.push(child_tabled),
+                RowKind::ThreadLocal => thread_locals.push(child_tabled),
+            }
+        }
+        cache.insert(
+            symbol,
+            content_key.0.0,
+            callees.as_slice(),
+            statics.as_slice(),
+            vtables,
+            thread_locals.as_slice(),
+            scratch,
+        )
+    }
+
     /// The last part of [`Walk::one`], on the walk's thread: `made` is the entry made for
     /// `pending`'s row ([`Order::make`]); it is put under the row's key when it has one, and
     /// the rows it declares are reached, in its order, with nothing done for them. On an error
@@ -1246,7 +2221,9 @@ impl<'a> Walk<'a> {
     /// row is [`How::Waiting`] again, as after a refused `one`.
     pub fn abandon<E>(&mut self, pending: Pending) -> Result<(), WalkError<E>> {
         let row = self.begun(&pending)?;
-        self.how[row] = How::Waiting;
+        if let Some(slot) = self.rows.how_mut().get_mut(row) {
+            *slot = How::Waiting;
+        }
         Ok(())
     }
 
@@ -1266,36 +2243,34 @@ impl<'a> Walk<'a> {
     fn begun<E>(&self, pending: &Pending) -> Result<usize, WalkError<E>> {
         let row = pending.row();
         let tabled = pending.order.tabled;
-        match (self.how.get(row), self.tabled.get(row)) {
+        match (self.rows.how().get(row), self.rows.tabled().get(row)) {
             (Some(How::Making), Some(&at)) if at == tabled => Ok(row),
             _ => Err(WalkError::NotBegun { tabled }),
         }
     }
 
-    /// [`Walk::begin`]'s work, its answer holding no borrow of the walk (so `one` may go on
-    /// to the make after it).
-    #[allow(clippy::too_many_arguments)]
-    fn start<M: Make>(
+    /// Computes row `row`'s [`CodeKey`] (or [`Unkeyed`]) from `ids`, `builder`, and `producer`,
+    /// populating `scratch.name`, `scratch.items`, and `scratch.facts` for subsequent lookup or
+    /// classification (shared by [`Walk::start`] and [`Walk::begin_from_cached_edges`], Rule 30).
+    fn key_row<E>(
         &mut self,
         row: usize,
         ids: &dyn BodyIds,
-        store: &mut dyn CodeStore,
         builder: &Builder,
         producer: &ProducerId<CodeBuilder>,
-        verify: &mut M,
-        form: &dyn Form,
-        most: usize,
         scratch: &mut Scratch<'a>,
-    ) -> Result<Began, WalkError<M::Error>> {
+    ) -> Result<Result<CodeKey, Unkeyed>, WalkError<E>> {
         let Scratch { name, made: _, facts, items, declared } = scratch;
-        match self.how[row] {
-            How::Done(stepped) => return Ok(Began::Stepped(stepped)),
-            How::Making => return Err(WalkError::Making { tabled: self.tabled[row] }),
-            How::Waiting => {}
-        }
-        let tabled = self.tabled[row];
+        let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+        let symbol = self.rows.symbols().get(row).copied().unwrap_or(Symbol([0u8; 32]));
         name.clear();
-        name.extend_from_slice(self.name(row));
+        if let Some(&(at, len)) = self.rows.names().get(row)
+            && let (Ok(start), Ok(n)) = (usize::try_from(at), usize::try_from(len))
+            && let Some(end) = start.checked_add(n)
+            && let Some(slice) = self.arena.get(start..end)
+        {
+            name.extend_from_slice(slice);
+        }
         let body = ids.body_check(tabled).ok_or(WalkError::NoBody { tabled })?;
         // Whether the instance has a key: its fn's BodyCheck record is there and every read of
         // it is today's.
@@ -1307,8 +2282,8 @@ impl<'a> Walk<'a> {
         }
         declared.clear();
         // The instance's key, or why it has none: one value, so a keyed step always has its key.
-        let keyed: Result<CodeKey, Unkeyed> = match unkeyed {
-            Some(why) => Err(why),
+        match unkeyed {
+            Some(why) => Ok(Err(why)),
             None => {
                 // The name's items, each once, before any fact is looked up: a name lists an
                 // item once per distinct node (symbols.rs' forest), so `items` is at most the
@@ -1324,9 +2299,27 @@ impl<'a> Walk<'a> {
                 }
                 facts.sort_unstable();
                 facts.dedup();
-                Ok(record_key(self.symbols[row], &body, facts.as_slice(), builder, producer))
+                Ok(Ok(record_key(symbol, &body, facts.as_slice(), builder, producer)))
             }
-        };
+        }
+    }
+
+    /// Completes [`Walk::start`] or [`Walk::begin_from_cached_edges`] after `keyed` has been
+    /// computed by [`Walk::key_row`].
+    #[allow(clippy::too_many_arguments)]
+    fn start_after_keyed<M: Make>(
+        &mut self,
+        row: usize,
+        tabled: ItemKey,
+        keyed: Result<CodeKey, Unkeyed>,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        verify: &mut M,
+        form: &dyn Form,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Began, WalkError<M::Error>> {
+        let Scratch { name, made: _, facts: _, items, declared } = scratch;
         // Found: through the key's pointer to its content key (a key of an older walk may hold
         // its entry itself), and taken only when its read list holds today (the module doc,
         // "The read list"). A list that moved: made again, as a missing entry is.
@@ -1363,8 +2356,110 @@ impl<'a> Walk<'a> {
         // never read.
         let toolchain = keyed.is_ok() && !items.is_empty() && items.iter().all(|&item| ids.class(item) == CodeClass::Toolchain);
         let class = if toolchain { CodeClass::Toolchain } else { CodeClass::Program };
-        self.how[row] = How::Making;
-        Ok(Began::Make(Pending { row: row as u32, order: Order { tabled, kind: self.kinds[row] }, keyed, class }))
+        let row_u32 = u32::try_from(row).map_err(|_| WalkError::Cap { most })?;
+        let kind = self.rows.kinds().get(row).copied().unwrap_or(RowKind::Instance);
+        if let Some(slot) = self.rows.how_mut().get_mut(row) {
+            *slot = How::Making;
+        }
+        Ok(Began::Make(Pending { row: row_u32, order: Order { tabled, kind }, keyed, class }))
+    }
+
+    /// [`Walk::begin`]'s work, its answer holding no borrow of the walk (so `one` may go on
+    /// to the make after it).
+    #[allow(clippy::too_many_arguments)]
+    fn start<M: Make>(
+        &mut self,
+        row: usize,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        builder: &Builder,
+        producer: &ProducerId<CodeBuilder>,
+        verify: &mut M,
+        form: &dyn Form,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Began, WalkError<M::Error>> {
+        match self.rows.how().get(row).copied() {
+            Some(How::Done(stepped)) => return Ok(Began::Stepped(stepped)),
+            Some(How::Making) => {
+                let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+                return Err(WalkError::Making { tabled });
+            }
+            Some(How::Waiting) | None => {}
+        }
+        let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+        let keyed = self.key_row(row, ids, builder, producer, scratch)?;
+        self.start_after_keyed(row, tabled, keyed, ids, store, verify, form, most, scratch)
+    }
+
+    /// Expands row `row`'s outgoing edges directly from cached [`CallEdges`] in `O(deg)` without
+    /// touching `DeclaredList` or decoding any entry; rolls back `self.edges` on error.
+    fn reach_cached_edges<E>(&mut self, row: usize, stepped: Stepped, most: usize, edges: CallEdges<'_>) -> Result<(), WalkError<E>> {
+        let start = self.edges.len();
+        let by = u32::try_from(row).map_err(|_| WalkError::Cap { most })?;
+        for i in 0..edges.callees_len() {
+            let Some((callee, callee_name)) = edges.callee(i) else {
+                continue;
+            };
+            match self.reach(callee, callee_name, RowKind::Instance, most, by) {
+                Ok(callee_row) => {
+                    let callee_u32 = u32::try_from(callee_row).map_err(|_| {
+                        self.edges.truncate(start);
+                        WalkError::Cap { most }
+                    })?;
+                    self.edges.push(callee_u32);
+                }
+                Err(why) => {
+                    self.edges.truncate(start);
+                    return Err(why);
+                }
+            }
+        }
+        for &item in edges.statics() {
+            match self.reach(item, &static_name(item), RowKind::Static, most, by) {
+                Ok(static_row) => {
+                    let static_u32 = u32::try_from(static_row).map_err(|_| {
+                        self.edges.truncate(start);
+                        WalkError::Cap { most }
+                    })?;
+                    self.edges.push(static_u32);
+                }
+                Err(why) => {
+                    self.edges.truncate(start);
+                    return Err(why);
+                }
+            }
+        }
+        for &item in edges.thread_locals() {
+            match self.reach(item, &static_name(item), RowKind::ThreadLocal, most, by) {
+                Ok(tls_row) => {
+                    let tls_u32 = u32::try_from(tls_row).map_err(|_| {
+                        self.edges.truncate(start);
+                        WalkError::Cap { most }
+                    })?;
+                    self.edges.push(tls_u32);
+                }
+                Err(why) => {
+                    self.edges.truncate(start);
+                    return Err(why);
+                }
+            }
+        }
+        let start_u32 = u32::try_from(start).map_err(|_| {
+            self.edges.truncate(start);
+            WalkError::Cap { most }
+        })?;
+        let count_u32 = u32::try_from(self.edges.len().saturating_sub(start)).map_err(|_| {
+            self.edges.truncate(start);
+            WalkError::Cap { most }
+        })?;
+        if let Some(slot) = self.rows.declares_mut().get_mut(row) {
+            *slot = (start_u32, count_u32);
+        }
+        if let Some(slot) = self.rows.how_mut().get_mut(row) {
+            *slot = How::Done(stepped);
+        }
+        Ok(())
     }
 
     /// [`Walk::finish`]'s work: `made` read for its declared rows, put when keyed, the rows
@@ -1403,8 +2498,10 @@ impl<'a> Walk<'a> {
                 };
                 self.reach_declared(row, stepped, most, declared).map(|()| stepped)
             });
-        if done.is_err() {
-            self.how[row] = How::Waiting;
+        if done.is_err()
+            && let Some(slot) = self.rows.how_mut().get_mut(row)
+        {
+            *slot = How::Waiting;
         }
         done
     }
@@ -1414,8 +2511,8 @@ impl<'a> Walk<'a> {
     fn reach_declared<E>(&mut self, row: usize, stepped: Stepped, most: usize, declared: &DeclaredList<'_>) -> Result<(), WalkError<E>> {
         let start = self.edges.len();
         let (instances, statics) = (declared.len(), declared.statics().len());
+        let by = u32::try_from(row).map_err(|_| WalkError::Cap { most })?;
         for i in 0..instances + statics + declared.thread_locals().len() {
-            let by = row as u32;
             let reached = if i < instances {
                 let (callee, callee_name) = declared.row(i);
                 self.reach(callee, callee_name, RowKind::Instance, most, by)
@@ -1427,15 +2524,27 @@ impl<'a> Walk<'a> {
                 self.reach(item, &static_name(item), RowKind::ThreadLocal, most, by)
             };
             match reached {
-                Ok(callee_row) => self.edges.push(callee_row as u32),
+                Ok(callee_row) => {
+                    let callee_u32 = u32::try_from(callee_row).map_err(|_| {
+                        self.edges.truncate(start);
+                        WalkError::Cap { most }
+                    })?;
+                    self.edges.push(callee_u32);
+                }
                 Err(why) => {
                     self.edges.truncate(start);
                     return Err(why);
                 }
             }
         }
-        self.declares[row] = (start as u32, (self.edges.len() - start) as u32);
-        self.how[row] = How::Done(stepped);
+        let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
+        let count_u32 = u32::try_from(self.edges.len().saturating_sub(start)).unwrap_or(u32::MAX);
+        if let Some(slot) = self.rows.declares_mut().get_mut(row) {
+            *slot = (start_u32, count_u32);
+        }
+        if let Some(slot) = self.rows.how_mut().get_mut(row) {
+            *slot = How::Done(stepped);
+        }
         Ok(())
     }
 }
@@ -1470,7 +2579,7 @@ pub const MAX_LOCAL_ENCLOSERS: usize = 8;
 
 /// Body-local item keys (`LibKey::INNER` set) in a row's tabled key or generic arguments together
 /// with their outermost-first same-crate declarer chain from [`Walk::declarer`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalEnclosers {
     pub locals: [ItemKey; MAX_LOCAL_ENCLOSERS],
     pub locals_len: usize,
@@ -1499,10 +2608,17 @@ impl LocalEnclosers {
     }
 }
 
-/// Collects any body-local keys (`LibKey::INNER` set) in `key` or the encoded generic arguments of
-/// `row`, together with their outermost-first same-crate declarer chain from [`Walk::declarer`]
-/// (fast-path returns empty in ~20 ns when no key is local).
-pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnclosers {
+/// Pure chain-walker backing [`local_enclosers_of`] (over [`Walk`]) (Rule 30).
+///
+/// Collects any body-local keys (`LibKey::INNER` set) in `tabled` or the encoded generic arguments
+/// `name`, together with their outermost-first same-crate declarer chain walked via `parent_of`
+/// starting from `start_row` (fast-path returns empty when no key is local).
+pub fn local_enclosers_from(
+    tabled: ItemKey,
+    name: &[u8],
+    mut parent_of: impl FnMut(usize) -> Option<(usize, ItemKey)>,
+    start_row: usize,
+) -> LocalEnclosers {
     let mut out = LocalEnclosers::default();
     let mut push_local = |k: ItemKey| {
         if crate::front2::program::lazy::typed::is_local(k)
@@ -1513,28 +2629,26 @@ pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnc
             out.locals_len += 1;
         }
     };
-    push_local(key);
-    let name = walk.name(row);
+    push_local(tabled);
     if !name.is_empty() {
         let _ = each_item(name, |k| push_local(k));
     }
     if out.locals_len == 0 {
         return out;
     }
-    let mut cur = row;
+    let mut cur = start_row;
     let mut hops = 0usize;
-    while let Some(parent) = walk.declarer(cur) {
+    while let Some((parent, parent_tabled)) = parent_of(cur) {
         hops += 1;
         if hops > MAX_LOCAL_ENCLOSERS * 2 || out.len >= MAX_LOCAL_ENCLOSERS {
             break;
         }
-        let tabled = walk.tabled(parent);
-        let prefix = tabled.0 >> 64;
-        if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != tabled)
-            && !out.enclosers().contains(&tabled)
+        let prefix = parent_tabled.0 >> 64;
+        if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != parent_tabled)
+            && !out.enclosers().contains(&parent_tabled)
             && let Some(slot) = out.items.get_mut(out.len)
         {
-            *slot = tabled;
+            *slot = parent_tabled;
             out.len += 1;
         }
         cur = parent;
@@ -1543,6 +2657,18 @@ pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnc
         slice.reverse();
     }
     out
+}
+
+/// Collects any body-local keys (`LibKey::INNER` set) in `key` or the encoded generic arguments of
+/// `row`, together with their outermost-first same-crate declarer chain from [`Walk::declarer`]
+/// (fast-path returns empty in ~20 ns when no key is local).
+pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnclosers {
+    local_enclosers_from(
+        key,
+        walk.name(row),
+        |r| walk.declarer(r).map(|p| (p, walk.tabled(p))),
+        row,
+    )
 }
 
 /// [`Walk::start`]'s answer: [`Begun`] with no borrow of the walk.
@@ -2448,5 +3574,375 @@ mod tests {
         assert_eq!(tool_store.put_classes.len(), 1);
         assert_eq!(tool_store.put_classes[0].1, CodeClass::Toolchain, "pure toolchain fn stays Toolchain");
         assert_eq!(tool_store.point_classes[0].1, CodeClass::Toolchain, "pure toolchain pointer stays Toolchain");
+    }
+
+    #[test]
+    fn blzlrs01_lir_stub_round_trip_canonicalization_and_entry_form_dispatch() {
+        use crate::code_records::reads::{ReadLog, ReadPlant};
+        use crate::code_records::{Declared, VtableDatum};
+        use blaze_code::datum::{Datum, Place};
+        use blaze_typeck::PortableTys;
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // 1. Empty stub round-trips cleanly and dispatches via `EntryForm`.
+        let mut empty_decl: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+        let mut empty_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        let mut empty_vts: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
+        let empty_reads = ReadList::empty(alloc);
+        let empty_bytes = make_lir_stub_entry(&mut empty_decl, &[], &[], &mut empty_calls, &mut empty_vts, &empty_reads, alloc)
+            .expect("encode empty BLZLRS01");
+        assert!(empty_bytes.starts_with(LIR_STUB_MAGIC));
+        let empty_view = LirStubView::read(empty_bytes.as_slice()).expect("decode empty BLZLRS01");
+        assert_eq!(
+            (
+                empty_view.declared_count(),
+                empty_view.direct_calls_count(),
+                empty_view.vtables_count(),
+                empty_view.reads_count(),
+            ),
+            (0, 0, 0, 0)
+        );
+        let mut form_out = DeclaredList::new_in(alloc);
+        EntryForm.declared(empty_bytes.as_slice(), &mut form_out).expect("EntryForm::declared empty");
+        assert!(form_out.is_empty());
+        assert_eq!(EntryForm.reads(empty_bytes.as_slice()).expect("EntryForm::reads empty"), 0);
+
+        // 2. Populated stub with unsorted/duplicate inputs canonicalizes and round-trips losslessly.
+        let mut vt_datum_a = Datum::new_in(Place::ReadOnly, 8, alloc);
+        vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut vt_bytes_a: AVec<'_, u8> = Vec::new_in(alloc);
+        vt_datum_a.seal().expect("seal vt_a").encode(&mut vt_bytes_a);
+
+        let mut vt_datum_b = Datum::new_in(Place::ReadOnly, 8, alloc);
+        vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        let mut vt_bytes_b: AVec<'_, u8> = Vec::new_in(alloc);
+        vt_datum_b.seal().expect("seal vt_b").encode(&mut vt_bytes_b);
+
+        let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+        declared.push(Declared { tabled: ItemKey(0x20), name: b"beta" });
+        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
+        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
+
+        let statics = [ItemKey(0x300), ItemKey(0x100), ItemKey(0x300)];
+        let tls = [ItemKey(0x400), ItemKey(0x200), ItemKey(0x200)];
+
+        let sym_b = [0xBB; 32];
+        let sym_a = [0xAA; 32];
+        let mut direct_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        direct_calls.push(sym_b);
+        direct_calls.push(sym_a);
+        direct_calls.push(sym_b);
+
+        let vt_sym_b = Symbol([0x22; 32]);
+        let vt_sym_a = Symbol([0x11; 32]);
+        let mut vtables: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
+        vtables.push(VtableDatum { symbol: vt_sym_b, datum: vt_bytes_b.as_slice() });
+        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
+        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
+
+        let log = ReadLog::new(ReadPlant::None, alloc);
+        log.ask_foreign_fn(ItemKey(0x99), Some("puts"));
+        log.ask_foreign_static(ItemKey(0x88), None);
+        let mut ground = PortableTys::new_in(alloc);
+        let read_list = log.seal(&mut ground, alloc).expect("seal read list");
+
+        let stub = make_lir_stub_entry(
+            &mut declared,
+            &statics,
+            &tls,
+            &mut direct_calls,
+            &mut vtables,
+            &read_list,
+            alloc,
+        )
+        .expect("encode populated BLZLRS01");
+
+        let view = LirStubView::read(stub.as_slice()).expect("decode populated BLZLRS01");
+        assert_eq!(view.declared_count(), 2);
+        assert_eq!(view.direct_calls_count(), 2);
+        assert_eq!(view.vtables_count(), 2);
+        assert_eq!(view.reads_count(), 2);
+
+        let mut got_decl: AVec<'_, (ItemKey, &[u8])> = Vec::new_in(alloc);
+        view.each_declared(|d| { got_decl.push((d.tabled, d.name)); Ok(()) }, |e| e).expect("each_declared");
+        assert_eq!(got_decl.as_slice(), &[(ItemKey(0x10), &b"alpha"[..]), (ItemKey(0x20), &b"beta"[..])]);
+
+        let mut got_statics: AVec<'_, ItemKey> = Vec::new_in(alloc);
+        view.each_static(|k| got_statics.push(k));
+        assert_eq!(got_statics.as_slice(), &[ItemKey(0x100), ItemKey(0x300)]);
+
+        let mut got_tls: AVec<'_, ItemKey> = Vec::new_in(alloc);
+        view.each_thread_local(|k| got_tls.push(k));
+        assert_eq!(got_tls.as_slice(), &[ItemKey(0x200), ItemKey(0x400)]);
+
+        let mut got_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        view.each_direct_call(|s| got_calls.push(s));
+        assert_eq!(got_calls.as_slice(), &[sym_a, sym_b]);
+
+        let mut got_vts: AVec<'_, (Symbol, &[u8])> = Vec::new_in(alloc);
+        view.each_vtable_bytes(|s, b| { got_vts.push((s, b)); Ok(()) }, |e| e).expect("each_vtable_bytes");
+        assert_eq!(got_vts.as_slice(), &[(vt_sym_a, vt_bytes_a.as_slice()), (vt_sym_b, vt_bytes_b.as_slice())]);
+
+        let mut got_reads: AVec<'_, (&[u8], ContentId)> = Vec::new_in(alloc);
+        for row in view.reads() {
+            got_reads.push(row.expect("read row"));
+        }
+        let mut expected_reads: AVec<'_, (&[u8], ContentId)> = Vec::new_in(alloc);
+        expected_reads.extend(read_list.rows());
+        assert_eq!(got_reads.as_slice(), expected_reads.as_slice());
+
+        // `EntryForm` dispatch extracts declared, statics, tls, and reads identically.
+        form_out.clear();
+        EntryForm.declared(stub.as_slice(), &mut form_out).expect("EntryForm::declared");
+        assert_eq!(form_out.len(), 2);
+        assert_eq!(form_out.row(0), (ItemKey(0x10), &b"alpha"[..]));
+        assert_eq!(form_out.row(1), (ItemKey(0x20), &b"beta"[..]));
+        assert_eq!(form_out.statics(), &[ItemKey(0x100), ItemKey(0x300)]);
+        assert_eq!(form_out.thread_locals(), &[ItemKey(0x200), ItemKey(0x400)]);
+        assert_eq!(EntryForm.reads(stub.as_slice()).expect("EntryForm::reads"), 2);
+
+        // 3. Corruption, truncation, trailing bytes, and bad magic/form are refused (Rule 3).
+        assert_eq!(LirStubView::read(&stub[..stub.len() - 1]).err(), Some(EntryError::Truncated { what: "LIR stub read-list answer" }));
+        let mut with_trailing: AVec<'_, u8> = Vec::new_in(alloc);
+        with_trailing.extend_from_slice(stub.as_slice());
+        with_trailing.push(0);
+        assert_eq!(LirStubView::read(with_trailing.as_slice()).err(), Some(EntryError::Trailing));
+        let mut bad_magic: AVec<'_, u8> = Vec::new_in(alloc);
+        bad_magic.extend_from_slice(stub.as_slice());
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(LirStubView::read(bad_magic.as_slice()).err(), Some(EntryError::Magic));
+        let mut bad_form: AVec<'_, u8> = Vec::new_in(alloc);
+        bad_form.extend_from_slice(stub.as_slice());
+        bad_form[8] = bad_form[8].wrapping_add(1);
+        assert!(matches!(LirStubView::read(bad_form.as_slice()).err(), Some(EntryError::Form { .. })));
+    }
+
+    #[test]
+    fn walk_edge_cache_expands_unchanged_rows_without_decoding_or_verify_and_round_trips() {
+        use core::cell::Cell;
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let producer = blaze_ids::producer::Producers::for_tests(b"d106 walk edge cache").get::<CodeBuilder>();
+        let bld = builder();
+
+        // 1. Canonical sort/dedup + encode/decode round-trip + corruption rejection.
+        let mut raw_cache = WalkEdgeCache::new_in(alloc);
+        let sym_a = Symbol([0x11; 32]);
+        let dig_a = [0xAA; 32];
+        let vt_b = Symbol([0x99; 32]);
+        let vt_a = Symbol([0x22; 32]);
+        assert!(
+            raw_cache
+                .insert(
+                    sym_a,
+                    dig_a,
+                    &[(ItemKey(2), b"beta"), (ItemKey(1), b"alpha"), (ItemKey(1), b"alpha")],
+                    &[ItemKey(30), ItemKey(10), ItemKey(30)],
+                    &[vt_b, vt_a, vt_b],
+                    &[ItemKey(40), ItemKey(20), ItemKey(20)],
+                    alloc,
+                )
+                .expect("insert edges")
+        );
+        // Duplicate (symbol, content_digest) is a no-op (content-addressed immutability).
+        assert!(
+            !raw_cache
+                .insert(sym_a, dig_a, &[], &[], &[], &[], alloc)
+                .expect("duplicate insert")
+        );
+        let encoded = raw_cache.encode(alloc).expect("encode BLZCEG01");
+        assert!(encoded.starts_with(CALL_EDGES_MAGIC));
+        let decoded = WalkEdgeCache::decode(encoded.as_slice(), alloc).expect("decode BLZCEG01");
+        assert_eq!(decoded.len(), 1);
+        let edges = decoded.get(sym_a, dig_a).expect("cached edges present");
+        assert_eq!(edges.callees_len(), 2);
+        assert_eq!(edges.callee(0), Some((ItemKey(1), &b"alpha"[..])));
+        assert_eq!(edges.callee(1), Some((ItemKey(2), &b"beta"[..])));
+        assert_eq!(edges.statics(), &[ItemKey(10), ItemKey(30)]);
+        assert_eq!(edges.vtables(), &[vt_a, vt_b]);
+        assert_eq!(edges.thread_locals(), &[ItemKey(20), ItemKey(40)]);
+        assert_eq!(edges.degree(), 8);
+
+        // Corruption / truncation / trailing refusal (Rule 3).
+        assert_eq!(WalkEdgeCache::decode(&encoded[..encoded.len() - 1], alloc).err(), Some(EntryError::Truncated { what: "BLZCEG01 thread-locals" }));
+        let mut trailing: AVec<'_, u8> = Vec::new_in(alloc);
+        trailing.extend_from_slice(encoded.as_slice());
+        trailing.push(0);
+        assert_eq!(WalkEdgeCache::decode(trailing.as_slice(), alloc).err(), Some(EntryError::Trailing));
+        let mut bad_magic: AVec<'_, u8> = Vec::new_in(alloc);
+        bad_magic.extend_from_slice(encoded.as_slice());
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(WalkEdgeCache::decode(bad_magic.as_slice(), alloc).err(), Some(EntryError::Magic));
+
+        // 2. End-to-end incremental walk proving zero `store.get`, zero `Form::declared`, and zero
+        //    `Make::verify_keyed` on cached rows, and single-row rebuild on 1-body edit!
+        struct CountingStore<'a> {
+            inner: MemoryStore<'a>,
+            gets: Cell<usize>,
+        }
+        impl CodeStore for CountingStore<'_> {
+            fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
+                self.gets.set(self.gets.get() + 1);
+                self.inner.get(key)
+            }
+            fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(class, key, bytes)
+            }
+            fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, StoreError> {
+                self.inner.pointed(key)
+            }
+            fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
+                self.inner.point(class, key, content)
+            }
+        }
+
+        struct VerifyingToy {
+            declared_calls: Cell<usize>,
+        }
+        impl Form for VerifyingToy {
+            fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+                self.declared_calls.set(self.declared_calls.get() + 1);
+                Toy.declared(entry, out)
+            }
+            fn reads(&self, _entry: &[u8]) -> Result<u32, EntryError> {
+                Ok(1)
+            }
+        }
+
+        struct VerifyingModel<'a> {
+            inner: Model<'a>,
+            verify_calls: usize,
+        }
+        impl Make for VerifyingModel<'_> {
+            type Error = NameError;
+            type Grant = Fixture;
+            fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+                self.inner.make(grant, tabled, name, entry)
+            }
+            fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+                self.inner.make_static(grant, item, entry)
+            }
+            fn make_thread_local(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+                self.inner.make_thread_local(grant, item, entry)
+            }
+            fn verify(&mut self, _tabled: ItemKey, _name: &[u8], _entry: &[u8]) -> Result<Option<Verdict>, NameError> {
+                self.verify_calls += 1;
+                Ok(Some(Verdict::Holds))
+            }
+        }
+
+        let mut store = CountingStore { inner: MemoryStore::new_in(alloc), gets: Cell::new(0) };
+        let mut ids = Ids::new([0, 0]);
+        let mut entry: AVec<'_, u8> = Vec::new_in(alloc);
+        name_of(MAIN, None, &mut entry);
+
+        // Cold run: make all 5 instances and record their canonical outgoing edges.
+        let mut edge_cache = WalkEdgeCache::new_in(alloc);
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut model = VerifyingModel { inner: Model { alloc, calls: 0 }, verify_calls: 0 };
+            let form = VerifyingToy { declared_calls: Cell::new(0) };
+            let mut scratch = Scratch::new_in(alloc);
+            let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut at = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            while at < walk.len() {
+                if walk.how(at) == How::Waiting {
+                    match walk
+                        .begin_from_cached_edges(at, &ids, &mut store, &bld, &producer, &mut model, &form, &edge_cache, 64, &mut scratch)
+                        .expect("cold begin")
+                    {
+                        Begun::Stepped(_) => {}
+                        Begun::Make(pending) => {
+                            made.clear();
+                            let row_name: AVec<'_, u8> = {
+                                let mut v = Vec::new_in(alloc);
+                                v.extend_from_slice(walk.name(at));
+                                v
+                            };
+                            pending.order().make(&mut model, &GRANT, &row_name, &mut made).expect("make");
+                            walk.finish::<NameError>(pending, &made, &ids, &mut store, &form, 64, &mut scratch).expect("finish");
+                        }
+                    }
+                    walk.record_edges(at, &[], &mut edge_cache, alloc).expect("record edges");
+                }
+                at += 1;
+            }
+            assert_eq!((walk.len(), model.inner.calls, walk.edge_cache_hits()), (5, 5, 0));
+            assert_eq!(edge_cache.len(), 5);
+        }
+
+        // Round-trip the cache through `BLZCEG01` bytes before warm walk.
+        let cache_bytes = edge_cache.encode(alloc).expect("encode walk edge cache");
+        let reloaded_cache = WalkEdgeCache::decode(cache_bytes.as_slice(), alloc).expect("decode walk edge cache");
+
+        // Warm walk: 0 store.get, 0 Form::declared, 0 verify_keyed, 0 make calls, 5 edge_cache_hits!
+        store.gets.set(0);
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut model = VerifyingModel { inner: Model { alloc, calls: 0 }, verify_calls: 0 };
+            let form = VerifyingToy { declared_calls: Cell::new(0) };
+            let mut scratch = Scratch::new_in(alloc);
+            let mut at = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            while at < walk.len() {
+                if walk.how(at) == How::Waiting {
+                    let Begun::Stepped(one) = walk
+                        .begin_from_cached_edges(at, &ids, &mut store, &bld, &producer, &mut model, &form, &reloaded_cache, 64, &mut scratch)
+                        .expect("warm begin")
+                    else {
+                        panic!("warm walk must hit WalkEdgeCache for every row");
+                    };
+                    assert!(matches!(one.stepped, Stepped::Found(_)));
+                }
+                at += 1;
+            }
+            assert_eq!(walk.len(), 5, "all 5 instances reached from WalkEdgeCache");
+            assert_eq!(walk.edge_cache_hits(), 5);
+            assert_eq!(store.gets.get(), 0, "zero CodeStore::get calls on edge-cache hits");
+            assert_eq!(form.declared_calls.get(), 0, "zero Form::declared decoding on edge-cache hits");
+            assert_eq!(model.verify_calls, 0, "zero Make::verify_keyed calls on edge-cache hits");
+            assert_eq!(model.inner.calls, 0, "zero Make::make calls on warm walk");
+        }
+
+        // 1-body edit (`LEAF` edited): 4 unchanged rows expand from `WalkEdgeCache`, ONLY `LEAF` builds!
+        ids.text[4].1 = 1;
+        store.gets.set(0);
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut model = VerifyingModel { inner: Model { alloc, calls: 0 }, verify_calls: 0 };
+            let form = VerifyingToy { declared_calls: Cell::new(0) };
+            let mut scratch = Scratch::new_in(alloc);
+            let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut at = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            while at < walk.len() {
+                if walk.how(at) == How::Waiting {
+                    match walk
+                        .begin_from_cached_edges(at, &ids, &mut store, &bld, &producer, &mut model, &form, &reloaded_cache, 64, &mut scratch)
+                        .expect("edit begin")
+                    {
+                        Begun::Stepped(_) => {}
+                        Begun::Make(pending) => {
+                            made.clear();
+                            let row_name: AVec<'_, u8> = {
+                                let mut v = Vec::new_in(alloc);
+                                v.extend_from_slice(walk.name(at));
+                                v
+                            };
+                            pending.order().make(&mut model, &GRANT, &row_name, &mut made).expect("make edited leaf");
+                            walk.finish::<NameError>(pending, &made, &ids, &mut store, &form, 64, &mut scratch).expect("finish edited leaf");
+                        }
+                    }
+                }
+                at += 1;
+            }
+            assert_eq!(walk.len(), 5);
+            assert_eq!(walk.edge_cache_hits(), 4, "4 unchanged rows must expand straight from WalkEdgeCache");
+            assert_eq!(model.inner.calls, 1, "only edited LEAF must rebuild");
+            assert_eq!(model.verify_calls, 0, "zero verify_keyed calls on unchanged rows");
+        }
     }
 }

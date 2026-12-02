@@ -5,10 +5,10 @@
 //!     blaze run -q -p scripts --bin bench_wave -- selftest
 //!
 //! Every run isolates its homes under `/tmp/blaze-bench-wave-<pid>` and removes the tree on exit
-//! (AGENTS.md rule 39), APFS/reflink-clones `$HOME/.blaze/{v2/toolchain,v2/sources,toolchains,pins,
+//! (AGENTS.md rule 39), APFS/reflink-clones `$HOME/.blaze/{toolchain,sources,toolchains,pins,
 //! native,library,versions,t,noted}` (never symlinks, since `bstd::fs` opens with `O_NOFOLLOW`),
 //! alternates `old` and `new` order across trials under `BLAZE_NO_DAEMON=1` with a strict
-//! per-command timeout (rule 69), parses `.blaze/v2/profile.txt` for peak RSS and `stage
+//! per-command timeout (rule 69), parses `.blaze/profile.txt` for peak RSS and `stage
 //! Names`/`Heads`/`Bodies` times, and prints a GitHub-Flavored Markdown scorecard naming host
 //! core count with per-core metrics (rule 84) plus ready-to-paste Rule 68 smoke output.
 
@@ -81,8 +81,8 @@ const ERROR_TAIL_LINES: usize = 20;
 
 /// Entries APFS/reflink-cloned from `$HOME/.blaze` into each isolated home (never symlinked).
 const HOME_SEED_ENTRIES: [&str; 9] = [
-    "v2/toolchain",
-    "v2/sources",
+    blaze_paths::home::names::TOOLCHAIN,
+    blaze_paths::home::names::SOURCES,
     "toolchains",
     "pins",
     "native",
@@ -239,7 +239,7 @@ impl HostEnv {
     fn child_env(&self, isolated_root: &Path) -> Vec<(&'static str, OsString)> {
         let mut env = Vec::with_capacity(8);
         env.push(("HOME", isolated_root.as_os_str().to_os_string()));
-        env.push(("BLAZE_HOME", isolated_root.join(".blaze").into_os_string()));
+        env.push((blaze_paths::env_vars::BLAZE_HOME, isolated_root.join(blaze_paths::ROOT).into_os_string()));
         env.push(("CARGO_HOME", self.cargo_home.clone()));
         env.push(("PATH", self.path.clone()));
         env.push(("TERM", OsString::from("dumb")));
@@ -356,14 +356,14 @@ fn push_line(out: &mut String, args: core::fmt::Arguments<'_>) {
     }
 }
 
-/// Wall and CPU durations (milliseconds) parsed from a `stage <Name>` line in `.blaze/v2/profile.txt`.
+/// Wall and CPU durations (milliseconds) parsed from a `stage <Name>` line in `.blaze/profile.txt`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct StageTime {
     wall_ms: f64,
     cpu_ms: f64,
 }
 
-/// Metrics extracted from `.blaze/v2/profile.txt`.
+/// Metrics extracted from `.blaze/profile.txt`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ProfileMetrics {
     peak_rss_bytes: Option<u64>,
@@ -463,7 +463,7 @@ fn parse_engine_stage_row(line: &str, stage_name: &str) -> Option<StageTime> {
     }
 }
 
-/// Parse `.blaze/v2/profile.txt` for peak RSS (`most resident ...`) and `stage
+/// Parse `.blaze/profile.txt` for peak RSS (`most resident ...`) and `stage
 /// Names`/`Heads`/`Bodies` wall & cpu times (falling back to `engine stage times` rows if no
 /// `stage <Name>:` status line appeared).
 fn parse_profile(text: &str) -> ProfileMetrics {
@@ -934,15 +934,15 @@ fn clone_entry(src: &Path, dst: &Path, timeout: Duration) -> Result<(), String> 
 }
 
 /// Prepare a fresh isolated home `<isolated_root>/.blaze` seeded by APFS/reflink cloning
-/// `$HOME/.blaze/{v2/toolchain,v2/sources,toolchains,pins,native,library,versions,t,noted}`.
+/// `$HOME/.blaze/{toolchain,sources,toolchains,pins,native,library,versions,t,noted}`.
 /// Never creates symlinks (since `bstd::fs` uses `O_NOFOLLOW`).
 fn seed_isolated_home(
     user_home: &Path,
     isolated_root: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
-    let src_blaze = user_home.join(".blaze");
-    let dst_blaze = isolated_root.join(".blaze");
+    let src_blaze = user_home.join(blaze_paths::ROOT);
+    let dst_blaze = isolated_root.join(blaze_paths::ROOT);
     std::fs::create_dir_all(&dst_blaze)
         .map_err(|e| format!("failed to create {}: {e}", dst_blaze.display()))?;
     for rel in HOME_SEED_ENTRIES {
@@ -1108,7 +1108,7 @@ fn run_bounded_cmd(
 
 fn read_profile_from(candidates: &[&Path]) -> ProfileMetrics {
     for root in candidates {
-        let path = root.join(".blaze").join("v2").join("profile.txt");
+        let path = root.join(blaze_paths::checkout::PROFILE);
         if let Ok(text) = read_text_lossy(&path) {
             return parse_profile(&text);
         }

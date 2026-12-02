@@ -43,7 +43,7 @@ fn missing_bytes() -> usize {
 fn macro_generated_slots_bytes_are_values_in_front2() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let root = "/eb5/src/main.rs";
     let files = [(root.to_string(), SOURCE.to_string())];

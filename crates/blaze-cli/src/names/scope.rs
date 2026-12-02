@@ -89,6 +89,9 @@ pub(crate) struct ScopeJob<'j> {
     pub(crate) clock: &'j bstd::clock::Clock,
     /// Status board for reporting live proc-macro expansion activity.
     pub(crate) board: Option<&'j crate::engine_status::Board<'j>>,
+    /// D189 block-scope strategy (`BlockScopes::Bodies` for safe pure-Rust workspace members
+    /// so `HeldBodiesRecord`, `TreeRecord`, and `MacroEffect` items emit from one resolve pass).
+    pub(crate) block_scopes: blaze_scope::surface::BlockScopes,
 }
 
 /// How a `CrateScope` job reads each dependency's exports section (rule 78: one seam). The
@@ -104,8 +107,16 @@ pub(crate) trait DepExports<'j, 's> {
 pub(crate) enum Resolution {
     /// Resolved (or failed, its failure filed in `resolved`); `ok`: the resolution itself
     /// succeeded; `unresolved`: its unresolved paths; `oracle`: under `--names-oracle`, the
-    /// comparison its check reported (`None` when none did).
-    Made { resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate> },
+    /// comparison its check reported (`None` when none did); `d189`: when solved with
+    /// `BlockScopes::Bodies`, the persisted D189 sidecar (`BZHB` v1, `BZMT` v5, `MacroEffect`
+    /// `ItemsRecord` v21) encoded from that pass.
+    Made {
+        resolved: Resolved,
+        ok: bool,
+        unresolved: u32,
+        oracle: Option<OracleCrate>,
+        d189: Option<crate::engine_names::D189Sidecar>,
+    },
     /// It needs these crates' records first.
     Need(std::vec::Vec<CrateItemKey, Global>),
     /// Its solve panicked (its message went to the error stream): it fails alone (rule 20) as
@@ -168,6 +179,50 @@ impl ArenaFull<'_> {
             "crate `{crate_name}`: resolving its names, {full}; \
              it holds every macro expansion the crate's parallel workers made, so the crate's expansions together outgrew the arena's share of the task's bound"
         )
+    }
+}
+
+/// Committed byte ceiling kept in a worker's reusable `FilePar::map` scratch frame between items
+/// after `reset()` (trims spike expansions back without churning normal items).
+const PAR_CALL_SCRATCH_KEEP: usize = 16 << 20;
+
+std::thread_local! {
+    /// Worker-local reusable scratch `Frame` for `FilePar::map` macro calls (lazily reserved on
+    /// first `call_scratch` in the worker, reset between items, trimmed and dropped on helper exit).
+    static PAR_MAP_SCRATCH: RefCell<Option<Frame>> = const { RefCell::new(None) };
+    /// Active nesting depth of `ParMapScratchGuard` on this thread so only the outermost exit
+    /// trims and releases the worker-local frame.
+    static PAR_MAP_SCRATCH_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// RAII guard for one worker participating in `FilePar::map`: releases and trims the
+/// worker-local `PAR_MAP_SCRATCH` frame when the outermost parallel map scope exits (including
+/// unwind paths, rule 20, rule 70).
+struct ParMapScratchGuard;
+
+impl ParMapScratchGuard {
+    fn enter() -> Self {
+        PAR_MAP_SCRATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for ParMapScratchGuard {
+    fn drop(&mut self) {
+        let remaining = PAR_MAP_SCRATCH_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next
+        });
+        if remaining == 0 {
+            let frame = PAR_MAP_SCRATCH.with(|slot| slot.try_borrow_mut().ok().and_then(|mut opt| opt.take()));
+            if let Some(mut frame) = frame {
+                frame.reset();
+                if frame.committed() > 0 {
+                    frame.trim(0);
+                }
+            }
+        }
     }
 }
 
@@ -360,6 +415,8 @@ struct FilePar<'p> {
     /// Active depth of parallel `FilePar::map` scopes; while > 0, `call_scratch` hands each
     /// worker its own chunk-cached `Frame` instead of touching the single-threaded `Metered`.
     in_par_map: AtomicUsize,
+    /// D189 block-scope strategy selected by the enclosing [`ScopeJob`].
+    block_scopes: blaze_scope::surface::BlockScopes,
 }
 
 struct ParMapGuard<'a>(&'a AtomicUsize);
@@ -440,11 +497,15 @@ impl Par for FilePar<'_> {
         let mut jobs = blaze_own::Vec::with_capacity_in(helpers, self.heap);
         for _ in 0..helpers {
             jobs.push(scope.may_overlap("names: parallel map", 64 << 10, move |_| {
+                let _scratch = ParMapScratchGuard::enter();
                 shared.drain();
                 Ok::<_, core::convert::Infallible>(())
             }));
         }
-        shared.drain();
+        {
+            let _scratch = ParMapScratchGuard::enter();
+            shared.drain();
+        }
         // A helper that failed (a panic in its items: an arena or a frame full, a bug) left its
         // claimed slots empty. `Par::map` gives every index's value in order, so a failed helper
         // fails the crate on its own thread (rule 20), naming the helper's failure; never a
@@ -481,10 +542,36 @@ impl Par for FilePar<'_> {
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> blaze_scope::task::Scratch {
         if self.in_par_map.load(Ordering::Acquire) > 0 {
-            // One call's working memory on a parallel worker: its own frame of the serial
-            // path's bound ([`CALL_SCRATCH`]), dropped after the call, so the most it holds is
-            // the largest single call, never a sum. A frame that cannot be made fails the
-            // crate here, naming it (rule 3), never a quiet run in the crate's arena.
+            // Reuse this worker's single `Frame` of the serial path's bound ([`CALL_SCRATCH`])
+            // across items (resetting after each item and trimming spikes above
+            // `PAR_CALL_SCRATCH_KEEP`); use a temporary frame on re-entrant nested `call_scratch`
+            // invocations. A frame that cannot be made fails the crate here, naming it (rule 3),
+            // never a quiet run in the crate's arena.
+            let used_reusable = PAR_MAP_SCRATCH.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return None;
+                };
+                if guard.is_none() {
+                    let frame = match Frame::with_reserve(CALL_SCRATCH, Tag::Expand) {
+                        Ok(frame) => frame,
+                        Err(error) => panic!("names: a parallel macro call's scratch frame ({CALL_SCRATCH} bytes) could not be made: {error}"),
+                    };
+                    *guard = Some(frame);
+                }
+                let local = guard.as_mut().expect("reusable parallel scratch frame initialized above");
+                {
+                    let erased = Erased::new(&*local);
+                    work(erased.arena());
+                }
+                local.reset();
+                if local.committed() > PAR_CALL_SCRATCH_KEEP {
+                    local.trim(PAR_CALL_SCRATCH_KEEP);
+                }
+                Some(blaze_scope::task::Scratch::Reset)
+            });
+            if let Some(outcome) = used_reusable {
+                return outcome;
+            }
             let local = match Frame::with_reserve(CALL_SCRATCH, Tag::Expand) {
                 Ok(local) => local,
                 Err(error) => panic!("names: a parallel macro call's scratch frame ({CALL_SCRATCH} bytes) could not be made: {error}"),
@@ -504,6 +591,10 @@ impl Par for FilePar<'_> {
         false
     }
 
+    fn block_scopes(&self) -> blaze_scope::surface::BlockScopes {
+        self.block_scopes
+    }
+
     fn outline_files<'a>(
         &self,
         krate: &'a str,
@@ -512,29 +603,77 @@ impl Par for FilePar<'_> {
         alloc: blaze_own::Alloc<'a>,
         out: &mut blaze_own::AVec<'a, blaze_file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
-        if files.len() < 2 || self.workers.get().min(self.cx.workers()) == 1 {
+        let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
+        if files.len() < 2 || par_workers <= 1 {
             return self.meter.outline_files(krate, files, edition, alloc, out);
         }
+        let n = files.len();
+        let heap = self.heap;
+        let next = AtomicUsize::new(0);
+        let next_ref = &next;
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let heap = self.heap;
-        let mut jobs = blaze_own::Vec::with_capacity_in(files.len(), alloc);
-        for &(path, text) in files {
-            jobs.push((path, scope.may_overlap("names: outline module file", 64 << 10, move |_| {
-                Ok::<_, core::convert::Infallible>(blaze_scope::resolve::SharedOutline::parse(text, edition, heap))
-            })));
+        let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
+        let mut jobs = blaze_own::Vec::with_capacity_in(helpers, alloc);
+        for _ in 0..helpers {
+            jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
+                let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
+                    blaze_own::Vec::new_in(heap);
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(_, text)) = files.get(idx) else {
+                        break;
+                    };
+                    let parsed = blaze_scope::resolve::SharedOutline::parse(text, edition, heap);
+                    local.push((idx, parsed));
+                }
+                Ok::<_, core::convert::Infallible>(local)
+            }));
+        }
+        // Caller participates immediately via atomic index stealing (zero per-file spawn wait).
+        let mut slots: blaze_own::Vec<Option<blaze_scope::resolve::SharedOutline<'static>>, blaze_own::SharedAlloc<'static>> =
+            blaze_own::Vec::with_capacity_in(n, heap);
+        slots.resize_with(n, || None);
+        loop {
+            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(&(_, text)) = files.get(idx) else {
+                break;
+            };
+            let parsed = blaze_scope::resolve::SharedOutline::parse(text, edition, heap);
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = Some(parsed);
+            }
         }
         let mut failed = None;
-        for (path, job) in jobs {
+        for job in jobs {
             match job.join(self.cx) {
-                Ok(file) => out.push(file.into_frame(alloc)),
-                Err(why) => { failed.get_or_insert((path, why)); }
+                Ok(local) => {
+                    for (idx, parsed) in local {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(parsed);
+                        }
+                    }
+                }
+                Err(why) => {
+                    failed.get_or_insert((krate, why));
+                }
             }
         }
         let joined = scope.join(self.cx);
         if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
             let words = blaze_own::format_in!(self.heap, "{why}");
             return Err(blaze_scope::resolve::NamesError::OutlineWorker { krate, path, why: blaze_own::Box::leak_static(words.into_boxed_str()) });
+        }
+        out.reserve(n);
+        for (idx, slot) in slots.into_iter().enumerate() {
+            let parsed = match slot {
+                Some(file) => file,
+                None => {
+                    let Some(&(_, text)) = files.get(idx) else { continue };
+                    blaze_scope::resolve::SharedOutline::parse(text, edition, heap)
+                }
+            };
+            out.push(parsed.into_frame(alloc));
         }
         Ok(())
     }
@@ -568,6 +707,7 @@ fn failed_scope(words: String, kept: blaze_own::SharedAlloc<'static>) -> Resolut
         ok: false,
         unresolved: 0,
         oracle: None,
+        d189: None,
     }
 }
 
@@ -643,7 +783,7 @@ fn blocks_differential(
                 proc_exports_cache: core::cell::OnceCell::new(),
                 activity: job.board.map(|board| (board, job.clock)),
             };
-            let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0) };
+            let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules };
             // The differential's two solves take bytes and check them again: an oracle's path,
             // off the command's (`--block-scopes=bodies` only).
             let deps = blaze_own::AVec::from_iter_in(job.deps.iter().map(|proof| proof.bytes()), alloc);
@@ -692,7 +832,7 @@ fn blocks_differential(
             proc_exports_cache: core::cell::OnceCell::new(),
             activity: job.board.map(|board| (board, job.clock)),
         };
-        let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0) };
+        let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules };
         let deps = blaze_own::AVec::from_iter_in(job.deps.iter().map(|proof| proof.bytes()), alloc);
         match blaze_scope::crate_scope::block_scopes_bodies_side(&modules, &job.input, &deps, job.sysroot, &texts, job.at, &par, Prepares::new_in(bump), bump) {
             Ok(verdict) if verdict.agrees() => (BlocksTally::of(&verdict), None),
@@ -717,7 +857,62 @@ fn resolve_metered(
     frame: &Frame,
     metered: &super::metered::Metered<'_>,
 ) -> Resolution {
-    let failed_with = |words| failed_scope(words, job.kept);
+    match resolve_single_pass(cx, root, job, job.block_scopes, shared_prepares, frame, metered) {
+        SinglePass::Done(resolution) => resolution,
+        SinglePass::NeedModulesSections { d189 } => {
+            debug_assert!(job.block_scopes == blaze_scope::surface::BlockScopes::Bodies);
+            // The crate has held bodies (`!done.names.bodies.is_empty()`): we already encoded its
+            // D189 sidecar (`BZHB` v1, `BZMT` v5, and `ItemsRecord` v21 with `MacroEffect`s) from
+            // the `BlockScopes::Bodies` pass. Emit Sections 2/3 under `BlockScopes::Modules` in a
+            // dedicated frame until `blaze-ladder` wires `BodyFrame::body_scopes` into
+            // `Locals::read_body_scopes` (so `front2::scope_table::direct_name_in` never hits
+            // `LocalGap` on block-local items).
+            let mod_frame = match Frame::with_reserve(SCOPE_FRAME, Tag::Nameres) {
+                Ok(f) => f,
+                Err(error) => {
+                    return failed_scope(
+                        std::format!(
+                            "crate `{}`: its module-scope compatibility frame ({SCOPE_FRAME} bytes) could not be reserved: {error:?}",
+                            job.input.name
+                        ),
+                        job.kept,
+                    );
+                }
+            };
+            match resolve_single_pass(cx, root, job, blaze_scope::surface::BlockScopes::Modules, shared_prepares, &mod_frame, metered) {
+                SinglePass::Done(mut resolution) => {
+                    if let Resolution::Made { d189: slot, .. } = &mut resolution {
+                        *slot = d189;
+                    }
+                    resolution
+                }
+                SinglePass::NeedModulesSections { .. } => {
+                    failed_scope(
+                        std::format!("crate `{}`: `BlockScopes::Modules` pass unexpectedly requested module sections", job.input.name),
+                        job.kept,
+                    )
+                }
+            }
+        }
+    }
+}
+
+enum SinglePass {
+    Done(Resolution),
+    NeedModulesSections { d189: Option<crate::engine_names::D189Sidecar> },
+}
+
+#[expect(clippy::too_many_arguments, reason = "single crate-scope resolve pass inputs, each named")]
+fn resolve_single_pass(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    job: &ScopeJob<'_>,
+    block_scopes: blaze_scope::surface::BlockScopes,
+    shared_prepares: Option<&SharedPrepares>,
+    frame: &Frame,
+    metered: &super::metered::Metered<'_>,
+) -> SinglePass {
+    let failed_with = |words| SinglePass::Done(failed_scope(words, job.kept));
     let cx = cx.span("crate scope: resolve one crate's names");
     let par_workers = usize::try_from(job.workers.get().min(cx.workers())).unwrap_or(1);
     // Declared BEFORE `erased` and `texts` so its backing `Root` outlives `'a` (every
@@ -782,6 +977,7 @@ fn resolve_metered(
             now: &now,
             seen: RefCell::new(None),
             in_par_map: AtomicUsize::new(0),
+            block_scopes,
         };
         let solved = crate::work::unwinding(|| match shared_prepares {
             Some(shared) => resolve_crate_verified_with(&job.input, job.deps, job.sysroot, &par_texts, job.at, &par, shared.prepares(), resolve_opts, bump),
@@ -811,7 +1007,7 @@ fn resolve_metered(
                     (None, Some(full)) => std::format!("crate `{crate_name}`: resolving its names, its task frame is full (names/scope.rs `SCOPE_FRAME`): {full}"),
                     (None, None) => std::format!("crate `{crate_name}`: resolving its names panicked (its message is above) with {used} of its frame's {} bytes committed", frame.reserved()),
                 };
-                return Resolution::Panicked { used: used as u64, words };
+                return SinglePass::Done(Resolution::Panicked { used: used as u64, words });
             }
         };
         (done, par.seen.into_inner())
@@ -826,6 +1022,19 @@ fn resolve_metered(
         let words = bstd::mem::format_in!(frame, "crate `{crate_name}`: {why}");
         return failed_with(String::from(words.as_str()));
     }
+    // Single-pass D189 sidecar encoding (`BZHB` v1, `BZMT` v5, and `ItemsRecord` v21 with
+    // `MacroEffect`s) directly from this `BlockScopes::Bodies` solve.
+    let d189 = if block_scopes == blaze_scope::surface::BlockScopes::Bodies
+        && let Ok(done_ok) = done.as_ref()
+    {
+        let sidecar = crate::engine_names::encode_d189_sidecar(done_ok.names, alloc);
+        if !done_ok.names.bodies.is_empty() {
+            return SinglePass::NeedModulesSections { d189: sidecar };
+        }
+        sidecar
+    } else {
+        None
+    };
     // The crate's comparison, its items named by path while its names are at hand.
     let oracle = match (job.oracle.on(), seen) {
         (true, Some(seen)) => Some(oracle_crate(crate_name, seen, done.as_ref().ok().map(|done| done.names), job.kept)),
@@ -902,7 +1111,7 @@ fn resolve_metered(
                 crate::work::Extras::none(),
             ),
         },
-        Err(CrateScopeError::Need(keys)) => return Resolution::Need(keys.iter().copied().collect()),
+        Err(CrateScopeError::Need(keys)) => return SinglePass::Done(Resolution::Need(keys.iter().copied().collect())),
         // The crate's typed failure is its answer: a record whose out
         // says failed, with the files it read so far as its read list, so it stands until
         // one of them moves and a reader of it fails `Waited` on it.
@@ -962,7 +1171,13 @@ fn resolve_metered(
         }
         None => crate::work::failed_out(),
     };
-    Resolution::Made { resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, failed_calls, module_missing, test_marks, expansions }, ok, unresolved, oracle }
+    SinglePass::Done(Resolution::Made {
+        resolved: Resolved { out, payload, files, absent, data, findings, left_package, failed, failed_calls, module_missing, test_marks, expansions },
+        ok,
+        unresolved,
+        oracle,
+        d189: if ok { d189 } else { None },
+    })
 }
 
 /// The crate's comparison, owned on `kept`: its counts, and a line for each disagreement its

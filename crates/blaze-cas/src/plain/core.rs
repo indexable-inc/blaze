@@ -89,6 +89,15 @@ enum CommittedCheck {
     Conflict(usize, Entry),
 }
 
+/// Outcome of one parallel read-namespace probe in [`Plain::probe_reads_batch_par`].
+#[derive(Clone, Copy)]
+pub(super) enum ReadProbeHit {
+    /// Matched an uncommitted record in `Plain::held`/`Plain::sealed` of this namespace.
+    Held(Namespace),
+    /// Matched a committed record in `Plain::maps[map_idx]`.
+    Mapped(usize, Entry),
+}
+
 /// Builds a framed segment Bloom filter from a sorted `ENTRY`-byte `run`, using
 /// [`BloomBuilder::build_par_from`] when large and `par.workers() > 1`.
 fn bloom_from_run_par<P: Par, B: Allocator + Copy>(
@@ -2544,7 +2553,9 @@ impl Held {
             if self.at.contains_key(&key) {
                 continue;
             }
-            self.batch.put_known(entry, other.batch.payload(entry)).expect("it fit before");
+            if let Err(err) = self.batch.put_known(entry, other.batch.payload(entry)) {
+                panic!("it fit before: {err:?}");
+            }
             self.at.insert(key, self.batch.entries.len() - 1);
         }
     }
@@ -3742,6 +3753,141 @@ impl<A: Allocator + Clone> Plain<A> {
         self.held.iter().chain(self.sealed.iter()).any(|it| !it.batch.is_empty())
     }
 
+    /// Whether the store currently holds zero committed local segments and zero uncommitted
+    /// records in `held`/`sealed`, so batch puts can skip store probing completely.
+    pub fn is_empty_for_reads(&self) -> bool {
+        self.view.is_empty() && !self.holds_uncommitted()
+    }
+
+    /// Parallel read-namespace probe of `keys` across uncommitted `held`/`sealed` batches and
+    /// already-mapped committed segments in `self.cfg.reads` order (requires [`Plain::whole`]).
+    ///
+    /// Returns one entry per key in `keys`:
+    /// - `Ok(None)` when absent across all read namespaces;
+    /// - `Ok(Some(ReadProbeHit::Held(ns)))` when present in `self.held`/`self.sealed` of `ns`;
+    /// - `Ok(Some(ReadProbeHit::Mapped(map_idx, entry)))` when present in `self.maps[map_idx]`.
+    pub(super) fn probe_reads_batch_par<P: Par>(
+        &self,
+        keys: &[Key],
+        par: &P,
+    ) -> Result<blaze_own::Vec<Option<ReadProbeHit>, A>, StoreError> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        if !self.ready() {
+            return Err(StoreError::Busy { phase: self.what() });
+        }
+        assert!(self.eager, "Plain::probe_reads_batch_par requires a whole store (Plain::map_all first)");
+        let count = keys.len();
+        let mut out: blaze_own::Vec<Option<ReadProbeHit>, A> = blaze_own::Vec::with_capacity_in(count, self.alloc.clone());
+        out.resize(count, None);
+        if count == 0 || (self.maps.is_empty() && !self.holds_uncommitted()) {
+            return Ok(out);
+        }
+        let ignores_ns = self.plant() == Plant::IgnoresNamespace;
+        // Build per-namespace probe lists in exact `self.cfg.reads` order matching `find_in`.
+        let mut probe_segs: blaze_own::Vec<(usize, Option<BloomRef>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
+        let mut space_ranges: blaze_own::Vec<(Namespace, usize, usize), &A> = blaze_own::Vec::with_capacity_in(self.cfg.reads.len().max(1), &self.alloc);
+        if ignores_ns {
+            for &row in self.view.iter() {
+                let Some(seg) = self.manifest.segments.get(row) else { continue };
+                if seg.count == 0 {
+                    continue;
+                }
+                if let Some(at) = self.mapped_row(row) {
+                    probe_segs.push((at, self.bloom_ref_for(seg)));
+                }
+            }
+            space_ranges.push((Namespace::LOCAL, 0, probe_segs.len()));
+        } else {
+            for &space in self.cfg.reads.iter() {
+                let start = probe_segs.len();
+                for &row in self.view.iter() {
+                    let Some(seg) = self.manifest.segments.get(row) else { continue };
+                    if seg.count == 0 || seg.namespace != space {
+                        continue;
+                    }
+                    if let Some(at) = self.mapped_row(row) {
+                        probe_segs.push((at, self.bloom_ref_for(seg)));
+                    }
+                }
+                space_ranges.push((space, start, probe_segs.len()));
+            }
+        }
+        let has_held = self.holds_uncommitted();
+        let bloom_shared = self.bloom_shared_mapped();
+        let bloom_ref = bloom_shared.as_ref();
+        let maps = self.maps.as_slice();
+        let probe_slice = probe_segs.as_slice();
+        let ranges_slice = space_ranges.as_slice();
+        let held_slice = self.held.as_slice();
+        let sealed_slice = self.sealed.as_slice();
+        let probe_one = |key: &Key| -> Option<ReadProbeHit> {
+            if ignores_ns {
+                if has_held
+                    && let Some(held) = held_slice.iter().chain(sealed_slice.iter()).find(|h| h.entry(key).is_some())
+                {
+                    return Some(ReadProbeHit::Held(held.batch.namespace));
+                }
+                return probe_slice.iter().find_map(|(at, bloom)| {
+                    if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
+                        return None;
+                    }
+                    let mapped = maps.get(*at)?;
+                    let run = mapped.run();
+                    let i = format::find(run, &key.0)?;
+                    let slice = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
+                    Some(ReadProbeHit::Mapped(*at, Entry::read(slice)))
+                });
+            }
+            for &(space, start, end) in ranges_slice {
+                if has_held
+                    && held_slice
+                        .iter()
+                        .chain(sealed_slice.iter())
+                        .any(|h| h.batch.namespace == space && h.entry(key).is_some())
+                {
+                    return Some(ReadProbeHit::Held(space));
+                }
+                if let Some(slice) = probe_slice.get(start..end)
+                    && let Some(hit) = slice.iter().find_map(|(at, bloom)| {
+                        if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
+                            return None;
+                        }
+                        let mapped = maps.get(*at)?;
+                        let run = mapped.run();
+                        let i = format::find(run, &key.0)?;
+                        let entry_bytes = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
+                        Some(ReadProbeHit::Mapped(*at, Entry::read(entry_bytes)))
+                    })
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        };
+        if count >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
+            let grain = count.div_ceil(par.workers().saturating_mul(2)).max(16);
+            par.for_each_mut_chunks(out.as_mut_slice(), grain, |start, chunk| {
+                for (offset, slot) in chunk.iter_mut().enumerate() {
+                    if let Some(key) = keys.get(start.saturating_add(offset)) {
+                        *slot = probe_one(key);
+                    }
+                }
+            });
+        } else {
+            for (slot, key) in out.iter_mut().zip(keys.iter()) {
+                *slot = probe_one(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads an uncommitted record held in `self.held`/`self.sealed` for `namespace` and `key`.
+    pub(super) fn held_get_record(&self, namespace: Namespace, key: &Key) -> Option<Got<'_>> {
+        self.held_get(namespace, key)
+    }
+
     /// The record under `key`, read in place from its proved segment's mapping: no check (the
     /// segment's bytes were proved once, `Verified`).
     pub fn get(&self, key: &Key) -> Option<Got<'_>> {
@@ -3781,6 +3927,14 @@ impl<A: Allocator + Clone> Plain<A> {
     /// are compared with the put's, with no read of the payload kept. A difference there is two
     /// values under one key, refused; only then are the kept bytes read, to name both.
     pub fn put(&mut self, key: Key, namespace: Namespace, tag: Tag, value: &[u8]) -> Result<Put, PutError> {
+        let crc = record_crc(&key.0, tag, value);
+        self.put_with_crc(key, namespace, tag, value, crc)
+    }
+
+    /// [`Plain::put`] taking a caller-computed [`record_crc`] so hot paths that already hashed
+    /// `value` on worker threads skip redundant serial CRC-32C passes.
+    pub fn put_with_crc(&mut self, key: Key, namespace: Namespace, tag: Tag, value: &[u8], crc: u32) -> Result<Put, PutError> {
+        debug_assert_eq!(crc, record_crc(&key.0, tag, value), "put_with_crc CRC must match format::record_crc");
         let Some(at) = self.cfg.writes.iter().position(|it| *it == namespace) else {
             return Err(PutError::NotWritable { namespace });
         };
@@ -3789,7 +3943,6 @@ impl<A: Allocator + Clone> Plain<A> {
         {
             return Err(PutError::Machine { key, namespace, at, needle });
         }
-        let crc = record_crc(&key.0, tag, value);
         let same = |entry: &Entry| entry.tag == tag && entry.len as usize == value.len() && entry.crc == crc;
         if let Some((held, entry)) = self.held_in(namespace, &key) {
             if same(&entry) {
@@ -3877,6 +4030,147 @@ impl<A: Allocator + Clone> Plain<A> {
             vacant.insert(count);
         }
         Ok(key)
+    }
+
+    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`Plain::index_beside`]: takes `owner_beside`
+    /// (`beside_key(owner)`), packed strictly ascending unique 32-byte key `bytes`, and precomputed
+    /// `crc` (`record_crc(&owner_beside.0, ReservedTag::Index.tag(), bytes)`).
+    ///
+    /// Wire-identical to [`Plain::index_beside`] while skipping `sorted_keys` reallocation/sort,
+    /// `beside_key` BLAKE3 hashing, and serial CRC-32C on the caller's thread.
+    pub fn index_beside_presorted(&mut self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, StoreError> {
+        if bytes.len() % 32 != 0 {
+            return Err(StoreError::Other { what: "a pre-sorted beside index must hold whole 32-byte keys" });
+        }
+        let count = (bytes.len() / 32) as u64;
+        if count > INDEX_KEYS_MOST as u64 {
+            return Err(StoreError::IndexOver { keys: count, most: INDEX_KEYS_MOST as u64 });
+        }
+        if !is_strictly_sorted_keys(bytes) {
+            return Err(StoreError::Other { what: "a pre-sorted beside index must be strictly ascending and deduplicated" });
+        }
+        let index = ReservedTag::Index.tag();
+        self.put_with_crc(owner_beside, Namespace::LOCAL, index, bytes, crc).map_err(|it| it.into_store(index))?;
+        if let HashEntry::Vacant(vacant) = self.indexes_made.entry(owner_beside.0.0) {
+            vacant.insert(count);
+        }
+        Ok(owner_beside)
+    }
+
+    /// Batched twin of [`Plain::index_beside_presorted`]: validates every item (`len % 32 == 0`,
+    /// `count <= INDEX_KEYS_MOST`, strictly ascending) and runs committed-segment `TwoValues`
+    /// probes in parallel through `par` (Rule 21, Rule 25), skipping `sorted_keys`, `beside_key`,
+    /// and serial CRC-32C completely.
+    pub fn index_beside_presorted_batch_par<P: Par>(
+        &mut self,
+        items: &[(Key, &[u8], u32)],
+        par: &P,
+    ) -> Result<(), StoreError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let index = ReservedTag::Index.tag();
+        let Some(local_at) = self.cfg.writes.iter().position(|it| *it == Namespace::LOCAL) else {
+            return Err(PutError::NotWritable { namespace: Namespace::LOCAL }.into_store(index));
+        };
+        // Validate every item's framing, cap, and strict ascending order (in parallel when large).
+        let mut bad: blaze_own::Vec<u8, &A> = blaze_own::Vec::with_capacity_in(items.len(), &self.alloc);
+        bad.resize(items.len(), 0u8);
+        let validate_one = |(key, bytes, crc): (Key, &[u8], u32)| -> u8 {
+            if bytes.len() % 32 != 0 {
+                return 1;
+            }
+            if (bytes.len() / 32) > INDEX_KEYS_MOST {
+                return 2;
+            }
+            if !is_strictly_sorted_keys(bytes) {
+                return 3;
+            }
+            debug_assert_eq!(crc, record_crc(&key.0, index, bytes), "index_beside_presorted_batch_par CRC mismatch");
+            0
+        };
+        if items.len() >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
+            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(16);
+            par.for_each_mut_chunks(bad.as_mut_slice(), grain, |start, chunk| {
+                for (offset, flag) in chunk.iter_mut().enumerate() {
+                    if let Some(&item) = items.get(start.saturating_add(offset)) {
+                        *flag = validate_one(item);
+                    }
+                }
+            });
+        } else {
+            for (flag, &item) in bad.iter_mut().zip(items.iter()) {
+                *flag = validate_one(item);
+            }
+        }
+        for (idx, &code) in bad.iter().enumerate() {
+            match code {
+                0 => {}
+                1 => return Err(StoreError::Other { what: "a pre-sorted beside index must hold whole 32-byte keys" }),
+                2 => {
+                    let count = items.get(idx).map_or(0, |(_, b, _)| (b.len() / 32) as u64);
+                    return Err(StoreError::IndexOver { keys: count, most: INDEX_KEYS_MOST as u64 });
+                }
+                _ => return Err(StoreError::Other { what: "a pre-sorted beside index must be strictly ascending and deduplicated" }),
+            }
+        }
+        drop(bad);
+
+        // Probe committed LOCAL segments in parallel (empty when cold store has 0 mapped segments).
+        let committed = self.check_committed_par(
+            Namespace::LOCAL,
+            items.len(),
+            false,
+            |i| {
+                let (key, bytes, crc) = items.get(i).copied().unwrap_or((Key(ContentId([0; 32])), &[], 0));
+                Entry { key: key.0, tag: index, at: 0, len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), crc }
+            },
+            par,
+        );
+        // Check `TwoValues` and insert into `self.held[local_at]` in deterministic batch order.
+        let mut to_write: blaze_own::Vec<usize, A> = blaze_own::Vec::with_capacity_in(items.len(), self.alloc.clone());
+        for (i, &(key, bytes, crc)) in items.iter().enumerate() {
+            let same = |entry: &Entry| entry.tag == index && entry.len as usize == bytes.len() && entry.crc == crc;
+            if let Some((held, entry)) = self.held_in(Namespace::LOCAL, &key) {
+                if !same(&entry) {
+                    let kept = held.batch.payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, index, bytes)).into_store(index));
+                }
+                continue;
+            }
+            match committed.get(i).copied().unwrap_or(CommittedCheck::Keep) {
+                CommittedCheck::Keep => to_write.push(i),
+                CommittedCheck::SkipSame => {}
+                CommittedCheck::Conflict(mapped, entry) => {
+                    let kept = self.maps[mapped].payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::Committed, entry.tag, kept, index, bytes)).into_store(index));
+                }
+            }
+        }
+        drop(committed);
+
+        // Write unique new entries into `held[local_at]` (guarding intra-batch duplicate keys too).
+        for idx in to_write {
+            let Some(&(key, bytes, crc)) = items.get(idx) else { continue };
+            let same = |entry: &Entry| entry.tag == index && entry.len as usize == bytes.len() && entry.crc == crc;
+            if let Some((held, entry)) = self.held_in(Namespace::LOCAL, &key) {
+                if !same(&entry) {
+                    let kept = held.batch.payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, index, bytes)).into_store(index));
+                }
+                continue;
+            }
+            let held = &mut self.held[local_at];
+            held.batch.put_crc(key, index, bytes, crc).map_err(|it| it.into_store(index))?;
+            held.at.insert(key, held.batch.entries.len() - 1);
+        }
+        for &(key, bytes, _) in items {
+            let count = (bytes.len() / 32) as u64;
+            if let HashEntry::Vacant(vacant) = self.indexes_made.entry(key.0.0) {
+                vacant.insert(count);
+            }
+        }
+        Ok(())
     }
 
     /// [`Plain::root_for`] of INDEXES: the root `name` names the index records `indexes` (each
@@ -8328,7 +8622,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 if held.at.contains_key(&key) {
                     continue;
                 }
-                held.batch.put_known(entry, old.batch.payload(entry)).expect("it fit before");
+                if let Err(err) = held.batch.put_known(entry, old.batch.payload(entry)) {
+                    panic!("it fit before: {err:?}");
+                }
                 held.at.insert(key, held.batch.entries.len() - 1);
             }
         }
@@ -8765,14 +9061,8 @@ impl<A: Allocator + Clone> Plain<A> {
         self.complete_with_par(completion, now_ns, &[], &[], par, effects);
     }
 
-    /// [`Plain::complete`] with the external commit `batches` and `records` kept alive by the
+    /// [`Plain::complete_par`] with the external commit `batches` and `records` kept alive by the
     /// driver across a streamed commit ([`Plain::commit_records`]).
-    #[allow(dead_code, reason = "serial wrapper over complete_with_par")]
-    pub(super) fn complete_with(&mut self, completion: Completion, now_ns: u64, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
-        self.complete_with_par(completion, now_ns, batches, records, &Serial, effects);
-    }
-
-    /// Parallel twin of [`Plain::complete_with`]: verifies large earlier-boot segments through `par`.
     pub(super) fn complete_with_par<P: Par>(
         &mut self,
         completion: Completion,
@@ -8860,7 +9150,9 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_head_read(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::ReadHead(ctx) = &self.phase else { unreachable!() };
+        let Phase::ReadHead(ctx) = &self.phase else {
+            return Err(StoreError::Unasked { op: HEAD_READ, index, phase: self.what() });
+        };
         let ctx = *ctx;
         let Done::Read(bytes) = done else {
             return Err(io("reading the head", &self.head, done).unwrap_or(StoreError::Unasked {
@@ -8869,28 +9161,29 @@ impl<A: Allocator + Clone> Plain<A> {
                 phase: "reading the head",
             }));
         };
-        let read = format::read_head(bytes);
-        if let HeadRead::Refused(why) = &read {
-            return Err(why.clone());
-        }
-        if let HeadRead::Version { found, .. } = read {
-            // A store of the previous layout (rule 26): refused by name, never read as
-            // empty; there is no migration, the store is rebuilt from what made it.
-            return Err(StoreError::Format { what: format::HEAD_SLOT, found, wanted: FORMAT });
-        }
+        let (committed, torn) = match format::read_head(bytes) {
+            HeadRead::Refused(why) => return Err(why),
+            HeadRead::Version { found, .. } => {
+                // A store of the previous layout (rule 26): refused by name, never read as
+                // empty; there is no migration, the store is rebuilt from what made it.
+                return Err(StoreError::Format { what: format::HEAD_SLOT, found, wanted: FORMAT });
+            }
+            HeadRead::Fresh { torn } => (None, torn),
+            HeadRead::Committed(newest, older, torn) => (Some((newest, older)), torn),
+        };
         if bytes.len() < HEAD_LEN {
             // A plain head (or nothing) short of its length: made at its full length
             // and synced before anything else is written, so no flip ever extends or
             // rewrites it. The cut extends with zeros and never touches a byte there.
             if ctx == Ctx::Flip || self.head_made {
-                return Err(StoreError::Head { what: format::HEAD_CUT, at: bytes.len() as u64 });
+                return Err(StoreError::Head {
+                    what: format::HEAD_CUT,
+                    at: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                });
             }
             self.head_made = true;
             // The trace a cut head holds is kept: the zeros the cut adds are not one.
-            self.head_torn = match read {
-                HeadRead::Fresh { torn } | HeadRead::Committed(_, _, torn) => torn,
-                HeadRead::Refused(_) | HeadRead::Version { .. } => None,
-            };
+            self.head_torn = torn;
             // THE FOLDERS FIRST (the module's "Durable names"): the cache directory tag
             // written durably, which makes the store's folder and every folder above it
             // that is missing, each one's name synced into its parent (blaze-core
@@ -8903,10 +9196,7 @@ impl<A: Allocator + Clone> Plain<A> {
             self.phase = Phase::MakeHead;
             return Ok(());
         }
-        let torn = match read {
-            HeadRead::Fresh { torn } | HeadRead::Committed(_, _, torn) => torn.or(self.head_torn.take()),
-            HeadRead::Refused(_) | HeadRead::Version { .. } => None,
-        };
+        let torn = torn.or(self.head_torn.take());
         if let Some(at) = torn
             && ctx == Ctx::Open
         {
@@ -8918,19 +9208,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 why: format!("its slot {at} is torn: a flip a power cut cut short; what no whole generation names is read from the segments' own footers and reported"),
             });
         }
-        match read {
-            HeadRead::Refused(_) | HeadRead::Version { .. } => unreachable!("refused above"),
+        match committed {
             // No whole slot: at an open, what the directory holds is read from the
             // files' own footers and reported (nothing, for a store never written).
-            HeadRead::Fresh { .. } => self.resolved(ctx, Base { slot: None, manifest: Manifest::default() }, true, ctx == Ctx::Open, now_ns, effects),
-            HeadRead::Committed(newest, older, _) => {
-                if ctx == Ctx::Flip && self.plant() == Plant::StaleBase && self.slot.is_some() {
-                    let base = Base { slot: self.slot, manifest: self.manifest.clone() };
-                    return self.resolved(ctx, base, false, false, now_ns, effects);
-                }
-                if ctx == Ctx::Flip && Some(newest) == self.slot {
+            None => self.resolved(ctx, Base { slot: None, manifest: Manifest::default() }, true, ctx == Ctx::Open, now_ns, effects),
+            Some((newest, older)) => {
+                if ctx == Ctx::Flip
+                    && ((self.plant() == Plant::StaleBase && self.slot.is_some()) || Some(newest) == self.slot)
+                {
                     // Nothing flipped since this process last read: its manifest is the base.
-                    let base = Base { slot: self.slot, manifest: self.manifest.clone() };
+                    let base = Base { slot: self.slot, manifest: copy_manifest(&self.manifest) };
                     return self.resolved(ctx, base, false, false, now_ns, effects);
                 }
                 // A torn slot beside it: a newer flip was cut, and the segments it
@@ -8951,9 +9238,13 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_manifest_read(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::ReadManifest { ctx, slots, at, fell_back } = &self.phase else { unreachable!() };
+        let Phase::ReadManifest { ctx, slots, at, fell_back } = &self.phase else {
+            return Err(StoreError::Unasked { op: MANIFEST_READ, index, phase: self.what() });
+        };
         let (ctx, slots, at, fell_back) = (*ctx, *slots, *at, *fell_back);
-        let slot = slots[at].expect("read");
+        let Some(slot) = slots.get(at).and_then(|s| *s) else {
+            return Err(StoreError::Unasked { op: MANIFEST_READ, index, phase: "reading a manifest" });
+        };
         let log = self.log_file(slot.log);
         let bytes = match done {
             Done::Read(bytes) => bytes,
@@ -8972,7 +9263,8 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         };
         let most = self.tiers().segment_most();
-        let manifest = (bytes.len() == slot.manifest_len as usize && crc32c::crc32c(bytes) == slot.manifest_crc)
+        let manifest = (u64::try_from(bytes.len()).ok() == Some(u64::from(slot.manifest_len))
+            && crc32c::crc32c(bytes) == slot.manifest_crc)
             .then(|| Manifest::decode(bytes, most))
             .transpose();
         match manifest {
@@ -9006,7 +9298,11 @@ impl<A: Allocator + Clone> Plain<A> {
             // head holds and extends it with zeros (never a whole-file write: another
             // process may have made the head and flipped since this one read it short,
             // and a Truncate to the length it has is no change).
-            effects.push(Effect::Truncate { file: self.head.share(), len: HEAD_LEN as u64, tag: self.tag(HEAD_MAKE, 1) });
+            effects.push(Effect::Truncate {
+                file: self.head.share(),
+                len: u64::try_from(HEAD_LEN).unwrap_or(u64::MAX),
+                tag: self.tag(HEAD_MAKE, 1),
+            });
         } else if index == 1 {
             // Ordered before `SyncDir` below, which flushes the barriered head bytes and
             // its directory entry together in one hardware sync instead of two.
@@ -9024,11 +9320,17 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_check_log(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::CheckLog { ctx, slots, at, why } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::CheckLog { ctx, slots, at, why } = core::mem::replace(&mut self.phase, Phase::Broken) else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: phase_name });
+        };
         let Done::Listed(listed) = done else {
             return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
         };
-        let log = self.log_file(slots[at].expect("read").log);
+        let Some(slot) = slots.get(at).and_then(|s| *s) else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: "listing" });
+        };
+        let log = self.log_file(slot.log);
         let leaf = log.as_str().rsplit('/').next().unwrap_or(log.as_str());
         if listed.iter().any(|(name, _)| name.as_str().rsplit('/').next() == Some(leaf)) {
             return Err(why);
@@ -9044,6 +9346,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
                 };
                 let current_log = self.slot.map(|it| it.log);
+                let footer_len = u64::try_from(FOOTER).unwrap_or(u64::MAX);
                 let mut left = 0;
                 self.listed.clear();
                 for (name, meta) in listed {
@@ -9058,11 +9361,16 @@ impl<A: Allocator + Clone> Plain<A> {
                         continue;
                     }
                     let file = self.segment_file(id);
-                    if meta.len < FOOTER as u64 {
+                    if meta.len < footer_len {
                         self.lose_orphan(file, id, None);
                         continue;
                     }
-                    effects.push(Effect::Read { file: file.share(), at: meta.len - FOOTER as u64, len: FOOTER, tag: self.tag(FOOTER_READ, self.listed.len() as u32) });
+                    effects.push(Effect::Read {
+                        file: file.share(),
+                        at: meta.len - footer_len,
+                        len: FOOTER,
+                        tag: self.tag(FOOTER_READ, u32::try_from(self.listed.len()).unwrap_or(u32::MAX)),
+                    });
                     self.listed.push((file, id));
                     left += 1;
                 }
@@ -9074,10 +9382,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             FOOTER_READ => {
-                let Phase::Orphans { left } = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Orphans { left } = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 *left -= 1;
                 let left = *left;
-                let (ref file, id) = self.listed[index as usize];
+                let Some((file, id)) = usize::try_from(index).ok().and_then(|i| self.listed.get(i)) else {
+                    return Err(StoreError::Unasked { op: FOOTER_READ, index, phase: "reading orphan footer" });
+                };
+                let id = *id;
                 let file = file.share();
                 let records = match done {
                     Done::Read(bytes) => format::footer_count(bytes),
@@ -9089,13 +9403,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
     #[inline(never)]
     fn complete_map_segment<P: Par>(&mut self, index: u32, done: Done, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Mapping { left, then } = &mut self.phase else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::Mapping { left, then } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: MAP, index, phase: phase_name });
+        };
         *left -= 1;
         let (left, then) = (*left, *then);
         self.on_map_par(index, done, par)?;
@@ -9112,13 +9429,16 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_check_maps<P: Par>(&mut self, index: u32, done: &Done, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::CheckMaps { then } = &self.phase else { unreachable!() };
+        let Phase::CheckMaps { then } = &self.phase else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: self.what() });
+        };
         let then = *then;
         let Done::Listed(listed) = done else {
             return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
         };
         let generation = self.manifest.generation;
-        for (seg, file, why) in core::mem::replace(&mut self.unopened, Vec::new_in(self.alloc.clone())) {
+        let empty = self.alloc_vec();
+        for (seg, file, why) in core::mem::replace(&mut self.unopened, empty) {
             let leaf = file.as_str().rsplit('/').next().unwrap_or(file.as_str());
             if listed.iter().any(|(name, _)| name.as_str().rsplit('/').next() == Some(leaf)) {
                 // Here, and its map failed: the failure, by name, never a loss.
@@ -9133,8 +9453,15 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_sealing(&mut self, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Sealing { left, ids } = &mut self.phase else { unreachable!() };
-        let id = ids.get(index as usize).map(|it| it.0).ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
+        let phase_name = self.what();
+        let Phase::Sealing { left, ids } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: BARRIER, index, phase: phase_name });
+        };
+        let id = usize::try_from(index)
+            .ok()
+            .and_then(|i| ids.get(i))
+            .map(|it| it.0)
+            .ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
         *left -= 1;
         let left = *left;
         if let Some(why) = io("ordering a segment before the flip that seals it", &self.segment_file(id), done) {
@@ -9144,7 +9471,9 @@ impl<A: Allocator + Clone> Plain<A> {
             return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
         }
         if left == 0 {
-            let Phase::Sealing { ids, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("sealing") };
+            let Phase::Sealing { ids, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
+            };
             self.start_flip(Change::Seal { ids }, effects);
         }
         Ok(())
@@ -9152,10 +9481,16 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_removing(&mut self, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Removing { left, then } = &mut self.phase else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::Removing { left, then } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: REMOVE, index, phase: phase_name });
+        };
         *left -= 1;
         let (left, then) = (*left, *then);
-        if let Some(why) = io("unlinking a file retired past its grace period", &self.removing[index as usize], done) {
+        let Some(removing_file) = usize::try_from(index).ok().and_then(|i| self.removing.get(i)) else {
+            return Err(StoreError::Unasked { op: REMOVE, index, phase: "removing" });
+        };
+        if let Some(why) = io("unlinking a file retired past its grace period", removing_file, done) {
             return Err(why);
         }
         if left == 0 {
@@ -9191,15 +9526,24 @@ impl<A: Allocator + Clone> Plain<A> {
     ) -> Result<(), StoreError> {
         match op {
             SEG_TRUNCATE => {
-                let Phase::Writing(writing, _) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let empty_pieces = self.alloc_vec();
+                let Phase::Writing(writing, _) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("making a segment", &writing.file, done) {
                     return Err(why);
                 }
-                let pieces = core::mem::replace(&mut writing.pieces, Vec::new_in(self.alloc.clone()));
-                writing.left = pieces.len() as u32;
+                let pieces = core::mem::replace(&mut writing.pieces, empty_pieces);
+                writing.left = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
                 let file = writing.file.share();
                 for (i, (at, bytes)) in pieces.into_iter().enumerate() {
-                    effects.push(Effect::WriteAt { file: file.share(), at, bytes, tag: self.tag(SEG_PIECE, i as u32) });
+                    effects.push(Effect::WriteAt {
+                        file: file.share(),
+                        at,
+                        bytes,
+                        tag: self.tag(SEG_PIECE, u32::try_from(i).unwrap_or(u32::MAX)),
+                    });
                 }
                 // A streamed copy's or streamed commit's first chunks, behind its header.
                 self.stream_on(effects);
@@ -9207,7 +9551,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             SEG_PIECE => {
-                let Phase::Writing(writing, _) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Writing(writing, _) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("writing a segment", &writing.file, done) {
                     return Err(why);
                 }
@@ -9230,11 +9577,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 // chunks once every payload chunk is asked, its footer after the last.
                 self.stream_on(effects);
                 self.commit_stream_on(batches, records, effects);
-                let Phase::Writing(writing, _) = &self.phase else { unreachable!("streaming keeps the phase") };
+                let Phase::Writing(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if writing.left > 0 {
                     return Ok(());
                 }
-                let Phase::Writing(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Writing(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if writing.stream.is_some() {
                     // A copy, under its temporary name: named by its digest now.
                     self.named_copy(*writing, *why, effects);
@@ -9243,7 +9595,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9259,20 +9611,30 @@ impl<A: Allocator + Clone> Plain<A> {
     ) -> Result<(), StoreError> {
         match op {
             SEG_RENAME => {
-                let Phase::Renaming(writing, _) = &self.phase else { unreachable!() };
+                let Phase::Renaming(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("renaming a merge's copy to its digest's name", &writing.file, done) {
                     return Err(why);
                 }
-                let Phase::Renaming(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Renaming(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 self.segment_done(*writing, *why, batches, records, effects);
                 Ok(())
             }
             SEG_UNWRITE => {
-                let Phase::Unwriting { temp, .. } = &self.phase else { unreachable!() };
+                let Phase::Unwriting { temp, .. } = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("removing a merge's copy whose bytes are named already", temp, done) {
                     return Err(why);
                 }
-                let Phase::Unwriting { writing, why, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Unwriting { writing, why, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Why::Compact { candidates, stats } = &*why
                     && candidates.contains(&writing.seg.id)
                 {
@@ -9298,18 +9660,23 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             SEG_SYNC => {
-                let Phase::SyncingSegment(writing, _) = &self.phase else { unreachable!() };
+                let Phase::SyncingSegment(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("ordering a segment", &writing.file, done) {
                     return Err(why);
                 }
                 if !matches!(done, Done::Ordered | Done::Synced) {
                     return Err(StoreError::Unasked { op: SEG_SYNC, index, phase: "ordering a segment" });
                 }
-                let Phase::SyncingSegment(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::SyncingSegment(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 self.segment_written(Synced::by_sync(*writing), *why, batches, records, effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9317,7 +9684,10 @@ impl<A: Allocator + Clone> Plain<A> {
     fn complete_flip_acquire(&mut self, op: u8, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
         match op {
             REMOVE => {
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 flip.early -= 1;
                 if flip.early == 0
                     && let Some(first) = flip.deferred.take()
@@ -9330,7 +9700,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 // `bloom` is a rebuildable acceleration sidecar: staging failure outside the lock
                 // never aborts the flip; fall through to acquiring `flip` with `bloom_staged = None`,
                 // the loss counted in the report (`Report::bloom_stage_failed`).
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 flip.bloom_staging = false;
                 if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
                     flip.bloom_staged = None;
@@ -9346,7 +9719,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     Ok(())
                 }
                 Done::Contended => {
-                    let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                    let phase_name = self.what();
+                    let Phase::Flipping(flip) = &mut self.phase else {
+                        return Err(StoreError::Unasked { op, index, phase: phase_name });
+                    };
                     // This flip's earlier asks, then this one's step ([`lock_step`]).
                     let earlier = flip.waits;
                     flip.waits += 1;
@@ -9374,7 +9750,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 effects.push(Effect::Lock { file: self.flip.share(), mode: LockMode::Exclusive, tag: self.tag(LOCK, 0) });
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9382,7 +9758,10 @@ impl<A: Allocator + Clone> Plain<A> {
     fn complete_flip_log(&mut self, op: u8, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
         match op {
             LOG_TRUNCATE => {
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("making a manifest log", &flip.log, done) {
                     return Err(why);
                 }
@@ -9392,7 +9771,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             LOG_WRITE => {
-                let Phase::Flipping(flip) = &self.phase else { unreachable!() };
+                let Phase::Flipping(flip) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("writing a manifest", &flip.log, done) {
                     return Err(why);
                 }
@@ -9406,7 +9787,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             LOG_SYNC => {
-                let Phase::Flipping(flip) = &self.phase else { unreachable!() };
+                let Phase::Flipping(flip) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("ordering a manifest log", &flip.log, done) {
                     return Err(why);
                 }
@@ -9437,7 +9820,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 // When `RenameUnsynced` succeeded (`Done::Renamed`), the temp file was atomically
                 // consumed so clear `bloom_staged`; otherwise leave `bloom_staged` so `flipped()`
                 // removes the unused temp file after unlock.
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if matches!(done, Done::Renamed) {
                     flip.bloom_staged = None;
                 } else if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
@@ -9447,7 +9833,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.write_slot(effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9499,7 +9885,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.flipped(effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9650,6 +10036,21 @@ fn laid_of<A: Allocator + Clone>(mut out: Batch, alloc: A) -> Result<Laid<A>, St
     Ok(Laid { pieces, index_at, run, namespace })
 }
 
+/// Whether `bytes` (length a multiple of 32) holds strictly ascending, unique 32-byte keys.
+fn is_strictly_sorted_keys(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(32);
+    let Some(mut prev) = chunks.next() else {
+        return true;
+    };
+    for cur in chunks {
+        if prev >= cur {
+            return false;
+        }
+        prev = cur;
+    }
+    true
+}
+
 /// `keys` sorted and each once, as the 32-byte array a root's or an index's record holds: in
 /// `alloc`, scratch of the one put that copies it into its batch.
 fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
@@ -9683,6 +10084,22 @@ fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
     }
     bytes.truncate(kept * 32);
     bytes
+}
+
+fn copy_manifest(src: &Manifest) -> Manifest {
+    let mut out = Manifest::default();
+    out.generation = src.generation;
+    out.segments.extend_from_slice(&src.segments);
+    out.leases.extend_from_slice(&src.leases);
+    out.retired.extend_from_slice(&src.retired);
+    out.roots.reserve(src.roots.len());
+    for root in &src.roots {
+        let mut name: String = Default::default();
+        name.reserve(root.name.len());
+        name.push_str(root.name.as_str());
+        out.roots.push(Root { name, key: root.key, generation: root.generation, expires_ns: root.expires_ns });
+    }
+    out
 }
 
 fn lost_orphan() -> String {

@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/v2/profile.txt`) and a stack sample answer which item took the time, and a speed PR quotes before and after from the spans. Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: a span names every stretch of worker time, `self_cpu_ns` is filled, the profile (`.blaze/profile.txt`) and a stack sample answer which item took the time, and a speed PR quotes before and after from the spans. Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
@@ -11,45 +11,46 @@ description: "How a slow thing is found and fixed: a span names every stretch of
 
 Anything slow is a P0 until a span names it, and anything large until the profile says what held it
 (bytes by allocator tag, each task's peak, the allocation samples); the trace comes before the fix.
-Every command writes that profile through the one allocator, bstd's one telemetry report (`Report`,
-`crates/blaze-std/src/telemetry.rs`, end-state.md D178) and the command's `.blaze/v2/profile.txt`: a
-new command, path or task kind that writes none is itself the P0, fixed before its numbers are
-discussed, and it gets no second accounting or summary line computed apart from the profile. Every
-stretch of worker time sits under a span (`cx.span`, or blaze-trace's `info_span!(target: "blaze",
-...)`) that names the work: the macro path for a proc-macro expansion, the package, version and
-target kind for a unit, the query and key, the creator of a scope being waited on. Its own use
-(time, instructions, allocations, waits) is filled, so the report (`--stats`) says which item took
-the time and whether it was busy or waiting. A sampler stack or a guess from a log is a lead. The PR
-that makes something faster quotes the before and after from those spans. Every throughput or
-latency number reported (a benchmark, a commit, a PR, a reply) names its core count and is stated
+Whenever anything seems slower than it should be or you are unsure why work is taking long,
+immediately spin up a subagent to sample/trace it and fix the root cause from first principles
+rather than waiting blindly or accepting slowness. Every command writes that profile through the one
+allocator, bstd's one telemetry report (`Report`, `crates/blaze-std/src/telemetry.rs`, end-state.md
+D178) and the command's `.blaze/profile.txt`: a new command, path or task kind that writes none is
+itself the P0, fixed before its numbers are discussed, and it gets no second accounting or summary
+line computed apart from the profile. Every stretch of worker time sits under a span (`cx.span`, or
+blaze-trace's `info_span!(target: "blaze", ...)`) that names the work: the macro path for a
+proc-macro expansion, the package, version and target kind for a unit, the query and key, the
+creator of a scope being waited on. Its own use (time, instructions, allocations, waits) is filled,
+so the report (`--stats`) says which item took the time and whether it was busy or waiting. A
+sampler stack or a guess from a log is a lead. Whenever proposing or reporting an algorithmic
+runtime or memory improvement, state what was wrong in the old algorithm (e.g. `O(N^2)` rescan,
+dense matrix over a sparse graph, or repeated per-instance work) and the exact replacement
+algorithm/data structure and its complexity alongside the before and after spans. Every throughput
+or latency number reported (a benchmark, a commit, a PR, a reply) names its core count and is stated
 per core (`MB/s/core`, `GB/s/core`, `ops/s/core`, `ns/op/core`); an aggregate shows both (`38.7 GB/s
 across 18 cores = 2.15 GB/s/core`), never a bare `MB/s` that hides whether the run was 1 core or 18.
 
 ## incremental-first (rule 60)
 
-What blaze is for is the time between an edit and its result, so that is what is measured, profiled
-and fixed first. When two things trade, the order is: incremental compile time, on enormous crates
-and files too and after a restart with nothing running, with lints as fast as it; then memory use;
-then cold compile time; then disk cleanup that never blocks a build; then disk use. A live process
-is allowed where it is wanted, ideally not, and a restart never costs a re-index. The remote cache
-(publishing and fetching records) is supported and off unless chosen; it is not in the order:
-nothing is designed around it or traded against these, and a new checkout is served by the machine's
-own content-deduplicated store. Caches are shared across worktrees with no setting, tests are
-incremental (only the changed ones rerun), and the data is laid out for it (columns, structure of
-arrays). The edit loop is these operations, each on real large workspaces
-(`verify-on-real-projects`: paradigmxyz/reth, tempoxyz/tempo and blaze itself), on a typical Mac,
-each reported against its floor (`sota-first`): a no-op; a comment edit; a private body edit; a
-signature edit with N dependents; adding an item; adding a derive; the first edit after a cold
-build; an edit in a fresh process (the normal case, since a command answers and exits:
-`no-state-between-requests`); and the memory held between edits (none outside a build's helper
-process). When incremental work and cold-build work compete for time, incremental wins, and a
-cold-build cost is accepted where it buys a faster edit (work done once at build end so an edit need
-not redo it, records written so a restart can read them). Cold builds are not ignored: every design
-keeps the door open to a fast cold build (nothing that makes cold time worse than linear in the
-work, no structure that only an edit can use), a cold build that fails or regresses badly is still a
-bug, and its numbers are still recorded; but tuning cold time is not picked ahead of an open
-incremental item until the owner says the priority has changed. Say which of the two a speed change
-is for, and quote the edit-loop numbers with it.
+What blaze is for is the shortest time from an edit to its result — on realistic multi-million-line
+monorepos, enormous crates, enormous files, and even after a machine restart with nothing running.
+**A crate can be arbitrarily big or small: NEVER design caching, allocation (bump frames), sharding,
+or invalidation at crate granularity.** A 500k-LOC crate must compile, allocate, and invalidate just
+as smoothly as 500 1k-LOC crates. When goals conflict, earlier wins strictly: (1) incremental
+compile time = fast lints (including incremental tests: only rerun tests whose observed inputs
+changed), (2) remote/P2P cache (R2 / LAN peer fetch & automatic cross-worktree sharing), (3) memory
+use, (4) cold compile time, (5) non-blocking disk GC, (6) disk use. Optimize for both 128-core
+servers (Graviton 5 / EPYC: per-worker bump frames, sharded singleflight, SoA packed arrays, zero
+global dep graph in RAM) and typical Apple Silicon Macs, using our full ownership of the language
+(`inline for` replacing proc macros, `#![blaze::sans_io]`, `#[blaze::pure]`), `bstd`, ABI, and
+non-LLVM LIR/SOTA optimizer (lazy JIT + persisted PGO). **Goldilocks granularity (avoid both
+extremes):** never use coarse crate-wide invalidation or crate-scoped bump frames, AND never
+fragment into millions of tiny per-AST-node records that explode post-reboot edge loading or die on
+R2/HTTP RTT. Use bounded content-sized grains: (a) file outline with item-relative spans so
+untouched items in huge files keep identical hashes; (b) per-module export/bloom `Names` cells +
+per-item `Head` + inverted `(Trait, SelfShape)` `Impls` buckets; (c) per-body `ItemKey` records
+packed into immutable SoA CAS segments (64 KiB–4 MiB) for O(1) R2/LAN range-GETs and zero-reindex
+post-reboot `mmap`. A daemon/helper is optional; a restart must never force a re-index.
 
 ## per-core-units (rule 84)
 
@@ -69,13 +70,31 @@ See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target:
+**ms > seconds > minutes**. If verifying a single change takes minutes (e.g. a full AOT
+self-rebuild, cache-busting recompiles, or an end-to-end suite that fails only at the very end),
+STOP immediately and build a faster loop first — an isolated unit/DST repro (ms), targeted crate
+test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
+cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
+up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
+verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
+
+## soa-for-parallel-vecs (rule 95)
+
+Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
+indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
+parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
+power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
+columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
+`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
+`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
+append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
+(`narrow-collection-views`).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

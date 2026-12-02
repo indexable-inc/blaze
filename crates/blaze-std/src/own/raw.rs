@@ -81,7 +81,7 @@ fn is_tuple_like(id: TypeId) -> bool {
         return false;
     }
     let name = field_name(id, 0, 0).as_bytes();
-    name.len() == 1 && name[0] == b'0'
+    matches!(name, [b'0'])
 }
 
 /// How many variants: an enum's, one for anything else.
@@ -205,7 +205,7 @@ pub fn name(id: TypeId) -> &'static str {
 }
 
 /// The first `len` bytes of `bytes` as text.
-#[blaze::pure]
+#[blaze::pure(trusted = "from_raw_parts constructs a read-only subslice of bytes without mutating ambient state")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn text(bytes: &[u8], len: usize) -> &str {

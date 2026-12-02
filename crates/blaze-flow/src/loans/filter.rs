@@ -5,7 +5,7 @@
 //! point where that holder is dead.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec};
 use core::alloc::Allocator;
 
 use super::solver::{Exhausted, Meter};
@@ -60,22 +60,25 @@ impl<T: Copy, A: Allocator + Copy> Rows<T, A> {
     }
 }
 
+const ORIGIN_REACHES_PLACEHOLDER: u8 = 1 << 0;
+const ORIGIN_INTO_MARKED: u8 = 1 << 1;
+
 /// A generation per walk avoids clearing O origins for every sparse live row.
 struct Walk<A: Allocator> {
-    seen: Vec<usize, A>,
     stack: Vec<Origin, A>,
 }
 
 impl<A: Allocator + Copy> Walk<A> {
-    fn seed(&mut self, origin: Origin, generation: usize) {
-        if self.seen[origin.index()] != generation {
-            self.seen[origin.index()] = generation;
+    fn seed(&mut self, seen: &mut [usize], origin: Origin, generation: usize) {
+        if seen[origin.index()] != generation {
+            seen[origin.index()] = generation;
             self.stack.push(origin);
         }
     }
 
     fn close(
         &mut self,
+        seen: &mut [usize],
         graph: &Rows<Origin, A>,
         generation: usize,
         restrict_to: Option<usize>,
@@ -85,8 +88,8 @@ impl<A: Allocator + Copy> Walk<A> {
             let row = graph.row(origin.index());
             meter.charge(1 + row.len())?;
             for &next in row {
-                if restrict_to.is_none_or(|allowed| self.seen[next.index()] == allowed) {
-                    self.seed(next, generation);
+                if restrict_to.is_none_or(|allowed| seen[next.index()] == allowed) {
+                    self.seed(seen, next, generation);
                 }
             }
         }
@@ -130,25 +133,27 @@ pub(super) fn candidates<A: Allocator + Copy>(
     } else {
         (&forward, &backward)
     };
-    let mut seen = Vec::with_capacity_in(count, alloc);
-    seen.resize(count, usize::MAX);
-    let mut walk = Walk { seen, stack: Vec::with_capacity_in(count, alloc) };
+    // Single SoA slab for all per-origin scratch columns: `(seen, visit_epoch, dead_at, flags)`.
+    let mut origin_state: Soa<(usize, u64, u32, u8), A> =
+        Soa::from_elem_in((usize::MAX, 0u64, u32::MAX, 0u8), count, alloc);
+    let (seen, visit_epoch, dead_at, origin_flags) = origin_state.columns_mut();
+    let mut walk = Walk { stack: Vec::with_capacity_in(count, alloc) };
 
     if !loans.is_empty() {
         const SHORT_SPAN_MAX: u32 = 64;
         const SHORT_REACH_MAX: usize = 16;
 
         // Precompute which origins can reach any placeholder along `outgoing` (live at every point).
-        let mut reaches_placeholder = Vec::with_capacity_in(count, alloc);
-        reaches_placeholder.resize(count, false);
         if !placeholders.is_empty() {
             let ph_gen = 0usize;
             for &ph in &placeholders {
-                walk.seed(ph, ph_gen);
+                walk.seed(seen, ph, ph_gen);
             }
-            walk.close(incoming, ph_gen, None, meter)?;
-            for (i, slot) in reaches_placeholder.iter_mut().enumerate() {
-                *slot = walk.seen[i] == ph_gen;
+            walk.close(seen, incoming, ph_gen, None, meter)?;
+            for (&s, flag) in seen.iter().zip(origin_flags.iter_mut()) {
+                if s == ph_gen {
+                    *flag |= ORIGIN_REACHES_PLACEHOLDER;
+                }
             }
         }
 
@@ -164,8 +169,6 @@ pub(super) fn candidates<A: Allocator + Copy>(
             }
         }
 
-        let mut visit_epoch = Vec::with_capacity_in(count, alloc);
-        visit_epoch.resize(count, 0u64);
         let mut epoch = 0u64;
         let mut visited_buf = Vec::new_in(alloc);
         let mut dfs_stack = Vec::new_in(alloc);
@@ -176,7 +179,7 @@ pub(super) fn candidates<A: Allocator + Copy>(
         for (i, row) in flow.loans.iter().enumerate() {
             let loan = Loan(i as u32);
             let orig = row.origin;
-            if !reaches_placeholder[orig.index()] {
+            if (origin_flags[orig.index()] & ORIGIN_REACHES_PLACEHOLDER) == 0 {
                 epoch += 1;
                 visited_buf.clear();
                 dfs_stack.clear();
@@ -256,8 +259,6 @@ pub(super) fn candidates<A: Allocator + Copy>(
                 meter,
                 alloc,
             )?;
-            let mut dead_at = Vec::with_capacity_in(count, alloc);
-            dead_at.resize(count, u32::MAX);
 
             meter.charge(flow.stmts.len())?;
             for s in 0..flow.stmts.len() {
@@ -276,7 +277,9 @@ pub(super) fn candidates<A: Allocator + Copy>(
                             continue;
                         }
                         let oi = row.origin.index();
-                        if reaches_placeholder[oi] || facts.is_live(flow, pt, row.origin) {
+                        if (origin_flags[oi] & ORIGIN_REACHES_PLACEHOLDER) != 0
+                            || facts.is_live(flow, pt, row.origin)
+                        {
                             loans[loan.index()] = true;
                             continue;
                         }
@@ -349,12 +352,12 @@ pub(super) fn candidates<A: Allocator + Copy>(
     walk_gen += 1;
     for (i, row) in flow.loans.iter().enumerate() {
         if loans[i] {
-            walk.seed(row.origin, loan_walk);
+            walk.seed(seen, row.origin, loan_walk);
         }
     }
-    walk.close(outgoing, loan_walk, None, meter)?;
+    walk.close(seen, outgoing, loan_walk, None, meter)?;
     for (i, keep) in origins.iter_mut().enumerate() {
-        *keep = walk.seen[i] == loan_walk;
+        *keep = seen[i] == loan_walk;
     }
 
     // Only keep placeholder-bridge origins (and enable per-point placeholder closure in the
@@ -367,21 +370,19 @@ pub(super) fn candidates<A: Allocator + Copy>(
             .transpose()?;
         let mut unproven_from = Vec::new_in(alloc);
         let mut unproven_into = Vec::new_in(alloc);
-        let mut into_marked = Vec::with_capacity_in(count, alloc);
-        into_marked.resize(count, false);
         let mut reached_ph = Vec::new_in(alloc);
 
         for &from in &placeholders {
             let reach_gen = walk_gen;
             walk_gen += 1;
             reached_ph.clear();
-            walk.seed(from, reach_gen);
+            walk.seed(seen, from, reach_gen);
             while let Some(u) = walk.stack.pop() {
                 let row = forward.row(u.index());
                 meter.charge(1 + row.len())?;
                 for &v in row {
-                    if walk.seen[v.index()] != reach_gen {
-                        walk.seen[v.index()] = reach_gen;
+                    if seen[v.index()] != reach_gen {
+                        seen[v.index()] = reach_gen;
                         if flow.placeholder[v.index()] {
                             reached_ph.push(v);
                         }
@@ -395,19 +396,19 @@ pub(super) fn candidates<A: Allocator + Copy>(
             let known_gen = if let Some(ref known_out) = known_out {
                 let kg = walk_gen;
                 walk_gen += 1;
-                walk.seed(from, kg);
-                walk.close(known_out, kg, None, meter)?;
+                walk.seed(seen, from, kg);
+                walk.close(seen, known_out, kg, None, meter)?;
                 Some(kg)
             } else {
                 None
             };
             let mut from_unproven = false;
             for &into in &reached_ph {
-                let is_known = known_gen.is_some_and(|kg| walk.seen[into.index()] == kg);
+                let is_known = known_gen.is_some_and(|kg| seen[into.index()] == kg);
                 if !is_known {
                     from_unproven = true;
-                    if !into_marked[into.index()] {
-                        into_marked[into.index()] = true;
+                    if (origin_flags[into.index()] & ORIGIN_INTO_MARKED) == 0 {
+                        origin_flags[into.index()] |= ORIGIN_INTO_MARKED;
                         unproven_into.push(into);
                     }
                 }
@@ -422,18 +423,18 @@ pub(super) fn candidates<A: Allocator + Copy>(
             let placeholder_walk = walk_gen;
             walk_gen += 1;
             for &from in &unproven_from {
-                walk.seed(from, placeholder_walk);
+                walk.seed(seen, from, placeholder_walk);
             }
-            walk.close(&forward, placeholder_walk, None, meter)?;
+            walk.close(seen, &forward, placeholder_walk, None, meter)?;
             // Intersect forward reach from unproven sources with backward reach from unproven
             // targets. A dead branch or an already-proven pair cannot witness an unproven relation.
             let between_placeholders = walk_gen;
             for &into in &unproven_into {
-                walk.seed(into, between_placeholders);
+                walk.seed(seen, into, between_placeholders);
             }
-            walk.close(&backward, between_placeholders, Some(placeholder_walk), meter)?;
+            walk.close(seen, &backward, between_placeholders, Some(placeholder_walk), meter)?;
             for (i, keep) in origins.iter_mut().enumerate() {
-                *keep |= walk.seen[i] == between_placeholders;
+                *keep |= seen[i] == between_placeholders;
             }
         }
     }

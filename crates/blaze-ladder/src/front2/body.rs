@@ -1709,9 +1709,23 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
             body.self_ = spec_head.self_;
         }
     }
+    if let Some(c) = container
+        && !store.trait_defs.contains_key(&c)
+        && store.impl_or_provisional(c).is_none()
+        && let Some(lib) = keys.library_in(names, c)
+    {
+        let parent_want = match names.detail_of(lib) {
+            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
+            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
+            _ => None,
+        };
+        if let Some(parent_want) = parent_want {
+            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+        }
+    }
     if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert(at, own);
+            body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());
         }
     }
@@ -1840,9 +1854,23 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
     let mut body = lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)?;
     // The body's own trait is in scope in it, imported or not (own_trait.rs: `impl
     // core::hash::Hash for X { .. self.field.hash(state) .. }`); `traits` stays sorted.
+    if let Some(c) = container
+        && !store.trait_defs.contains_key(&c)
+        && store.impl_or_provisional(c).is_none()
+        && let Some(lib) = keys.library_in(names, c)
+    {
+        let parent_want = match names.detail_of(lib) {
+            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
+            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
+            _ => None,
+        };
+        if let Some(parent_want) = parent_want {
+            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+        }
+    }
     if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert(at, own);
+            body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());
         }
     }

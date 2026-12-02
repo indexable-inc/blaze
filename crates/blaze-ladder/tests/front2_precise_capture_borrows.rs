@@ -60,7 +60,7 @@ fn main() {}
 fn a_callers_borrows_follow_the_opaques_captures() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/cap/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -97,7 +97,7 @@ fn a_callers_borrows_follow_the_opaques_captures() {
 fn an_opaques_region_bound_keeps_only_that_region_live() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/cap/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {

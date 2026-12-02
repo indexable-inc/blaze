@@ -169,6 +169,7 @@ fn eh_out_exported_program_lands_and_exits_42() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut file = Vec::new_in(blaze_own::testing::heap().alloc());
     export(&program, Platform::MacosArm64, &mut file, blaze_own::testing::heap().alloc()).unwrap();
@@ -545,6 +546,7 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut file_v1 = Vec::new_in(alloc);
     export(&prog, Platform::MacosArm64, &mut file_v1, alloc).unwrap();

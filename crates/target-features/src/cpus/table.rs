@@ -665,20 +665,6 @@ pub(super) static TARGETS: &[(&str, Cpus)] = &[
             &["crt-static"],
         ],
     }),
-    ("wasm64-blaze-wasip1", Cpus {
-        names: &[
-            ("bleeding-edge", 0),
-            ("generic", 1),
-            ("lime1", 2),
-            ("mvp", 3),
-        ],
-        sets: &[
-            &["atomics", "bulk-memory", "crt-static", "exception-handling", "extended-const", "gc", "multivalue", "mutable-globals", "nontrapping-fptoint", "reference-types", "relaxed-simd", "sign-ext", "simd128", "tail-call"],
-            &["bulk-memory", "crt-static", "multivalue", "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext"],
-            &["crt-static", "extended-const", "multivalue", "mutable-globals", "nontrapping-fptoint", "sign-ext"],
-            &["crt-static"],
-        ],
-    }),
     ("x86_64-apple-darwin", Cpus {
         names: &[
             ("alderlake", 0),

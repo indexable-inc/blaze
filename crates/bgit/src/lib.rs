@@ -18,6 +18,7 @@ mod net_driver;
 mod porcelain;
 mod remote_transport;
 mod status_driver;
+mod vfs_cli;
 mod vfs_driver;
 mod worktree_driver;
 
@@ -169,7 +170,10 @@ pub(crate) fn resolve_bgit_binary() -> PathBuf {
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
     let mut cur = fs::canonicalize(start).ok().unwrap_or_else(|| start.to_path_buf());
     for _ in 0..64 {
-        if cur.join(".bgit/VERSION").is_file() || cur.join(".git").exists() {
+        if cur.join(".bgit/VERSION").is_file()
+            || cur.join("vfs.bgws").is_file()
+            || cur.join(".git").exists()
+        {
             return Some(cur);
         }
         if !cur.pop() {
@@ -882,6 +886,10 @@ fn dispatch<'a>(
         "fetch" => porcelain::cmd_fetch(matches, cwd, alloc, io),
         "pull" => porcelain::cmd_pull(matches, cwd, alloc, io),
         "worktree" => cmd_worktree(matches, cwd, use_color, alloc, io),
+        "vfs" => vfs_cli::cmd_vfs(matches, cwd, use_color, alloc, io),
+        "tx" => vfs_cli::cmd_tx(matches, cwd, alloc, io),
+        "squash" => vfs_cli::cmd_squash(matches, cwd, alloc, io),
+        "key" => vfs_cli::cmd_key(matches, alloc, io),
         "mount" => cmd_mount(matches, cwd, alloc, io),
         "unmount" => cmd_unmount(matches, cwd, io),
         "__vfs-serve" => cmd_internal_vfs_serve(matches, cwd, alloc),

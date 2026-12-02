@@ -959,12 +959,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         left_out: &mut bool,
         first_unmet: &mut Option<ItemKey>,
     ) -> Result<Option<Ty>, Stop> {
-        let cands = self.reads.inherent(shape, seg.name)?;
+        let mut cands: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
+        self.ty.inherent_into(shape, seg.name, &mut self.reads, &mut cands)?;
         let mut found: Option<(ItemKey, ItemKey, AssocKind)> = None;
         let mut count = 0u32;
         // An item listed twice counts once (a handful of candidates: the scan is short).
-        for (i, cand) in cands.iter().enumerate() {
-            if cands[..i].iter().any(|c| c.item == cand.item) {
+        for (i, cand) in cands.as_slice().iter().enumerate() {
+            if cands.as_slice()[..i].iter().any(|c| c.item == cand.item) {
                 continue;
             }
             match self.impl_applies_clauses(cand.container, self_ty)? {

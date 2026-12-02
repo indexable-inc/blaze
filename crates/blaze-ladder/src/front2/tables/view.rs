@@ -152,7 +152,7 @@ impl<'t, 'n> Tables<'t, 'n> {
 
     fn root(self, krate: usize) {
         if let Some(krate) = self.prefix(krate) {
-            self.cell(NameCell::Root { krate });
+            self.reads.root(krate);
         }
     }
 
@@ -517,7 +517,7 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     }
 
     fn impls_read(self, read: TableRead) {
-        self.reads.read(read);
+        self.reads.read_once_hint(read);
     }
 
     fn asking(self, ask: Option<blaze_typeck::Asking>) {

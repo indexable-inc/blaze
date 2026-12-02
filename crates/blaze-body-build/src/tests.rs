@@ -2683,4 +2683,75 @@ fn coroutine_state_machine_executes_poll_resume_cancel_and_panics() {
     let _ = guard_a;
 }
 
+#[test]
+fn build_unified_bzir01_offset_of_and_cstr_zero_copy() {
+    use blaze_body::{
+        BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand, Span, StmtKind,
+        UnifiedInput, Value,
+    };
+    use blaze_typeck::{Mutbl, Name, PNode, PortableTys, UintTy};
+
+    let mut from = PortableTys::new_in(heap());
+    let u8_ty = from.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u64_ty = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let usize_ty = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    let pair_l = from.intern_list(&[u8_ty, u64_ty]).unwrap();
+    let pair_ty = from.intern(PNode::Tuple(pair_l)).unwrap();
+    let slice_u8 = from.intern(PNode::Slice(u8_ty)).unwrap();
+    let ref_slice_u8 = from.intern(PNode::Ref(Mutbl::Not, slice_u8)).unwrap();
+
+    // Build body computing `offset_of!((u8, u64), 1)` (8 bytes) plus materializing a `ConstKind::CStr`.
+    let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+    let ret = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctmp = bb.new_local(LocalDecl { ty: ref_slice_u8, kind: LocalKind::Temp(blaze_typeck::ExprId(0), blaze_body::Role::Value), mutbl: Mutbl::Mut });
+    let entry = bb.new_block(BodyBlockKind::Normal);
+    bb.start(entry);
+    let cstr_c = bb.new_c_str(b"hi\0", ref_slice_u8);
+    let ctmp_p = bb.local_place(ctmp);
+    bb.assign(ctmp_p, Value::Use(Operand::Const(cstr_c)), Span::default());
+    let (fs, fl) = bb.new_offset_of_fields(&[Name::of_index(1)]);
+    let ret_p = bb.local_place(ret);
+    bb.assign(ret_p, Value::OffsetOf { ty: pair_ty, fields_start: fs, fields_len: fl }, Span::default());
+    bb.terminate(StmtKind::Return, Span::default());
+    let body = bb.finish().expect("valid body");
+
+    let input = UnifiedInput {
+        owner: ITEM,
+        flags: 0,
+        tys: from.view(),
+        record_schemas: &[],
+        record_names: &[],
+        root_body: body.view(),
+        sub_bodies: &[],
+        refs: &[],
+        ref_strings: &[],
+        closures: &[],
+        coroutines: &[],
+        sub_consts: &[],
+        local_items: &[],
+        opaques: &[],
+        fmt_templates: &[],
+        fmt_data: &[],
+        item_sites: &[],
+        poly_usage: &[],
+        inline_for_tpl: &[],
+    };
+    let bytes = blaze_body::unified::encode(&input, heap()).expect("encodes BZIR01");
+    let verified = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+
+    let mut g = PortableTys::new_in(heap());
+    let world = World { panic: Panic::Abort };
+    let built = crate::build_unified(
+        verified,
+        &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+        &world,
+        heap(),
+    )
+    .expect("build_unified builds cleanly");
+    let out = blaze_lir::eval::run_in(built.func.view(), &[], 1_000, heap()).expect("evaluates");
+    let vals = returned(out);
+    assert_eq!(vals.len(), 1);
+    assert_eq!(vals[0], Val::Int(8), "offset_of!((u8, u64), 1) must be 8");
+}
+
 mod become_refusals;

@@ -36,15 +36,31 @@ enum Ignore {
     /// A store error of persisting a dep/toolchain typed record after the first: the first is
     /// kept ([`StoreTyped::persist_error`]) and fails the command (engine_export.rs `keep_roots`).
     AfterTheFirst,
+    /// A [`TypedReadError`] formatted into [`ShownTypedReadError`] for `TypedGap::Read`'s boxed
+    /// `dyn core::error::Error`: its full message is preserved and returned in `TypedGap::Read`.
+    BoxedAsWords,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::AfterTheFirst => "after-the-first: the first persist error of the pass is kept and returned (engine_export.rs `keep_roots`), so the command fails by it",
+            Ignore::BoxedAsWords => "boxed-as-words: TypedReadError is formatted into ShownTypedReadError and returned inside TypedGap::Read; no error is lost",
         }
     }
 }
+
+/// Formatted [`TypedReadError`] carried inside `TypedGap::Read`'s `Box<dyn core::error::Error>`.
+#[derive(Debug)]
+struct ShownTypedReadError(blaze_own::String<blaze_own::Alloc<'static>>);
+
+impl fmt::Display for ShownTypedReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
+impl core::error::Error for ShownTypedReadError {}
 
 /// The form of a kept body's key: raised with `blaze_body::KEPT_VERSION` or the body's
 /// `blaze_body::VERSION`, so a record of another form is never found under a new key.
@@ -118,6 +134,113 @@ pub(crate) fn open<'b, A: Allocator + Copy>(body: Name, key: Key, bytes: &'b [u8
         return Err(BodyRecordError::WrongBytes { body, key, found });
     }
     blaze_body::kept::open(bytes, alloc).map_err(|why| BodyRecordError::Kept { body, key, why })
+}
+
+// ---- THE UNIFIED `BZIR01` BODY IR RECORD (Pillar #1) -------------------------------------
+
+/// Domain tag for content-addressed `BZIR01` unified body records in CAS.
+const BODY_IR_FORM: &str = "blaze-cli engine unified body ir bzir01 key 1";
+
+/// Deterministic CAS key of a canonical `BZIR01` byte buffer (rule 21 & rule 25).
+pub(crate) fn body_ir_key(bytes: &[u8]) -> blaze_cas::Key {
+    let mut h = blaze_ids::Hasher::new(BODY_IR_FORM);
+    h.update(&blaze_body::UNIFIED_MAGIC)
+        .update(&blaze_body::UNIFIED_VERSION.to_le_bytes())
+        .update(&(bytes.len() as u64).to_le_bytes())
+        .update(bytes);
+    blaze_cas::Key(h.finish())
+}
+
+/// Why a body's `BZIR01` unified IR record could not be put or opened.
+#[derive(Debug)]
+pub(crate) enum BodyIrError {
+    /// The store refused the put or get.
+    Store { body: Name, key: blaze_cas::Key, why: CliError },
+    /// No `BZIR01` record exists at the CAS key named by `BodyFacts::body_ir`.
+    Missing { body: Name, key: blaze_cas::Key },
+    /// The stored record is not readable in place.
+    NotInPlace { body: Name, key: blaze_cas::Key, why: blaze_cas::plain::NotInPlace },
+    /// The bytes at `key` hash to a different CAS key (`found`).
+    WrongBytes { body: Name, key: blaze_cas::Key, found: blaze_cas::Key },
+    /// The bytes failed `blaze_body::unified::open` verification.
+    Unified { body: Name, key: blaze_cas::Key, why: blaze_body::UnifiedError },
+}
+
+impl fmt::Display for BodyIrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BodyIrError::Store { body, key, why } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} could not be put or read: {why} (engine_body_record.rs)")
+            }
+            BodyIrError::Missing { body, key } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} is not in the store (engine_body_record.rs)")
+            }
+            BodyIrError::NotInPlace { body, key, why } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} is not readable in place: {why} (engine_body_record.rs)")
+            }
+            BodyIrError::WrongBytes { body, key, found } => {
+                write!(f, "{body:?}: the BZIR01 record at {key:?} hashes to {found:?} (rule 21)")
+            }
+            BodyIrError::Unified { body, key, why } => {
+                write!(f, "{body:?}: the BZIR01 record at {key:?} failed verification: {why:?} (blaze-body unified.rs)")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BodyIrError {}
+
+/// Verifies `bytes` as a canonical `BZIR01` record, stores it under [`body_ir_key`], indexes the
+/// key beside `owner` (the body's run facts record) so GC roots preserve it, and returns its CAS
+/// key for [`crate::engine_body_facts::BodyFacts::body_ir`].
+#[allow(dead_code, reason = "wired by Pillar #1 Stage::Bodies single-lowering switch")]
+pub(crate) fn put_body_ir(
+    cx: &Cx,
+    store: &mut dyn Store<'_>,
+    body: Name,
+    owner: Key,
+    bytes: &[u8],
+) -> Result<blaze_cas::Key, BodyIrError> {
+    let cas_key = body_ir_key(bytes);
+    let _verified = blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key: cas_key, why })?;
+    let drive_key = Key(cas_key.0);
+    let cx = cx.span("engine: a body's BZIR01 unified ir put");
+    store.put(&cx, drive_key, bytes).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
+    store.index_beside(&cx, owner, &[drive_key]).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
+    Ok(cas_key)
+}
+
+/// Zero-copy opens `bytes` as a verified `BZIR01` record after checking that its content key
+/// matches `key` (rule 21 & rule 74).
+#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
+pub(crate) fn open_body_ir<'b>(
+    body: Name,
+    key: blaze_cas::Key,
+    bytes: &'b [u8],
+) -> Result<blaze_body::VerifiedUnified<'b>, BodyIrError> {
+    let found = body_ir_key(bytes);
+    if found != key {
+        return Err(BodyIrError::WrongBytes { body, key, found });
+    }
+    blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key, why })
+}
+
+/// Reads body `body`'s `BZIR01` record at `key` in place from `store` and opens it zero-copy via
+/// [`open_body_ir`].
+#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
+pub(crate) fn read_body_ir<'m>(
+    cx: &Cx,
+    store: &mut dyn Store<'m>,
+    body: Name,
+    key: blaze_cas::Key,
+) -> Result<blaze_body::VerifiedUnified<'m>, BodyIrError> {
+    let cx = cx.span("engine: a body's BZIR01 unified ir read");
+    let held = store.get(&cx, Key(key.0)).map_err(|why| BodyIrError::Store { body, key, why })?;
+    let Some(held) = held else {
+        return Err(BodyIrError::Missing { body, key });
+    };
+    let place = held.place.map_err(|why| BodyIrError::NotInPlace { body, key, why })?;
+    open_body_ir(body, key, place.bytes())
 }
 
 // ---- THE TYPED RECORD: a body's checked columns (D163 part 2, D159 "one body record") ------
@@ -251,11 +374,12 @@ pub(crate) struct PendingTypedPut {
     pub(crate) bytes: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
 }
 
-/// Per-job batch of encoded dependency/toolchain typed-body puts and program-class cache hits
-/// drained from a parallel export worker's [`SnapshotTyped`] into `ExportDone`.
+/// Per-job batch of encoded dependency/toolchain typed-body puts and cache hits drained from a
+/// parallel export worker's [`SnapshotTyped`] into `ExportDone`.
 pub(crate) struct WorkerTypedBatch {
     pub(crate) puts: blaze_own::Vec<PendingTypedPut, blaze_own::SharedAlloc<'static>>,
     pub(crate) hit_program: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
+    pub(crate) hit_toolchain: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
 }
 
 impl WorkerTypedBatch {
@@ -263,20 +387,34 @@ impl WorkerTypedBatch {
         Self {
             puts: blaze_own::Vec::new_in(shared),
             hit_program: blaze_own::Vec::new_in(shared),
+            hit_toolchain: blaze_own::Vec::new_in(shared),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.puts.is_empty() && self.hit_program.is_empty()
+        self.puts.is_empty() && self.hit_program.is_empty() && self.hit_toolchain.is_empty()
     }
 }
 
-/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` if absent,
-/// returning `Ok(true)` when a new write occurred and `Ok(false)` when already stored.
+/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZIR01`, `BLZLIR02`, SOTA):
+/// `Namespace::PUBLIC` when `class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER`,
+/// `Namespace::LOCAL` otherwise.
+#[inline]
+pub(crate) fn namespace_for_class(class: blaze_ladder::code_records::CodeClass) -> blaze_keyed::kind::Namespace {
+    if class == blaze_ladder::code_records::CodeClass::Toolchain && crate::store::TRUSTED_BUILDER {
+        blaze_keyed::kind::Namespace::PUBLIC
+    } else {
+        blaze_keyed::kind::Namespace::LOCAL
+    }
+}
+
+/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` in `namespace`
+/// if absent, returning `Ok(true)` when a new write occurred and `Ok(false)` when already stored.
 /// Refuses loudly on any store error (including `TwoValues`, rules 3 and 21).
-pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
+pub(crate) fn put_dep_typed_if_absent_ns<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     key: Key,
+    namespace: blaze_keyed::kind::Namespace,
     bytes: &[u8],
 ) -> Result<bool, blaze_cas::plain::LentError> {
     let cas_key = blaze_cas::Key(key.0);
@@ -285,11 +423,24 @@ pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
     }
     lent.put(
         &cas_key,
-        blaze_keyed::kind::Namespace::LOCAL,
+        namespace,
         blaze_keyed::kind::ReservedTag::Drive.tag(),
         bytes,
     )?;
     Ok(true)
+}
+
+/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` if absent,
+/// placing `CodeClass::Toolchain` records (`std` + `bstd` transitive closure) in
+/// `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set and `Namespace::LOCAL` otherwise.
+/// Refuses loudly on any store error (including `TwoValues`, rules 3 and 21).
+pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    key: Key,
+    class: blaze_ladder::code_records::CodeClass,
+    bytes: &[u8],
+) -> Result<bool, blaze_cas::plain::LentError> {
+    put_dep_typed_if_absent_ns(lent, key, namespace_for_class(class), bytes)
 }
 
 /// `Send + Sync` typed-record lookup inputs shared read-only across all `CodePool` workers.
@@ -306,6 +457,29 @@ const _: fn() = || {
     assert_send::<WorkerTypedBatch>();
 };
 
+/// Covariant object-safe view over [`crate::run_ids::IdsLookup`], erasing `IdsLookup`'s
+/// invariance in its shard-table lifetime so `SyncTypedFrom<'h>` can build `SnapshotTyped<'w>`
+/// whenever `'h: 'w`.
+trait IdsLookupView: Send + Sync {
+    fn grain(&self, key: blaze_typeck::ItemKey) -> Option<crate::run_ids::Grain>;
+    fn dep_typed_key(&self, key: blaze_typeck::ItemKey) -> Option<(Key, blaze_ladder::code_records::CodeClass)>;
+    fn check_of(&self, key: blaze_typeck::ItemKey) -> Option<Name>;
+}
+
+impl IdsLookupView for crate::run_ids::IdsLookup<'_> {
+    fn grain(&self, key: blaze_typeck::ItemKey) -> Option<crate::run_ids::Grain> {
+        crate::run_ids::IdsLookup::grain(self, key)
+    }
+
+    fn dep_typed_key(&self, key: blaze_typeck::ItemKey) -> Option<(Key, blaze_ladder::code_records::CodeClass)> {
+        crate::run_ids::IdsLookup::dep_typed_key(self, key)
+    }
+
+    fn check_of(&self, key: blaze_typeck::ItemKey) -> Option<Name> {
+        crate::run_ids::IdsLookup::check_of(self, key)
+    }
+}
+
 impl<'h> SyncTypedFrom<'h> {
     /// Constructs a lock-free [`SnapshotTyped`] reader on a code worker over its `cx`, the
     /// suite's post-check [`StoreSnapshot`](crate::store::StoreSnapshot), and its table allocator.
@@ -318,7 +492,9 @@ impl<'h> SyncTypedFrom<'h> {
     where
         'h: 'w,
     {
-        SnapshotTyped { cx, snapshot, records: self.records, ids: self.ids, alloc, pending: None }
+        let ids: blaze_own::Box<dyn IdsLookupView + 'w, blaze_own::Alloc<'static>> =
+            blaze_own::Box::new_in(self.ids, alloc);
+        SnapshotTyped { cx, snapshot, records: self.records, ids, alloc, pending: None }
     }
 
     /// Constructs a lock-free [`SnapshotTyped`] reader on a parallel export worker that also
@@ -334,11 +510,13 @@ impl<'h> SyncTypedFrom<'h> {
     where
         'h: 'w,
     {
+        let ids: blaze_own::Box<dyn IdsLookupView + 'w, blaze_own::Alloc<'static>> =
+            blaze_own::Box::new_in(self.ids, alloc);
         SnapshotTyped {
             cx,
             snapshot,
             records: self.records,
-            ids: self.ids,
+            ids,
             alloc,
             pending: Some((shared, core::cell::RefCell::new(WorkerTypedBatch::new_in(shared)))),
         }
@@ -355,7 +533,7 @@ pub(crate) struct SnapshotTyped<'h> {
     cx: &'h Cx,
     snapshot: &'h crate::store::StoreSnapshot,
     records: &'h dyn crate::engine_run_answer::Records,
-    ids: crate::run_ids::IdsLookup<'h>,
+    ids: blaze_own::Box<dyn IdsLookupView + 'h, blaze_own::Alloc<'static>>,
     alloc: blaze_own::Alloc<'static>,
     pending: Option<(blaze_own::SharedAlloc<'static>, core::cell::RefCell<WorkerTypedBatch>)>,
 }
@@ -419,13 +597,11 @@ impl StoreTyped<'_> {
     }
 
     /// Keeps `why` as the persist error when none is kept; a later one is ignored by name (the
-    /// first fails the command). By `replace`, never `self.persist_error = Some(why)`: a write
-    /// behind `&mut self` drops what the slot held (linear.md rule 2).
+    /// first fails the command).
     fn keep_persist_error(&mut self, why: blaze_cas::plain::LentError) {
-        if let Some(first) = self.persist_error.replace(why) {
-            if let Some(later) = self.persist_error.replace(first) {
-                bstd::error::ignored(later, Ignore::AfterTheFirst);
-            }
+        match self.persist_error {
+            None => self.persist_error = Some(why),
+            Some(_) => bstd::error::ignored(why, Ignore::AfterTheFirst),
         }
     }
 }
@@ -433,7 +609,7 @@ impl StoreTyped<'_> {
 /// Single shared decode path for [`StoreTyped`] and [`SnapshotTyped`] (rule 30).
 fn decode_body_source<'s>(
     cx: &Cx,
-    ids: crate::run_ids::IdsLookup<'_>,
+    ids: &dyn IdsLookupView,
     records: &dyn crate::engine_run_answer::Records,
     alloc: blaze_own::Alloc<'static>,
     key: blaze_typeck::ItemKey,
@@ -454,7 +630,11 @@ fn decode_body_source<'s>(
             Grain::Workspace => RunChecked::Local,
         }));
     }
-    let read = |why: TypedReadError| TypedGap::Read { key, why: Box::new(why) };
+    let read = |why: TypedReadError| {
+        let shown = blaze_own::format_in!(alloc, "{why}");
+        bstd::error::ignored(why, Ignore::BoxedAsWords);
+        TypedGap::Read { key, why: Box::new(ShownTypedReadError(shown)) }
+    };
     match grain {
         Grain::Toolchain | Grain::Dependency => {
             let run_kind = match grain {
@@ -513,9 +693,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
     fn source(&mut self, key: blaze_typeck::ItemKey) -> Result<blaze_ladder::front2::program::lazy::typed::BodySource, blaze_ladder::front2::program::lazy::typed::TypedGap> {
         let lent = self.from.lent;
         let kept_program = &mut self.kept_program;
+        let kept_toolchain = &mut self.kept_toolchain;
         decode_body_source(
             self.from.cx,
-            self.ids.lookup(),
+            &self.ids.lookup(),
             self.from.records,
             self.from.alloc,
             key,
@@ -523,10 +704,14 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
                 Ok(found) => Ok(found.map(|lend| lend.bytes)),
                 Err(why) => Err(TypedReadError::Store { body: check, key: at, why }),
             },
-            |dep_key, class| {
-                if class == blaze_ladder::code_records::CodeClass::Program {
+            |dep_key, class| match class {
+                blaze_ladder::code_records::CodeClass::Program => {
                     kept_program.push(blaze_cas::Key(dep_key.0));
                 }
+                blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                    kept_toolchain.push(blaze_cas::Key(dep_key.0));
+                }
+                blaze_ladder::code_records::CodeClass::Toolchain => {}
             },
         )
     }
@@ -548,8 +733,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         let cas_key = blaze_cas::Key(dep_key.0);
         match self.from.lent.tag_of(&cas_key) {
             Ok(Some(_)) => {
-                if class == CodeClass::Program {
-                    self.kept_program.push(cas_key);
+                match class {
+                    CodeClass::Program => self.kept_program.push(cas_key),
+                    CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
+                    CodeClass::Toolchain => {}
                 }
                 return;
             }
@@ -570,10 +757,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         ) else {
             return;
         };
-        match put_dep_typed_if_absent(self.from.lent, dep_key, encoded.as_slice()) {
+        match put_dep_typed_if_absent(self.from.lent, dep_key, class, encoded.as_slice()) {
             Ok(wrote) => match class {
                 CodeClass::Program => self.kept_program.push(cas_key),
-                CodeClass::Toolchain if wrote => self.kept_toolchain.push(cas_key),
+                CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
                 CodeClass::Toolchain => {}
             },
             Err(why) => self.keep_persist_error(why),
@@ -587,16 +774,22 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
         let pending = self.pending.as_ref();
         decode_body_source(
             self.cx,
-            self.ids,
+            &*self.ids,
             self.records,
             self.alloc,
             key,
             |check, at| snapshot.get(at).map_err(|why| TypedReadError::Snapshot { body: check, key: at, why }),
             |dep_key, class| {
-                if class == blaze_ladder::code_records::CodeClass::Program
-                    && let Some((_, batch)) = pending
-                {
-                    batch.borrow_mut().hit_program.push(blaze_cas::Key(dep_key.0));
+                if let Some((_, batch)) = pending {
+                    match class {
+                        blaze_ladder::code_records::CodeClass::Program => {
+                            batch.borrow_mut().hit_program.push(blaze_cas::Key(dep_key.0));
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                            batch.borrow_mut().hit_toolchain.push(blaze_cas::Key(dep_key.0));
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain => {}
+                    }
                 }
             },
         )
@@ -920,10 +1113,10 @@ mod tests {
 
         // 1. Cache miss returns `BodySource::Run(Toolchain | Dependency)` with zero dep hits.
         let mut hits = 0usize;
-        let miss_tc = super::decode_body_source(&cx, lookup, &EmptyRecords, alloc, tc_item, |_, _| Ok(None), |_, _| hits += 1)
+        let miss_tc = super::decode_body_source(&cx, &lookup, &EmptyRecords, alloc, tc_item, |_, _| Ok(None), |_, _| hits += 1)
             .expect("miss tc");
         assert!(matches!(miss_tc, BodySource::Run(RunChecked::Toolchain)));
-        let miss_dep = super::decode_body_source(&cx, lookup, &EmptyRecords, alloc, dep_item, |_, _| Ok(None), |_, _| hits += 1)
+        let miss_dep = super::decode_body_source(&cx, &lookup, &EmptyRecords, alloc, dep_item, |_, _| Ok(None), |_, _| hits += 1)
             .expect("miss dep");
         assert!(matches!(miss_dep, BodySource::Run(RunChecked::Dependency)));
         assert_eq!(hits, 0);
@@ -931,7 +1124,7 @@ mod tests {
         // Local fn in a dependency crate always returns `BodySource::Run(Dependency)` without probing.
         let local_dep = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_local,
@@ -953,7 +1146,7 @@ mod tests {
         let mut saw_hit = None;
         let hit_tc = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             tc_item,
@@ -985,7 +1178,7 @@ mod tests {
         saw_hit = None;
         let hit_dep = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_item,
@@ -1011,7 +1204,7 @@ mod tests {
         bad_bzr1[last] ^= 0xff;
         let err_bzr1 = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             dep_item,
@@ -1024,7 +1217,7 @@ mod tests {
         let bad_raw = b"not a valid bzchkd07 record";
         let err_raw = super::decode_body_source(
             &cx,
-            lookup,
+            &lookup,
             &EmptyRecords,
             alloc,
             tc_item,
@@ -1032,5 +1225,71 @@ mod tests {
             |_, _| panic!("corrupt raw bytes must not register hit"),
         );
         assert!(matches!(err_raw, Err(TypedGap::Record { key, .. }) if key == tc_item), "corrupt checked bytes must fail loudly");
+    }
+
+    #[test]
+    fn bzir01_body_ir_key_and_open_round_trip_and_wrong_key_refusal() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let b1 = returns(1);
+        let b2 = returns(2);
+        let tys = PTys::flat(&TABLE, &NO_LISTS);
+        let encode_one = |body: &Body<Global>| {
+            let input = blaze_body::UnifiedInput {
+                owner: blaze_typeck::ItemKey(0x42),
+                flags: blaze_body::unified_flags::DROP_ELABORATED,
+                tys,
+                record_schemas: &[],
+                record_names: &[],
+                root_body: body.view(),
+                sub_bodies: &[],
+                refs: &[],
+                ref_strings: &[],
+                closures: &[],
+                coroutines: &[],
+                sub_consts: &[],
+                local_items: &[],
+                opaques: &[],
+                fmt_templates: &[],
+                fmt_data: &[],
+                item_sites: &[],
+                poly_usage: &[],
+                inline_for_tpl: &[],
+            };
+            blaze_body::unified::encode(&input, alloc).expect("encode BZIR01")
+        };
+        let raw1 = encode_one(&b1);
+        let raw2 = encode_one(&b2);
+        let k1 = super::body_ir_key(raw1.as_slice());
+        let k2 = super::body_ir_key(raw2.as_slice());
+        assert_ne!(k1, k2);
+        let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
+        assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x42));
+        assert!(matches!(
+            super::open_body_ir(a_body(), k1, raw2.as_slice()),
+            Err(super::BodyIrError::WrongBytes { found, .. }) if found == k2
+        ));
+    }
+
+    #[test]
+    fn put_dep_typed_if_absent_ns_places_toolchain_in_public_and_program_in_local() {
+        use blaze_cas::plain::{Namespace, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let store_name = FileName::new("store").expect("store name");
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let cfg = config(store_name, &settings, Facts { boot: Some(1), nonce: 11 }, alloc);
+        let lent = open(Sim::new(11, Faults::default()), cfg, alloc).expect("open sim lent");
+
+        let tc_key = blaze_drive::Key(blaze_ids::ContentId([0x11; 32]));
+        let prog_key = blaze_drive::Key(blaze_ids::ContentId([0x22; 32]));
+        assert!(super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("put tc"));
+        assert!(!super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("dup tc"));
+        assert!(super::put_dep_typed_if_absent_ns(&lent, prog_key, Namespace::LOCAL, b"bzchkd08-prog").expect("put prog"));
+
+        assert_eq!(lent.get(&blaze_cas::Key(tc_key.0)).expect("get tc").expect("present").namespace, Namespace::PUBLIC);
+        assert_eq!(lent.get(&blaze_cas::Key(prog_key.0)).expect("get prog").expect("present").namespace, Namespace::LOCAL);
     }
 }

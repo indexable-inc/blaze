@@ -2,7 +2,7 @@
 //! at the checkout's root that are no package's. THE ONE HOME of that rule (rule 30).
 //!
 //! - blaze's own folder, `.blaze`, by its name: blaze makes it (the profile every command
-//!   writes, `.blaze/v2/profile.txt`; blaze-cli clean.rs `CheckoutEntry`), so a run that read it
+//!   writes, `.blaze/profile.txt`; blaze-cli clean.rs `CheckoutEntry`), so a run that read it
 //!   would hold a read blaze itself moves ("changed while the command ran", turso c1851p).
 //! - cargo's build folder, `target`, ONLY when it is one: cargo writes `CACHEDIR.TAG` in it
 //!   (cargo `paths::create_dir_all_excluded_from_backups_atomically`), whose first line is the

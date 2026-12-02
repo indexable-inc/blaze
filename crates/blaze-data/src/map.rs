@@ -107,7 +107,7 @@ impl<A: Allocator> Map<A> {
                 Some(mem::replace(&mut self.entries[index].1, value))
             }
             Ok(slot) | Err(slot) => {
-                self.order.insert(slot, self.entries.len());
+                self.order.insert_shift(slot, self.entries.len());
                 self.entries.push((key, value));
                 None
             }
@@ -119,7 +119,7 @@ impl<A: Allocator> Map<A> {
         match self.find(key.as_str()) {
             Ok(slot) => Err(Taken { key, value, first: self.order[slot] }),
             Err(slot) => {
-                self.order.insert(slot, self.entries.len());
+                self.order.insert_shift(slot, self.entries.len());
                 self.entries.push((key, value));
                 Ok(())
             }
@@ -129,13 +129,13 @@ impl<A: Allocator> Map<A> {
     /// The entry under `key` taken out; later entries move up one place in insertion order.
     pub fn remove(&mut self, key: &str) -> Option<Value<A>> {
         let slot = self.find(key).ok()?;
-        let index = self.order.remove(slot);
+        let index = self.order.remove_shift(slot);
         for i in self.order.iter_mut() {
             if *i > index {
                 *i -= 1;
             }
         }
-        Some(self.entries.remove(index).1)
+        Some(self.entries.remove_shift(index).1)
     }
 
     /// Entries in insertion order.

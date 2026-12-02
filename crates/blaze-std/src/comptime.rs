@@ -88,3 +88,70 @@ macro_rules! enum_tags {
         }
     };
 }
+
+/// Zero-proc-macro declarative macro that generates `From<Inner>` for each single-payload
+/// variant of an enum without hand-writing repetitive `impl From<...> for ...` blocks.
+///
+/// The canonical definition lives in [`blaze_own::enum_from!`] so leaf crates can use it without
+/// depending on `blaze-std`. Use [`crate::define_union!`] when defining a concrete closed
+/// error/value union enum (which also generates `Display`, `Error`, `narrow`, and `widen_into`),
+/// and `bstd::enum_from!` for enums with lifetimes, generics, `where` clauses, or mixed
+/// unit/struct variants.
+///
+/// # Examples
+/// ```ignore
+/// bstd::enum_from!(AppError { Io(IoErr), Parse(ParseErr) });
+/// bstd::enum_from!(<'a, T: Copy> GenericErr<'a, T> { Borrowed(&'a str), Val(T) });
+/// ```
+pub use blaze_own::enum_from;
+
+#[doc(hidden)]
+pub mod __enum_from_reexport {
+    pub use blaze_own::enum_from;
+}
+
+/// Crate-root forwarding alias for [`blaze_own::enum_from!`] so `bstd::enum_from!` and
+/// `crate::enum_from!` keep working identically across the crate and its dependents.
+#[macro_export]
+macro_rules! enum_from {
+    ($($tt:tt)*) => {
+        $crate::comptime::__enum_from_reexport::enum_from!($($tt)*);
+    };
+}
+
+#[cfg(test)]
+mod enum_from_tests {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Alpha(u32);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Beta(u8);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Simple {
+        A(Alpha),
+        B(Beta),
+        Unit,
+    }
+    crate::enum_from!(Simple { A(Alpha), B(Beta) });
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Generic<'a, T> {
+        Text(&'a str),
+        Owned(T),
+    }
+    crate::enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(T) });
+
+    #[test]
+    fn enum_from_generates_concrete_and_generic_impls() {
+        let a: Simple = Alpha(7).into();
+        let b: Simple = Beta(3).into();
+        assert_eq!(a, Simple::A(Alpha(7)));
+        assert_eq!(b, Simple::B(Beta(3)));
+        assert_ne!(a, Simple::Unit);
+
+        let t: Generic<'_, u64> = "hi".into();
+        let o: Generic<'_, u64> = 42u64.into();
+        assert_eq!(t, Generic::Text("hi"));
+        assert_eq!(o, Generic::Owned(42));
+    }
+}

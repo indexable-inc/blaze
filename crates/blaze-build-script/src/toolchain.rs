@@ -4,7 +4,7 @@
 //!
 //! The pin's one home is `pins/clang.json`, beside llvm.json (read by blaze-pins): per host target
 //! the LLVM project's release archive (23.1.4, the LLVM the pinned nightly reports), its size
-//! and SHA-256. The archive is fetched once to `<home>/.blaze/v2/toolchain/clang/` (by
+//! and SHA-256. The archive is fetched once to `<home>/.blaze/toolchain/clang/` (by
 //! blaze-proc-macro's `clang_shelf` example: blaze-http, the digest checked before anything is
 //! unpacked) and the part a script needs is unpacked into the folder named by that digest.
 //! Sans-IO: text in, text and lists out.
@@ -457,7 +457,7 @@ pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {
     Ok(major)
 }
 
-/// The unpacked toolchain on the shelf: `<home>/.blaze/v2/toolchain/clang/<sha256 hex>`.
+/// The unpacked toolchain on the shelf: `<home>/.blaze/toolchain/clang/<sha256 hex>`.
 #[derive(Clone, Copy, Debug)]
 pub struct Shelf<'s> {
     pub dir: &'s str,

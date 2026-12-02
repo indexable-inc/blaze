@@ -1610,4 +1610,80 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     let _ = PTy(0);
 }
 
+#[test]
+fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip() {
+    use blaze_typeck::{FmtTrait, FmtUse, IntSuffix, Name, PNode, PortableTys, Segment, UintTy};
+    // 1. `offset_of!`, `format_args!`, `do`, `defer` all lower, verify, and round-trip via BZIR01.
+    let (fx, owner) = world();
+    let mut bt = PortableTys::new_in(heap());
+    let bt_u32 = bt.intern(PNode::Uint(UintTy::U32)).unwrap();
+    let bt_pair_l = bt.intern_list(&[bt_u32, bt_u32]).unwrap();
+    let bt_pair = bt.intern(PNode::Tuple(bt_pair_l)).unwrap();
+
+    // (a) OffsetOf on a tuple `(u32, u32)` with field `Name::of_index(1)`.
+    {
+        let mut b1 = Bb::new();
+        let x = b1.int_valued(Some(IntSuffix::Usize), 0);
+        let sx = b1.semi(x);
+        let root = b1.block(&[sx], None);
+        let c = checked(&fx, &b1, owner, root);
+        let segs = [Segment { name: Name::of_index(1), generic_args: blaze_typeck::List::EMPTY, has_args: false }];
+        b1.exprs[x.ix()] = Expr::OffsetOf { ty: bt_pair, fields: blaze_typeck::List { start: 0, len: 1 } };
+        let mut view = b1.view(owner, root);
+        view.types = bt.view();
+        view.segments = &segs;
+        let lowered = lower(&view, &c, &Plain, heap()).expect("offset_of lowers cleanly");
+        blaze_body::verify(&lowered).expect("offset_of body verifies");
+        let mut txt = blaze_own::String::new_in(heap());
+        blaze_body::print(&lowered.view(), &mut txt).expect("prints");
+        assert!(txt.contains("offset_of "), "expected offset_of row:\n{txt}");
+        // Round-trip via `lower_bundle` -> `BZIR01` -> `unified::open`!
+        let bundle = crate::lower_bundle(&view, &c, &Plain, &crate::DefaultKeys, heap()).expect("bundle lowers");
+        let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
+        let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+        assert_eq!(opened.owner(), owner);
+    }
+
+    // (b) `defer { true }` + `do` + `format_args!`
+    {
+        let mut b2 = Bb::new();
+        let inner = b2.bool();
+        let defer_e = b2.bool();
+        let s_defer = b2.semi(defer_e);
+        let do_op = b2.bool();
+        let do_e = b2.bool();
+        let s_do = b2.semi(do_e);
+        let fmt_arg = b2.bool();
+        let fmt_e = b2.bool();
+        let s_fmt = b2.semi(fmt_e);
+        let root = b2.block(&[s_defer, s_do, s_fmt], None);
+        let mut c = checked(&fx, &b2, owner, root);
+        let unit_l = c.types.intern_list(&[]).unwrap();
+        let unit_t = c.types.intern(PNode::Tuple(unit_l)).unwrap();
+        c.expr_ty[defer_e.ix()] = unit_t;
+        c.expr_ty[fmt_e.ix()] = unit_t;
+        let fmt_args_list = [fmt_arg];
+        let fmt_uses = [FmtUse { arg: 0, trait_: FmtTrait::Display }];
+        b2.exprs[defer_e.ix()] = Expr::Defer(inner);
+        b2.exprs[do_e.ix()] = Expr::Do(do_op);
+        b2.exprs[fmt_e.ix()] = Expr::FormatArgs {
+            args: blaze_typeck::List { start: 0, len: 1 },
+            uses: blaze_typeck::List { start: 0, len: 1 },
+        };
+        let mut view = b2.view(owner, root);
+        view.expr_lists = &fmt_args_list;
+        view.fmt_uses = &fmt_uses;
+        let bundle = crate::lower_bundle(&view, &c, &Plain, &crate::DefaultKeys, heap()).expect("defer+do+fmt bundle lowers");
+        blaze_body::verify(&bundle.root).expect("defer+do+fmt verifies");
+        assert_eq!(bundle.fmt_templates.len(), 1);
+        let mut txt = blaze_own::String::new_in(heap());
+        blaze_body::print(&bundle.root.view(), &mut txt).expect("prints");
+        assert!(txt.contains("do "), "expected do terminator:\n{txt}");
+        assert!(txt.contains("format_args 0("), "expected format_args value:\n{txt}");
+        let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
+        let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+        assert_eq!(opened.fmt_templates().len(), 1);
+    }
+}
+
 mod become_refusals;

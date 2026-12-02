@@ -55,15 +55,21 @@ use crate::{
 /// leaves the rest to the others, few enough that claiming one stays far below its work.
 const RANGES: usize = 8;
 
+mod sealed {
+    pub trait Sealed {}
+
+    /// Internal capability proving the caller is `par`'s own loop driver, which visits every
+    /// index `0..len` disjointly (or re-runs an index only after its previous call unwound) and
+    /// calls `rest(len)` once at the end.
+    #[derive(Clone, Copy)]
+    pub struct Token(pub(super) ());
+}
+
 /// Items a loop hands out by index, from any of its threads at once.
 ///
-/// # Safety
-///
-/// `item(at)` for distinct `at` below `len()`, each called once, from any threads at once, gives
-/// items that no other call's item aliases mutably and that may be used on the calling thread.
-/// When [`Source::AGAIN`], `item(at)` may be called once more after the call that took `at`
-/// unwound, and gives an item as sound as the first.
-pub unsafe trait Source: Sync {
+/// Sealed so only this module's audited sources implement it and only this module's loop driver
+/// can invoke its per-index accessors.
+pub trait Source: Sync + sealed::Sealed {
     type Item;
 
     /// Whether an index may be taken again once the call that took it unwound: a borrowed
@@ -74,20 +80,14 @@ pub unsafe trait Source: Sync {
 
     fn len(&self) -> usize;
 
-    /// # Safety
-    ///
-    /// `at < self.len()`, and no other call of `item` or [`Source::rest`] on this source takes
-    /// `at`.
-    unsafe fn item(&self, at: usize) -> Self::Item;
+    #[doc(hidden)]
+    fn item(&self, at: usize, tok: sealed::Token) -> Self::Item;
 
-    /// Drops the items from `from` on that no call of [`Source::item`] took: an owned item past
-    /// the end of a [`zip`] with a shorter source.
-    ///
-    /// # Safety
-    ///
-    /// No call of `item` took or will take an index from `from` on, and `rest` is called once.
-    unsafe fn rest(&self, from: usize) {
-        _ = from;
+    /// Drops the items from `from` on that no call of `item` took: an owned item past the end
+    /// of a [`zip`] with a shorter source.
+    #[doc(hidden)]
+    fn rest(&self, from: usize, tok: sealed::Token) {
+        _ = (from, tok);
     }
 }
 
@@ -102,8 +102,9 @@ pub trait IntoSource {
 /// A slice's items, shared.
 pub struct Slice<'a, T>(&'a [T]);
 
-// SAFETY: each item is a shared reference into the slice, which is `Sync` when `T` is.
-unsafe impl<'a, T: Sync> Source for Slice<'a, T> {
+impl<T: Sync> sealed::Sealed for Slice<'_, T> {}
+
+impl<'a, T: Sync> Source for Slice<'a, T> {
     type Item = &'a T;
 
     const AGAIN: bool = true;
@@ -112,9 +113,8 @@ unsafe impl<'a, T: Sync> Source for Slice<'a, T> {
         self.0.len()
     }
 
-    unsafe fn item(&self, at: usize) -> &'a T {
-        // SAFETY: `at < len`, as `Source::item` asks.
-        unsafe { self.0.get_unchecked(at) }
+    fn item(&self, at: usize, _: sealed::Token) -> &'a T {
+        &self.0[at]
     }
 }
 
@@ -125,19 +125,29 @@ pub struct SliceMut<'a, T> {
     _slice: PhantomData<&'a mut [T]>,
 }
 
-// SAFETY: the items are handed out one per index, so no two threads reach one item; each is
-// used by the thread that took it, which `T: Send` allows.
+// SAFETY: the items are handed out one per index (or in disjoint chunks) via `sealed::Token`, so
+// no two threads reach one item; each is used by the thread that took it, which `T: Send` allows.
 unsafe impl<T: Send> Sync for SliceMut<'_, T> {}
 
 impl<'a, T> SliceMut<'a, T> {
     fn new(items: &'a mut [T]) -> SliceMut<'a, T> {
         SliceMut { at: items.as_mut_ptr(), len: items.len(), _slice: PhantomData }
     }
+
+    #[inline]
+    fn subslice_mut(&self, start: usize, len: usize, _: sealed::Token) -> &'a mut [T] {
+        debug_assert!(start.checked_add(len).is_some_and(|end| end <= self.len));
+        let ptr = self.at.wrapping_add(start);
+        // SAFETY: `sealed::Token` guarantees `start..start + len` lies within the `'a mut [T]`
+        // borrowed in `SliceMut::new` and is disjoint from every other active call (or re-taken
+        // only after the prior call unwound), so the resulting `&'a mut [T]` is unique.
+        unsafe { slice::from_raw_parts_mut(ptr, len) }
+    }
 }
 
-// SAFETY: as for `Sync`: `item` is called once per index, or again once the first call's
-// reference is gone with its unwind, so each `&mut T` is the only one.
-unsafe impl<'a, T: Send> Source for SliceMut<'a, T> {
+impl<T: Send> sealed::Sealed for SliceMut<'_, T> {}
+
+impl<'a, T: Send> Source for SliceMut<'a, T> {
     type Item = &'a mut T;
 
     const AGAIN: bool = true;
@@ -146,11 +156,8 @@ unsafe impl<'a, T: Send> Source for SliceMut<'a, T> {
         self.len
     }
 
-    unsafe fn item(&self, at: usize) -> &'a mut T {
-        // SAFETY: `at < len` within the slice borrowed for `'a`.
-        let item = unsafe { self.at.add(at) };
-        // SAFETY: this is the one call for `at`, so the reference into that slice is unique.
-        unsafe { &mut *item }
+    fn item(&self, at: usize, tok: sealed::Token) -> &'a mut T {
+        &mut self.subslice_mut(at, 1, tok)[0]
     }
 }
 
@@ -161,7 +168,8 @@ pub struct Owned<T> {
     cap: usize,
 }
 
-// SAFETY: each item is read out once, by the thread that takes it, which `T: Send` allows.
+// SAFETY: each item is read out once via `sealed::Token`, by the thread that takes it, which
+// `T: Send` allows.
 unsafe impl<T: Send> Sync for Owned<T> {}
 
 impl<T> Owned<T> {
@@ -173,7 +181,7 @@ impl<T> Owned<T> {
 
 impl<T> Drop for Owned<T> {
     /// Frees the buffer: each item was moved out by the call that took it, dropped by
-    /// [`Source::rest`], or leaked by a loop that panicked.
+    /// `rest`, or leaked by a loop that panicked.
     fn drop(&mut self) {
         // SAFETY: `at` and `cap` are the `Vec`'s that `new` took apart, and a length of 0
         // drops no item.
@@ -181,26 +189,28 @@ impl<T> Drop for Owned<T> {
     }
 }
 
-// SAFETY: as for `Sync`: each index is read once, so each item moves out once.
-unsafe impl<T: Send> Source for Owned<T> {
+impl<T: Send> sealed::Sealed for Owned<T> {}
+
+impl<T: Send> Source for Owned<T> {
     type Item = T;
 
     fn len(&self) -> usize {
         self.len
     }
 
-    unsafe fn item(&self, at: usize) -> T {
-        // SAFETY: `at < len`, within the buffer.
-        let item = unsafe { self.at.add(at) };
-        // SAFETY: the item is still in the buffer and read once.
+    fn item(&self, at: usize, _: sealed::Token) -> T {
+        debug_assert!(at < self.len);
+        let item = self.at.wrapping_add(at);
+        // SAFETY: `sealed::Token` guarantees `at < self.len` within the owned buffer and each
+        // index is read at most once.
         unsafe { item.read() }
     }
 
-    unsafe fn rest(&self, from: usize) {
+    fn rest(&self, from: usize, _: sealed::Token) {
         if from < self.len {
-            // SAFETY: `from < len`, within the buffer of items not taken.
-            let rest = unsafe { self.at.add(from) };
-            // SAFETY: the items from `from` on were never taken, and are dropped once, here.
+            let rest = self.at.wrapping_add(from);
+            // SAFETY: `sealed::Token` guarantees the items from `from` on were never taken, and
+            // are dropped once, here.
             unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(rest, self.len - from)) };
         }
     }
@@ -209,8 +219,9 @@ unsafe impl<T: Send> Source for Owned<T> {
 /// The indices of a range.
 pub struct Indices(Range<usize>);
 
-// SAFETY: an index is a copy.
-unsafe impl Source for Indices {
+impl sealed::Sealed for Indices {}
+
+impl Source for Indices {
     type Item = usize;
 
     const AGAIN: bool = true;
@@ -219,7 +230,7 @@ unsafe impl Source for Indices {
         self.0.len()
     }
 
-    unsafe fn item(&self, at: usize) -> usize {
+    fn item(&self, at: usize, _: sealed::Token) -> usize {
         self.0.start + at
     }
 }
@@ -227,9 +238,9 @@ unsafe impl Source for Indices {
 /// Two sources side by side, as long as the shorter.
 pub struct Zip<A, B>(A, B);
 
-// SAFETY: index `at` of the pair takes index `at` of each, once; past the shorter's end the
-// longer's items are dropped by `rest`.
-unsafe impl<A: Source, B: Source> Source for Zip<A, B> {
+impl<A: Source, B: Source> sealed::Sealed for Zip<A, B> {}
+
+impl<A: Source, B: Source> Source for Zip<A, B> {
     type Item = (A::Item, B::Item);
 
     const AGAIN: bool = A::AGAIN && B::AGAIN;
@@ -238,28 +249,22 @@ unsafe impl<A: Source, B: Source> Source for Zip<A, B> {
         self.0.len().min(self.1.len())
     }
 
-    unsafe fn item(&self, at: usize) -> (A::Item, B::Item) {
-        // SAFETY: `at` is below the first source's length and taken once, as asked of this call.
-        let first = unsafe { self.0.item(at) };
-        // SAFETY: `at` is below the second source's length and taken once, as asked of this call.
-        let second = unsafe { self.1.item(at) };
-        (first, second)
+    fn item(&self, at: usize, tok: sealed::Token) -> (A::Item, B::Item) {
+        (self.0.item(at, tok), self.1.item(at, tok))
     }
 
-    unsafe fn rest(&self, from: usize) {
-        // SAFETY: as asked of this call, for the first side.
-        unsafe { self.0.rest(from) };
-        // SAFETY: as asked of this call, for the second side.
-        unsafe { self.1.rest(from) };
+    fn rest(&self, from: usize, tok: sealed::Token) {
+        self.0.rest(from, tok);
+        self.1.rest(from, tok);
     }
 }
 
 /// A source's items with their indices.
 pub struct Enumerate<S>(S);
 
-// SAFETY: each item is `S`'s item at the same index, read once as `S`'s contract asks, with that
-// index beside it.
-unsafe impl<S: Source> Source for Enumerate<S> {
+impl<S: Source> sealed::Sealed for Enumerate<S> {}
+
+impl<S: Source> Source for Enumerate<S> {
     type Item = (usize, S::Item);
 
     const AGAIN: bool = S::AGAIN;
@@ -268,14 +273,12 @@ unsafe impl<S: Source> Source for Enumerate<S> {
         self.0.len()
     }
 
-    unsafe fn item(&self, at: usize) -> (usize, S::Item) {
-        // SAFETY: as asked of this call.
-        (at, unsafe { self.0.item(at) })
+    fn item(&self, at: usize, tok: sealed::Token) -> (usize, S::Item) {
+        (at, self.0.item(at, tok))
     }
 
-    unsafe fn rest(&self, from: usize) {
-        // SAFETY: as asked of this call.
-        unsafe { self.0.rest(from) }
+    fn rest(&self, from: usize, tok: sealed::Token) {
+        self.0.rest(from, tok);
     }
 }
 
@@ -285,8 +288,9 @@ pub struct Chunks<'a, T> {
     size: usize,
 }
 
-// SAFETY: each item is a shared piece of the slice, which is `Sync` when `T` is.
-unsafe impl<'a, T: Sync> Source for Chunks<'a, T> {
+impl<T: Sync> sealed::Sealed for Chunks<'_, T> {}
+
+impl<'a, T: Sync> Source for Chunks<'a, T> {
     type Item = &'a [T];
 
     const AGAIN: bool = true;
@@ -295,11 +299,10 @@ unsafe impl<'a, T: Sync> Source for Chunks<'a, T> {
         self.items.len().div_ceil(self.size)
     }
 
-    unsafe fn item(&self, at: usize) -> &'a [T] {
+    fn item(&self, at: usize, _: sealed::Token) -> &'a [T] {
         let start = at * self.size;
         let end = (start + self.size).min(self.items.len());
-        // SAFETY: `at < len`, so `start < end <= items.len()`.
-        unsafe { self.items.get_unchecked(start..end) }
+        &self.items[start..end]
     }
 }
 
@@ -309,9 +312,9 @@ pub struct ChunksMut<'a, T> {
     size: usize,
 }
 
-// SAFETY: the pieces are disjoint and each handed out once, or again once the first is gone
-// with its unwind, so each `&mut [T]` is the only one.
-unsafe impl<'a, T: Send> Source for ChunksMut<'a, T> {
+impl<T: Send> sealed::Sealed for ChunksMut<'_, T> {}
+
+impl<'a, T: Send> Source for ChunksMut<'a, T> {
     type Item = &'a mut [T];
 
     const AGAIN: bool = true;
@@ -320,14 +323,10 @@ unsafe impl<'a, T: Send> Source for ChunksMut<'a, T> {
         self.items.len.div_ceil(self.size)
     }
 
-    unsafe fn item(&self, at: usize) -> &'a mut [T] {
+    fn item(&self, at: usize, tok: sealed::Token) -> &'a mut [T] {
         let start = at * self.size;
         let end = (start + self.size).min(self.items.len);
-        // SAFETY: `at < len`, so `start < end <= len`, within the slice borrowed for `'a`.
-        let items = unsafe { self.items.at.add(start) };
-        // SAFETY: `start..end` is within that slice; pieces of distinct indices are disjoint
-        // and each is made once.
-        unsafe { slice::from_raw_parts_mut(items, end - start) }
+        self.items.subslice_mut(start, end - start, tok)
     }
 }
 
@@ -337,8 +336,9 @@ pub struct Windows<'a, T> {
     size: usize,
 }
 
-// SAFETY: each item is a shared piece of the slice, which is `Sync` when `T` is.
-unsafe impl<'a, T: Sync> Source for Windows<'a, T> {
+impl<T: Sync> sealed::Sealed for Windows<'_, T> {}
+
+impl<'a, T: Sync> Source for Windows<'a, T> {
     type Item = &'a [T];
 
     const AGAIN: bool = true;
@@ -347,9 +347,8 @@ unsafe impl<'a, T: Sync> Source for Windows<'a, T> {
         (self.items.len() + 1).saturating_sub(self.size)
     }
 
-    unsafe fn item(&self, at: usize) -> &'a [T] {
-        // SAFETY: `at < len`, so `at + size <= items.len()`.
-        unsafe { self.items.get_unchecked(at..at + self.size) }
+    fn item(&self, at: usize, _: sealed::Token) -> &'a [T] {
+        &self.items[at..at + self.size]
     }
 }
 
@@ -528,7 +527,7 @@ pub fn for_each_giving_way(
 ) -> Vec<usize> {
     let again: SegQueue<usize, std::alloc::Global> =SegQueue::new();
     // dyn: as above
-    let other: Lock<Option<Box<dyn Any + Send>>> = Lock::new("graph.par.giving_way_panic", None);
+    let other = Lock::new("graph.par.giving_way_panic", None);
     let next = AtomicUsize::new(0);
     let near = pool::group();
     let jobs = count.min(pool::threads_here() * WINDOW);
@@ -662,23 +661,10 @@ where
     let len = items.len();
     let here = small.here(len);
     let began = Instant::now();
-    // alloc: the loop's result, sized once
-    let mut out: Vec<R> = Vec::with_capacity(len);
-    let to = Out(out.as_mut_ptr());
+    // alloc: the loop's result, sized once by `extend_on`
+    let mut out = Default::default();
     let threads = if here { 1 } else { pool::threads_here() };
-    split_on(threads, len, <I::Source as Source>::AGAIN, || (), |(), range| {
-        for at in range {
-            // SAFETY: as in `for_each`.
-            let made = f(unsafe { items.item(at) });
-            // SAFETY: `at` is within the capacity reserved above, and written once: a call
-            // that unwound wrote nothing.
-            unsafe { to.write(at, made) };
-        }
-    });
-    // SAFETY: every index was taken; nothing from `len` on was.
-    unsafe { items.rest(len) };
-    // SAFETY: `split_on` returned, so it ran every index of `0..len`, each written once above.
-    unsafe { out.set_len(len) };
+    extend_on(threads, &mut out, items, || (), |(), it| f(it));
     small.ran(len, began.elapsed().as_nanos() as u64, here);
     out
 }
@@ -728,7 +714,7 @@ fn split_on<St>(
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     // dyn: a panic's payload, as `catch_unwind` gives it
-    let panic: Lock<Option<Box<dyn Any + Send>>> = Lock::new("graph.par.split_panic", None);
+    let panic = Lock::new("graph.par.split_panic", None);
     let gave: SegQueue<usize, std::alloc::Global> =SegQueue::new();
     let claim = || {
         let mut state = None;
@@ -795,21 +781,46 @@ fn split_on<St>(
 /// Where a loop writes what it makes: each index once, by the thread that made it.
 struct Out<R>(*mut R);
 
-// SAFETY: each index is written once, by one thread, which `R: Send` allows.
+// SAFETY: each index is written once via `sealed::Token`, by one thread, which `R: Send` allows.
 unsafe impl<R: Send> Sync for Out<R> {}
 
 impl<R> Out<R> {
     /// A method, so that a closure captures the whole `Out` (which is `Sync`) and not its
     /// pointer field (which is not).
-    ///
-    /// # Safety
-    /// `at` is within the buffer's capacity and no other call writes it.
-    unsafe fn write(&self, at: usize, value: R) {
-        // SAFETY: the caller guarantees `at` is within the buffer's capacity.
-        let item = unsafe { self.0.add(at) };
-        // SAFETY: the caller guarantees no other call writes this index.
+    fn write(&self, at: usize, value: R, _: sealed::Token) {
+        let item = self.0.wrapping_add(at);
+        // SAFETY: `sealed::Token` guarantees `at` is within the spare capacity reserved in
+        // `extend_on` and no other call writes this index.
         unsafe { item.write(value) }
     }
+}
+
+fn extend_on<S, St, R>(
+    threads: usize,
+    out: &mut Vec<R>,
+    items: S,
+    init: impl Fn() -> St + Sync,
+    f: impl Fn(&mut St, S::Item) -> R + Sync,
+) where
+    S: Source,
+    R: Send,
+{
+    let len = items.len();
+    let tok = sealed::Token(());
+    out.reserve(len);
+    let base = out.len();
+    // The buffer does not move until `set_len`: nothing else touches `out` meanwhile.
+    let to = Out(out.as_mut_ptr().wrapping_add(base));
+    split_on(threads, len, S::AGAIN, init, |state, range| {
+        for at in range {
+            let made = f(state, items.item(at, tok));
+            to.write(at, made, tok);
+        }
+    });
+    items.rest(len, tok);
+    // SAFETY: `split_on` returned, so it ran every index of `0..len`, each written once above
+    // into the capacity reserved before `split_on`.
+    unsafe { out.set_len(base + len) };
 }
 
 /// `f` of each of `items`, in their order, appended to `out`, each thread's calls given the
@@ -823,25 +834,7 @@ pub fn extend_init<I, St, R>(
     I: IntoSource,
     R: Send,
 {
-    let items = items.into_source();
-    let len = items.len();
-    out.reserve(len);
-    let base = out.len();
-    // The buffer does not move until `set_len`: nothing else touches `out` meanwhile.
-    let to = Out(out.as_mut_ptr().wrapping_add(base));
-    split(len, <I::Source as Source>::AGAIN, init, |state, range| {
-        for at in range {
-            // SAFETY: as in `for_each`.
-            let made = f(state, unsafe { items.item(at) });
-            // SAFETY: `base + at` is within the capacity reserved above, and written once: a
-            // call that unwound wrote nothing.
-            unsafe { to.write(at, made) };
-        }
-    });
-    // SAFETY: every index was taken; nothing from `len` on was.
-    unsafe { items.rest(len) };
-    // SAFETY: `split` returned, so it ran every index of `0..len`, each written once above.
-    unsafe { out.set_len(base + len) };
+    extend_on(pool::threads_here(), out, items.into_source(), init, f);
 }
 
 /// `f` of each of `items`, in their order, appended to `out`.
@@ -865,7 +858,7 @@ where
     R: Send,
 {
     // alloc: empty; `extend_init` sizes it once
-    let mut out = Vec::new();
+    let mut out = Default::default();
     extend_init(&mut out, items, init, f);
     out
 }
@@ -893,20 +886,18 @@ where
 pub fn for_each<I: IntoSource>(items: I, f: impl Fn(I::Item) + Sync) {
     let items = items.into_source();
     let len = items.len();
+    let tok = sealed::Token(());
     split(
         len,
         <I::Source as Source>::AGAIN,
         || (),
         |(), range| {
             for at in range {
-                // SAFETY: `split` gives each index below `len` once, or again after its call
-                // unwound when `AGAIN` allows.
-                f(unsafe { items.item(at) });
+                f(items.item(at, tok));
             }
         },
     );
-    // SAFETY: every index was taken; nothing from `len` on was.
-    unsafe { items.rest(len) };
+    items.rest(len, tok);
 }
 
 /// What `f` makes of the first of `items` (by order) it makes something of. Items past one it
@@ -918,6 +909,7 @@ where
 {
     let items = items.into_source();
     let len = items.len();
+    let tok = sealed::Token(());
     let first = AtomicUsize::new(usize::MAX);
     let found: Lock<Option<(usize, R)>> = Lock::new("graph.par.first_found", None);
     split(
@@ -926,8 +918,7 @@ where
         || (),
         |(), range| {
             for at in range {
-                // SAFETY: as in `for_each`.
-                let item = unsafe { items.item(at) };
+                let item = items.item(at, tok);
                 if at > first.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -941,8 +932,7 @@ where
             }
         },
     );
-    // SAFETY: every index was taken; nothing from `len` on was.
-    unsafe { items.rest(len) };
+    items.rest(len, tok);
     found.into_inner().map(|(_, it)| it)
 }
 

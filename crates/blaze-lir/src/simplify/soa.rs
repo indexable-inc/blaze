@@ -22,13 +22,15 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
+        map_data_val, push_emit_val,
+    },
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     func::{Ext, MemAttrsRec, ParamKind, ParamRec, SigId, SigRec},
-    op::{Field, Layout},
     verify,
 };
 
@@ -126,11 +128,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -703,7 +700,7 @@ fn push_inst<A: Allocator>(
     loc: u32,
 ) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -729,126 +726,20 @@ fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64, loc: u32) -> 
     }
 }
 
-fn push_bin<A: Allocator>(
+fn push_bin_emit<A: Allocator>(
     func: &mut Func<A>,
     op: Op,
     flags: Flags,
     ty: Ty,
-    a: u32,
-    b: u32,
+    a: EmitVal,
+    b: EmitVal,
     loc: u32,
+    fixups: &mut Vec<ValFixup, A>,
 ) -> u32 {
     let idx = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
+    push_emit_val(func, a, fixups);
+    push_emit_val(func, b, fixups);
     push_inst(func, op, flags, ty, idx, 0, loc)
-}
-
-fn copy_inst_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at(val_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at(val_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = at(view.extra, p);
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(b);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = at(view.extra, p);
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(b);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 /// Computes a safe `mem_attrs` index for a contiguous column load of element size `field_size`:
@@ -974,6 +865,7 @@ pub fn rewrite_aos_to_soa<A: Allocator + Copy>(
     func.head.sig = new_sig_idx;
 
     let mut val_map = filled(len, NONE, &alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut col_ptrs: Vec<u32, A> = Vec::with_capacity_in(k_cols, alloc);
 
     for b in 0..view.blocks() {
@@ -1007,12 +899,12 @@ pub fn rewrite_aos_to_soa<A: Allocator + Copy>(
                 let col_base = at(&col_ptrs, col_idx);
                 let loc = at(view.locs, inst);
 
-                let iv_new = at(&val_map, to_idx(site.iv_inst));
                 let iv_ty = Ty(at(view.tys, to_idx(site.iv_inst)));
                 let iv64 = if iv_ty == Ty::I64 {
-                    iv_new
+                    EmitVal::resolve(&val_map, site.iv_inst)
                 } else {
-                    push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, iv_new, 0, loc)
+                    let zext_data = map_data_val(func.ops.len(), &val_map, site.iv_inst, &mut fixups);
+                    EmitVal::New(push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, zext_data, 0, loc))
                 };
 
                 let byte_off = if field.size == 1 {
@@ -1020,13 +912,13 @@ pub fn rewrite_aos_to_soa<A: Allocator + Copy>(
                 } else if field.size.is_power_of_two() {
                     let shift = u64::from(field.size.trailing_zeros());
                     let k_sh = push_iconst(&mut func, Ty::I64, shift, loc);
-                    push_bin(&mut func, Op::Shl, Flags::NONE, Ty::I64, iv64, k_sh, loc)
+                    EmitVal::New(push_bin_emit(&mut func, Op::Shl, Flags::NONE, Ty::I64, iv64, EmitVal::New(k_sh), loc, &mut fixups))
                 } else {
                     let k_sz = push_iconst(&mut func, Ty::I64, u64::from(field.size), loc);
-                    push_bin(&mut func, Op::Mul, Flags::NONE, Ty::I64, iv64, k_sz, loc)
+                    EmitVal::New(push_bin_emit(&mut func, Op::Mul, Flags::NONE, Ty::I64, iv64, EmitVal::New(k_sz), loc, &mut fixups))
                 };
 
-                let col_ptr = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, col_base, byte_off, loc);
+                let col_ptr = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, EmitVal::New(col_base), byte_off, loc, &mut fixups);
                 let mem_attr = column_mem_attr(&view, at(view.attrs, inst), field.size, &mut func);
                 let ld_at = to_u32(func.extra.len());
                 func.extra.push(col_ptr);
@@ -1042,12 +934,13 @@ pub fn rewrite_aos_to_soa<A: Allocator + Copy>(
                 );
                 set_at(&mut val_map, inst, new_load);
             } else {
-                let mapped = copy_inst_remapped(&view, inst, &val_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }
     }
 
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in rewrite_aos_to_soa")?;
     let cleaned = dead(func.view(), alloc)?;
     crate::verify::verify_in(cleaned.view(), cleaned.allocator()).map_err(SimplifyError::Verify)?;
 

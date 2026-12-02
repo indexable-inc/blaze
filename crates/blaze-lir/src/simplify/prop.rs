@@ -74,6 +74,26 @@ pub fn propagate<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A
 
 /// [`propagate`] with `plant` (a test's control; ignored outside tests).
 pub fn propagate_planted<A: Allocator + Copy>(view: View<'_>, plant: Plant, alloc: A) -> Result<Func<A>, SimplifyError> {
+    let mut work = 0u64;
+    propagate_inner(view, plant, alloc, &mut work)
+}
+
+#[cfg(test)]
+pub(super) fn propagate_counted<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<(Func<A>, u64), SimplifyError> {
+    let mut work = 0u64;
+    let func = propagate_inner(view, Plant::None, alloc, &mut work)?;
+    Ok((func, work))
+}
+
+fn propagate_inner<A: Allocator + Copy>(
+    view: View<'_>,
+    plant: Plant,
+    alloc: A,
+    work: &mut u64,
+) -> Result<Func<A>, SimplifyError> {
     if view.blocks() == 0 {
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
     }
@@ -192,6 +212,7 @@ pub fn propagate_planted<A: Allocator + Copy>(view: View<'_>, plant: Plant, allo
         &mut jump,
         &mut any_jump,
         alloc,
+        work,
     ) {
         drain_worklist(
             &view,
@@ -855,6 +876,7 @@ fn try_collapse_terminator<A: Allocator>(
     vi: Option<&ValueInfo<A>>,
     jump: &mut [u32],
     any_jump: &mut bool,
+    work: &mut u64,
 ) {
     if at(jump, inst, NONE) != NONE {
         return;
@@ -873,9 +895,20 @@ fn try_collapse_terminator<A: Allocator>(
         Some(c)
     } else if let Some(vi) = vi {
         let m = width_mask(width);
-        let f = vi.fact_at(block, to_idx(raw));
-        let combined = if resolved != raw { f.refine(vi.fact_at(block, to_idx(resolved)), m) } else { f };
-        exact_const_fact(combined, width)
+        let raw_idx = to_idx(raw);
+        if vi.has_dom_analysis()
+            && let Some(c) = exact_const_fact(vi.base_fact(raw_idx), width)
+        {
+            Some(c)
+        } else {
+            let f = fact_at_vi(vi, block, raw_idx, work);
+            let combined = if resolved != raw {
+                f.refine(fact_at_vi(vi, block, to_idx(resolved), work), m)
+            } else {
+                f
+            };
+            exact_const_fact(combined, width)
+        }
     } else {
         None
     };
@@ -884,6 +917,19 @@ fn try_collapse_terminator<A: Allocator>(
     {
         set_at(jump, inst, chosen);
         *any_jump = true;
+    }
+}
+
+#[inline]
+fn fact_at_vi<A: Allocator>(vi: &ValueInfo<A>, block: Block, inst: usize, work: &mut u64) -> ValFact {
+    #[cfg(test)]
+    {
+        vi.fact_at_counted(block, inst, work)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = work;
+        vi.fact_at(block, inst)
     }
 }
 
@@ -896,10 +942,11 @@ fn collapse_const_terminators<A: Allocator>(
     jump: &mut [u32],
     any_jump: &mut bool,
 ) {
+    let mut work = 0u64;
     for b in (0..view.blocks()).filter(|&b| at(reached, b, false)) {
         let block = Block(to_u32(b));
         let term = view.terminator(block);
-        try_collapse_terminator(view, block, term, facts, None, jump, any_jump);
+        try_collapse_terminator(view, block, term, facts, None, jump, any_jump, &mut work);
     }
 }
 
@@ -908,6 +955,10 @@ fn collapse_const_terminators<A: Allocator>(
 /// dominator-scoped branch / XOR-range refinements), waking users of any folded instruction,
 /// and collapses `Op::Switch`/`Op::Br` terminators whose scrutinee/condition is proved
 /// constant in its block.
+///
+/// Strictly `O(V + E + N)`: reads `vi.base_fact(inst)` directly in O(1) for instructions in
+/// their own defining block, and only queries `vi.fact_at` on `Op::Icmp` operands when `facts`
+/// carries a tighter constant/copy not yet reflected in `vi`.
 fn fold_value_info_facts<A: Allocator + Copy>(
     view: &View<'_>,
     reached: &[bool],
@@ -923,6 +974,7 @@ fn fold_value_info_facts<A: Allocator + Copy>(
     jump: &mut [u32],
     any_jump: &mut bool,
     alloc: A,
+    work: &mut u64,
 ) -> bool {
     let mut has_candidate = false;
     'scan: for b in (0..view.blocks()).filter(|&b| at(reached, b, false)) {
@@ -962,14 +1014,41 @@ fn fold_value_info_facts<A: Allocator + Copy>(
     }
 
     let vi = ValueInfo::analyze(*view, alloc);
+    #[cfg(test)]
+    {
+        *work = work.saturating_add(vi.analyze_work());
+    }
+    let has_dom = vi.has_dom_analysis();
     let mut changed = false;
     for b in (0..view.blocks()).filter(|&b| at(reached, b, false)) {
         let block = Block(to_u32(b));
         let params = view.params(block);
         for inst in params.end..view.block(block).end {
+            *work += 1;
             let op = view.op(inst);
             if op == Op::Icmp {
                 if view.flags(inst) != Flags::NONE || facts.decided(inst) {
+                    continue;
+                }
+                // Fast O(1) path: `vi.base_fact(inst)` was already evaluated at `block`.
+                if has_dom
+                    && let Some(val) = exact_const_fact(vi.base_fact(inst), 1)
+                {
+                    if facts.take(inst, Fact::Known(Known::Int(val))) {
+                        *any_folded = true;
+                        changed = true;
+                        wake_users(
+                            to_u32(inst),
+                            facts,
+                            use_start,
+                            use_list,
+                            stand_head,
+                            stand_next,
+                            relay_stack,
+                            queue,
+                            in_work,
+                        );
+                    }
                     continue;
                 }
                 let mut o = view.operands(inst);
@@ -990,16 +1069,27 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                         IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
                     ))
                 } else {
-                    let m = width_mask(width);
-                    let operand_fact = |raw: u32, resolved: u32| -> ValFact {
-                        if let Some((c, _)) = facts.int(resolved) {
+                    let l_int = facts.int(rl);
+                    let r_int = facts.int(rr);
+                    if has_dom && l_int.is_none() && r_int.is_none() && rl == lhs && rr == rhs {
+                        // Already evaluated at `block` inside `vi.base_fact(inst)`.
+                        None
+                    } else {
+                        let m = width_mask(width);
+                        let fl = if let Some((c, _)) = l_int {
                             ValFact::constant(c, m)
                         } else {
-                            let f = vi.fact_at(block, to_idx(raw));
-                            if resolved != raw { f.refine(vi.fact_at(block, to_idx(resolved)), m) } else { f }
-                        }
-                    };
-                    eval_icmp_facts(cond, width, operand_fact(lhs, rl), operand_fact(rhs, rr))
+                            let f = fact_at_vi(&vi, block, to_idx(lhs), work);
+                            if rl != lhs { f.refine(fact_at_vi(&vi, block, to_idx(rl), work), m) } else { f }
+                        };
+                        let fr = if let Some((c, _)) = r_int {
+                            ValFact::constant(c, m)
+                        } else {
+                            let f = fact_at_vi(&vi, block, to_idx(rhs), work);
+                            if rr != rhs { f.refine(fact_at_vi(&vi, block, to_idx(rr), work), m) } else { f }
+                        };
+                        eval_icmp_facts(cond, width, fl, fr)
+                    }
                 };
                 if let Some(val) = folded
                     && facts.take(inst, Fact::Known(Known::Int(u128::from(val))))
@@ -1026,7 +1116,9 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                 if width == 0 {
                     continue;
                 }
-                let f = vi.fact_at(block, inst);
+                // `inst` is evaluated in its own defining block `block`, so `vi.base_fact(inst)`
+                // already holds the exact block-refined fact in O(1).
+                let f = if has_dom { vi.base_fact(inst) } else { fact_at_vi(&vi, block, inst, work) };
                 if let Some(c) = exact_const_fact(f, width)
                     && facts.take(inst, Fact::Known(Known::Int(c)))
                 {
@@ -1045,9 +1137,194 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                     );
                 }
             } else if matches!(op, Op::Switch | Op::Br) {
-                try_collapse_terminator(view, block, inst, facts, Some(&vi), jump, any_jump);
+                try_collapse_terminator(view, block, inst, facts, Some(&vi), jump, any_jump, work);
             }
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::propagate_counted;
+    use crate::{
+        BlockKind, Flags, Func, IntCond, Op, Ty,
+        builder::{Builder, Full, Param, Variadic},
+        func::Conv,
+    };
+
+    fn build_switch_prop_cfg(k: usize) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let default_blk = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
+        for _ in 0..k {
+            case_blks.push(b.create_block(BlockKind::Normal));
+        }
+
+        b.begin(entry);
+        let scrut = b.param(Ty::I32);
+        let c1 = b.iconst(Ty::I32, 1);
+        let c2 = b.iconst(Ty::I32, 2);
+        let mut cases = blaze_own::Vec::with_capacity_in(k, TestHeap);
+        for (i, &cb) in case_blks.iter().enumerate() {
+            cases.push((u128::try_from(i).unwrap_or(0), (cb, &[][..])));
+        }
+        b.switch(scrut, (default_blk, &[]), &cases);
+
+        for (i, &cb) in case_blks.iter().enumerate() {
+            b.begin(cb);
+            let ci = b.iconst(Ty::I32, u128::try_from(i).unwrap_or(0));
+            let eq = b.icmp(IntCond::Eq, scrut, ci);
+            let picked = b.select(Flags::NONE, eq, c1, c2);
+            b.jump((merge, &[picked]));
+        }
+
+        b.begin(default_blk);
+        b.jump((merge, &[c2]));
+
+        b.begin(merge);
+        let res = b.param(Ty::I32);
+        b.ret(&[res]);
+
+        let Ok(func) = b.finish_checked() else {
+            panic!("synthetic switch prop CFG failed verification");
+        };
+        func
+    }
+
+    fn build_diamond_prop_cfg(depth: usize) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I32), Param::of(Ty::I1)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let cold = b.create_block(BlockKind::Normal);
+        let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
+        let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+        let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+        for _ in 0..=depth {
+            heads.push(b.create_block(BlockKind::Normal));
+        }
+        for _ in 0..depth {
+            lefts.push(b.create_block(BlockKind::Normal));
+            rights.push(b.create_block(BlockKind::Normal));
+        }
+
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let flag = b.param(Ty::I1);
+        let c100 = b.iconst(Ty::I32, 100);
+        let c1 = b.iconst(Ty::I32, 1);
+        let c0 = b.iconst(Ty::I32, 0);
+        let guard = b.icmp(IntCond::Ult, x, c100);
+        let Some(&h0) = heads.first() else {
+            panic!("missing head 0");
+        };
+        b.br(Flags::NONE, guard, (h0, &[x]), (cold, &[]));
+
+        for i in 0..depth {
+            let Some(&hi) = heads.get(i) else { panic!("missing head") };
+            let Some(&li) = lefts.get(i) else { panic!("missing left") };
+            let Some(&ri) = rights.get(i) else { panic!("missing right") };
+            let Some(&hnext) = heads.get(i + 1) else { panic!("missing next head") };
+            b.begin(hi);
+            let acc = b.param(Ty::I32);
+            b.br(Flags::NONE, flag, (li, &[]), (ri, &[]));
+
+            b.begin(li);
+            let lv = b.binary(Op::Xor, Flags::NONE, acc, c1);
+            b.jump((hnext, &[lv]));
+
+            b.begin(ri);
+            let rv = b.binary(Op::Or, Flags::NONE, acc, c1);
+            b.jump((hnext, &[rv]));
+        }
+
+        let Some(&hlast) = heads.get(depth) else {
+            panic!("missing last head");
+        };
+        b.begin(hlast);
+        let _acc = b.param(Ty::I32);
+        let still_lt = b.icmp(IntCond::Ult, x, c100);
+        let out = b.select(Flags::NONE, still_lt, c1, c0);
+        b.ret(&[out]);
+
+        b.begin(cold);
+        b.ret(&[c0]);
+
+        let Ok(func) = b.finish_checked() else {
+            panic!("synthetic diamond prop CFG failed verification");
+        };
+        func
+    }
+
+    #[test]
+    fn propagate_linear_work_on_256_way_switch_and_deep_diamond_cfg() {
+        // 64-way vs 256-way switch through full `propagate`.
+        let sw64 = build_switch_prop_cfg(64);
+        let Ok((_, work_sw64)) = propagate_counted(sw64.view(), TestHeap) else {
+            panic!("propagate failed on 64-way switch");
+        };
+        let sw256 = build_switch_prop_cfg(256);
+        let Ok((out_sw256, work_sw256)) = propagate_counted(sw256.view(), TestHeap) else {
+            panic!("propagate failed on 256-way switch");
+        };
+        // All 256 case `scrut == i` comparisons must fold to constants!
+        let mut sw_remaining_icmps = 0usize;
+        let out_sw_v = out_sw256.view();
+        for inst in 0..out_sw_v.len() {
+            if out_sw_v.op(inst) == Op::Icmp {
+                sw_remaining_icmps += 1;
+            }
+        }
+        assert_eq!(sw_remaining_icmps, 0, "all 256 switch-case icmps should fold to constants");
+        assert!(
+            work_sw256 <= work_sw64.saturating_mul(6),
+            "prop 256-way switch grew superlinearly: work_sw64={work_sw64}, work_sw256={work_sw256}"
+        );
+        let sw256_insts = u64::try_from(sw256.view().len()).unwrap_or(1);
+        assert!(
+            work_sw256 <= sw256_insts.saturating_mul(64),
+            "prop 256-way switch exceeded linear budget: work_sw256={work_sw256}, insts={sw256_insts}"
+        );
+
+        // 64-deep vs 256-deep diamond CFG through full `propagate`.
+        let d64 = build_diamond_prop_cfg(64);
+        let Ok((_, work_d64)) = propagate_counted(d64.view(), TestHeap) else {
+            panic!("propagate failed on 64-deep diamond");
+        };
+        let d256 = build_diamond_prop_cfg(256);
+        let Ok((out_d256, work_d256)) = propagate_counted(d256.view(), TestHeap) else {
+            panic!("propagate failed on 256-deep diamond");
+        };
+        // At depth 256+, `x < 100` folds to constant `1`, folding the final `select` to `c1`!
+        let mut folded_icmps = 0usize;
+        let out_v = out_d256.view();
+        for inst in 0..out_v.len() {
+            if out_v.op(inst) == Op::Icmp {
+                folded_icmps += 1;
+            }
+        }
+        // Only the entry guard `icmp` should remain; the depth-256 `still_lt` folded to `Iconst`!
+        assert_eq!(folded_icmps, 1, "depth-256 guarded icmp should have folded to iconst");
+        assert!(
+            work_d256 <= work_d64.saturating_mul(6),
+            "prop deep diamond grew superlinearly: work_d64={work_d64}, work_d256={work_d256}"
+        );
+        let d256_insts = u64::try_from(d256.view().len()).unwrap_or(1);
+        assert!(
+            work_d256 <= d256_insts.saturating_mul(64),
+            "prop deep diamond exceeded linear budget: work_d256={work_d256}, insts={d256_insts}"
+        );
+    }
 }

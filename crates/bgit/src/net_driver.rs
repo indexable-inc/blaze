@@ -384,15 +384,23 @@ pub(crate) fn remote_ls_remote<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut client = UploadPackClient::open(url, alloc)?;
-    let refs = client.ls_refs(&[], alloc)?;
+    let mut client = Some(UploadPackClient::open(url, alloc)?);
+    defer {
+        if let Some(c) = client.take() {
+            _ = c.close();
+        }
+    }
+    let refs = client.as_mut().expect("upload-pack client open").ls_refs(&[], alloc)?;
     for r in &refs {
         match r.oid {
             Some(oid) => writeln!(out, "{oid}\t{}", r.name.as_str())?,
             None => writeln!(out, "unborn\t{}", r.name.as_str())?,
         }
     }
-    client.close()
+    if let Some(c) = client.take() {
+        c.close()?;
+    }
+    Ok(())
 }
 
 /// Clones a remote Git repository via Protocol v2 (HTTP/2+TLS 1.3 or SSH) into a native `.bgit`
@@ -405,7 +413,12 @@ pub(crate) fn remote_clone<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut client = UploadPackClient::open(url, alloc)?;
+    let mut client = Some(UploadPackClient::open(url, alloc)?);
+    defer {
+        if let Some(c) = client.take() {
+            _ = c.close();
+        }
+    }
     // On shallow/filtered clones from GitHub repos, fetch only HEAD + heads (skipping thousands
     // of `refs/pull/*` refs) and default to single-branch on `--depth` (matching `git clone --depth`)!
     let prefixes: &[&str] = if params.depth.is_some() {
@@ -415,8 +428,8 @@ pub(crate) fn remote_clone<'a>(
     } else {
         &[]
     };
-    let remote_refs = client.ls_refs(prefixes, alloc)?;
-    let proto = client.proto_label();
+    let remote_refs = client.as_mut().expect("upload-pack client open").ls_refs(prefixes, alloc)?;
+    let proto = client.as_ref().expect("upload-pack client open").proto_label();
 
     let mut wants = OwnVec::new_in(alloc);
     let mut head_sym: Option<String> = None;
@@ -448,9 +461,14 @@ pub(crate) fn remote_clone<'a>(
     }
 
     let mut store = BgitDiskStore::init(dest_dir, alloc)?;
-    let unpacked_count = client.fetch_into_store(&wants, &[], params, &mut store, alloc)?;
-    let reconnects = client.reconnects();
-    client.close()?;
+    let unpacked_count = client
+        .as_mut()
+        .expect("upload-pack client open")
+        .fetch_into_store(&wants, &[], params, &mut store, alloc)?;
+    let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
+    if let Some(c) = client.take() {
+        c.close()?;
+    }
 
     // Apply local branch/tag refs & HEAD, plus `refs/remotes/origin/*` tracking refs!
     let mut updates = OwnVec::new_in(alloc);
@@ -541,9 +559,17 @@ pub(crate) fn remote_fetch<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<u32> {
-    let mut client = UploadPackClient::open(url, alloc)?;
-    let remote_refs = client.ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
-    let proto = client.proto_label();
+    let mut client = Some(UploadPackClient::open(url, alloc)?);
+    defer {
+        if let Some(c) = client.take() {
+            _ = c.close();
+        }
+    }
+    let remote_refs = client
+        .as_mut()
+        .expect("upload-pack client open")
+        .ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
+    let proto = client.as_ref().expect("upload-pack client open").proto_label();
 
     let mut store = open_or_infect(repo_root, alloc)?;
     let mut wants = OwnVec::new_in(alloc);
@@ -570,9 +596,14 @@ pub(crate) fn remote_fetch<'a>(
         }
     }
 
-    let unpacked_count = client.fetch_into_store(&wants, &haves, params, &mut store, alloc)?;
-    let reconnects = client.reconnects();
-    client.close()?;
+    let unpacked_count = client
+        .as_mut()
+        .expect("upload-pack client open")
+        .fetch_into_store(&wants, &haves, params, &mut store, alloc)?;
+    let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
+    if let Some(c) = client.take() {
+        c.close()?;
+    }
 
     let mut updates = OwnVec::new_in(alloc);
     let mut mirrored: Vec<(String, Oid)> = Vec::new();
@@ -695,8 +726,13 @@ pub(crate) fn remote_push<'a>(
             report_push_result(&push_resp, advert.sideband_64k, remote_old, local_oid, alloc, out)
         }
         RemoteUrl::Ssh(target) => {
-            let mut ssh = SshSession::connect(&target, "git-receive-pack", false)?;
-            let advert_bytes = ssh.read_pkt_until_flush()?;
+            let mut ssh = Some(SshSession::connect(&target, "git-receive-pack", false)?);
+            defer {
+                if let Some(s) = ssh.take() {
+                    _ = s.finish(false);
+                }
+            }
+            let advert_bytes = ssh.as_mut().expect("ssh session open").read_pkt_until_flush()?;
             let advert = WireClient::parse_receive_pack_advert(&advert_bytes, alloc)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
@@ -707,7 +743,9 @@ pub(crate) fn remote_push<'a>(
                 .and_then(|r| r.oid)
                 .unwrap_or(ZERO_OID);
             if remote_old == local_oid {
-                ssh.finish(true)?;
+                if let Some(s) = ssh.take() {
+                    s.finish(true)?;
+                }
                 writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
                 return Ok(());
             }
@@ -730,9 +768,11 @@ pub(crate) fn remote_push<'a>(
             )
             .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
 
-            ssh.write_all(&push_req)?;
-            let push_resp = ssh.read_to_end()?;
-            ssh.finish(false)?;
+            ssh.as_mut().expect("ssh session open").write_all(&push_req)?;
+            let push_resp = ssh.as_mut().expect("ssh session open").read_to_end()?;
+            if let Some(s) = ssh.take() {
+                s.finish(false)?;
+            }
             report_push_result(&push_resp, advert.sideband_64k, remote_old, local_oid, alloc, out)
         }
     }

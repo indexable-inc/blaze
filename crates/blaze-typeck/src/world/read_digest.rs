@@ -98,7 +98,7 @@ fn record_defaults_tag_changes_fn_sig_and_ptys_digests() {
     use crate::portable::PortableTys;
 
     let schema = RecordSchema::of_sorted_names(&[Name::of("n")]);
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let ptys_hash = |v: PTys<'_>| {
         let mut h = StableHasher::new("term shape");
         v.hash_into(&mut h);

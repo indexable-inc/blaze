@@ -94,7 +94,7 @@ impl<'a> Tests<'a> {
         match self.tests.column::<TEST>().binary_search(&test) {
             Ok(row) => row,
             Err(row) => {
-                self.tests.insert(row, (test, None, Vec::new_in(self.alloc)));
+                self.tests.insert_shift(row, (test, None, Vec::new_in(self.alloc)));
                 row
             }
         }

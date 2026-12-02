@@ -74,12 +74,20 @@ pub(in crate::posix::io) mod on_macos {
 
         unsafe extern "C" {
             /// sys/mman.h: `void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)`.
+            #[blaze::noalloc(trusted = "POSIX mmap C syscall")]
+            #[blaze::nopanic(trusted = "POSIX mmap C syscall")]
             pub(in crate::posix::io) fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
             /// sys/mman.h: `int munmap(void *addr, size_t len)`.
+            #[blaze::noalloc(trusted = "POSIX munmap C syscall")]
+            #[blaze::nopanic(trusted = "POSIX munmap C syscall")]
             pub(in crate::posix::io) fn munmap(addr: *mut c_void, len: usize) -> c_int;
             /// sys/mman.h: `int mprotect(void *addr, size_t len, int prot)`.
+            #[blaze::noalloc(trusted = "POSIX mprotect C syscall")]
+            #[blaze::nopanic(trusted = "POSIX mprotect C syscall")]
             pub(in crate::posix::io) fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
             /// sys/mman.h: `int msync(void *addr, size_t len, int flags)`.
+            #[blaze::noalloc(trusted = "POSIX msync C syscall")]
+            #[blaze::nopanic(trusted = "POSIX msync C syscall")]
             pub(in crate::posix::io) fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
         }
     }

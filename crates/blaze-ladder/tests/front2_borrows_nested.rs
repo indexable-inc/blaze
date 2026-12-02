@@ -31,7 +31,7 @@
 //! "borrows clean_closure: [] refused None",
 //! "borrows moved_into_closure: [\"E0382 at \\\"t\\\"\"] refused None",
 //! "borrows clean_async: [] refused None", "borrows clean_async_fn: [] refused None".
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -97,7 +97,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 fn closures_and_async_bodies_are_move_and_borrow_checked() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

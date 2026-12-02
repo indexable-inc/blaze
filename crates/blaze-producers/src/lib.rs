@@ -65,7 +65,7 @@ pub(crate) fn text<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
 }
 
 /// The rows a build digests, in [`Row::FROM_SOURCE`] order.
-pub const ROWS: [Row; Row::COUNT - 1] = Row::FROM_SOURCE;
+pub const ROWS: [Row; Row::FROM_SOURCE_COUNT] = Row::FROM_SOURCE;
 
 const FILE_DOMAIN: &str = "blaze producers file 1";
 const CRATE_DOMAIN: &str = "blaze producers crate 1";
@@ -104,7 +104,7 @@ pub struct Entry<'e> {
 /// The walk's answer: each row's digest, and the paths whose change can move one.
 pub struct Digests<'a> {
     /// In [`ROWS`] order.
-    pub rows: [(Row, Digest<'a>); Row::COUNT - 1],
+    pub rows: [(Row, Digest<'a>); Row::FROM_SOURCE_COUNT],
     /// Relative to the workspace root, sorted, each once: the root manifest, the lock, the
     /// pins folder (and its traversed subdirectories), every crate manifest read, and each
     /// digested crate's root directory, top-level entries, and traversed source subdirectories
@@ -334,11 +334,11 @@ impl<'a> Walk<'a> {
         Walk::with_mask(ALL_SOURCE_ROWS, alloc)
     }
 
-    /// A walk from the root manifest over a single source row (`row != Row::Whole`): reads,
+    /// A walk from the root manifest over a single manifest-walked source row (in [`ROWS`]): reads,
     /// hashes, and watches only the crates inside `row`'s closure (plus manifests, lock, and
     /// `pins/`).
     pub fn for_row(row: Row, alloc: Alloc<'a>) -> Result<Walk<'a>, Refused<'a>> {
-        if row == Row::Whole {
+        if !ROWS.contains(&row) {
             return Err(Refused::UnknownRow {
                 path: text(ROOT_MANIFEST, alloc),
                 name: text(row.name(), alloc),
@@ -636,7 +636,7 @@ impl<'a> Walk<'a> {
     /// [`Walk::for_row`] (or [`Walk::new`]).
     pub fn finish_row(self, row: Row) -> Result<SingleDigest<'a>, Refused<'a>> {
         let alloc = self.alloc;
-        if row == Row::Whole || (self.wanted_rows & (1u8 << row.index())) == 0 {
+        if !ROWS.contains(&row) || (self.wanted_rows & (1u8 << row.index())) == 0 {
             return Err(Refused::Unasked { answered: "finish_row for an unwalked row" });
         }
         let digests = self.finish()?;

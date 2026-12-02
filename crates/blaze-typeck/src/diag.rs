@@ -205,6 +205,13 @@ pub enum DiagCode {
     /// E0391: recursive cycle while inferring a return-type `_` placeholder (e.g. `Result<T, _>`
     /// or `-> _`); add an explicit return/error type to break the cycle.
     InferredErrorSetCycle,
+    /// E0053: a trait-impl method or associated constant has an incompatible signature for the
+    /// trait (wrong parameter/return type, parameter/generic count, const-vs-type generic kind,
+    /// safety, ABI, or variadic flag).
+    MethodSignatureMismatch,
+    /// E0276: a trait-impl method has stricter where-clauses (including `impl Trait` argument
+    /// bounds) than the trait method + impl header guarantee.
+    StricterImplRequirement,
     /// `become` of what is no call (RFC 3407, rustc's check_tail_calls.rs: "`become` requires a
     /// function call"; an operator is no call): at the operand. rustc gives the `become`
     /// findings no code (rules/tail_call.rs).
@@ -231,7 +238,14 @@ impl DiagCode {
     /// other finding points at the expression or pattern it is about; one that does not is
     /// [`crate::error::CheckError::DiagWithoutPlace`].
     pub const fn covers_the_item(self) -> bool {
-        matches!(self, DiagCode::MissingLangItem | DiagCode::DynIncompatible | DiagCode::InferredErrorSetCycle)
+        matches!(
+            self,
+            DiagCode::MissingLangItem
+                | DiagCode::DynIncompatible
+                | DiagCode::InferredErrorSetCycle
+                | DiagCode::MethodSignatureMismatch
+                | DiagCode::StricterImplRequirement
+        )
     }
 
     /// rustc's error code, for printing.
@@ -250,6 +264,8 @@ impl DiagCode {
             DiagCode::NonExhaustiveMatch => "E0004",
             DiagCode::RedundantPattern => "E0000",
             DiagCode::InferredErrorSetCycle => "E0391",
+            DiagCode::MethodSignatureMismatch => "E0053",
+            DiagCode::StricterImplRequirement => "E0276",
             DiagCode::Unsatisfied => "E0277",
             DiagCode::UnresolvedPath => "E0425",
             DiagCode::UnresolvedType => "E0412",

@@ -1,11 +1,12 @@
-//! Shared pieces of whole-program export LTO; the driver is `all_crates`
-//! (`export_lto_all.rs`, [`optimize_export_all_par_cached`]), re-exported here.
+//! Shared pieces of whole-program cross-function LIR inlining and LTO for `blaze build --release`;
+//! the driver is `all_crates` (`export_lto_all.rs`, [`optimize_export_all_par_cached`]), re-exported here.
 //!
 //! This file holds what the driver and `blaze-cli` share: the options ([`ExportLtoOpts`]), the
-//! typed error ([`ExportLtoError`]), the cache and clock seam ([`ExportLtoCache`]) and timings
-//! ([`ExportLtoTimes`]), the `BLZLIR02` pre-LTO [`BuiltLir`] codec and its key
-//! ([`built_lir_cache_key`]), the IEEE libm call lowering run before inlining, static loop-heat
-//! scoring for hot-body ranking, and the non-seed keep/expand filters.
+//! typed error ([`ExportLtoError`]), the cache and progress/clock seams ([`ExportLtoCache`],
+//! [`LtoProgressSink`]) and timings ([`ExportLtoTimes`]), the `BLZLIR02` pre-LTO [`BuiltLir`]
+//! codec ([`encode_built_lir`], [`decode_built_lir`]) and its key ([`built_lir_cache_key`]), the
+//! IEEE-754 libm call lowering run before inlining ([`prepare_built_lir_in_place`]), static
+//! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
 use core::fmt;
 
@@ -37,6 +38,7 @@ mod all_crates;
 pub use all_crates::{
     CachedLtoStatus, CachedLtoView, ExportAllLtoOut, ExportLirBuilder, LtoRowResult,
     MakerLirBuilder, decode_lto_scc_header, extract_direct_calls, optimize_export_all_par_cached,
+    optimize_export_all_par_with_calls,
 };
 
 pub use blaze_lir::lto::LtoRunner as ExportLtoRunner;
@@ -49,10 +51,10 @@ const MAX_IMPORT_HOPS: usize = 32;
 /// cross-worktree `BPG1` PGO record into export LTO (Rule 86).
 const PGO_DECAY_NUM: u64 = 3;
 const PGO_DECAY_DEN: u64 = 4;
-/// Baseline static weight assigned by [`PgoSiteTable::estimate_static`] to non-cold straight-line
+/// Baseline static weight assigned by `PgoSiteTable::estimate_static` to non-cold straight-line
 /// bodies without loops. Only bodies strictly hotter than this baseline (either containing loops,
 /// observed hot in a persisted `BPG1` profile, or directly calling a hot leaf kernel) enter
-/// the hot-symbol ranking.
+/// [`ExportAllLtoOut::hot_symbols`].
 const STATIC_STRAIGHT_LINE_WEIGHT: u64 = 10;
 /// Minimum own ranking heat (`loop_score + pgo_weight`) for a 0-call leaf body to qualify as a
 /// hot leaf kernel that propagates 1-hop heat to its direct callers. A depth-1 leaf with `>= 2`
@@ -67,6 +69,29 @@ const MAX_LOOP_DEPTH_EXP: u32 = 6;
 const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
+
+/// Tiering policy for standalone `--aot` / `--release` export codegen and ThinLTO.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AotTierPolicy {
+    /// Default `--aot`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
+    /// `EmitProfile::Sota` only for PGO-hot symbols (or static hot loops when no PGO exists).
+    PgoGated {
+        /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
+        /// to promote to Sota (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        min_pgo_weight: u64,
+        /// When `pgo_bytes.is_none()`, promote functions containing loops (`loop_heat.max_depth > 0`)
+        /// or `#[inline(always)]` to Sota so zero-PGO `--aot` still optimizes hot loops.
+        promote_static_loops_without_pgo: bool,
+    },
+    /// `--opt-all`: run Sota on every non-cold, non-noreturn function.
+    OptAll,
+}
+
+impl AotTierPolicy {
+    pub const fn pgo_gated_default() -> Self {
+        Self::PgoGated { min_pgo_weight: 100, promote_static_loops_without_pgo: true }
+    }
+}
 
 /// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +112,9 @@ pub struct ExportLtoOpts<'b> {
     /// Optional persisted `BPG1` PGO binary record merged with static cold-start estimates
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
+    /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
+    /// `EmitProfile::Sota` per body (default: [`AotTierPolicy::pgo_gated_default`]).
+    pub tier_policy: AotTierPolicy,
 }
 
 impl ExportLtoOpts<'static> {
@@ -111,6 +139,7 @@ impl ExportLtoOpts<'static> {
                 allow_loops: true,
             },
             pgo_bytes: None,
+            tier_policy: AotTierPolicy::pgo_gated_default(),
         }
     }
 }
@@ -150,6 +179,9 @@ pub enum ExportLtoError {
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
     /// origin's declared tables (Rule 3: export never leaves a hole).
     MissingDeclared { from: [u8; 32], target: CodeTarget },
+    /// A walked instance row lacked its pre-LTO `BLZLIR02` payload in both the store and
+    /// [`ExportLtoCache::unkeyed_lir`] (Rule 3: export LTO never silently re-lowers on a miss).
+    MissingBuiltLir { symbol: [u8; 32] },
 }
 
 impl fmt::Display for ExportLtoError {
@@ -218,6 +250,11 @@ impl fmt::Display for ExportLtoError {
                 target.space,
                 target.symbol
             ),
+            ExportLtoError::MissingBuiltLir { symbol } => write!(
+                f,
+                "export LTO: missing pre-LTO BLZLIR02 payload for {} — export_walk did not persist it (export_lto.rs)",
+                Hex(symbol)
+            ),
         }
     }
 }
@@ -238,6 +275,22 @@ pub struct ExportLtoTimes {
     pub emit_misses: usize,
 }
 
+/// Lock-free live progress sink for whole-program all-crate ThinLTO (Rule 14, Rule 30).
+/// Workers stamp active walk rows with zero locks and emit throttled `Step::Activity` snapshots
+/// (`verb: "lto"`) with live `(done/total)` and top-3 active function names.
+pub trait LtoProgressSink: Sync {
+    /// Announces the total number of eligible LTO nodes for the progress bar denominator.
+    fn set_total(&self, _total: usize) {}
+    /// Records `count` nodes completed directly (e.g. `BLZOLT01` cache hits or skipped rows).
+    fn add_completed(&self, _count: usize) {}
+    /// Marks a worker starting LTO emission on walk `row`, returning an opaque active-slot id.
+    fn begin_row(&self, _row: usize) -> Option<usize> {
+        None
+    }
+    /// Marks the worker finished with `slot`, incrementing completed count when `completed`.
+    fn end_row(&self, _slot: Option<usize>, _completed: bool) {}
+}
+
 /// Content-addressed local cache and monotonic clock seam for whole-program export LTO
 /// (Rule 14, Rule 21, Rule 51, Rule 75).
 ///
@@ -249,6 +302,11 @@ pub trait ExportLtoCache {
     /// `machine` (covering body inputs, `content_key`, `machine`, `blaze_lir::persist::SCHEMA`,
     /// and producer identity). Returns `None` if this row cannot be keyed safely.
     fn lir_key(&self, _row: usize, _machine: Machine) -> Option<[u8; 32]> {
+        None
+    }
+    /// Returns walk-captured `BLZLIR02` bytes for an unkeyed row (`lir_key(...) == None`),
+    /// avoiding any fallback re-lowering during export LTO (Rule 3).
+    fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
         None
     }
     /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
@@ -278,6 +336,10 @@ pub trait ExportLtoCache {
     /// Monotonic timestamp in nanoseconds for sub-phase timings (`0` when timing is disabled).
     fn now_ns(&self) -> u64 {
         0
+    }
+    /// Optional `Sync` live progress sink for parallel LTO wavefront & worker reporting.
+    fn progress_sink(&self) -> Option<&dyn LtoProgressSink> {
+        None
     }
 }
 
@@ -479,7 +541,7 @@ pub(crate) fn prepare_and_encode_built_lir(
     encode_built_lir(built, declared, shared)
 }
 
-fn encode_built_lir(
+pub fn encode_built_lir(
     built: &BuiltLir<SharedAlloc<'static>>,
     declared: &[DeclaredRow],
     alloc: SharedAlloc<'static>,
@@ -605,7 +667,7 @@ impl fmt::Display for BuiltLirDecodeError {
     }
 }
 
-fn decode_built_lir(
+pub fn decode_built_lir(
     bytes: &[u8],
     alloc: SharedAlloc<'static>,
 ) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
@@ -1682,7 +1744,6 @@ mod tests {
         builder::{Param, Variadic},
     };
     use blaze_tier::{CallClobbers, Os as TierOs};
-
     use crate::code_records::{InstanceNames, emit_code_record_for_machine_with_abi};
 
     fn arm64_machine() -> Machine {
@@ -1974,6 +2035,66 @@ mod tests {
         b.finish_checked().expect("valid single-loop leaf LIR")
     }
 
+    fn build_nested_loop_leaf(alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
+        let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let outer_h = b.create_block(BlockKind::Normal);
+        let inner_h = b.create_block(BlockKind::Normal);
+        let inner_b = b.create_block(BlockKind::Normal);
+        let outer_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((outer_h, &[zero, zero]));
+
+        b.begin(outer_h);
+        let i = b.param(Ty::I64);
+        let outer_acc = b.param(Ty::I64);
+        let outer_cond = b.icmp(blaze_lir::IntCond::Ult, i, n);
+        b.br(Flags::NONE, outer_cond, (inner_h, &[zero, outer_acc]), (exit, &[outer_acc]));
+
+        b.begin(inner_h);
+        let j = b.param(Ty::I64);
+        let inner_acc = b.param(Ty::I64);
+        let inner_cond = b.icmp(blaze_lir::IntCond::Ult, j, n);
+        b.br(Flags::NONE, inner_cond, (inner_b, &[]), (outer_latch, &[inner_acc]));
+
+        b.begin(inner_b);
+        let one = b.iconst(Ty::I64, 1);
+        let next_j = b.binary(Op::Add, Flags::NONE, j, one);
+        let next_acc = b.binary(Op::Add, Flags::NONE, inner_acc, j);
+        b.jump((inner_h, &[next_j, next_acc]));
+
+        b.begin(outer_latch);
+        let after_inner = b.param(Ty::I64);
+        let one2 = b.iconst(Ty::I64, 1);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, one2);
+        b.jump((outer_h, &[next_i, after_inner]));
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        b.finish_checked().expect("valid nested-loop leaf LIR")
+    }
+
+    #[test]
+    fn compute_loop_heat_distinguishes_straight_line_single_and_nested_loops() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let fn_init = build_straight_line_fn(false, alloc);
+        let fn_shallow = build_single_loop_leaf(alloc);
+        let fn_nested = build_nested_loop_leaf(alloc);
+
+        assert_eq!(compute_loop_heat(fn_init.view(), alloc), LoopHeat { max_depth: 0, loop_blocks: 0 });
+        assert_eq!(compute_loop_heat(fn_shallow.view(), alloc), LoopHeat { max_depth: 1, loop_blocks: 2 });
+        assert_eq!(compute_loop_heat(fn_nested.view(), alloc), LoopHeat { max_depth: 2, loop_blocks: 4 });
+    }
     #[test]
     fn emit_code_record_with_abi_narrows_leaf_clobbers_and_supports_hot_and_cold_tiers() {
         let alloc = blaze_own::testing::heap().alloc();

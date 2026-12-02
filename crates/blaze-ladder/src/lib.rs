@@ -13,6 +13,8 @@
 
 #![feature(allocator_api)]
 #![feature(thread_local)]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod argv;
 pub mod body_ids;
@@ -43,7 +45,9 @@ pub mod seam;
 pub mod stub;
 pub mod symbols;
 pub mod tls_index;
+pub mod toolchain_image;
 pub mod trap;
+pub mod unified;
 
 #[cfg(test)]
 mod tests;

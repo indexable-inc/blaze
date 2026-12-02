@@ -1,12 +1,14 @@
 //! [`Script`]: deterministic unit-test [`Handler`] that drives any [`crate::Machine`] from an
-//! explicit list of expected requests and scripted answers (or injected cancellations) with zero
-//! simulator and zero global heap allocation.
+//! explicit inline list of expected requests and scripted answers (or injected cancellations) with
+//! zero simulator, zero allocator, and zero dependencies.
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
-
+use crate::fixed::FixedVec;
 use crate::{Handler, Perform, Request, Stopped};
+
+/// Default inline step capacity of [`Script`] and [`crate::RecordHandler`].
+pub const DEFAULT_SCRIPT_CAP: usize = 64;
 
 /// One expected step in a [`Script`].
 #[derive(Debug)]
@@ -38,6 +40,8 @@ pub enum ScriptError<Req> {
     Mismatch { step: usize, expected: Req, actual: Req },
     /// Machine terminated early while `remaining` scripted steps were never performed.
     UnconsumedSteps { step: usize, remaining: usize },
+    /// Script exceeded its fixed inline capacity `cap` by `dropped` step(s).
+    CapacityExceeded { cap: usize, dropped: usize },
 }
 
 impl<Req: fmt::Debug> fmt::Display for ScriptError<Req> {
@@ -52,33 +56,74 @@ impl<Req: fmt::Debug> fmt::Display for ScriptError<Req> {
             ScriptError::UnconsumedSteps { step, remaining } => {
                 write!(f, "script ended at step {step} with {remaining} unconsumed step(s)")
             }
+            ScriptError::CapacityExceeded { cap, dropped } => {
+                write!(f, "script exceeded inline capacity {cap} by {dropped} step(s)")
+            }
         }
     }
 }
 
-/// Deterministic scripted [`Handler`] backed by an explicit caller allocator (`blaze_own::Vec`).
-pub struct Script<'a, Req, Ans> {
-    steps: Vec<Option<Expect<Req, Ans>>, Alloc<'a>>,
+/// Deterministic scripted [`Handler`] backed by an inline [`FixedVec`] (zero allocation).
+pub struct Script<Req, Ans, const N: usize = DEFAULT_SCRIPT_CAP> {
+    steps: FixedVec<Option<Expect<Req, Ans>>, N>,
     cursor: usize,
+    overflowed: usize,
 }
 
-impl<'a, Req, Ans> Script<'a, Req, Ans> {
-    /// Creates an empty script in `alloc`.
+impl<Req, Ans> Script<Req, Ans, DEFAULT_SCRIPT_CAP> {
+    /// Creates an empty script with default inline capacity (`64` steps).
     #[inline]
-    pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { steps: Vec::new_in(alloc), cursor: 0 }
+    pub const fn new() -> Self {
+        Self::with_capacity()
+    }
+}
+
+impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
+    /// Creates an empty script with compile-time inline capacity `N`.
+    #[inline]
+    pub const fn with_capacity() -> Self {
+        Self { steps: FixedVec::new(), cursor: 0, overflowed: 0 }
     }
 
-    /// Appends one expected `(request, answer)` step.
+    /// Appends one expected `(request, answer)` step; records overflow cleanly if full.
     #[inline]
     pub fn expect_answer(&mut self, request: Req, answer: Ans) {
-        self.steps.push(Some(Expect::answer(request, answer)));
+        if self.steps.push(Some(Expect::answer(request, answer))).is_err() {
+            self.overflowed = self.overflowed.saturating_add(1);
+        }
     }
 
-    /// Appends one expected `(request, Stopped)` cancellation step.
+    /// Appends one expected `(request, answer)` step, returning it on overflow.
+    #[inline]
+    pub fn try_expect_answer(&mut self, request: Req, answer: Ans) -> Result<(), Expect<Req, Ans>> {
+        if self.steps.is_full() {
+            return Err(Expect::answer(request, answer));
+        }
+        let _ = self.steps.push(Some(Expect::answer(request, answer)));
+        Ok(())
+    }
+
+    /// Appends one expected `(request, Stopped)` cancellation step; records overflow cleanly if
+    /// full.
     #[inline]
     pub fn expect_stop(&mut self, request: Req, stopped: Stopped) {
-        self.steps.push(Some(Expect::stop(request, stopped)));
+        if self.steps.push(Some(Expect::stop(request, stopped))).is_err() {
+            self.overflowed = self.overflowed.saturating_add(1);
+        }
+    }
+
+    /// Appends one expected `(request, Stopped)` cancellation step, returning it on overflow.
+    #[inline]
+    pub fn try_expect_stop(
+        &mut self,
+        request: Req,
+        stopped: Stopped,
+    ) -> Result<(), Expect<Req, Ans>> {
+        if self.steps.is_full() {
+            return Err(Expect::stop(request, stopped));
+        }
+        let _ = self.steps.push(Some(Expect::stop(request, stopped)));
+        Ok(())
     }
 
     /// Number of steps executed so far.
@@ -87,9 +132,23 @@ impl<'a, Req, Ans> Script<'a, Req, Ans> {
         self.cursor
     }
 
-    /// Verifies that every scripted step was executed by the machine.
+    /// Number of steps dropped due to exceeding inline capacity `N`.
+    #[inline]
+    pub const fn overflowed(&self) -> usize {
+        self.overflowed
+    }
+
+    #[inline]
+    pub(crate) fn note_overflow(&mut self, dropped: usize) {
+        self.overflowed = self.overflowed.saturating_add(dropped);
+    }
+
+    /// Verifies that no steps overflowed capacity and every scripted step was executed.
     #[inline]
     pub fn finish(&self) -> Result<(), ScriptError<Req>> {
+        if self.overflowed != 0 {
+            return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
+        }
         let remaining = self.steps.len().saturating_sub(self.cursor);
         if remaining == 0 {
             Ok(())
@@ -99,7 +158,14 @@ impl<'a, Req, Ans> Script<'a, Req, Ans> {
     }
 }
 
-impl<Req, Ans> Handler<Req> for Script<'_, Req, Ans>
+impl<Req, Ans, const N: usize> Default for Script<Req, Ans, N> {
+    #[inline]
+    fn default() -> Self {
+        Self::with_capacity()
+    }
+}
+
+impl<Req, Ans, const N: usize> Handler<Req> for Script<Req, Ans, N>
 where
     Req: Request + PartialEq,
     for<'s> Ans: Into<Req::Answer<'s>>,
@@ -111,11 +177,13 @@ where
         request: Req,
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
+        if self.overflowed != 0 {
+            return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
+        }
         let step = self.cursor;
-        let Some(slot) = self.steps.get_mut(step) else {
+        let Some(expect) = self.steps.get_mut(step).and_then(Option::take) else {
             return Err(ScriptError::UnexpectedRequest { step, actual: request });
         };
-        let expect = slot.take().expect("script cursor advances monotonically");
         self.cursor += 1;
         if expect.request != request {
             return Err(ScriptError::Mismatch { step, expected: expect.request, actual: request });

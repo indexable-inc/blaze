@@ -11,6 +11,7 @@ use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
     StateId, StateNode, Stopped, Turn,
 };
+use blaze_own::Share as _;
 
 pub use blaze_core::handle::{
     Dir, ExitKind, File, FileId, FixedFileSlot, Flushed, Lock, ReadOnly, ReadWrite, TaskId,
@@ -43,6 +44,8 @@ pub enum AtomicPublishError {
     /// Publish was cancelled or exceeded its deadline and finished bounded cleanup (`Close` +
     /// `Remove`).
     Stopped(CancelReason),
+    /// Machine was driven in an invalid state or received an answer for another state.
+    InvalidState,
 }
 
 impl fmt::Display for AtomicPublishError {
@@ -51,6 +54,9 @@ impl fmt::Display for AtomicPublishError {
             AtomicPublishError::Fs(err) => write!(f, "atomic publish failed: {err}"),
             AtomicPublishError::Stopped(reason) => {
                 write!(f, "atomic publish stopped ({reason:?}) after cleanup")
+            }
+            AtomicPublishError::InvalidState => {
+                f.write_str("atomic publish machine received an unexpected state transition")
             }
         }
     }
@@ -100,6 +106,50 @@ enum AtomicPublishState<'io, 'a> {
     RemovingTmp {
         err: AtomicPublishError,
     },
+    ClosingUnexpected {
+        extra: Option<FsRequest<'io, 'a>>,
+    },
+}
+
+fn cleanup_unexpected_fs_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
+    match answer {
+        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+            filled.buf.release();
+            None
+        }
+        FsAnswer::ReadInto(Err(be))
+        | FsAnswer::ReadAll(Err(be))
+        | FsAnswer::Written(Err(be))
+        | FsAnswer::WrittenDurable(Err(be)) => {
+            be.buf.release();
+            None
+        }
+        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+            buf.release();
+            None
+        }
+        FsAnswer::OpenedWrite(Err(_))
+        | FsAnswer::OpenedRead(Err(_))
+        | FsAnswer::Closed(_)
+        | FsAnswer::Read(_)
+        | FsAnswer::Renamed(_)
+        | FsAnswer::SyncedDir(_)
+        | FsAnswer::Stat(_)
+        | FsAnswer::Listed(_)
+        | FsAnswer::Removed(_)
+        | FsAnswer::MadeDir(_)
+        | FsAnswer::RemovedDir(_)
+        | FsAnswer::Truncated(_)
+        | FsAnswer::Locked(Ok(LockOutcome::Contended))
+        | FsAnswer::Locked(Err(_))
+        | FsAnswer::Unlocked(_)
+        | FsAnswer::CopiedData(_) => None,
+    }
 }
 
 /// Explicit sans-IO [`Machine`] that durably publishes bytes to a target path via:
@@ -133,7 +183,7 @@ impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
         match self.0 {
             AtomicPublishState::Start { dir, tmp, target, buf } => {
                 let req = dir.open_write(OpenOpts {
-                    path: tmp.clone(),
+                    path: tmp.share(),
                     create: true,
                     truncate: true,
                 });
@@ -142,15 +192,26 @@ impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
                     next: Self(AtomicPublishState::Opening { dir, tmp, target, buf }),
                 }
             }
-            AtomicPublishState::Opening { .. }
-            | AtomicPublishState::Writing { .. }
-            | AtomicPublishState::Flushing { .. }
+            AtomicPublishState::Opening { buf, .. } => {
+                buf.release();
+                Turn::Fail(AtomicPublishError::InvalidState)
+            }
+            AtomicPublishState::Writing { file, .. } => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            AtomicPublishState::ClosingUnexpected { extra: Some(req) } => Turn::Ask {
+                request: req,
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            AtomicPublishState::Flushing { .. }
             | AtomicPublishState::ClosingBeforeRename { .. }
             | AtomicPublishState::Renaming { .. }
             | AtomicPublishState::SyncingDir
             | AtomicPublishState::ClosingToCleanup { .. }
-            | AtomicPublishState::RemovingTmp { .. } => {
-                unreachable!("AtomicPublishMachine::start called on non-Start state")
+            | AtomicPublishState::RemovingTmp { .. }
+            | AtomicPublishState::ClosingUnexpected { extra: None } => {
+                Turn::Fail(AtomicPublishError::InvalidState)
             }
         }
     }
@@ -246,7 +307,48 @@ impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
                 }
             }
             (AtomicPublishState::RemovingTmp { err }, FsAnswer::Removed(_)) => Turn::Fail(err),
-            _ => unreachable!("typed FsAnswer always matches active AtomicPublishMachine state"),
+            (
+                AtomicPublishState::ClosingUnexpected { extra: Some(req) },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            (
+                AtomicPublishState::ClosingUnexpected { extra: None },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Fail(AtomicPublishError::InvalidState),
+            (state, answer) => {
+                let first = match state {
+                    AtomicPublishState::Start { buf, .. }
+                    | AtomicPublishState::Opening { buf, .. } => {
+                        buf.release();
+                        None
+                    }
+                    AtomicPublishState::Writing { file, .. } => {
+                        Some(FsRequest::Close(file.close()))
+                    }
+                    AtomicPublishState::ClosingUnexpected { extra } => extra,
+                    AtomicPublishState::Flushing { .. }
+                    | AtomicPublishState::ClosingBeforeRename { .. }
+                    | AtomicPublishState::Renaming { .. }
+                    | AtomicPublishState::SyncingDir
+                    | AtomicPublishState::ClosingToCleanup { .. }
+                    | AtomicPublishState::RemovingTmp { .. } => None,
+                };
+                let second = cleanup_unexpected_fs_answer(answer);
+                match (first, second) {
+                    (Some(req), extra) => Turn::Ask {
+                        request: req,
+                        next: Self(AtomicPublishState::ClosingUnexpected { extra }),
+                    },
+                    (None, Some(req)) => Turn::Ask {
+                        request: req,
+                        next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+                    },
+                    (None, None) => Turn::Fail(AtomicPublishError::InvalidState),
+                }
+            }
         }
     }
 
@@ -278,11 +380,18 @@ impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
                     }),
                 })
             }
+            AtomicPublishState::ClosingUnexpected { extra: Some(req) } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+                })
+            }
             AtomicPublishState::Flushing { .. }
             | AtomicPublishState::Renaming { .. }
             | AtomicPublishState::SyncingDir
             | AtomicPublishState::ClosingToCleanup { .. }
-            | AtomicPublishState::RemovingTmp { .. } => CancelAction::Abandon,
+            | AtomicPublishState::RemovingTmp { .. }
+            | AtomicPublishState::ClosingUnexpected { extra: None } => CancelAction::Abandon,
         }
     }
 }
@@ -479,6 +588,7 @@ pub struct DirectAtomicPublishOpts<'a> {
     pub tmp: FileName,
     pub target: FileName,
     pub bytes: &'a [u8],
+    pub alloc: blaze_own::Alloc<'static>,
     pub task: TaskId = TaskId(1),
 }
 
@@ -563,18 +673,101 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                     Perform::Stopped(s) => Perform::Stopped(s),
                 })
             }),
-            FsRequest::Remove(_req) => Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
-                FsError::Io {
-                    path: None,
-                    // alloc: error path when a direct backend lacks `remove`.
-                    message: alloc::string::String::from(
-                        "DirectFsBackend does not implement remove",
-                    ),
-                },
-            ))))),
-            _ => unreachable!(
-                "AtomicPublishMachine only emits OpenWrite/WriteFrom/Flush/Close/RenameFlushed/SyncDir/Remove"
-            ),
+            FsRequest::Remove(req) => {
+                let _ = req.into_parts();
+                Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
+                    FsError::StaleHandle(blaze_core::handle::HandleError::InvalidSlot {
+                        slot: u32::MAX,
+                    }),
+                )))))
+            }
+            FsRequest::ReadInto(req) => {
+                let (_, _, buf) = req.into_parts();
+                buf.release();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::ReadAll(req) => {
+                let (_, _, _, buf) = req.into_parts();
+                buf.release();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::WriteDurable(req) => {
+                let (_, _, buf) = req.into_parts();
+                buf.release();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::OpenRead(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::Read(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::RenameUnsynced(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::Stat(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::List(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::MakeDir(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::RemoveDir(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::Truncate(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::Lock(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::Unlock(req) => {
+                let _ = req.into_lock();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
+            FsRequest::CopyData(req) => {
+                let _ = req.into_parts();
+                Err(DirectFsHandlerError::TableFull(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))
+            }
         }
     }
 }
@@ -601,8 +794,7 @@ pub fn publish_atomic_direct<B: DirectFsBackend>(
     backend: &mut B,
     opts: DirectAtomicPublishOpts<'_>,
 ) -> Result<(), DirectAtomicPublishError> {
-    let alloc = blaze_own::Alloc::global();
-    let DirectAtomicPublishOpts { tmp, target, bytes, task } = opts;
+    let DirectAtomicPublishOpts { tmp, target, bytes, alloc, task } = opts;
     blaze_own::with_brand(|brand| {
         let mut handler = DirectFsHandler::new(backend, task, brand, alloc);
         let dir = handler.root();
@@ -708,6 +900,56 @@ mod tests {
             publish_atomic_machine,
         };
 
+        fn readback_direct<B: DirectFsBackend>(
+            backend: &mut B,
+            target: &FileName,
+            expected_len: usize,
+            alloc: blaze_own::Alloc<'static>,
+        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+            let mut out = blaze_own::Vec::new_in(alloc);
+            with_brand(|brand| {
+                let mut handler = DirectFsHandler::new(backend, TaskId(22), brand, alloc);
+                let ro = handler.root().narrow_read_only();
+                let file = handler
+                    .perform(ro.open_read(target.clone()), |p| match p {
+                        Perform::Answered(res) => res,
+                        _ => unreachable!(),
+                    })
+                    .expect("open_read handler ok")
+                    .expect("open_read ok");
+                let filled = handler
+                    .perform(
+                        file.read_into(ReadIntoOpts {
+                            at: ByteOffset(0),
+                            buf: DmaBuf::with_capacity_in(
+                                ByteLen((expected_len + 32) as u32),
+                                alloc,
+                            ),
+                        }),
+                        |p| match p {
+                            Perform::Answered(res) => res,
+                            _ => unreachable!(),
+                        },
+                    )
+                    .expect("read_into handler ok")
+                    .expect("read_into ok");
+                assert_eq!(filled.filled, ByteLen(expected_len as u32));
+                out.extend_from_slice(filled.buf.as_slice());
+                filled.buf.release();
+                assert_eq!(
+                    handler
+                        .perform(file.close(), |p| match p {
+                            Perform::Answered(res) => res,
+                            _ => unreachable!(),
+                        })
+                        .expect("close handler ok"),
+                    Ok(())
+                );
+                assert_eq!(handler.finish_checked(), Ok(()));
+            });
+            out
+        }
+
         fn publish_and_readback<B: DirectFsBackend>(
             cx: &crate::cx::Cx,
             backend: &mut B,
@@ -715,8 +957,8 @@ mod tests {
             target: &FileName,
             payload: &[u8],
             alloc: blaze_own::Alloc<'static>,
-        ) -> alloc::vec::Vec<u8> {
-            let mut out = alloc::vec::Vec::new();
+        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+            let mut out = blaze_own::Vec::new_in(alloc);
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(21), brand, alloc);
                 let root = handler.root();
@@ -784,8 +1026,10 @@ mod tests {
 
         let tmp = FileName::new("record.tmp").expect("valid tmp name");
         let target = FileName::new("record.bin").expect("valid target name");
-        let payload: alloc::vec::Vec<u8> =
-            (0..2048usize).map(|i| ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8).collect();
+        let mut payload = [0u8; 2048];
+        for (i, slot) in payload.iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8;
+        }
 
         // 1. Publish durably via `publish_atomic_direct` over `NativeDirectFs` AND `Sim`
         //    with zero `Effect`/`Done` bridge and zero leaked handles.
@@ -796,6 +1040,7 @@ mod tests {
                 tmp: tmp.clone(),
                 target: target.clone(),
                 bytes: &payload,
+                alloc: h.alloc(),
                 task: TaskId(11),
             },
         )
@@ -808,6 +1053,7 @@ mod tests {
                 tmp: tmp.clone(),
                 target: target.clone(),
                 bytes: &payload,
+                alloc: h.alloc(),
                 task: TaskId(12),
             },
         )
@@ -820,7 +1066,7 @@ mod tests {
         assert_eq!(sim.contents(&target).as_slice(), payload.as_slice());
 
         // Real OS temp dir holds the exact published bytes and no leftover tmp file.
-        let disk_bytes = std::fs::read(dir.join("record.bin")).expect("read native published file");
+        let disk_bytes = readback_direct(&mut native, &target, payload.len(), h.alloc());
         assert_eq!(disk_bytes.as_slice(), payload.as_slice());
         assert!(!dir.join("record.tmp").exists(), "native tmp must not remain after rename");
 

@@ -18,7 +18,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, Csr, Heap4, Share, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, Heap4, Lists, Share, SharedAlloc, Vec};
 use blaze_scope::crate_env::EnvLent;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts};
@@ -52,6 +52,8 @@ enum Ignore {
     SaidInRefusal,
     /// A snapshot read for a bitmap, read again at the dependency's verify, where it is said.
     SaidAtVerify,
+    /// Reading a previous names record to narrow Bloom wake masks failed; omitting the mask wakes all readers soundly.
+    PrevNamesRead,
 }
 
 impl bstd::error::Why for Ignore {
@@ -63,38 +65,40 @@ impl bstd::error::Why for Ignore {
             Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
             Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
             Ignore::SaidAtVerify => "said-at-verify: the module bitmap is an aid to the rebind; the same key is read again where the dependency's exports are verified, and that refusal is the crate's failure, in words",
+            Ignore::PrevNamesRead => "prev-names-read: reading the previous names record to compute finer Bloom wake masks failed; returning no mask wakes every reader of the module unconditionally",
         }
     }
 }
 
-/// The first error of `stops` (in the order the caller ranks them: the Names wave's end, the
-/// Names and Scripts stages' drain, a pool's join before a pass's first stop), the rest ignored
-/// by name: one error is returned and none is dropped unread (`a.and(b)` and a `?` per stop each dropped the later ones).
-pub(crate) fn first_stop<const N: usize>(stops: [Result<(), CliError>; N]) -> Result<(), CliError> {
-    let mut first = Ok(());
-    for stop in stops {
-        first = match (first, stop) {
-            (Err(first), Err(later)) => {
-                bstd::error::ignored(later, Ignore::AfterStop);
-                Err(first)
-            }
-            (Ok(()), stop) => stop,
-            (Err(first), Ok(())) => Err(first),
-        };
+/// Combines two ranked stop results, keeping the first error and ignoring the later one by name.
+pub(crate) fn join_stop(first: Result<(), CliError>, next: Result<(), CliError>) -> Result<(), CliError> {
+    match (first, next) {
+        (Err(first), Err(later)) => {
+            bstd::error::ignored(later, Ignore::AfterStop);
+            Err(first)
+        }
+        (Ok(()), next) => next,
+        (Err(first), Ok(())) => Err(first),
     }
-    first
+}
+
+/// The first error of 4 ranked stops, the rest ignored by name.
+pub(crate) fn first_stop4(a: Result<(), CliError>, b: Result<(), CliError>, c: Result<(), CliError>, d: Result<(), CliError>) -> Result<(), CliError> {
+    join_stop(join_stop(join_stop(a, b), c), d)
+}
+
+/// The first error of 5 ranked stops, the rest ignored by name.
+fn first_stop5(a: Result<(), CliError>, b: Result<(), CliError>, c: Result<(), CliError>, d: Result<(), CliError>, e: Result<(), CliError>) -> Result<(), CliError> {
+    join_stop(first_stop4(a, b, c, d), e)
 }
 
 /// Keeps the first fault of a pass in `slot` (a callback's store read, a pool's run): an empty
 /// slot takes `fault`; a full one keeps its first and `fault` is ignored by name. The one form
-/// for "the first error wins" where the error is met inside a callback that cannot return it:
-/// `slot.get_or_insert(e)` dropped the later one unread, and `*slot = Some(e)` behind a
-/// reference dropped the earlier one (linear.md rule 2).
+/// for "the first error wins" where the error is met inside a callback that cannot return it.
 pub(crate) fn keep_first(slot: &mut Option<CliError>, fault: CliError) {
-    if let Some(first) = slot.replace(fault) {
-        if let Some(later) = slot.replace(first) {
-            bstd::error::ignored(later, Ignore::AfterFirstFault);
-        }
+    match *slot {
+        None => *slot = Some(fault),
+        Some(_) => bstd::error::ignored(fault, Ignore::AfterFirstFault),
     }
 }
 
@@ -105,18 +109,21 @@ const RULE: &str = "engine_names.rs";
 struct NamePlan {
     depth: u16,
     has_readers: bool,
+    /// True if this crate is a proc-macro crate or transitively depends on one.
+    uses_proc_macro: bool,
     /// Bottom-up critical-path priority: `est_weight[u] + max_{v in dependents[u]} prio[v]`.
     prio: u32,
 }
 
 /// Precomputed crate dependency DAG for `Stage::Names`: longest-path wave depths, bottom-up
-/// critical-path priorities, forward/reverse CSR adjacency, and topological order.
+/// critical-path priorities, transitive proc-macro usage, forward/reverse CSR adjacency, and
+/// topological order.
 pub(crate) struct NamesDag<'f> {
     entries: Vec<NamePlan, &'f Frame>,
     /// Direct dependencies of crate `at` (deduplicated, sorted by crate index).
-    deps: Csr<u32, &'f Frame>,
+    deps: Lists<u32, &'f Frame>,
     /// Direct dependents of crate `g` (deduplicated, sorted by crate index).
-    dependents: Csr<u32, &'f Frame>,
+    dependents: Lists<u32, &'f Frame>,
     /// Crate indices in topological order (`deps` before `dependents`).
     topo: Vec<u32, &'f Frame>,
 }
@@ -127,11 +134,11 @@ impl<'f> NamesDag<'f> {
     }
 
     pub(crate) fn deps_of(&self, at: usize) -> &[u32] {
-        self.deps.row(at).unwrap_or(&[])
+        self.deps.get(at).unwrap_or(&[])
     }
 
     pub(crate) fn dependents_of(&self, g: usize) -> &[u32] {
-        self.dependents.row(g).unwrap_or(&[])
+        self.dependents.get(g).unwrap_or(&[])
     }
 
     pub(crate) fn topo(&self) -> &[u32] {
@@ -141,21 +148,26 @@ impl<'f> NamesDag<'f> {
     pub(crate) fn prio(&self, at: usize) -> u32 {
         self.entries.get(at).map_or(0, |entry| entry.prio)
     }
+
+    pub(crate) fn uses_proc_macro(&self, at: usize) -> bool {
+        self.entries.get(at).is_some_and(|entry| entry.uses_proc_macro)
+    }
 }
 
 /// Builds the crate DAG in `O(V + E)`: forward/reverse CSR adjacency, Kahn topological order,
-/// longest-path wave depths, and bottom-up critical-path priorities. Returns `Err(stuck_crate)`
-/// if the graph contains a cycle (rule 18).
+/// longest-path wave depths, transitive proc-macro usage, and bottom-up critical-path priorities.
+/// Returns `Err(stuck_crate)` if the graph contains a cycle (rule 18).
 pub(crate) fn build_names_dag<'a, I>(
     count: usize,
     allowed: impl Fn(usize) -> bool,
     edges_of_crate: impl Fn(usize) -> I,
+    is_proc_macro: impl Fn(usize) -> bool,
     frame: &'a Frame,
 ) -> Result<NamesDag<'a>, usize>
 where
     I: IntoIterator<Item = usize>,
 {
-    let mut deps: Csr<u32, &'a Frame> = Csr::with_capacity_in(count, count.saturating_mul(4), frame);
+    let mut deps: Lists<u32, &'a Frame> = Lists::with_capacity_in(count, count.saturating_mul(4), frame);
     let mut in_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut rev_deg: Vec<u32, &'a Frame> = Vec::from_elem_in(0, count, frame);
     let mut row_buf: Vec<u32, &'a Frame> = Vec::new_in(frame);
@@ -202,7 +214,7 @@ where
     let mut flat: Vec<u32, &'a Frame> = Vec::from_elem_in(0, total_edges, frame);
     for at in 0..count {
         let Ok(at_u32) = u32::try_from(at) else { continue };
-        for &g_u32 in deps.row(at).unwrap_or(&[]) {
+        for &g_u32 in deps.get(at).unwrap_or(&[]) {
             if let Ok(g) = usize::try_from(g_u32)
                 && let Some(pos) = cursor.get_mut(g)
                 && let Some(dst) = flat.get_mut(*pos)
@@ -212,22 +224,29 @@ where
             }
         }
     }
-    let mut dependents: Csr<u32, &'a Frame> = Csr::with_capacity_in(count, total_edges, frame);
+    let mut dependents: Lists<u32, &'a Frame> = Lists::with_capacity_in(count, total_edges, frame);
     for g in 0..count {
         let start = offsets.get(g).copied().unwrap_or(0);
         let end = offsets.get(g.saturating_add(1)).copied().unwrap_or(start);
         dependents.push_slice(flat.get(start..end).unwrap_or(&[]));
     }
 
-    // Kahn topological sort + longest-path depth relaxation in O(V + E).
+    // Kahn topological sort + longest-path depth relaxation + transitive proc-macro usage in O(V + E).
     let mut rem = in_deg;
     let mut topo: Vec<u32, &'a Frame> = Vec::with_capacity_in(count, frame);
-    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(NamePlan { depth: 0, has_readers: false, prio: 0 }, count, frame);
+    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(
+        NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, prio: 0 },
+        count,
+        frame,
+    );
     for g in 0..count {
-        if !dependents.row(g).unwrap_or(&[]).is_empty()
-            && let Some(entry) = entries.get_mut(g)
-        {
-            entry.has_readers = true;
+        if let Some(entry) = entries.get_mut(g) {
+            if !dependents.get(g).unwrap_or(&[]).is_empty() {
+                entry.has_readers = true;
+            }
+            if is_proc_macro(g) {
+                entry.uses_proc_macro = true;
+            }
         }
         if rem.get(g).copied().unwrap_or(0) == 0
             && let Ok(g_u32) = u32::try_from(g)
@@ -239,11 +258,14 @@ where
     while let Some(&u_u32) = topo.get(head) {
         head = head.saturating_add(1);
         let Ok(u) = usize::try_from(u_u32) else { continue };
-        let next_depth = entries.get(u).map_or(0, |e| e.depth).saturating_add(1);
-        for &v_u32 in dependents.row(u).unwrap_or(&[]) {
+        let (next_depth, u_uses_proc_macro) = entries
+            .get(u)
+            .map_or((1, false), |e| (e.depth.saturating_add(1), e.uses_proc_macro));
+        for &v_u32 in dependents.get(u).unwrap_or(&[]) {
             let Ok(v) = usize::try_from(v_u32) else { continue };
             if let Some(ev) = entries.get_mut(v) {
                 ev.depth = ev.depth.max(next_depth);
+                ev.uses_proc_macro |= u_uses_proc_macro;
             }
             if let Some(left) = rem.get_mut(v) {
                 *left = left.saturating_sub(1);
@@ -262,7 +284,7 @@ where
     // Direct fanout boosts high-fanout hubs (core, alloc, std, syn, serde, tokio) over leaves.
     for &u_u32 in topo.iter().rev() {
         let Ok(u) = usize::try_from(u_u32) else { continue };
-        let rev_row = dependents.row(u).unwrap_or(&[]);
+        let rev_row = dependents.get(u).unwrap_or(&[]);
         let fanout = u32::try_from(rev_row.len()).unwrap_or(u32::MAX);
         let est_weight = 1u32.saturating_add(fanout);
         let mut max_child = 0u32;
@@ -336,6 +358,9 @@ pub(crate) struct NamesStage<'f> {
     /// What each crate whose names answered this command said of the files found (D161), sorted
     /// by its task's name: read once by engine_check.rs `serve_found`, after the last names phase.
     found: Vec<FoundBy, &'f Frame>,
+    /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
+    /// dependency `InterfaceCell::ModExports` cells, sorted and unioned on [`NamesStage::reader_blooms`].
+    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), &'f Frame>,
 }
 
 /// The phase-independent handles a names phase reads.
@@ -361,6 +386,8 @@ pub(crate) struct Handles<'h, 'f> {
     /// The found files the walk took from the last answer's places, sorted by name
     /// (engine_check.rs `PLACE_FOUND`): a crate's names say which of them they read now.
     pub(crate) found: &'h [(Name, blaze_engine::pages::FilePlace)],
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Stage 1).
+    pub(crate) unsafe_policy: crate::names::UnsafePolicy,
 }
 
 /// What a crate's names worker is handed to serve the files its crate finds (D161,
@@ -557,7 +584,16 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame) }
+    }
+
+    /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
+    /// dependency `InterfaceCell::ModExports` cells, sorted and unioned by `(CellId, Name)`
+    /// (Rule 25) so `engine_check.rs` feeds them into `Answer::insert_reader_bloom`.
+    #[allow(dead_code, reason = "hook wired by engine_check.rs beside bodies.reader_blooms()")]
+    pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
+        crate::engine_scope_reads::union_reader_blooms(&mut self.reader_blooms);
+        self.reader_blooms.as_slice()
     }
 
     /// What each crate whose names answered this command said of the files found (D161,
@@ -690,7 +726,10 @@ impl<'f> NamesStage<'f> {
             let edges = || edges_listed(list, index);
             let settled = if expanded {
                 edges().all(|g| walk.ready[g] == (walk.generation, true))
-            } else if names.script_of(index).is_some_and(&mut *pending) || edges().any(|g| pending(self.crate_names[g])) {
+            } else if names.script_of(index).is_some_and(&mut *pending)
+                || macro_module_of(list, index).is_some_and(&mut *pending)
+                || edges().any(|g| pending(self.crate_names[g]))
+            {
                 false
             } else {
                 walk.post.push((index, true));
@@ -705,7 +744,7 @@ impl<'f> NamesStage<'f> {
     /// One `CrateScope` task a crate of the world (or the active scoped closure), at its depth
     /// (sorted by name).
     pub(crate) fn plan<'h>(&self, scoped: Option<&crate::engine_check::ScopedUnits>, alloc: SharedAlloc<'h>, _frame: &Frame) -> Result<SVec<'h, Planned>, CliError> {
-        let names = self.names.as_ref().ok_or(CliError::Text { what: "the names world, made by the planner, is gone (engine_names.rs `plan`)" })?;
+        let names = self.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world, made by the planner, is gone (engine_names.rs `plan`)" })?;
         // Planned from the crate list: no world is made to plan (names.rs `made_or_make`).
         let list = names.list();
         let count = blaze_world::crate_list::CrateGraph::len(list);
@@ -713,6 +752,7 @@ impl<'f> NamesStage<'f> {
             count,
             |at| scoped.is_none_or(|s| s.allows(at)),
             |at| edges_listed(list, at),
+            |at| blaze_world::crate_list::CrateGraph::proc_macro(list, at),
             *self.crate_names.allocator(),
         )
         .map_err(|stuck| EngineCheckError::Cycle { krate: blaze_drive::key::crate_scope_name(&list.key(stuck)) })?;
@@ -752,7 +792,8 @@ impl<'f> NamesStage<'f> {
             .map_err(|_| CliError::Text { what: "a names phase's frame could not be reserved" })?;
         let erased = blaze_own::Erased::new(&own);
         let wave = erased.handle();
-        let names = self.names.as_ref().ok_or(CliError::Text { what: "the names world is gone (engine_names.rs `run_phase`)" })?;
+        let dag = self.plan.get();
+        let names = self.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world is gone (engine_names.rs `run_phase`)" })?;
         // A names task runs: the world is made now if no task made it yet (one a request, under
         // the span "names: make the world (needed by a names task)"); a world that cannot be
         // made stops the request by a typed error (rule 3).
@@ -760,7 +801,7 @@ impl<'f> NamesStage<'f> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let runner = Self::runner(&cx, names, made, handles, frame);
+        let mut runner_cache: Option<Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str>> = None;
         let world = made.world();
         let crates = world.crates.as_slice();
         let all = world.sysroot;
@@ -776,6 +817,7 @@ impl<'f> NamesStage<'f> {
         let shared_prepares = crate::names::SharedPrepares::new(kept).ok();
         let oracle = handles.oracle;
         let serve = handles.serve();
+        let unsafe_policy = handles.unsafe_policy;
         let failed_out = self.failed_out;
         let mut exports = ReadExports { read, route: crate::engine_memory::route_now() };
         let phase_snap = store.snapshot()?;
@@ -810,8 +852,13 @@ impl<'f> NamesStage<'f> {
                         clock.names_entered(name, crates[at].input.name);
                         clock.names_admitted(name, crates[at].input.name)
                     });
+                    let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
+                        *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, handles, frame))
+                    } else {
+                        Ok(None)
+                    };
                     let script = names.script_of(at).map(|script| lookup(&self.made, name, script, failed_out)).transpose()?;
-                    let macro_module = macro_module_input(&self.made, names.list(), at, failed_out);
+                    let macro_module = macro_module_input(&self.made, names.list(), at, name, failed_out)?;
                     let gate = match (runner, world.refusal(at), script, macro_module) {
                         (Err(words), _, _, _) => Err(Blocked::Runner(words)),
                         (_, Some(why), _, _) => Err(Blocked::Shelf(why)),
@@ -874,6 +921,14 @@ impl<'f> NamesStage<'f> {
                     let notice = crate::engine_scripts::Notice { finished, waiter: &waiter };
                     live.push(finished);
                     let job_prepares = shared_prepares.as_ref().map(crate::names::SharedPrepares::share);
+                    let prev_scope_key = self
+                        .made
+                        .binary_search_by_key(&name, |(n, _)| *n)
+                        .ok()
+                        .and_then(|idx| self.made[idx].1)
+                        .filter(|&(_, out)| out != failed_out)
+                        .map(|(k, _)| k);
+                    let prev_snap = prev_scope_key.and_then(|_| phase_snap.as_ref().map(Share::share));
                     running.push((i, scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx: &Cx| {
                         let _notice = notice;
                         let began = clock.now();
@@ -917,7 +972,7 @@ impl<'f> NamesStage<'f> {
                                     }
                                 }
                             }
-                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve };
+                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, prev_scope_key, prev_snap, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve, unsafe_policy };
                             job.run(cx, root, task, outlined, alloc)
                         });
                         shown.end(board.now(clock));
@@ -985,7 +1040,11 @@ impl<'f> NamesStage<'f> {
                 Some(why) => Err(why),
                 None => Ok(()),
             };
-            first_stop([joined, dispatch, waited, stopped.map_or(Ok(()), |why| Err(CliError::Pool(why))), failed])?;
+            let stopped_res = match stopped {
+                Some(why) => Err(CliError::Pool(why)),
+                None => Ok(()),
+            };
+            first_stop5(joined, dispatch, waited, stopped_res, failed)?;
         }
         order_completions(&mut answered);
         for (i, answer) in answered {
@@ -1019,24 +1078,30 @@ impl<'f> NamesStage<'f> {
     fn file<'a>(&mut self, task: &EngineTask, answer: Completion<'a, 'f>, buffer: &mut Buffer<'a>) -> Result<(), CliError> {
         let name = task.planned.name;
         self.admissions.finish(name)?;
-                let (made, key, header) = match answer.result {
-            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, .. }) => {
+        let (made, key, header) = match answer.result {
+            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, reader_blooms, .. }) => {
+                if !cell_masks.is_empty() {
+                    buffer.cell_masks.extend_from_slice(&cell_masks);
+                }
+                if !reader_blooms.is_empty() {
+                    self.reader_blooms.extend_from_slice(&reader_blooms);
+                }
                 let at = self.found.partition_point(|one| one.unit < found.unit);
                 if self.found.get(at).is_some_and(|one| one.unit == found.unit) {
                     return Err(EngineCheckError::Twice { task: name }.into());
                 }
-                self.found.insert(at, found);
+                self.found.insert_shift(at, found);
                 match oracle {
                     Some(one) => {
                         let at = self.oracle.partition_point(|filed| filed.krate.as_str() < one.krate.as_str());
-                        self.oracle.insert(at, one);
+                        self.oracle.insert_shift(at, one);
                     }
                     None => self.oracle_missed.push(name),
                 }
                 let names = self.names.as_mut().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::NamesWorld, key: name })?;
                 names.keep_resolution(name, resolved, ok, unresolved).map_err(|_| EngineCheckError::Twice { task: name })?;
                 let at = self.heads.partition_point(|entry| entry.0 < name);
-                self.heads.insert(at, (name, key, head));
+                self.heads.insert_shift(at, (name, key, head));
                 (Ok(record), Some(key), Some(at))
             }
             Err(failure) => {
@@ -1069,7 +1134,7 @@ impl<'f> NamesStage<'f> {
     pub(crate) fn mark(&mut self, name: Name, made: Option<(Key, ContentId)>) {
         match self.made.binary_search_by_key(&name, |(name, _)| *name) {
             Ok(at) => self.made[at].1 = made,
-            Err(at) => self.made.insert(at, (name, made)),
+            Err(at) => self.made.insert_shift(at, (name, made)),
         }
     }
 }
@@ -1309,15 +1374,152 @@ fn exports_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(EXPORTS_DOMAIN, bytes)
 }
 
-/// What the crate `name`'s `CrateScope` task defines (end-state.md D157): its record's [`WHOLE`]
-/// cell, its [`EXPORTS`] cell (what downstream `CrateScope` tasks read), and, for a crate whose
-/// names read a file of the checkout (a `Surface` read: the crates an edit can move), the
-/// [`CELLS`] mark and every row of its payload's cell table (names/sections.rs `cells`,
-/// blaze-scope names_cells.rs `crate_table`) as its own cell with its digest. The engine then
-/// moves only the cells whose digest changed (blaze-engine engine.rs `apply`), so a body that
-/// read none of them is not entered, and a downstream crate's names are not entered when the
-/// exports section is unchanged. Sorted by cell, each once (the engine's merge walk; rule 25).
-fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u8], table: &[u8], alloc: SharedAlloc<'a>) -> Result<(SVec<'a, (Cell, ContentId)>, ContentId), EngineCheckError> {
+/// CAS content domain for D189 `HeldBodiesRecord` (`BZHB` v1) sidecars persisted beside `CrateScope`.
+pub(crate) const HELD_BODIES_DOMAIN: &str = "blaze-cli engine-names held-bodies bzhb 1";
+/// CAS content domain for D189 `TreeRecord` (`BZMT` v5) sidecars persisted beside `CrateScope`.
+pub(crate) const TREE_RECORD_DOMAIN: &str = "blaze-cli engine-names tree-record bzmt 1";
+/// CAS content domain for D189 `MacroEffect`-enriched `ItemsRecord` sidecars persisted beside `CrateScope`.
+pub(crate) const EFFECT_ITEMS_DOMAIN: &str = "blaze-cli engine-names items-with-effects 1";
+/// Cell-key domain for D189 sidecar cells defined on `CrateScope` (disjoint from `WHOLE`/`CELLS`/`EXPORTS`
+/// and `blaze_scope::names_cells::KEY_DOMAIN`).
+const D189_CELL_DOMAIN: &str = "blaze-cli engine-names d189 cell 1";
+
+/// Engine cell for a D189 body-scope section (`BodySection::Tree` or `BodySection::HeldBodies`).
+pub(crate) fn d189_body_cell(section: blaze_scope::held_bodies_record::BodySection) -> Cell {
+    let tag = match section {
+        blaze_scope::held_bodies_record::BodySection::Tree => 4u8,
+        blaze_scope::held_bodies_record::BodySection::HeldBodies => 5u8,
+    };
+    let id = blaze_ids::Hasher::new(D189_CELL_DOMAIN).update(&[tag]).finish();
+    let mut cell = [0u8; 16];
+    cell.copy_from_slice(&id.0[..16]);
+    Cell(cell)
+}
+
+/// Engine cell for the D189 `MacroEffect`-enriched `ItemsRecord` sidecar key.
+pub(crate) fn d189_effect_items_cell() -> Cell {
+    let id = blaze_ids::Hasher::new(D189_CELL_DOMAIN).update(&[6u8]).finish();
+    let mut cell = [0u8; 16];
+    cell.copy_from_slice(&id.0[..16]);
+    Cell(cell)
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `HeldBodiesRecord` (`BZHB` v1) key.
+pub(crate) fn held_bodies_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(HELD_BODIES_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `TreeRecord` (`BZMT` v5) key.
+pub(crate) fn tree_record_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(TREE_RECORD_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its `MacroEffect`-enriched `ItemsRecord` CAS key.
+pub(crate) fn effect_items_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(EFFECT_ITEMS_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Minimal `Par` strategy that selects `BlockScopes::Bodies` (D189) for unit tests.
+#[cfg(test)]
+struct D189BodiesPar;
+
+#[cfg(test)]
+impl blaze_scope::task::Par for D189BodiesPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        out.reserve(n);
+        for i in 0..n {
+            out.push(f(i));
+        }
+    }
+
+    fn block_scopes(&self) -> blaze_scope::surface::BlockScopes {
+        blaze_scope::surface::BlockScopes::Bodies
+    }
+}
+
+/// Persisted D189 artifacts built from a `BlockScopes::Bodies` solve: `HeldBodiesRecord` (`BZHB` v1),
+/// `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched `ItemsRecord`, ready to be stored in CAS via
+/// `made.extras.records` (`index_beside`) and referenced from `record.parts` + `done.defines`.
+pub(crate) struct D189Sidecar {
+    pub(crate) held_bodies_key: ContentId,
+    pub(crate) held_bodies_digest: ContentId,
+    pub(crate) held_bodies_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) tree_record_key: ContentId,
+    pub(crate) tree_record_digest: ContentId,
+    pub(crate) tree_record_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) effect_items_key: ContentId,
+    pub(crate) effect_items_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) held_count: u32,
+}
+
+/// Encodes D189 `HeldBodiesRecord` (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched
+/// `ItemsRecord` (`items_record::encode_with_effects`) from a solved `CrateNames`.
+pub(crate) fn encode_d189_sidecar<'a>(
+    names: &blaze_scope::resolve::CrateNames<'_>,
+    scratch: blaze_own::Alloc<'a>,
+) -> Option<D189Sidecar> {
+    use blaze_scope::held_bodies_record::{BodySection, body_section_digest};
+
+    let effects = blaze_scope::macro_effect::compute_crate_effects(names, None, scratch);
+    let heads = blaze_scope::items_record::buckets::OwnNames(names);
+    let items_rec = blaze_scope::items_record::encode_with_effects(
+        names,
+        &heads,
+        true,
+        Some(effects.as_slice()),
+        scratch,
+    )
+    .ok()?;
+    let held_rec = blaze_scope::held_bodies_record::write(names, scratch).ok()?;
+    let tree_slice = names.tree_record;
+    if tree_slice.is_empty() {
+        return None;
+    }
+
+    let held_bodies_key = ContentId::of(HELD_BODIES_DOMAIN, &held_rec);
+    let held_bodies_digest = body_section_digest(BodySection::HeldBodies, &held_rec);
+    let tree_record_key = ContentId::of(TREE_RECORD_DOMAIN, tree_slice);
+    let tree_record_digest = body_section_digest(BodySection::Tree, tree_slice);
+    let effect_items_key = ContentId::of(EFFECT_ITEMS_DOMAIN, &items_rec);
+
+    let mut held_bodies_bytes = Vec::with_capacity_in(held_rec.len(), std::alloc::Global);
+    held_bodies_bytes.extend_from_slice(&held_rec);
+    let mut tree_record_bytes = Vec::with_capacity_in(tree_slice.len(), std::alloc::Global);
+    tree_record_bytes.extend_from_slice(tree_slice);
+    let mut effect_items_bytes = Vec::with_capacity_in(items_rec.len(), std::alloc::Global);
+    effect_items_bytes.extend_from_slice(&items_rec);
+
+    Some(D189Sidecar {
+        held_bodies_key,
+        held_bodies_digest,
+        held_bodies_bytes,
+        tree_record_key,
+        tree_record_digest,
+        tree_record_bytes,
+        effect_items_key,
+        effect_items_bytes,
+        held_count: u32::try_from(names.bodies.len()).unwrap_or(u32::MAX),
+    })
+}
+
+/// What the crate `name`'s `CrateScope` task defines (end-state.md D157 + Pillar #4): its record's
+/// [`WHOLE`] cell, its [`EXPORTS`] cell (what downstream `CrateScope` tasks read), and, for a crate
+/// whose names read a file of the checkout (a `Surface` read: the crates an edit can move), the
+/// [`CELLS`] mark, every row of its payload's cell table (preserving all keys needed by
+/// `engine_bodies.rs`/`engine_heads.rs`), Pillar #4 `InterfaceCell::{ModNames, ModExports,
+/// CrateMeta}` digests from `names_bytes`, and any D189 held-bodies/tree/effect-items cells.
+/// Sorted by cell, each once (the engine's merge walk; rule 25).
+fn cells_of<'a>(
+    name: Name,
+    record: &work::Record<SharedAlloc<'_>>,
+    exports: &[u8],
+    table: &[u8],
+    names_bytes: &[u8],
+    items_bytes: &[u8],
+    d189: Option<&D189Sidecar>,
+    alloc: SharedAlloc<'a>,
+    bump: blaze_own::Bump<'_>,
+) -> Result<(SVec<'a, (Cell, ContentId)>, ContentId), EngineCheckError> {
     const WHAT: &str = "the cells a `CrateScope` task defines (engine_names.rs `cells_of`)";
     // Each list sized once, to the cells it will hold, before its first push: the engine keeps
     // it for the rest of the command, so it is one block of its own length (rule 67's floor),
@@ -1334,8 +1536,39 @@ fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u
     if table.len() % row != 0 {
         return Err(EngineCheckError::CellTable { task: name, what: "is not whole rows" });
     }
-    // WHOLE, CELLS, EXPORTS, then one cell a row of the table.
-    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row)?;
+    // Pillar #4 + Goldilocks 3-grain: compute interface-grain cells (`ModNames`, `ModExports`,
+    // `CrateMeta`, `ModImplRows`, tags 22..=25, strictly disjoint from `NameCell` tags 1..=21)
+    // from `names_bytes`, `items_bytes`, and the precomputed `table` in bump scratch.
+    let iface_bytes = if !names_bytes.is_empty() {
+        let aligned = if names_bytes.as_ptr().align_offset(16) == 0 {
+            names_bytes
+        } else {
+            blaze_scope::resolve::aligned(names_bytes, bump)
+        };
+        match blaze_scope::names_record::Verified::check_header(aligned) {
+            Ok(verified) => {
+                let names_rec = blaze_scope::names_record::NamesRecord::open(verified);
+                let items_rec = if !items_bytes.is_empty() {
+                    let aligned_items = if items_bytes.as_ptr().align_offset(16) == 0 {
+                        items_bytes
+                    } else {
+                        blaze_scope::resolve::aligned(items_bytes, bump)
+                    };
+                    blaze_scope::items_record::ItemsRecord::open(aligned_items, bump.alloc()).ok()
+                } else {
+                    None
+                };
+                blaze_scope::names_cells::interface_table_with_cells(&names_rec, items_rec.as_ref(), table, bump.alloc()).ok()
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let iface_rows = iface_bytes.as_ref().map_or(0, |b| b.len() / row);
+    let d189_cells = if d189.is_some() { 3usize } else { 0usize };
+    // WHOLE, CELLS, EXPORTS, then one cell a row of `table`, Pillar #4 `InterfaceCell`s, and D189 cells.
+    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row + iface_rows + d189_cells)?;
     EngineCheckError::push(&mut defines, (WHOLE, record.out), WHAT)?;
     EngineCheckError::push(&mut defines, (CELLS, ContentId::of(CELLS_DOMAIN, table)), WHAT)?;
     EngineCheckError::push(&mut defines, (EXPORTS, exports_id), WHAT)?;
@@ -1358,7 +1591,33 @@ fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u
         }
         EngineCheckError::push(&mut defines, (Cell(key), blaze_scope::names_cells::expand_digest(digest)), WHAT)?;
     }
+    if let Some(iface) = iface_bytes.as_ref() {
+        for bytes in iface.chunks_exact(row) {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&bytes[..16]);
+            let mut digest = [0u8; 16];
+            digest.copy_from_slice(&bytes[16..]);
+            if key[1..] == [0u8; 15] {
+                return Err(EngineCheckError::CellTable { task: name, what: "holds an interface cell equal to one of the engine's own cells" });
+            }
+            EngineCheckError::push(&mut defines, (Cell(key), blaze_scope::names_cells::expand_digest(digest)), WHAT)?;
+        }
+    }
+    if let Some(sidecar) = d189 {
+        EngineCheckError::push(
+            &mut defines,
+            (d189_body_cell(blaze_scope::held_bodies_record::BodySection::HeldBodies), sidecar.held_bodies_digest),
+            WHAT,
+        )?;
+        EngineCheckError::push(
+            &mut defines,
+            (d189_body_cell(blaze_scope::held_bodies_record::BodySection::Tree), sidecar.tree_record_digest),
+            WHAT,
+        )?;
+        EngineCheckError::push(&mut defines, (d189_effect_items_cell(), sidecar.effect_items_key), WHAT)?;
+    }
     defines.sort_unstable_by_key(|(cell, _)| *cell);
+    defines.dedup_by_key(|(cell, _)| *cell);
     Ok((defines, exports_id))
 }
 
@@ -1722,7 +1981,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
     /// the coordinator next dispatches; `first` decides publication.
     pub(crate) fn observe_next(&mut self, cx: &Cx) -> Result<(), CliError> {
         let next = || -> Result<Name, CliError> {
-            let run = self.running.values().next().ok_or(CliError::Text { what: "the Names completion queue has no crate worker (engine_names.rs)" })?;
+            let run = self.running.values().next().ok_or_else(|| CliError::Text { what: "the Names completion queue has no crate worker (engine_names.rs)" })?;
             crate::engine_scripts::wait_finished(cx, run.clock, run.waiter, || self.running.values().any(|r| r.done.is_set()), "a ready crate scope to finish", self.running.len())?;
             Ok(*self.running.iter().find(|(_, r)| r.done.is_set()).expect("a finished crate remains ready").0)
         };
@@ -1735,12 +1994,14 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let name = next()?;
         let run = self.running.get(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::NamesRunning, key: name })?;
         crate::engine_scripts::wait_finished(cx, run.clock, run.waiter, || run.done.is_set(), "the selected Names output", self.running.len())?;
-        let run = self.running.remove(&name).expect("the selected Names output");
+        let Some(run) = self.running.remove(&name) else {
+            panic!("the selected Names output");
+        };
         // A bstd join may run unrelated jobs while the signalled closure is
         // returning. Take its published result now, join after both stages end.
         self.ended.push(run.handle);
         self.slots.release();
-        let timed = run.output.lock().take().ok_or(CliError::Text { what: "a Names worker ended before publishing its output (engine_names.rs)" })?;
+        let timed = run.output.lock().take().ok_or_else(|| CliError::Text { what: "a Names worker ended before publishing its output (engine_names.rs)" })?;
         self.answered.insert(name, (run.task, timed));
         Ok(())
     }
@@ -1780,9 +2041,13 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let runner = NamesStage::runner(cx, names, made, handles, frame);
         let world = made.world();
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
+        let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
+            NamesStage::runner(cx, names, made, handles, frame)
+        } else {
+            Ok(None)
+        };
         let columns = *self.columns.get_or_insert_with(|| WorldColumns {
             crates: self.frame.alloc_slice_copy(&world.crates),
             packs: match made.lazy_trees() {
@@ -1795,7 +2060,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         #[cfg(test)]
         if let Some(clock) = crate::engine_scripts::runner_clock() { clock.names_entered(name, krate); }
         let script = names.script_of(at).map(|script| lookup(&stage.made, name, script, stage.failed_out)).transpose()?;
-        let macro_module = macro_module_input(&stage.made, names.list(), at, stage.failed_out);
+        let macro_module = macro_module_input(&stage.made, names.list(), at, name, stage.failed_out)?;
         let refused = |what| Why::Refused { what, rule: crate::names::RULE };
         let mut gate = match (runner, world.refusal(at), script, macro_module) {
             (Err(words), _, _, _) => Err((refused("the proc-macro runner could not be made"), Some(blaze_own::String::from_str_in(words, alloc)))),
@@ -1818,6 +2083,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             self.edges.push((name, stage.crate_names[g]));
         }
         if let Some((input, _)) = script {
+            self.edges.push((name, input.name));
+        }
+        if let Some((input, _)) = macro_module {
             self.edges.push((name, input.name));
         }
         let commits = store.commits();
@@ -2004,13 +2272,29 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         } else {
             None
         };
+        let prev_scope_key = stage
+            .made
+            .binary_search_by_key(&name, |(n, _)| *n)
+            .ok()
+            .and_then(|idx| stage.made[idx].1)
+            .filter(|&(_, out)| out != stage.failed_out)
+            .map(|(k, _)| k);
+        let prev_snap = if gate.is_ok() && prev_scope_key.is_some() {
+            if self.uncommitted_snap.is_none() {
+                self.uncommitted_snap = store.snapshot()?.map(|snap| (commits, snap));
+            }
+            self.uncommitted_snap.as_ref().map(|(_, snap)| Share::share(snap))
+        } else {
+            None
+        };
         if self.shared_prepares.is_none() {
             self.shared_prepares = crate::names::SharedPrepares::new(handles.env.heap.shared()).ok();
         }
-        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
+        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, prev_scope_key, prev_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
             corrected: columns.corrected, procs: gate.as_ref().ok().copied().flatten(), kept: handles.env.heap.shared(),
             shared_prepares: self.shared_prepares.as_ref().map(crate::names::SharedPrepares::share),
-            workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve() };
+            workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve(),
+            unsafe_policy: handles.unsafe_policy };
         self.order.insert((!feeds_names, core::cmp::Reverse(prio), task.planned.phase.wave, name), task);
         self.waiting.push(WaitingName { task, prio, scope, job, script, blocked: gate.err(), root: handles.root, clock: &handles.env.clock,
             board: handles.board, outlined: handles.outlined, alloc, waiter, submitted: crate::engine_times::ns(handles.env.clock.now().since_start()) });
@@ -2063,16 +2347,27 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
         let mut error = None;
         while let Some((_, run)) = self.running.pop_first() {
-            if let Err(why) = run.handle.join(cx) { error.get_or_insert(CliError::Pool(why)); }
+            if let Err(why) = run.handle.join(cx)
+                && error.is_none()
+            {
+                error = Some(CliError::Pool(why));
+            }
             drop(run.output.lock().take());
             self.slots.release();
         }
         while let Some(handle) = self.ended.pop() {
-            if let Err(why) = handle.join(cx) { error.get_or_insert(CliError::Pool(why)); }
+            if let Err(why) = handle.join(cx)
+                && error.is_none()
+            {
+                error = Some(CliError::Pool(why));
+            }
         }
         self.uncommitted_snap = None;
         self.uncommitted_mapped.clear();
-        error.map_or(Ok(()), Err)
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2111,25 +2406,31 @@ fn lookup(made: &[(Name, Option<(Key, ContentId)>)], task: Name, name: Name, fai
     Ok((Input { name, at, out }, value.is_none()))
 }
 
+/// The `Kind::MacroModule` producer task for non-toolchain proc-macro crate `at`, or `None`.
+pub(crate) fn macro_module_of(
+    list: &blaze_world::crate_list::CrateList<'_>,
+    at: usize,
+) -> Option<Name> {
+    use blaze_world::crate_list::CrateGraph as _;
+    (!list.toolchain(at) && list.proc_macro(at)).then(|| {
+        Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)))
+    })
+}
+
 /// Returns the settled `Kind::MacroModule` input for proc-macro crate `at`, paired with whether
 /// that `MacroModule` task failed (`absent = true`, recorded as `ABSENT` so a subsequent module
 /// compile success wakes this `CrateScope`, rule 21).
+///
+/// Refuses a prematurely admitted proc-macro crate whose `MacroModule` has not yet been marked in
+/// `made` with `EngineCheckError::Unseen` (rules 3 and 21).
 fn macro_module_input(
     made: &[(Name, Option<(Key, ContentId)>)],
     list: &blaze_world::crate_list::CrateList<'_>,
     at: usize,
+    task: Name,
     failed_out: ContentId,
-) -> Option<(Input, bool)> {
-    use blaze_world::crate_list::CrateGraph as _;
-    if !list.proc_macro(at) {
-        return None;
-    }
-    let mm = Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)));
-    let idx = made.binary_search_by_key(&mm, |(n, _)| *n).ok()?;
-    Some(match made.get(idx)?.1 {
-        Some((key, out)) => (Input { name: mm, at: key, out }, false),
-        None => (Input { name: mm, at: Key::default(), out: failed_out }, true),
-    })
+) -> Result<Option<(Input, bool)>, EngineCheckError> {
+    macro_module_of(list, at).map(|mm| lookup(made, task, mm, failed_out)).transpose()
 }
 
 fn input_cell(input: Input, absent: bool) -> (CellId, ContentId) {
@@ -2189,6 +2490,10 @@ struct Job<'j, 'd> {
     deps: &'d [Dependency<'j>],
     /// Short-lived snapshot keeping any `ExportRef::InSnapshot` arena alive for this job alone.
     uncommitted_snap: Option<crate::store::SharedSnapshot>,
+    /// Previous `CrateScope` CAS key on re-entry (`None` on cold builds), used to diff old vs new
+    /// `NamesRecord` for non-structural `Buffer::cell_masks`.
+    prev_scope_key: Option<Key>,
+    prev_snap: Option<crate::store::SharedSnapshot>,
     script: Option<(Input, &'j [u8])>,
     /// For a proc-macro crate, its settled `Kind::MacroModule` task (with `absent = true` if the
     /// module build failed) so any change to its compiled module (or a failed module later
@@ -2209,6 +2514,8 @@ struct Job<'j, 'd> {
     board: &'j crate::engine_status::Board<'j>,
     /// What it serves the files its crate finds by ([`Serve`]).
     serve: Serve<'j>,
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Stage 1).
+    unsafe_policy: crate::names::UnsafePolicy,
 }
 
 struct WorkerAnswer<'a> {
@@ -2229,6 +2536,15 @@ struct Finished<R> {
     oracle: Option<OracleCrate>,
     /// What its names said of the files found (D161).
     found: FoundBy,
+    /// D189 CAS sidecar blobs (`HeldBodiesRecord` `BZHB` v1, `TreeRecord` `BZMT` v5, and
+    /// `MacroEffect`-enriched `ItemsRecord`) merged into `made.extras.records` so `engine_store`
+    /// persists and `index_beside`-pins them atomically alongside `CrateScope`.
+    d189_extras: Vec<(ContentId, Vec<u8, std::alloc::Global>), std::alloc::Global>,
+    /// Non-structural 128-bit Bloom masks for moved `ModNames`/`ModExports` cells (fed into
+    /// `Buffer::cell_masks` in `NamesStage::file`).
+    cell_masks: SVec<'static, (CellId, u128)>,
+    /// Per-dependency-module `ModBloom` edges accumulated for this `CrateScope` task.
+    reader_blooms: SVec<'static, (CellId, Name, blaze_engine::ModBloom)>,
 }
 
 struct Completion<'a, 'f> {
@@ -2240,12 +2556,20 @@ struct Completion<'a, 'f> {
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
         let result = match self.result {
-            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found }) => {
+            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, cell_masks, reader_blooms }) => {
                 // Only the small record columns cross into the coordinator's frame. The
                 // payload and expansion buffers keep their worker allocation through the put.
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
                 crate::names::hand_payload(&mut resolved, &mut made)?;
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found })
+                if !d189_extras.is_empty() {
+                    made.extras.records.reserve(d189_extras.len());
+                    for entry in d189_extras {
+                        made.extras.records.push(entry);
+                    }
+                    made.extras.records.sort_unstable_by_key(|(id, _)| *id);
+                    made.extras.records.dedup_by_key(|(id, _)| *id);
+                }
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), cell_masks, reader_blooms })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -2495,10 +2819,24 @@ impl Job<'_, '_> {
             }
             (env, _) => env,
         };
-        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board) };
+        let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
+        // Single-pass D189 (`BlockScopes::Bodies`): safe pure-Rust workspace member crates solve
+        // directly with `BlockScopes::Bodies` in `names/scope.rs` and emit `HeldBodiesRecord`
+        // (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `ItemsRecord` v21 with `MacroEffect`s from
+        // that pass without a redundant second resolve pass.
+        let block_scopes = if krate.member
+            && self.procs.is_none()
+            && implicit_entry_root.is_none()
+            && !matches!(input.name, "core" | "std" | "alloc")
+        {
+            blaze_scope::surface::BlockScopes::Bodies
+        } else {
+            blaze_scope::surface::BlockScopes::Modules
+        };
+        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
         let (resolution, scope_bytes) = crate::names::resolve_with_prepares(cx, root, &job, self.shared_prepares.as_ref(), cx.frame());
-        let (resolved, ok, unresolved, oracle) = match resolution {
-            Resolution::Made { resolved, ok, unresolved, oracle } => (resolved, ok, unresolved, oracle),
+        let (resolved, ok, unresolved, oracle, d189) = match resolution {
+            Resolution::Made { resolved, ok, unresolved, oracle, d189 } => (resolved, ok, unresolved, oracle, d189),
             Resolution::Need(keys) => return need(&keys),
             // A panic stays a panic (it stands on no reads), with the words saying which
             // allocator refused (names/scope.rs `resolve_metered`).
@@ -2510,6 +2848,27 @@ impl Job<'_, '_> {
                 });
             }
         };
+        // Stage 1 unsafe policy enforcement: forbid `extern` blocks, `#[no_mangle]`,
+        // `#[export_name]`, `#[link_section]`, and `static mut` in non-blessed crates when
+        // `UnsafePolicy::ForbidNonBlessed` is active (verified by `Origin::Toolchain(_)` origin,
+        // never trusting a crates.io/remote crate merely named `core`).
+        if self.unsafe_policy.forbids_non_blessed()
+            && !crate::names::is_blessed_platform_crate(input.name, matches!(krate.origin, blaze_world::Origin::Toolchain(_)))
+            && let Some(violation) = crate::names::check_stage1_unsafe_policy(
+                cx,
+                root,
+                self.packs.into(),
+                input.name,
+                resolved.payload(),
+                resolved.checkout_reads().0,
+                local,
+            )
+        {
+            return Ok(refuse(
+                "unsafe construct disallowed without `--allow-unsafe`",
+                blaze_own::String::from_str_in(&violation.detail, alloc),
+            ));
+        }
         // THE NEED (D161): the files the resolution read that no outline holds, with the resolved
         // crate still in hand, served here: each outlined on this worker as the walk outlines a
         // file it reaches (engine_check.rs `outline_found`, one code), `finish` run over them, and
@@ -2569,8 +2928,9 @@ impl Job<'_, '_> {
         // in what it answers).
         found.outlined.sort_unstable_by_key(|one| one.name);
         found.probes.sort_unstable_by_key(|(slot, ..)| Name::file(slot));
-        let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
-        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, &order, &exports, snap_ref, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
+        let d189_sidecar = if ok { d189 } else { None };
+        let prev_names_info = self.prev_scope_key.zip(self.prev_snap.as_deref());
+        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, d189_sidecar, &order, &exports, snap_ref, prev_names_info, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
         answer.scope_bytes = scope_bytes;
         Ok(answer)
     }
@@ -2642,7 +3002,7 @@ fn unseen_file(task: Name, read: Name, krate: &str, path: &str, heap: SharedAllo
 }
 
 #[expect(clippy::too_many_arguments, reason = "one resolved crate and the inputs it was handed")]
-fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
+fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, d189: Option<D189Sidecar>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, prev_names_info: Option<(Key, &crate::store::StoreSnapshot)>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
     let name = task.planned.name;
     // A file this crate found and its worker outlined (which may upgrade a walk `DATA_FILE` to a
     // Rust outline), else one the request's outlines hold.
@@ -2774,12 +3134,168 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
     reads.sort_unstable_by_key(|row| row.0);
     reads.dedup_by_key(|row| row.0);
     record.parts.push(Part { name: Name::links_of(name), locate: Locate::Source(blaze_ladder::native_links::table_digest(parts.links)), place: 0 });
-    let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, alloc)?;
-    let key = crate::engine_store::record_key(task.key, record.out, &record.reads, payload);
+    let has_d189 = d189.is_some();
+    if let Some(sidecar) = d189.as_ref() {
+        record.parts.push(Part { name: held_bodies_part_name(name), locate: Locate::Source(sidecar.held_bodies_key), place: sidecar.held_count });
+        record.parts.push(Part { name: tree_record_part_name(name), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
+        record.parts.push(Part { name: effect_items_part_name(name), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
+    }
+    let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, parts.names, parts.items, d189.as_ref(), alloc, bump)?;
+    let cell_masks = compute_names_cell_masks(name, prev_names_info, parts.names, bump, heap.clone());
+    let reader_blooms = SVec::new_in(heap.clone());
+    let mut d189_extras = Vec::new_in(std::alloc::Global);
+    if let Some(sidecar) = d189 {
+        d189_extras.reserve(3);
+        d189_extras.push((sidecar.held_bodies_key, sidecar.held_bodies_bytes));
+        d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
+        d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
+    }
     let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
-    let header = blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch);
+    let header = if has_d189 {
+        let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };
+        blaze_drive::record::write_listed_head(name, task.planned.source, record.out, &record.reads, &listed, payload.len(), scratch)
+    } else {
+        blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch)
+    };
+    let key = if has_d189 {
+        let mut h = blaze_ids::Hasher::new("blaze-cli engine listed crate scope key 1");
+        h.update(&task.key.0.0)
+            .update(&u64::try_from(header.len()).unwrap_or(u64::MAX).to_le_bytes())
+            .update(&header)
+            .update(&u64::try_from(payload.len()).unwrap_or(u64::MAX).to_le_bytes())
+            .update(payload);
+        Key(h.finish())
+    } else {
+        crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
+    };
     let head = SVec::from_slice_in(&header, heap);
-    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, cell_masks, reader_blooms }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+}
+
+/// Computes non-structural 128-bit Bloom wake masks for `ModNames` and `ModExports` cells when a
+/// `CrateScope` re-enters over a previously stored record (`prev_names_info`). Structural diffs
+/// (globs, traits, chains, flags, refused calls, textual macros) are omitted so `Engine::merge`
+/// wakes all readers of that module unconditionally.
+fn compute_names_cell_masks(
+    name: Name,
+    prev_names_info: Option<(Key, &crate::store::StoreSnapshot)>,
+    new_names_bytes: &[u8],
+    bump: blaze_own::Bump<'_>,
+    heap: SharedAlloc<'static>,
+) -> SVec<'static, (CellId, u128)> {
+    let mut out = SVec::new_in(heap);
+    let Some((prev_key, prev_snap)) = prev_names_info else {
+        return out;
+    };
+    if new_names_bytes.is_empty() {
+        return out;
+    }
+    let prev_rec_bytes = match prev_snap.get(prev_key) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return out,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::PrevNamesRead);
+            return out;
+        }
+    };
+    let Ok(blaze_drive::record::Stored::Whole(whole)) = blaze_drive::record::open(prev_rec_bytes) else {
+        return out;
+    };
+    let Ok(prev_parts) = crate::names::sections::sections(whole.payload) else {
+        return out;
+    };
+    if prev_parts.names.is_empty() {
+        return out;
+    }
+    diff_names_cell_masks(name, prev_parts.names, new_names_bytes, bump, &mut out);
+    out
+}
+
+/// Pure sans-IO core of [`compute_names_cell_masks`]: diffs `old_names_bytes` vs `new_names_bytes`
+/// via `diff_module_bindings` and `diff_crate_exports` and emits non-structural `(CellId, u128)`
+/// Bloom wake masks for `ModNames` and `ModExports`.
+fn diff_names_cell_masks(
+    name: Name,
+    old_names_bytes: &[u8],
+    new_names_bytes: &[u8],
+    bump: blaze_own::Bump<'_>,
+    out: &mut SVec<'static, (CellId, u128)>,
+) {
+    use blaze_scope::names_cells::{InterfaceCell, diff_crate_exports, diff_module_bindings};
+    fn align_slice<'r, 's: 'r, 'b: 'r>(bytes: &'s [u8], bump: blaze_own::Bump<'b>) -> &'r [u8] {
+        if bytes.as_ptr().align_offset(16) == 0 {
+            bytes
+        } else {
+            blaze_scope::resolve::aligned(bytes, bump)
+        }
+    }
+    let Ok(old_v) = blaze_scope::names_record::Verified::check_header(align_slice(old_names_bytes, bump)) else {
+        return;
+    };
+    let Ok(new_v) = blaze_scope::names_record::Verified::check_header(align_slice(new_names_bytes, bump)) else {
+        return;
+    };
+    let old_rec = blaze_scope::names_record::NamesRecord::open(old_v);
+    let new_rec = blaze_scope::names_record::NamesRecord::open(new_v);
+    let alloc = bump.alloc();
+    for &(module, structural, bits) in diff_module_bindings(&old_rec, &new_rec, alloc).iter() {
+        if !structural && bits != 0 {
+            out.push((CellId { of: name, cell: Cell(InterfaceCell::ModNames { module }.key()) }, bits));
+        }
+    }
+    for &(module, structural, bits) in diff_crate_exports(&old_rec, &new_rec, alloc).iter() {
+        if !structural && bits != 0 {
+            out.push((CellId { of: name, cell: Cell(InterfaceCell::ModExports { module }.key()) }, bits));
+        }
+    }
+}
+
+/// Translates per-dependency-module [`blaze_scope::asked::DepModuleRead`] summaries into
+/// fine-grained `InterfaceCell::ModExports` reads and 128-bit `ModBloom` edges for dependencies
+/// that publish module export cells (`mod_exports_digest` returns `Some(digest)`), falling back
+/// to crate-level `EXPORTS` / `WHOLE` for crate-wide (`module: None`), enum, or non-interface deps.
+#[allow(dead_code, reason = "wired to Resolved::dep_module_reads once names.rs exposes CrateScope::dep_module_reads")]
+pub(crate) fn record_dep_module_reads<'a, A: core::alloc::Allocator>(
+    task_name: Name,
+    dep_name: Name,
+    dep_exports: &blaze_scope::scope_record::DepRecord<'_>,
+    dep_reads: &[blaze_scope::asked::DepModuleRead],
+    fallback_cell: (CellId, ContentId),
+    mod_exports_digest: impl Fn(CellId) -> Option<ContentId>,
+    reads: &mut SVec<'a, (CellId, ContentId)>,
+    blooms: &mut Vec<(CellId, Name, blaze_engine::ModBloom), A>,
+) {
+    use blaze_scope::names_cells::InterfaceCell;
+    let dep_prefix = dep_exports.key().prefix();
+    let mut emitted_any = false;
+    let mut needs_crate_exports = false;
+    for read in dep_reads.iter().filter(|r| r.crate_prefix == dep_prefix) {
+        let Some(module) = read.module else {
+            needs_crate_exports = true;
+            continue;
+        };
+        if dep_exports.module_export_bloom(module).is_none() {
+            // Enum or absent module: subscribe to crate-level `EXPORTS` so no update is missed.
+            needs_crate_exports = true;
+            continue;
+        }
+        let cell_id = CellId { of: dep_name, cell: Cell(InterfaceCell::ModExports { module }.key()) };
+        if let Some(digest) = mod_exports_digest(cell_id) {
+            reads.push((cell_id, digest));
+            let bloom = if read.structural || read.bloom == u128::MAX {
+                blaze_engine::ModBloom::ALL
+            } else {
+                blaze_engine::ModBloom(read.bloom)
+            };
+            blooms.push((cell_id, task_name, bloom));
+            emitted_any = true;
+        } else {
+            needs_crate_exports = true;
+        }
+    }
+    if needs_crate_exports || !emitted_any {
+        reads.push(fallback_cell);
+    }
 }
 
 /// Single-pass shadow check over `names_bytes` (a `CrateScope` payload's `names` section) and
@@ -2827,19 +3343,45 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
             break;
         }
     }
-    let is_stdlib_expr_macro = |mac: &str, key: blaze_id::ItemKey| -> bool {
+    let is_stdlib_macro = |crates: &[&str], mac: &str, key: blaze_id::ItemKey, shape: blaze_surface::CallShape| -> bool {
         dep_exports.iter().any(|proof| {
             let dep = blaze_scope::scope_record::DepRecord::open(*proof);
-            if !matches!(dep.name(), "core" | "alloc" | "std") {
+            if !crates.contains(&dep.name()) {
                 return false;
             }
             let Some(scope) = dep.scope(dep.root()) else {
                 return false;
             };
             let view = scope.view();
-            view.get(blaze_surface::Namespace::Macros, mac).is_some_and(|b| b.def.key == key && is_fn_macro(b.def))
-                || view.macro_exports().any(|def| def.name == mac && def.def == key && def.shapes.accepts(blaze_surface::CallShape::FnLike))
+            let matches_def = |def: blaze_surface::Def| {
+                def.key == key && matches!(def.kind, blaze_surface::DefKind::Macro(shapes) if shapes.accepts(shape))
+            };
+            if view.get(blaze_surface::Namespace::Macros, mac).is_some_and(|b| matches_def(b.def))
+                || view.macro_exports().any(|def| def.name == mac && def.def == key && def.shapes.accepts(shape))
+            {
+                return true;
+            }
+            // Built-in prelude macros (`core::prelude::v1::{test, bench, ...}`, `std::prelude::v1::*`).
+            let Some(prelude) = view.get(blaze_surface::Namespace::Types, "prelude") else {
+                return false;
+            };
+            let Some(prelude_scope) = dep.scope(prelude.def.key) else {
+                return false;
+            };
+            let Some(v1) = prelude_scope.view().get(blaze_surface::Namespace::Types, "v1") else {
+                return false;
+            };
+            let Some(v1_scope) = dep.scope(v1.def.key) else {
+                return false;
+            };
+            v1_scope.view().get(blaze_surface::Namespace::Macros, mac).is_some_and(|b| matches_def(b.def))
         })
+    };
+    let is_stdlib_expr_macro = |mac: &str, key: blaze_id::ItemKey| -> bool {
+        is_stdlib_macro(&["core", "alloc", "std"], mac, key, blaze_surface::CallShape::FnLike)
+    };
+    let is_stdlib_test_attr = |attr: &str, key: blaze_id::ItemKey| -> bool {
+        is_stdlib_macro(&["core", "std"], attr, key, blaze_surface::CallShape::Attr)
     };
 
     // Check `#[macro_use] extern crate ...` roots from non-stdlib dependencies.
@@ -2919,6 +3461,7 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
             for attr in ["test", "bench"] {
                 if let Some(binding) = scope.get(blaze_surface::Namespace::Macros, attr)
                     && is_attr_macro(binding.def)
+                    && !is_stdlib_test_attr(attr, binding.def.key)
                 {
                     shadowed_test = true;
                     break;
@@ -3044,7 +3587,7 @@ pub(crate) mod schedule_test {
             &[],
         ];
         let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("dag test frame");
-        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), &frame).expect("acyclic dag");
+        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic dag");
 
         // Wave depths match longest path from roots.
         assert_eq!(dag.entries[0].depth, 0);
@@ -3098,7 +3641,22 @@ pub(crate) mod schedule_test {
 
         // Cycle detection returns Err.
         let cyclic: [&[usize]; 2] = [&[1], &[0]];
-        assert!(build_names_dag(cyclic.len(), |_| true, |at| cyclic[at].iter().copied(), &frame).is_err());
+        assert!(build_names_dag(cyclic.len(), |_| true, |at| cyclic[at].iter().copied(), |_| false, &frame).is_err());
+    }
+
+    #[test]
+    fn names_dag_uses_proc_macro_propagates_transitively_to_dependents_only() {
+        // 0: core, 1: memchr (depends on 0), 2: pm (proc-macro, depends on 0),
+        // 3: mid (depends on 0, 2), 4: app (depends on 3), 5: free (depends on 0, 1).
+        let edges: [&[usize]; 6] = [&[], &[0], &[0], &[0, 2], &[3], &[0, 1]];
+        let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("dag test frame");
+        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |at| at == 2, &frame).expect("acyclic dag");
+        assert!(!dag.uses_proc_macro(0), "core does not use proc macros");
+        assert!(!dag.uses_proc_macro(1), "memchr does not use proc macros");
+        assert!(dag.uses_proc_macro(2), "proc-macro crate uses proc macros");
+        assert!(dag.uses_proc_macro(3), "direct dependent uses proc macros");
+        assert!(dag.uses_proc_macro(4), "transitive dependent uses proc macros");
+        assert!(!dag.uses_proc_macro(5), "proc-macro-free crate never pays proc runner init");
     }
 
     #[test]
@@ -3318,6 +3876,89 @@ pub(crate) mod schedule_test {
         let expected_cell = CellId { of: file_name, cell: crate::engine_tasks::definition_cell(expected_entry) };
         assert_eq!(reads[0], (expected_cell, calls_item.1.item.hash));
         assert_eq!(record_reads[0], (expected_entry, calls_item.1.item.hash));
+    }
+
+    #[test]
+    fn stdlib_prelude_test_attr_does_not_trigger_shadowed_definition_reads() {
+        use blaze_id::CrateItemKey;
+        use blaze_scope::crate_scope::resolve_crate;
+        use blaze_scope::prepares::Prepares;
+        use blaze_scope::resolve::{CrateInput, SourceTexts};
+        use blaze_surface::Edition;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        struct MemSources<'a>(&'a [(usize, &'a str, &'a str)]);
+        impl<'a> SourceTexts<'a> for MemSources<'a> {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                self.0.iter().find(|&&(k, p, _)| k == krate && p == path).map(|&(_, _, text)| text)
+            }
+        }
+
+        let core_src = "#![no_core]\n\
+            pub mod macros {\n\
+                pub mod builtin {\n\
+                    #[rustc_builtin_macro]\n\
+                    pub macro test($item:item) {}\n\
+                }\n\
+            }\n\
+            pub mod prelude {\n\
+                pub mod v1 {\n\
+                    pub use crate::macros::builtin::test;\n\
+                }\n\
+            }\n";
+        let user_src = "#![no_core]\nuse core::prelude::v1::*;\n#[test]\nfn ok() { let x = 1; }\n";
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Nameres).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let prepares = Prepares::new_in(bump);
+        let rust = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let sources = MemSources(&[
+            (0, "/core/lib.rs", core_src),
+            (1, "/user/lib.rs", user_src),
+        ]);
+        let core_input = CrateInput {
+            name: "core",
+            key: CrateItemKey(ContentId::of("test stdlib prelude test", b"core")),
+            edition: Edition::E2021,
+            implicit: rust,
+            root: "/core/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let core_solved = resolve_crate(&core_input, &[], Sysroot::default(), &sources, 0, &blaze_scope::task::Serial, prepares, bump).expect("resolve core");
+        let core_exports = blaze_scope::resolve::aligned(&core_solved.record, bump);
+        let core_verified = Verified::check(core_exports).expect("verify core exports");
+
+        const DEPS_USER: &[(&str, usize)] = &[("core", 0usize)];
+        const TEST_CFG: &[(&str, Option<&str>)] = &[("test", None)];
+        let user_input = CrateInput {
+            name: "user",
+            key: CrateItemKey(ContentId::of("test stdlib prelude test", b"user")),
+            edition: Edition::E2021,
+            implicit: rust,
+            root: "/user/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: DEPS_USER,
+            cfg: TEST_CFG,
+            script: None,
+        };
+        let user_solved = resolve_crate(&user_input, &[core_exports], Sysroot::default(), &sources, 1, &blaze_scope::task::Serial, prepares, bump).expect("resolve user");
+        let user_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), user_solved.names).expect("encode user names");
+
+        assert!(
+            !shadowed_in_names(&user_names, &[core_verified], bump).0,
+            "importing core::prelude::v1::* built-in #[test] must not falsely trigger shadowed_test"
+        );
+        // Without stdlib exports proof, the same binding conservatively flags shadowed_test=true (planted-bug control).
+        assert!(
+            shadowed_in_names(&user_names, &[], bump).0,
+            "unrecognized #[test] macro binding must conservatively flag shadowed_test"
+        );
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -3575,28 +4216,41 @@ mod proc_macro_reads_tests {
         let bytes = encode_test_list(heap.alloc());
         let list = blaze_world::crate_list::CrateList::open(&bytes).expect("valid test CrateList");
         let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("askama_macros", "0.15.6"));
+        let task = Name::new(Kind::CrateScope, ContentId([0x11; 32]));
         let failed_out = work::failed_out();
+
+        assert_eq!(macro_module_of(&list, 0), Some(mm), "proc-macro crate maps to its MacroModule");
+        assert_eq!(macro_module_of(&list, 1), None, "non-proc-macro crate has no MacroModule");
 
         // Non-proc-macro crate never binds a MacroModule read.
         let out_a = ContentId([0xaa; 32]);
         let out_b = ContentId([0xbb; 32]);
         let made_a = [(mm, Some((Key::default(), out_a)))];
-        assert!(macro_module_input(&made_a, &list, 1, failed_out).is_none(), "non-proc-macro crate has no MacroModule input");
+        assert!(macro_module_input(&made_a, &list, 1, task, failed_out).expect("non-proc-macro").is_none(), "non-proc-macro crate has no MacroModule input");
+
+        // Unmarked MacroModule refuses premature admission with EngineCheckError::Unseen.
+        assert!(
+            matches!(
+                macro_module_input(&[], &list, 0, task, failed_out),
+                Err(EngineCheckError::Unseen { task: t, read: r }) if t == task && r == mm
+            ),
+            "unsettled MacroModule must be refused as Unseen"
+        );
 
         // Proc-macro crate binds its MacroModule digest; a different module digest moves the cell read.
-        let (in_a, absent_a) = macro_module_input(&made_a, &list, 0, failed_out).expect("succeeded MacroModule");
+        let (in_a, absent_a) = macro_module_input(&made_a, &list, 0, task, failed_out).expect("settled").expect("succeeded MacroModule");
         assert!(!absent_a);
         assert_eq!(input_cell(in_a, absent_a), (CellId { of: mm, cell: WHOLE }, out_a));
 
         let made_b = [(mm, Some((Key::default(), out_b)))];
-        let (in_b, absent_b) = macro_module_input(&made_b, &list, 0, failed_out).expect("changed MacroModule");
+        let (in_b, absent_b) = macro_module_input(&made_b, &list, 0, task, failed_out).expect("settled").expect("changed MacroModule");
         assert!(!absent_b);
         assert_eq!(input_cell(in_b, absent_b), (CellId { of: mm, cell: WHOLE }, out_b));
         assert_ne!(input_cell(in_a, absent_a), input_cell(in_b, absent_b), "different MacroModule digests must invalidate CrateScope");
 
         // Failed MacroModule binds ABSENT so a subsequent compile success wakes CrateScope.
         let made_failed = [(mm, None)];
-        let (in_fail, absent_fail) = macro_module_input(&made_failed, &list, 0, failed_out).expect("failed MacroModule");
+        let (in_fail, absent_fail) = macro_module_input(&made_failed, &list, 0, task, failed_out).expect("settled").expect("failed MacroModule");
         assert!(absent_fail);
         assert_eq!(in_fail.out, failed_out);
         assert_eq!(input_cell(in_fail, absent_fail), (CellId { of: mm, cell: WHOLE }, blaze_drive::key::ABSENT));
@@ -3657,5 +4311,202 @@ mod proc_macro_reads_tests {
         assert!(matches!(why, Why::Refused { what: "a proc-macro crate's compiled module is unavailable", .. }));
         let msg = words.expect("refusal message");
         assert!(msg.as_str().contains("missing_macros"), "refusal message must name the crate: {}", msg.as_str());
+    }
+
+    /// Pillar #4 + D189: `cells_of` emits `InterfaceCell::{ModNames, ModExports, CrateMeta}`
+    /// digests alongside `NameCell` rows in sorted, deduplicated order, and `encode_d189_sidecar`
+    /// persists verified `BZHB` v1 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and
+    /// `MacroEffect`-enriched `ItemsRecord` blobs under deterministic CAS keys.
+    #[test]
+    fn cells_of_emits_interface_cells_and_d189_sidecar_roundtrips() {
+        use blaze_scope::crate_scope::resolve_crate;
+        use blaze_scope::held_bodies_record::{BodySection, HeldBodiesRecord, VerifiedHeldBodies};
+        use blaze_scope::names_cells::{InterfaceCell, expand_digest};
+        use blaze_scope::prepares::Prepares;
+        use blaze_scope::resolve::{CrateInput, SourceTexts};
+        use blaze_scope::tree_record::TreeRecord;
+
+        struct MemTexts(&'static str);
+        impl<'a> SourceTexts<'a> for MemTexts {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/0/src/lib.rs").then_some(self.0)
+            }
+        }
+
+        let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\npub mod sub { pub struct S; }\n";
+        let frame = Frame::with_reserve(16 << 20, Tag::Nameres).expect("d189 test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let krate_key = blaze_id::CrateItemKey(ContentId::of("d189-test-crate", b"demo"));
+        let input = CrateInput {
+            key: krate_key,
+            name: "demo",
+            root: "/0/src/lib.rs",
+            shown_from: "/0/",
+            edition: blaze_surface::Edition::E2021,
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            script: None,
+        };
+        let prepares = Prepares::new_in(bump);
+        let scope = resolve_crate(
+            &input,
+            &[],
+            Sysroot::default(),
+            &MemTexts(src),
+            0,
+            &D189BodiesPar,
+            prepares,
+            bump,
+        )
+        .expect("resolve under BlockScopes::Bodies");
+
+        let sidecar = encode_d189_sidecar(scope.names, alloc).expect("encode D189 sidecar");
+        assert!(sidecar.held_count >= 1, "outer() with block-local struct Local must be held");
+        let hb_aligned = blaze_scope::resolve::aligned(&sidecar.held_bodies_bytes, bump);
+        let verified_hb = VerifiedHeldBodies::check(hb_aligned).expect("valid BZHB v1");
+        let hb_rec = HeldBodiesRecord::open(verified_hb);
+        assert_eq!(hb_rec.len(), usize::try_from(sidecar.held_count).unwrap_or(0));
+        let tree_rec = TreeRecord::read(&sidecar.tree_record_bytes, alloc).expect("valid BZMT v5");
+        assert!(!tree_rec.modules.is_empty(), "tree record must contain root module");
+        assert!(!sidecar.effect_items_bytes.is_empty(), "MacroEffect items record must be non-empty");
+
+        let names_bytes = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("names record");
+        let items_bytes = blaze_scope::items_record::encode(scope.names, alloc).expect("items record");
+        let names_aligned = blaze_scope::resolve::aligned(&names_bytes, bump);
+        let names_v = blaze_scope::names_record::Verified::check_header(names_aligned).expect("names header");
+        let names_rec = blaze_scope::names_record::NamesRecord::open(names_v);
+        let wholes = [
+            (blaze_scope::names_cells::Section::Names, names_bytes.as_slice()),
+            (blaze_scope::names_cells::Section::Items, items_bytes.as_slice()),
+            (blaze_scope::names_cells::Section::Expansions, &[][..]),
+        ];
+        let cell_table = blaze_scope::names_cells::crate_table(scope.names, &names_bytes, &items_bytes, &wholes, bump)
+            .expect("cell table");
+
+        let heap = blaze_own::testing::heap();
+        let task = Name::new(Kind::CrateScope, krate_key.0);
+        let mut rec = work::Record::new_in(task, heap.shared());
+        rec.out = ContentId::of("d189-test-out", b"demo");
+        rec.reads.push((Name::new(Kind::Surface, Name::file(b"src/lib.rs").subject), ContentId::of("surf", b"1")));
+        rec.parts.push(Part { name: held_bodies_part_name(task), locate: Locate::Source(sidecar.held_bodies_key), place: sidecar.held_count });
+        rec.parts.push(Part { name: tree_record_part_name(task), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
+        rec.parts.push(Part { name: effect_items_part_name(task), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
+
+        let (defines, _) = cells_of(
+            task,
+            &rec,
+            &scope.record,
+            &cell_table,
+            &names_bytes,
+            &items_bytes,
+            Some(&sidecar),
+            heap.shared(),
+            bump,
+        )
+        .expect("cells_of succeeds");
+
+        // Strictly sorted and unique cells.
+        assert!(defines.windows(2).all(|w| w[0].0 < w[1].0), "defines must be strictly sorted and deduplicated");
+
+        // Pillar #4 InterfaceCell::{CrateMeta, ModNames, ModExports} are emitted.
+        let meta_cell = Cell(InterfaceCell::CrateMeta { krate: krate_key.prefix() }.key());
+        assert!(defines.binary_search_by_key(&meta_cell, |(c, _)| *c).is_ok(), "CrateMeta cell must be emitted");
+        let root_mod = names_rec.root_module();
+        let mod_names_cell = Cell(InterfaceCell::ModNames { module: root_mod }.key());
+        let mod_exports_cell = Cell(InterfaceCell::ModExports { module: root_mod }.key());
+        assert!(defines.binary_search_by_key(&mod_names_cell, |(c, _)| *c).is_ok(), "ModNames cell must be emitted");
+        assert!(defines.binary_search_by_key(&mod_exports_cell, |(c, _)| *c).is_ok(), "ModExports cell must be emitted");
+        let expected_mod_names = blaze_scope::names_cells::mod_names_digest(&names_rec, root_mod).expect("mod_names_digest");
+        let mut trunc = [0u8; 16];
+        trunc.copy_from_slice(&expected_mod_names.0[..16]);
+        let at = defines.binary_search_by_key(&mod_names_cell, |(c, _)| *c).expect("ModNames present");
+        assert_eq!(defines[at].1, expand_digest(trunc));
+
+        // D189 BodySection cells are emitted.
+        let hb_cell = d189_body_cell(BodySection::HeldBodies);
+        let tree_cell = d189_body_cell(BodySection::Tree);
+        let fx_cell = d189_effect_items_cell();
+        assert_eq!(defines[defines.binary_search_by_key(&hb_cell, |(c, _)| *c).expect("HeldBodies cell")].1, sidecar.held_bodies_digest);
+        assert_eq!(defines[defines.binary_search_by_key(&tree_cell, |(c, _)| *c).expect("Tree cell")].1, sidecar.tree_record_digest);
+        assert_eq!(defines[defines.binary_search_by_key(&fx_cell, |(c, _)| *c).expect("EffectItems cell")].1, sidecar.effect_items_key);
+
+        // Listed CrateScope drive record preserves D189 part keys for engine_body_plan::d189_parts_of.
+        let listed = blaze_drive::record::Listed { parts: &rec.parts, paths: &[], findings: &[] };
+        let head = blaze_drive::record::write_listed_head(task, ContentId::of("src", b"1"), rec.out, &rec.reads, &listed, 0, alloc);
+        let opened = blaze_drive::record::open(&head).expect("open listed CrateScope record");
+        let blaze_drive::record::Stored::Whole(whole) = opened else { panic!("expected whole drive record") };
+        let parsed = crate::engine_body_plan::d189_parts_of(task, &whole).expect("d189_parts_of");
+        assert_eq!(parsed.held_bodies, Key(sidecar.held_bodies_key));
+        assert_eq!(parsed.held_count, sidecar.held_count);
+        assert_eq!(parsed.tree_record, Key(sidecar.tree_record_key));
+        assert_eq!(parsed.effect_items, Some(Key(sidecar.effect_items_key)));
+    }
+
+    #[test]
+    fn diff_names_cell_masks_and_dep_module_reads_emit_bloom_masks() {
+        use blaze_id::CrateItemKey;
+        use blaze_scope::names_cells::{InterfaceCell, name_bloom_bits};
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_surface::{Edition, Namespace};
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        struct OneFile(&'static str);
+        impl<'a> SourceTexts<'a> for OneFile {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                (path == "/0/src/lib.rs").then_some(self.0)
+            }
+        }
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Nameres).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let heap = blaze_own::testing::heap();
+        let krate_key = CrateItemKey(ContentId::of("diff_names_cell_masks test", b"demo"));
+        let make_input = || CrateInput {
+            name: "demo",
+            key: krate_key,
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/0/src/lib.rs",
+            shown_from: "/0/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let src_v1 = "#![no_core]\npub fn alpha() {}\nfn priv_one() {}\n";
+        let src_v2 = "#![no_core]\npub fn alpha() {}\npub fn beta() {}\nfn priv_one() {}\nfn priv_two() {}\n";
+        let s1 = resolve_crates(&[make_input()], Sysroot::default(), &OneFile(src_v1), &blaze_scope::task::Serial, bump).expect("s1");
+        let s2 = resolve_crates(&[make_input()], Sysroot::default(), &OneFile(src_v2), &blaze_scope::task::Serial, bump).expect("s2");
+        let n1 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s1.krate(0)).expect("n1");
+        let n2 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s2.krate(0)).expect("n2");
+        let root_mod = s1.krate(0).root;
+        let task = Name::new(Kind::CrateScope, krate_key.0);
+
+        let mut masks = SVec::new_in(heap.shared());
+        diff_names_cell_masks(task, &n1, &n2, bump, &mut masks);
+        let mod_names_id = CellId { of: task, cell: Cell(InterfaceCell::ModNames { module: root_mod }.key()) };
+        let mod_exports_id = CellId { of: task, cell: Cell(InterfaceCell::ModExports { module: root_mod }.key()) };
+        let names_mask = masks.iter().find(|&&(c, _)| c == mod_names_id).map(|&(_, m)| m).expect("ModNames mask");
+        let exports_mask = masks.iter().find(|&&(c, _)| c == mod_exports_id).map(|&(_, m)| m).expect("ModExports mask");
+        assert_eq!(
+            names_mask,
+            name_bloom_bits(Namespace::Values, "beta") | name_bloom_bits(Namespace::Values, "priv_two"),
+            "ModNames mask must cover both added public and private values"
+        );
+        assert_eq!(
+            exports_mask,
+            name_bloom_bits(Namespace::Values, "beta"),
+            "ModExports mask must cover ONLY the added public value"
+        );
     }
 }

@@ -105,7 +105,7 @@ fn closure_signature_regions_from_the_expecting_clause() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/l5/src/main.rs".to_owned(), SOURCE.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

@@ -1,5 +1,5 @@
 //! Seals a checkout's local records into an origin folder (remote-read.md, "Measured"): every
-//! file under `<checkout>/.blaze/v2/records/` (named by its key's 64 hex digits) goes into plain
+//! file under `<checkout>/.blaze/records/` (named by its key's 64 hex digits) goes into plain
 //! segments of at most 4 MiB, and `blaze_remote::read::publish` lays out their index pages,
 //! summaries, the manifest and a head signed by the seed's key. The objects are written to
 //! `<origin>`, which must not exist yet. Prints the public key to pass as `--origin-key`.
@@ -53,7 +53,7 @@ fn main() {
         eprintln!("seal_origin: {error}");
         std::process::exit(2);
     });
-    let records_dir = Path::new(&checkout).join(".blaze/v2/records");
+    let records_dir = Path::new(&checkout).join(blaze_paths::checkout::RECORDS);
     let mut records: Vec<(ContentId, Vec<u8, Alloc<'_>>), Alloc<'_>> = Vec::new_in(alloc);
     let listing = std::fs::read_dir(&records_dir).unwrap_or_else(|error| panic!("{}: {error}", records_dir.display()));
     for entry in listing {

@@ -30,6 +30,25 @@ use crate::task::{MacroBody, MacroSrc};
 /// deeper is [`MacroEffect::ANY`], never [`MacroEffect::NONE`].
 pub const MAX_EFFECT_DEPTH: usize = 16;
 
+/// Encodes a [`MacroEffect`] into one canonical byte (`0..=3`, rule 25):
+/// bit 0 = `emits_surface`, bit 1 = `binds_at_top`.
+#[inline]
+pub const fn encode_effect(effect: MacroEffect) -> u8 {
+    (if effect.emits_surface { 1 } else { 0 }) | (if effect.binds_at_top { 2 } else { 0 })
+}
+
+/// Decodes a canonical [`MacroEffect`] byte (`0..=3`); returns `None` for any byte > 3.
+#[inline]
+pub const fn decode_effect(byte: u8) -> Option<MacroEffect> {
+    if byte > 3 {
+        return None;
+    }
+    Some(MacroEffect {
+        emits_surface: (byte & 1) != 0,
+        binds_at_top: (byte & 2) != 0,
+    })
+}
+
 /// The finished names the walk reads, each read noted by the implementation in its asker's
 /// read list.
 pub trait EffectNames<'a> {
@@ -40,6 +59,12 @@ pub trait EffectNames<'a> {
     fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey>;
     /// Macro `def`'s source, from its crate's record.
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>>;
+    /// Precomputed [`MacroEffect`] of `def` when persisted in its defining crate's record
+    /// (`ScopeRecord` v11 / `ItemsRecord` v21); `None` when not persisted and computed from
+    /// [`EffectNames::source`].
+    fn effect_of(&self, _def: ItemKey) -> Option<MacroEffect> {
+        None
+    }
 }
 
 /// A builtin function-like macro's effect, by its name (core `macros/mod.rs`): `include!`
@@ -78,6 +103,10 @@ impl<'k> Effects<'k> {
     pub fn of<'a, N: EffectNames<'a>>(&mut self, names: &N, def: ItemKey, mac: MacroSrc<'a>, scratch: Alloc<'_>) -> MacroEffect {
         if let Some(known) = self.known.get(&def) {
             return *known;
+        }
+        if let Some(persisted) = names.effect_of(def) {
+            self.known.insert(def, persisted);
+            return persisted;
         }
         let mut open: AVec<'_, ItemKey> = AVec::new_in(scratch);
         // Every definition a cycle cut is on the walk from `def`, so `def`'s answer is whole.
@@ -142,6 +171,10 @@ impl<'k> Effects<'k> {
             if let Some(known) = self.known.get(&key) {
                 return *known;
             }
+            if let Some(persisted) = names.effect_of(key) {
+                self.known.insert(key, persisted);
+                return persisted;
+            }
             let Some(src) = names.source(key) else { return MacroEffect::ANY };
             let (effect, inner_cut) = self.step(names, key, src, &mut *open);
             if !inner_cut || effect == MacroEffect::ANY {
@@ -160,6 +193,76 @@ impl<'k> Effects<'k> {
         open.pop();
         (effect, cut)
     }
+}
+
+/// Finished-names adapter over a crate's [`CrateNames`] and optional finished dependencies
+/// (`Built`), used to compute persisted [`MacroEffect`] rows for `ScopeRecord` v11 and
+/// `ItemsRecord` v21. Cross-crate definitions with a persisted `DepRecord::macro_effect` are
+/// answered in O(log M) without re-lexing their text.
+struct CrateEffectNames<'r, 'a> {
+    names: &'r crate::resolve::CrateNames<'a>,
+    built: Option<&'r crate::resolve::Built<'r, 'a>>,
+}
+
+impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
+    fn root_of(&self, def: ItemKey) -> Option<ItemKey> {
+        if self.names.tables.macros.contains_key(&def) {
+            return Some(self.names.root);
+        }
+        self.built.and_then(|b| b.of(def)).map(|d| d.root())
+    }
+
+    fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey> {
+        if let Some(r) = self.names.done.get(&module) {
+            return r.scope.get(ns, name).map(|b| b.def.key);
+        }
+        self.built
+            .and_then(|b| b.of(module))
+            .and_then(|d| d.scope(module))
+            .and_then(|s| s.get(ns, name))
+            .map(|b| b.def.key)
+    }
+
+    fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
+        self.names
+            .tables
+            .macros
+            .get(&def)
+            .copied()
+            .or_else(|| self.built.and_then(|b| b.of(def)).and_then(|d| d.macro_of(def)))
+    }
+
+    fn effect_of(&self, def: ItemKey) -> Option<MacroEffect> {
+        if self.names.tables.macros.contains_key(&def) {
+            return None;
+        }
+        self.built.and_then(|b| b.of(def)).and_then(|d| d.macro_effect(def))
+    }
+}
+
+/// Computes the deterministic [`MacroEffect`] of every macro definition in `names`, sorted by
+/// definition key (rule 25), for persistence into `ScopeRecord` v11 and `ItemsRecord` v21.
+pub fn compute_crate_effects<'a, 'b>(
+    names: &crate::resolve::CrateNames<'a>,
+    built: Option<&crate::resolve::Built<'_, 'a>>,
+    alloc: Alloc<'b>,
+) -> AVec<'b, (ItemKey, MacroEffect)> {
+    let mut keys: AVec<'b, ItemKey> = AVec::with_capacity_in(names.tables.macros.len(), alloc);
+    keys.extend(names.tables.macros.keys().copied());
+    keys.sort_unstable();
+    let mut out: AVec<'b, (ItemKey, MacroEffect)> = AVec::with_capacity_in(keys.len(), alloc);
+    if keys.is_empty() {
+        return out;
+    }
+    let view = CrateEffectNames { names, built };
+    let mut effects = Effects::new_in(alloc);
+    for &def in keys.iter() {
+        if let Some(&src) = names.tables.macros.get(&def) {
+            let eff = effects.of(&view, def, src, alloc);
+            out.push((def, eff));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -261,5 +364,53 @@ mod tests {
         cut.names.retain(|n| n.2 != "__export");
         let mut fresh = Effects::new_in(heap.alloc());
         assert_eq!(effect(&cut, &mut fresh, "format"), MacroEffect::ANY, "the control: an unresolved `$crate` call may do anything");
+    }
+
+    #[test]
+    fn effect_byte_round_trip_and_invalid_rejected() {
+        for emits in [false, true] {
+            for binds in [false, true] {
+                let eff = MacroEffect { emits_surface: emits, binds_at_top: binds };
+                let b = super::encode_effect(eff);
+                assert!(b <= 3);
+                assert_eq!(super::decode_effect(b), Some(eff));
+            }
+        }
+        assert_eq!(super::decode_effect(4), None);
+        assert_eq!(super::decode_effect(255), None);
+    }
+
+    #[test]
+    fn persisted_effect_fast_path_skips_source_reads() {
+        struct PersistedOnly {
+            def: ItemKey,
+            effect: MacroEffect,
+            source_reads: core::cell::Cell<usize>,
+        }
+        impl EffectNames<'static> for PersistedOnly {
+            fn root_of(&self, _: ItemKey) -> Option<ItemKey> {
+                self.source_reads.set(self.source_reads.get() + 1);
+                None
+            }
+            fn lookup(&self, _: ItemKey, _: Namespace, _: &'static str) -> Option<ItemKey> {
+                self.source_reads.set(self.source_reads.get() + 1);
+                None
+            }
+            fn source(&self, _: ItemKey) -> Option<MacroSrc<'static>> {
+                self.source_reads.set(self.source_reads.get() + 1);
+                None
+            }
+            fn effect_of(&self, def: ItemKey) -> Option<MacroEffect> {
+                (def == self.def).then_some(self.effect)
+            }
+        }
+        let heap = blaze_own::testing::heap();
+        let def = key("persisted_mac");
+        let want = MacroEffect { emits_surface: true, binds_at_top: false };
+        let names = PersistedOnly { def, effect: want, source_reads: core::cell::Cell::new(0) };
+        let mut effects = Effects::new_in(heap.alloc());
+        let got = effects.of(&names, def, rules("persisted_mac", "() => { 0 }"), heap.alloc());
+        assert_eq!(got, want);
+        assert_eq!(names.source_reads.get(), 0, "persisted effect_of must avoid re-lexing source");
     }
 }

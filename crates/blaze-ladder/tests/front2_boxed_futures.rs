@@ -84,7 +84,7 @@ fn main() {}
 fn check_future_imports(program: &str, cases: &[(&str, Option<&str>)]) {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let files = [("/imports/src/main.rs".to_owned(), program.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
     let user = UserCrate { name: "imports", dir: "/imports/", root: "/imports/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -143,7 +143,7 @@ fn main() {}
 fn boxed_return_values_keep_the_future_output_and_stream_item() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("open the installed toolchain");
+    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("open the installed toolchain");
     let files = [("/boxed/src/main.rs".to_owned(), PROGRAM.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
     let user = UserCrate { name: "boxed", dir: "/boxed/", root: "/boxed/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };

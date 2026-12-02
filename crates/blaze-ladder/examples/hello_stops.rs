@@ -6,7 +6,7 @@
 //!
 //! - `<program folder>`: holds `src/main.rs` (every `src/*.rs` is read);
 //! - `<package>`, `<edition>`: as its `Cargo.toml` writes them (`hello-world`, `blaze-2026.11`);
-//! - `<shelf>`: the toolchain's shelf (`<HOME>/.blaze/v2/toolchain`), or `-` for none;
+//! - `<shelf>`: the toolchain's shelf (`<HOME>/.blaze/toolchain`), or `-` for none;
 //! - `<out file>`: the lines, also printed.
 //!
 //! Lines: `ENTRY: ..` (the survey front's entry row: its path, export and whether the root's

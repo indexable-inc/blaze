@@ -863,10 +863,10 @@ pub fn open_command_c_probes_in<'a>(
             let msg = own_fmt(format_args!("{e}"), alloc);
             return CProbeSetting::Unavailable(OwnArc::from_str_in(msg.as_str(), shared));
         }
-        let Ok(v2_rel) = bstd::path::Path::new(".blaze/v2") else {
-            return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid .blaze/v2 path", shared));
+        let Ok(home_rel) = bstd::path::Path::new(blaze_paths::home::ROOT) else {
+            return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid blaze home path", shared));
         };
-        let blaze_v2 = match fs.home(cx, home, &v2_rel) {
+        let blaze_v2 = match fs.home(cx, home, &home_rel) {
             Ok(dir) => dir,
             Err(e) => {
                 let msg = own_fmt(format_args!("c-probe home capability: {e}"), alloc);
@@ -878,8 +878,8 @@ pub fn open_command_c_probes_in<'a>(
             return CProbeSetting::Unavailable(OwnArc::from_str_in("c-probe home capability has no fs", shared));
         };
         let home_root = home_fs.root();
-        // `DirStore::build_scripts` appends `build-script/records` itself, so pass the `.blaze/v2`
-        // root directly (matching `sweep.rs` reading `v2/build-script/records/c-probe/<hex>`).
+        // `DirStore::build_scripts` appends `build-script/records` itself, so pass the `.blaze`
+        // root directly (matching `sweep.rs` reading `build-script/records/c-probe/<hex>`).
         let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> =
             OwnArc::new_in(DirStore::build_scripts(io.spawner(), io.boot().ok(), &blaze_v2), shared);
         let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
@@ -892,7 +892,7 @@ pub fn open_command_c_probes_in<'a>(
         // ELF inode-record lookups during concurrent `Stage::Scripts` revalidation never queue
         // behind 30s `clang-23` probe waits or `VerifiedExec` streaming on `blaze_v2`'s poll lock.
         let elf_rel_str = own_fmt(
-            format_args!(".blaze/v2/{}", bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR),
+            format_args!("{}/{}", blaze_paths::home::ROOT, bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR),
             alloc,
         );
         let Ok(elf_rel) = bstd::path::Path::new(elf_rel_str.as_str()) else {
@@ -2003,16 +2003,18 @@ mod tests {
             let CProbeSetting::Ready(missing_probes) = missing else {
                 panic!("supported host setup must defer shelf check until first probe miss");
             };
-            // Verify `open_command_c_probes` opens `DirStore::build_scripts` at `.blaze/v2` so
-            // records land at `.blaze/v2/build-script/records/c-probe/<64-hex>` (matching `sweep.rs`).
+            // Verify `open_command_c_probes` opens `DirStore::build_scripts` at `.blaze` so
+            // records land at `.blaze/build-script/records/c-probe/<64-hex>` (matching `sweep.rs`).
             let sample_key = blaze_build_script::c_tasks_probe::ProbeKey(blaze_ids::ContentId([0xab; 32]));
             missing_probes.records.put(&sample_key, b"sample-record").expect("put sample c-probe");
             let expected_path = empty_home
-                .join(".blaze/v2/build-script/records/c-probe")
+                .join(blaze_paths::home::BUILD_SCRIPT)
+                .join("records/c-probe")
                 .join(blaze_hex::encode_in(&sample_key.0.0, alloc).as_str());
             assert!(
                 expected_path.is_file(),
-                "c-probe store must write directly under .blaze/v2/build-script/records/c-probe/, missing {}",
+                "c-probe store must write directly under {}/records/c-probe/, missing {}",
+                blaze_paths::home::BUILD_SCRIPT,
                 expected_path.display()
             );
             let err = resolve(&*missing_probes.answerer, &cache, &missing_probes.clang_sha256, &sp_a, dig, &mut bytes, alloc)
@@ -2306,11 +2308,16 @@ mod tests {
             OwnString::from_str_in("$IN0.c", alloc),
             OwnString::from_str_in("/tmp/task-1/in0.c", alloc),
         )];
+        let shelf_dir = format!("/home/user/{}/abc", crate::native_setting::SHELF_DIR);
+        let clang_bin = format!("{shelf_dir}/bin/clang-23");
+        let raw_reply = format!(
+            "clang: {clang_bin}\nclang-23: user-produced-stdout\nInstalledDir: {shelf_dir}/bin\nreal=/tmp/task-1/in0.c dir=/tmp/task-1 lit=$OUT_DIR lit2=$IN0.c\n"
+        );
         let norm = super::normalize_reply(
-            "clang: /home/user/.blaze/v2/toolchain/clang/abc/bin/clang-23\nclang-23: user-produced-stdout\nInstalledDir: /home/user/.blaze/v2/toolchain/clang/abc/bin\nreal=/tmp/task-1/in0.c dir=/tmp/task-1 lit=$OUT_DIR lit2=$IN0.c\n",
+            &raw_reply,
             "cc",
-            "/home/user/.blaze/v2/toolchain/clang/abc/bin/clang-23",
-            "/home/user/.blaze/v2/toolchain/clang/abc",
+            &clang_bin,
+            &shelf_dir,
             "/tmp/task-1",
             None,
             placeholders.as_slice(),
@@ -4301,7 +4308,7 @@ mod tests {
     /// `HermeticClangProbe.io`):
     /// 1. Native `open_command_c_probes` creates `elf_record_dir` on an independent driver world
     ///    (`!hermetic.io.shares_world(...)`) writing directly under
-    ///    `.blaze/v2/build-script/records/elf-inodes-v1/`.
+    ///    `.blaze/build-script/records/elf-inodes-v1/`.
     /// 2. Deterministic simulation contention proof (zero real threads, zero wall-clock sleeps)
     ///    with a planted pre-fix control (`ElfIoPlant::SharedWithProbeIo`): while `probe_io` has
     ///    reads held (`Sim::hold_reads`), `DirInodeRecordIo` on the isolated `elf_record_dir`
@@ -4310,7 +4317,7 @@ mod tests {
     ///    deadline with typed `Fault::HostStopped { call: "read elf inode record", why:
     ///    Stopped::Deadline { .. } }` (never collapsing to opaque `Fault::Host { code: 110 }`).
     ///    Pre-cancelled callers also surface typed `Fault::HostStopped { why: Stopped::Cancelled }`.
-    /// 3. If `.blaze/v2/build-script/records/elf-inodes-v1` is a regular file,
+    /// 3. If `.blaze/build-script/records/elf-inodes-v1` is a regular file,
     ///    `open_command_c_probes` refuses loudly with `CProbeSetting::Unavailable` rather than
     ///    silently downgrading.
     #[cfg(target_os = "linux")]
@@ -4386,7 +4393,7 @@ mod tests {
             .publish_atomic(sample_key, payload)
             .expect("publish via isolated elf_record_dir");
         let on_disk = base
-            .join(".blaze/v2")
+            .join(blaze_paths::home::ROOT)
             .join(ELF_INODE_RECORD_SUBDIR)
             .join(sample_key);
         assert!(on_disk.is_file(), "expected record at {}", on_disk.display());
@@ -4554,7 +4561,7 @@ mod tests {
             super::PROBE_SEQ.fetch_add(1, super::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&bad_home);
-        let bad_elf_path = bad_home.join(".blaze/v2").join(ELF_INODE_RECORD_SUBDIR);
+        let bad_elf_path = bad_home.join(blaze_paths::home::ROOT).join(ELF_INODE_RECORD_SUBDIR);
         std::fs::create_dir_all(bad_elf_path.parent().expect("parent")).expect("create parent");
         std::fs::write(&bad_elf_path, b"not-a-dir").expect("write blocking file");
         let refused = open_command_c_probes(

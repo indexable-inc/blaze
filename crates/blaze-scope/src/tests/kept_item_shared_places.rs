@@ -9,12 +9,10 @@
 //! `'` and name at the lifetime's), and expansion_origins.rs `kept` pushed one row per token.
 //! Now one row a place (blaze-expand `OriginColumn::input_identity`).
 
-use std::vec::Vec;
-
 use blaze_expand::origin_column::{InputShape, Mapped, TextOrigin, input_places, map_range};
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::{CallRole, Edition};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -94,15 +92,19 @@ fn a_kept_item_with_a_doc_comment_and_a_lifetime_keeps_a_column_that_reads() {
     assert!(made.text.starts_with("/// The kind"), "the kept text starts at the doc comment: {:?}", made.text);
     // One row a distinct place, the first token's, in order.
     let places = input_places(made.text, InputShape::Whole, Edition::E2021, alloc).expect("the kept text lexes");
-    let mut want: Vec<(u32, u32, TextOrigin)> = Vec::new();
+    let mut want: AVec<'_, (u32, u32, TextOrigin)> = Vec::new_in(alloc);
     for (i, &(start, end)) in places.iter().enumerate() {
         if want.last().is_none_or(|w| (w.0, w.1) != (start, end)) {
             want.push((start, end, TextOrigin::Input(i as u32)));
         }
     }
     assert!(want.len() < places.len(), "the text has tokens sharing a place: {} places", places.len());
-    let rows: Vec<(u32, u32, TextOrigin)> = (0..view.column.len()).map(|i| view.column.row(i)).map(|r| (r.start, r.end, r.origin)).collect();
-    assert_eq!(rows, want, "one row a place, its first token's");
+    let mut rows: AVec<'_, (u32, u32, TextOrigin)> = Vec::with_capacity_in(view.column.len(), alloc);
+    for i in 0..view.column.len() {
+        let r = view.column.row(i);
+        rows.push((r.start, r.end, r.origin));
+    }
+    assert_eq!(rows.as_slice(), want.as_slice(), "one row a place, its first token's");
     assert!((0..view.column.len()).all(|i| view.column.mark(i).is_none()), "a kept text's tokens keep no mark");
     // A range maps to the user's own bytes: the doc comment, and `'a` of the field.
     let input_at = names.outline(0, 0).expect("the root file's outline").item(view.item).range.start + view.input_start;

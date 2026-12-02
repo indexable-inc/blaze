@@ -31,13 +31,16 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled, for_each_operand_use, for_each_use},
+    dce::{
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
+        for_each_operand_use, for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit,
+        push_icmp_emit, push_jump_emit,
+    },
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     func::BlockKind,
-    op::{Field, Layout},
     verify,
 };
 
@@ -96,24 +99,9 @@ pub struct ModuloSchedStats {
 /// Why [`swing_modulo_schedule`] left a whole function as it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotPipelined {
-    /// An instruction uses a value laid out after it. LIR asks only that a definition dominate
-    /// its uses, so a block may be laid out before the block that dominates it; the rewrite
-    /// copies blocks in layout order through one value map, and such a use would be copied
-    /// before its definition has a new number (an unset operand the verifier refuses, which
-    /// fails the build).
+    /// An instruction uses a value laid out after it. (Retained for API compatibility; the
+    /// rewrite now resolves non-RPO operands via `ValFixup` and no longer declines these.)
     UseBeforeDefInLayout,
-}
-
-/// The first reason the rewrite cannot copy `view`, if there is one.
-fn not_pipelined(view: &View<'_>) -> Option<NotPipelined> {
-    let mut later = false;
-    for inst in 0..view.len() {
-        for_each_use(view, inst, |v| later |= to_idx(v) >= inst);
-        if later {
-            return Some(NotPipelined::UseBeforeDefInLayout);
-        }
-    }
-    None
 }
 
 /// Output of [`swing_modulo_schedule`].
@@ -204,27 +192,6 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
     let mut out = Vec::with_capacity_in(src.len(), alloc);
     out.extend_from_slice(src);
     out
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-const fn int_cond_word(c: IntCond) -> u32 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
 }
 
 #[inline]
@@ -1320,7 +1287,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -1330,7 +1297,11 @@ fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, dat
 }
 
 fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    if ty.bits(64) <= 32 {
+    let bits = ty.bits(64);
+    if bits < 32 {
+        let masked = trunc_u32(val & ((1u64 << bits) - 1));
+        push_inst(func, Op::Iconst, Flags::NONE, ty, masked)
+    } else if bits == 32 {
         push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
     } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
         push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
@@ -1347,163 +1318,6 @@ fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32, b: u32) ->
     func.extra.push(a);
     func.extra.push(b);
     push_inst(func, op, Flags::NONE, ty, idx)
-}
-
-fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, a: u32, b: u32) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cond));
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, idx)
-}
-
-fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(target);
-    func.extra.push(to_u32(args.len()));
-    for &a in args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, idx);
-}
-
-fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u32], e_blk: u32, e_args: &[u32]) {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(cond);
-    func.extra.push(t_blk);
-    func.extra.push(to_u32(t_args.len()));
-    for &a in t_args {
-        func.extra.push(a);
-    }
-    func.extra.push(e_blk);
-    func.extra.push(to_u32(e_args.len()));
-    for &a in e_args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx);
-}
-
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at(val_map, to_idx(at(view.data, inst))),
-        Layout::Data(Field::Block) => at(blk_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at(val_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at(blk_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(blk_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = to_idx(at(view.extra, p));
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(at(blk_map, b));
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = to_idx(at(view.extra, p));
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(at(blk_map, b));
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 fn pipeline_one_loop<A: Allocator + Copy>(
@@ -1571,6 +1385,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = filled(len, NONE, &alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -1584,65 +1399,65 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(at(view.block_kinds, b));
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             match plan.pre_edge {
                 PreheaderEdge::Jump => {
-                    push_jump(&mut func, entry_target_blk, &[]);
+                    push_jump_emit(&mut func, entry_target_blk, &[], &mut fixups);
                 }
                 PreheaderEdge::BrThen => {
                     let pat = to_idx(at(view.data, term));
-                    let cond_new = at(&val_map, to_idx(at(view.extra, pat)));
+                    let cond_emit = EmitVal::resolve(&val_map, at(view.extra, pat));
                     let t_argc = to_idx(at(view.extra, pat + 2));
                     let e_at = pat + 3 + t_argc;
                     let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
                     let e_argc = to_idx(at(view.extra, e_at + 1));
                     let mut e_args = Vec::with_capacity_in(e_argc, alloc);
                     for k in 0..e_argc {
-                        e_args.push(at(&val_map, to_idx(at(view.extra, e_at + 2 + k))));
+                        e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k)));
                     }
-                    push_br(&mut func, cond_new, entry_target_blk, &[], e_blk, &e_args);
+                    push_br_emit(&mut func, cond_emit, entry_target_blk, &[], e_blk, &e_args, &mut fixups);
                 }
                 PreheaderEdge::BrElse => {
                     let pat = to_idx(at(view.data, term));
-                    let cond_new = at(&val_map, to_idx(at(view.extra, pat)));
+                    let cond_emit = EmitVal::resolve(&val_map, at(view.extra, pat));
                     let t_blk = at(&blk_map, to_idx(at(view.extra, pat + 1)));
                     let t_argc = to_idx(at(view.extra, pat + 2));
                     let mut t_args = Vec::with_capacity_in(t_argc, alloc);
                     for k in 0..t_argc {
-                        t_args.push(at(&val_map, to_idx(at(view.extra, pat + 3 + k))));
+                        t_args.push(EmitVal::resolve(&val_map, at(view.extra, pat + 3 + k)));
                     }
-                    push_br(&mut func, cond_new, t_blk, &t_args, entry_target_blk, &[]);
+                    push_br_emit(&mut func, cond_emit, t_blk, &t_args, entry_target_blk, &[], &mut fixups);
                 }
             }
             continue;
         }
 
         if b_u32 == header_blk {
-            let iv_init_new = at(&val_map, to_idx(plan.iv_init));
-            let bound_new = at(&val_map, to_idx(plan.bound));
+            let iv_init_emit = EmitVal::resolve(&val_map, plan.iv_init);
+            let bound_emit = EmitVal::resolve(&val_map, plan.bound);
 
             // 1. Optional `guard` (`HeaderBody` only): skips loop completely when `n == 0`.
             if has_guard {
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-                let has_any = push_icmp(&mut func, plan.cmp_cond, iv_init_new, bound_new);
+                let has_any = push_icmp_emit(&mut func, plan.cmp_cond, iv_init_emit, bound_emit, &mut fixups);
                 let mut g_exit_args =
                     Vec::with_capacity_in(plan.exit_args.len() + plan.promoted_header_params.len(), alloc);
                 for &ea in &plan.exit_args {
                     let ei = to_idx(ea);
                     if ei >= h_params.start && ei < h_params.end {
                         let pos = ei - h_params.start;
-                        g_exit_args.push(at(&val_map, to_idx(at(&plan.pre_args, pos))));
+                        g_exit_args.push(EmitVal::resolve(&val_map, at(&plan.pre_args, pos)));
                     } else {
-                        g_exit_args.push(at(&val_map, ei));
+                        g_exit_args.push(EmitVal::resolve(&val_map, ea));
                     }
                 }
                 for &pos in &plan.promoted_header_params {
-                    g_exit_args.push(at(&val_map, to_idx(at(&plan.pre_args, pos))));
+                    g_exit_args.push(EmitVal::resolve(&val_map, at(&plan.pre_args, pos)));
                 }
-                push_br(&mut func, has_any, prologue_blk, &[], exit_blk_new, &g_exit_args);
+                push_br_emit(&mut func, EmitVal::New(has_any), prologue_blk, &[], exit_blk_new, &g_exit_args, &mut fixups);
             }
 
             // 2. `prologue`: executes Stage 0 for iteration `0` (`val_0 = load(ptr_0)`),
@@ -1650,36 +1465,40 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
             let mut pro_map = copy_u32_vec(&val_map, alloc);
+            let mut pro_aliases: Vec<(u32, u32), A> = Vec::new_in(alloc);
+            let mut pro_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
             for pos in 0..plan.pre_args.len() {
-                set_at(
-                    &mut pro_map,
-                    h_params.start + pos,
-                    at(&val_map, to_idx(at(&plan.pre_args, pos))),
-                );
+                let pa = at(&plan.pre_args, pos);
+                let mapped_pa = at(&val_map, to_idx(pa));
+                set_at(&mut pro_map, h_params.start + pos, mapped_pa);
+                if mapped_pa == NONE {
+                    pro_aliases.push((to_u32(h_params.start + pos), pa));
+                }
             }
             for &s0 in &plan.stage0_insts {
                 let si = to_idx(s0);
-                let mapped = copy_remapped(&view, si, &pro_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, si, &pro_map, Some(&blk_map), &mut func, &mut pro_fixups);
                 set_at(&mut pro_map, si, mapped);
             }
+            forward_fixups_with_aliases(&mut pro_fixups, &pro_aliases, &mut fixups);
             let has_two = match (plan.shape, plan.cmp_cond) {
                 (LoopShape::HeaderBody { .. }, IntCond::Ule) => {
-                    push_icmp(&mut func, IntCond::Ult, iv_init_new, bound_new)
+                    push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut fixups)
                 }
                 _ => {
                     let k1 = push_iconst(&mut func, plan.iv_ty, 1);
-                    let iv_1 = push_bin(&mut func, Op::Add, plan.iv_ty, iv_init_new, k1);
-                    push_icmp(&mut func, plan.cmp_cond, iv_1, bound_new)
+                    let iv_1 = push_bin_emit(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv_init_emit, EmitVal::New(k1), &mut fixups);
+                    push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(iv_1), bound_emit, &mut fixups)
                 }
             };
             let mut pro_out = Vec::with_capacity_in(plan.pre_args.len() + plan.stage0_loads.len(), alloc);
             for &pa in &plan.pre_args {
-                pro_out.push(at(&val_map, to_idx(pa)));
+                pro_out.push(EmitVal::resolve(&val_map, pa));
             }
             for &ld in &plan.stage0_loads {
-                pro_out.push(at(&pro_map, to_idx(ld)));
+                pro_out.push(EmitVal::New(at(&pro_map, to_idx(ld))));
             }
-            push_br(&mut func, has_two, kernel_blk, &pro_out, epilogue_blk, &pro_out);
+            push_br_emit(&mut func, EmitVal::New(has_two), kernel_blk, &pro_out, epilogue_blk, &pro_out, &mut fixups);
 
             // 3. `kernel`: steady-state software-pipelined loop body.
             //    TOP OF BLOCK: Stage 0 for iteration `i + 1` (`val_next = load(ptr_{i+1})`).
@@ -1706,7 +1525,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
             for &s0 in &plan.stage0_insts {
                 let si = to_idx(s0);
-                let mapped = copy_remapped(&view, si, &s0_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, si, &s0_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut s0_map, si, mapped);
             }
 
@@ -1721,31 +1540,31 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut s1_map, to_idx(plan.iv_next_inst), i_next);
             for &s1 in &plan.stage1_insts {
                 let si = to_idx(s1);
-                let mapped = copy_remapped(&view, si, &s1_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, si, &s1_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut s1_map, si, mapped);
             }
 
             let keep_kernel = match (plan.shape, plan.cmp_cond) {
                 (LoopShape::HeaderBody { .. }, IntCond::Ule) => {
-                    push_icmp(&mut func, IntCond::Ult, i_next, bound_new)
+                    push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(i_next), bound_emit, &mut fixups)
                 }
                 _ => {
                     let i_next2 = push_bin(&mut func, Op::Add, plan.iv_ty, i_next, k1);
-                    push_icmp(&mut func, plan.cmp_cond, i_next2, bound_new)
+                    push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(i_next2), bound_emit, &mut fixups)
                 }
             };
             let mut k_out = Vec::with_capacity_in(plan.pre_args.len() + plan.stage0_loads.len(), alloc);
             for pos in 0..plan.pre_args.len() {
                 if pos == plan.iv_pos {
-                    k_out.push(i_next);
+                    k_out.push(EmitVal::New(i_next));
                 } else {
-                    k_out.push(at(&s1_map, to_idx(at(&plan.back_args, pos))));
+                    k_out.push(EmitVal::resolve(&s1_map, at(&plan.back_args, pos)));
                 }
             }
             for &ld in &plan.stage0_loads {
-                k_out.push(at(&s0_map, to_idx(ld)));
+                k_out.push(EmitVal::New(at(&s0_map, to_idx(ld))));
             }
-            push_br(&mut func, keep_kernel, kernel_blk, &k_out, epilogue_blk, &k_out);
+            push_br_emit(&mut func, EmitVal::New(keep_kernel), kernel_blk, &k_out, epilogue_blk, &k_out, &mut fixups);
 
             // 4. `epilogue`: finishes Stage 1 for the final iteration `n - 1` using the last
             //    already-loaded value(s) — zero extra loads!
@@ -1774,7 +1593,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut e_map, to_idx(plan.iv_next_inst), i_after);
             for &s1 in &plan.stage1_insts {
                 let si = to_idx(s1);
-                let mapped = copy_remapped(&view, si, &e_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, si, &e_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut e_map, si, mapped);
             }
 
@@ -1787,27 +1606,27 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                         if ei >= h_params.start && ei < h_params.end {
                             let pos = ei - h_params.start;
                             let fin = if pos == plan.iv_pos {
-                                i_after
+                                EmitVal::New(i_after)
                             } else {
-                                at(&e_map, to_idx(at(&plan.back_args, pos)))
+                                EmitVal::resolve(&e_map, at(&plan.back_args, pos))
                             };
                             epi_exit_args.push(fin);
                         } else {
-                            epi_exit_args.push(at(&val_map, ei));
+                            epi_exit_args.push(EmitVal::resolve(&val_map, ea));
                         }
                     }
                     for &pos in &plan.promoted_header_params {
                         let fin = if pos == plan.iv_pos {
-                            i_after
+                            EmitVal::New(i_after)
                         } else {
-                            at(&e_map, to_idx(at(&plan.back_args, pos)))
+                            EmitVal::resolve(&e_map, at(&plan.back_args, pos))
                         };
                         epi_exit_args.push(fin);
                     }
                 }
                 LoopShape::SingleBlock { .. } => {
                     for &ea in &plan.exit_args {
-                        epi_exit_args.push(at(&e_map, to_idx(ea)));
+                        epi_exit_args.push(EmitVal::resolve(&e_map, ea));
                     }
                     // For SingleBlock where `exit` had `header` as sole predecessor, `epilogue`
                     // now dominates `exit`, so expose epilogue's values in `val_map`.
@@ -1824,7 +1643,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     }
                 }
             }
-            push_jump(&mut func, exit_blk_new, &epi_exit_args);
+            push_jump_emit(&mut func, exit_blk_new, &epi_exit_args, &mut fixups);
             continue;
         }
 
@@ -1835,7 +1654,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
         if b_u32 == exit_blk && !plan.promoted_header_params.is_empty() {
             let params_end = view.params(Block(b_u32)).end;
             for inst in range.start..params_end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             for &pos in &plan.promoted_header_params {
@@ -1844,17 +1663,18 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut val_map, h_params.start + pos, new_p);
             }
             for inst in params_end..range.end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }
     }
 
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in swing_modulo_schedule")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let stats = ModuloSchedStats {
         loops_pipelined: 1,
@@ -1877,13 +1697,6 @@ pub fn swing_modulo_schedule<A: Allocator + Copy>(
     let mut cur = view.to_func_in(alloc);
     let mut stats = ModuloSchedStats::default();
     for _ in 0..MAX_PIPELINED_LOOPS {
-        match not_pipelined(&cur.view()) {
-            Some(NotPipelined::UseBeforeDefInLayout) => {
-                stats.declined_use_before_def = 1;
-                break;
-            }
-            None => {}
-        }
         let Some((next, one)) = pipeline_one_loop(cur.view(), opts, alloc)? else {
             break;
         };

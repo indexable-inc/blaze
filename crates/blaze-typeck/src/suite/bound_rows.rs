@@ -999,8 +999,7 @@ fn unsize_to_dyn_records_trait_and_projection_selection() {
 
 /// 4: `impl_where_rows` scans the selected impl's own header (`self_ty` and `trait_args`) for
 /// `PNode::Alias` nodes — e.g. `impl<T: AsContextMut> From<&mut T> for StoreContextMut<<T as
-/// AsContext>::Data>` (wasmtime's `Caller<'_, Host>` -> `StoreContextMut<'_, Host>` in
-/// `blaze-proc-macro/{script,host,wasm64_runtime}.rs`) — selecting the nested `<Caller<Host> as
+/// AsContext>::Data>` — selecting the nested `<Caller<Host> as
 /// AsContext>::Data` impl row at the call. Negative control: when `T` is a caller type parameter
 /// `P: AsContextMut` with no concrete `AsContext` impl, no bogus `Impl` row is fabricated.
 #[test]

@@ -23,7 +23,7 @@
 
 use blaze_build_script::outputs::OutputsRef;
 use blaze_hash::FixedState;
-use blaze_ids::producer::{ProducerId, Whole};
+use blaze_ids::producer::{Native, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 pub use blaze_native::Platform;
 use blaze_own::{AVec, Alloc, Bump};
@@ -209,7 +209,7 @@ pub fn program_key<'a>(
     crates: &'a [ProgramCrate<'a>],
     installs: &'a [Linked<'a>],
     platform: Platform,
-    producer: &'a ProducerId<Whole>,
+    producer: &'a ProducerId<Native>,
     alloc: Alloc<'a>,
 ) -> Result<ContentId, NativeError<'a>> {
     let natives = as_natives(crates, alloc)?;
@@ -220,7 +220,7 @@ pub fn program_key<'a>(
 /// install name comes from (natives.rs `asked`): the caller reads each SDK stub
 /// (`Source::Stub`) through the file system it holds and hands the libraries back resolved as
 /// [`program_key`]'s and [`program_image`]'s `installs`.
-pub fn program_libraries<'a>(crates: &'a [ProgramCrate<'a>], platform: Platform, producer: &'a ProducerId<Whole>, alloc: Alloc<'a>) -> Result<AVec<'a, Asked<'a>>, NativeError<'a>> {
+pub fn program_libraries<'a>(crates: &'a [ProgramCrate<'a>], platform: Platform, producer: &'a ProducerId<Native>, alloc: Alloc<'a>) -> Result<AVec<'a, Asked<'a>>, NativeError<'a>> {
     let natives = as_natives(crates, alloc)?;
     asked(&NativeInputs { platform, producer, crates: &natives, installs: &[] }, alloc)
 }
@@ -231,7 +231,7 @@ pub fn program_image<'a>(
     crates: &'a [ProgramCrate<'a>],
     installs: &'a [Linked<'a>],
     platform: Platform,
-    producer: &'a ProducerId<Whole>,
+    producer: &'a ProducerId<Native>,
     seed: FixedState,
     out: &mut AVec<'_, u8>,
     bump: Bump<'a>,
@@ -246,7 +246,7 @@ pub fn program_layout<'a>(
     crates: &'a [ProgramCrate<'a>],
     installs: &'a [Linked<'a>],
     platform: Platform,
-    producer: &'a ProducerId<Whole>,
+    producer: &'a ProducerId<Native>,
     seed: FixedState,
     bump: Bump<'a>,
 ) -> Result<blaze_native::image::Image<'a>, NativeError<'a>> {

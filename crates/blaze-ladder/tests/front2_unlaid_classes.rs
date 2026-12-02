@@ -9,7 +9,7 @@
 //! Rust's rules each fixture states: the Reference, "Paths" ("Paths in types": `T::Name` is
 //! `<T as Trait>::Name` for the one bound naming the trait), "Associated items", "Lifetime
 //! elision", "Implementations". Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_region_rules.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_region_rules.rs does.
 
 #![feature(allocator_api)]
 
@@ -54,7 +54,7 @@ enum Got {
 
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

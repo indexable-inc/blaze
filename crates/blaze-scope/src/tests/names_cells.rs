@@ -792,3 +792,313 @@ fn wasm_import_module_flag_is_recorded_and_moves_item_cell() {
         "toggling #[link(wasm_import_module = ...)] must move the item's Item cell"
     );
 }
+
+/// Rearch Lane R3: moving `pub mod pointer;` -> `pub use k_data::pointer;` in a root dependency
+/// crate (`bstd`) keeps the exact same public API (`bstd::pointer::Ptr`) and removes `pointer.rs`:
+/// - Explicit readers (`use bstd::mem::Alloc;` / `bstd::mem::Alloc`) depend ONLY on `bstd`'s
+///   per-symbol `NameCell::Binding { bstd_root, "mem" }` and `Binding { bstd_mem, "Alloc" }`,
+///   NEVER on `NameCell::Module { bstd_root }` or `NameCell::Files { bstd }`, so ZERO of their
+///   cells move!
+/// - `CrateScope::dep_export_reads()` and `dep_module_reads()` record explicit imports as
+///   per-symbol `DepExportRead::Symbol` / non-structural `ModBloom` reads rather than structural
+///   module/glob reads.
+/// - Rule 21 soundness: referencing `bstd::pointer::Ptr`, shadowing a name in a glob-imported
+///   module (`use bstd::*;`), or adding a glob edge / trait to `bstd` DOES invalidate the reader;
+///   planted-bug control verifies dropping `NameCell::Module` from glob walks misses glob additions.
+#[test]
+fn moving_pub_mod_to_pub_use_in_dep_cuts_off_unrelated_explicit_readers_and_invalidates_referenced_and_glob_readers() {
+    const K_DATA: &str = "#![no_core]
+pub mod pointer {
+    pub struct Ptr;
+}
+pub struct FromExtraGlob;
+";
+    const BSTD_BEFORE: &str = "#![no_core]
+pub mod mem {
+    pub struct Alloc;
+}
+pub mod pointer;
+";
+    const BSTD_POINTER_RS: &str = "pub struct Ptr;\n";
+    const BSTD_AFTER: &str = "#![no_core]
+pub mod mem {
+    pub struct Alloc;
+}
+pub use k_data::pointer;
+";
+    const BSTD_WITH_GLOB: &str = "#![no_core]
+pub mod mem {
+    pub struct Alloc;
+}
+pub use k_data::pointer;
+pub use k_data::*;
+";
+    const BSTD_WITH_SHADOW: &str = "#![no_core]
+pub mod mem {
+    pub struct Alloc;
+}
+pub use k_data::pointer;
+pub struct Shadowed;
+";
+    const BSTD_WITH_TRAIT: &str = "#![no_core]
+pub mod mem {
+    pub struct Alloc;
+}
+pub use k_data::pointer;
+pub trait AddedTrait {}
+";
+    const EXPLICIT_CONSUMER: &str = "#![no_core]
+pub use bstd::mem::Alloc;
+";
+    const GLOB_CONSUMER: &str = "#![no_core]
+pub mod g {
+    pub use bstd::*;
+}
+";
+
+    static BEFORE_TEXTS: Texts = Texts(&[
+        &[("/k_data/lib.rs", K_DATA)],
+        &[("/bstd/lib.rs", BSTD_BEFORE), ("/bstd/pointer.rs", BSTD_POINTER_RS)],
+        &[("/explicit/lib.rs", EXPLICIT_CONSUMER)],
+        &[("/glob/lib.rs", GLOB_CONSUMER)],
+    ]);
+    static AFTER_TEXTS: Texts = Texts(&[
+        &[("/k_data/lib.rs", K_DATA)],
+        &[("/bstd/lib.rs", BSTD_AFTER)],
+        &[("/explicit/lib.rs", EXPLICIT_CONSUMER)],
+        &[("/glob/lib.rs", GLOB_CONSUMER)],
+    ]);
+    static WITH_GLOB_TEXTS: Texts = Texts(&[
+        &[("/k_data/lib.rs", K_DATA)],
+        &[("/bstd/lib.rs", BSTD_WITH_GLOB)],
+        &[("/explicit/lib.rs", EXPLICIT_CONSUMER)],
+        &[("/glob/lib.rs", GLOB_CONSUMER)],
+    ]);
+    static WITH_SHADOW_TEXTS: Texts = Texts(&[
+        &[("/k_data/lib.rs", K_DATA)],
+        &[("/bstd/lib.rs", BSTD_WITH_SHADOW)],
+        &[("/explicit/lib.rs", EXPLICIT_CONSUMER)],
+        &[("/glob/lib.rs", GLOB_CONSUMER)],
+    ]);
+    static WITH_TRAIT_TEXTS: Texts = Texts(&[
+        &[("/k_data/lib.rs", K_DATA)],
+        &[("/bstd/lib.rs", BSTD_WITH_TRAIT)],
+        &[("/explicit/lib.rs", EXPLICIT_CONSUMER)],
+        &[("/glob/lib.rs", GLOB_CONSUMER)],
+    ]);
+
+    struct World4 {
+        bytes: Vec<&'static [u8]>,
+        keys: Vec<CrateItemKey>,
+        tables: Vec<Vec<u8>>,
+        explicit_dep_modules: Vec<crate::asked::DepModuleRead>,
+        explicit_dep_exports: Vec<crate::asked::DepExportRead>,
+    }
+
+    impl World4 {
+        fn solve(texts: &'static Texts) -> Self {
+            let bump = super::SyncFrame::leaked();
+            let g = bump.alloc();
+            let inputs = [
+                input("k_data", "/k_data/lib.rs", &[]),
+                input("bstd", "/bstd/lib.rs", &[("k_data", 0)]),
+                input("explicit", "/explicit/lib.rs", &[("bstd", 1)]),
+                input("glob", "/glob/lib.rs", &[("bstd", 1)]),
+            ];
+            let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Serial, &Ready::serial(WAIT), bump)
+                .unwrap_or_else(|e| panic!("solve: {e:?}"));
+            let mut bytes = Vec::new();
+            let mut keys = Vec::new();
+            let mut tables = Vec::new();
+            for (i, s) in solved.iter().enumerate() {
+                assert!(s.names.notes.is_empty(), "crate {i}: notes {:?}", s.names.notes);
+                let rec_bytes = aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
+                let record = NamesRecord::open(Verified::check(rec_bytes).unwrap_or_else(|e| panic!("check: {e:?}")));
+                tables.push(table(&record, None, &[], g).unwrap_or_else(|e| panic!("table: {e:?}")).to_vec());
+                keys.push(s.names.key);
+                bytes.push(rec_bytes);
+            }
+            let explicit_dep_modules = solved[2].dep_module_reads(g).to_vec();
+            let explicit_dep_exports = solved[2].dep_export_reads(g).to_vec();
+            World4 { bytes, keys, tables, explicit_dep_modules, explicit_dep_exports }
+        }
+
+        fn record(&self, idx: usize) -> NamesRecord<'static> {
+            NamesRecord::open(Verified::check(self.bytes[idx]).unwrap_or_else(|e| panic!("record {idx}: {e:?}")))
+        }
+
+        fn seen(&self, cell: NameCell) -> Option<ContentId> {
+            let idx = self.keys.iter().position(|k| k.prefix() == cell.crate_prefix())?;
+            seen_in(&self.tables[idx], cell.key()).unwrap_or_else(|e| panic!("seen_in: {e:?}"))
+        }
+    }
+
+    let before = World4::solve(&BEFORE_TEXTS);
+    let after = World4::solve(&AFTER_TEXTS);
+    let with_glob = World4::solve(&WITH_GLOB_TEXTS);
+    let with_shadow = World4::solve(&WITH_SHADOW_TEXTS);
+    let with_trait = World4::solve(&WITH_TRAIT_TEXTS);
+
+    let g = blaze_own::testing::heap().alloc();
+    let bstd_root = before.record(1).root_module();
+    let bstd_prefix = before.keys[1].prefix();
+    let explicit_root = before.record(2).root_module();
+    let glob_mod = {
+        let glob_root = before.record(3).root_module();
+        path(&before.record(3), glob_root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["g"] }, g)
+            .expect("glob mod `g`")
+            .whole(1)
+            .expect("whole `g`")
+            .key
+    };
+    let bstd_mem = path(&before.record(1), bstd_root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["mem"] }, g)
+        .expect("bstd::mem")
+        .whole(1)
+        .expect("whole mem")
+        .key;
+
+    // 1. Explicit `bstd::mem::Alloc` walk logs ONLY per-symbol `Binding` cells on `bstd`
+    //    (NEVER `NameCell::Module { bstd_root }`) and ZERO logged cells move across
+    //    `pub mod pointer;` -> `pub use k_data::pointer;`.
+    let world_before = RecordNames::new(&before.keys, Loaded(before.bytes.clone()), g);
+    let log_mem = Log::new(g);
+    let logged_before = Logged { world: &world_before, log: &log_mem };
+    let mem_res = path(
+        &logged_before,
+        explicit_root,
+        Namespace::Types,
+        Written { kind: PathKind::Plain, segments: &["bstd", "mem", "Alloc"] },
+        g,
+    );
+    assert!(mem_res.is_ok(), "bstd::mem::Alloc must resolve: {mem_res:?}");
+    let mem_cells = log_mem.cells(g);
+    assert!(
+        mem_cells.iter().any(|(_, c)| *c == NameCell::Binding { module: bstd_root, name: cell_key(Namespace::Types, "mem") }),
+        "explicit walk must log per-symbol Binding(bstd_root, mem)"
+    );
+    assert!(
+        mem_cells.iter().any(|(_, c)| *c == NameCell::Binding { module: bstd_mem, name: cell_key(Namespace::Types, "Alloc") }),
+        "explicit walk must log per-symbol Binding(bstd_mem, Alloc)"
+    );
+    assert!(
+        !mem_cells.iter().any(|(_, c)| *c == NameCell::Module { module: bstd_root }),
+        "explicit hit in bstd_root must NOT log coarse NameCell::Module(bstd_root)"
+    );
+    assert!(
+        !mem_cells.iter().any(|(_, c)| *c == NameCell::Module { module: bstd_mem }),
+        "explicit hit in bstd_mem must NOT log coarse NameCell::Module(bstd_mem)"
+    );
+    for (_, cell) in mem_cells.iter() {
+        assert_eq!(
+            before.seen(*cell),
+            after.seen(*cell),
+            "unrelated `pub mod pointer;` -> `pub use k_data::pointer;` must move NO cell read by `bstd::mem::Alloc` (moved: {cell:?})"
+        );
+    }
+
+    // 2. `CrateScope::dep_export_reads()` and `dep_module_reads()` for explicit `use bstd::mem::Alloc;`
+    //    emit per-symbol reads on `bstd_root` (NOT structural `Module` reads!).
+    assert!(
+        before.explicit_dep_exports.contains(&crate::asked::DepExportRead::Symbol {
+            crate_prefix: bstd_prefix,
+            module: bstd_root,
+            name: cell_key(Namespace::Types, "mem"),
+        }),
+        "explicit consumer must record per-symbol DepExportRead::Symbol(bstd_root, mem)"
+    );
+    assert!(
+        !before.explicit_dep_exports.contains(&crate::asked::DepExportRead::Module {
+            crate_prefix: bstd_prefix,
+            module: bstd_root,
+        }),
+        "explicit consumer must NOT record structural DepExportRead::Module(bstd_root)"
+    );
+    let bstd_root_mod_read = before
+        .explicit_dep_modules
+        .iter()
+        .find(|r| r.crate_prefix == bstd_prefix && r.module == Some(bstd_root))
+        .expect("DepModuleRead for bstd_root");
+    assert!(!bstd_root_mod_read.structural, "explicit import must not mark bstd_root structural");
+    assert_eq!(
+        bstd_root_mod_read.bloom,
+        crate::names_cells::name_bloom_bits(Namespace::Types, "mem"),
+        "explicit import Bloom must cover ONLY `mem`"
+    );
+
+    // 3. Rule 21 soundness: referencing `bstd::pointer::Ptr` DOES invalidate on the move.
+    let log_ptr = Log::new(g);
+    let logged_ptr = Logged { world: &world_before, log: &log_ptr };
+    let ptr_res = path(
+        &logged_ptr,
+        explicit_root,
+        Namespace::Types,
+        Written { kind: PathKind::Plain, segments: &["bstd", "pointer", "Ptr"] },
+        g,
+    );
+    assert!(ptr_res.is_ok(), "bstd::pointer::Ptr must resolve: {ptr_res:?}");
+    let ptr_cells = log_ptr.cells(g);
+    assert!(
+        ptr_cells.iter().any(|(_, c)| before.seen(*c) != after.seen(*c)),
+        "moving `pub mod pointer;` -> `pub use k_data::pointer;` MUST invalidate a reader of `bstd::pointer::Ptr`"
+    );
+
+    // 4. Rule 21 soundness (glob shadowing): looking up `Shadowed` in `glob_user` (`use bstd::*;`)
+    //    fails before and succeeds once `bstd` adds `pub struct Shadowed;` — at least one logged
+    //    cell (`Binding(bstd_root, Shadowed)`) MUST move.
+    let world_after = RecordNames::new(&after.keys, Loaded(after.bytes.clone()), g);
+    let world_shadow = RecordNames::new(&with_shadow.keys, Loaded(with_shadow.bytes.clone()), g);
+    let log_shadow = Log::new(g);
+    let logged_after = Logged { world: &world_after, log: &log_shadow };
+    let before_shadow = path(&logged_after, glob_mod, Namespace::Types, Written { kind: PathKind::Plain, segments: &["Shadowed"] }, g);
+    let after_shadow = path(&world_shadow, glob_mod, Namespace::Types, Written { kind: PathKind::Plain, segments: &["Shadowed"] }, g);
+    assert!(before_shadow.is_err() && after_shadow.is_ok(), "adding Shadowed to globbed bstd must change resolution");
+    let shadow_cells = log_shadow.cells(g);
+    assert!(
+        shadow_cells.iter().any(|(_, c)| after.seen(*c) != with_shadow.seen(*c)),
+        "adding a shadowing item to globbed bstd MUST move a logged cell"
+    );
+
+    // 5. Rule 21 soundness (glob edge addition) + planted-bug control (Rule 23):
+    //    looking up `FromExtraGlob` in `glob_user` misses before `pub use k_data::*;` and hits
+    //    after. `LoggedScope::globs()` MUST log `NameCell::Module { bstd_root }`, which moves;
+    //    dropping `NameCell::Module` (planted bug) misses the invalidation completely!
+    let world_glob = RecordNames::new(&with_glob.keys, Loaded(with_glob.bytes.clone()), g);
+    let log_glob = Log::new(g);
+    let logged_glob = Logged { world: &world_after, log: &log_glob };
+    let before_glob = path(&logged_glob, glob_mod, Namespace::Types, Written { kind: PathKind::Plain, segments: &["FromExtraGlob"] }, g);
+    let after_glob = path(&world_glob, glob_mod, Namespace::Types, Written { kind: PathKind::Plain, segments: &["FromExtraGlob"] }, g);
+    assert!(before_glob.is_err() && after_glob.is_ok(), "adding `pub use k_data::*;` to bstd must change resolution");
+    let glob_cells = log_glob.cells(g);
+    assert!(
+        glob_cells.iter().any(|(_, c)| *c == NameCell::Module { module: bstd_root }),
+        "miss falling through to globs MUST log NameCell::Module(bstd_root)"
+    );
+    assert!(
+        glob_cells.iter().any(|(_, c)| after.seen(*c) != with_glob.seen(*c)),
+        "adding a glob edge to bstd MUST move a logged cell"
+    );
+    let planted_misses_glob = !glob_cells
+        .iter()
+        .filter(|(_, c)| !matches!(c, NameCell::Module { .. }))
+        .any(|(_, c)| after.seen(*c) != with_glob.seen(*c));
+    assert!(
+        planted_misses_glob,
+        "PLANTED CONTROL: dropping NameCell::Module from LoggedScope::globs() must miss `pub use k_data::*;`"
+    );
+
+    // 6. Rule 21 soundness (trait addition in globbed module): `traits_in_scope(glob_mod)` calls
+    //    `each_trait` / `globs` on `bstd_root`, logging `NameCell::Module { bstd_root }`, which
+    //    moves when `pub trait AddedTrait {}` is added to `bstd`.
+    let log_traits = Log::new(g);
+    let logged_traits = Logged { world: &world_after, log: &log_traits };
+    let _ = crate::names::traits_in_scope::<&str, _>(&logged_traits, glob_mod, g).expect("traits_in_scope");
+    let trait_cells = log_traits.cells(g);
+    assert!(
+        trait_cells.iter().any(|(_, c)| *c == NameCell::Module { module: bstd_root }),
+        "traits_in_scope over `use bstd::*;` MUST log NameCell::Module(bstd_root)"
+    );
+    assert!(
+        trait_cells.iter().any(|(_, c)| after.seen(*c) != with_trait.seen(*c)),
+        "adding `pub trait AddedTrait` to globbed bstd MUST move a logged cell"
+    );
+}

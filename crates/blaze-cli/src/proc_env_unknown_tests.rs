@@ -126,7 +126,7 @@ fn a_macro_s_getenv_answers_each_name_as_env_does_and_refuses_an_unknown_one_by_
 /// Expected: `test proc_env_unknown_tests::a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest ... ok`.
 #[test]
 fn a_git_package_s_macro_finds_cargo_unset_and_reads_its_own_manifest() {
-    use blaze_wasi::{Open, ROOT_FD, System};
+    use blaze_proc_macro::vfs::{Open, ROOT_FD, System};
 
     const MANIFEST: &[u8] = b"[package]\nname = \"reth-rpc-api\"\nversion.workspace = true\n\n[dependencies]\njsonrpsee = { workspace = true, features = [\"server\", \"macros\"] }\n";
     let facts = EnvFacts {

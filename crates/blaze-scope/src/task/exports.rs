@@ -58,9 +58,9 @@ pub fn publish_expanded_exports<'a>(
             state: BindingState::Determined,
         };
         let at = scope.bindings.partition_point(|e| (e.ns, e.name) < (Namespace::Macros, name));
-        scope.bindings.insert(at, ScopeEntry { ns: Namespace::Macros, name, binding });
+        scope.bindings.insert_shift(at, ScopeEntry { ns: Namespace::Macros, name, binding });
         let at = crate_root.macro_exports.partition_point(|(n, _, _)| *n < name);
-        crate_root.macro_exports.insert(at, (name, def, shapes));
+        crate_root.macro_exports.insert_shift(at, (name, def, shapes));
     }
     twice
 }

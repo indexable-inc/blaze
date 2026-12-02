@@ -1,16 +1,17 @@
 //! kb: code-anchored, git-tracked knowledge base CLI for agents and contributors.
 //!
 //! Manages three canonical JSONL tables under `agents/kb/`:
-//! - `agents/kb/facts.jsonl` — operational, build, test, and codebase facts/gotchas with SHA-256
-//!   `path_hashes` staleness anchoring.
-//! - `agents/kb/dead_ends.jsonl` — tried-and-reverted experiments ("negative knowledge").
+//! - `agents/kb/facts.jsonl` — architectural invariants, non-obvious gotchas, and verified howtos
+//!   with SHA-256 `path_hashes` staleness anchoring (or `"scope": "host"` for machine-wide facts).
+//! - `agents/kb/dead_ends.jsonl` — tried-and-reverted experiments ("negative knowledge"), with
+//!   optional `path_hashes` that surface `[REVIEW: anchored file changed]` in `query`.
 //! - `agents/kb/baselines.jsonl` — measured hardware-floor and Amdahl decompositions.
 //!
 //!     blaze run -q -p scripts --bin kb -- '{"command":"query","paths":["crates/blaze-cli"],"crates":["blaze-cli"]}'
 //!     blaze run -q -p scripts --bin kb -- '{"command":"add","table":"facts","entry":{...}}'
-//!     blaze run -q -p scripts --bin kb -- '{"command":"refresh","id":"...","commit":"...","date":"YYYY-MM-DD"}'
-//!     blaze run -q -p scripts --bin kb -- '{"command":"check","fail_on_stale":false}'
-//!     blaze run -q -p scripts --bin kb -- '{"command":"migrate_annoyances"}'
+//!     blaze run -q -p scripts --bin kb -- '{"command":"refresh","id":"..."}'
+//!     blaze run -q -p scripts --bin kb -- '{"command":"check","max_stale":0}'
+//!     blaze run -q -p scripts --bin kb -- '{"command":"prune","dry_run":true}'
 //!     blaze run -q -p scripts --bin kb -- selftest
 
 #![forbid(unsafe_code)]
@@ -21,7 +22,7 @@ const DOC: &str = r#"scripts/src/bin/kb.rs: code-anchored knowledge base CLI ove
     blaze run -q -p scripts --bin kb -- '{"command":"add", ...}'
     blaze run -q -p scripts --bin kb -- '{"command":"refresh", ...}'
     blaze run -q -p scripts --bin kb -- '{"command":"check", ...}'
-    blaze run -q -p scripts --bin kb -- '{"command":"migrate_annoyances", ...}'
+    blaze run -q -p scripts --bin kb -- '{"command":"prune", ...}'
     blaze run -q -p scripts --bin kb -- selftest
 
 Commands (one JSON object, unknown fields refused, Rule 42):
@@ -31,30 +32,40 @@ Commands (one JSON object, unknown fields refused, Rule 42):
     paths          list of relative paths to match (exact +100, prefix/parent +60)
     crates         list of crate names to match (+50)
     symbols        list of symbol names to match (+40)
-    text           optional case-insensitive keyword query (+20..+35)
+    text           optional identifier-aware BM25(k1=1.2, b=0.75) text query
     tables         subset of ["facts","dead_ends","baselines"] (default all three)
-    include_stale  include facts whose anchored path_hashes changed/missing (default true)
-    limit          max hits to return, 1..=1000 (default 15)
-    format         "text" or "json" (default "text")
+    include_stale  include stale facts (penalized x0.25) instead of omitting them (default false)
+    budget_tokens  approximate token budget across returned hits (default 800)
+    limit          max hits to return, 1..=1000 (default 8)
+    format         "tab", "text", or "json" (default "tab")
 
   add
     root           checkout root (default ".")
     table          "facts", "dead_ends", or "baselines"
-    entry          typed object matching the table schema (path_hashes auto-computed for facts)
+    entry          typed object matching the table schema (path_hashes auto-computed)
     overwrite      replace an existing entry with the same id (default false)
 
   refresh
     root           checkout root (default ".")
-    id             facts entry id to re-hash against current files on disk
-    commit         optional updated verified_commit
-    date           optional updated verified_date (YYYY-MM-DD)
+    id             single facts entry id to re-hash (mutually exclusive with ids)
+    ids            list of facts entry ids to re-hash (mutually exclusive with id)
+    commit         optional 7..=40 hex commit (default: git rev-parse --short=10 HEAD)
+    date           optional YYYY-MM-DD date (default: UTC today)
 
   check
-    root           checkout root (default ".")
-    fail_on_stale  exit non-zero if any anchored path_hash is stale (default false)
+    root             checkout root (default ".")
+    fail_on_stale    compat alias for max_stale: 0 (default false)
+    max_stale        optional max allowed stale fact entries (default null)
+    max_facts_bytes  optional max byte size of facts.jsonl (default 65536; null disables)
+    strict_crates    validate crates against live workspace Cargo.toml members + "workspace" (default true)
 
-  migrate_annoyances
+  prune
     root           checkout root (default ".")
+    drop_missing   drop facts with missing anchored files or unanchored non-host facts (default true)
+    drop_changed   drop facts whose anchored file hashes changed (default false)
+    drop_migrated  drop facts with non-hex / "migrated-annoyance" commit (default true)
+    clean_crates   strip crate names not in live workspace members + "workspace" (default true)
+    dry_run        report planned cleanup without modifying disk (default true)
 "#;
 
 use std::{
@@ -64,44 +75,39 @@ use std::{
 };
 
 use blaze_script::{
-    TempDir, exit, expect, fail,
+    TempDir, Value, exit, expect, fail, git,
     input::{self, Fields, Input, InputError},
+    json, os_error, py_round,
+    pypath::{glob, join, normpath, relpath},
+    toml::{self, Table as TomlTable, Value as TomlValue},
+    utc_now,
 };
-// `json` names both the module and the `json!` macro.
-use blaze_script::{Map, Value, json};
 
 const SCRIPT: &str = "scripts/src/bin/kb.rs";
 const KB_DIR: &str = "agents/kb";
-const LEGACY_ANNOYANCES_DIR: &str = "agents/annoyances";
+const WORKSPACE_CRATE_SENTINEL: &str = "workspace";
 
 const ALL_TABLES: [&str; 3] = ["facts", "dead_ends", "baselines"];
-const FACT_KINDS: [&str; 3] = ["fact", "gotcha", "howto"];
-const QUERY_FORMATS: [&str; 2] = ["text", "json"];
-const COMMANDS: [&str; 5] = ["query", "add", "refresh", "check", "migrate_annoyances"];
+const FACT_KINDS: [&str; 3] = ["invariant", "gotcha", "howto"];
+const FACT_SCOPES: [&str; 1] = ["host"];
+const QUERY_FORMATS: [&str; 3] = ["tab", "text", "json"];
+const COMMANDS: [&str; 5] = ["query", "add", "refresh", "check", "prune"];
 
-const DEFAULT_QUERY_LIMIT: i64 = 15;
+const DEFAULT_QUERY_LIMIT: i64 = 8;
 const MAX_QUERY_LIMIT: i64 = 1000;
+const DEFAULT_BUDGET_TOKENS: i64 = 800;
+const MAX_BUDGET_TOKENS: i64 = 100_000;
+const DEFAULT_MAX_FACTS_BYTES: u64 = 65_536;
+const MAX_FACT_SUMMARY_CHARS: usize = 160;
+const MAX_FACT_DETAIL_CHARS: usize = 500;
 
-const SCORE_EXACT_PATH: u32 = 100;
-const SCORE_PREFIX_PATH: u32 = 60;
-const SCORE_CRATE: u32 = 50;
-const SCORE_SYMBOL: u32 = 40;
-const SCORE_TEXT_BASE: u32 = 20;
-const SCORE_TEXT_EXTRA_CAP: u32 = 15;
-
-const REPO_PATH_PREFIXES: [&str; 11] = [
-    "crates/",
-    "scripts/",
-    "tools/",
-    "docs/",
-    "harness/",
-    "library/",
-    "pins/",
-    "site/",
-    "agents/",
-    "lean/",
-    ".github/",
-];
+const SCORE_EXACT_PATH: f64 = 100.0;
+const SCORE_PREFIX_PATH: f64 = 60.0;
+const SCORE_CRATE: f64 = 50.0;
+const SCORE_SYMBOL: f64 = 40.0;
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const STALE_SCORE_MULTIPLIER: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TableKind {
@@ -143,6 +149,7 @@ impl TableKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryFormat {
+    Tab,
     Text,
     Json,
 }
@@ -159,6 +166,7 @@ struct FactEntry {
     verified_commit: String,
     verified_date: String,
     path_hashes: BTreeMap<String, String>,
+    scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +181,7 @@ struct DeadEndEntry {
     class: String,
     commit: String,
     date: String,
+    path_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +239,7 @@ struct QueryArgs {
     text: Option<String>,
     tables: Vec<TableKind>,
     include_stale: bool,
+    budget_tokens: usize,
     limit: usize,
     format: QueryFormat,
 }
@@ -244,7 +254,8 @@ struct AddArgs {
 #[derive(Debug, Clone)]
 struct RefreshArgs {
     root: String,
-    id: String,
+    id: Option<String>,
+    ids: Vec<String>,
     commit: Option<String>,
     date: Option<String>,
 }
@@ -253,11 +264,25 @@ struct RefreshArgs {
 struct CheckArgs {
     root: String,
     fail_on_stale: bool,
+    max_stale: Option<u64>,
+    max_facts_bytes: Option<u64>,
+    strict_crates: bool,
+}
+
+impl CheckArgs {
+    fn effective_max_stale(&self) -> Option<u64> {
+        if self.fail_on_stale { Some(0) } else { self.max_stale }
+    }
 }
 
 #[derive(Debug, Clone)]
-struct MigrateArgs {
+struct PruneArgs {
     root: String,
+    drop_missing: bool,
+    drop_changed: bool,
+    drop_migrated: bool,
+    clean_crates: bool,
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -266,7 +291,7 @@ enum Command {
     Add(Box<AddArgs>),
     Refresh(RefreshArgs),
     Check(CheckArgs),
-    MigrateAnnoyances(MigrateArgs),
+    Prune(PruneArgs),
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +309,20 @@ fn validate_id(id: &str, field: &str) -> Result<(), InputError> {
     if id.is_empty() || id.trim() != id || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(InputError(format!(
             "{field} must be a non-empty identifier without whitespace or control characters, got {id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_commit_hex(commit: &str) -> bool {
+    (7..=40).contains(&commit.len())
+        && commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_commit_hex(commit: &str, field: &str) -> Result<(), InputError> {
+    if !is_commit_hex(commit) {
+        return Err(InputError(format!(
+            "{field} must be 7..=40 lowercase hex characters, got {commit:?}"
         )));
     }
     Ok(())
@@ -377,7 +416,10 @@ fn parse_path_hashes_map(
         };
     };
     let Value::Map(obj) = val else {
-        return Err(InputError(format!("{} must be a JSON object mapping path to sha256 hex", f.at(name))));
+        return Err(InputError(format!(
+            "{} must be a JSON object mapping path to sha256 hex",
+            f.at(name)
+        )));
     };
     let mut out = BTreeMap::new();
     for (k, v) in obj.iter() {
@@ -430,12 +472,136 @@ fn parse_positive_u64(f: &Fields<'_>, name: &str) -> Result<u64, InputError> {
     Ok(v)
 }
 
+fn parse_opt_u64(
+    f: &Fields<'_>,
+    name: &str,
+    default: Option<u64>,
+) -> Result<Option<u64>, InputError> {
+    match f.get(name) {
+        None => Ok(default),
+        Some(Value::Null) => Ok(None),
+        Some(val) => match val.as_u64() {
+            Some(v) => Ok(Some(v)),
+            None => Err(InputError(format!(
+                "{} must be a non-negative integer or null",
+                f.at(name)
+            ))),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace crate discovery (from root Cargo.toml)
+// ---------------------------------------------------------------------------
+
+fn read_toml_file(path: &Path) -> Result<TomlTable, String> {
+    let shown = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|e| os_error(&e, &shown))?;
+    toml::parse(&text).map_err(|e| format!("{shown}: {}", e.display(&text)))
+}
+
+fn toml_strs(value: Option<&TomlValue>) -> Vec<&str> {
+    value
+        .and_then(TomlValue::as_list)
+        .map(|items| items.iter().filter_map(TomlValue::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn load_workspace_crates(root: &Path) -> Result<BTreeSet<String>, String> {
+    let root_manifest = root.join("Cargo.toml");
+    let top = read_toml_file(&root_manifest)?;
+    let ws = match top.get("workspace") {
+        Some(TomlValue::Map(ws)) if !ws.is_empty() => ws,
+        _ => return Err(format!("{} has no [workspace]", root_manifest.display())),
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let excluded: BTreeSet<String> = toml_strs(ws.get("exclude")).into_iter().map(normpath).collect();
+    let mut names = BTreeSet::new();
+    for pattern in toml_strs(ws.get("members")) {
+        let mut paths = glob(&join(&root_s, pattern));
+        paths.sort();
+        for path in paths {
+            let rel = normpath(&relpath(&path, &root_s));
+            let manifest = Path::new(&path).join("Cargo.toml");
+            if excluded.contains(&rel) || !manifest.is_file() {
+                continue;
+            }
+            let doc = read_toml_file(&manifest)?;
+            if let Some(pkg) = doc.get("package").and_then(TomlValue::as_map)
+                && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn is_valid_crate(name: &str, ws_crates: &BTreeSet<String>) -> bool {
+    name == WORKSPACE_CRATE_SENTINEL || ws_crates.contains(name)
+}
+
+fn validate_fact_constraints(
+    fact: &FactEntry,
+    ws_crates: Option<&BTreeSet<String>>,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    let summary_len = fact.summary.chars().count();
+    if summary_len > MAX_FACT_SUMMARY_CHARS {
+        errs.push(format!(
+            "facts/{}: summary is {summary_len} chars (max {MAX_FACT_SUMMARY_CHARS})",
+            fact.id
+        ));
+    }
+    let detail_len = fact.detail.chars().count();
+    if detail_len > MAX_FACT_DETAIL_CHARS {
+        errs.push(format!(
+            "facts/{}: detail is {detail_len} chars (max {MAX_FACT_DETAIL_CHARS})",
+            fact.id
+        ));
+    }
+    if fact.scope.as_deref() != Some("host") && fact.path_hashes.is_empty() {
+        errs.push(format!(
+            "facts/{}: non-host fact must have non-empty path_hashes (anchor at least one file, or set \"scope\": \"host\")",
+            fact.id
+        ));
+    }
+    if let Some(valid) = ws_crates {
+        for c in &fact.crates {
+            if !is_valid_crate(c, valid) {
+                errs.push(format!(
+                    "facts/{}: crate {c:?} is not a workspace package or \"{WORKSPACE_CRATE_SENTINEL}\"",
+                    fact.id
+                ));
+            }
+        }
+    }
+    errs
+}
+
+fn validate_dead_end_crates(
+    de: &DeadEndEntry,
+    ws_crates: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    for c in &de.crates {
+        if !is_valid_crate(c, ws_crates) {
+            errs.push(format!(
+                "dead_ends/{}: crate {c:?} is not a workspace package or \"{WORKSPACE_CRATE_SENTINEL}\"",
+                de.id
+            ));
+        }
+    }
+    errs
+}
+
 // ---------------------------------------------------------------------------
 // Input parsing for entries and commands (Rule 42)
 // ---------------------------------------------------------------------------
 
 struct FactAddInput(FactEntry);
 struct FactDiskInput(FactEntry);
+struct FactLenientDiskInput(FactEntry);
 struct DeadEndAddInput(DeadEndEntry);
 struct DeadEndDiskInput(DeadEndEntry);
 struct BaselineAddInput(BaselineEntry);
@@ -452,6 +618,7 @@ const FACT_FIELDS: &[&str] = &[
     "verified_commit",
     "verified_date",
     "path_hashes",
+    "scope",
 ];
 
 const DEAD_END_FIELDS: &[&str] = &[
@@ -465,6 +632,7 @@ const DEAD_END_FIELDS: &[&str] = &[
     "class",
     "commit",
     "date",
+    "path_hashes",
 ];
 
 const BASELINE_FIELDS: &[&str] = &[
@@ -493,10 +661,18 @@ impl Input for BreakdownItem {
     }
 }
 
-fn parse_fact_entry(f: &Fields<'_>, strict_disk: bool) -> Result<FactEntry, InputError> {
+fn parse_fact_entry(
+    f: &Fields<'_>,
+    strict_disk: bool,
+    lenient_prune: bool,
+) -> Result<FactEntry, InputError> {
     let id = f.str("id", None)?;
     validate_id(&id, &f.at("id"))?;
-    let kind = f.one_of("kind", &FACT_KINDS, None)?;
+    let kind = if lenient_prune {
+        f.one_of("kind", &["invariant", "gotcha", "howto", "fact"], None)?
+    } else {
+        f.one_of("kind", &FACT_KINDS, None)?
+    };
     let crates_raw = if strict_disk { f.strs_required("crates")? } else { f.strs("crates")? };
     let paths_raw = if strict_disk { f.strs_required("paths")? } else { f.strs("paths")? };
     let symbols_raw = if strict_disk { f.strs_required("symbols")? } else { f.strs("symbols")? };
@@ -504,10 +680,15 @@ fn parse_fact_entry(f: &Fields<'_>, strict_disk: bool) -> Result<FactEntry, Inpu
     validate_non_empty(&summary, &f.at("summary"))?;
     let detail = f.str("detail", None)?;
     let verified_commit = f.str("verified_commit", None)?;
-    validate_non_empty(&verified_commit, &f.at("verified_commit"))?;
+    if lenient_prune {
+        validate_non_empty(&verified_commit, &f.at("verified_commit"))?;
+    } else {
+        validate_commit_hex(&verified_commit, &f.at("verified_commit"))?;
+    }
     let verified_date = f.str("verified_date", None)?;
     validate_date(&verified_date, &f.at("verified_date"))?;
     let path_hashes = parse_path_hashes_map(f, "path_hashes", strict_disk)?;
+    let scope = f.one_of_or_null("scope", &FACT_SCOPES)?;
 
     Ok(FactEntry {
         id,
@@ -520,6 +701,7 @@ fn parse_fact_entry(f: &Fields<'_>, strict_disk: bool) -> Result<FactEntry, Inpu
         verified_commit,
         verified_date,
         path_hashes,
+        scope,
     })
 }
 
@@ -527,7 +709,7 @@ impl Input for FactAddInput {
     const FIELDS: &'static [&'static str] = FACT_FIELDS;
 
     fn parse(f: &Fields<'_>) -> Result<FactAddInput, InputError> {
-        parse_fact_entry(f, false).map(FactAddInput)
+        parse_fact_entry(f, false, false).map(FactAddInput)
     }
 }
 
@@ -535,7 +717,15 @@ impl Input for FactDiskInput {
     const FIELDS: &'static [&'static str] = FACT_FIELDS;
 
     fn parse(f: &Fields<'_>) -> Result<FactDiskInput, InputError> {
-        parse_fact_entry(f, true).map(FactDiskInput)
+        parse_fact_entry(f, true, false).map(FactDiskInput)
+    }
+}
+
+impl Input for FactLenientDiskInput {
+    const FIELDS: &'static [&'static str] = FACT_FIELDS;
+
+    fn parse(f: &Fields<'_>) -> Result<FactLenientDiskInput, InputError> {
+        parse_fact_entry(f, true, true).map(FactLenientDiskInput)
     }
 }
 
@@ -551,9 +741,10 @@ fn parse_dead_end_entry(f: &Fields<'_>, strict_disk: bool) -> Result<DeadEndEntr
     let root_cause = f.str("root_cause", None)?;
     let class = f.str("class", None)?;
     let commit = f.str("commit", None)?;
-    validate_non_empty(&commit, &f.at("commit"))?;
+    validate_commit_hex(&commit, &f.at("commit"))?;
     let date = f.str("date", None)?;
     validate_date(&date, &f.at("date"))?;
+    let path_hashes = parse_path_hashes_map(f, "path_hashes", false)?;
 
     Ok(DeadEndEntry {
         id,
@@ -566,6 +757,7 @@ fn parse_dead_end_entry(f: &Fields<'_>, strict_disk: bool) -> Result<DeadEndEntr
         class,
         commit,
         date,
+        path_hashes,
     })
 }
 
@@ -642,6 +834,7 @@ impl Input for QueryArgs {
         "text",
         "tables",
         "include_stale",
+        "budget_tokens",
         "limit",
         "format",
     ];
@@ -667,7 +860,16 @@ impl Input for QueryArgs {
                 tables.push(kind);
             }
         }
-        let include_stale = f.bool("include_stale", Some(true))?;
+        let include_stale = f.bool("include_stale", Some(false))?;
+        let budget_raw = f.int("budget_tokens", Some(DEFAULT_BUDGET_TOKENS))?;
+        if !(1..=MAX_BUDGET_TOKENS).contains(&budget_raw) {
+            return Err(InputError(format!(
+                "{} must be in 1..={MAX_BUDGET_TOKENS}, not {budget_raw}",
+                f.at("budget_tokens")
+            )));
+        }
+        let budget_tokens = usize::try_from(budget_raw)
+            .map_err(|_| InputError(format!("{} out of range: {budget_raw}", f.at("budget_tokens"))))?;
         let limit_raw = f.int("limit", Some(DEFAULT_QUERY_LIMIT))?;
         if !(1..=MAX_QUERY_LIMIT).contains(&limit_raw) {
             return Err(InputError(format!(
@@ -677,13 +879,25 @@ impl Input for QueryArgs {
         }
         let limit = usize::try_from(limit_raw)
             .map_err(|_| InputError(format!("{} out of range: {limit_raw}", f.at("limit"))))?;
-        let format_str = f.one_of("format", &QUERY_FORMATS, Some("text"))?;
+        let format_str = f.one_of("format", &QUERY_FORMATS, Some("tab"))?;
         let format = match format_str.as_str() {
+            "tab" => QueryFormat::Tab,
             "text" => QueryFormat::Text,
             "json" => QueryFormat::Json,
             other => return Err(InputError(format!("unknown format {other:?}"))),
         };
-        Ok(QueryArgs { root, paths, crates, symbols, text, tables, include_stale, limit, format })
+        Ok(QueryArgs {
+            root,
+            paths,
+            crates,
+            symbols,
+            text,
+            tables,
+            include_stale,
+            budget_tokens,
+            limit,
+            format,
+        })
     }
 }
 
@@ -718,65 +932,111 @@ impl Input for AddArgs {
 }
 
 impl Input for RefreshArgs {
-    const FIELDS: &'static [&'static str] = &["command", "root", "id", "commit", "date"];
+    const FIELDS: &'static [&'static str] = &["command", "root", "id", "ids", "commit", "date"];
 
     fn parse(f: &Fields<'_>) -> Result<RefreshArgs, InputError> {
         let _ = f.one_of("command", &["refresh"], None)?;
         let root = f.str("root", Some("."))?;
         validate_non_empty(&root, &f.at("root"))?;
-        let id = f.str("id", None)?;
-        validate_id(&id, &f.at("id"))?;
+        let id = f.str_or_null("id")?;
+        if let Some(ref single) = id {
+            validate_id(single, &f.at("id"))?;
+        }
+        let ids_raw = f.strs("ids")?;
+        let mut ids = Vec::with_capacity(ids_raw.len());
+        let mut seen = BTreeSet::new();
+        for (idx, item) in ids_raw.iter().enumerate() {
+            validate_id(item, &format!("{}[{idx}]", f.at("ids")))?;
+            if seen.insert(item.clone()) {
+                ids.push(item.clone());
+            }
+        }
+        if id.is_some() && !ids.is_empty() {
+            return Err(InputError("specify either id or ids, not both".to_owned()));
+        }
+        if id.is_none() && ids.is_empty() {
+            return Err(InputError("one of id or ids is required".to_owned()));
+        }
         let commit = f.str_or_null("commit")?;
         if let Some(ref c) = commit {
-            validate_non_empty(c, &f.at("commit"))?;
+            validate_commit_hex(c, &f.at("commit"))?;
         }
         let date = f.str_or_null("date")?;
         if let Some(ref d) = date {
             validate_date(d, &f.at("date"))?;
         }
-        Ok(RefreshArgs { root, id, commit, date })
+        Ok(RefreshArgs { root, id, ids, commit, date })
     }
 }
 
 impl Input for CheckArgs {
-    const FIELDS: &'static [&'static str] = &["command", "root", "fail_on_stale"];
+    const FIELDS: &'static [&'static str] = &[
+        "command",
+        "root",
+        "fail_on_stale",
+        "max_stale",
+        "max_facts_bytes",
+        "strict_crates",
+    ];
 
     fn parse(f: &Fields<'_>) -> Result<CheckArgs, InputError> {
         let _ = f.one_of("command", &["check"], None)?;
         let root = f.str("root", Some("."))?;
         validate_non_empty(&root, &f.at("root"))?;
         let fail_on_stale = f.bool("fail_on_stale", Some(false))?;
-        Ok(CheckArgs { root, fail_on_stale })
+        let max_stale = parse_opt_u64(f, "max_stale", None)?;
+        let max_facts_bytes = parse_opt_u64(f, "max_facts_bytes", Some(DEFAULT_MAX_FACTS_BYTES))?;
+        let strict_crates = f.bool("strict_crates", Some(true))?;
+        Ok(CheckArgs { root, fail_on_stale, max_stale, max_facts_bytes, strict_crates })
     }
 }
 
-impl Input for MigrateArgs {
-    const FIELDS: &'static [&'static str] = &["command", "root"];
+impl Input for PruneArgs {
+    const FIELDS: &'static [&'static str] = &[
+        "command",
+        "root",
+        "drop_missing",
+        "drop_changed",
+        "drop_migrated",
+        "clean_crates",
+        "dry_run",
+    ];
 
-    fn parse(f: &Fields<'_>) -> Result<MigrateArgs, InputError> {
-        let _ = f.one_of("command", &["migrate_annoyances"], None)?;
+    fn parse(f: &Fields<'_>) -> Result<PruneArgs, InputError> {
+        let _ = f.one_of("command", &["prune"], None)?;
         let root = f.str("root", Some("."))?;
         validate_non_empty(&root, &f.at("root"))?;
-        Ok(MigrateArgs { root })
+        let drop_missing = f.bool("drop_missing", Some(true))?;
+        let drop_changed = f.bool("drop_changed", Some(false))?;
+        let drop_migrated = f.bool("drop_migrated", Some(true))?;
+        let clean_crates = f.bool("clean_crates", Some(true))?;
+        let dry_run = f.bool("dry_run", Some(true))?;
+        Ok(PruneArgs { root, drop_missing, drop_changed, drop_migrated, clean_crates, dry_run })
     }
 }
 
 fn parse_command_value(value: &Value) -> Result<Command, InputError> {
     let Value::Map(obj) = value else {
-        return Err(InputError(format!("the input is a JSON object, not {}", json::to_string(value))));
+        return Err(InputError(format!(
+            "the input is a JSON object, not {}",
+            json::to_string(value)
+        )));
     };
     let Some(cmd_val) = obj.get("command") else {
         return Err(InputError("field command is required".to_owned()));
     };
     let Some(cmd) = cmd_val.as_str() else {
-        return Err(InputError(format!("command must be a string, not {}", json::to_string(cmd_val))));
+        return Err(InputError(format!(
+            "command must be a string, not {}",
+            json::to_string(cmd_val)
+        )));
     };
     match cmd {
         "query" => input::of::<QueryArgs>(value, "").map(|a| Command::Query(Box::new(a))),
         "add" => input::of::<AddArgs>(value, "").map(|a| Command::Add(Box::new(a))),
         "refresh" => input::of::<RefreshArgs>(value, "").map(Command::Refresh),
         "check" => input::of::<CheckArgs>(value, "").map(Command::Check),
-        "migrate_annoyances" => input::of::<MigrateArgs>(value, "").map(Command::MigrateAnnoyances),
+        "prune" => input::of::<PruneArgs>(value, "").map(Command::Prune),
         _ => Err(InputError(format!(
             "command is one of {}, not {cmd:?}",
             COMMANDS.join(", ")
@@ -797,8 +1057,7 @@ fn sorted_object(fields: BTreeMap<&str, Value>) -> Value {
 }
 
 /// A float as the tables hold it. blaze-json writes it as Rust's `{:?}`, the bytes the old
-/// writer (ryu) wrote for every float but `1e-5 <= |x| < 1e-4` (`1e-5` against `0.00001`); no
-/// baseline in agents/kb holds one there (2026-11-27), and `check` would name a line that did.
+/// writer (ryu) wrote for every float but `1e-5 <= |x| < 1e-4` (`1e-5` against `0.00001`).
 fn finite_json_number(value: f64, label: &str) -> Result<Value, String> {
     if !value.is_finite() {
         return Err(format!("{label} is not representable in JSON: {value}"));
@@ -815,6 +1074,9 @@ fn fact_to_value(entry: &FactEntry) -> Value {
     fields.insert("kind", json::text(&entry.kind));
     fields.insert("path_hashes", hashes);
     fields.insert("paths", string_array(&entry.paths));
+    if let Some(ref scope) = entry.scope {
+        fields.insert("scope", json::text(scope));
+    }
     fields.insert("summary", json::text(&entry.summary));
     fields.insert("symbols", string_array(&entry.symbols));
     fields.insert("verified_commit", json::text(&entry.verified_commit));
@@ -830,6 +1092,10 @@ fn dead_end_to_value(entry: &DeadEndEntry) -> Value {
     fields.insert("date", json::text(&entry.date));
     fields.insert("id", json::text(&entry.id));
     fields.insert("measured_effect", json::text(&entry.measured_effect));
+    if !entry.path_hashes.is_empty() {
+        let hashes = json::object(entry.path_hashes.iter().map(|(k, v)| (k, json::text(v))));
+        fields.insert("path_hashes", hashes);
+    }
     fields.insert("paths", string_array(&entry.paths));
     fields.insert("root_cause", json::text(&entry.root_cause));
     fields.insert("symbols", string_array(&entry.symbols));
@@ -868,13 +1134,13 @@ fn entry_to_value(entry: &TableEntry) -> Result<Value, String> {
     }
 }
 
-fn encode_jsonl_lines(values: &[Value]) -> Result<String, String> {
+fn encode_jsonl_lines(values: &[Value]) -> String {
     let mut out = String::new();
     for val in values {
         out.push_str(&json::to_string(val));
         out.push('\n');
     }
-    Ok(out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1223,26 @@ fn fact_staleness_tags(
                     "[STALE: changed {rel_path} since {}]",
                     fact.verified_commit
                 ));
+            }
+            DiskHash::Hash(_) => {}
+        }
+    }
+    tags
+}
+
+fn dead_end_review_tags(
+    root: &Path,
+    de: &DeadEndEntry,
+    cache: &mut BTreeMap<String, DiskHash>,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    for (rel_path, expected) in &de.path_hashes {
+        match read_disk_hash_cached(root, rel_path, cache) {
+            DiskHash::Missing => {
+                tags.push(format!("[REVIEW: anchored file changed] (missing {rel_path})"));
+            }
+            DiskHash::Hash(actual) if actual != *expected => {
+                tags.push(format!("[REVIEW: anchored file changed] ({rel_path})"));
             }
             DiskHash::Hash(_) => {}
         }
@@ -1072,6 +1358,15 @@ fn load_facts(root: &Path) -> LoadedTable<FactEntry> {
     )
 }
 
+fn load_facts_lenient(root: &Path) -> LoadedTable<FactEntry> {
+    load_jsonl_table(
+        &TableKind::Facts.path_under(root),
+        "facts.jsonl",
+        |v| input::of::<FactLenientDiskInput>(v, "").map(|it| it.0),
+        |e| &e.id,
+    )
+}
+
 fn load_dead_ends(root: &Path) -> LoadedTable<DeadEndEntry> {
     load_jsonl_table(
         &TableKind::DeadEnds.path_under(root),
@@ -1093,14 +1388,14 @@ fn load_baselines(root: &Path) -> LoadedTable<BaselineEntry> {
 fn save_facts(root: &Path, entries: &mut [FactEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     let values: Vec<Value> = entries.iter().map(fact_to_value).collect();
-    let content = encode_jsonl_lines(&values)?;
+    let content = encode_jsonl_lines(&values);
     write_atomic(&TableKind::Facts.path_under(root), &content)
 }
 
 fn save_dead_ends(root: &Path, entries: &mut [DeadEndEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     let values: Vec<Value> = entries.iter().map(dead_end_to_value).collect();
-    let content = encode_jsonl_lines(&values)?;
+    let content = encode_jsonl_lines(&values);
     write_atomic(&TableKind::DeadEnds.path_under(root), &content)
 }
 
@@ -1110,12 +1405,12 @@ fn save_baselines(root: &Path, entries: &mut [BaselineEntry]) -> Result<(), Stri
     for entry in entries.iter() {
         values.push(baseline_to_value(entry)?);
     }
-    let content = encode_jsonl_lines(&values)?;
+    let content = encode_jsonl_lines(&values);
     write_atomic(&TableKind::Baselines.path_under(root), &content)
 }
 
 // ---------------------------------------------------------------------------
-// Query engine (ranking + staleness verification + rendering)
+// Query engine (ranking + identifier-aware BM25 + staleness + budgeting)
 // ---------------------------------------------------------------------------
 
 fn normalize_query_path(raw: &str) -> String {
@@ -1153,73 +1448,65 @@ fn symbol_matches(query_sym_lower: &str, entry_sym: &str) -> bool {
     entry_lower.contains(query_sym_lower)
 }
 
+fn push_camel_tokens(chunk: &str, out: &mut Vec<String>) {
+    let bytes = chunk.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()));
+        if boundary {
+            parts.push(&chunk[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&chunk[start..]);
+    if parts.len() > 1 {
+        for part in &parts {
+            out.push(part.to_ascii_lowercase());
+        }
+        out.push(chunk.to_ascii_lowercase());
+    } else {
+        out.push(chunk.to_ascii_lowercase());
+    }
+}
+
+fn tokenize_identifiers(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chunk = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            chunk.push(ch);
+        } else if !chunk.is_empty() {
+            push_camel_tokens(&chunk, &mut tokens);
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        push_camel_tokens(&chunk, &mut tokens);
+    }
+    tokens
+}
+
 fn tokenize_query_text(text: Option<&str>) -> Vec<String> {
     let Some(raw) = text else { return Vec::new() };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for tok in raw.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        if !lower.is_empty() && seen.insert(lower.clone()) {
-            out.push(lower);
+    for tok in tokenize_identifiers(raw) {
+        if seen.insert(tok.clone()) {
+            out.push(tok);
         }
     }
     out
 }
 
-fn score_path_list(query_paths: &[String], entry_paths: &[String]) -> u32 {
-    let mut total = 0u32;
-    for qp in query_paths {
-        let mut best = 0u32;
-        for ep in entry_paths {
-            if qp == ep {
-                best = best.max(SCORE_EXACT_PATH);
-            } else if is_path_prefix(qp, ep) || is_path_prefix(ep, qp) {
-                best = best.max(SCORE_PREFIX_PATH);
-            }
-        }
-        total = total.saturating_add(best);
-    }
-    total
-}
-
-fn score_crate_list(query_crates: &[String], entry_crates: &[String]) -> u32 {
-    let mut total = 0u32;
-    for qc in query_crates {
-        if entry_crates.iter().any(|ec| normalize_crate_key(ec) == *qc) {
-            total = total.saturating_add(SCORE_CRATE);
-        }
-    }
-    total
-}
-
-fn score_symbol_list(query_symbols: &[String], entry_symbols: &[String]) -> u32 {
-    let mut total = 0u32;
-    for qs in query_symbols {
-        if entry_symbols.iter().any(|es| symbol_matches(qs, es)) {
-            total = total.saturating_add(SCORE_SYMBOL);
-        }
-    }
-    total
-}
-
-fn score_text_tokens(query_tokens: &[String], haystack_lower: &str) -> u32 {
-    if query_tokens.is_empty() {
-        return 0;
-    }
-    let mut matched = 0u32;
-    for tok in query_tokens {
-        if haystack_lower.contains(tok.as_str()) {
-            matched = matched.saturating_add(1);
-        }
-    }
-    if matched == 0 {
-        0
-    } else {
-        SCORE_TEXT_BASE.saturating_add(matched.saturating_sub(1).min(SCORE_TEXT_EXTRA_CAP))
-    }
-}
-
-fn entry_haystack_lower(entry: &TableEntry) -> String {
+fn entry_searchable_text(entry: &TableEntry) -> String {
     let mut buf = String::new();
     match entry {
         TableEntry::Fact(f) => {
@@ -1266,47 +1553,146 @@ fn entry_haystack_lower(entry: &TableEntry) -> String {
             }
         }
     }
-    buf.to_ascii_lowercase()
+    buf
+}
+
+struct Bm25Doc {
+    tf: BTreeMap<String, usize>,
+    len: usize,
+}
+
+struct Bm25Corpus {
+    docs: Vec<Bm25Doc>,
+    df: BTreeMap<String, usize>,
+    avgdl: f64,
+}
+
+impl Bm25Corpus {
+    fn build(entries: &[TableEntry]) -> Bm25Corpus {
+        let mut docs = Vec::with_capacity(entries.len());
+        let mut df: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_len = 0usize;
+        for entry in entries {
+            let text = entry_searchable_text(entry);
+            let toks = tokenize_identifiers(&text);
+            let len = toks.len();
+            total_len += len;
+            let mut tf: BTreeMap<String, usize> = BTreeMap::new();
+            for tok in toks {
+                *tf.entry(tok).or_insert(0) += 1;
+            }
+            for term in tf.keys() {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+            docs.push(Bm25Doc { tf, len });
+        }
+        let avgdl = if docs.is_empty() {
+            1.0
+        } else {
+            (total_len as f64 / docs.len() as f64).max(1.0)
+        };
+        Bm25Corpus { docs, df, avgdl }
+    }
+
+    fn score(&self, doc_idx: usize, query_terms: &[String]) -> f64 {
+        if query_terms.is_empty() || self.docs.is_empty() {
+            return 0.0;
+        }
+        let doc = &self.docs[doc_idx];
+        let n = self.docs.len() as f64;
+        let dl = doc.len as f64;
+        let mut sum = 0.0f64;
+        for term in query_terms {
+            let Some(&tf_raw) = doc.tf.get(term) else {
+                continue;
+            };
+            let df_raw = self.df.get(term).copied().unwrap_or(0) as f64;
+            let idf = ((n - df_raw + 0.5) / (df_raw + 0.5) + 1.0).ln();
+            let tf = tf_raw as f64;
+            let num = tf * (BM25_K1 + 1.0);
+            let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / self.avgdl));
+            sum += idf * (num / denom);
+        }
+        sum
+    }
+}
+
+fn score_path_list(query_paths: &[String], entry_paths: &[String]) -> f64 {
+    let mut total = 0.0f64;
+    for qp in query_paths {
+        let mut best = 0.0f64;
+        for ep in entry_paths {
+            if qp == ep {
+                best = best.max(SCORE_EXACT_PATH);
+            } else if is_path_prefix(qp, ep) || is_path_prefix(ep, qp) {
+                best = best.max(SCORE_PREFIX_PATH);
+            }
+        }
+        total += best;
+    }
+    total
+}
+
+fn score_crate_list(query_crates: &[String], entry_crates: &[String]) -> f64 {
+    let mut total = 0.0f64;
+    for qc in query_crates {
+        if entry_crates.iter().any(|ec| normalize_crate_key(ec) == *qc) {
+            total += SCORE_CRATE;
+        }
+    }
+    total
+}
+
+fn score_symbol_list(query_symbols: &[String], entry_symbols: &[String]) -> f64 {
+    let mut total = 0.0f64;
+    for qs in query_symbols {
+        if entry_symbols.iter().any(|es| symbol_matches(qs, es)) {
+            total += SCORE_SYMBOL;
+        }
+    }
+    total
 }
 
 fn score_entry(
     entry: &TableEntry,
+    doc_idx: usize,
+    corpus: &Bm25Corpus,
     query_paths: &[String],
     query_crates: &[String],
     query_symbols: &[String],
     query_tokens: &[String],
-) -> u32 {
-    let mut score = 0u32;
+) -> f64 {
+    let mut score = 0.0f64;
     match entry {
         TableEntry::Fact(f) => {
-            score = score.saturating_add(score_path_list(query_paths, &f.paths));
-            score = score.saturating_add(score_crate_list(query_crates, &f.crates));
-            score = score.saturating_add(score_symbol_list(query_symbols, &f.symbols));
+            score += score_path_list(query_paths, &f.paths);
+            score += score_crate_list(query_crates, &f.crates);
+            score += score_symbol_list(query_symbols, &f.symbols);
         }
         TableEntry::DeadEnd(d) => {
-            score = score.saturating_add(score_path_list(query_paths, &d.paths));
-            score = score.saturating_add(score_crate_list(query_crates, &d.crates));
-            score = score.saturating_add(score_symbol_list(query_symbols, &d.symbols));
+            score += score_path_list(query_paths, &d.paths);
+            score += score_crate_list(query_crates, &d.crates);
+            score += score_symbol_list(query_symbols, &d.symbols);
         }
         TableEntry::Baseline(b) => {
             let workload_norm = normalize_crate_key(&b.workload);
             for qc in query_crates {
                 if workload_norm == *qc {
-                    score = score.saturating_add(SCORE_CRATE);
+                    score += SCORE_CRATE;
                 }
             }
         }
     }
     if !query_tokens.is_empty() {
-        let haystack = entry_haystack_lower(entry);
-        score = score.saturating_add(score_text_tokens(query_tokens, &haystack));
+        score += corpus.score(doc_idx, query_tokens);
     }
     score
 }
 
 #[derive(Debug, Clone)]
 struct QueryHit {
-    score: u32,
+    score: f64,
+    is_stale_fact: bool,
     stale: Vec<String>,
     entry: TableEntry,
 }
@@ -1315,7 +1701,202 @@ struct QueryHit {
 struct QueryResult {
     total_scanned: usize,
     total_matched: usize,
+    truncated_by_budget: bool,
+    budget_tokens: usize,
     hits: Vec<QueryHit>,
+}
+
+fn approx_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+fn sanitize_tsv_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\t' | '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_hit_tab(hit: &QueryHit) -> String {
+    let table = hit.entry.table().as_str();
+    let status = if hit.stale.is_empty() { "fresh".to_owned() } else { hit.stale.join("; ") };
+    let score = format!("{:.2}", hit.score);
+    match &hit.entry {
+        TableEntry::Fact(f) => {
+            let crates = if f.crates.is_empty() { "-".to_owned() } else { f.crates.join(",") };
+            let paths = if f.paths.is_empty() { "-".to_owned() } else { f.paths.join(",") };
+            format!(
+                "{table}\t{}\t{}\t{score}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_cell(&f.kind),
+                sanitize_tsv_cell(&f.id),
+                sanitize_tsv_cell(&status),
+                sanitize_tsv_cell(&crates),
+                sanitize_tsv_cell(&paths),
+                sanitize_tsv_cell(&f.summary),
+                sanitize_tsv_cell(&f.detail),
+            )
+        }
+        TableEntry::DeadEnd(d) => {
+            let crates = if d.crates.is_empty() { "-".to_owned() } else { d.crates.join(",") };
+            let paths = if d.paths.is_empty() { "-".to_owned() } else { d.paths.join(",") };
+            let detail = format!("effect: {} | cause: {}", d.measured_effect, d.root_cause);
+            format!(
+                "{table}\tdead_end\t{}\t{score}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_cell(&d.id),
+                sanitize_tsv_cell(&status),
+                sanitize_tsv_cell(&crates),
+                sanitize_tsv_cell(&paths),
+                sanitize_tsv_cell(&d.tried),
+                sanitize_tsv_cell(&detail),
+            )
+        }
+        TableEntry::Baseline(b) => {
+            let summary = format!(
+                "{} | {} ({}c) | {:.2}ms | {:.2}MB",
+                b.workload, b.machine, b.cores, b.wall_ms, b.rss_mb
+            );
+            format!(
+                "{table}\tbaseline\t{}\t{score}\t{}\t{}\t-\t{}\t{}\n",
+                sanitize_tsv_cell(&b.id),
+                sanitize_tsv_cell(&status),
+                sanitize_tsv_cell(&b.workload),
+                sanitize_tsv_cell(&summary),
+                sanitize_tsv_cell(&b.floor_note),
+            )
+        }
+    }
+}
+
+fn push_fmt_line(out: &mut String, args: core::fmt::Arguments<'_>) {
+    if out.write_fmt(args).is_ok() {
+        out.push('\n');
+    }
+}
+
+fn format_meta_line(crates: &[String], paths: &[String], symbols: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !crates.is_empty() {
+        parts.push(format!("crates: {}", crates.join(", ")));
+    }
+    if !paths.is_empty() {
+        parts.push(format!("paths: {}", paths.join(", ")));
+    }
+    if !symbols.is_empty() {
+        parts.push(format!("symbols: {}", symbols.join(", ")));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" | ")) }
+}
+
+fn render_hit_text(hit: &QueryHit) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    match &hit.entry {
+        TableEntry::Fact(f) => {
+            if hit.stale.is_empty() {
+                push_fmt_line(
+                    &mut out,
+                    format_args!("[fact:{}] {} (score={:.2})", f.kind, f.id, hit.score),
+                );
+            } else {
+                push_fmt_line(
+                    &mut out,
+                    format_args!(
+                        "[fact:{}] {} (score={:.2}) {}",
+                        f.kind,
+                        f.id,
+                        hit.score,
+                        hit.stale.join(" ")
+                    ),
+                );
+            }
+            push_fmt_line(&mut out, format_args!("  summary: {}", f.summary));
+            if !f.detail.is_empty() {
+                push_fmt_line(&mut out, format_args!("  detail: {}", f.detail));
+            }
+            if let Some(meta) = format_meta_line(&f.crates, &f.paths, &f.symbols) {
+                push_fmt_line(&mut out, format_args!("  {meta}"));
+            }
+            push_fmt_line(
+                &mut out,
+                format_args!("  verified: {} ({})", f.verified_commit, f.verified_date),
+            );
+        }
+        TableEntry::DeadEnd(d) => {
+            if hit.stale.is_empty() {
+                push_fmt_line(
+                    &mut out,
+                    format_args!("[dead_end] {} (score={:.2})", d.id, hit.score),
+                );
+            } else {
+                push_fmt_line(
+                    &mut out,
+                    format_args!(
+                        "[dead_end] {} (score={:.2}) {}",
+                        d.id,
+                        hit.score,
+                        hit.stale.join(" ")
+                    ),
+                );
+            }
+            push_fmt_line(&mut out, format_args!("  tried: {}", d.tried));
+            if !d.measured_effect.is_empty() {
+                push_fmt_line(&mut out, format_args!("  effect: {}", d.measured_effect));
+            }
+            if !d.root_cause.is_empty() {
+                push_fmt_line(&mut out, format_args!("  cause: {}", d.root_cause));
+            }
+            if !d.class.is_empty() {
+                push_fmt_line(&mut out, format_args!("  class: {}", d.class));
+            }
+            if let Some(meta) = format_meta_line(&d.crates, &d.paths, &d.symbols) {
+                push_fmt_line(&mut out, format_args!("  {meta}"));
+            }
+            push_fmt_line(&mut out, format_args!("  commit: {} ({})", d.commit, d.date));
+        }
+        TableEntry::Baseline(b) => {
+            push_fmt_line(
+                &mut out,
+                format_args!("[baseline] {} (score={:.2})", b.id, hit.score),
+            );
+            push_fmt_line(
+                &mut out,
+                format_args!(
+                    "  workload: {} | machine: {} ({} cores) | wall: {:.2} ms | rss: {:.2} MB",
+                    b.workload, b.machine, b.cores, b.wall_ms, b.rss_mb
+                ),
+            );
+            if !b.breakdown.is_empty() {
+                let parts: Vec<String> = b
+                    .breakdown
+                    .iter()
+                    .map(|item| format!("{}={}{}", item.component, item.value, item.unit))
+                    .collect();
+                push_fmt_line(&mut out, format_args!("  breakdown: {}", parts.join(", ")));
+            }
+            if !b.floor_note.is_empty() {
+                push_fmt_line(&mut out, format_args!("  floor_note: {}", b.floor_note));
+            }
+            push_fmt_line(&mut out, format_args!("  commit: {} ({})", b.commit, b.date));
+        }
+    }
+    out
+}
+
+fn estimate_hit_tokens(hit: &QueryHit, format: QueryFormat) -> usize {
+    match format {
+        QueryFormat::Tab => approx_tokens(&render_hit_tab(hit)),
+        QueryFormat::Text => approx_tokens(&render_hit_text(hit)),
+        QueryFormat::Json => {
+            let rendered = entry_to_value(&hit.entry)
+                .map(|v| json::to_string(&v))
+                .unwrap_or_default();
+            approx_tokens(&rendered)
+        }
+    }
 }
 
 fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
@@ -1372,61 +1953,105 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
         || !query_symbols.is_empty()
         || !query_tokens.is_empty();
 
-    let mut scored: Vec<(u32, TableEntry)> = Vec::new();
-    for entry in candidates {
-        let score = if has_filters {
-            score_entry(&entry, &query_paths, &query_crates, &query_symbols, &query_tokens)
-        } else {
-            0
-        };
-        if !has_filters || score > 0 {
-            scored.push((score, entry));
-        }
-    }
-
-    scored.sort_by(|(sa, ea), (sb, eb)| {
-        sb.cmp(sa)
-            .then_with(|| ea.table().cmp(&eb.table()))
-            .then_with(|| ea.id().cmp(eb.id()))
-    });
-
+    let corpus = Bm25Corpus::build(&candidates);
     let mut hash_cache: BTreeMap<String, DiskHash> = BTreeMap::new();
     let mut filtered_hits: Vec<QueryHit> = Vec::new();
-    for (score, entry) in scored {
-        let stale = match &entry {
-            TableEntry::Fact(f) => fact_staleness_tags(root, f, &mut hash_cache),
-            TableEntry::DeadEnd(_) | TableEntry::Baseline(_) => Vec::new(),
+
+    for (idx, entry) in candidates.into_iter().enumerate() {
+        let base_score = if has_filters {
+            score_entry(
+                &entry,
+                idx,
+                &corpus,
+                &query_paths,
+                &query_crates,
+                &query_symbols,
+                &query_tokens,
+            )
+        } else {
+            0.0
         };
-        if !args.include_stale && !stale.is_empty() {
+        if has_filters && base_score <= 0.0 {
             continue;
         }
-        filtered_hits.push(QueryHit { score, stale, entry });
+        let (stale, is_stale_fact, mult) = match &entry {
+            TableEntry::Fact(f) => {
+                let tags = fact_staleness_tags(root, f, &mut hash_cache);
+                if !tags.is_empty() {
+                    if !args.include_stale {
+                        continue;
+                    }
+                    (tags, true, STALE_SCORE_MULTIPLIER)
+                } else {
+                    (tags, false, 1.0)
+                }
+            }
+            TableEntry::DeadEnd(d) => {
+                let tags = dead_end_review_tags(root, d, &mut hash_cache);
+                (tags, false, 1.0)
+            }
+            TableEntry::Baseline(_) => (Vec::new(), false, 1.0),
+        };
+        let score = py_round(base_score * mult, 4);
+        filtered_hits.push(QueryHit { score, is_stale_fact, stale, entry });
     }
+
+    filtered_hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.is_stale_fact.cmp(&b.is_stale_fact))
+            .then_with(|| a.entry.table().cmp(&b.entry.table()))
+            .then_with(|| a.entry.id().cmp(b.entry.id()))
+    });
 
     let total_matched = filtered_hits.len();
     filtered_hits.truncate(args.limit);
 
-    Ok(QueryResult { total_scanned, total_matched, hits: filtered_hits })
+    let mut kept = Vec::with_capacity(filtered_hits.len());
+    let mut used_tokens = 0usize;
+    let mut truncated_by_budget = false;
+    for hit in filtered_hits {
+        let tok = estimate_hit_tokens(&hit, args.format);
+        if kept.is_empty() || used_tokens + tok <= args.budget_tokens {
+            used_tokens += tok;
+            kept.push(hit);
+        } else {
+            truncated_by_budget = true;
+            break;
+        }
+    }
+
+    Ok(QueryResult {
+        total_scanned,
+        total_matched,
+        truncated_by_budget,
+        budget_tokens: args.budget_tokens,
+        hits: kept,
+    })
 }
 
-fn push_fmt_line(out: &mut String, args: core::fmt::Arguments<'_>) {
-    if out.write_fmt(args).is_ok() {
-        out.push('\n');
+fn render_query_tab(result: &QueryResult) -> String {
+    let mut out = String::from("table\tkind\tid\tscore\tstatus\tcrates\tpaths\tsummary\tdetail\n");
+    for hit in &result.hits {
+        out.push_str(&render_hit_tab(hit));
     }
-}
-
-fn format_meta_line(crates: &[String], paths: &[String], symbols: &[String]) -> Option<String> {
-    let mut parts = Vec::new();
-    if !crates.is_empty() {
-        parts.push(format!("crates: {}", crates.join(", ")));
+    if result.hits.is_empty() {
+        push_fmt_line(
+            &mut out,
+            format_args!("# kb: 0 matches (scanned {} entries)", result.total_scanned),
+        );
+    } else if result.truncated_by_budget {
+        push_fmt_line(
+            &mut out,
+            format_args!(
+                "# kb: showing {} of {} match(es) (budget_tokens={})",
+                result.hits.len(),
+                result.total_matched,
+                result.budget_tokens
+            ),
+        );
     }
-    if !paths.is_empty() {
-        parts.push(format!("paths: {}", paths.join(", ")));
-    }
-    if !symbols.is_empty() {
-        parts.push(format!("symbols: {}", symbols.join(", ")));
-    }
-    if parts.is_empty() { None } else { Some(parts.join(" | ")) }
+    out
 }
 
 fn render_query_text(result: &QueryResult) -> String {
@@ -1448,84 +2073,7 @@ fn render_query_text(result: &QueryResult) -> String {
         ),
     );
     for hit in &result.hits {
-        out.push('\n');
-        match &hit.entry {
-            TableEntry::Fact(f) => {
-                if hit.stale.is_empty() {
-                    push_fmt_line(
-                        &mut out,
-                        format_args!("[fact:{}] {} (score={})", f.kind, f.id, hit.score),
-                    );
-                } else {
-                    push_fmt_line(
-                        &mut out,
-                        format_args!(
-                            "[fact:{}] {} (score={}) {}",
-                            f.kind,
-                            f.id,
-                            hit.score,
-                            hit.stale.join(" ")
-                        ),
-                    );
-                }
-                push_fmt_line(&mut out, format_args!("  summary: {}", f.summary));
-                if !f.detail.is_empty() {
-                    push_fmt_line(&mut out, format_args!("  detail: {}", f.detail));
-                }
-                if let Some(meta) = format_meta_line(&f.crates, &f.paths, &f.symbols) {
-                    push_fmt_line(&mut out, format_args!("  {meta}"));
-                }
-                push_fmt_line(
-                    &mut out,
-                    format_args!("  verified: {} ({})", f.verified_commit, f.verified_date),
-                );
-            }
-            TableEntry::DeadEnd(d) => {
-                push_fmt_line(
-                    &mut out,
-                    format_args!("[dead_end] {} (score={})", d.id, hit.score),
-                );
-                push_fmt_line(&mut out, format_args!("  tried: {}", d.tried));
-                if !d.measured_effect.is_empty() {
-                    push_fmt_line(&mut out, format_args!("  effect: {}", d.measured_effect));
-                }
-                if !d.root_cause.is_empty() {
-                    push_fmt_line(&mut out, format_args!("  cause: {}", d.root_cause));
-                }
-                if !d.class.is_empty() {
-                    push_fmt_line(&mut out, format_args!("  class: {}", d.class));
-                }
-                if let Some(meta) = format_meta_line(&d.crates, &d.paths, &d.symbols) {
-                    push_fmt_line(&mut out, format_args!("  {meta}"));
-                }
-                push_fmt_line(&mut out, format_args!("  commit: {} ({})", d.commit, d.date));
-            }
-            TableEntry::Baseline(b) => {
-                push_fmt_line(
-                    &mut out,
-                    format_args!("[baseline] {} (score={})", b.id, hit.score),
-                );
-                push_fmt_line(
-                    &mut out,
-                    format_args!(
-                        "  workload: {} | machine: {} ({} cores) | wall: {:.2} ms | rss: {:.2} MB",
-                        b.workload, b.machine, b.cores, b.wall_ms, b.rss_mb
-                    ),
-                );
-                if !b.breakdown.is_empty() {
-                    let parts: Vec<String> = b
-                        .breakdown
-                        .iter()
-                        .map(|item| format!("{}={}{}", item.component, item.value, item.unit))
-                        .collect();
-                    push_fmt_line(&mut out, format_args!("  breakdown: {}", parts.join(", ")));
-                }
-                if !b.floor_note.is_empty() {
-                    push_fmt_line(&mut out, format_args!("  floor_note: {}", b.floor_note));
-                }
-                push_fmt_line(&mut out, format_args!("  commit: {} ({})", b.commit, b.date));
-            }
-        }
+        out.push_str(&render_hit_text(hit));
     }
     out
 }
@@ -1535,32 +2083,44 @@ fn render_query_json(result: &QueryResult) -> Result<String, String> {
     for hit in &result.hits {
         let mut hit_fields = BTreeMap::new();
         hit_fields.insert("entry", entry_to_value(&hit.entry)?);
-        hit_fields.insert("score", json::of(&hit.score));
+        hit_fields.insert("score", finite_json_number(hit.score, "score")?);
         hit_fields.insert("stale", string_array(&hit.stale));
         hit_fields.insert("table", json::text(hit.entry.table().as_str()));
         hits_json.push(sorted_object(hit_fields));
     }
     let mut top = BTreeMap::new();
+    top.insert("budget_tokens", json::of(&result.budget_tokens));
     top.insert("hits", json::list(hits_json));
     top.insert("total_matched", json::of(&result.total_matched));
     top.insert("total_scanned", json::of(&result.total_scanned));
+    top.insert("truncated_by_budget", json::of(&result.truncated_by_budget));
     let mut rendered = json::to_string_pretty(&sorted_object(top));
     rendered.push('\n');
     Ok(rendered)
 }
 
 // ---------------------------------------------------------------------------
-// add / refresh / check commands
+// add / refresh / check / prune commands
 // ---------------------------------------------------------------------------
 
 fn run_add(args: &AddArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    let ws_crates = if root.join("Cargo.toml").is_file() {
+        Some(load_workspace_crates(root)?)
+    } else {
+        None
+    };
+
     match &args.entry {
         TableEntry::Fact(fact_in) => {
             let mut fact = fact_in.clone();
             let computed = compute_path_hashes(root, &fact.paths)?;
             for (k, v) in computed {
                 fact.path_hashes.insert(k, v);
+            }
+            let errs = validate_fact_constraints(&fact, ws_crates.as_ref());
+            if !errs.is_empty() {
+                return Err(format!("refused fact:\n  {}", errs.join("\n  ")));
             }
             let loaded = load_facts(root);
             if !loaded.errors.is_empty() {
@@ -1579,7 +2139,18 @@ fn run_add(args: &AddArgs) -> Result<String, String> {
                 entries.len()
             ))
         }
-        TableEntry::DeadEnd(de) => {
+        TableEntry::DeadEnd(de_in) => {
+            let mut de = de_in.clone();
+            let computed = compute_path_hashes(root, &de.paths)?;
+            for (k, v) in computed {
+                de.path_hashes.insert(k, v);
+            }
+            if let Some(ref valid) = ws_crates {
+                let errs = validate_dead_end_crates(&de, valid);
+                if !errs.is_empty() {
+                    return Err(format!("refused dead_end:\n  {}", errs.join("\n  ")));
+                }
+            }
             let loaded = load_dead_ends(root);
             if !loaded.errors.is_empty() {
                 return Err(format!(
@@ -1588,12 +2159,12 @@ fn run_add(args: &AddArgs) -> Result<String, String> {
                 ));
             }
             let mut entries = loaded.entries;
-            let action =
-                upsert_by_id(&mut entries, de.clone(), args.overwrite, "dead_ends", |e| &e.id)?;
+            let de_id = de.id.clone();
+            let hash_count = de.path_hashes.len();
+            let action = upsert_by_id(&mut entries, de, args.overwrite, "dead_ends", |e| &e.id)?;
             save_dead_ends(root, &mut entries)?;
             Ok(format!(
-                "kb: {action} dead_ends/{} (total: {})\n",
-                de.id,
+                "kb: {action} dead_ends/{de_id} (path_hashes: {hash_count}, total: {})\n",
                 entries.len()
             ))
         }
@@ -1640,13 +2211,40 @@ fn upsert_by_id<T>(
     }
 }
 
+fn resolve_refresh_commit(root: &Path, explicit: Option<&str>) -> Result<String, String> {
+    if let Some(commit) = explicit {
+        return Ok(commit.to_owned());
+    }
+    let out = git(root, &["rev-parse", "--short=10", "HEAD"]).map_err(|e| {
+        format!("cannot determine HEAD commit ({e}); pass \"commit\" explicitly")
+    })?;
+    let trimmed = out.trim();
+    if !is_commit_hex(trimmed) {
+        return Err(format!(
+            "git rev-parse --short=10 HEAD returned non-hex {trimmed:?}; pass \"commit\" explicitly"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_refresh_date(explicit: Option<&str>) -> String {
+    match explicit {
+        Some(d) => d.to_owned(),
+        None => utc_now().split('T').next().unwrap_or("1970-01-01").to_owned(),
+    }
+}
+
 fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    let target_ids: Vec<String> = match &args.id {
+        Some(single) => vec![single.clone()],
+        None => args.ids.clone(),
+    };
     let loaded = load_facts(root);
     if !loaded.existed {
         return Err(format!(
-            "cannot refresh {:?}: {} does not exist",
-            args.id,
+            "cannot refresh {}: {} does not exist",
+            target_ids.join(", "),
             TableKind::Facts.path_under(root).display()
         ));
     }
@@ -1656,57 +2254,97 @@ fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
             loaded.errors.join("\n  ")
         ));
     }
+    let verified_commit = resolve_refresh_commit(root, args.commit.as_deref())?;
+    let verified_date = resolve_refresh_date(args.date.as_deref());
+
     let mut entries = loaded.entries;
-    let Some(entry) = entries.iter_mut().find(|e| e.id == args.id) else {
-        return Err(format!("facts entry {:?} not found in facts.jsonl", args.id));
-    };
-    let refreshed_hashes = compute_path_hashes(root, &entry.paths)?;
-    let hash_count = refreshed_hashes.len();
-    entry.path_hashes = refreshed_hashes;
-    if let Some(ref commit) = args.commit {
-        entry.verified_commit = commit.clone();
+    for target in &target_ids {
+        if !entries.iter().any(|e| e.id == *target) {
+            return Err(format!("facts entry {target:?} not found in facts.jsonl"));
+        }
     }
-    if let Some(ref date) = args.date {
-        entry.verified_date = date.clone();
+
+    let mut total_hashes = 0usize;
+    for target in &target_ids {
+        let Some(entry) = entries.iter_mut().find(|e| e.id == *target) else {
+            return Err(format!("facts entry {target:?} not found in facts.jsonl"));
+        };
+        let refreshed_hashes = compute_path_hashes(root, &entry.paths)?;
+        if entry.scope.as_deref() != Some("host") && refreshed_hashes.is_empty() {
+            return Err(format!(
+                "facts/{target}: refresh produced empty path_hashes for non-host entry"
+            ));
+        }
+        total_hashes += refreshed_hashes.len();
+        entry.path_hashes = refreshed_hashes;
+        entry.verified_commit = verified_commit.clone();
+        entry.verified_date = verified_date.clone();
     }
-    let verified_commit = entry.verified_commit.clone();
-    let verified_date = entry.verified_date.clone();
+
     save_facts(root, &mut entries)?;
-    Ok(format!(
-        "kb: refreshed facts/{} (path_hashes: {hash_count}, verified: {verified_commit} {verified_date})\n",
-        args.id
-    ))
+    if target_ids.len() == 1 {
+        Ok(format!(
+            "kb: refreshed facts/{} (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n",
+            target_ids[0]
+        ))
+    } else {
+        Ok(format!(
+            "kb: refreshed {} facts [{}] (path_hashes: {total_hashes}, verified: {verified_commit} {verified_date})\n",
+            target_ids.len(),
+            target_ids.join(", ")
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
 struct CheckReport {
     facts_count: usize,
+    facts_bytes: u64,
     dead_ends_count: usize,
     baselines_count: usize,
+    stale_facts_count: usize,
     errors: Vec<String>,
     stale_warnings: Vec<String>,
 }
 
 impl CheckReport {
-    fn passed(&self, fail_on_stale: bool) -> bool {
-        self.errors.is_empty() && (!fail_on_stale || self.stale_warnings.is_empty())
+    fn passed(&self, args: &CheckArgs) -> bool {
+        if !self.errors.is_empty() {
+            return false;
+        }
+        match args.effective_max_stale() {
+            Some(max_stale) => (self.stale_facts_count as u64) <= max_stale,
+            None => true,
+        }
     }
 
-    fn render(&self) -> String {
+    fn render(&self, args: &CheckArgs) -> String {
         let mut out = String::new();
         push_fmt_line(
             &mut out,
             format_args!(
-                "kb check: facts={}, dead_ends={}, baselines={}, errors={}, stale={}",
+                "kb check: facts={} ({} bytes), dead_ends={}, baselines={}, errors={}, stale={}",
                 self.facts_count,
+                self.facts_bytes,
                 self.dead_ends_count,
                 self.baselines_count,
                 self.errors.len(),
-                self.stale_warnings.len()
+                self.stale_facts_count
             ),
         );
         for warn in &self.stale_warnings {
             push_fmt_line(&mut out, format_args!("  stale: {warn}"));
+        }
+        if let Some(max_stale) = args.effective_max_stale()
+            && (self.stale_facts_count as u64) > max_stale
+        {
+            push_fmt_line(
+                &mut out,
+                format_args!(
+                    "  error: stale facts ({}) exceed max_stale ({max_stale})",
+                    self.stale_facts_count
+                ),
+            );
         }
         for err in &self.errors {
             push_fmt_line(&mut out, format_args!("  error: {err}"));
@@ -1721,12 +2359,17 @@ fn run_check(args: &CheckArgs) -> CheckReport {
     if !kb_dir.is_dir() {
         return CheckReport {
             facts_count: 0,
+            facts_bytes: 0,
             dead_ends_count: 0,
             baselines_count: 0,
+            stale_facts_count: 0,
             errors: vec![format!("KB directory does not exist: {}", kb_dir.display())],
             stale_warnings: Vec::new(),
         };
     }
+
+    let facts_path = TableKind::Facts.path_under(root);
+    let facts_bytes = std::fs::metadata(&facts_path).map(|m| m.len()).unwrap_or(0);
 
     let facts = load_facts(root);
     let dead_ends = load_dead_ends(root);
@@ -1737,512 +2380,186 @@ fn run_check(args: &CheckArgs) -> CheckReport {
     errors.extend(dead_ends.errors);
     errors.extend(baselines.errors);
 
+    if let Some(max_bytes) = args.max_facts_bytes
+        && facts_bytes > max_bytes
+    {
+        errors.push(format!(
+            "facts.jsonl is {facts_bytes} bytes, exceeding max_facts_bytes={max_bytes}"
+        ));
+    }
+
+    let ws_crates = if args.strict_crates {
+        match load_workspace_crates(root) {
+            Ok(crates) => Some(crates),
+            Err(err) => {
+                errors.push(format!("strict_crates failed to load workspace crates: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut hash_cache = BTreeMap::new();
     let mut stale_warnings = Vec::new();
+    let mut stale_facts_count = 0usize;
     for fact in &facts.entries {
-        for tag in fact_staleness_tags(root, fact, &mut hash_cache) {
-            stale_warnings.push(format!("{}: {tag}", fact.id));
+        errors.extend(validate_fact_constraints(fact, ws_crates.as_ref()));
+        let tags = fact_staleness_tags(root, fact, &mut hash_cache);
+        if !tags.is_empty() {
+            stale_facts_count += 1;
+            for tag in tags {
+                stale_warnings.push(format!("{}: {tag}", fact.id));
+            }
+        }
+    }
+
+    if let Some(ref valid) = ws_crates {
+        for de in &dead_ends.entries {
+            errors.extend(validate_dead_end_crates(de, valid));
         }
     }
 
     CheckReport {
         facts_count: facts.entries.len(),
+        facts_bytes,
         dead_ends_count: dead_ends.entries.len(),
         baselines_count: baselines.entries.len(),
+        stale_facts_count,
         errors,
         stale_warnings,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Legacy agents/annoyances/*.json migration
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-struct MigrateSummary {
-    scanned: usize,
-    migrated_facts: usize,
-    migrated_dead_ends: usize,
-    skipped_closed: usize,
-    skipped_unanchored: usize,
-    skipped_duplicate: usize,
-    skipped_malformed: usize,
-    total_facts: usize,
-    total_dead_ends: usize,
+#[derive(Debug, Clone)]
+struct PruneReport {
+    dry_run: bool,
+    before_count: usize,
+    after_count: usize,
+    dropped_migrated: usize,
+    dropped_missing: usize,
+    dropped_changed: usize,
+    crates_cleaned_entries: usize,
+    crates_removed_count: usize,
+    dropped: Vec<(String, &'static str)>,
 }
 
-impl MigrateSummary {
+impl PruneReport {
     fn render(&self) -> String {
-        format!(
-            "kb migrate_annoyances: scanned={}, migrated_facts={}, migrated_dead_ends={}, skipped_closed={}, skipped_unanchored={}, skipped_duplicate={}, skipped_malformed={} (total facts={}, dead_ends={})\n",
-            self.scanned,
-            self.migrated_facts,
-            self.migrated_dead_ends,
-            self.skipped_closed,
-            self.skipped_unanchored,
-            self.skipped_duplicate,
-            self.skipped_malformed,
-            self.total_facts,
-            self.total_dead_ends
-        )
-    }
-}
-
-fn json_field_text(obj: &Map, key: &str) -> String {
-    match obj.get(key) {
-        Some(Value::Text(s)) => s.as_str().trim().to_owned(),
-        Some(Value::List(items)) => {
-            let parts: Vec<&str> = items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .collect();
-            parts.join("; ")
-        }
-        _ => String::new(),
-    }
-}
-
-fn is_trivial_text(s: &str) -> bool {
-    let lower = s.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || matches!(
-            lower.as_str(),
-            "none" | "none needed" | "none needed now" | "n/a" | "na" | "-" | "nothing"
-        )
-}
-
-fn normalize_migrated_id(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() || lower == '.' || lower == '_' || lower == '-' {
-            if lower == '-' {
-                if !prev_dash && !out.is_empty() {
-                    out.push('-');
-                    prev_dash = true;
-                }
-            } else {
-                out.push(lower);
-                prev_dash = false;
-            }
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}
-
-fn first_sentence_summary(text: &str, max_chars: usize) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<&str>>().join(" ");
-    if flat.chars().count() <= max_chars {
-        return flat;
-    }
-    let bytes = flat.as_bytes();
-    let mut cut_byte = 0usize;
-    for (count, (idx, ch)) in flat.char_indices().enumerate() {
-        if count >= max_chars {
-            break;
-        }
-        let end = idx + ch.len_utf8();
-        if count >= 40 && (ch == '.' || ch == ';') {
-            let prev_is_dot = idx > 0 && bytes[idx - 1] == b'.';
-            let next_is_space = end < bytes.len() && bytes[end].is_ascii_whitespace();
-            if !prev_is_dot && next_is_space {
-                return flat[..end].to_owned();
-            }
-        }
-        cut_byte = end;
-    }
-    let truncated = flat[..cut_byte].trim_end();
-    format!("{truncated}...")
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut cut_byte = 0usize;
-    for (count, (idx, ch)) in text.char_indices().enumerate() {
-        if count >= max_chars {
-            break;
-        }
-        cut_byte = idx + ch.len_utf8();
-    }
-    format!("{}...", text[..cut_byte].trim_end())
-}
-
-fn strip_line_suffix(token: &str) -> &str {
-    let without_anchor = token.split('#').next().unwrap_or(token);
-    if let Some((base, tail)) = without_anchor.rsplit_once(':')
-        && !tail.is_empty()
-        && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b':')
-    {
-        return base;
-    }
-    without_anchor
-}
-
-fn extract_crates_paths_symbols(
-    root: &Path,
-    texts: &[&str],
-) -> (Vec<String>, Vec<String>, Vec<String>, BTreeMap<String, String>) {
-    let mut crates = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    let mut symbols = BTreeSet::new();
-    let mut path_hashes = BTreeMap::new();
-
-    for text in texts {
-        // 1. Scan whitespace-delimited tokens for repo paths and crate names.
-        for raw_tok in text.split_whitespace() {
-            let trimmed = raw_tok.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
-                )
-            });
-            let trimmed = trimmed.trim_end_matches(['.', ':']);
-            let cand = strip_line_suffix(trimmed);
-
-            if REPO_PATH_PREFIXES.iter().any(|p| cand.starts_with(p))
-                && let Ok(norm) = normalize_rel_path(cand)
-            {
-                if let Some(after_crates) = norm.strip_prefix("crates/")
-                    && let Some(crate_name) = after_crates.split('/').next()
-                    && !crate_name.is_empty()
-                {
-                    crates.insert(crate_name.to_owned());
-                }
-                let full = root.join(&norm);
-                if let Ok(meta) = std::fs::metadata(&full) {
-                    if meta.is_file() {
-                        if let Ok(bytes) = std::fs::read(&full) {
-                            path_hashes.insert(norm.clone(), sha256_hex(&bytes));
-                            paths.insert(norm);
-                        }
-                    } else if meta.is_dir() && norm.contains('/') {
-                        paths.insert(norm);
-                    }
-                }
-            }
-
-            // Crate-name pattern detection (blaze-*, blaze_*, hir-*, rustc_*, bstd, scripts).
-            for piece in trimmed.split(['/', ':', '(', ')', ',', ';']) {
-                let p = piece.trim_matches(|c: char| {
-                    !c.is_ascii_alphanumeric() && c != '-' && c != '_'
-                });
-                if p.len() < 4 || p.len() > 40 {
-                    continue;
-                }
-                if p.starts_with("blaze-") || p.starts_with("hir-") {
-                    crates.insert(p.to_ascii_lowercase());
-                } else if let Some(rest) = p.strip_prefix("blaze_")
-                    && !rest.is_empty()
-                    && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                {
-                    crates.insert(format!("blaze-{}", rest.replace('_', "-")));
-                } else if p == "bstd" || p == "scripts" || p == "astlog" || p == "syntax-tree" {
-                    crates.insert(p.to_owned());
-                }
-            }
-        }
-
-        // 2. Scan backticked spans for Rust symbol names.
-        let mut rest = *text;
-        while let Some(open) = rest.find('`') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find('`') else { break };
-            let span = after[..close].trim();
-            rest = &after[close + 1..];
-            if symbols.len() >= 8 {
-                continue;
-            }
-            if is_candidate_symbol(span) {
-                symbols.insert(span.to_owned());
-            }
-        }
-    }
-
-    (
-        crates.into_iter().collect(),
-        paths.into_iter().collect(),
-        symbols.into_iter().collect(),
-        path_hashes,
-    )
-}
-
-fn is_candidate_symbol(span: &str) -> bool {
-    if span.len() < 3 || span.len() > 64 {
-        return false;
-    }
-    if span.contains(' ') || span.contains('/') || span.contains('.') || span.starts_with('-') {
-        return false;
-    }
-    let valid_chars = span
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
-    if !valid_chars {
-        return false;
-    }
-    let has_path_sep = span.contains("::");
-    let has_underscore = span.contains('_');
-    let has_upper_and_lower =
-        span.chars().any(|c| c.is_ascii_uppercase()) && span.chars().any(|c| c.is_ascii_lowercase());
-    has_path_sep || has_underscore || has_upper_and_lower
-}
-
-fn looks_like_dead_end(obj: &Map, what: &str, cause: &str) -> bool {
-    if !json_field_text(obj, "tried").is_empty() {
-        return true;
-    }
-    let combined = format!("{what} {cause}").to_ascii_lowercase();
-    combined.contains("dead end")
-        || combined.contains("dead-end")
-        || combined.contains("reverted")
-        || combined.contains("abandoned")
-}
-
-fn run_migrate_annoyances(args: &MigrateArgs) -> Result<MigrateSummary, String> {
-    let root = Path::new(&args.root);
-    let legacy_dir = root.join(LEGACY_ANNOYANCES_DIR);
-    if !legacy_dir.is_dir() {
-        return Err(format!(
-            "legacy annoyances directory does not exist: {}",
-            legacy_dir.display()
-        ));
-    }
-
-    let existing_facts = load_facts(root);
-    if !existing_facts.errors.is_empty() {
-        return Err(format!(
-            "cannot migrate into corrupt facts.jsonl:\n  {}",
-            existing_facts.errors.join("\n  ")
-        ));
-    }
-    let existing_dead_ends = load_dead_ends(root);
-    if !existing_dead_ends.errors.is_empty() {
-        return Err(format!(
-            "cannot migrate into corrupt dead_ends.jsonl:\n  {}",
-            existing_dead_ends.errors.join("\n  ")
-        ));
-    }
-
-    let mut facts_by_id: BTreeMap<String, FactEntry> = existing_facts
-        .entries
-        .into_iter()
-        .map(|e| (e.id.clone(), e))
-        .collect();
-    let mut dead_ends_by_id: BTreeMap<String, DeadEndEntry> = existing_dead_ends
-        .entries
-        .into_iter()
-        .map(|e| (e.id.clone(), e))
-        .collect();
-
-    let mut json_files = Vec::new();
-    let dir_iter = std::fs::read_dir(&legacy_dir)
-        .map_err(|e| format!("failed to read {}: {e}", legacy_dir.display()))?;
-    for entry_res in dir_iter {
-        let entry = entry_res
-            .map_err(|e| format!("failed to read entry in {}: {e}", legacy_dir.display()))?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
-            json_files.push(path);
-        }
-    }
-    json_files.sort();
-
-    let mut summary = MigrateSummary::default();
-
-    for path in json_files {
-        summary.scanned += 1;
-        let raw_text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => {
-                summary.skipped_malformed += 1;
-                continue;
-            }
-        };
-        // Strict (blaze-json): a legacy file with a repeated key now counts as malformed.
-        let value = match json::parse(&raw_text) {
-            Ok(v) => v,
-            Err(_) => {
-                summary.skipped_malformed += 1;
-                continue;
-            }
-        };
-        let Some(obj) = value.as_map() else {
-            summary.skipped_malformed += 1;
-            continue;
-        };
-
-        let state = {
-            let s = json_field_text(obj, "state");
-            if s.is_empty() { json_field_text(obj, "status") } else { s }
-        };
-        let state_lower = state.to_ascii_lowercase();
-        let is_open = state_lower.is_empty()
-            || state_lower == "open"
-            || state_lower.starts_with("open:")
-            || state_lower.starts_with("open ")
-            || state_lower.contains("partly")
-            || state_lower.contains("not compiled")
-            || state_lower.contains("not built")
-            || state_lower.contains("pending");
-
-        let prevention = json_field_text(obj, "prevention");
-        let workaround = json_field_text(obj, "workaround");
-        let class = json_field_text(obj, "class");
-
-        if !is_open {
-            summary.skipped_closed += 1;
-            continue;
-        }
-
-        let what = {
-            let w = json_field_text(obj, "what");
-            if w.is_empty() { json_field_text(obj, "annoyance") } else { w }
-        };
-        if what.is_empty() {
-            summary.skipped_malformed += 1;
-            continue;
-        }
-
-        let raw_id = {
-            let id_field = json_field_text(obj, "id");
-            if !id_field.is_empty() {
-                id_field
-            } else {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("migrated")
-                    .to_owned()
-            }
-        };
-        let norm_id = normalize_migrated_id(&raw_id);
-        if norm_id.is_empty() {
-            summary.skipped_malformed += 1;
-            continue;
-        }
-
-        if facts_by_id.contains_key(&norm_id) || dead_ends_by_id.contains_key(&norm_id) {
-            summary.skipped_duplicate += 1;
-            continue;
-        }
-
-        let date_raw = json_field_text(obj, "date");
-        let date = if is_iso_date(&date_raw) { date_raw } else { "1970-01-01".to_owned() };
-        let where_field = json_field_text(obj, "where");
-        let area_field = json_field_text(obj, "area");
-        let cause = json_field_text(obj, "cause");
-        let fix = json_field_text(obj, "fix");
-
-        let (crates, paths, symbols, path_hashes) = extract_crates_paths_symbols(
-            root,
-            &[&where_field, &area_field, &what, &cause, &workaround, &prevention, &fix],
+        let mode = if self.dry_run { " [dry-run]" } else { "" };
+        let mut out = String::new();
+        push_fmt_line(
+            &mut out,
+            format_args!(
+                "kb prune{mode}: before={}, after={}, dropped_migrated={}, dropped_missing={}, dropped_changed={}, crates_cleaned_entries={}, crates_removed={}",
+                self.before_count,
+                self.after_count,
+                self.dropped_migrated,
+                self.dropped_missing,
+                self.dropped_changed,
+                self.crates_cleaned_entries,
+                self.crates_removed_count
+            ),
         );
-
-        if looks_like_dead_end(obj, &what, &cause) {
-            let tried_field = json_field_text(obj, "tried");
-            let tried = if tried_field.is_empty() {
-                first_sentence_summary(&what, 240)
-            } else {
-                truncate_chars(&tried_field, 400)
-            };
-            let measured_effect = {
-                let cost = json_field_text(obj, "cost");
-                if !cost.is_empty() {
-                    truncate_chars(&cost, 300)
-                } else {
-                    truncate_chars(&what, 300)
-                }
-            };
-            let root_cause = if !cause.is_empty() {
-                truncate_chars(&cause, 400)
-            } else {
-                truncate_chars(&what, 400)
-            };
-            let dead_end = DeadEndEntry {
-                id: norm_id.clone(),
-                crates,
-                paths,
-                symbols,
-                tried,
-                measured_effect,
-                root_cause,
-                class: truncate_chars(&class, 160),
-                commit: "migrated-annoyance".to_owned(),
-                date,
-            };
-            dead_ends_by_id.insert(norm_id, dead_end);
-            summary.migrated_dead_ends += 1;
-        } else {
-            if paths.is_empty() {
-                summary.skipped_unanchored += 1;
-                continue;
-            }
-            let mut detail_parts = Vec::new();
-            detail_parts.push(truncate_chars(&what, 600));
-            if !where_field.is_empty() {
-                detail_parts.push(format!("where: {}", truncate_chars(&where_field, 200)));
-            } else if !area_field.is_empty() {
-                detail_parts.push(format!("area: {}", truncate_chars(&area_field, 200)));
-            }
-            if !cause.is_empty() {
-                detail_parts.push(format!("cause: {}", truncate_chars(&cause, 300)));
-            }
-            if !is_trivial_text(&workaround) {
-                detail_parts.push(format!("workaround: {}", truncate_chars(&workaround, 300)));
-            }
-            if !is_trivial_text(&prevention) {
-                detail_parts.push(format!("prevention: {}", truncate_chars(&prevention, 300)));
-            }
-            if !is_trivial_text(&class) {
-                detail_parts.push(format!("class: {}", truncate_chars(&class, 160)));
-            }
-            if !is_trivial_text(&fix) {
-                detail_parts.push(format!("fix: {}", truncate_chars(&fix, 240)));
-            }
-
-            let kind = if norm_id.starts_with("h-") || norm_id.starts_with("howto-") {
-                "howto".to_owned()
-            } else {
-                "gotcha".to_owned()
-            };
-
-            let fact = FactEntry {
-                id: norm_id.clone(),
-                kind,
-                crates,
-                paths,
-                symbols,
-                summary: first_sentence_summary(&what, 180),
-                detail: detail_parts.join(" | "),
-                verified_commit: "migrated-annoyance".to_owned(),
-                verified_date: date,
-                path_hashes,
-            };
-            facts_by_id.insert(norm_id, fact);
-            summary.migrated_facts += 1;
+        for (id, reason) in &self.dropped {
+            push_fmt_line(&mut out, format_args!("  drop ({reason}): {id}"));
         }
+        out
+    }
+}
+
+fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
+    let root = Path::new(&args.root);
+    let loaded = load_facts_lenient(root);
+    if !loaded.existed {
+        return Err(format!(
+            "cannot prune: {} does not exist",
+            TableKind::Facts.path_under(root).display()
+        ));
+    }
+    if !loaded.errors.is_empty() {
+        return Err(format!(
+            "cannot prune corrupt facts.jsonl:\n  {}",
+            loaded.errors.join("\n  ")
+        ));
+    }
+    let ws_crates = if args.clean_crates {
+        Some(load_workspace_crates(root)?)
+    } else {
+        None
+    };
+
+    let before_count = loaded.entries.len();
+    let mut hash_cache = BTreeMap::new();
+    let mut kept = Vec::with_capacity(before_count);
+    let mut dropped = Vec::new();
+    let mut dropped_migrated = 0usize;
+    let mut dropped_missing = 0usize;
+    let mut dropped_changed = 0usize;
+    let mut crates_cleaned_entries = 0usize;
+    let mut crates_removed_count = 0usize;
+
+    for mut fact in loaded.entries {
+        if args.drop_migrated
+            && (fact.verified_commit == "migrated-annoyance"
+                || !is_commit_hex(&fact.verified_commit))
+        {
+            dropped_migrated += 1;
+            dropped.push((fact.id, "migrated"));
+            continue;
+        }
+
+        let mut has_missing =
+            fact.scope.as_deref() != Some("host") && fact.path_hashes.is_empty();
+        let mut has_changed = false;
+        for (rel_path, expected) in &fact.path_hashes {
+            match read_disk_hash_cached(root, rel_path, &mut hash_cache) {
+                DiskHash::Missing => has_missing = true,
+                DiskHash::Hash(actual) if actual != *expected => has_changed = true,
+                DiskHash::Hash(_) => {}
+            }
+        }
+
+        if args.drop_missing && has_missing {
+            dropped_missing += 1;
+            dropped.push((fact.id, "missing"));
+            continue;
+        }
+        if args.drop_changed && has_changed {
+            dropped_changed += 1;
+            dropped.push((fact.id, "changed"));
+            continue;
+        }
+
+        if let Some(ref valid) = ws_crates {
+            let before_crates = fact.crates.len();
+            fact.crates.retain(|c| is_valid_crate(c, valid));
+            let removed = before_crates - fact.crates.len();
+            if removed > 0 {
+                crates_cleaned_entries += 1;
+                crates_removed_count += removed;
+            }
+        }
+        kept.push(fact);
     }
 
-    let mut facts_vec: Vec<FactEntry> = facts_by_id.into_values().collect();
-    let mut dead_ends_vec: Vec<DeadEndEntry> = dead_ends_by_id.into_values().collect();
-    save_facts(root, &mut facts_vec)?;
-    save_dead_ends(root, &mut dead_ends_vec)?;
-
-    let baselines_path = TableKind::Baselines.path_under(root);
-    if !baselines_path.exists() {
-        write_atomic(&baselines_path, "")?;
+    dropped.sort_by(|a, b| a.0.cmp(&b.0));
+    let after_count = kept.len();
+    if !args.dry_run {
+        save_facts(root, &mut kept)?;
     }
 
-    summary.total_facts = facts_vec.len();
-    summary.total_dead_ends = dead_ends_vec.len();
-    Ok(summary)
+    Ok(PruneReport {
+        dry_run: args.dry_run,
+        before_count,
+        after_count,
+        dropped_migrated,
+        dropped_missing,
+        dropped_changed,
+        crates_cleaned_entries,
+        crates_removed_count,
+        dropped,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2278,6 +2595,19 @@ fn selftest_write(path: &Path, content: &str) {
     }
 }
 
+fn selftest_seed_workspace(root: &Path) {
+    selftest_write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    for pkg in ["blaze-cli", "blaze-cas", "blaze-lir", "other-crate"] {
+        selftest_write(
+            &root.join(format!("crates/{pkg}/Cargo.toml")),
+            &format!("[package]\nname = \"{pkg}\"\nversion = \"0.0.0\"\n"),
+        );
+    }
+}
+
 fn parse_cmd_ok(val: &Value) -> Command {
     match parse_command_value(val) {
         Ok(cmd) => cmd,
@@ -2288,30 +2618,36 @@ fn parse_cmd_ok(val: &Value) -> Command {
 fn parse_add_ok(val: &Value) -> AddArgs {
     match parse_cmd_ok(val) {
         Command::Add(a) => *a,
-        Command::Query(_)
-        | Command::Refresh(_)
-        | Command::Check(_)
-        | Command::MigrateAnnoyances(_) => fail(SCRIPT, "selftest expected Add command"),
+        Command::Query(_) | Command::Refresh(_) | Command::Check(_) | Command::Prune(_) => {
+            fail(SCRIPT, "selftest expected Add command")
+        }
     }
 }
 
 fn parse_query_ok(val: &Value) -> QueryArgs {
     match parse_cmd_ok(val) {
         Command::Query(q) => *q,
-        Command::Add(_)
-        | Command::Refresh(_)
-        | Command::Check(_)
-        | Command::MigrateAnnoyances(_) => fail(SCRIPT, "selftest expected Query command"),
+        Command::Add(_) | Command::Refresh(_) | Command::Check(_) | Command::Prune(_) => {
+            fail(SCRIPT, "selftest expected Query command")
+        }
     }
 }
 
 fn parse_refresh_ok(val: &Value) -> RefreshArgs {
     match parse_cmd_ok(val) {
         Command::Refresh(r) => r,
-        Command::Query(_)
-        | Command::Add(_)
-        | Command::Check(_)
-        | Command::MigrateAnnoyances(_) => fail(SCRIPT, "selftest expected Refresh command"),
+        Command::Query(_) | Command::Add(_) | Command::Check(_) | Command::Prune(_) => {
+            fail(SCRIPT, "selftest expected Refresh command")
+        }
+    }
+}
+
+fn parse_prune_ok(val: &Value) -> PruneArgs {
+    match parse_cmd_ok(val) {
+        Command::Prune(p) => p,
+        Command::Query(_) | Command::Add(_) | Command::Refresh(_) | Command::Check(_) => {
+            fail(SCRIPT, "selftest expected Prune command")
+        }
     }
 }
 
@@ -2320,13 +2656,64 @@ fn selftest() {
     let root = tmp.path();
     let root_str = root.to_string_lossy().into_owned();
 
-    // Seed workspace files for SHA-256 anchoring.
+    // Seed synthetic Cargo workspace and files for SHA-256 anchoring.
+    selftest_seed_workspace(root);
     let cli_main = root.join("crates/blaze-cli/src/main.rs");
     let cas_lib = root.join("crates/blaze-cas/src/lib.rs");
+    let lir_dce = root.join("crates/blaze-lir/src/dce.rs");
     selftest_write(&cli_main, "fn main() { /* v1 */ }\n");
     selftest_write(&cas_lib, "pub fn open_store() {}\n");
+    selftest_write(&lir_dce, "pub enum ValFixup {}\n");
 
-    // 1. add + canonical sort + duplicate-ID refusal + overwrite: true + unknown field refusal.
+    // 0. Deleted legacy command `migrate_annoyances` is refused (Rule 24).
+    expect(
+        SCRIPT,
+        parse_command_value(&json!({"command": "migrate_annoyances", "root": root_str})).is_err(),
+        "migrate_annoyances must be deleted and refused",
+    );
+
+    // 1. Tightened FactEntry schema refusals: vague "fact" kind, non-hex commit, unknown field,
+    //    bad scope, summary > 160, detail > 500, unanchored non-host, invalid crate.
+    expect(
+        SCRIPT,
+        parse_command_value(&json!({
+            "command": "add",
+            "root": root_str,
+            "table": "facts",
+            "entry": {
+                "id": "bad-kind",
+                "kind": "fact",
+                "paths": ["crates/blaze-cli/src/main.rs"],
+                "summary": "Vague kind rejected",
+                "detail": "d",
+                "verified_commit": "abc1234",
+                "verified_date": "2026-11-30"
+            }
+        }))
+        .is_err(),
+        "vague kind \"fact\" must be refused",
+    );
+
+    expect(
+        SCRIPT,
+        parse_command_value(&json!({
+            "command": "add",
+            "root": root_str,
+            "table": "facts",
+            "entry": {
+                "id": "bad-commit",
+                "kind": "gotcha",
+                "paths": ["crates/blaze-cli/src/main.rs"],
+                "summary": "Non-hex commit rejected",
+                "detail": "d",
+                "verified_commit": "migrated-annoyance",
+                "verified_date": "2026-11-30"
+            }
+        }))
+        .is_err(),
+        "verified_commit \"migrated-annoyance\" must be refused",
+    );
+
     expect(
         SCRIPT,
         parse_command_value(&json!({
@@ -2335,11 +2722,11 @@ fn selftest() {
             "table": "facts",
             "entry": {
                 "id": "bad-unknown",
-                "kind": "fact",
+                "kind": "invariant",
                 "summary": "x",
                 "detail": "y",
                 "verified_commit": "abc1234",
-                "verified_date": "2026-11-26",
+                "verified_date": "2026-11-30",
                 "unexpected_key": 1
             }
         }))
@@ -2347,24 +2734,103 @@ fn selftest() {
         "unknown field inside entry must be refused",
     );
 
+    let add_unanchored = parse_add_ok(&json!({
+        "command": "add",
+        "root": root_str,
+        "table": "facts",
+        "entry": {
+            "id": "unanchored-non-host",
+            "kind": "gotcha",
+            "crates": ["blaze-cli"],
+            "paths": [],
+            "summary": "Unanchored non-host entry must fail",
+            "detail": "Needs file anchor or scope host",
+            "verified_commit": "abc1234",
+            "verified_date": "2026-11-30"
+        }
+    }));
+    expect(
+        SCRIPT,
+        run_add(&add_unanchored).is_err(),
+        "non-host fact with empty path_hashes must be refused",
+    );
+
+    let add_bad_crate = parse_add_ok(&json!({
+        "command": "add",
+        "root": root_str,
+        "table": "facts",
+        "entry": {
+            "id": "bad-crate-fact",
+            "kind": "gotcha",
+            "crates": ["nonexistent-crate"],
+            "paths": ["crates/blaze-cli/src/main.rs"],
+            "summary": "Invalid crate refused",
+            "detail": "Not in workspace Cargo.toml",
+            "verified_commit": "abc1234",
+            "verified_date": "2026-11-30"
+        }
+    }));
+    expect(
+        SCRIPT,
+        run_add(&add_bad_crate).is_err(),
+        "unknown crate must be refused against live workspace",
+    );
+
+    let long_summary = "x".repeat(MAX_FACT_SUMMARY_CHARS + 1);
+    let add_long_summary = parse_add_ok(&json!({
+        "command": "add",
+        "root": root_str,
+        "table": "facts",
+        "entry": {
+            "id": "too-long-summary",
+            "kind": "gotcha",
+            "crates": ["workspace"],
+            "paths": ["crates/blaze-cli/src/main.rs"],
+            "summary": long_summary,
+            "detail": "ok",
+            "verified_commit": "abc1234",
+            "verified_date": "2026-11-30"
+        }
+    }));
+    expect(SCRIPT, run_add(&add_long_summary).is_err(), "summary > 160 chars must be refused");
+
+    let long_detail = "d".repeat(MAX_FACT_DETAIL_CHARS + 1);
+    let add_long_detail = parse_add_ok(&json!({
+        "command": "add",
+        "root": root_str,
+        "table": "facts",
+        "entry": {
+            "id": "too-long-detail",
+            "kind": "gotcha",
+            "crates": ["workspace"],
+            "paths": ["crates/blaze-cli/src/main.rs"],
+            "summary": "ok summary",
+            "detail": long_detail,
+            "verified_commit": "abc1234",
+            "verified_date": "2026-11-30"
+        }
+    }));
+    expect(SCRIPT, run_add(&add_long_detail).is_err(), "detail > 500 chars must be refused");
+
+    // 2. Valid adds: anchored invariant, anchored gotcha, host-scoped gotcha, dead_end with anchor, baseline.
     let add_z = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "facts",
         "entry": {
-            "id": "z-cas-open",
-            "kind": "fact",
-            "crates": ["blaze-cas"],
-            "paths": ["crates/blaze-cas/src/lib.rs"],
-            "symbols": ["open_store"],
-            "summary": "Lazy store open avoids mapping bloom eagerly",
-            "detail": "Bloom mapping is deferred until unmapped probes run.",
+            "id": "z-lir-valfixup",
+            "kind": "invariant",
+            "crates": ["blaze-lir"],
+            "paths": ["crates/blaze-lir/src/dce.rs"],
+            "symbols": ["ValFixup"],
+            "summary": "Non-RPO LIR passes record ValFixup for forward value refs",
+            "detail": "copy_remapped_with_fixups records ValFixup when val_map[old] == NONE and patches after.",
             "verified_commit": "aaa1111",
-            "verified_date": "2026-11-26"
+            "verified_date": "2026-11-30"
         }
     }));
     let res = run_add(&add_z).unwrap_or_else(|e| fail(SCRIPT, &format!("add z failed: {e}")));
-    expect(SCRIPT, res.contains("added facts/z-cas-open"), "add z reports added");
+    expect(SCRIPT, res.contains("added facts/z-lir-valfixup"), "add z reports added");
 
     let add_a = parse_add_ok(&json!({
         "command": "add",
@@ -2379,66 +2845,73 @@ fn selftest() {
             "summary": "CLI entrypoint uses exact startup clock",
             "detail": "Avoid calling malloc_zone_statistics twice on no-op check.",
             "verified_commit": "bbb2222",
-            "verified_date": "2026-11-26"
+            "verified_date": "2026-11-30"
         }
     }));
-    let _ = run_add(&add_a).unwrap_or_else(|e| fail(SCRIPT, &format!("add a failed: {e}")));
+    let _msg = run_add(&add_a).unwrap_or_else(|e| fail(SCRIPT, &format!("add a failed: {e}")));
+
+    let add_host = parse_add_ok(&json!({
+        "command": "add",
+        "root": root_str,
+        "table": "facts",
+        "entry": {
+            "id": "h-macos-apfs",
+            "kind": "howto",
+            "crates": ["workspace"],
+            "paths": [],
+            "symbols": [],
+            "scope": "host",
+            "summary": "Use /bin/cp -Rc on macOS for APFS clones",
+            "detail": "Homebrew GNU cp rejects -c; invoke BSD /bin/cp -Rc explicitly.",
+            "verified_commit": "ccc3333",
+            "verified_date": "2026-11-30"
+        }
+    }));
+    let _msg = run_add(&add_host).unwrap_or_else(|e| fail(SCRIPT, &format!("add host failed: {e}")));
 
     // Verify canonical sort by id and sorted keys in JSONL.
     let facts_raw = std::fs::read_to_string(TableKind::Facts.path_under(root))
         .unwrap_or_else(|e| fail(SCRIPT, &format!("read facts.jsonl: {e}")));
     let fact_lines: Vec<&str> = facts_raw.lines().collect();
-    expect(SCRIPT, fact_lines.len() == 2, "facts.jsonl has 2 lines");
+    expect(SCRIPT, fact_lines.len() == 3, "facts.jsonl has 3 lines");
     expect(
         SCRIPT,
         fact_lines[0].contains("\"id\":\"a-cli-entry\"")
-            && fact_lines[1].contains("\"id\":\"z-cas-open\""),
+            && fact_lines[1].contains("\"id\":\"h-macos-apfs\"")
+            && fact_lines[2].contains("\"id\":\"z-lir-valfixup\""),
         "facts.jsonl is canonically sorted by id",
     );
-    expect(
-        SCRIPT,
-        fact_lines[0].starts_with("{\"crates\":"),
-        "facts.jsonl writes sorted keys",
-    );
+    expect(SCRIPT, fact_lines[0].starts_with("{\"crates\":"), "facts.jsonl writes sorted keys");
 
-    // Duplicate ID refused by default.
-    expect(
-        SCRIPT,
-        run_add(&add_a).is_err(),
-        "duplicate id must be refused when overwrite is false",
-    );
-
-    // Overwrite succeeds and preserves line count.
+    // Duplicate ID refused by default, overwrite works.
+    expect(SCRIPT, run_add(&add_a).is_err(), "duplicate id refused when overwrite=false");
     let mut add_a_overwrite = add_a.clone();
     add_a_overwrite.overwrite = true;
     let upd = run_add(&add_a_overwrite)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("overwrite failed: {e}")));
     expect(SCRIPT, upd.contains("updated facts/a-cli-entry"), "overwrite reports updated");
 
-    // Missing anchored path fails loud.
-    let add_missing = parse_add_ok(&json!({
+    // DeadEnd with file anchor + dir anchor + crate-only + symbol-only.
+    let add_de_file = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
-        "table": "facts",
+        "table": "dead_ends",
         "entry": {
-            "id": "missing-path-fact",
-            "kind": "fact",
-            "paths": ["crates/does-not-exist/src/lib.rs"],
-            "summary": "Missing file should fail",
-            "detail": "Rule 3",
-            "verified_commit": "ccc3333",
-            "verified_date": "2026-11-26"
+            "id": "de-cas-anchor",
+            "crates": ["blaze-cas"],
+            "paths": ["crates/blaze-cas/src/lib.rs"],
+            "symbols": ["open_store"],
+            "tried": "Eagerly mapping all bloom filters on open",
+            "measured_effect": "+0.9 ms startup",
+            "root_cause": "Unnecessary mmap faults",
+            "class": "eager-mmap",
+            "commit": "ddd4444",
+            "date": "2026-11-30"
         }
     }));
-    let missing_err = run_add(&add_missing);
-    expect(
-        SCRIPT,
-        missing_err.as_ref().is_err_and(|e| e.contains("crates/does-not-exist/src/lib.rs")),
-        "missing anchored path fails loud naming the path",
-    );
+    let _msg = run_add(&add_de_file).unwrap_or_else(|e| fail(SCRIPT, &format!("add de file: {e}")));
 
-    // Add a dead_end and a baseline for cross-table ranking tests.
-    let add_de = parse_add_ok(&json!({
+    let add_de_prefix = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "dead_ends",
@@ -2447,15 +2920,16 @@ fn selftest() {
             "crates": ["blaze-cli"],
             "paths": ["crates/blaze-cli"],
             "symbols": ["run_noop"],
-            "tried": "Tried caching mmap handles across runs",
+            "tried": "Caching mmap handles across runs",
             "measured_effect": "+0.4 ms slower on warm check",
             "root_cause": "Extra lock contention on startup",
             "class": "premature-cache",
             "commit": "ddd4444",
-            "date": "2026-11-26"
+            "date": "2026-11-30"
         }
     }));
-    let _ = run_add(&add_de).unwrap_or_else(|e| fail(SCRIPT, &format!("add dead_end failed: {e}")));
+    let _msg =
+        run_add(&add_de_prefix).unwrap_or_else(|e| fail(SCRIPT, &format!("add de prefix: {e}")));
 
     let add_crate_only = parse_add_ok(&json!({
         "command": "add",
@@ -2466,16 +2940,16 @@ fn selftest() {
             "crates": ["blaze-cli"],
             "paths": [],
             "symbols": [],
-            "tried": "Tried eagerly spawning worker pool on noop",
+            "tried": "Eagerly spawning worker pool on noop",
             "measured_effect": "+1.2 ms startup",
             "root_cause": "Thread creation dominates 4ms budget",
             "class": "startup-overhead",
             "commit": "eee5555",
-            "date": "2026-11-26"
+            "date": "2026-11-30"
         }
     }));
-    let _ = run_add(&add_crate_only)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("add crate_only dead_end failed: {e}")));
+    let _msg = run_add(&add_crate_only)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("add crate_only dead_end: {e}")));
 
     let add_sym_only = parse_add_ok(&json!({
         "command": "add",
@@ -2486,16 +2960,16 @@ fn selftest() {
             "crates": ["other-crate"],
             "paths": [],
             "symbols": ["special_probe_sym"],
-            "tried": "Tried binary search in tiny table",
+            "tried": "Binary search in tiny table",
             "measured_effect": "No speedup",
             "root_cause": "Branch misprediction",
             "class": "micro-opt",
             "commit": "fff6666",
-            "date": "2026-11-26"
+            "date": "2026-11-30"
         }
     }));
-    let _ = run_add(&add_sym_only)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("add sym_only dead_end failed: {e}")));
+    let _msg = run_add(&add_sym_only)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("add sym_only dead_end: {e}")));
 
     let add_bl = parse_add_ok(&json!({
         "command": "add",
@@ -2506,7 +2980,7 @@ fn selftest() {
             "machine": "macos-aarch64",
             "cores": 18,
             "commit": "aaa1111",
-            "date": "2026-11-26",
+            "date": "2026-11-30",
             "workload": "noop_startup",
             "wall_ms": 4.69,
             "rss_mb": 7.9,
@@ -2517,18 +2991,22 @@ fn selftest() {
             "floor_note": "startup floor keyword marker"
         }
     }));
-    let _ = run_add(&add_bl).unwrap_or_else(|e| fail(SCRIPT, &format!("add baseline failed: {e}")));
+    let _msg = run_add(&add_bl).unwrap_or_else(|e| fail(SCRIPT, &format!("add baseline: {e}")));
 
-    // 2. query ranking: exact path (+100) > prefix path (+60) > crate (+50) > symbol (+40) > text (+20).
+    // 3. Query ranking: exact path (+100) > prefix (+60) > crate (+50) > symbol (+40) > BM25.
     let q_rank = parse_query_ok(&json!({
         "command": "query",
         "root": root_str,
         "paths": ["crates/blaze-cli/src/main.rs"],
         "crates": ["blaze-cli"],
         "symbols": ["special_probe_sym"],
-        "text": "marker",
-        "format": "json"
+        "text": "marker"
     }));
+    expect(SCRIPT, q_rank.format == QueryFormat::Tab, "default query format is tab");
+    expect(SCRIPT, !q_rank.include_stale, "default include_stale is false");
+    expect(SCRIPT, q_rank.limit == 8, "default query limit is 8");
+    expect(SCRIPT, q_rank.budget_tokens == 800, "default budget_tokens is 800");
+
     let q_res = run_query(&q_rank).unwrap_or_else(|e| fail(SCRIPT, &format!("query failed: {e}")));
     let ids: Vec<&str> = q_res.hits.iter().map(|h| h.entry.id()).collect();
     expect(
@@ -2538,66 +3016,97 @@ fn selftest() {
             "de-prefix-match",          // prefix path (60) + crate (50) = 110
             "de-crate-only",            // crate (50)
             "de-symbol-only",           // symbol (40)
-            "macos-arm64-noop-aaa1111", // text (20)
+            "macos-arm64-noop-aaa1111", // BM25(marker) > 0
         ],
         &format!("unexpected ranking order: {ids:?}"),
     );
+    let q_tab = render_query_tab(&q_res);
+    expect(
+        SCRIPT,
+        q_tab.starts_with("table\tkind\tid\tscore\tstatus\tcrates\tpaths\tsummary\tdetail\n")
+            && q_tab.contains("\ta-cli-entry\t"),
+        "tab format renders clean TSV table",
+    );
     let q_json = render_query_json(&q_res)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("render_query_json failed: {e}")));
+    expect(SCRIPT, json::parse(&q_json).is_ok(), "query json output parses cleanly");
+
+    // Identifier-aware BM25 matches CamelCase `ValFixup` when queried as `val_fixup` or `fixup`.
+    let q_bm25 = parse_query_ok(&json!({
+        "command": "query",
+        "root": root_str,
+        "text": "val_fixup"
+    }));
+    let bm25_res =
+        run_query(&q_bm25).unwrap_or_else(|e| fail(SCRIPT, &format!("bm25 query failed: {e}")));
     expect(
         SCRIPT,
-        json::parse(&q_json).is_ok(),
-        "query json output parses cleanly",
+        bm25_res.hits.first().is_some_and(|h| h.entry.id() == "z-lir-valfixup" && h.score > 0.0),
+        "identifier-aware BM25 matches ValFixup via snake_case query",
     );
 
-    // An unknown field is refused naming it.
-    let unknown = parse_command_value(&json!({"command": "check", "root": root_str, "fail_on_stal": true}));
+    // Budget tokens truncates hits cleanly when tight.
+    let q_budget = parse_query_ok(&json!({
+        "command": "query",
+        "root": root_str,
+        "crates": ["blaze-cli"],
+        "budget_tokens": 10
+    }));
+    let budget_res =
+        run_query(&q_budget).unwrap_or_else(|e| fail(SCRIPT, &format!("budget query failed: {e}")));
     expect(
         SCRIPT,
-        unknown.as_ref().is_err_and(|InputError(msg)| msg.contains("fail_on_stal")),
-        &format!("an unknown field is refused naming it: {:?}", unknown.err().map(|it| it.0)),
+        budget_res.hits.len() == 1 && budget_res.truncated_by_budget,
+        "tight budget_tokens truncates to 1 hit and sets truncated_by_budget",
     );
 
-    // A repeated key on disk is refused (blaze-json is strict; the old reader kept the last).
-    let repeated = json::parse("{\"id\":\"a\",\"id\":\"b\"}");
-    expect(SCRIPT, repeated.is_err(), "a repeated key in a JSONL line is refused");
+    // 4. DeadEnd review warning when anchored file changes.
+    selftest_write(&cas_lib, "pub fn open_store() { /* changed */ }\n");
+    let q_de = parse_query_ok(&json!({
+        "command": "query",
+        "root": root_str,
+        "paths": ["crates/blaze-cas/src/lib.rs"],
+        "tables": ["dead_ends"]
+    }));
+    let de_res = run_query(&q_de).unwrap_or_else(|e| fail(SCRIPT, &format!("query de: {e}")));
+    expect(
+        SCRIPT,
+        de_res.hits.len() == 1
+            && de_res.hits[0].stale.iter().any(|t| t.contains("[REVIEW: anchored file changed]")),
+        &format!("dead_end must surface [REVIEW: anchored file changed], got {:?}", de_res.hits),
+    );
 
-    // Golden: one table line's exact bytes (keys sorted, compact, floats as written before).
-    let golden = BaselineEntry {
-        id: "g".to_owned(),
-        machine: "m".to_owned(),
-        cores: 18,
-        commit: "c".to_owned(),
-        date: "2026-11-27".to_owned(),
-        workload: "w \"q\"".to_owned(),
-        wall_ms: 4.0,
-        rss_mb: 2000.8,
-        breakdown: vec![BreakdownItem { component: "dyld".to_owned(), value: 0.11, unit: "ms".to_owned() }],
-        floor_note: String::new(),
+    // 5. Staleness exclusion, x0.25 penalty, batch refresh, and check ratchets.
+    let check_strict = CheckArgs {
+        root: root_str.clone(),
+        fail_on_stale: true,
+        max_stale: None,
+        max_facts_bytes: Some(DEFAULT_MAX_FACTS_BYTES),
+        strict_crates: true,
     };
-    let golden_line = baseline_to_value(&golden)
-        .and_then(|it| encode_jsonl_lines(&[it]))
-        .unwrap_or_else(|e| fail(SCRIPT, &e));
-    expect(
-        SCRIPT,
-        golden_line
-            == "{\"breakdown\":[{\"component\":\"dyld\",\"unit\":\"ms\",\"value\":0.11}],\"commit\":\"c\",\
-                \"cores\":18,\"date\":\"2026-11-27\",\"floor_note\":\"\",\"id\":\"g\",\"machine\":\"m\",\
-                \"rss_mb\":2000.8,\"wall_ms\":4.0,\"workload\":\"w \\\"q\\\"\"}\n",
-        &format!("a baseline line is the bytes the old writer wrote: {golden_line}"),
-    );
-
-    // 3. SHA-256 staleness lifecycle: fresh -> edit -> stale -> refresh -> fresh -> delete -> missing.
-    let check_strict = CheckArgs { root: root_str.clone(), fail_on_stale: true };
     let chk_fresh = run_check(&check_strict);
     expect(
         SCRIPT,
-        chk_fresh.passed(true) && chk_fresh.stale_warnings.is_empty(),
-        &format!("fresh KB should pass strict check: {}", chk_fresh.render()),
+        chk_fresh.passed(&check_strict) && chk_fresh.stale_facts_count == 0,
+        &format!("fresh KB should pass strict check: {}", chk_fresh.render(&check_strict)),
     );
 
-    // Edit anchored file -> [STALE: changed ... since bbb2222].
+    // Edit anchored file -> excluded by default (`include_stale: false`), penalized x0.25 when true.
     selftest_write(&cli_main, "fn main() { /* v2 modified */ }\n");
+    let q_stale_default = parse_query_ok(&json!({
+        "command": "query",
+        "root": root_str,
+        "paths": ["crates/blaze-cli/src/main.rs"],
+        "tables": ["facts"]
+    }));
+    let res_default = run_query(&q_stale_default)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale default: {e}")));
+    expect(
+        SCRIPT,
+        res_default.hits.is_empty(),
+        "stale fact omitted by default when include_stale=false",
+    );
+
     let q_stale_on = parse_query_ok(&json!({
         "command": "query",
         "root": root_str,
@@ -2606,217 +3115,151 @@ fn selftest() {
         "include_stale": true
     }));
     let res_stale_on = run_query(&q_stale_on)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale on failed: {e}")));
-    expect(SCRIPT, res_stale_on.hits.len() == 1, "stale fact included when include_stale=true");
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale on: {e}")));
     expect(
         SCRIPT,
-        res_stale_on.hits[0]
-            .stale
-            .iter()
-            .any(|t| t == "[STALE: changed crates/blaze-cli/src/main.rs since bbb2222]"),
-        &format!("expected changed stale tag, got {:?}", res_stale_on.hits[0].stale),
-    );
-    let text_out = render_query_text(&res_stale_on);
-    expect(
-        SCRIPT,
-        text_out.contains("[STALE: changed crates/blaze-cli/src/main.rs since bbb2222]"),
-        "text output surfaces stale tag",
+        res_stale_on.hits.len() == 1 && (res_stale_on.hits[0].score - 25.0).abs() < 0.01,
+        &format!("stale fact score must be penalized x0.25 (25.0), got {:?}", res_stale_on.hits),
     );
 
-    let mut q_stale_off = q_stale_on.clone();
-    q_stale_off.include_stale = false;
-    let res_stale_off = run_query(&q_stale_off)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("query stale off failed: {e}")));
-    expect(SCRIPT, res_stale_off.hits.is_empty(), "stale fact omitted when include_stale=false");
-
+    // Check ratchets: fail_on_stale vs max_stale: Some(1) vs max_facts_bytes.
     let chk_stale = run_check(&check_strict);
+    expect(SCRIPT, !chk_stale.passed(&check_strict), "fail_on_stale fails on 1 stale fact");
+    let check_allow_1 = CheckArgs {
+        root: root_str.clone(),
+        fail_on_stale: false,
+        max_stale: Some(1),
+        max_facts_bytes: Some(DEFAULT_MAX_FACTS_BYTES),
+        strict_crates: true,
+    };
+    expect(SCRIPT, chk_stale.passed(&check_allow_1), "max_stale: 1 passes on 1 stale fact");
+    let check_tiny_bytes = CheckArgs {
+        root: root_str.clone(),
+        fail_on_stale: false,
+        max_stale: None,
+        max_facts_bytes: Some(16),
+        strict_crates: true,
+    };
+    let chk_bytes = run_check(&check_tiny_bytes);
     expect(
         SCRIPT,
-        !chk_stale.passed(true) && chk_stale.passed(false) && chk_stale.stale_warnings.len() == 1,
-        "check reports stale warning and respects fail_on_stale",
+        !chk_bytes.passed(&check_tiny_bytes)
+            && chk_bytes.errors.iter().any(|e| e.contains("max_facts_bytes")),
+        "max_facts_bytes ratchet fails when exceeded",
     );
 
-    // Refresh updates path_hashes, commit, and date -> fresh again.
-    let refresh_cmd = parse_refresh_ok(&json!({
+    // Refresh validation: id and ids mutually exclusive; batch refresh updates multiple entries.
+    expect(
+        SCRIPT,
+        parse_command_value(&json!({
+            "command": "refresh",
+            "root": root_str,
+            "id": "a-cli-entry",
+            "ids": ["z-lir-valfixup"]
+        }))
+        .is_err(),
+        "refresh must refuse both id and ids",
+    );
+    expect(
+        SCRIPT,
+        parse_command_value(&json!({"command": "refresh", "root": root_str})).is_err(),
+        "refresh must require id or ids",
+    );
+    let refresh_batch = parse_refresh_ok(&json!({
         "command": "refresh",
         "root": root_str,
-        "id": "a-cli-entry",
-        "commit": "999ffff",
-        "date": "2026-11-27"
+        "ids": ["a-cli-entry", "z-lir-valfixup"],
+        "commit": "999ffff"
     }));
-    let ref_out = run_refresh(&refresh_cmd)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("refresh failed: {e}")));
-    expect(SCRIPT, ref_out.contains("999ffff"), "refresh reports updated commit");
+    let ref_out = run_refresh(&refresh_batch)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("batch refresh failed: {e}")));
+    expect(SCRIPT, ref_out.contains("refreshed 2 facts"), "batch refresh reports count");
     let chk_after_refresh = run_check(&check_strict);
     expect(
         SCRIPT,
-        chk_after_refresh.passed(true) && chk_after_refresh.stale_warnings.is_empty(),
-        "check is fresh after refresh",
+        chk_after_refresh.passed(&check_strict) && chk_after_refresh.stale_facts_count == 0,
+        "check is fresh after batch refresh",
     );
 
-    // Delete anchored file -> [STALE: missing ...], refresh fails loud.
-    if let Err(err) = std::fs::remove_file(&cli_main) {
-        fail(SCRIPT, &format!("selftest remove_file failed: {err}"));
-    }
-    let res_missing = run_query(&q_stale_on)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("query missing failed: {e}")));
+    // 6. Prune command (dry_run + apply) on legacy facts fixture.
+    let prune_tmp =
+        TempDir::new("kb-selftest-prune-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let prune_root = prune_tmp.path();
+    let prune_root_str = prune_root.to_string_lossy().into_owned();
+    selftest_seed_workspace(prune_root);
+    let p_keep = prune_root.join("crates/blaze-cli/src/keep.rs");
+    let p_chg = prune_root.join("crates/blaze-cas/src/chg.rs");
+    selftest_write(&p_keep, "pub fn keep() {}\n");
+    selftest_write(&p_chg, "pub fn chg_v1() {}\n");
+    let keep_hash = sha256_hex(b"pub fn keep() {}\n");
+    let chg_hash_old = sha256_hex(b"pub fn chg_v0() {}\n");
+    let miss_hash = sha256_hex(b"deleted");
+    let legacy_jsonl = [
+        format!(
+            "{{\"crates\":[\"blaze-cli\",\"bogus-crate\"],\"detail\":\"d\",\"id\":\"1-keep-clean\",\"kind\":\"invariant\",\"path_hashes\":{{\"crates/blaze-cli/src/keep.rs\":\"{keep_hash}\"}},\"paths\":[\"crates/blaze-cli/src/keep.rs\"],\"summary\":\"Fresh entry with bad crate\",\"symbols\":[],\"verified_commit\":\"aaa1111\",\"verified_date\":\"2026-11-30\"}}"
+        ),
+        format!(
+            "{{\"crates\":[\"blaze-cas\"],\"detail\":\"d\",\"id\":\"2-changed\",\"kind\":\"gotcha\",\"path_hashes\":{{\"crates/blaze-cas/src/chg.rs\":\"{chg_hash_old}\"}},\"paths\":[\"crates/blaze-cas/src/chg.rs\"],\"summary\":\"Changed file\",\"symbols\":[],\"verified_commit\":\"aaa1111\",\"verified_date\":\"2026-11-30\"}}"
+        ),
+        format!(
+            "{{\"crates\":[\"blaze-cli\"],\"detail\":\"d\",\"id\":\"3-missing\",\"kind\":\"gotcha\",\"path_hashes\":{{\"crates/blaze-cli/src/gone.rs\":\"{miss_hash}\"}},\"paths\":[\"crates/blaze-cli/src/gone.rs\"],\"summary\":\"Missing file\",\"symbols\":[],\"verified_commit\":\"aaa1111\",\"verified_date\":\"2026-11-30\"}}"
+        ),
+        format!(
+            "{{\"crates\":[\"blaze-cli\"],\"detail\":\"d\",\"id\":\"4-migrated\",\"kind\":\"fact\",\"path_hashes\":{{\"crates/blaze-cli/src/keep.rs\":\"{keep_hash}\"}},\"paths\":[\"crates/blaze-cli/src/keep.rs\"],\"summary\":\"Legacy migrated\",\"symbols\":[],\"verified_commit\":\"migrated-annoyance\",\"verified_date\":\"2026-11-12\"}}"
+        ),
+        "{\"crates\":[\"workspace\"],\"detail\":\"d\",\"id\":\"5-host\",\"kind\":\"howto\",\"path_hashes\":{},\"paths\":[],\"scope\":\"host\",\"summary\":\"Host fact\",\"symbols\":[],\"verified_commit\":\"aaa1111\",\"verified_date\":\"2026-11-30\"}".to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+    selftest_write(&TableKind::Facts.path_under(prune_root), &legacy_jsonl);
+
+    let prune_dry = parse_prune_ok(&json!({"command": "prune", "root": prune_root_str}));
+    expect(SCRIPT, prune_dry.dry_run, "prune defaults to dry_run=true");
+    let dry_rep =
+        run_prune(&prune_dry).unwrap_or_else(|e| fail(SCRIPT, &format!("prune dry failed: {e}")));
     expect(
         SCRIPT,
-        res_missing.hits[0]
-            .stale
-            .iter()
-            .any(|t| t == "[STALE: missing crates/blaze-cli/src/main.rs]"),
-        &format!("expected missing stale tag, got {:?}", res_missing.hits[0].stale),
+        dry_rep.before_count == 5
+            && dry_rep.after_count == 3
+            && dry_rep.dropped_migrated == 1
+            && dry_rep.dropped_missing == 1
+            && dry_rep.dropped_changed == 0
+            && dry_rep.crates_cleaned_entries == 1
+            && dry_rep.crates_removed_count == 1,
+        &format!("unexpected dry prune report: {}", dry_rep.render()),
     );
+    let still_raw = std::fs::read_to_string(TableKind::Facts.path_under(prune_root))
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("read after dry prune: {e}")));
+    expect(SCRIPT, still_raw.lines().count() == 5, "dry_run must not modify disk");
+
+    let prune_apply = parse_prune_ok(&json!({
+        "command": "prune",
+        "root": prune_root_str,
+        "drop_changed": true,
+        "dry_run": false
+    }));
+    let apply_rep = run_prune(&prune_apply)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("prune apply failed: {e}")));
     expect(
         SCRIPT,
-        run_refresh(&refresh_cmd).is_err(),
-        "refresh must fail loud when anchored file is deleted",
+        apply_rep.after_count == 2 && apply_rep.dropped_changed == 1,
+        &format!("unexpected apply prune report: {}", apply_rep.render()),
     );
-
-    // 4. check catches duplicate IDs, unsorted lines, and bad schemas.
-    let bad_tmp = TempDir::new("kb-selftest-bad-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let bad_root = bad_tmp.path();
-    let bad_root_str = bad_root.to_string_lossy().into_owned();
-    let line_b = r#"{"crates":[],"detail":"d","id":"b-id","kind":"fact","path_hashes":{},"paths":[],"summary":"s","symbols":[],"verified_commit":"abc","verified_date":"2026-11-26"}"#;
-    let line_a = r#"{"crates":[],"detail":"d","id":"a-id","kind":"fact","path_hashes":{},"paths":[],"summary":"s","symbols":[],"verified_commit":"abc","verified_date":"2026-11-26"}"#;
-    selftest_write(
-        &TableKind::Facts.path_under(bad_root),
-        &format!("{line_b}\n{line_a}\n{line_a}\n"),
-    );
-    selftest_write(
-        &TableKind::Baselines.path_under(bad_root),
-        "{\"id\":\"bad-bl\",\"machine\":\"m\",\"cores\":0,\"commit\":\"c\",\"date\":\"2026-99-99\",\"workload\":\"w\",\"wall_ms\":-1.0,\"rss_mb\":1.0,\"breakdown\":[],\"floor_note\":\"\",\"extra\":1}\n",
-    );
-    let bad_chk = run_check(&CheckArgs { root: bad_root_str, fail_on_stale: false });
+    let pruned_check_args = CheckArgs {
+        root: prune_root_str,
+        fail_on_stale: true,
+        max_stale: None,
+        max_facts_bytes: Some(DEFAULT_MAX_FACTS_BYTES),
+        strict_crates: true,
+    };
+    let pruned_chk = run_check(&pruned_check_args);
     expect(
         SCRIPT,
-        !bad_chk.passed(false),
-        "check must fail on duplicate, unsorted, and bad schema lines",
-    );
-    let joined_errs = bad_chk.errors.join("\n");
-    expect(SCRIPT, joined_errs.contains("unsorted id"), &format!("missing unsorted err: {joined_errs}"));
-    expect(SCRIPT, joined_errs.contains("duplicate id"), &format!("missing duplicate err: {joined_errs}"));
-    expect(SCRIPT, joined_errs.contains("baselines.jsonl:1"), &format!("missing schema err: {joined_errs}"));
-
-    // 5. migrate_annoyances on a synthetic temp agents/annoyances/ fixture.
-    let mig_tmp = TempDir::new("kb-selftest-mig-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let mig_root = mig_tmp.path();
-    let mig_root_str = mig_root.to_string_lossy().into_owned();
-    selftest_write(&mig_root.join("crates/blaze-cli/src/main.rs"), "fn main() {}\n");
-    selftest_write(
-        &mig_root.join("agents/annoyances/open-cli.json"),
-        r#"{
-  "id": "open-cli-gotcha",
-  "date": "2026-11-20",
-  "where": "crates/blaze-cli/src/main.rs (`Engine::check`)",
-  "what": "Opening store twice allocates duplicate arenas.",
-  "cause": "Two startup callers invoked open independently.",
-  "workaround": "Pass the opened handle down.",
-  "state": "open"
-}"#,
-    );
-    selftest_write(
-        &mig_root.join("agents/annoyances/fixed-with-prev.json"),
-        r#"{
-  "id": "fixed-with-prevention",
-  "date": "2026-11-19",
-  "where": "crates/blaze-cas",
-  "what": "Corrupt bloom file was ignored silently.",
-  "prevention": "Always run DST with planted CorruptBloom.",
-  "state": "fixed"
-}"#,
-    );
-    selftest_write(
-        &mig_root.join("agents/annoyances/fixed-noise.json"),
-        r#"{
-  "id": "fixed-noise-row",
-  "date": "2026-11-18",
-  "where": "crates/blaze-cli",
-  "what": "Typo in comment.",
-  "workaround": "none",
-  "state": "fixed"
-}"#,
-    );
-    selftest_write(
-        &mig_root.join("agents/annoyances/reverted-exp.json"),
-        r#"{
-  "id": "reverted-mmap-cache",
-  "date": "2026-11-21",
-  "where": "crates/blaze-cli/src/main.rs",
-  "what": "Tried global mmap cache and reverted because warm check regressed by 1.1 ms.",
-  "cause": "Extra lock on hot path.",
-  "class": "dead-end-cache",
-  "state": "open"
-}"#,
-    );
-    selftest_write(
-        &mig_root.join("agents/annoyances/open-unanchored.json"),
-        r#"{
-  "id": "open-unanchored-note",
-  "date": "2026-11-18",
-  "where": "deleted/legacy/harness.py",
-  "what": "Ephemeral lane note referencing no live file in the repo.",
-  "state": "open"
-}"#,
-    );
-    selftest_write(
-        &mig_root.join("agents/annoyances/broken.json"),
-        "{ not valid json",
+        pruned_chk.passed(&pruned_check_args) && pruned_chk.facts_count == 2,
+        &format!("pruned KB must pass strict check: {}", pruned_chk.render(&pruned_check_args)),
     );
 
-    let mig_res = run_migrate_annoyances(&MigrateArgs { root: mig_root_str.clone() })
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("migrate_annoyances failed: {e}")));
-    expect(
-        SCRIPT,
-        mig_res.scanned == 6
-            && mig_res.migrated_facts == 1
-            && mig_res.migrated_dead_ends == 1
-            && mig_res.skipped_closed == 2
-            && mig_res.skipped_unanchored == 1
-            && mig_res.skipped_malformed == 1,
-        &format!("unexpected migrate summary: {}", mig_res.render()),
-    );
-
-    // Verify migrated KB passes strict check (all anchored files hashed cleanly).
-    let mig_chk = run_check(&CheckArgs { root: mig_root_str.clone(), fail_on_stale: true });
-    expect(
-        SCRIPT,
-        mig_chk.passed(true) && mig_chk.facts_count == 1 && mig_chk.dead_ends_count == 1,
-        &format!("migrated KB failed strict check: {}", mig_chk.render()),
-    );
-
-    // Verify migrated fact extracted crates, paths, symbols, and path_hashes.
-    let mig_facts = load_facts(mig_root);
-    let cli_fact = mig_facts
-        .entries
-        .iter()
-        .find(|f| f.id == "open-cli-gotcha")
-        .unwrap_or_else(|| fail(SCRIPT, "missing migrated open-cli-gotcha"));
-    expect(
-        SCRIPT,
-        cli_fact.crates.iter().any(|c| c == "blaze-cli")
-            && cli_fact.paths.iter().any(|p| p == "crates/blaze-cli/src/main.rs")
-            && cli_fact.symbols.iter().any(|s| s == "Engine::check")
-            && cli_fact.path_hashes.contains_key("crates/blaze-cli/src/main.rs"),
-        &format!("migrated fact missing extracted anchors: {cli_fact:?}"),
-    );
-
-    // Verify idempotency on second migrate run.
-    let mig_res_2 = run_migrate_annoyances(&MigrateArgs { root: mig_root_str })
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("second migrate_annoyances failed: {e}")));
-    expect(
-        SCRIPT,
-        mig_res_2.migrated_facts == 0
-            && mig_res_2.migrated_dead_ends == 0
-            && mig_res_2.skipped_duplicate == 2
-            && mig_res_2.total_facts == 1
-            && mig_res_2.total_dead_ends == 1,
-        &format!("second migrate run must be idempotent: {}", mig_res_2.render()),
-    );
-
-    drop(mig_tmp);
-    drop(bad_tmp);
+    drop(prune_tmp);
     drop(tmp);
     write_stdout(&format!("{SCRIPT} selftest: ok\n"));
 }
@@ -2833,6 +3276,7 @@ fn main_with(cmd: &Command) {
                 Err(err) => fail(SCRIPT, &err),
             };
             let out = match args.format {
+                QueryFormat::Tab => render_query_tab(&result),
                 QueryFormat::Text => render_query_text(&result),
                 QueryFormat::Json => match render_query_json(&result) {
                     Ok(s) => s,
@@ -2851,16 +3295,16 @@ fn main_with(cmd: &Command) {
         },
         Command::Check(args) => {
             let report = run_check(args);
-            let text = report.render();
-            if report.passed(args.fail_on_stale) {
+            let text = report.render(args);
+            if report.passed(args) {
                 write_stdout(&text);
             } else {
                 write_stderr(&text);
                 exit(1);
             }
         }
-        Command::MigrateAnnoyances(args) => match run_migrate_annoyances(args) {
-            Ok(summary) => write_stdout(&summary.render()),
+        Command::Prune(args) => match run_prune(args) {
+            Ok(report) => write_stdout(&report.render()),
             Err(err) => fail(SCRIPT, &err),
         },
     }

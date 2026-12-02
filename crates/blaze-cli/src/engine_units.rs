@@ -791,6 +791,203 @@ fn read_back<'f>(
 /// from it.
 /// `stood`: the sweep's proof that no layout row moved ([`Stood::of`]); without it the read back
 /// is not taken.
+/// Outcome of attempting to verify an already-held pack or adopt a local `.crate` archive from
+/// cargo's cache in parallel across pool workers before falling back to serial `fetch::run`.
+#[derive(Clone, Copy)]
+enum PreAdopt {
+    /// Pack is already verified in `sources_dir` or freshly unpacked & published from cargo cache.
+    Ready(ContentId),
+    /// Not satisfied locally (needs HTTPS download, git adoption, or full refusal diagnostics).
+    Fallback,
+}
+
+/// Worker error for parallel `.crate` adoption.
+enum PreAdoptError {
+    Task(bstd::task::TaskError),
+}
+
+impl From<bstd::task::TaskError> for PreAdoptError {
+    fn from(error: bstd::task::TaskError) -> Self {
+        PreAdoptError::Task(error)
+    }
+}
+
+/// Parallel pre-adoption of independent registry `.crate` archives for a discovery wave using
+/// [`crate::par_split`]: verifies already-held source packs and unpacks/hashes `.crate` tarballs
+/// from `<cargo_home>/registry/cache` concurrently across `workers`, publishing each verified
+/// pack atomically into `sources_dir`. Any unit missing from local caches (or any `Unit::Git`
+/// entry / corrupted archive) returns [`PreAdopt::Fallback`] so the coordinator runs `fetch::run`
+/// with full network fetching and refusal diagnostics.
+fn pre_adopt_crates_parallel<'f>(
+    cx: &Cx,
+    lock: &blaze_manifest::lock::Lock<'static>,
+    pending: &[(usize, Name)],
+    env: &FetchEnv<'_>,
+    workers: core::num::NonZeroU32,
+    frame: &'f Frame,
+) -> Result<Vec<PreAdopt, &'f Frame>, CliError> {
+    use bstd::fs::{Content, Durable, FsKind};
+    use bstd::mem::Bytes;
+    use bstd::path::Path;
+
+    let mut out = Vec::with_capacity_in(pending.len(), frame);
+    out.resize(pending.len(), PreAdopt::Fallback);
+    if pending.len() < 2 || workers.get() <= 1 {
+        return Ok(out);
+    }
+    let span = cx.span("fetch: parallel crate unpack and hash");
+    let sources = crate::fetch::sources_dir(&span, env)?;
+    let scratch = Frame::new(bstd::mem::Tag::Other)
+        .map_err(|_| CliError::Text { what: "a scratch frame for parallel crate adoption could not be reserved" })?;
+    let erased = blaze_own::Erased::new(&scratch);
+    let scratch_alloc = erased.handle();
+    let Ok(planned) = blaze_fetch::plan::plan(lock, scratch_alloc) else {
+        return Ok(out);
+    };
+    let units = planned.units.as_slice();
+    let index = blaze_drive::fetch_task::index(units, scratch_alloc);
+
+    // Open cargo's `registry/cache` crates.io folder list once on the coordinator (read-only).
+    let mut cache_folders: Vec<Path, &Frame> = Vec::new_in(&scratch);
+    let cargo_registry = if let Some(home) = env.cargo_home {
+        if let Ok(reg_path) = Path::new("registry")
+            && let Ok(reg) = env.fs.home(&span, home, &reg_path)
+        {
+            let reg = reg.read_only();
+            if let Ok(cache_path) = Path::new("cache")
+                && let Ok(Some(entries)) = reg.entries(&span, &cache_path)
+            {
+                for (name, _) in entries.iter().filter(|(name, _)| blaze_fetch::local::crates_io_folder(name)) {
+                    if let Ok(sub) = Path::new(name) {
+                        cache_folders.push(cache_path.join(&sub));
+                    }
+                }
+            }
+            Some(reg)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    struct CrateTarget<'a> {
+        package: blaze_manifest::lock::LockId,
+        name: &'a str,
+        version: &'a str,
+        sha256: [u8; 32],
+        key: ContentId,
+        archive: Option<blaze_fetch::local::ArchiveName>,
+    }
+    struct Job<'a> {
+        target: Option<CrateTarget<'a>>,
+        result: PreAdopt,
+    }
+    let mut jobs: Vec<Job<'_>, &Frame> = Vec::with_capacity_in(pending.len(), &scratch);
+    for &(_, fetch) in pending.iter() {
+        let target = blaze_drive::fetch_task::unit_of(&index, fetch)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| units.get(at))
+            .and_then(|unit| match unit {
+                blaze_fetch::plan::Unit::Crate { package, name, version, sha256 } => Some(CrateTarget {
+                    package: *package,
+                    name: *name,
+                    version: version.as_str(),
+                    sha256: *sha256,
+                    key: unit.key(),
+                    archive: blaze_fetch::local::archive_name(unit).ok(),
+                }),
+                blaze_fetch::plan::Unit::Git { .. } => None,
+            });
+        jobs.push(Job { target, result: PreAdopt::Fallback });
+    }
+    let cargo_ref = cargo_registry.as_ref();
+    let folders_slice = cache_folders.as_slice();
+    let sources_ref = &sources;
+    let shared_heap = env.heap.shared();
+    let grain = crate::par_split::balanced_grain(jobs.len(), workers, 1);
+    crate::par_split::for_each_mut::<Job<'_>, PreAdoptError, _>(
+        &span,
+        workers,
+        jobs.as_mut_slice(),
+        grain,
+        "fetch: unpack crate archive",
+        256 << 10,
+        |wcx, _base, slice| {
+            let local_alloc = shared_heap.local();
+            for job in slice.iter_mut() {
+                let Some(ref target) = job.target else { continue };
+                let key = target.key;
+                let hex = crate::fetch::key_hex(&key);
+                let Ok(hex_str) = core::str::from_utf8(&hex) else { continue };
+                let Ok(rec_path) = Path::new(hex_str) else { continue };
+                let source = blaze_fetch::plan::SourceId::Crate {
+                    name: target.name,
+                    version: target.version,
+                    sha256: target.sha256,
+                };
+
+                // 1. Check whether `sources` already holds a verified pack for `unit`.
+                if let Ok(Some(meta)) = sources_ref.stat(wcx, &rec_path)
+                    && !meta.dir
+                    && let Ok(reserve) = usize::try_from(meta.len)
+                    && let Ok(check_frame) = Frame::with_reserve(reserve.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other)
+                {
+                    let mut bytes = Bytes::new_in(&check_frame, "a source record, verified in parallel");
+                    if sources_ref.read_all(wcx, &rec_path, &mut bytes).is_ok() {
+                        if blaze_fetch::pack::PackView::open_source(&source, bytes.as_slice()).is_ok() {
+                            job.result = PreAdopt::Ready(key);
+                            continue;
+                        }
+                        let _ = sources_ref.remove(wcx, &rec_path, Durable::No);
+                    }
+                }
+
+                // 2. Try adopting the `.crate` archive from `<cargo_home>/registry/cache`.
+                let Some(registry) = cargo_ref else { continue };
+                let Some(ref archive) = target.archive else { continue };
+                let Ok(archive_path) = Path::new(archive.as_str()) else { continue };
+                for folder in folders_slice.iter() {
+                    let full = folder.join(&archive_path);
+                    let len = match registry.stat(wcx, &full) {
+                        Ok(Some(meta)) if !meta.dir => meta.len,
+                        _ => continue,
+                    };
+                    let Ok(len) = usize::try_from(len) else { continue };
+                    let Ok(read_frame) = Frame::with_reserve(len.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other) else {
+                        continue;
+                    };
+                    let mut bytes = Bytes::new_in(&read_frame, "a cargo .crate archive, unpacked in parallel");
+                    match registry.read_all(wcx, &full, &mut bytes) {
+                        Ok(_) => {}
+                        Err(err) if err.kind == FsKind::NotFound => continue,
+                        Err(_) => continue,
+                    }
+                    let unit = blaze_fetch::plan::Unit::Crate {
+                        package: target.package,
+                        name: target.name,
+                        version: blaze_own::String::from_str_in(target.version, local_alloc),
+                        sha256: target.sha256,
+                    };
+                    if let Ok((record, _)) = blaze_fetch::local::adopt(&unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, local_alloc)
+                        && sources_ref.publish(wcx, &rec_path, Content::bytes(record.as_slice()), Durable::No).is_ok()
+                    {
+                        job.result = PreAdopt::Ready(key);
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|PreAdoptError::Task(error)| CliError::Pool(error))?;
+
+    for (dst, job) in out.iter_mut().zip(jobs.iter()) {
+        *dst = job.result;
+    }
+    Ok(out)
+}
+
 #[expect(clippy::too_many_arguments, reason = "the planner's edge: each argument one handle or fact of it")]
 pub(crate) fn discover<'f>(
     cx: &Cx,
@@ -803,6 +1000,7 @@ pub(crate) fn discover<'f>(
     stood_proof: Option<Stood>,
     env: &FetchEnv<'_>,
     board: &crate::engine_status::Board<'_>,
+    workers: core::num::NonZeroU32,
     frame: &'f Frame,
 ) -> Result<Discovered<'f>, CliError> {
     let cx = cx.span(UNITS_STAGE_SPAN);
@@ -913,10 +1111,23 @@ pub(crate) fn discover<'f>(
                             }
                         };
                         // One level's lock entries, each fetched and handed to the next level.
+                        // Standing fetches resolve immediately; missing `.crate` archives fan out
+                        // across `cx.scope()` via `par_split` before serial `fetch::run` handles
+                        // network downloads, git repos, or refusal diagnostics.
                         let fetch_mark = board.phase_began(blaze_engine::Stage::Units, u64::try_from(wants.len()).unwrap_or(u64::MAX), board.now(&env.clock));
-                        for want in wants.iter() {
+                        enum WantState {
+                            Standing(ContentId),
+                            NeedFetch(UnitsCause),
+                        }
+                        let mut states: Vec<(Name, Key, WantState), &Frame> = Vec::with_capacity_in(wants.len(), frame);
+                        let mut pending_fetches: Vec<(usize, Name), &Frame> = Vec::new_in(frame);
+                        for (idx, want) in wants.iter().enumerate() {
                             let fetch = want.name;
-                            if fetch.kind != Kind::Fetch || inputs.iter().any(|input| input.name == fetch) || failed.contains(&fetch) {
+                            if fetch.kind != Kind::Fetch
+                                || inputs.iter().any(|input| input.name == fetch)
+                                || failed.contains(&fetch)
+                                || states.iter().any(|(prev, _, _)| *prev == fetch)
+                            {
                                 board.phase_ended(fetch_mark, 0, board.now(&env.clock));
                                 return Err(EngineCheckError::Unseen { task: name, read: fetch }.into());
                             }
@@ -927,35 +1138,57 @@ pub(crate) fn discover<'f>(
                                 Some(row) => fetch_stands(&cx, fetch, &row, tools, &mut sources, lockfile, graph, env)?,
                                 None => Err(UnitsCause::NoAnswer),
                             };
-                            let made = match stands {
-                                Ok(out) => {
+                            match stands {
+                                Ok(out) => states.push((fetch, fetch_key, WantState::Standing(out))),
+                                Err(why) => {
+                                    pending_fetches.push((idx, fetch));
+                                    states.push((fetch, fetch_key, WantState::NeedFetch(why)));
+                                }
+                            }
+                        }
+                        let pre_adopted = pre_adopt_crates_parallel(&cx, lockfile.lock, &pending_fetches, env, workers, frame)?;
+                        let mut pending_at = 0usize;
+                        for (fetch, fetch_key, state) in states.into_iter() {
+                            let made = match state {
+                                WantState::Standing(out) => {
                                     let mut record = Made::new_in(fetch, frame);
                                     record.out = out;
                                     Ok(record)
                                 }
-                                Err(why) => {
+                                WantState::NeedFetch(why) => {
+                                    let adopted = pre_adopted.get(pending_at).copied().unwrap_or(PreAdopt::Fallback);
+                                    pending_at += 1;
                                     counts.fetches_run += 1;
                                     let again = matches!(why, UnitsCause::Failed { .. } | UnitsCause::Unfetched { .. });
                                     plan.owed_again = plan.owed_again.saturating_add(u32::from(again));
-                                    let label = lockfile.display_name(fetch).map_or_else(
-                                        || crate::engine_status::Label::of("crate"),
-                                        crate::engine_status::Label::of,
-                                    );
-                                    let shown = board.show_kind(
-                                        blaze_engine::Stage::Units,
-                                        blaze_screen::WorkKind::Fetch,
-                                        label,
-                                        0,
-                                        board.now(&env.clock),
-                                    );
-                                    let did = crate::fetch::run(&cx, lockfile, env, fetch, frame);
-                                    shown.end(board.now(&env.clock));
-                                    let did = did?;
-                                    if owes(fetch, &did) {
-                                        owed.push(fetch);
-                                        plan.owed_still = plan.owed_still.saturating_add(u32::from(again));
+                                    match adopted {
+                                        PreAdopt::Ready(out) => {
+                                            let mut record = Made::new_in(fetch, frame);
+                                            record.out = out;
+                                            Ok(record)
+                                        }
+                                        PreAdopt::Fallback => {
+                                            let label = lockfile.display_name(fetch).map_or_else(
+                                                || crate::engine_status::Label::of("crate"),
+                                                crate::engine_status::Label::of,
+                                            );
+                                            let shown = board.show_kind(
+                                                blaze_engine::Stage::Units,
+                                                blaze_screen::WorkKind::Fetch,
+                                                label,
+                                                0,
+                                                board.now(&env.clock),
+                                            );
+                                            let did = crate::fetch::run(&cx, lockfile, env, fetch, frame);
+                                            shown.end(board.now(&env.clock));
+                                            let did = did?;
+                                            if owes(fetch, &did) {
+                                                owed.push(fetch);
+                                                plan.owed_still = plan.owed_still.saturating_add(u32::from(again));
+                                            }
+                                            published(fetch, did)?
+                                        }
                                     }
-                                    published(fetch, did)?
                                 }
                             };
                             match &made {
@@ -983,7 +1216,6 @@ pub(crate) fn discover<'f>(
                         &span_cx,
                         root,
                         record.payload_bytes()?,
-                        graph.wasm_record_bytes(),
                         Some(lockfile.lock),
                         Some(graph.member_dirs()),
                         graph.mapped_slice(),
@@ -998,7 +1230,7 @@ pub(crate) fn discover<'f>(
                 // too, so a later request plans from the list alone.
                 match world {
                     Ok(made) => {
-                        record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame), graph.wasm_record_bytes());
+                        record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame));
                         crate::names::tell_public(store, &made);
                         names = Some(made);
                         Ok(record)
@@ -1011,7 +1243,7 @@ pub(crate) fn discover<'f>(
                     Err(error) => {
                         let words = bstd::mem::format_in!(frame, "names not resolved: {error}");
                         record.find(crate::fetch::SOURCE_REFUSED, (0, 0), &[words.as_str()]);
-                        record.out = crate::work::seal_graph(&mut record, &[], graph.wasm_record_bytes());
+                        record.out = crate::work::seal_graph(&mut record, &[]);
                         Ok(record)
                     }
                 }

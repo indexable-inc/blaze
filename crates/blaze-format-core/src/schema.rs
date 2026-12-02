@@ -31,6 +31,48 @@ pub const fn schema_of(parts: &[Part<'_>]) -> SchemaHash {
     SchemaHash(ContentId(derive_key(SCHEMA_DOMAIN, Input::Parts(parts))))
 }
 
+#[cfg(blaze)]
+#[rustc_intrinsic]
+const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
+    [0u8; 32]
+}
+
+/// Computes the deterministic structural [`SchemaHash`] of type `T` at compile time.
+///
+/// Under Blaze (`cfg(blaze)`), delegates to the compiler-backed `blaze_type_schema_hash::<T>()`
+/// intrinsic (implemented by `blaze_build::schema_hash::hash_type_schema` under
+/// `blaze_build::schema_hash::SCHEMA_DOMAIN`). Under `rustc` (`cfg(not(blaze))`), falls back to
+/// hashing `T`'s size and alignment via [`schema_of`].
+pub const fn schema_hash_of<T: 'static>() -> SchemaHash {
+    #[cfg(blaze)]
+    {
+        SchemaHash(ContentId(blaze_type_schema_hash::<T>()))
+    }
+    #[cfg(not(blaze))]
+    {
+        schema_of(&[
+            Part::U64(core::mem::size_of::<T>() as u64),
+            Part::U64(core::mem::align_of::<T>() as u64),
+        ])
+    }
+}
+
+/// Computes an 8-byte record tag combining a 4-byte `prefix` with the first 4 bytes of
+/// [`schema_hash_of::<T>()`].
+pub const fn schema_tag_of<T: 'static>(prefix: [u8; 4]) -> [u8; 8] {
+    let digest = schema_hash_of::<T>().0.0;
+    [
+        prefix[0],
+        prefix[1],
+        prefix[2],
+        prefix[3],
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+    ]
+}
+
 const IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
@@ -388,5 +430,14 @@ mod tests {
             framed.extend(n.to_le_bytes());
         }
         assert_eq!(schema_of(&many).0.0, runtime(&framed));
+    }
+
+    #[test]
+    fn schema_hash_and_tag_are_deterministic_and_prefix_preserving() {
+        const H_U32: SchemaHash = schema_hash_of::<u32>();
+        const TAG_U32: [u8; 8] = schema_tag_of::<u32>(*b"BZ2T");
+        assert_eq!(H_U32, schema_hash_of::<u32>());
+        assert_eq!(&TAG_U32[..4], b"BZ2T");
+        assert_eq!(&TAG_U32[4..8], &H_U32.0.0[..4]);
     }
 }

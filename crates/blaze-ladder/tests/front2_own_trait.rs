@@ -27,7 +27,7 @@
 //!   <impl core::hash::Hash for Hashed>::hash: clean
 //!   <impl Outer>::bare: diagnostics [(NoMethod, ..
 //!   <impl Other for Wrong>::other: diagnostics [(NoMethod, ..
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_selfpaths.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_selfpaths.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -99,7 +99,7 @@ const MEMBERS: [(&str, &str, bool, &str); 4] = [
 #[test]
 fn own_trait_is_in_scope_in_its_impl() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/own/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

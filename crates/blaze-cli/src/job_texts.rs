@@ -220,7 +220,7 @@ pub(crate) struct JobTexts<'n> {
     /// slice in O(1) instead of re-allocating in `self.frame` per body.
     pub(crate) proc_exports_cache: core::cell::OnceCell<Result<Option<&'n [blaze_scope::resolve::ProcExport<'n>]>, &'n str>>,
     /// Live status board and clock, when running inside `engine_check`: reports active
-    /// Wasmtime proc-macro expansions (`WorkKind::ProcMacro`) while they execute.
+    /// Native proc-macro expansions (`WorkKind::ProcMacro`) while they execute.
     pub(crate) activity: Option<(&'n crate::engine_status::Board<'n>, &'n bstd::clock::Clock)>,
 }
 
@@ -591,7 +591,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         });
         procs.run(self.cx, self.packs, world_at, edition, def, call, alloc).map_err(|stopped| {
             if let Some(error) = &stopped.call {
-                self.run_stopped.set(Some(held_str(&std::format!("{error}"), self.frame)));
+                self.run_stopped.set(Some(blaze_own::format_in!(self.frame, "{error}").into_bump_str()));
             }
             stopped.host
         })
@@ -606,11 +606,11 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
     fn proc_macro_unusable(&self, krate: usize, def: &blaze_expand::MacroDefinition<'_>) -> Option<blaze_scope::resolve::ProcUnusable<'n>> {
         use blaze_scope::resolve::ProcUnusable;
         let words = match self.runner() {
-            Ok(None) => std::string::String::from("this names job has no proc-macro runner (the command made none: proc_runner.rs `make`)"),
+            Ok(None) => return Some(ProcUnusable::Module("this names job has no proc-macro runner (the command made none: proc_runner.rs `make`)")),
             // Held in the frame by the maker already.
             Err(words) => return Some(ProcUnusable::Module(words)),
             Ok(Some(procs)) => match self.caller(krate) {
-                Err(not) => std::format!("{not}"),
+                Err(not) => return Some(ProcUnusable::Module(blaze_own::format_in!(self.frame, "{not}").into_bump_str())),
                 Ok((world_at, _)) => match procs.unusable(self.cx, self.packs, world_at, def) {
                     Some(words) => words,
                     None => return self.run_stopped.take().map(ProcUnusable::Run),
@@ -638,7 +638,7 @@ pub(crate) fn proc_exports_in<'n>(
             many => {
                 let len: usize = many
                     .iter()
-                    .map(std::string::String::len)
+                    .map(|s| s.len())
                     .sum::<usize>()
                     .saturating_add(many.len().saturating_sub(1));
                 let mut joined = blaze_own::String::with_capacity_in(len, frame);

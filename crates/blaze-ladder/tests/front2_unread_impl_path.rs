@@ -3,7 +3,7 @@
 //! libc the toolchain builds, where `core` is the extern-prelude name of the root's
 //! macro-written `cfg_if! { extern crate rustc_std_workspace_core as core; }` under
 //! `#![no_core]`). Two fixtures, checked like tests/front2_items.rs (needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`):
+//! toolchain under `$HOME/.blaze/toolchain`):
 //!
 //! - `NOWHERE`: `::nothing` is in no extern prelude, so the impl stays unread and the body
 //!   asking its trait's question names it; the line names the header's path as written
@@ -44,7 +44,7 @@ const EDITION: &str = "blaze-2026.11";
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

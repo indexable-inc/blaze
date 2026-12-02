@@ -25,14 +25,14 @@
 //! | [`Cow`] | borrowed or owned, copied into the allocator the caller names when it must own |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`BitCol`], [`SmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
-//! | [`Csr`] | a zero-unsafe Compressed Sparse Row container: flat `offsets: Vec<u32, A>` (`[0, ..]`) + `values: Vec<T, A>` |
+//! | [`Lists`] | ragged rows (CSR) in two flat arrays: `items: Vec<T, A>` + `ends: Vec<u32, A>` (4 bytes per row) |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
-//! | [`FrameVec`], [`UnmanagedVec`], [`LenIdx`] | branded unmanaged vectors (aliases of [`FrameVecIdx`]/[`UnmanagedVecIdx`] at a fixed width, so `FrameVec::new()` infers it; `16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
-//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`, for values that need no drop), a `16 B` string (`sink(&arena)` is its `Put`; `FrameVec<u8>::sink(&arena)` is the bytes' blaze-format `Put`),a `24 B` ring, an owning box whose drop runs the value's destructor and frees nothing (`8 B`, `16 B` for `[T]` and `dyn`); [`FrameSortedMap`]/[`FrameSortedSet`] the ordered ones over one sorted vector (`16 B`); [`FrameTexts`]/[`FrameLists`] many strings or rows in one buffer and `u32` ends (`32 B`); `blaze_hash::FrameMap`/`FrameSet` the hash maps (`UNMANAGED-RULES`) |
+//! | [`FrameVec`], [`UnmanagedVec`], [`UnmanagedString`], [`LenIdx`] | branded unmanaged vectors (aliases of [`FrameVecIdx`]/[`UnmanagedVecIdx`] at a fixed width, so `FrameVec::new()` infers it; `16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) and unmanaged linear UTF-8 strings |
+//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`, for values that need no drop), a `16 B` string (`sink(&arena)` is its `Put`; `FrameVec<u8>::sink(&arena)` is the bytes' blaze-format `Put`), a `24 B` ring, an owning box whose drop runs the value's destructor and frees nothing (`8 B`, `16 B` for `[T]` and `dyn`); [`FrameSortedMap`]/[`FrameSortedSet`] the ordered ones over one sorted vector (`16 B`); [`FrameTexts`]/[`FrameLists`] many strings or rows in one buffer and `u32` ends (`32 B`); `blaze_hash::FrameMap`/`FrameSet` the hash maps (`UNMANAGED-RULES`) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -131,6 +131,8 @@ pub mod alloc_ref;
 pub mod arc;
 #[macro_use]
 pub mod archetypal;
+#[macro_use]
+pub mod indexed_soa;
 pub mod arena_ptr;
 pub mod bit_col;
 pub mod boxed;
@@ -138,7 +140,6 @@ pub mod brand;
 pub mod btree;
 pub mod byte_cursor;
 pub mod cow;
-pub mod csr;
 pub mod deque;
 pub mod disjoint_ranges;
 mod error;
@@ -159,10 +160,12 @@ pub mod make;
 // Text and paths as the host spells them, below bstd: `OsStr`, `HostPath`, `RootedPath`,
 // and `EnvView`, an environment handed down as pairs.
 pub mod os_str;
+pub mod out_ref;
 pub mod packed;
 pub mod paths;
-// The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`.
-pub mod planted;
+pub mod perm_token;
+// The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`, `Plant`.
+pub use blaze_fixed::planted;
 /// Safe plain-old-data (`Pod`), `Zeroable`, `CheckedBitPattern`, and `TransparentWrapper`
 /// conversions — `#![no_std]`, zero dependencies, zero `transmute`.
 #[macro_use]
@@ -184,8 +187,9 @@ pub mod text;
 pub mod texts;
 pub mod thin_arc;
 pub mod thin_vec;
+pub mod unmanaged_str;
 pub mod vec;
-mod xxhash;
+pub mod xxhash;
 
 // A test-only switch that plants a known bug, for the oracles' controls (rule 53).
 #[cfg(test)]
@@ -208,13 +212,18 @@ pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use bit_col::{BitCol, OnesIter, SmallTagCol};
 pub use boxed::{Box, CallOnce};
-pub use brand::{Arena, Brand, BrandedAlloc, BrandedBump, DropWith, with_brand};
+pub use brand::{
+    Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
+    take_option, with_brand,
+};
 pub use frame_box::FrameBox;
 pub use frame_deque::FrameDeque;
 pub use frame_flat::{FrameLists, FrameTexts};
 pub use frame_sorted::{FrameSortedEntry, FrameSortedMap, FrameSortedSet, OccupiedFrameSortedEntry, VacantFrameSortedEntry};
 pub use frame_bytes::FrameBytes;
-pub use frame_string::{FrameSink, FrameString};
+pub use frame_string::{
+    FrameSink, FrameString, FrameStringIdx, LargeFrameString, SmallFrameString,
+};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, RevBitCursor, SeqExecCtx, SeqLeafResult, SeqOp, SliceWriter, common_prefix_len,
@@ -231,12 +240,17 @@ pub use lz77::{
     lz77_preload_default, lz77_preload_fast, lz77_scan_default, lz77_scan_fast,
 };
 pub use cow::{Cow, ToOwnedIn};
-pub use csr::Csr;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow, TextHead};
 pub use heap4::{Heap4, Heap4Plant};
+pub use indexed_soa::{
+    BindCol, BrandedBitCol, BrandedBitColMut, BrandedCol, BrandedColMut, BrandedColumns,
+    BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange, BrandedSoa, BrandedSoaMut,
+    LenMismatch, LenOverflow, try_with_shared_len, with_shared_len, with_soa_branded,
+    with_soa_branded_mut,
+};
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
 pub use os_str::{EnvView, HostPath, NotRooted, NotUtf8, OsStr, RootedPath};
 pub use packed::{Pack, Packed};
@@ -251,8 +265,11 @@ pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use thin_vec::ThinVec;
+pub use unmanaged_str::{
+    LargeUnmanagedString, SmallUnmanagedString, UnmanagedString,
+};
 pub use vec::{CollectIn, Refused, Vec};
-pub use xxhash::{xxhash64_slice, xxhash64_stripes};
+pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
 
 #[cfg(test)]
 mod tests;

@@ -29,10 +29,12 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{Item, NONE, coalesce_cfg, dead, each, filled, for_each_use},
+    value_info::{ValueInfo, scalar_int_width},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     op::{Field, Layout},
     verify,
 };
@@ -129,15 +131,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
-}
-
-#[inline]
 const fn block_kind_byte(k: BlockKind) -> u8 {
     match k {
         BlockKind::Normal => 0,
@@ -218,7 +211,7 @@ fn push_inst<A: Allocator>(
     loc: u32,
 ) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.bits());
     func.tys.push(ty.0);
     func.data.push(data);
@@ -297,8 +290,7 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
 
 struct CfgInfo<A: Allocator> {
     inst_block: Vec<u32, A>,
-    preds: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
+    cfg: CfgAnalysis<A>,
 }
 
 impl<A: Allocator + Copy> CfgInfo<A> {
@@ -306,136 +298,30 @@ impl<A: Allocator + Copy> CfgInfo<A> {
         let blocks = view.blocks();
         let len = view.len();
         let mut inst_block = filled(len, 0u32, &alloc);
-        let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-        for _ in 0..blocks {
-            preds.push(Vec::new_in(alloc));
-            succs.push(Vec::new_in(alloc));
-        }
-
         for b in 0..blocks {
             let b32 = to_u32(b);
             for inst in view.block(Block(b32)) {
                 set_at(&mut inst_block, inst, b32);
             }
-            let term = view.terminator(Block(b32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if let Some(st) = succs.get_mut(b)
-                        && st.scan_for(&edge.block).is_none()
-                    {
-                        st.push(edge.block);
-                    }
-                    if let Some(pt) = preds.get_mut(tb)
-                        && pt.scan_for(&b32).is_none()
-                    {
-                        pt.push(b32);
-                    }
-                }
-            });
         }
-
-        // Iterative reverse postorder DFS from entry block 0.
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = filled(blocks, false, &alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, 0));
-        }
-        let max_dfs = blocks.saturating_mul(8).saturating_add(16);
-        for _ in 0..max_dfs {
-            let Some(&(b, next_idx)) = stack.last() else {
-                break;
-            };
-            let maybe_succ = succs.get(to_idx(b)).and_then(|s| s.get(next_idx).copied());
-            if let Some(s) = maybe_succ {
-                if let Some(top) = stack.last_mut() {
-                    top.1 += 1;
-                }
-                if !at(&seen, to_idx(s)) {
-                    set_at(&mut seen, to_idx(s), true);
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b);
-                let _ = stack.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), alloc);
-        let mut order = filled(blocks, NONE, &alloc);
-        for (i, &b) in post.iter().rev().enumerate() {
-            rpo.push(b);
-            set_at(&mut order, to_idx(b), to_u32(i));
-        }
-
-        // Cooper-Harvey-Kennedy iterative dominators.
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let max_rounds = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..max_rounds {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new_idom = NONE;
-                if let Some(p_list) = preds.get(to_idx(b)) {
-                    for &p in p_list {
-                        if at(&idom, to_idx(p)) == NONE {
-                            continue;
-                        }
-                        new_idom = if new_idom == NONE {
-                            p
-                        } else {
-                            dom_intersect(&idom, &order, p, new_idom)
-                        };
-                    }
-                }
-                if new_idom != at(&idom, to_idx(b)) {
-                    set_at(&mut idom, to_idx(b), new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        Self { inst_block, preds, idom }
+        let cfg = CfgAnalysis::build(view, alloc);
+        Self { inst_block, cfg }
     }
 
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if at(&self.idom, to_idx(a)) == NONE || at(&self.idom, to_idx(b)) == NONE {
-            return false;
-        }
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = at(&self.idom, to_idx(b));
-        }
-        false
+    #[inline]
+    fn is_reachable(&self, b: u32) -> bool {
+        self.cfg.is_reachable(b)
     }
-}
 
-fn dom_intersect(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    let bound = idom.len().saturating_mul(2).saturating_add(2);
-    for _ in 0..bound {
-        if a == b {
-            return a;
-        }
-        if at(order, to_idx(a)) > at(order, to_idx(b)) {
-            a = at(idom, to_idx(a));
-        } else {
-            b = at(idom, to_idx(b));
-        }
+    #[inline]
+    fn preds(&self, b: u32) -> &[u32] {
+        self.cfg.preds(b)
     }
-    a
+
+    #[inline]
+    fn dominates(&self, a: u32, b: u32) -> bool {
+        self.cfg.dominates(a, b)
+    }
 }
 
 /// Returns `true` if block `b` is a cold panic/trap sink outside `in_loop`:
@@ -903,19 +789,13 @@ fn discover_counted_loops<A: Allocator + Copy>(
     let mut loop_header_or_exit_br = filled(blocks, false, &alloc);
 
     for h in 1..blocks {
-        if at(&cfg.idom, h) == NONE {
+        let header = to_u32(h);
+        if !cfg.is_reachable(header) {
             continue;
         }
-        let header = to_u32(h);
-        let Some(p_list) = cfg.preds.get(h) else {
-            continue;
-        };
         let mut back_latches: Vec<u32, A> = Vec::new_in(alloc);
         let mut outside_preds: Vec<u32, A> = Vec::new_in(alloc);
-        for &p in p_list {
-            if at(&cfg.idom, to_idx(p)) == NONE {
-                continue;
-            }
+        for &p in cfg.preds(header) {
             if cfg.dominates(header, p) {
                 back_latches.push(p);
             } else {
@@ -971,20 +851,15 @@ fn discover_counted_loops<A: Allocator + Copy>(
             let Some(cur) = work.pop() else {
                 break;
             };
-            if let Some(cp) = cfg.preds.get(to_idx(cur)) {
-                for &pred in cp {
-                    if at(&cfg.idom, to_idx(pred)) == NONE {
-                        continue;
-                    }
-                    if !cfg.dominates(header, pred) {
-                        malformed = true;
-                        break;
-                    }
-                    if !at(&in_loop, to_idx(pred)) {
-                        set_at(&mut in_loop, to_idx(pred), true);
-                        loop_blocks.push(pred);
-                        work.push(pred);
-                    }
+            for &pred in cfg.preds(cur) {
+                if !cfg.dominates(header, pred) {
+                    malformed = true;
+                    break;
+                }
+                if !at(&in_loop, to_idx(pred)) {
+                    set_at(&mut in_loop, to_idx(pred), true);
+                    loop_blocks.push(pred);
+                    work.push(pred);
                 }
             }
             if malformed {
@@ -1722,20 +1597,199 @@ fn is_const_empty_bound(tv: TermVal, ty: Ty, is_signed: bool) -> bool {
     }
 }
 
-fn is_guard_trivially_true(view: &View<'_>, guard: GuardCond) -> bool {
+/// One relational fact `(cond, a, b)` extracted from a dominating `Op::Assume` instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct AssumeRel {
+    cond: IntCond,
+    a: u32,
+    b: u32,
+}
+
+#[inline]
+const fn invert_cond(c: IntCond) -> IntCond {
+    match c {
+        IntCond::Eq => IntCond::Ne,
+        IntCond::Ne => IntCond::Eq,
+        IntCond::Ult => IntCond::Uge,
+        IntCond::Uge => IntCond::Ult,
+        IntCond::Ule => IntCond::Ugt,
+        IntCond::Ugt => IntCond::Ule,
+        IntCond::Slt => IntCond::Sge,
+        IntCond::Sge => IntCond::Slt,
+        IntCond::Sle => IntCond::Sgt,
+        IntCond::Sgt => IntCond::Sle,
+    }
+}
+
+/// Collects relational facts from `Op::Assume` instructions along the dominator chain ending at
+/// `preheader` (bounded walk, unpacking up to 8 `Op::And` conjuncts per assume).
+fn collect_dominating_assumes<A: Allocator + Copy>(
+    view: &View<'_>,
+    cfg: &CfgInfo<A>,
+    preheader: u32,
+    alloc: A,
+) -> Vec<AssumeRel, A> {
+    let mut out: Vec<AssumeRel, A> = Vec::new_in(alloc);
+    let mut cur = preheader;
+    for _ in 0..64 {
+        if to_idx(cur) >= view.blocks() {
+            break;
+        }
+        for inst in view.block(Block(cur)) {
+            if view.op(inst) != Op::Assume {
+                continue;
+            }
+            let cond_val = at(view.data, inst);
+            let mut work = [(NONE, true); 8];
+            let mut sp = 1usize;
+            set_at(&mut work, 0, (cond_val, true));
+            let mut steps = 0usize;
+            while sp > 0 && steps < 16 {
+                steps += 1;
+                sp -= 1;
+                let (cv, is_true) = work.get(sp).copied().unwrap_or((NONE, true));
+                if cv == NONE {
+                    continue;
+                }
+                let (raw, flipped) = unwrap_bool_cond(view, cv);
+                let eff_true = is_true ^ flipped;
+                let ri = to_idx(raw);
+                if ri >= view.len() {
+                    continue;
+                }
+                match view.op(ri) {
+                    Op::And if eff_true => {
+                        let pos = to_idx(at(view.data, ri));
+                        let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+                        if sp < work.len() {
+                            set_at(&mut work, sp, (l, true));
+                            sp += 1;
+                        }
+                        if sp < work.len() {
+                            set_at(&mut work, sp, (r, true));
+                            sp += 1;
+                        }
+                    }
+                    Op::Icmp => {
+                        let cat = to_idx(at(view.data, ri));
+                        if let Some(ic) = IntCond::from_word(at(view.extra, cat)) {
+                            let (a, b) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
+                            let cond = if eff_true { ic } else { invert_cond(ic) };
+                            let rel = AssumeRel { cond, a, b };
+                            if !out.iter().any(|&x| x == rel) {
+                                out.push(rel);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if cur == 0 {
+            break;
+        }
+        let next = cfg.cfg.idom(cur);
+        if next == NONE || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    out
+}
+
+/// Returns `true` if any dominating `Op::Assume` proves `lhs <=u rhs` (or `lhs <u rhs`).
+fn assumes_prove_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
+    for &f in assumes {
+        let ok = if same_val_or_const(view, f.a, lhs) && same_val_or_const(view, f.b, rhs) {
+            matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq)
+        } else if same_val_or_const(view, f.a, rhs) && same_val_or_const(view, f.b, lhs) {
+            matches!(f.cond, IntCond::Ugt | IntCond::Uge | IntCond::Eq)
+        } else {
+            false
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if any dominating `Op::Assume` proves `lhs <u rhs`.
+fn assumes_prove_ult(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
+    for &f in assumes {
+        let ok = if same_val_or_const(view, f.a, lhs) && same_val_or_const(view, f.b, rhs) {
+            f.cond == IntCond::Ult
+        } else if same_val_or_const(view, f.a, rhs) && same_val_or_const(view, f.b, lhs) {
+            f.cond == IntCond::Ugt
+        } else {
+            false
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the provable unsigned `[lo, hi]` range of `tv` at `block` from [`ValueInfo`].
+fn term_val_range<A: Allocator>(
+    value_info: &ValueInfo<A>,
+    block: Block,
+    tv: TermVal,
+) -> (u128, u128) {
+    match tv {
+        TermVal::Const(c) => (u128::from(c), u128::from(c)),
+        TermVal::Inv(v) => {
+            let r = value_info.range(block, to_idx(v));
+            (r.lo, r.hi)
+        }
+    }
+}
+
+fn is_guard_trivially_true<A: Allocator>(
+    view: &View<'_>,
+    value_info: &ValueInfo<A>,
+    preheader: Block,
+    assumes: &[AssumeRel],
+    guard: GuardCond,
+) -> bool {
     match guard {
         GuardCond::Bound1D { start: TermVal::Const(0), offset: 0, bound, len, .. } => {
             if bound == len || bound == TermVal::Const(0) {
                 return true;
             }
+            let (_, b_hi) = term_val_range(value_info, preheader, bound);
+            let (l_lo, _) = term_val_range(value_info, preheader, len);
+            if b_hi <= l_lo {
+                return true;
+            }
             match (bound, len) {
                 (TermVal::Const(b), TermVal::Const(l)) => b <= l,
-                (TermVal::Inv(bv), TermVal::Inv(lv)) => proves_ule(view, bv, lv),
+                (TermVal::Inv(bv), TermVal::Inv(lv)) => {
+                    proves_ule(view, bv, lv)
+                        || assumes_prove_ule(view, assumes, bv, lv)
+                        || value_info.eval_icmp(preheader, IntCond::Ule, to_idx(bv), to_idx(lv)) == Some(true)
+                }
                 (TermVal::Inv(bv), TermVal::Const(l)) => {
                     const_u64(view, to_idx(bv)).is_some_and(|b| b <= l)
+                        || b_hi <= u128::from(l)
                 }
-                _ => false,
+                (TermVal::Const(b), TermVal::Inv(lv)) => {
+                    u128::from(b) <= l_lo
+                        || const_u64(view, to_idx(lv)).is_some_and(|l| b <= l)
+                }
             }
+        }
+        GuardCond::Bound1D { ty, start: TermVal::Const(0), offset, bound, len, .. } => {
+            let max_ty: u128 = if ty == Ty::I32 {
+                u128::from(u32::MAX)
+            } else {
+                u128::from(u64::MAX)
+            };
+            let (_, b_hi) = term_val_range(value_info, preheader, bound);
+            let (l_lo, _) = term_val_range(value_info, preheader, len);
+            b_hi.checked_add(u128::from(offset))
+                .is_some_and(|hi_plus| hi_plus <= max_ty && hi_plus <= l_lo)
         }
         GuardCond::Bound2D { ty, bound_outer, outer_signed, bound_inner, inner_signed, stride, offset, len } => {
             if is_const_empty_bound(bound_outer, ty, outer_signed)
@@ -1743,31 +1797,34 @@ fn is_guard_trivially_true(view: &View<'_>, guard: GuardCond) -> bool {
             {
                 return true;
             }
-            if let (TermVal::Const(bo), TermVal::Const(bi), TermVal::Const(st), TermVal::Const(lv)) =
-                (bound_outer, bound_inner, stride, len)
-            {
-                let max_ty: u128 = if ty == Ty::I32 {
-                    u128::from(u32::MAX)
-                } else {
-                    u128::from(u64::MAX)
-                };
-                let max_a = u128::from(bo.saturating_sub(1));
-                let max_b = u128::from(bi.saturating_sub(1));
-                let Some(prod) = max_a.checked_mul(u128::from(st)).filter(|&p| p <= max_ty) else {
-                    return false;
-                };
-                let Some(s1) = prod.checked_add(max_b).filter(|&s| s <= max_ty) else {
-                    return false;
-                };
-                let Some(s2) = s1.checked_add(u128::from(offset)).filter(|&s| s <= max_ty) else {
-                    return false;
-                };
-                return s2 < u128::from(lv);
+            let max_ty: u128 = if ty == Ty::I32 {
+                u128::from(u32::MAX)
+            } else {
+                u128::from(u64::MAX)
+            };
+            let (_, bo_hi) = term_val_range(value_info, preheader, bound_outer);
+            let (_, bi_hi) = term_val_range(value_info, preheader, bound_inner);
+            let (_, st_hi) = term_val_range(value_info, preheader, stride);
+            let (l_lo, _) = term_val_range(value_info, preheader, len);
+            if bo_hi <= max_ty && bi_hi <= max_ty && st_hi <= max_ty {
+                let max_a = bo_hi.saturating_sub(1);
+                let max_b = bi_hi.saturating_sub(1);
+                if let Some(prod) = max_a.checked_mul(st_hi).filter(|&p| p <= max_ty)
+                    && let Some(s1) = prod.checked_add(max_b).filter(|&s| s <= max_ty)
+                    && let Some(s2) = s1.checked_add(u128::from(offset)).filter(|&s| s <= max_ty)
+                    && s2 < l_lo
+                {
+                    return true;
+                }
             }
             false
         }
         GuardCond::BoundMax { bound_outer, max_val, len, .. } => {
             if bound_outer == TermVal::Const(0) {
+                return true;
+            }
+            let (l_lo, _) = term_val_range(value_info, preheader, len);
+            if u128::from(max_val) < l_lo {
                 return true;
             }
             match len {
@@ -1951,6 +2008,7 @@ fn find_version_plan<A: Allocator + Copy>(
     if counted.is_empty() {
         return None;
     }
+    let value_info = ValueInfo::analyze(*view, alloc);
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
     let mut order: Vec<usize, A> = Vec::with_capacity_in(counted.len(), alloc);
@@ -2040,6 +2098,10 @@ fn find_version_plan<A: Allocator + Copy>(
             }
         }
 
+        // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
+        let preheader_blk = Block(outer.preheader);
+        let preheader_assumes = collect_dominating_assumes(view, &cfg, outer.preheader, alloc);
+
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);
         let mut unique_guards: Vec<GuardCond, A> = Vec::new_in(alloc);
@@ -2056,6 +2118,17 @@ fn find_version_plan<A: Allocator + Copy>(
             else {
                 continue;
             };
+            // Fast path: if `ValueInfo` or a dominating `Op::Assume` already proves `idx <u len`
+            // at `bb`, eliminate the in-loop check with zero runtime preheader guard!
+            if value_info.eval_icmp(Block(bb), IntCond::Ult, to_idx(idx_val), to_idx(len_val)) == Some(true)
+                || assumes_prove_ult(view, preheader_assumes.as_slice(), idx_val, len_val)
+            {
+                if checks.len() >= opts.max_checks {
+                    break;
+                }
+                checks.push(HoistedBranch { br_inst: term, ok_is_then, trap_blk });
+                continue;
+            }
             let Some(len_tv) = classify_invariant(view, len_val, ty, &outer.in_loop, outer.preheader, &cfg) else {
                 continue;
             };
@@ -2080,10 +2153,26 @@ fn find_version_plan<A: Allocator + Copy>(
                 outer.preheader,
                 &cfg,
             ) {
-                IdxExpr::Unknown => match proven_bounded_max(view, idx_val) {
-                    Some(max_val) => IdxExpr::Bounded { max_val },
-                    None => IdxExpr::Unknown,
-                },
+                IdxExpr::Unknown => {
+                    let type_max = if scalar_int_width(ty, view.head.ptr_bits) == 32 {
+                        u64::from(u32::MAX)
+                    } else {
+                        u64::MAX
+                    };
+                    let vi_max = value_info
+                        .max_u64(Block(bb), to_idx(idx_val))
+                        .filter(|&m| m < type_max && fits_in_ty(m, ty));
+                    let combined = match (proven_bounded_max(view, idx_val), vi_max) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    match combined {
+                        Some(max_val) => IdxExpr::Bounded { max_val },
+                        None => IdxExpr::Unknown,
+                    }
+                }
                 other => other,
             };
             let Some(guard) = build_guard_cond(expr, active_at_blk.as_slice(), len_tv, ty) else {
@@ -2094,7 +2183,14 @@ fn find_version_plan<A: Allocator + Copy>(
                 break;
             }
             checks.push(HoistedBranch { br_inst: term, ok_is_then, trap_blk });
-            if !is_guard_trivially_true(view, guard) && unique_guards.scan_for(&guard).is_none() {
+            if !is_guard_trivially_true(
+                view,
+                &value_info,
+                preheader_blk,
+                preheader_assumes.as_slice(),
+                guard,
+            ) && unique_guards.scan_for(&guard).is_none()
+            {
                 unique_guards.push(guard);
             }
         }
@@ -2132,19 +2228,9 @@ fn find_version_plan<A: Allocator + Copy>(
         let mut slow_only_sinks = filled(blocks, false, &alloc);
         for b in 1..blocks {
             if !at(&outer.in_loop, b) && at(&trap_targets, b) && !at(&fast_reaches_outside, b) {
-                let all_preds_in_loop = cfg.preds.get(b).is_some_and(|ps| {
-                    let mut saw_any = false;
-                    for &p in ps {
-                        if at(&cfg.idom, to_idx(p)) == NONE {
-                            continue;
-                        }
-                        saw_any = true;
-                        if !at(&outer.in_loop, to_idx(p)) {
-                            return false;
-                        }
-                    }
-                    saw_any
-                });
+                let ps = cfg.preds(to_u32(b));
+                let all_preds_in_loop =
+                    !ps.is_empty() && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)));
                 if all_preds_in_loop {
                     set_at(&mut slow_only_sinks, b, true);
                 }
@@ -2167,19 +2253,9 @@ fn find_version_plan<A: Allocator + Copy>(
                             && !at(&slow_only_sinks, nb)
                             && !at(&fast_reaches_outside, nb)
                         {
-                            let all_preds_sink = cfg.preds.get(nb).is_some_and(|ps| {
-                                let mut saw_any = false;
-                                for &p in ps {
-                                    if at(&cfg.idom, to_idx(p)) == NONE {
-                                        continue;
-                                    }
-                                    saw_any = true;
-                                    if !at(&slow_only_sinks, to_idx(p)) {
-                                        return false;
-                                    }
-                                }
-                                saw_any
-                            });
+                            let ps = cfg.preds(edge.block);
+                            let all_preds_sink = !ps.is_empty()
+                                && ps.iter().all(|&p| at(&slow_only_sinks, to_idx(p)));
                             if all_preds_sink {
                                 set_at(&mut slow_only_sinks, nb, true);
                                 changed = true;
@@ -2235,12 +2311,11 @@ fn find_version_plan<A: Allocator + Copy>(
         } else if shared_exits.len() == 1
             && let Some(&ex) = shared_exits.first()
         {
+            let ps = cfg.preds(ex);
             let ex_ok = ex != 0
                 && !view.block_kind(Block(ex)).is_landing()
-                && cfg
-                    .preds
-                    .get(to_idx(ex))
-                    .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p))))
+                && !ps.is_empty()
+                && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)))
                 && escape_use_blocks.iter().all(|&ub| cfg.dominates(ex, ub));
             if ex_ok {
                 Some(ex)
@@ -2636,7 +2711,7 @@ fn emit_folded_bounds_br<A: Allocator>(
         let v = resolve_val(val_map, ev, Some(pos), None, fixups);
         func.extra.push(v);
     }
-    func.ops.push(op_byte(Op::Jump));
+    func.ops.push(Op::Jump.to_byte());
     func.flags.push(0);
     func.tys.push(Ty::NONE.0);
     func.data.push(dst_at);

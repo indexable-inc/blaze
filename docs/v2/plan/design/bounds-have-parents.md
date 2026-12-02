@@ -2,6 +2,10 @@
 status: plan
 summary: "Every memory bound is a share of its parent's (D228): a sub-allocator is made with `parent.child(ChildOpts { name, share })`, its bound taken out of the parent's, so children never sum past the parent; a full allocator is a typed `Full { who, bound, used, wanted }` the owner reads one way (`Describe::refusal`) for Root, Frame and SharedBump, and the panic of an infallible allocation prints it. Root constructors are allowed only at real roots (the entry's heap, the scheduler's task frames, tests), enforced by the `freestanding-bound` lint, which also flags literal reservations and literal `Duration`s given to waits. What is built, what is specified only, and what cannot be said yet."
 date: 2026-11-27
+phase: partial
+built: [crates/blaze-own/src/alloc_ref.rs, crates/blaze-mem/src/bound.rs, crates/blaze-lint/src/rules/freestanding_bound.rs, crates/blaze-cli/src/names/scope.rs]
+unbuilt: [tools/ratchets/freestanding-bound.txt]
+switches: [crates/blaze-mem/src/frame.rs -> crates/blaze-mem/src/bound.rs]
 ---
 # Bounds have parents (D228)
 
@@ -13,6 +17,16 @@ refused 1640 bytes aligned to 1 for `u8`": no arena named, no bound, no use. The
 constant. The class: a bound written down in isolation (a literal, a const nobody derived), not a
 part of the bound of the work it serves, and a refusal that loses who refused. Rule 50 says the
 kernel's limit is the one ceiling; a bound below it is only honest as a share of an outer bound.
+
+## Today
+
+- **Built:** `Full` / `Describe::refusal` in `crates/blaze-own/src/alloc_ref.rs`, parent-bounded
+  `ChildOpts` / `Share` / `Lease` / `Child` / `SharedChild` in `crates/blaze-mem/src/bound.rs`,
+  the lint module `crates/blaze-lint/src/rules/freestanding_bound.rs`, and the initial child-share
+  port in `crates/blaze-cli/src/names/scope.rs`.
+- **Not built:** the per-crate ratchet `tools/ratchets/freestanding-bound.txt`, registering and
+  enabling the lint workspace-wide, tree-wide porting of `Frame::with_reserve` sub-allocators
+  (`tools/switches.txt`), `SharedBudget` for parallel worker frames, and `Scope` taking `ChildOpts`.
 
 ## What
 

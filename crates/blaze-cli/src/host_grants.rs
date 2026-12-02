@@ -63,9 +63,53 @@ pub fn host_grant<'a>(nth: usize, name: &'a str, value: &str) -> Result<(&'stati
     }
 }
 
+/// Returns `true` when `raw` is a pure `bstd` hosted-grant pair `<param>=whole`
+/// (with a non-empty parameter name that is not a `--grant` capability shorthand keyword).
+fn is_bstd_hosted_whole_grant(raw: &str) -> bool {
+    const WHOLE: &str = Kind::Whole("").name();
+    let Some((name, value)) = raw.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && value == WHOLE
+        && !matches!(
+            name,
+            "all" | "fs" | "fs-read" | "fs-write" | "net" | "env" | "env-write" | "proc" | "time"
+        )
+}
+
+/// Loads every `--grants` policy specification (inline JSON, `@file.json`, or `@-`), merges every
+/// capability `--grant` shorthand additively (skipping pure `bstd` hosted `<param>=whole` pairs),
+/// folds in `--allow-unsafe`, and returns `(spec, any_specified)` where `any_specified` is `true`
+/// iff at least one `--grants` policy or capability `--grant` shorthand was provided.
+pub(crate) fn build_grant_spec<'a>(
+    flags: &crate::Flags<'_>,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<(crate::grant_spec::GrantSpec<'a>, bool), crate::CliError> {
+    let mut combined = crate::grant_spec::GrantSpec::new_in(alloc);
+    let mut any_specified = false;
+
+    for &raw in &flags.grants_specs {
+        let loaded = crate::grant_spec::load_grants_spec(raw, alloc).map_err(crate::CliError::GrantSpec)?;
+        combined.try_merge(&loaded).map_err(crate::CliError::GrantSpec)?;
+        any_specified = true;
+    }
+
+    for &raw in &flags.raw_grants {
+        if is_bstd_hosted_whole_grant(raw) {
+            continue;
+        }
+        combined.parse_shorthand(raw).map_err(crate::CliError::GrantSpec)?;
+        any_specified = true;
+    }
+
+    combined.allow_unsafe |= flags.allow_unsafe;
+    Ok((combined, any_specified))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HostGrantError, host_grant};
+    use super::{HostGrantError, build_grant_spec, host_grant};
     use bstd::grant::Kind;
 
     /// `--grant io=everything` reaches the host as kind `everything`, name `io`: the order of
@@ -88,5 +132,48 @@ mod tests {
         assert_eq!(host_grant(1, "data", "fixtures"), Err(HostGrantError::Scoped { nth: 1 }));
         assert_eq!(host_grant(2, "api", "api.example.com:443"), Err(HostGrantError::Scoped { nth: 2 }));
         assert_eq!(host_grant(4, "", "everything"), Err(HostGrantError::NoName { nth: 4 }));
+    }
+
+    #[test]
+    fn build_grant_spec_merges_json_shorthands_and_skips_bstd_whole_grants() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let empty = crate::Flags::empty();
+        let (spec, any) = build_grant_spec(&empty, alloc).expect("empty flags");
+        assert!(!any);
+        assert!(!spec.allow_unsafe);
+        assert_eq!(spec.encode_wire(alloc).expect("wire").as_str(), "1:");
+
+        let mut only_unsafe = crate::Flags::empty();
+        only_unsafe.allow_unsafe = true;
+        only_unsafe.raw_grants.push("files=whole");
+        let (spec, any) = build_grant_spec(&only_unsafe, alloc).expect("only unsafe + bstd whole");
+        assert!(!any);
+        assert!(spec.allow_unsafe);
+
+        let mut merged = crate::Flags::empty();
+        merged.grants_specs.push("{\"net\": true, \"fs\": {\"ro\": [\".\"]}}");
+        merged.raw_grants.push("files=whole");
+        merged.raw_grants.push("env-write");
+        merged.raw_grants.push("time=1700000000");
+        merged.allow_unsafe = true;
+        let (spec, any) = build_grant_spec(&merged, alloc).expect("merged grant spec");
+        assert!(any);
+        assert!(spec.net_all);
+        assert!(spec.env_write);
+        assert!(spec.allow_unsafe);
+        assert_eq!(spec.time, Some(crate::grant_spec::TimeGrant::Fixed(1_700_000_000)));
+        assert_eq!(spec.fs_ro.len(), 1);
+        assert_eq!(spec.fs_ro[0].as_str(), ".");
+
+        let mut explicit_deny = crate::Flags::empty();
+        explicit_deny.grants_specs.push("{}");
+        let (spec, any) = build_grant_spec(&explicit_deny, alloc).expect("explicit deny-all");
+        assert!(any);
+        assert_eq!(spec.encode_wire(alloc).expect("wire").as_str(), "1:");
+
+        let mut bad = crate::Flags::empty();
+        bad.raw_grants.push("not-a-grant");
+        assert!(matches!(build_grant_spec(&bad, alloc), Err(crate::CliError::GrantSpec(_))));
     }
 }

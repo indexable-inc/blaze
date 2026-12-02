@@ -124,6 +124,16 @@ impl FnFacts<'_> {
     }
 }
 
+/// Per-subphase timings collected inside one [`FrontEnd::check_one`] call when a monotonic clock is
+/// attached via [`FrontEnd::set_clock`], drained by [`crate::run::make_one`] into `LowerBreakdown`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct CheckTimings {
+    pub open_names_ns: u64,
+    pub lower_body_ns: u64,
+    pub type_record_ns: u64,
+    pub table_facts_ns: u64,
+}
+
 /// What the back half asks of a front end. Functions are told apart by a dense index in
 /// `0..fn_count()`; `entry()` is the one the program starts at.
 pub trait FrontEnd {
@@ -441,9 +451,36 @@ pub trait FrontEnd {
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         None
     }
+    /// Returns the verified non-local [`SharedKeyOrigin`] of `key` if known to this front end
+    /// (allocating any member name in `alloc`). Returns `None` for body-local, synthetic, or
+    /// unknown keys.
+    fn key_origin(
+        &self,
+        _key: ItemKey,
+        _alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Option<crate::front2::program::lazy::shared::SharedKeyOrigin> {
+        None
+    }
+    /// Registers a cached non-local [`SharedKeyOrigin`] for `key` into this front end's key map
+    /// when its owning crate and item exist in this program. Returns `true` iff `key` is valid
+    /// and registered (or already known) in this program; returns `false` if the origin refers
+    /// to an absent crate/item or mismatches `key`.
+    fn ensure_key_origin(
+        &mut self,
+        _key: ItemKey,
+        _origin: &crate::front2::program::lazy::shared::SharedKeyOrigin,
+    ) -> bool {
+        true
+    }
     /// Returns `true` iff row `i`'s live body contains any `inline for` loops (which reflect on
     /// concrete generic type parameters and must remain concrete under polymorphization).
     fn has_inline_for(&self, _i: usize) -> bool {
         false
+    }
+    /// Attaches a monotonic clock for per-subphase `check_one` timing telemetry.
+    fn set_clock(&mut self, _clock: blaze_core::wait::Monotonic) {}
+    /// Drains the subphase timings recorded by the most recent `check_one` call.
+    fn take_check_timings(&mut self) -> CheckTimings {
+        CheckTimings::default()
     }
 }

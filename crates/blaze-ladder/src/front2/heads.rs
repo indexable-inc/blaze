@@ -180,6 +180,10 @@ pub struct TraitHead {
     pub fns: blaze_own::Vec<(Name, ItemKey), Alloc<'static>>,
     /// The checker's flags read from the header: `auto` (which is coinductive too), `unsafe`.
     pub flags: tc::TraitFlags,
+    /// Bitmask of trait generic type parameter indices (`0..64`, `Self` = 0) carrying `#[blaze::linear]`.
+    pub linear_type_params: u64,
+    /// Effect bounds declared on trait generic type parameters `(param_index, row)`.
+    pub effect_type_params: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
     /// Its members' dyn-compatibility facts, handed to the checker as `TraitDef.members`
     /// (the checker decides: `blaze_typeck::dyn_compat`).
     pub members: blaze_own::Vec<tc::dyn_compat::MemberFacts, Alloc<'static>>,
@@ -1196,6 +1200,10 @@ pub struct AdtRow {
     /// checked by `blaze::capability_in_sans_io` (`blaze-typeck` `rules/capability.rs`). Answered
     /// as [`tc::TypeAttrs::SANS_IO`].
     pub sans_io: bool,
+    /// Marked `#[blaze::coarse_key]` (rule 21 / item-query boundary): a crate- or file-wide
+    /// container forbidden as a parameter of `#[blaze::item_query]` functions. Answered as
+    /// [`tc::TypeAttrs::COARSE_KEY`].
+    pub coarse_key: bool,
     /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
     /// linearity check (borrow_linear.rs).
     pub linear: LinearMarks,
@@ -1313,6 +1321,11 @@ fn is_handle_attr(path: &str) -> bool {
 /// Whether an attribute's path, as written, is `blaze::sans_io` (spaces around `::` allowed).
 fn is_sans_io_attr(path: &str) -> bool {
     path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "sans_io")
+}
+
+/// Whether an attribute's path, as written, is `blaze::coarse_key` (spaces around `::` allowed).
+fn is_coarse_key_attr(path: &str) -> bool {
+    is_blaze_attr(path, "coarse_key")
 }
 
 /// An enum's discriminant type (the Reference, "Enumerations", "Discriminants": "Under the
@@ -1453,6 +1466,10 @@ impl FnQualifiers {
     /// `#[blaze::consumes]` (docs/v2/plan/design/linear.md): the fn ends the linear values it
     /// takes by value, so its by-value parameters are not linear in its body.
     const CONSUMES: u16 = 1 << 8;
+    /// `#[blaze::item_query]`: checked by `coarse-key-in-item-query` (`blaze-typeck`).
+    const ITEM_QUERY: u16 = 1 << 9;
+    /// `#[blaze::pure]`: pure function marker exposed on `TypeAttrs::PURE`.
+    const PURE: u16 = 1 << 10;
 
     fn of_flags(flags: u32) -> Self {
         Self(u16::from(flags & sig::CONST != 0))
@@ -1483,6 +1500,8 @@ impl FnQualifiers {
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
             _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
+            _ if is_blaze_attr(path, "item_query") => Self::ITEM_QUERY,
+            _ if is_blaze_attr(path, "pure") => Self::PURE,
             _ => 0,
         };
     }
@@ -1490,6 +1509,16 @@ impl FnQualifiers {
     /// Marked `#[blaze::consumes]`: its by-value parameters are not linear in its body.
     pub fn consumes(self) -> bool {
         self.0 & Self::CONSUMES != 0
+    }
+
+    /// Marked `#[blaze::item_query]`.
+    pub fn item_query(self) -> bool {
+        self.0 & Self::ITEM_QUERY != 0
+    }
+
+    /// Marked `#[blaze::pure]`.
+    pub fn pure(self) -> bool {
+        self.0 & Self::PURE != 0
     }
 
     fn of(v: &View<'_>) -> Result<Self, Why> {
@@ -1501,7 +1530,15 @@ impl FnQualifiers {
     }
 
     pub(super) fn from_bits(bits: u16) -> Option<Self> {
-        let allowed = Self::CONST.0 | Self::ATTRS as u16 | Self::INTERNAL_SYMBOL | Self::RENAMED_INTERNAL | Self::WRITES_LIFETIMES | Self::DEPRECATED_SAFE_2024 | Self::CONSUMES;
+        let allowed = Self::CONST.0
+            | Self::ATTRS as u16
+            | Self::INTERNAL_SYMBOL
+            | Self::RENAMED_INTERNAL
+            | Self::WRITES_LIFETIMES
+            | Self::DEPRECATED_SAFE_2024
+            | Self::CONSUMES
+            | Self::ITEM_QUERY
+            | Self::PURE;
         let valid_rename = bits & Self::RENAMED_INTERNAL == 0 || bits & Self::INTERNAL_SYMBOL != 0;
         (bits & !allowed == 0 && valid_rename).then_some(Self(bits))
     }
@@ -1514,6 +1551,12 @@ impl FnQualifiers {
         let mut bits = u32::from(self.0) & Self::ATTRS;
         if self.0 & Self::DEPRECATED_SAFE_2024 != 0 {
             bits |= tc::TypeAttrs::DEPRECATED_SAFE_2024;
+        }
+        if self.0 & Self::ITEM_QUERY != 0 {
+            bits |= tc::TypeAttrs::ITEM_QUERY;
+        }
+        if self.0 & Self::PURE != 0 {
+            bits |= tc::TypeAttrs::PURE;
         }
         tc::TypeAttrs(bits)
     }
@@ -1561,6 +1604,15 @@ pub struct FnHead<'n> {
     /// to (docs/v2/plan/design/effect-check.md). A head the front end makes with no text of
     /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
     pub effects: blaze_effects::ItemRow,
+    /// Bitmask of generic type parameter indices (`0..64`, container params `0..parent` then own
+    /// `parent..parent + declared`) marked `#[blaze::linear]` (docs/v2/plan/design/linear.md).
+    pub linear_type_params: u64,
+    /// Bitmask of input parameter indices (`0..64`, including `self` at index 0) marked
+    /// `#[blaze::consumes]`.
+    pub consumes_params: u64,
+    /// Effect bounds declared on generic type parameters `(param_index, row)` (`#[blaze::pure] F`,
+    /// `#[blaze::expect(..)] F`, etc.), inherited from container + own generics.
+    pub effect_type_params: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
     /// `#[rustc_legacy_const_generics(i, ..)]`'s positions, as written: the call argument at
     /// each is the next own const generic argument (blaze-typeck rules/legacy_const.rs). Empty
     /// for every other fn.
@@ -2142,7 +2194,7 @@ fn impl_container(v: &View<'_>, sink: &RegionSink<'_>, alloc: Alloc<'static>) ->
     let Some(&f) = sink.frags().last() else {
         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::Stack, Range::new(0, 0))));
     };
-    let mut elided: Vec<u32, Alloc<'static>> = Vec::new_in(alloc);
+    let mut elided: blaze_own::Vec<u32, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     let mut regions = Vec::with_capacity_in(f.len as usize, alloc);
     let declared = c.names.len() as u32;
     for s in sink.slots_of(f) {
@@ -2552,12 +2604,14 @@ impl RegionGap {
 
 /// A `self` input's fragment: `own` (a `&self`'s reference slot), then `Self`'s regions.
 fn push_self_slots(sink: &mut RegionSink<'_>, env: &Env<'_>, own: Option<SlotKind>, given: &[Region], binders: u32, alloc: Alloc<'static>) {
-    let mut slots: Vec<Slot, Alloc<'static>> = Vec::with_capacity_in(given.len() + 1, alloc);
+    let mut slots: blaze_own::Vec<Slot, Alloc<'static>> = blaze_own::Vec::with_capacity_in(given.len() + 1, alloc);
     if let Some(o) = own {
         slots.push(Slot::written(o));
     }
     if let SelfTy::Ty(..) = env.self_ {
-        slots.extend(given.iter().map(|&g| Slot::quiet(SlotKind::Given(g))));
+        for &g in given {
+            slots.push(Slot::quiet(SlotKind::Given(g)));
+        }
     }
     let binders = if let SelfTy::Ty(..) = env.self_ { binders } else { 0 };
     sink.push(&slots, binders);
@@ -3358,6 +3412,48 @@ pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Ex
     Ok(n)
 }
 
+/// Reads `#[blaze::linear]` and effect attributes (`#[blaze::pure]`, `#[blaze::expect(..)]`,
+/// `noalloc`, `nopanic`, `nonblocking`) off the generic type parameters of `v`'s item starting
+/// at parameter index `base` (skipping lifetimes; const parameters advance the index).
+fn type_param_marks(
+    v: &View<'_>,
+    base: u32,
+    linear_out: &mut u64,
+    effects_out: &mut blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
+) -> Result<(), Why> {
+    let mut idx = base;
+    for &row in v.rows(v.list(head::GENERICS))? {
+        match lf::GenericParam::decode(row)? {
+            lf::GenericParam::Lifetime { .. } => {}
+            lf::GenericParam::Type { attrs, .. } => {
+                let mut mr = blaze_effects::MarksReader::new();
+                for &an in v.rows(attrs)? {
+                    let a = v.attr(an)?;
+                    let path = v.text_at(a.path)?.trim();
+                    if is_blaze_attr(path, "linear") && idx < 64 {
+                        *linear_out |= 1u64 << idx;
+                    }
+                    let mark_args = match a.meta {
+                        lf::AttrMeta::Path => blaze_effects::Args::None,
+                        lf::AttrMeta::Tokens => blaze_effects::Args::Tokens(v.text_at(a.args)?),
+                        lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
+                    };
+                    mr.read(path, mark_args);
+                }
+                let item_row = mr.finish();
+                if item_row != blaze_effects::ItemRow::Unmarked {
+                    effects_out.push((idx, item_row));
+                }
+                idx += 1;
+            }
+            lf::GenericParam::Const { .. } => {
+                idx += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The type `t` of a signature, or, where its path names nothing and the names library decided
 /// so (front2 type_miss.rs), the error type, its miss pushed on `misses`: the head is made, its
 /// callers checked against the rest of it, and the fn's `Signature` task says the E0412. `text`
@@ -3503,6 +3599,20 @@ struct Member<'n> {
     /// The macro call in the container's body whose expansion it is in (its tokens' marks are
     /// that expansion's: front2 item_site.rs `member_marks`).
     written_by: Option<LibKey>,
+}
+
+impl Member<'_> {
+    /// Records the signature read for a function member before lowering its text:
+    /// `NameCell::Members` (`blaze-scope/src/names_cells.rs` `members_digest`) intentionally
+    /// skips `member.text` for `ItemKind::Function` so body edits do not invalidate `Members`,
+    /// relying on every head lowerer that parses a function member's text to record its
+    /// signature (`TableRead::Signature` or `NameCell::Expansion` when macro-written; rule 21).
+    #[inline]
+    fn record_signature_if_fn<'n, S: super::source::NamesSource<'n>>(&self, names: S) {
+        if matches!(self.detail, ItemDetail::Fn { .. }) {
+            names.read_member_signature(self.lib, self.written_by);
+        }
+    }
 }
 
 /// The members of trait or impl `key` from `Names::members`: those written in its body and
@@ -3663,7 +3773,7 @@ impl<'n> Store<'n> {
             rpitit_defaults: Rows::new_in(alloc),
             rpitit_impls: Rows::new_in(alloc),
             hidden: super::opaque_auto::HiddenTable::new_in(alloc),
-            locals: super::locals::Locals::new(frame),
+            locals: super::locals::Locals::new(frame, alloc),
             anon_marks: HashMap::new_in(frame),
             lives: super::lifetimes::Lives::new_in(alloc),
             sources: None,
@@ -3880,7 +3990,7 @@ impl<'n> Store<'n> {
         self.alloc_shims.set([None; 6]);
         self.const_waits = Rows::new_in(work);
         self.hidden = super::opaque_auto::HiddenTable::new_in(work);
-        self.locals.clear();
+        self.locals.begin_body_reuse(work);
         self.anon_marks.clear();
         self.reads = super::body_reads::Digests::new_in(work);
         self.closures = super::foreign_closures::ClosureRows::new_in(work);
@@ -3957,7 +4067,7 @@ impl<'n> Store<'n> {
         self.alloc_shims.set([None; 6]);
         self.const_waits = Rows::new_in(heads_alloc);
         self.hidden = super::opaque_auto::HiddenTable::new_in(heads_alloc);
-        self.locals.clear();
+        self.locals.end_body_reuse(heads_alloc);
         self.anon_marks.clear();
         self.reads = super::body_reads::Digests::new_in(heads_alloc);
         self.closures = super::foreign_closures::ClosureRows::new_in(heads_alloc);
@@ -4134,6 +4244,9 @@ impl<'n> Store<'n> {
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
+                linear_type_params: 0,
+                consumes_params: 0,
+                effect_type_params: blaze_own::Vec::new_in(alloc),
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -4302,6 +4415,9 @@ impl<'n> Store<'n> {
                 qualifiers: FnQualifiers::CONST.note_lifetimes(decl),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
+                linear_type_params: 0,
+                consumes_params: 0,
+                effect_type_params: blaze_own::Vec::new_in(alloc),
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -4903,14 +5019,14 @@ impl<'n> Store<'n> {
             (Want::Fn(_), ItemDetail::Fn { .. } | ItemDetail::Const { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                self.fn_head(names, keys, key, key, ck, None, &env, 0, &[], &v, text, detail, marks, false)
+                self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false)
             }
             // A static's head is its type, as a const's, and its mutability (the Reference,
             // "Static items": "Mutable statics", `static mut`).
             (Want::Fn(_), ItemDetail::Static { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, &[], &v, text, detail, marks, false);
+                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false);
                 if made.is_ok() {
                     let m = if v.head[head::FLAGS] & sig::MUT != 0 { tc::Mutbl::Mut } else { tc::Mutbl::Not };
                     self.statics.insert(ck, m);
@@ -5839,6 +5955,7 @@ impl<'n> Store<'n> {
         let mut members = blaze_own::Vec::new_in(alloc);
         let mut scratch = self.take_parse_scratch();
         for m in &ms {
+            m.record_signature_if_fn(names);
             with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::Trait, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
@@ -5910,7 +6027,10 @@ impl<'n> Store<'n> {
             }
         }
         let all_self_defaults = all_self_defaults(&defaults, self.tys.view());
-        self.maps.traits.insert(key, TraitHead { generics: own + 1, all_self_defaults, defaults, assoc, fns, flags: tc::TraitFlags(flags), members, marks: coherence, self_outlives_params });
+        let mut linear_type_params = 0u64;
+        let mut effect_type_params = blaze_own::Vec::new_in(alloc);
+        type_param_marks(v, 1, &mut linear_type_params, &mut effect_type_params)?;
+        self.maps.traits.insert(key, TraitHead { generics: own + 1, all_self_defaults, defaults, assoc, fns, flags: tc::TraitFlags(flags), linear_type_params, effect_type_params, members, marks: coherence, self_outlives_params });
         self.maps.const_params.insert(key, cs);
         Ok(())
     }
@@ -6298,6 +6418,7 @@ impl<'n> Store<'n> {
             // (A `cfg_out()` member is never inserted into `self.fns` or `self.fn_gaps`.)
             let pre_mk = match m.detail {
                 ItemDetail::Fn { .. } => {
+                    m.record_signature_if_fn(names);
                     let mk = keys.member(ck, MemberKind::Fn, m.name).map_err(&why_key)?;
                     if self.fns.contains_key(&mk) || self.fn_gaps.contains_key(&mk) {
                         continue;
@@ -6323,7 +6444,11 @@ impl<'n> Store<'n> {
                         let Some(mk) = pre_mk else { return Ok(()) };
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let trait_const = v.head.get(head::FLAGS).is_some_and(|&f| f & sig::CONST != 0);
-                        match self.member_fn_head(names, keys, key, mk, Some(ck), &env, own + 1, &inherited, mv, m, marks, trait_const) {
+                        let (trait_linear, trait_effects) = match self.maps.traits.get(&key) {
+                            Some(th) => (th.linear_type_params, exact_in(&th.effect_type_params, alloc)),
+                            None => (0, blaze_own::Vec::new_in(alloc)),
+                        };
+                        match self.member_fn_head(names, keys, key, mk, Some(ck), &env, own + 1, trait_linear, &trait_effects, &inherited, mv, m, marks, trait_const) {
                             Ok(()) => {}
                             Err(Why::Need(k)) if self.needs == NeedsMet::All => needs.push(k),
                             Err(why) => return Err(why),
@@ -6430,6 +6555,9 @@ impl<'n> Store<'n> {
                             qualifiers: FnQualifiers::of(mv)?,
                             cost: tc::CostContract::NONE,
                             effects: blaze_effects::ItemRow::Unmarked,
+                            linear_type_params: 0,
+                            consumes_params: 0,
+                            effect_type_params: blaze_own::Vec::new_in(head_alloc),
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
                             header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
@@ -6681,6 +6809,9 @@ impl<'n> Store<'n> {
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
+                linear_type_params: 0,
+                consumes_params: 0,
+                effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 text_prefix: None,
                 text_inline: true,
                 container: None,
@@ -6716,6 +6847,7 @@ impl<'n> Store<'n> {
         let mut capability = false;
         let mut handle = false;
         let mut sans_io = false;
+        let mut coarse_key = false;
         let mut linear = LinearMarks::default();
         let coherence = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?.marks;
         let attrs = v.list(head::ATTRS);
@@ -6740,6 +6872,7 @@ impl<'n> Store<'n> {
             capability |= is_capability_attr(path);
             handle |= is_handle_attr(path);
             sans_io |= is_sans_io_attr(path);
+            coarse_key |= is_coarse_key_attr(path);
             linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
@@ -6749,7 +6882,7 @@ impl<'n> Store<'n> {
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
         let auto_copy = is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, linear, marks: coherence, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks: coherence, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }
@@ -6993,6 +7126,7 @@ impl<'n> Store<'n> {
         let mut pending_assoc: blaze_own::Vec<Name, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let mut scratch = self.take_parse_scratch();
         for m in &ms {
+            m.record_signature_if_fn(names);
             with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::TopLevel, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
@@ -7228,7 +7362,10 @@ impl<'n> Store<'n> {
         frame_consts.extend_from_slice(&cs);
         let self_ = env.self_;
         let is_const = v.head.get(head::FLAGS).is_some_and(|&f| f & sig::CONST != 0);
-        self.member_frames.insert(ck, member_fn::MemberFrame { module, generics, is_const, params: ps, consts: frame_consts, bounds: frame_bounds, self_ });
+        let mut linear_type_params = 0u64;
+        let mut effect_type_params = blaze_own::Vec::new_in(alloc);
+        type_param_marks(v, 0, &mut linear_type_params, &mut effect_type_params)?;
+        self.member_frames.insert(ck, member_fn::MemberFrame { module, generics, is_const, linear_type_params, effect_type_params, params: ps, consts: frame_consts, bounds: frame_bounds, self_ });
         self.preds.insert(ck, preds);
         self.impls.insert(ck, ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity });
         self.maps.const_params.insert(key, cs);
@@ -7272,6 +7409,9 @@ impl<'n> Store<'n> {
                 qualifiers: FnQualifiers::of(cv)?,
                 cost: tc::CostContract::NONE,
                 effects: blaze_effects::ItemRow::Unmarked,
+                linear_type_params: 0,
+                consumes_params: 0,
+                effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
                 header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
@@ -7366,9 +7506,9 @@ impl<'n> Store<'n> {
     /// `fn_gaps` and the container's head goes on (a need is passed up: the store makes the
     /// head it names and makes the container again).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, inherited: &[PClause], v: &View<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
+    fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
         names.read_member_signature(member.lib, member.written_by);
-        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, inherited, v, member.text, member.detail, marks, container_const) {
+        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const) {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => Err(why),
             Err(why) => {
                 self.fn_gaps.insert(key, why);
@@ -7564,6 +7704,9 @@ impl<'n> Store<'n> {
                     qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                     cost: tc::CostContract::NONE,
                     effects: blaze_effects::ItemRow::Unmarked,
+                    linear_type_params: 0,
+                    consumes_params: 0,
+                    effect_type_params: blaze_own::Vec::new_in(head_alloc),
                     text_prefix: None,
                     text_inline: true,
                     container: None,
@@ -7596,7 +7739,7 @@ impl<'n> Store<'n> {
     /// `inherited` its container's clauses, `v` its own text's, `marks` its text's tokens'
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, inherited: &[PClause], v: &View<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
+    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &View<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::with_capacity_in(outer.params.len(), alloc);
         ps.extend_from_slice(outer.params);
@@ -7610,6 +7753,9 @@ impl<'n> Store<'n> {
             let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None, expanded_marks: None };
             own_generics(&b, &mut self.tys, outer.module, v, parent, &mut ps, &mut cs)?
         };
+        let mut linear_type_params = parent_linear;
+        let mut effect_type_params = exact_in(parent_effects, alloc);
+        type_param_marks(v, parent, &mut linear_type_params, &mut effect_type_params)?;
         // Each `impl Trait` parameter type is one more own type parameter, after the declared
         // ones; it has no name, so it is in `anon`, never in `ps`.
         let mut anon_at = blaze_own::Vec::new_in(alloc);
@@ -7692,12 +7838,14 @@ impl<'n> Store<'n> {
             Some((ret_text, _)) => marks.filter(|m| blaze_scope::expansion_origins::offset_in(m.text, ret_text).is_some()),
             None => marks,
         };
-        let ret_expanded = match (&expanded, owner) {
-            (Some((ret_text, x)), Some((item, owner_text))) => blaze_scope::expansion_origins::offset_in(owner_text, ret_text).map(|base_offset| {
-                super::types::ExpandedOwner { item, owner_text, base_offset, view: x.view() }
-            }),
-            _ => None,
-        };
+        let ret_expanded = expanded.as_ref().map(|(ret_text, x)| {
+            let head = owner.and_then(|(item, owner_text)| {
+                blaze_scope::expansion_origins::offset_in(owner_text, ret_text).map(|base_offset| {
+                    super::types::ExpandedHead { item, owner_text, base_offset }
+                })
+            });
+            super::types::ExpandedOwner { head, view: x.view() }
+        });
         let rb = Builder {
             resolver: Paths { names },
             heads: &self.maps,
@@ -7749,6 +7897,7 @@ impl<'n> Store<'n> {
         };
         let mut inputs = blaze_own::Vec::new_in(alloc);
         let mut self_param = false;
+        let mut consumes_params = 0u64;
         // The signature's written types that name nothing (E0412): each the error type here.
         let mut misses: blaze_own::Vec<TypeMiss, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         // The signature's region slots, laid in the walks that make its types (D148): one
@@ -7822,6 +7971,16 @@ impl<'n> Store<'n> {
                 (_, None) => return Err(Why::Program("a `self` parameter outside a trait or an impl".into(), r)),
             };
             self_param |= k == 0 && prm.self_kind != lf::SelfKind::No;
+            let input_ix = inputs.len();
+            if input_ix < 64 {
+                for &an in v.rows(prm.attrs)? {
+                    let a = v.attr(an)?;
+                    if is_blaze_attr(v.text_at(a.path)?.trim(), "consumes") {
+                        consumes_params |= 1u64 << input_ix;
+                        break;
+                    }
+                }
+            }
             inputs.push(ty);
         }
         // A check across the inputs and the container (below) is the signature's as a whole.
@@ -8277,6 +8436,9 @@ impl<'n> Store<'n> {
                 qualifiers,
                 cost,
                 effects: effect_marks.finish(),
+                linear_type_params,
+                consumes_params,
+                effect_type_params,
                 legacy_const_generics,
                 inputs,
                 output,
@@ -9603,5 +9765,99 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
             alloc: g,
         });
         assert!(seeded.cell(Want::Head(alias_user_refusal)).is_ok(), "genuine user const refusal must still freeze as AliasGap");
+    }
+
+    /// Regression test for `serde_derive` / `syn::derive::data_struct` (`MarkMiss::NotInText`):
+    /// a file-written `fn` whose return type mixes a directly-written path (`WhereClause`) with a
+    /// type macro (`Token![;]`) expanding via `$crate::...` must keep `Builder::marks` as the
+    /// enclosing item's marks (`None` for file-written items, outer marks for macro-written items)
+    /// while still resolving `$crate`-hygienic paths/consts inside the expansion via `ExpandedOwner`.
+    #[test]
+    fn fn_return_type_with_macro_keeps_outer_path_marks_and_expansion_marks() {
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_surface::Edition;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        const SRC: &str = "#![feature(no_core, lang_items)]
+#![no_core]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+pub mod token {
+    pub struct Semi;
+}
+
+pub struct WhereClause;
+pub struct Fields;
+pub enum Opt<T> { Some(T), None }
+pub enum Res<T, E> { Ok(T), Err(E) }
+pub struct Err;
+
+#[macro_export]
+macro_rules! Token {
+    [;] => { $crate::token::Semi };
+}
+
+pub fn data_struct() -> Res<(Opt<WhereClause>, Fields, Opt<Token![;]>), Err> {
+    loop {}
+}
+
+macro_rules! define_fn {
+    () => {
+        pub fn macro_written_fn() -> Res<(Opt<WhereClause>, Opt<Token![;]>), Err> {
+            loop {}
+        }
+    };
+}
+define_fn!();
+";
+        struct SrcText(&'static str);
+        impl<'a> SourceTexts<'a> for SrcText {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/app/lib.rs").then_some(self.0)
+            }
+        }
+        let g = a();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let bump = frame.alloc(blaze_own::Erased::new(&frame)).bump();
+        let crates = [CrateInput {
+            name: "app",
+            key: CrateItemKey(ContentId::of("fn return macro marks test", b"app")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/app/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        }];
+        let solved = resolve_crates(&crates, Sysroot::default(), &SrcText(SRC), &Serial, bump).expect("resolve_crates");
+        let names = &solved;
+        let find = |wanted: &str| -> LibKey {
+            let mut found = None;
+            NamesSource::each_item(names, 0, &mut |key, _| {
+                if NamesSource::name_of(names, key) == Some(wanted) {
+                    found = Some(key);
+                }
+            });
+            found.unwrap_or_else(|| panic!("`{wanted}` in fixture"))
+        };
+        let sized = Some(find("Sized"));
+        let mut store = Store::new(sized, &frame, g);
+        let mut keys = Keys::new();
+
+        // Both the file-written fn and the macro-written fn with mixed outer path + type macro
+        // must lower cleanly without `MarkMiss::NotInText`.
+        let data_struct_key = find("data_struct");
+        store.ensure(names, &mut keys, Want::Fn(data_struct_key))
+            .unwrap_or_else(|e| panic!("ensure `data_struct` failed: {e:?}"));
+        let macro_fn_key = find("macro_written_fn");
+        store.ensure(names, &mut keys, Want::Fn(macro_fn_key))
+            .unwrap_or_else(|e| panic!("ensure `macro_written_fn` failed: {e:?}"));
     }
 }

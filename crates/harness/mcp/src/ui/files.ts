@@ -1,7 +1,7 @@
 import { dirname, join } from 'node:path';
 
 /*
- * Where the pinned Svelte (vendor/svelte-*.tgz, den's docs/ui-runtime.md says why this one) keeps the files this runtime loads by
+ * Where the pinned Svelte (vendor/svelte-*.tgz, den:docs/ui-runtime.md says why this one) keeps the files this runtime loads by
  * path. Its `exports` map hands a server build, which has no reactivity, to anything that does not set the `custom-renderer`
  * condition, so the client build is named here instead of resolved by condition (svelte.ts has the reason). Resolved on first
  * use, so a kernel whose node_modules lack svelte still runs every cell that draws nothing.

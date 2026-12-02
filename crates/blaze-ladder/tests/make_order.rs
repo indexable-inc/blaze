@@ -233,7 +233,7 @@ impl Program for StdWorld {
             Ok(over) => over,
             Err(e) => panic!("the std world: {e}"),
         };
-        NamesRecords { records: over.records, frame: over.frame, lang_crates: over.lang_crates, body_sources: None }
+        NamesRecords { records: over.records, frame: over.frame, lang_crates: over.lang_crates, body_sources: None, impl_shelf: None }
     }
 
     fn panic(&self) -> blaze_build::Panic {
@@ -266,7 +266,7 @@ impl Program for Alone {
         let log: &'static blaze_ladder::front2::source::Log<'static> = Box::leak(Box::new(blaze_ladder::front2::source::Log::new(self.crate_names, a)));
         let load: &'static Kept = Box::leak(Box::new(self.kept.clone()));
         let records: &'static Records<'static> = Box::leak(Box::new(Records::new(self.keys, load, log, frame, a)));
-        NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+        NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
     }
 
     fn panic(&self) -> blaze_build::Panic {

@@ -32,4 +32,25 @@ pub mod facts;
 mod tests;
 
 pub use elaborate::{ElabError, Plant, elaborate, elaborate_planted};
-pub use facts::{DropFacts, DropState, Field, NeedsDrop, Part, PartState, VariantDrop};
+pub use facts::{
+    DropFacts, DropState, DropWithPlan, Field, InitsDropFacts, MoveInitState, NeedsDrop, Part,
+    PartState, VariantDrop,
+};
+
+/// Convenience driver wiring sorted `(Stmt, MoveInitState)` answers from `blaze-flow::moves::inits`
+/// directly into [`elaborate`].
+pub fn elaborate_with_inits<A: core::alloc::Allocator + Copy, N, P>(
+    body: blaze_body::Verified<'_>,
+    states: &[(blaze_body::Stmt, MoveInitState)],
+    bool_ty: blaze_body::body::PTy,
+    needs_drop: N,
+    project_ty: P,
+    alloc: A,
+) -> Result<blaze_body::Body<A>, ElabError>
+where
+    N: Fn(blaze_body::body::PTy) -> NeedsDrop,
+    P: Fn(blaze_body::body::PTy, blaze_body::Proj) -> Option<blaze_body::body::PTy>,
+{
+    let facts = InitsDropFacts { states, bool_ty, needs_drop, project_ty };
+    elaborate(body, &facts, alloc)
+}

@@ -20,6 +20,22 @@ pub(super) const fn blaze_variant_count<T: ?Sized>() -> usize;
 #[rustc_intrinsic]
 pub(super) const fn blaze_variant_name<T: ?Sized>(index: usize) -> &'static str;
 
+#[rustc_intrinsic]
+pub const fn blaze_field_name<T: ?Sized>(variant: usize, field: usize) -> &'static str {
+    let _ = (variant, field);
+    ""
+}
+
+#[rustc_intrinsic]
+pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
+    [0u8; 32]
+}
+
+#[rustc_intrinsic]
+pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
+    [0u8; 32]
+}
+
 impl<E: Enum> EnumMeta for E {
     fn as_str(&self) -> &'static str {
         inline for arm in self { arm.name }

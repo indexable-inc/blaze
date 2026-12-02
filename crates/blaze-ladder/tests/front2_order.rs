@@ -4,7 +4,7 @@
 //! inference variables, a solver answer in canonical form) may outlive that check. Each body is
 //! checked ALONE (a fresh world and store), then all of them in three stated orders on ONE store:
 //! every body's outcome (clean, its findings, or its failure) must be equal in all four.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 #![feature(allocator_api)]
 
@@ -29,7 +29,7 @@ const EDITION: &str = "blaze-2026.11";
 /// diagnostics, or the failure as printed).
 fn check_runs(text: &str, runs: &[&[&str]]) -> Vec<Vec<(String, String)>> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/order/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

@@ -1,5 +1,5 @@
 //! Items declared inside a body, through the real front end with the installed toolchain
-//! (`$HOME/.blaze/v2/toolchain`, as tests/front2_checks.rs): each fixture is a fn whose BODY is
+//! (`$HOME/.blaze/toolchain`, as tests/front2_checks.rs): each fixture is a fn whose BODY is
 //! checked by front2 and must check clean, or be refused with the finding named.
 //!
 //! The Reference, "Statements", "Item declarations" (fetched 2026-11-16):
@@ -209,7 +209,7 @@ const LIBRARY: &[(&str, &[&str])] = &[("core", &["ptr", "read"]), ("core", &["pt
 #[test]
 fn items_inside_bodies_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -317,7 +317,7 @@ pub fn does_not_leak_later_prelude(x: u32) -> Result<u16, core::num::TryFromIntE
 }
 "#;
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs2018/src/lib.rs".to_string(), SRC_2018.to_string())];
     let edition = edition::PackageEdition::of_manifest("2018").expect("2018 edition");

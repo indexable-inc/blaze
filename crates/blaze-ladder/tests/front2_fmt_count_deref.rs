@@ -15,7 +15,7 @@ const EDITION: &str = "2024";
 
 fn shelf() -> String {
     let home = std::env::var("HOME").expect("HOME is set");
-    format!("{home}/.blaze/v2/toolchain")
+    format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
 fn check_project(text: &str) -> Vec<(String, bool, Vec<String>, Option<String>, Vec<String>)> {

@@ -1,6 +1,6 @@
 //! A folder of build-script stored files as readers read them ([`StoredFiles`]): the one
 //! `blaze_build_script::outputs::StoredBytes` over files on disk, for the command (the home's
-//! `<home>/.blaze/v2/build-script/files`) and for the examples that read exported records
+//! `<home>/.blaze/build-script/files`) and for the examples that read exported records
 //! (`<dir>/files` beside `tempo_scripts export`'s records).
 
 use std::alloc::Global;

@@ -18,6 +18,8 @@
 #                      docs/release.md says what each is.
 #   --version V        install release V (or BLAZE_VERSION=V), whatever the channel
 #   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
+#   --no-completions   do not install shell completions (BLAZE_NO_COMPLETIONS=1)
+#   --no-man           do not install manual pages (BLAZE_NO_MAN=1)
 #   --verbose          say each step
 #   --yes, -y          accepted; nothing is asked anyway
 #
@@ -37,6 +39,8 @@ esac
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
 NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
+NO_COMPLETIONS="${BLAZE_NO_COMPLETIONS:-}"
+NO_MAN="${BLAZE_NO_MAN:-}"
 ARCHIVE="${BLAZE_ARCHIVE:-}"
 VERBOSE=""
 
@@ -64,13 +68,15 @@ while [ $# -gt 0 ]; do
             ;;
         --channel=*) CHANNEL="${1#--channel=}"; shift ;;
         --no-toolchain) NO_TOOLCHAIN=1; shift ;;
+        --no-completions) NO_COMPLETIONS=1; shift ;;
+        --no-man) NO_MAN=1; shift ;;
         --verbose | -v) VERBOSE=1; shift ;;
         --yes | -y) shift ;;
         --help | -h)
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
             exit 0
             ;;
-        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --verbose and --yes." ;;
+        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --verbose and --yes." ;;
     esac
 done
 
@@ -338,10 +344,10 @@ fi
 # unless its settings name a channel already.
 blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
 
-# The pinned v2 toolchain shelf (content-addressed BLAKE3 manifest + std/bstd source packs),
-# bundled in v2 release archives so `blaze warm-toolchain` and builds work on a bare HOME.
+# The pinned toolchain shelf (content-addressed BLAKE3 manifest + std/bstd source packs),
+# bundled in release archives so `blaze warm-toolchain` and builds work on a bare HOME.
 if [ -d "$unpacked/toolchain" ]; then
-    shelf="$blaze_home/v2/toolchain"
+    shelf="$blaze_home/toolchain"
     mkdir -p "$shelf" 2>"$tmp/error" || fail "blaze's toolchain shelf could not be made." "$(cat "$tmp/error")"
     shelf_new=0
     shelf_kept=0
@@ -394,6 +400,17 @@ elif "$bin/blaze" toolchain >"$tmp/toolchain"; then
     step "$(cat "$tmp/toolchain")"
 else
     fail "blaze is installed, but the Rust it builds with could not be downloaded; the first build tries again."
+fi
+
+if [ -z "$NO_MAN" ]; then
+    if "$bin/blaze" man --install >/dev/null 2>&1; then
+        step "installed man pages in ${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
+    fi
+fi
+if [ -z "$NO_COMPLETIONS" ]; then
+    if "$bin/blaze" completions --install >/dev/null 2>&1; then
+        step "installed shell completions (fish, nushell, bash, zsh)"
+    fi
 fi
 
 # Rust links a program with the system's C compiler, which blaze does not bring.

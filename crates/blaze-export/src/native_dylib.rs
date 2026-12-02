@@ -109,20 +109,20 @@ pub const FLAT_LOOKUP: u16 = 0xFFFE;
 /// macOS 14.0 (`xxxx.yy.zz` in nibbles), the image's minimum in `LC_BUILD_VERSION`.
 pub const MIN_MACOS: u32 = 0x000E_0000;
 
-const MH_DYLIB: u32 = 6;
-const MH_DYLDLINK: u32 = 0x4;
-const MH_TWOLEVEL: u32 = 0x80;
-const MH_NO_REEXPORTED_DYLIBS: u32 = 0x10_0000;
+pub(crate) const MH_DYLIB: u32 = 6;
+pub(crate) const MH_DYLDLINK: u32 = 0x4;
+pub(crate) const MH_TWOLEVEL: u32 = 0x80;
+pub(crate) const MH_NO_REEXPORTED_DYLIBS: u32 = 0x10_0000;
 /// dyld sets up `__thread_vars` only in an image with this flag.
 const MH_HAS_TLV_DESCRIPTORS: u32 = 0x80_0000;
-const LC_ID_DYLIB: u32 = 0xD;
-const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+pub(crate) const LC_ID_DYLIB: u32 = 0xD;
+pub(crate) const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
 const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
 const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 /// `N_SECT | N_EXT`: a defined external symbol.
-const N_SECT_EXT: u8 = 0x0E | 0x01;
-const EXPORT_KIND_REGULAR: u64 = 0;
+pub(crate) const N_SECT_EXT: u8 = 0x0E | 0x01;
+pub(crate) const EXPORT_KIND_REGULAR: u64 = 0;
 const EXPORT_KIND_THREAD_LOCAL: u64 = 1;
 /// 1.0.0: the image's own versions, and what it asks of every library but libSystem.
 pub(crate) const DYLIB_VERSION: u32 = 1 << 16;
@@ -458,54 +458,89 @@ struct Node<'n, 'b> {
     edges: AVec<'b, Edge<'n>>,
 }
 
-/// The export trie (`<mach-o/loader.h>`, "dyld_info_command"'s export format, which
-/// `LC_DYLD_EXPORTS_TRIE` carries): a radix tree over the exported names, each node
-/// `terminal_size` (uleb), then `flags` and `address` (uleb) when a name ends there, a child
-/// count (one byte), and per child its label (NUL-terminated) and the child's offset (uleb).
-/// Built without recursion: names are inserted in the image's sorted order (each edge list stays
-/// in name order), nodes are laid in preorder by an explicit stack, and offsets are found by
-/// passes until no uleb grows.
-fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, DylibError<'a>> {
-    let mut nodes: AVec<'b, Node<'a, 'b>> = Vec::new_in(alloc);
+/// Failure encoding a Mach-O `LC_DYLD_EXPORTS_TRIE` blob.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TrieError {
+    Shape { what: &'static str, at: u64 },
+    TooLarge { what: &'static str, len: u64 },
+    Alloc,
+}
+
+/// Encodes a Mach-O export trie (`<mach-o/loader.h>`, `LC_DYLD_EXPORTS_TRIE`) over sorted, unique
+/// `(name, flags, address)` entries: one home shared by [`write`] and `macho::write_dylib_par`
+/// (Rule #30). Built without recursion: names are inserted in sorted order (each edge list stays
+/// in name order), nodes are laid in preorder by an explicit stack, and offsets settle in passes
+/// until no ULEB grows.
+pub(crate) fn encode_export_trie<'n, 'b>(
+    entries: &[(&'n [u8], u64, u64)],
+    alloc: Alloc<'b>,
+) -> Result<AVec<'b, u8>, TrieError> {
+    let mut nodes: AVec<'b, Node<'n, 'b>> = Vec::new_in(alloc);
     nodes.push(Node { terminal: None, edges: Vec::new_in(alloc) });
     let mut previous: Option<&[u8]> = None;
-    for &(name, at) in image.exports.iter() {
+    for &(name, flags, at) in entries.iter() {
         if name.is_empty() || name.contains(&0) {
-            return Err(shape("an export name that is empty or holds a NUL", at));
+            return Err(TrieError::Shape { what: "an export name that is empty or holds a NUL", at });
         }
         if previous.is_some_and(|p| p >= name) {
-            return Err(shape("exports not sorted by name, or one name twice", at));
+            return Err(TrieError::Shape { what: "exports not sorted by name, or one name twice", at });
         }
         previous = Some(name);
-        let in_tlv = at >= thread_vars.at && at < end_of(thread_vars);
-        let terminal = Some((if in_tlv { EXPORT_KIND_THREAD_LOCAL } else { EXPORT_KIND_REGULAR }, at));
+        let terminal = Some((flags, at));
         let mut node = 0usize;
-        let mut rest: &'a [u8] = name;
+        let mut rest: &'n [u8] = name;
         loop {
-            let found = nodes[node].edges.iter().position(|e| e.label[0] == rest[0]);
+            let found = nodes
+                .get(node)
+                .and_then(|n| n.edges.iter().position(|e| e.label.first() == rest.first()));
             let Some(k) = found else {
-                let leaf = nodes.len() as u32;
+                let leaf = u32::try_from(nodes.len()).map_err(|_| TrieError::TooLarge {
+                    what: "export trie node count",
+                    len: u64::try_from(nodes.len()).unwrap_or(u64::MAX),
+                })?;
                 nodes.push(Node { terminal, edges: Vec::new_in(alloc) });
-                nodes[node].edges.push(Edge { label: rest, child: leaf });
+                if let Some(cur) = nodes.get_mut(node) {
+                    cur.edges.push(Edge { label: rest, child: leaf });
+                }
                 break;
             };
-            let edge = nodes[node].edges[k];
+            let Some(edge) = nodes.get(node).and_then(|n| n.edges.get(k)).copied() else {
+                return Err(TrieError::Shape { what: "export trie edge index out of bounds", at });
+            };
             let common = edge.label.iter().zip(rest.iter()).take_while(|(a, b)| a == b).count();
             if common < edge.label.len() {
                 // Split the edge at the common prefix: a new node takes the edge's tail.
-                let mid = nodes.len() as u32;
-                let mut edges: AVec<'b, Edge<'a>> = Vec::new_in(alloc);
-                edges.push(Edge { label: &edge.label[common..], child: edge.child });
+                let mid = u32::try_from(nodes.len()).map_err(|_| TrieError::TooLarge {
+                    what: "export trie node count",
+                    len: u64::try_from(nodes.len()).unwrap_or(u64::MAX),
+                })?;
+                let mut edges: AVec<'b, Edge<'n>> = Vec::new_in(alloc);
+                let tail = edge.label.get(common..).unwrap_or(&[]);
+                let head = edge.label.get(..common).unwrap_or(&[]);
+                edges.push(Edge { label: tail, child: edge.child });
                 nodes.push(Node { terminal: None, edges });
-                nodes[node].edges[k] = Edge { label: &edge.label[..common], child: mid };
-            }
-            rest = &rest[common..];
-            node = nodes[node].edges[k].child as usize;
-            if rest.is_empty() {
-                if nodes[node].terminal.is_some() {
-                    return Err(shape("one export name twice", at));
+                if let Some(slot) = nodes.get_mut(node).and_then(|n| n.edges.get_mut(k)) {
+                    *slot = Edge { label: head, child: mid };
                 }
-                nodes[node].terminal = terminal;
+            }
+            rest = rest.get(common..).unwrap_or(&[]);
+            let next_child = nodes
+                .get(node)
+                .and_then(|n| n.edges.get(k))
+                .map(|e| e.child)
+                .ok_or(TrieError::Shape { what: "export trie child missing", at })?;
+            node = usize::try_from(next_child).map_err(|_| TrieError::TooLarge {
+                what: "export trie node index",
+                len: u64::from(next_child),
+            })?;
+            if rest.is_empty() {
+                let Some(cur) = nodes.get_mut(node) else {
+                    return Err(TrieError::Shape { what: "export trie node missing", at });
+                };
+                if cur.terminal.is_some() {
+                    return Err(TrieError::Shape { what: "one export name twice", at });
+                }
+                cur.terminal = terminal;
                 break;
             }
         }
@@ -517,36 +552,57 @@ fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>
     stack.push(0);
     while let Some(n) = stack.pop() {
         order.push(n);
-        for e in nodes[n as usize].edges.iter().rev() {
-            stack.push(e.child);
+        let Ok(n_idx) = usize::try_from(n) else {
+            return Err(TrieError::TooLarge { what: "export trie node index", len: u64::from(n) });
+        };
+        if let Some(cur) = nodes.get(n_idx) {
+            for e in cur.edges.iter().rev() {
+                stack.push(e.child);
+            }
         }
     }
     for node in nodes.iter() {
         if node.edges.len() > usize::from(u8::MAX) {
-            return Err(DylibError::TooLarge { what: "an export trie node's one-byte child count", len: node.edges.len() as u64 });
+            return Err(TrieError::TooLarge {
+                what: "an export trie node's one-byte child count",
+                len: u64::try_from(node.edges.len()).unwrap_or(u64::MAX),
+            });
         }
     }
     let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| blaze_leb128::len_u64(flags) as u64 + blaze_leb128::len_u64(at) as u64);
     let mut offset: AVec<'b, u64> = Vec::with_capacity_in(nodes.len(), alloc);
     offset.resize(nodes.len(), 0);
-    let mut passes = 0;
+    let mut passes = 0u32;
     let total = loop {
         passes += 1;
         if passes > TRIE_PASSES {
-            return Err(shape("the export trie's offsets did not settle", 0));
+            return Err(TrieError::Shape { what: "the export trie's offsets did not settle", at: 0 });
         }
         let mut at = 0u64;
         let mut changed = false;
         for &n in order.iter() {
-            let node = &nodes[n as usize];
-            if offset[n as usize] != at {
-                offset[n as usize] = at;
+            let Ok(n_idx) = usize::try_from(n) else {
+                return Err(TrieError::TooLarge { what: "export trie node index", len: u64::from(n) });
+            };
+            let Some(node) = nodes.get(n_idx) else {
+                return Err(TrieError::Shape { what: "export trie node out of bounds", at: 0 });
+            };
+            if offset.get(n_idx).copied() != Some(at) {
+                if let Some(slot) = offset.get_mut(n_idx) {
+                    *slot = at;
+                }
                 changed = true;
             }
             let info = info_len(node);
             at += blaze_leb128::len_u64(info) as u64 + info + 1;
             for e in node.edges.iter() {
-                at += e.label.len() as u64 + 1 + blaze_leb128::len_u64(offset[e.child as usize]) as u64;
+                let child_idx = usize::try_from(e.child).map_err(|_| TrieError::TooLarge {
+                    what: "export trie child index",
+                    len: u64::from(e.child),
+                })?;
+                let child_off = offset.get(child_idx).copied().unwrap_or(0);
+                let label_len = u64::try_from(e.label.len()).unwrap_or(u64::MAX);
+                at += label_len + 1 + blaze_leb128::len_u64(child_off) as u64;
             }
         }
         if !changed {
@@ -554,24 +610,54 @@ fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>
         }
     };
 
+    let total_usize = usize::try_from(total).map_err(|_| TrieError::TooLarge { what: "export trie size", len: total })?;
     let mut trie: AVec<'b, u8> = Vec::new_in(alloc);
-    trie.try_reserve(total as usize).map_err(|_| DylibError::Alloc)?;
+    trie.try_reserve(total_usize).map_err(|_| TrieError::Alloc)?;
     for &n in order.iter() {
-        let node = &nodes[n as usize];
+        let Ok(n_idx) = usize::try_from(n) else {
+            return Err(TrieError::TooLarge { what: "export trie node index", len: u64::from(n) });
+        };
+        let Some(node) = nodes.get(n_idx) else {
+            return Err(TrieError::Shape { what: "export trie node out of bounds", at: 0 });
+        };
         blaze_leb128::write_u64_in(&mut trie, info_len(node));
         if let Some((flags, at)) = node.terminal {
             blaze_leb128::write_u64_in(&mut trie, flags);
             blaze_leb128::write_u64_in(&mut trie, at);
         }
-        trie.push(node.edges.len() as u8);
+        let child_count = u8::try_from(node.edges.len()).map_err(|_| TrieError::TooLarge {
+            what: "an export trie node's one-byte child count",
+            len: u64::try_from(node.edges.len()).unwrap_or(u64::MAX),
+        })?;
+        trie.push(child_count);
         for e in node.edges.iter() {
             trie.extend_from_slice(e.label);
             trie.push(0);
-            blaze_leb128::write_u64_in(&mut trie, offset[e.child as usize]);
+            let child_idx = usize::try_from(e.child).map_err(|_| TrieError::TooLarge {
+                what: "export trie child index",
+                len: u64::from(e.child),
+            })?;
+            let child_off = offset.get(child_idx).copied().unwrap_or(0);
+            blaze_leb128::write_u64_in(&mut trie, child_off);
         }
     }
-    if trie.len() as u64 != total {
-        return Err(shape("the export trie's size changed between its measure and its write", total));
+    let written = u64::try_from(trie.len()).unwrap_or(u64::MAX);
+    if written != total {
+        return Err(TrieError::Shape { what: "the export trie's size changed between its measure and its write", at: total });
     }
     Ok(trie)
+}
+
+fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, DylibError<'a>> {
+    let mut entries: AVec<'b, (&'a [u8], u64, u64)> = Vec::with_capacity_in(image.exports.len(), alloc);
+    for &(name, at) in image.exports.iter() {
+        let in_tlv = at >= thread_vars.at && at < end_of(thread_vars);
+        let flags = if in_tlv { EXPORT_KIND_THREAD_LOCAL } else { EXPORT_KIND_REGULAR };
+        entries.push((name, flags, at));
+    }
+    encode_export_trie(&entries, alloc).map_err(|e| match e {
+        TrieError::Shape { what, at } => shape(what, at),
+        TrieError::TooLarge { what, len } => DylibError::TooLarge { what, len },
+        TrieError::Alloc => DylibError::Alloc,
+    })
 }

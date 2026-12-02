@@ -13,7 +13,7 @@
 //! `cross: made: clean`, `cross: sum: clean`, `cross: missing: diags [..MissingFields..]` (E0063), then
 //! `record: opts::Opts round-trips with 2 field defaults` and the test `ok`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/front2_field_defaults.rs.
 
 #![feature(allocator_api)]
@@ -70,7 +70,7 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 fn an_options_struct_from_another_crate() {
     let alloc = Alloc::global();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     // Both crates on the blaze edition: the feature is on unasked.
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

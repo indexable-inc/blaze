@@ -67,12 +67,12 @@ fn parse_args(args: &Args) -> Result<InspectArgs<'_>, CliError> {
                     return Err(CliError::Usage("`blaze inspect --lines` takes a range (e.g. 10-80 or 42)"));
                 };
                 at += 1;
-                parsed.lines_flag = Some(LineRange::parse(val).ok_or(CliError::Usage(
+                parsed.lines_flag = Some(LineRange::parse(val).ok_or_else(|| CliError::Usage(
                     "`blaze inspect --lines` expects 1-based range like `10-80`, `10..=80`, or `42`",
                 ))?);
             }
             _ if let Some(val) = arg.strip_prefix("--lines=") => {
-                parsed.lines_flag = Some(LineRange::parse(val).ok_or(CliError::Usage(
+                parsed.lines_flag = Some(LineRange::parse(val).ok_or_else(|| CliError::Usage(
                     "`blaze inspect --lines` expects 1-based range like `10-80`, `10..=80`, or `42`",
                 ))?);
             }

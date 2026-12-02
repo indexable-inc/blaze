@@ -37,6 +37,7 @@ use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
     StateId, StateNode, Stopped, Turn,
 };
+use blaze_own::Share;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 /// Planted-bug switches for [`AtomicRefUpdateMachine`] DST controls (rules 43 & 53).
@@ -83,6 +84,8 @@ pub enum RefUpdateError {
     Fs(FsError),
     /// External cancellation / deadline expiry after bounded cleanup.
     Cancelled(CancelReason),
+    /// Internal state/answer protocol mismatch.
+    UnexpectedState(&'static str),
 }
 
 impl fmt::Display for RefUpdateError {
@@ -95,8 +98,16 @@ impl fmt::Display for RefUpdateError {
             RefUpdateError::Cancelled(reason) => {
                 write!(f, "git ref update cancelled ({reason:?})")
             }
+            RefUpdateError::UnexpectedState(msg) => {
+                write!(f, "git ref update unexpected state: {msg}")
+            }
         }
     }
+}
+
+enum RenameFrom {
+    Flushed(FlushedProof),
+    Unsynced(FileName),
 }
 
 enum State<'io, 'a> {
@@ -129,8 +140,7 @@ enum State<'io, 'a> {
     ClosingBeforeRename {
         ref_path: FileName,
         lock: Lock<'io>,
-        proof: Option<FlushedProof>,
-        unsynced_from: Option<FileName>,
+        from: RenameFrom,
     },
     Renaming {
         ref_path: FileName,
@@ -158,6 +168,59 @@ enum State<'io, 'a> {
     UnlockingOnCancel {
         reason: CancelReason,
     },
+    ClosingUnexpected {
+        pending: Option<FsRequest<'io, 'a>>,
+        second: Option<FsRequest<'io, 'a>>,
+        message: &'static str,
+    },
+}
+
+/// Intentionally abandons a linear [`Lock`] handle without issuing [`FsRequest::Unlock`] ONLY
+/// under the [`RefUpdatePlant::SkipUnlockOnError`] DST planted-bug seam, so
+/// `DriverHandler::finish_task` proves it catches leaked handles (rules 43 & 53).
+#[blaze::consumes]
+#[inline]
+fn abandon_lock_for_planted_bug(_lock: Lock<'_>) {}
+
+fn cleanup_unexpected_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
+    match answer {
+        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+            filled.buf.release();
+            None
+        }
+        FsAnswer::ReadInto(Err(be))
+        | FsAnswer::ReadAll(Err(be))
+        | FsAnswer::Written(Err(be))
+        | FsAnswer::WrittenDurable(Err(be)) => {
+            be.buf.release();
+            None
+        }
+        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+            buf.release();
+            None
+        }
+        FsAnswer::OpenedWrite(Err(_))
+        | FsAnswer::OpenedRead(Err(_))
+        | FsAnswer::Closed(_)
+        | FsAnswer::Read(_)
+        | FsAnswer::Renamed(_)
+        | FsAnswer::SyncedDir(_)
+        | FsAnswer::Stat(_)
+        | FsAnswer::Listed(_)
+        | FsAnswer::Removed(_)
+        | FsAnswer::MadeDir(_)
+        | FsAnswer::RemovedDir(_)
+        | FsAnswer::Truncated(_)
+        | FsAnswer::Locked(Ok(LockOutcome::Contended))
+        | FsAnswer::Locked(Err(_))
+        | FsAnswer::Unlocked(_)
+        | FsAnswer::CopiedData(_) => None,
+    }
 }
 
 /// Explicit typestate sans-IO machine performing a lock-protected atomic Git ref update over
@@ -173,7 +236,7 @@ impl<'io, 'a> AtomicRefUpdateMachine<'io, 'a, NoPlant> {
     /// Creates a production [`AtomicRefUpdateMachine`] with zero planted bugs.
     #[inline]
     pub fn new(opts: RefUpdateOpts<'io, 'a>) -> Self {
-        let bytes = opts.oid_buf.len() as u64;
+        let bytes = u64::try_from(opts.oid_buf.len()).unwrap_or(u64::MAX);
         Self {
             dir: opts.dir,
             bytes,
@@ -191,7 +254,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> AtomicRefUpdateMachine<'io, 'a, P> {
     /// Creates an [`AtomicRefUpdateMachine`] carrying a planted-bug seam for DST controls.
     #[inline]
     pub fn with_plant(opts: RefUpdateOpts<'io, 'a>, plant: P) -> Self {
-        let bytes = opts.oid_buf.len() as u64;
+        let bytes = u64::try_from(opts.oid_buf.len()).unwrap_or(u64::MAX);
         Self {
             dir: opts.dir,
             bytes,
@@ -212,7 +275,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> AtomicRefUpdateMachine<'io, 'a, P> {
         err: FsError,
     ) -> Turn<Self, FsRequest<'io, 'a>, RefUpdated, RefUpdateError> {
         if plant.has(RefUpdatePlant::SkipUnlockOnError) {
-            drop(lock);
+            abandon_lock_for_planted_bug(lock);
             Turn::Fail(RefUpdateError::Fs(err))
         } else {
             Turn::Ask {
@@ -229,11 +292,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
     type Err = RefUpdateError;
 
     fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        const MSG: &str = "AtomicRefUpdateMachine::start called on non-Init state";
         let Self { dir, bytes, state, plant } = self;
         match state {
             State::Init { lock_path, ref_path, oid_buf } => {
                 let req = dir.lock(LockOpts {
-                    path: lock_path.clone(),
+                    path: lock_path.share(),
                     mode: LockMode::Exclusive,
                 });
                 Turn::Ask {
@@ -246,19 +310,72 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     },
                 }
             }
-            State::Locking { .. }
-            | State::Opening { .. }
-            | State::Writing { .. }
-            | State::Flushing { .. }
-            | State::ClosingBeforeRename { .. }
-            | State::Renaming { .. }
-            | State::SyncingDir { .. }
-            | State::Unlocking { .. }
-            | State::ClosingFileOnError { .. }
+            State::Locking { oid_buf, .. } => {
+                oid_buf.release();
+                Turn::Fail(RefUpdateError::UnexpectedState(MSG))
+            }
+            State::Opening { oid_buf, lock, .. } => {
+                oid_buf.release();
+                Turn::Ask {
+                    request: FsRequest::Unlock(lock.unlock()),
+                    next: Self {
+                        dir,
+                        bytes,
+                        state: State::ClosingUnexpected { pending: None, second: None, message: MSG },
+                        plant,
+                    },
+                }
+            }
+            State::Writing { lock, file, .. } => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected {
+                        pending: Some(FsRequest::Unlock(lock.unlock())),
+                        second: None,
+                        message: MSG,
+                    },
+                    plant,
+                },
+            },
+            State::Flushing { lock, .. }
+            | State::ClosingBeforeRename { lock, .. }
+            | State::Renaming { lock, .. }
+            | State::SyncingDir { lock, .. }
+            | State::ClosingFileOnError { lock, .. }
+            | State::ClosingFileOnCancel { lock, .. } => Turn::Ask {
+                request: FsRequest::Unlock(lock.unlock()),
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected { pending: None, second: None, message: MSG },
+                    plant,
+                },
+            },
+            State::ClosingUnexpected { pending: Some(req), second, message } => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected { pending: second, second: None, message },
+                    plant,
+                },
+            },
+            State::ClosingUnexpected { pending: None, second: Some(req), message } => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected { pending: None, second: None, message },
+                    plant,
+                },
+            },
+            State::Unlocking { .. }
             | State::UnlockingOnError { .. }
-            | State::ClosingFileOnCancel { .. }
-            | State::UnlockingOnCancel { .. } => {
-                unreachable!("AtomicRefUpdateMachine::start called on non-Init state")
+            | State::UnlockingOnCancel { .. }
+            | State::ClosingUnexpected { pending: None, second: None, .. } => {
+                Turn::Fail(RefUpdateError::UnexpectedState(MSG))
             }
         }
     }
@@ -275,7 +392,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))),
             ) => {
                 let req = dir.open_write(OpenOpts {
-                    path: lock_path.clone(),
+                    path: lock_path.share(),
                     create: true,
                     truncate: true,
                 });
@@ -333,8 +450,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                             state: State::ClosingBeforeRename {
                                 ref_path,
                                 lock,
-                                proof: None,
-                                unsynced_from: Some(lock_path),
+                                from: RenameFrom::Unsynced(lock_path),
                             },
                             plant,
                         },
@@ -372,8 +488,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                         state: State::ClosingBeforeRename {
                             ref_path,
                             lock,
-                            proof: Some(proof),
-                            unsynced_from: None,
+                            from: RenameFrom::Flushed(proof),
                         },
                         plant,
                     },
@@ -389,12 +504,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 },
             },
             (
-                State::ClosingBeforeRename { ref_path, lock, proof, unsynced_from },
+                State::ClosingBeforeRename { ref_path, lock, from },
                 FsAnswer::Closed(Ok(())),
-            ) => {
-                if let Some(flushed) = proof {
+            ) => match from {
+                RenameFrom::Flushed(flushed) => {
                     let req =
-                        dir.rename_flushed(RenameFlushedOpts { flushed, to: ref_path.clone() });
+                        dir.rename_flushed(RenameFlushedOpts { flushed, to: ref_path.share() });
                     Turn::Ask {
                         request: FsRequest::RenameFlushed(req),
                         next: Self {
@@ -404,11 +519,10 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                             plant,
                         },
                     }
-                } else {
-                    let from = unsynced_from
-                        .expect("planted SkipFlushBeforeRename always carries unsynced_from");
+                }
+                RenameFrom::Unsynced(from) => {
                     let req =
-                        dir.rename_unsynced(RenameUnsyncedOpts { from, to: ref_path.clone() });
+                        dir.rename_unsynced(RenameUnsyncedOpts { from, to: ref_path.share() });
                     Turn::Ask {
                         request: FsRequest::RenameUnsynced(req),
                         next: Self {
@@ -419,7 +533,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                         },
                     }
                 }
-            }
+            },
             (State::ClosingBeforeRename { lock, .. }, FsAnswer::Closed(Err(err)))
             | (State::Renaming { lock, .. }, FsAnswer::Renamed(Err(err)))
             | (State::SyncingDir { lock, .. }, FsAnswer::SyncedDir(Err(err))) => {
@@ -466,7 +580,100 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
             (State::UnlockingOnCancel { reason }, FsAnswer::Unlocked(_)) => {
                 Turn::Fail(RefUpdateError::Cancelled(reason))
             }
-            _ => unreachable!("FsAnswer always matches active waiting state"),
+            (
+                State::ClosingUnexpected { pending: Some(req), second, message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected { pending: second, second: None, message },
+                    plant,
+                },
+            },
+            (
+                State::ClosingUnexpected { pending: None, second: Some(req), message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    bytes,
+                    state: State::ClosingUnexpected { pending: None, second: None, message },
+                    plant,
+                },
+            },
+            (
+                State::ClosingUnexpected { pending: None, second: None, message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Fail(RefUpdateError::UnexpectedState(message)),
+            (state, answer) => {
+                const MSG: &str = "FsAnswer did not match active waiting state";
+                let (r1, r2) = match state {
+                    State::Init { oid_buf, .. } | State::Locking { oid_buf, .. } => {
+                        oid_buf.release();
+                        (None, None)
+                    }
+                    State::Opening { oid_buf, lock, .. } => {
+                        oid_buf.release();
+                        (Some(FsRequest::Unlock(lock.unlock())), None)
+                    }
+                    State::Writing { lock, file, .. } => {
+                        (Some(FsRequest::Close(file.close())), Some(FsRequest::Unlock(lock.unlock())))
+                    }
+                    State::Flushing { lock, .. }
+                    | State::ClosingBeforeRename { lock, .. }
+                    | State::Renaming { lock, .. }
+                    | State::SyncingDir { lock, .. }
+                    | State::ClosingFileOnError { lock, .. }
+                    | State::ClosingFileOnCancel { lock, .. } => {
+                        (Some(FsRequest::Unlock(lock.unlock())), None)
+                    }
+                    State::ClosingUnexpected { pending, second, .. } => (pending, second),
+                    State::Unlocking { .. }
+                    | State::UnlockingOnError { .. }
+                    | State::UnlockingOnCancel { .. } => (None, None),
+                };
+                let r3 = cleanup_unexpected_answer(answer);
+                // Pack up to 3 cleanup requests into `(first, pending, second)`.
+                let (first, pending, second) = match (r1, r2, r3) {
+                    (Some(a), b, c) => (Some(a), b, c),
+                    (None, Some(b), c) => (Some(b), c, None),
+                    (None, None, Some(c)) => (Some(c), None, None),
+                    (None, None, None) => (None, None, None),
+                };
+                match (first, pending, second) {
+                    (Some(req), pending, second) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            bytes,
+                            state: State::ClosingUnexpected { pending, second, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, Some(req), second) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            bytes,
+                            state: State::ClosingUnexpected { pending: None, second, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, None, Some(req)) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            bytes,
+                            state: State::ClosingUnexpected { pending: None, second: None, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, None, None) => Turn::Fail(RefUpdateError::UnexpectedState(MSG)),
+                }
+            }
         }
     }
 
@@ -502,10 +709,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     plant,
                 },
             }),
-            State::ClosingBeforeRename { lock, .. }
+            State::Flushing { lock, .. }
+            | State::ClosingBeforeRename { lock, .. }
             | State::Renaming { lock, .. }
             | State::SyncingDir { lock, .. }
-            | State::ClosingFileOnError { lock, .. } => CancelAction::Cleanup(Turn::Ask {
+            | State::ClosingFileOnError { lock, .. }
+            | State::ClosingFileOnCancel { lock, .. } => CancelAction::Cleanup(Turn::Ask {
                 request: FsRequest::Unlock(lock.unlock()),
                 next: Self {
                     dir,
@@ -514,11 +723,34 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     plant,
                 },
             }),
-            State::Flushing { .. }
-            | State::Unlocking { .. }
+            State::ClosingUnexpected { pending: Some(req), second, message } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self {
+                        dir,
+                        bytes,
+                        state: State::ClosingUnexpected { pending: second, second: None, message },
+                        plant,
+                    },
+                })
+            }
+            State::ClosingUnexpected { pending: None, second: Some(req), message } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self {
+                        dir,
+                        bytes,
+                        state: State::ClosingUnexpected { pending: None, second: None, message },
+                        plant,
+                    },
+                })
+            }
+            State::Unlocking { .. }
             | State::UnlockingOnError { .. }
-            | State::ClosingFileOnCancel { .. }
-            | State::UnlockingOnCancel { .. } => CancelAction::Abandon,
+            | State::UnlockingOnCancel { .. }
+            | State::ClosingUnexpected { pending: None, second: None, .. } => {
+                CancelAction::Abandon
+            }
         }
     }
 }
@@ -808,7 +1040,7 @@ mod tests {
     use blaze_core::sim::{Faults, Sim};
     use blaze_core::{FileName, LockMode};
     use blaze_machine::{DriveError, DriveOpts, drive, emit_lean, verify_graph};
-    use blaze_own::{FixedString, with_brand};
+    use blaze_own::{FixedString, testing::heap, with_brand};
 
     use super::{
         AtomicRefUpdateMachine, RefUpdateError, RefUpdateOpts, RefUpdatePlant, RefUpdated,
@@ -840,7 +1072,8 @@ mod tests {
     #[test]
     fn atomic_ref_update_commits_durably_across_crash_over_sim_handler() {
         assert_eq!(OID_LINE.len(), 41);
-        let alloc = blaze_own::Alloc::global();
+        let h = heap();
+        let alloc = h.alloc();
         let lock_path = FileName::new(".git/refs/heads/main.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/main").expect("valid ref path");
 
@@ -924,7 +1157,8 @@ mod tests {
 
     #[test]
     fn atomic_ref_update_closes_and_unlocks_on_fault_with_planted_leak_control() {
-        let alloc = blaze_own::Alloc::global();
+        let h = heap();
+        let alloc = h.alloc();
         let dir_name = FileName::new(".git/refs/heads").expect("valid dir name");
         let lock_path = FileName::new(".git/refs/heads/feature.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/feature").expect("valid ref path");

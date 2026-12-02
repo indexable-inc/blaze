@@ -1,6 +1,6 @@
 //! D69: fetches the pinned C toolchain archive for this host to blaze's shelf, once.
 //!
-//! `clang_shelf <shelf>`: `<shelf>` is `<home>/.blaze/v2/toolchain/clang` (made by the caller).
+//! `clang_shelf <shelf>`: `<shelf>` is `<home>/.blaze/toolchain/clang` (made by the caller).
 //! The archive named by `pins/clang.json`'s row for this host is asked over
 //! HTTPS with blaze-http (redirects followed, HTTPS only, the body held to the pinned size and
 //! streamed, never whole in memory) into `incoming/<sha256>.tar.xz.part` through the effect
@@ -32,7 +32,7 @@ const WITHIN: Duration = Duration::from_secs(60);
 fn main() -> ExitCode {
     let args: std::vec::Vec<std::string::String> = std::env::args().collect();
     let [_, shelf] = args.as_slice() else {
-        eprintln!("usage: clang_shelf <home>/.blaze/v2/toolchain/clang");
+        eprintln!("usage: clang_shelf <home>/{}", blaze_proc_macro::native_setting::SHELF_DIR);
         return ExitCode::from(2);
     };
     let pin = clang_pin(CLANG_JSON, HOST).unwrap_or_else(|error| panic!("{error}"));

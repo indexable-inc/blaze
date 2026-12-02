@@ -191,6 +191,12 @@ impl Op {
         Op::ALL.get(byte as usize).copied()
     }
 
+    /// The byte tag of this operation in the `ops` column.
+    #[inline]
+    pub const fn to_byte(self) -> u8 {
+        self as u8
+    }
+
     pub fn from_name(name: &str) -> Option<Op> {
         Op::ALL.iter().copied().find(|op| op.name() == name)
     }

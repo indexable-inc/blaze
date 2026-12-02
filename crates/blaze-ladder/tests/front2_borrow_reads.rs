@@ -20,7 +20,7 @@
 //!   written lifetime moves: `calls`'s `BorrowHead` row about `pick` differs.
 //!
 //! Prints `BORROW READS: moves typeck rows equal, Token's row moved, digest moved; calls pick's
-//! head row moved, digest moved`. Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! head row moved, digest moved`. Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -132,7 +132,7 @@ fn seen(name: &str, verdict: &BodyVerdict<'_>) -> Seen {
 fn version(text: &'static str) -> Version {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -249,7 +249,7 @@ where
     let run = |text: &'static str| -> Seen {
         let heap = blaze_own::testing::heap();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/outlives-read/src/main.rs".to_string(), text.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
@@ -294,7 +294,7 @@ fn fn_ptr_abi_and_wide_tuple_clause_subjects_move_clauses_read_digest() {
     let run = |text: String| -> Seen {
         let heap = blaze_own::testing::heap();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/clause-hash/src/main.rs".to_string(), text.clone())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
@@ -363,7 +363,7 @@ where
     let run = |text: &'static str| -> Seen {
         let heap = blaze_own::testing::heap();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/unread-owner/src/main.rs".to_string(), text.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

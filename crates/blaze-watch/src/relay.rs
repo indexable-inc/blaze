@@ -52,11 +52,7 @@ impl fmt::Display for UplinkError {
 
 impl core::error::Error for UplinkError {}
 
-impl From<ConnError> for UplinkError {
-    fn from(error: ConnError) -> UplinkError {
-        UplinkError::Conn(error)
-    }
-}
+crate::feed::enum_from!(UplinkError { Conn(ConnError) });
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UplinkState {

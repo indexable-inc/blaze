@@ -33,7 +33,7 @@
 //!   expansions of the calls in its input ([`Eager`]).
 //! - [`ExpandCx`]: every outside fact, each one asked for through it and recorded as a
 //!   [`Read`]: env vars, included files, cfg outcomes, positions inside eager input, and the
-//!   proc-macro runner, which lives elsewhere (no Wasmtime here).
+//!   proc-macro runner, which lives elsewhere.
 //! - [`expand`]: the function. It gives an [`Expanded`]: the [`Expansion`], or the nested calls
 //!   an eager macro needs expanded first ([`Expanded::NeedsExpanded`]).
 //! - [`call_key`] and [`expansion_key`]: a call's key before the work, and the record's key

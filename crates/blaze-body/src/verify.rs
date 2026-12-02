@@ -178,14 +178,19 @@ impl<'b> Verified<'b> {
         held(self.body.konst(c))
     }
 
-    /// The bytes of a string or byte-string constant; `None` for a constant of another kind
+    /// The bytes of a string, byte-string, or C-string constant; `None` for any other kind
     /// (verify checked every byte constant's range).
     #[track_caller]
     pub fn bytes(&self, c: Const) -> Option<&'b [u8]> {
         match self.konst(c).kind {
-            ConstKind::Bytes { .. } => Some(held(self.body.bytes(c))),
+            ConstKind::Bytes { .. } | ConstKind::CStr { .. } => Some(held(self.body.bytes(c))),
             _ => None,
         }
+    }
+
+    /// Step `step` of a [`Value::OffsetOf`] field-name path.
+    pub fn offset_of_field(&self, fields_start: u32, fields_len: u32, step: u32) -> blaze_typeck::Name {
+        self.body.offset_of_field(fields_start, fields_len, step).unwrap_or(blaze_typeck::Name(0))
     }
 
     /// Callee `f`: what call `f`'s row calls.
@@ -420,6 +425,12 @@ pub fn verify_ref(body: BodyRef<'_>) -> Result<Verified<'_>, VerifyError> {
     Ok(Verified { body })
 }
 
+/// Constructs a [`Verified`] proof for a body inside a verified segment without re-walking its
+/// rows (called only by [`crate::unified::open_verified_segment`], rule 74).
+pub(crate) fn verified_from_segment(body: BodyRef<'_>) -> Verified<'_> {
+    Verified { body }
+}
+
 fn len(n: usize) -> u32 {
     n as u32
 }
@@ -531,6 +542,17 @@ impl Refs<'_, '_> {
             }
             Value::SizeOf(_) | Value::AlignOf(_) => Ok(()),
             Value::ThreadLocalAddr(c) => self.konst(c),
+            Value::OffsetOf { fields_start, fields_len, .. } => {
+                let bytes = u64::from(fields_len).saturating_mul(8);
+                if fields_len == 0
+                    || u64::from(fields_start) + bytes > u64::try_from(self.b.data.len()).unwrap_or(u64::MAX)
+                {
+                    Err(VerifyError::OutOfRange { at: self.site, table: Table::Data, id: fields_start })
+                } else {
+                    Ok(())
+                }
+            }
+            Value::FormatArgs { args, .. } => self.ops(args),
         }
     }
 }
@@ -547,6 +569,7 @@ pub fn check_refs(body: &BodyRef<'_>, at: Stmt, kind: &StmtKind) -> Result<(), V
         StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => r.local(l),
         StmtKind::Activate(l) => r.loan(l),
         StmtKind::FakeRead(p) | StmtKind::Deinit(p) | StmtKind::SetDiscriminant { place: p, .. } => r.place(p),
+        StmtKind::Defer(b) => r.block(b),
         StmtKind::Goto(t) => r.block(t),
         StmtKind::Switch { on, cases, otherwise } => {
             r.operand(on)?;
@@ -576,6 +599,12 @@ pub fn check_refs(body: &BodyRef<'_>, at: Stmt, kind: &StmtKind) -> Result<(), V
             r.unwind(unwind)
         }
         StmtKind::Suspend { resume, cancel } => {
+            r.block(resume)?;
+            r.block(cancel)
+        }
+        StmtKind::Do { operand, dest, resume, cancel } => {
+            r.operand(operand)?;
+            r.place(dest)?;
             r.block(resume)?;
             r.block(cancel)
         }
@@ -646,10 +675,22 @@ fn tables(b: &BodyRef<'_>) -> Result<(), VerifyError> {
         }
     }
     for i in 0..b.consts() {
-        if let ConstKind::Bytes { start, len } = b.konst(Const(i))?.kind {
-            if u64::from(start) + u64::from(len) > b.data.len() as u64 {
-                return Err(VerifyError::OutOfRange { at: at(Table::Consts, i), table: Table::Data, id: start });
+        match b.konst(Const(i))?.kind {
+            ConstKind::Bytes { start, len } => {
+                if u64::from(start) + u64::from(len) > b.data.len() as u64 {
+                    return Err(VerifyError::OutOfRange { at: at(Table::Consts, i), table: Table::Data, id: start });
+                }
             }
+            ConstKind::CStr { start, len } => {
+                if u64::from(start) + u64::from(len) > b.data.len() as u64 {
+                    return Err(VerifyError::OutOfRange { at: at(Table::Consts, i), table: Table::Data, id: start });
+                }
+                let slice = b.bytes(Const(i))?;
+                if slice.last() != Some(&0) || slice.get(..slice.len().saturating_sub(1)).is_some_and(|head| head.contains(&0)) {
+                    return Err(VerifyError::BadRow(BadRow { table: Table::Consts, row: i, code: 8 }));
+                }
+            }
+            _ => {}
         }
     }
     for i in 0..b.callees() {

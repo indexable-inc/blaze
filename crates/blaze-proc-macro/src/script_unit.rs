@@ -16,7 +16,6 @@ use blaze_build_script::{
     Env, Outputs, OutputsRef,
     env::{DepMetadata, Given, PackageFacts},
     key::{CMode, RunLimits},
-    native::Runner,
     probe::Row,
     toolchain::Mode,
 };
@@ -24,11 +23,11 @@ use blaze_own::Alloc;
 use blaze_unit_graph::{CfgAtom, Unit, UnitGraph, UnitId, UnitKind};
 
 use crate::{
-    native_unit::{NativeSetting, NativeUnitError, native_outputs, placed},
+    native_unit::{NativeSetting, NativeUnitError, native_outputs},
     script::{LoadedScript, ScriptError, ScriptRun, ScriptRuntime},
     script_sandbox::{
         Script, ScriptRoot, Tree,
-        dep_mount::{self, DepProducer, DepViewError, DepViews},
+        dep_mount::{DepProducer, DepViewError, DepViews},
         owned_env,
     },
 };
@@ -689,12 +688,10 @@ pub fn records_named(store: &Path, name: &str, version: &str) -> Result<Vec<(Pat
 /// (scripts proc_macro_modules build_scripts.rs `library`), the same digest of the same file.
 const SHIM: &[u8] = include_bytes!("../guest/script_process.rs");
 
-/// Current wasm64 build-script module identity header (`blaze build-script module wasm64 8`):
-/// target-bearing so on-demand `wasm64-blaze-wasip1` self-compiled modules never collide with
-/// `wasm32-wasip1` bootstrap records (`blaze build-script module wasm32 5`) or stale pre-v8
-/// modules. v8 enables target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1`
-/// (Rule 21), invalidating pre-v8 wasm64 build-script modules.
-pub const WASM_MODULE_HEADER: &str = "blaze build-script module wasm64 8";
+/// Current build-script module identity header (`blaze build-script module native 1`):
+/// native host binaries only; stale `.wasm` records from older homes (`wasm64 8` and earlier)
+/// never match. Shares [`NATIVE_BOOTSTRAP_HEADER`] so the header literal has one home.
+pub const WASM_MODULE_HEADER: &str = NATIVE_BOOTSTRAP_HEADER;
 
 /// Current native host build-script module identity header (`blaze build-script module 3`): kept
 /// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while
@@ -850,13 +847,13 @@ pub fn prepare_viewing_on<'a>(
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
     let serves = &graph.units[serves.index()];
     let features: Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let module = module_of_files_and_deps(
+    let module = module_of_native_files(
         setting.store,
         unit.name.as_str(),
         unit.version.as_str(),
         &features,
+        setting.host,
         setting.files_digest,
-        setting.deps_digest,
     )
     .map_err(UnitScriptError::Lookup)?
     .ok_or_else(|| UnitScriptError::NoModule {
@@ -864,9 +861,8 @@ pub fn prepare_viewing_on<'a>(
         features: features.iter().map(|f| (*f).to_owned()).collect(),
         store: setting.store.to_owned(),
     })?;
-    let path = module.join("module.wasm");
-    let wasm = std::fs::read(&path).map_err(|error| UnitScriptError::ReadModule { path, error })?;
-    let loaded = runtime.load(&package, &wasm).map_err(UnitScriptError::Script)?;
+    let path = module.join("script.bin");
+    let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
     let facts = PackageFacts {
         name: unit.name.as_str(),
         version: unit.version.as_str(),
@@ -899,13 +895,10 @@ pub fn prepare_viewing_on<'a>(
     Ok(Prepared { loaded, script, env })
 }
 
-/// `script`'s outputs, run as wasm, or native when [`placed`] says so for the setting's mode
-/// (D65, D69). The choice is made here, before
-/// anything runs, and is in the run's key; a failure either way is returned, never tried the
-/// other way (rule 3).
+/// `script`'s outputs, run natively and confined via [`native_outputs`].
 #[allow(clippy::too_many_arguments)]
 pub fn outputs<'a>(
-    runtime: &ScriptRuntime,
+    _runtime: &ScriptRuntime,
     setting: &Setting<'_>,
     graph: &UnitGraph<'_>,
     script: UnitId,
@@ -918,24 +911,14 @@ pub fn outputs<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
-        Runner::Wasm => {
-            let prepared = prepare(runtime, setting, graph, script, tree, root, deps, alloc)?;
-            runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
-        }
-        Runner::Native { because } => {
-            let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-            // No producers given: a `links` value is refused by name (brief N8), never passed as written.
-            native_outputs(setting, graph, script, serves, because, tree, root, deps, &[], alloc).map_err(UnitScriptError::Native)
-        }
-    }
+    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
+    // No producers given: a `links` value is refused by name (brief N8), never passed as written.
+    native_outputs(setting, graph, script, serves, script, tree, root, deps, &[], alloc).map_err(UnitScriptError::Native)
 }
 
 /// [`outputs`] for a script whose `links` dependencies' runs are `producers` (each with its
-/// `links`), so the paths in `deps` are served (brief S1): a wasm script is given the values
-/// as it sees them and the producers' files read-only ([`dep_mount::view`]); a native script
-/// (D112) the same values as IT sees them, the producers' trees laid read-only under its own
-/// folder ([`dep_mount::native::lay`], brief N8): one resolver, two sights.
+/// `links`), so the paths in `deps` are served natively (laid read-only under the run's folder,
+/// brief N8).
 #[allow(clippy::too_many_arguments)]
 pub fn outputs_viewing<'a>(
     runtime: &ScriptRuntime,
@@ -951,12 +934,11 @@ pub fn outputs_viewing<'a>(
     outputs_viewing_on(runtime, setting, graph, script, None, tree, root, deps, producers, alloc)
 }
 
-/// [`outputs_viewing`] for the side whose cfg is `side_cfg` ([`prepare_viewing_on`]). A script
-/// placed native is refused when given a side's cfg ([`UnitScriptError::NativeOnSide`]): the
-/// native runner builds for the machine. `None`: as [`outputs_viewing`].
+/// [`outputs_viewing`] for the side whose cfg is `side_cfg`. Refused when `side_cfg` names a
+/// cross-target side (`setting.target != setting.host`, [`UnitScriptError::NativeOnSide`]).
 #[allow(clippy::too_many_arguments)]
 pub fn outputs_viewing_on<'a>(
-    runtime: &ScriptRuntime,
+    _runtime: &ScriptRuntime,
     setting: &Setting<'_>,
     graph: &UnitGraph<'_>,
     script: UnitId,
@@ -971,24 +953,11 @@ pub fn outputs_viewing_on<'a>(
     if unit.kind != UnitKind::BuildScript {
         return Err(UnitScriptError::NotAScript { unit: script });
     }
-    match crate::native_unit::placed_in_store(setting.store, graph, script, setting.mode, setting.host, alloc) {
-        Runner::Wasm => {
-            let file_area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
-            let viewed = dep_mount::view_with_area(&tree, Some(&file_area), producers, deps, alloc)
-                .map_err(|why| UnitScriptError::DepView { package: package(unit), why })?;
-            let seen: Vec<DepMetadata<'_>> =
-                deps.iter().zip(viewed.values.iter()).map(|(dep, value)| DepMetadata { links: dep.links, key: dep.key, value: value.as_str() }).collect();
-            let prepared = prepare_viewing_on(runtime, setting, graph, script, side_cfg, tree, root, &seen, viewed.views, alloc)?;
-            runtime.run(&prepared.loaded, prepared.script, &prepared.env, alloc).map_err(UnitScriptError::Script)
-        }
-        Runner::Native { .. } if side_cfg.is_some() && setting.target != setting.host => {
-            Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() })
-        }
-        Runner::Native { because } => {
-            let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-            native_outputs(setting, graph, script, serves, because, tree, root, deps, producers, alloc).map_err(UnitScriptError::Native)
-        }
+    if side_cfg.is_some() && setting.target != setting.host {
+        return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
     }
+    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
+    native_outputs(setting, graph, script, serves, script, tree, root, deps, producers, alloc).map_err(UnitScriptError::Native)
 }
 
 /// One run a reading script is served of: a script of its `links` closure ([`links_closure`]),
@@ -1228,6 +1197,8 @@ pub fn outputs_by_served<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs, process};
+
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
     use blaze_unit_graph::UnitId;
 
@@ -1242,7 +1213,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let printed = b"cargo:include=/workspace/include\ncargo::metadata=conf=fips\ncargo:rustc-cfg=x\n";
         let sys = Outputs::read(printed, "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-        let deps: Vec<_> = dep_metadata("aws-lc", &sys).collect();
+        let mut deps = blaze_own::Vec::new_in(alloc);
+        deps.extend(dep_metadata("aws-lc", &sys));
         let given = |deps| Given {
             package: PackageFacts { name: "user", version: "1.0.0", ..PackageFacts::default() },
             seen: blaze_expand::seen::SeenRoot::Package,
@@ -1252,14 +1224,15 @@ mod tests {
             host: "aarch64-apple-darwin",
             deps,
         };
-        let env = blaze_build_script::env(&given(&deps), alloc);
+        let env = blaze_build_script::env(&given(deps.as_slice()), alloc);
         assert_eq!(env.get("DEP_AWS_LC_INCLUDE"), Some("/workspace/include"));
         assert_eq!(env.get("DEP_AWS_LC_CONF"), Some("fips"));
         let bare = blaze_build_script::env(&given(&[]), alloc);
         assert_eq!(bare.get("DEP_AWS_LC_INCLUDE"), None);
         let other = Outputs::read(b"cargo:include=/workspace/other\n", "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-        let changed: Vec<_> = dep_metadata("aws-lc", &other).collect();
-        assert_ne!(blaze_build_script::env(&given(&changed), alloc), env);
+        let mut changed = blaze_own::Vec::new_in(alloc);
+        changed.extend(dep_metadata("aws-lc", &other));
+        assert_ne!(blaze_build_script::env(&given(changed.as_slice()), alloc), env);
         // The order: `user` (unit 3) waits on `sys` (unit 7), though its id is lower; a third
         // script with no inputs keeps its place by id.
         let items = [UnitId(1), UnitId(3), UnitId(7)];
@@ -1272,18 +1245,18 @@ mod tests {
 
     #[test]
     fn wasm_lookup_requires_current_module_header_and_ignores_stale_v3() {
-        let store = std::env::temp_dir().join(format!("blaze-script-unit-header-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&store);
+        let store = env::temp_dir().join(format!("blaze-script-unit-header-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
         let shim = super::shim_line();
         let v3_dir = store.join("build-script/modules/stale-v3");
-        std::fs::create_dir_all(&v3_dir).expect("create v3 dir");
-        std::fs::write(
+        fs::create_dir_all(&v3_dir).expect("create v3 dir");
+        fs::write(
             v3_dir.join("identity"),
             format!("blaze build-script module 3\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n"),
         )
         .expect("write v3 identity");
 
-        // Stale v3, v4, v5, and wasm32-bootstrap v5 modules are not returned (forces recompile with current semantics).
+        // Stale v3..v5, wasm32-bootstrap v5, and wasm64 v6..v8 modules are not returned.
         for (dir_name, stale_header) in [
             ("stale-v3", "blaze build-script module 3"),
             ("stale-v4", "blaze build-script module 4"),
@@ -1291,10 +1264,11 @@ mod tests {
             ("stale-wasm32-v5", "blaze build-script module wasm32 5"),
             ("stale-wasm64-v6", "blaze build-script module wasm64 6"),
             ("stale-wasm64-v7", "blaze build-script module wasm64 7"),
+            ("stale-wasm64-v8", "blaze build-script module wasm64 8"),
         ] {
             let stale_dir = store.join(format!("build-script/modules/{dir_name}"));
-            std::fs::create_dir_all(&stale_dir).expect("create stale dir");
-            std::fs::write(
+            fs::create_dir_all(&stale_dir).expect("create stale dir");
+            fs::write(
                 stale_dir.join("identity"),
                 format!("{stale_header}\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n"),
             )
@@ -1305,8 +1279,8 @@ mod tests {
 
         // Current wasm64 v8 module placed alongside stale/wasm32 modules matches uniquely (never Ambiguous).
         let fresh_dir = store.join("build-script/modules/fresh-wasm64-v8");
-        std::fs::create_dir_all(&fresh_dir).expect("create fresh dir");
-        std::fs::write(
+        fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+        fs::write(
             fresh_dir.join("identity"),
             format!("{}\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n", super::WASM_MODULE_HEADER),
         )
@@ -1314,17 +1288,17 @@ mod tests {
         let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup v7");
         assert_eq!(hit, Some(fresh_dir));
 
-        let _ = std::fs::remove_dir_all(&store);
+        let _ = fs::remove_dir_all(&store);
     }
 
     #[test]
     fn native_lookup_keeps_v3_usable_and_ignores_non_v3() {
-        let store = std::env::temp_dir().join(format!("blaze-script-unit-native-header-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&store);
+        let store = env::temp_dir().join(format!("blaze-script-unit-native-header-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
         let host = "aarch64-apple-darwin";
         let other_dir = store.join("build-script/modules/non-v3-native");
-        std::fs::create_dir_all(&other_dir).expect("create non-v3 native dir");
-        std::fs::write(
+        fs::create_dir_all(&other_dir).expect("create non-v3 native dir");
+        fs::write(
             other_dir.join("identity"),
             format!("blaze build-script module 2\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n"),
         )
@@ -1336,8 +1310,8 @@ mod tests {
 
         // Existing v3 native record coexisting beside non-v3 matches uniquely (no re-bootstrap, never Ambiguous).
         let v3_dir = store.join("build-script/modules/existing-native-v3");
-        std::fs::create_dir_all(&v3_dir).expect("create native v3 dir");
-        std::fs::write(
+        fs::create_dir_all(&v3_dir).expect("create native v3 dir");
+        fs::write(
             v3_dir.join("identity"),
             format!("{}\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n", super::NATIVE_MODULE_HEADER),
         )
@@ -1345,17 +1319,17 @@ mod tests {
         let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host).expect("lookup native v3");
         assert_eq!(hit, Some(v3_dir));
 
-        let _ = std::fs::remove_dir_all(&store);
+        let _ = fs::remove_dir_all(&store);
     }
 
     #[test]
     fn native_lookup_accepts_native_1_bootstrap_header() {
-        let store = std::env::temp_dir().join(format!("blaze-script-unit-native1-header-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&store);
+        let store = env::temp_dir().join(format!("blaze-script-unit-native1-header-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
         let host = "aarch64-apple-darwin";
         let native1_dir = store.join("build-script/modules/existing-native-1");
-        std::fs::create_dir_all(&native1_dir).expect("create native 1 dir");
-        std::fs::write(
+        fs::create_dir_all(&native1_dir).expect("create native 1 dir");
+        fs::write(
             native1_dir.join("identity"),
             format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ntarget {host}\n", super::NATIVE_BOOTSTRAP_HEADER),
         )
@@ -1363,7 +1337,7 @@ mod tests {
         let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None).expect("lookup native 1");
         assert_eq!(hit, Some(native1_dir));
 
-        let _ = std::fs::remove_dir_all(&store);
+        let _ = fs::remove_dir_all(&store);
     }
 
     #[test]
@@ -1532,16 +1506,16 @@ mod tests {
         // With `wasm_graph`, `wasi_path` is hashed and changes the digest, while `normal_dep` (3)
         // and `dev_dep` (4) are never even passed to `path_files`.
         let sib_a = super::script_deps_digest(&graph_sib, Some(&wg_sib), &lock_sib, UnitId(0), |id| match id {
-            LockId(1) => Some(String::from("host-v1")),
-            LockId(2) => Some(String::from("wasi-v1")),
+            LockId(1) => Some("host-v1".into()),
+            LockId(2) => Some("wasi-v1".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             _ => None,
         })
         .expect("frame ok")
         .expect("sib a");
         let sib_b = super::script_deps_digest(&graph_sib, Some(&wg_sib), &lock_sib, UnitId(0), |id| match id {
-            LockId(1) => Some(String::from("host-v1")),
-            LockId(2) => Some(String::from("wasi-v2")),
+            LockId(1) => Some("host-v1".into()),
+            LockId(2) => Some("wasi-v2".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             _ => None,
         })
@@ -1787,7 +1761,7 @@ mod tests {
         let mut units_zero = OwnVec::new_in(alloc);
         units_zero.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[], None));
         let graph_zero = UnitGraph { units: units_zero, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-        let mut zero_calls = Vec::new();
+        let mut zero_calls = OwnVec::new_in(alloc);
         let zero_digest = super::script_deps_digest(&graph_zero, Some(&graph_zero), &lock, UnitId(0), |id| {
             zero_calls.push(id);
             Some(format!("digest-{}", id.0))
@@ -1814,7 +1788,7 @@ mod tests {
         let wg = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
         let run = |d1: &str, d2: &str, d3_normal: &str, d4_bs: &str| {
-            let mut calls = Vec::new();
+            let mut calls = OwnVec::new_in(alloc);
             let digest = super::script_deps_digest(&wg, Some(&wg), &lock, UnitId(0), |id| {
                 calls.push(id);
                 match id {
@@ -1850,7 +1824,7 @@ mod tests {
 
         // Fallback mode (`wasm_graph = None`) must ALSO memoize `path_files` to at most once per LockId
         // even when a package appears in both `lines` and `lock_lines`.
-        let mut fallback_calls = Vec::new();
+        let mut fallback_calls = OwnVec::new_in(alloc);
         let _ = super::script_deps_digest(&wg, None, &lock, UnitId(0), |id| {
             fallback_calls.push(id);
             Some(format!("fb-{}", id.0))
@@ -1866,34 +1840,35 @@ mod tests {
 
     #[test]
     fn streaming_script_files_digest_matches_exact_wire_format() {
-        let dir = std::env::temp_dir().join(format!("blaze-script-files-streaming-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("build")).expect("mkdir build");
-        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
-        std::fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").expect("Cargo.toml");
-        std::fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").expect("build/main.rs");
-        std::fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").expect("build/helper.rs");
-        std::fs::write(dir.join("top.rs"), b"// top\n").expect("top.rs");
-        std::fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").expect("src/lib.rs");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir().join(format!("blaze-script-files-streaming-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("build")).expect("mkdir build");
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").expect("Cargo.toml");
+        fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").expect("build/main.rs");
+        fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").expect("build/helper.rs");
+        fs::write(dir.join("top.rs"), b"// top\n").expect("top.rs");
+        fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").expect("src/lib.rs");
 
-        let mut entries = vec![
+        let mut entries = [
             ("Cargo.toml", &b"[package]\nname = \"s\"\n"[..]),
             ("build/helper.rs", &b"pub fn h() {}\n"[..]),
             ("build/main.rs", &b"mod helper; fn main() {}\n"[..]),
             ("top.rs", &b"// top\n"[..]),
         ];
         entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut wire = Vec::new();
+        let mut wire = blaze_own::Vec::new_in(alloc);
         for (p, b) in &entries {
             wire.extend_from_slice(p.as_bytes());
             wire.push(0);
             wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
             wire.extend_from_slice(b);
         }
-        let oracle = crate::module::sha256_hex(&wire);
+        let oracle = crate::module::sha256_hex(wire.as_slice());
         assert_eq!(super::script_files_digest(&dir, "./build/main.rs").expect("digest"), oracle);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

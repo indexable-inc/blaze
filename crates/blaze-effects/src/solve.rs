@@ -112,6 +112,22 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
         self.settled[usize_of(n)].as_ref()
     }
 
+    /// The bounded-parameter call arguments recorded in `inst`'s scan, if `inst` was scanned.
+    pub fn bound_args(&self, inst: I) -> &[crate::scan::BoundArg<I>] {
+        match self.find(inst).map(|n| &self.nodes[usize_of(n)].known) {
+            Some(Known::Scan(s)) => &s.bound_args,
+            _ => &[],
+        }
+    }
+
+    /// Loads `inst` (its scan or recorded summary) into this solver without solving its callees.
+    pub fn ensure_known<S: Source<'a, Inst = I>>(&mut self, inst: I, source: &mut S) -> Result<Answer<(), S::Need>, SolveError<S::Error>> {
+        match self.node(inst, source)? {
+            Answer::Have(_) => Ok(Answer::Have(())),
+            Answer::Need(n) => Ok(Answer::Need(n)),
+        }
+    }
+
     fn find(&self, inst: I) -> Option<u32> {
         self.by_inst.binary_search_by(|(i, _)| i.cmp(&inst)).ok().map(|at| self.by_inst[at].1)
     }
@@ -133,7 +149,7 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
         };
         self.nodes.push(Node { inst, known });
         self.settled.push(settled);
-        self.by_inst.insert(at, (inst, n));
+        self.by_inst.insert_shift(at, (inst, n));
         Ok(Answer::Have(n))
     }
 
@@ -216,21 +232,34 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
         let mut work: AVec<'_, Summary<'a, I>> = Vec::new_in(alloc);
         for &m in members {
             let Known::Scan(s) = &self.nodes[usize_of(m)].known else { continue };
+            let mask = s.trusted;
+            let row = s.row.difference(mask);
+            let mut witness = s.witness;
+            if !mask.is_pure() {
+                for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
+                    if mask.contains(*one) {
+                        witness[i] = None;
+                    }
+                }
+            }
             let mut via = Vec::new_in(alloc);
-            via.extend_from_slice(&s.via);
+            if !mask.contains(EffectSet::STATE) {
+                via.extend_from_slice(&s.via);
+            }
             let mut hops = Vec::new_in(alloc);
             hops.extend_from_slice(&s.hops);
-            work.push(Summary { row: s.row, witness: s.witness, via, hops });
+            work.push(Summary { row, witness, via, hops });
         }
         let in_component = |inst: I, nodes: &AVec<'a, Node<'a, I>>| members.iter().position(|&m| nodes[usize_of(m)].inst == inst);
         loop {
             let mut grew = false;
             for (wi, &m) in members.iter().enumerate() {
                 let Known::Scan(scan) = &self.nodes[usize_of(m)].known else { continue };
+                let mask = scan.trusted;
                 for call in scan.calls.iter() {
                     let at = call.at;
                     let peer = in_component(call.target, &self.nodes);
-                    if peer.is_some() {
+                    if peer.is_some() && !mask.contains(EffectSet::DIVERGE) {
                         let w = Witness { at, cause: Cause::Recursion { callee: call.target } };
                         grew |= work[wi].word(EffectSet::DIVERGE, w);
                     }
@@ -248,13 +277,11 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
                         peer_via.extend_from_slice(&work[p].via);
                     }
                     let via: &[Via<I>] = if peer.is_some() { &peer_via } else { via };
-                    let mut words = row;
-                    if call.allocator {
-                        words = words.difference(EffectSet::STATE);
-                    }
+                    let hide = if call.allocator { mask.union(EffectSet::STATE) } else { mask };
+                    let words = row.difference(hide);
                     let cw = Witness { at, cause: Cause::Call { callee: call.target, via: None } };
                     grew |= work[wi].word(words, cw);
-                    if call.allocator {
+                    if call.allocator || mask.contains(EffectSet::STATE) {
                         continue;
                     }
                     for v in via {

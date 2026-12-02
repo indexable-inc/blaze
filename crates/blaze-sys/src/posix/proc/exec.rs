@@ -22,25 +22,35 @@ unsafe extern "C" {
     /// thread; 0 in the child, its pid in the parent, -1 and `errno`. Until it execs or exits
     /// the child may call only what is async-signal-safe.
     /// replaces libc::fork
+    #[blaze::noalloc(trusted = "POSIX fork C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fork C syscall")]
     pub fn fork() -> pid_t;
 
     /// `int execve(const char *path, char *const argv[], char *const envp[])` (unistd.h): this
     /// process replaced by `path`; returns only when refused (-1 and `errno`).
     /// replaces libc::execve
+    #[blaze::noalloc(trusted = "POSIX execve C syscall")]
+    #[blaze::nopanic(trusted = "POSIX execve C syscall")]
     pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
 
     /// `int execv(const char *path, char *const argv[])` (unistd.h): `execve` with this
     /// process's environment.
     /// replaces libc::execv
+    #[blaze::noalloc(trusted = "POSIX execv C syscall")]
+    #[blaze::nopanic(trusted = "POSIX execv C syscall")]
     pub fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
 
     /// `int chdir(const char *path)` (unistd.h): the working directory changed.
     /// replaces libc::chdir
+    #[blaze::noalloc(trusted = "POSIX chdir C syscall")]
+    #[blaze::nopanic(trusted = "POSIX chdir C syscall")]
     pub fn chdir(path: *const c_char) -> c_int;
 
     /// `int pause(void)` (unistd.h): sleeps until a signal's handler has run; always -1 with
     /// `EINTR`.
     /// replaces libc::pause
+    #[blaze::noalloc(trusted = "POSIX pause C syscall")]
+    #[blaze::nopanic(trusted = "POSIX pause C syscall")]
     pub fn pause() -> c_int;
 }
 
@@ -145,6 +155,8 @@ unsafe extern "C" {
     /// const posix_spawnattr_t *, char *const argv[], char *const envp[])` (spawn.h): the
     /// program `path` started as a child; returns the error (no `errno`).
     /// replaces libc::posix_spawn
+    #[blaze::noalloc(trusted = "POSIX posix_spawn C syscall")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn C syscall")]
     pub fn posix_spawn(
         pid: *mut pid_t,
         path: *const c_char,
@@ -156,35 +168,51 @@ unsafe extern "C" {
 
     /// `int posix_spawnattr_init(posix_spawnattr_t *)` (spawn.h); returns the error.
     /// replaces libc::posix_spawnattr_init
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_init C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_init C call")]
     pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
 
     /// `int posix_spawnattr_destroy(posix_spawnattr_t *)` (spawn.h); returns the error.
     /// replaces libc::posix_spawnattr_destroy
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_destroy C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_destroy C call")]
     pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;
 
     /// `int posix_spawnattr_setflags(posix_spawnattr_t *, short)` (spawn.h): `POSIX_SPAWN_*`.
     /// replaces libc::posix_spawnattr_setflags
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setflags C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setflags C call")]
     pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: core::ffi::c_short) -> c_int;
 
     /// `int posix_spawnattr_setsigdefault(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigdefault
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setsigdefault C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setsigdefault C call")]
     pub fn posix_spawnattr_setsigdefault(attr: *mut posix_spawnattr_t, signals: *const crate::posix::signal::sigset_t) -> c_int;
 
     /// `int posix_spawnattr_setsigmask(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigmask
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setsigmask C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setsigmask C call")]
     pub fn posix_spawnattr_setsigmask(attr: *mut posix_spawnattr_t, mask: *const crate::posix::signal::sigset_t) -> c_int;
 
     /// `int posix_spawn_file_actions_init(posix_spawn_file_actions_t *)` (spawn.h).
     /// replaces libc::posix_spawn_file_actions_init
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_init C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_init C call")]
     pub fn posix_spawn_file_actions_init(actions: *mut posix_spawn_file_actions_t) -> c_int;
 
     /// `int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *)` (spawn.h).
     /// replaces libc::posix_spawn_file_actions_destroy
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_destroy C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_destroy C call")]
     pub fn posix_spawn_file_actions_destroy(actions: *mut posix_spawn_file_actions_t) -> c_int;
 
     /// `int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *, int fd, int newfd)`
     /// (spawn.h): the child's `newfd` is this process's `fd`.
     /// replaces libc::posix_spawn_file_actions_adddup2
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_adddup2 C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_adddup2 C call")]
     pub fn posix_spawn_file_actions_adddup2(actions: *mut posix_spawn_file_actions_t, fd: c_int, new_fd: c_int) -> c_int;
 }
 

@@ -31,8 +31,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// `blaze-typeck/src/capture_places.rs` `mark_owner_bound`.
     pub(super) fn mark_owner_bound(&mut self, owner: ExprId) -> Result<(), BuildError> {
         self.owner_expr = Some(owner);
-        self.body_bound.clear();
-        self.body_bound.resize(self.body.pats.len(), false);
+        for f in self.pat_state.flags_mut() {
+            *f &= !super::PAT_BODY_BOUND;
+        }
         let mut pat_stack: Vec<PatId, A> = Vec::new_in(self.alloc);
         let mut expr_stack: Vec<ExprId, A> = Vec::new_in(self.alloc);
         pat_stack.extend_from_slice(self.body.params);
@@ -195,11 +196,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if pat_steps > self.body.pats.len() + 1 {
                 return Err(malformed("a cycle among a body's patterns"));
             }
-            let slot = self
-                .body_bound
-                .get_mut(p.ix())
+            self.set_pat_flag(p.ix(), super::PAT_BODY_BOUND, true)
                 .ok_or(malformed("a pattern past `pats`"))?;
-            *slot = true;
             match self.pat(p)? {
                 Pat::Bind { sub, .. } => pat_stack.extend(sub),
                 Pat::Ref { inner, .. } => pat_stack.push(inner),
@@ -236,15 +234,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if self.owner_expr.is_none() {
             return Ok(false);
         }
-        let Some(&bound) = self.body_bound.get(p.ix()) else {
+        let Some(bound) = self.pat_flag(p.ix(), super::PAT_BODY_BOUND) else {
             return Err(malformed("a local past `pats`"));
         };
         Ok(!bound && matches!(self.pat(p)?, Pat::Bind { .. }))
     }
 
     /// Whether `e` is a pure place expression rooted at an outer binding that this closure or
-    /// coroutine did NOT capture (neither whole in `self.slots` nor covered by `self.env_places`,
-    /// and with no non-`Box` overloaded `Deref` or value-producing adjustment along its chain).
+    /// coroutine did NOT capture (neither whole in `self.pat_state.slots()` nor covered by
+    /// `self.env_places`, and with no non-`Box` overloaded `Deref` or value-producing adjustment
+    /// along its chain).
     pub(super) fn is_uncaptured_outer_place(&mut self, e: ExprId) -> Result<bool, BuildError> {
         if self.owner_expr.is_none() {
             return Ok(false);
@@ -255,7 +254,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.is_outer_local(path.root)? {
             return Ok(false);
         }
-        if self.slots.get(path.root.ix()).copied().flatten().is_some() {
+        if self.pat_state.slots().get(path.root.ix()).copied().flatten().is_some() {
             return Ok(false);
         }
         if !self.env_places.is_empty()
@@ -576,7 +575,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn is_non_reading_local_use(&mut self, local_expr: ExprId) -> Result<bool, BuildError> {
         let mut top = local_expr;
         for _ in 0..=self.body.exprs.len() {
-            let Some(&(up, _)) = self.expr_parent.get(top.ix()) else {
+            let Some((up, _)) = self.expr_parent_of(top.ix()) else {
                 return Ok(false);
             };
             if up == NO_EXPR {

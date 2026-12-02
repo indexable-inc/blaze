@@ -105,24 +105,32 @@ unsafe extern "C" {
     /// `*count` `integer_t`s in and written back out; a `kern_return_t`.
     ///
     /// replaces libc::thread_info
+    #[blaze::noalloc(trusted = "Mach thread_info C syscall")]
+    #[blaze::nopanic(trusted = "Mach thread_info C syscall")]
     pub fn thread_info(thread: thread_act_t, flavor: thread_flavor_t, info: *mut c_int, count: *mut mach_msg_type_number_t) -> c_int;
 
     /// `task_info` (mach/task.h): the `flavor` answer (a `task_flavor_t`) about `task` into
     /// `info`, of `*count` `integer_t`s in and out; a `kern_return_t`.
     ///
     /// replaces libc::task_info
+    #[blaze::noalloc(trusted = "Mach task_info C syscall")]
+    #[blaze::nopanic(trusted = "Mach task_info C syscall")]
     pub fn task_info(task: mach_port_t, flavor: c_uint, info: *mut c_int, count: *mut mach_msg_type_number_t) -> c_int;
 
     /// `proc_pidinfo` (libproc.h): the `flavor` answer (`PROC_PIDTASKINFO`, ...) about process
     /// `pid` into `buffer` of `size` bytes; the bytes written, or 0 or less and `errno`.
     ///
     /// replaces libc::proc_pidinfo
+    #[blaze::noalloc(trusted = "libproc proc_pidinfo C syscall")]
+    #[blaze::nopanic(trusted = "libproc proc_pidinfo C syscall")]
     pub fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, size: c_int) -> c_int;
 
     /// `proc_pidfdinfo` (libproc.h): the `flavor` answer about descriptor `fd` of process
     /// `pid` into `buffer` of `size` bytes; the bytes written, or 0 or less and `errno`.
     ///
     /// replaces libc::proc_pidfdinfo
+    #[blaze::noalloc(trusted = "libproc proc_pidfdinfo C syscall")]
+    #[blaze::nopanic(trusted = "libproc proc_pidfdinfo C syscall")]
     pub fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buffer: *mut c_void, size: c_int) -> c_int;
 }
 
@@ -267,10 +275,14 @@ impl vnode_info_path {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn path(&self) -> &[u8] {
-        match self.vip_path.iter().position(|&byte| byte == 0) {
-            Some(len) => self.vip_path.get(..len).unwrap_or(&self.vip_path),
-            None => &self.vip_path,
+        let mut len = 0usize;
+        while let Some(&byte) = self.vip_path.get(len) {
+            if byte == 0 {
+                break;
+            }
+            len = len.wrapping_add(1);
         }
+        self.vip_path.get(..len).unwrap_or(&self.vip_path)
     }
 }
 
@@ -522,7 +534,7 @@ const _: () = assert!(size_of::<proc_fdinfo>() == 8);
 pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errno> {
     // Whole entries, at most `c_int::MAX` bytes of them.
     let entries = c_int::try_from(into.len()).unwrap_or(c_int::MAX).min(c_int::MAX / FD_ENTRY_BYTES);
-    let bytes = entries * FD_ENTRY_BYTES;
+    let bytes = entries.wrapping_mul(FD_ENTRY_BYTES);
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `into` is live and writable for `bytes` bytes (`entries <= into.len()` whole
     // `proc_fdinfo`s, all-integer `repr(C)` values any bytes make valid); the call writes at

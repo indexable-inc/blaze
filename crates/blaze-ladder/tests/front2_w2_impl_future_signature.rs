@@ -55,7 +55,7 @@ fn impl_future_body_uses_the_signature_output_region() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("toolchain");
+    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("toolchain");
     let root = "/w2/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("edition");

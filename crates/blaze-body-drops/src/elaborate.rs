@@ -34,14 +34,15 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_body::body::{ExprId, Mutbl, NONE, Role};
+use blaze_body::body::{ExprId, Mutbl, NONE, PTy, Role};
 use blaze_body::{
-    AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BuildError,
-    Callee, CalleeId, Const, ConstDecl, ConstKind, Local, LocalDecl, LocalKind, Operand, Ops,
-    Origin, Place, Proj, Span, Stmt, StmtKind, Subset, Table, Unwind, Value, Verified,
+    AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BorrowKind,
+    BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Local, LocalDecl, LocalKind,
+    Operand, Ops, Origin, Place, Proj, Span, Stmt, StmtKind, Subset, Table, Unwind, Value,
+    Verified,
 };
 
-use crate::facts::{DropFacts, DropState, Field, NeedsDrop, Part, PartState};
+use crate::facts::{DropFacts, DropState, DropWithPlan, Field, NeedsDrop, Part, PartState};
 
 /// Why a body could not be elaborated, naming the row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +62,10 @@ pub enum ElabError {
     EntryReentered { stmt: Stmt },
     /// A place row the pass made could not be read back.
     Row(BadRow),
+    /// A live `#[blaze::linear]` `DropWith<C>` place has 0 matching live context bindings in scope.
+    DropWithMissingContext { stmt: Stmt, place: Place, required_ty: PTy },
+    /// A live `#[blaze::linear]` `DropWith<C>` place matches 2+ live context bindings in scope.
+    DropWithAmbiguousContext { stmt: Stmt, place: Place, first: Local, second: Local },
 }
 
 /// A planted bug, for the tests' control: the checker must catch the elaboration it makes.
@@ -70,6 +75,8 @@ pub enum Plant {
     None,
     /// No flag is cleared where its place is moved out of.
     KeepFlagAtMove,
+    /// Skips emitting `DropWith` teardown calls inside unwind cleanup blocks.
+    SkipDropWithUnwind,
 }
 
 /// Elaborates every `Drop` row of `body` from `facts`, writing the output in `alloc`. The output
@@ -100,7 +107,12 @@ pub fn elaborate_planted<F: DropFacts, A: Allocator + Copy>(
         plans: Vec::with_capacity_in(body.stmts() as usize, alloc),
         steps: Vec::new_in(alloc),
         arms: Vec::new_in(alloc),
+        drop_withs: Vec::new_in(alloc),
+        ctx_ref_temps: Vec::new_in(alloc),
+        ret_temps: Vec::new_in(alloc),
         pending: Vec::new_in(alloc),
+        deferred_drop_with: Vec::new_in(alloc),
+        emitted_input_loans: 0,
         subsets: Vec::new_in(alloc),
         next_subset: 0,
         ops: Vec::new_in(alloc),
@@ -144,6 +156,17 @@ struct VariantArm {
     end: u32,
 }
 
+/// Pre-planned contextual teardown (`DropWith<C>`) details for one `Drop` row.
+#[derive(Clone, Copy)]
+struct DropWithSpec {
+    callee: CalleeId,
+    ctx_place: Place,
+    borrow_mut: bool,
+    ctx_ref_local: Local,
+    ctx_ref_place: Place,
+    ret_place: Place,
+}
+
 /// What a statement row becomes.
 #[derive(Clone, Copy)]
 enum Plan {
@@ -156,6 +179,8 @@ enum Plan {
     Parts { start: u32, end: u32 },
     /// Switch on `discr = Discriminant(place)` across `arms[start..end]`.
     Enum { discr: Place, start: u32, end: u32 },
+    /// Contextual `DropWith<C>` teardown (`drop_withs[spec]`), optionally guarded by `flag`.
+    DropWith { spec: u32, flag: Option<u32> },
 }
 
 /// A block made by the pass, filled after the input block that made it.
@@ -167,6 +192,19 @@ enum Pending {
     Chain { block: Block, start: u32, end: u32, target: Block, unwind: Unwind, kind: BlockKind, span: Span },
     /// The guarded side of a flag test: clear the flag, drop.
     Guarded { block: Block, flag: u32, place: Place, target: Block, unwind: Unwind, span: Span },
+    /// A deferred unconditional `DropWith<C>` teardown block (emitted after input loans are copied).
+    DropWith { block: Block, place: Place, spec: u32, target: Block, unwind: Unwind, kind: BlockKind, span: Span },
+    /// The guarded side of a flag test for `DropWith<C>`: clear the flag, borrow context, call `drop_with`.
+    GuardedDropWith {
+        block: Block,
+        flag: u32,
+        place: Place,
+        spec: u32,
+        target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    },
     /// A call's return edge: the flags its destination covers, then the call's target.
     Return { block: Block, dest: Place, target: Block, span: Span },
     /// An `asm!`'s fall-through edge: sets drop flags for any non-discarded output places, then jumps to `target`.
@@ -187,7 +225,16 @@ struct Elab<'v, 'f, F: DropFacts, A: Allocator + Copy> {
     plans: Vec<Plan, A>,
     steps: Vec<Step, A>,
     arms: Vec<VariantArm, A>,
+    drop_withs: Vec<DropWithSpec, A>,
+    /// Reusable borrow temporaries for `DropWith<C>` context references, keyed by `context_ref_ty`.
+    ctx_ref_temps: Vec<(PTy, Local, Place), A>,
+    /// Reusable unit return temporaries for `DropWith<C>` calls, keyed by `unit_ty`.
+    ret_temps: Vec<(PTy, Place), A>,
     pending: Vec<Pending, A>,
+    /// `DropWith` blocks deferred until all input blocks (and their original loans) have been copied.
+    deferred_drop_with: Vec<Pending, A>,
+    /// Number of original input `Value::Borrow` statements copied so far.
+    emitted_input_loans: u32,
     /// The input's subsets, in statement order, and the next one to copy.
     subsets: Vec<Subset, A>,
     next_subset: usize,
@@ -237,17 +284,17 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             self.same(Table::Places, got.0, i)?;
         }
         self.same(Table::Locals, next_local, v.locals())?;
-        let mut data = 0u64;
         for i in 0..v.consts() {
             let d = v.konst(Const(i));
             let got = match d.kind {
-                ConstKind::Bytes { start, len } if u64::from(start) + u64::from(len) <= data => self.b.new_const(d),
-                ConstKind::Bytes { start, len } if u64::from(start) == data => {
-                    data += u64::from(len);
+                ConstKind::Bytes { .. } => {
                     let bytes = v.bytes(Const(i)).ok_or(ElabError::Copy { table: Table::Consts, row: i })?;
                     self.b.new_bytes(bytes, d.ty)
                 }
-                ConstKind::Bytes { .. } => return Err(ElabError::Copy { table: Table::Data, row: i }),
+                ConstKind::CStr { .. } => {
+                    let bytes = v.bytes(Const(i)).ok_or(ElabError::Copy { table: Table::Consts, row: i })?;
+                    self.b.new_c_str(bytes, d.ty)
+                }
                 _ => self.b.new_const(d),
             };
             self.same(Table::Consts, got.0, i)?;
@@ -354,6 +401,61 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
     }
 
     fn plan_drop(&mut self, stmt: Stmt, place: Place) -> Result<Plan, ElabError> {
+        match self.facts.drop_with(stmt) {
+            DropWithPlan::Normal => {}
+            DropWithPlan::MissingContext { required_ty } => {
+                return match self.facts.at(stmt) {
+                    DropState::Uninit => Ok(Plan::Remove),
+                    DropState::Init
+                    | DropState::Maybe
+                    | DropState::Partial(_)
+                    | DropState::Enum { .. } => {
+                        Err(ElabError::DropWithMissingContext { stmt, place, required_ty })
+                    }
+                };
+            }
+            DropWithPlan::AmbiguousContext { first, second } => {
+                return match self.facts.at(stmt) {
+                    DropState::Uninit => Ok(Plan::Remove),
+                    DropState::Init
+                    | DropState::Maybe
+                    | DropState::Partial(_)
+                    | DropState::Enum { .. } => {
+                        Err(ElabError::DropWithAmbiguousContext { stmt, place, first, second })
+                    }
+                };
+            }
+            DropWithPlan::Elaborate {
+                callee,
+                context_local,
+                borrow_mut,
+                context_ref_ty,
+                unit_ty,
+            } => {
+                let flag = match self.facts.at(stmt) {
+                    DropState::Uninit => return Ok(Plan::Remove),
+                    DropState::Init => None,
+                    DropState::Maybe => Some(self.flag_for(place)?),
+                    DropState::Partial(_) | DropState::Enum { .. } => {
+                        return Err(ElabError::BadPart { stmt });
+                    }
+                };
+                let ctx_place = self.b.local_place(context_local);
+                let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(context_ref_ty);
+                let ret_place = self.ret_temp(unit_ty);
+                let spec = u32::try_from(self.drop_withs.len())
+                    .map_err(|_| ElabError::BadPart { stmt })?;
+                self.drop_withs.push(DropWithSpec {
+                    callee,
+                    ctx_place,
+                    borrow_mut,
+                    ctx_ref_local,
+                    ctx_ref_place,
+                    ret_place,
+                });
+                return Ok(Plan::DropWith { spec, flag });
+            }
+        }
         let ty = self.place_ty(stmt, place)?;
         let facts = self.facts;
         if facts.needs_drop(ty) == NeedsDrop::No {
@@ -389,6 +491,30 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 Ok(Plan::Enum { discr, start: arm_start, end: arm_end })
             }
         }
+    }
+
+    /// Allocates or reuses a borrow temporary local of type `ty` for a `DropWith<C>` context reference.
+    fn ctx_ref_temp(&mut self, ty: PTy) -> (Local, Place) {
+        if let Some(&(_, local, place)) = self.ctx_ref_temps.iter().find(|&&(t, _, _)| t == ty) {
+            return (local, place);
+        }
+        let decl = LocalDecl { ty, kind: LocalKind::Temp(ExprId(NONE), Role::Borrow), mutbl: Mutbl::Mut };
+        let local = self.b.new_local(decl);
+        let place = self.b.local_place(local);
+        self.ctx_ref_temps.push((ty, local, place));
+        (local, place)
+    }
+
+    /// Allocates or reuses a return-value temporary local of type `ty` for a `DropWith::drop_with` call.
+    fn ret_temp(&mut self, ty: PTy) -> Place {
+        if let Some(&(_, place)) = self.ret_temps.iter().find(|&&(t, _)| t == ty) {
+            return place;
+        }
+        let decl = LocalDecl { ty, kind: LocalKind::Temp(ExprId(NONE), Role::Value), mutbl: Mutbl::Mut };
+        let local = self.b.new_local(decl);
+        let place = self.b.local_place(local);
+        self.ret_temps.push((ty, place));
+        place
     }
 
     fn plan_parts(&mut self, stmt: Stmt, base: Place, parts: &[Part<'_>]) -> Result<(u32, u32), ElabError> {
@@ -521,7 +647,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 self.moved(lhs, span);
                 self.moved(rhs, span);
             }
-            Value::Aggregate { operands, .. } => {
+            Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
                 for o in v.ops(operands) {
                     self.moved(o, span);
                 }
@@ -533,7 +659,8 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             | Value::Discriminant(_)
             | Value::SizeOf(_)
             | Value::AlignOf(_)
-            | Value::ThreadLocalAddr(_) => {}
+            | Value::ThreadLocalAddr(_)
+            | Value::OffsetOf { .. } => {}
         }
     }
 
@@ -548,7 +675,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     self.moved(o, span);
                 }
             }
-            StmtKind::Switch { on, .. } => self.moved(on, span),
+            StmtKind::Switch { on, .. } | StmtKind::Do { operand: on, .. } => self.moved(on, span),
             StmtKind::Assert { cond, msg, .. } => {
                 self.moved(cond, span);
                 for o in v.ops(msg) {
@@ -633,6 +760,12 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             }
             self.pending.clear();
         }
+        let mut di = 0;
+        while let Some(p) = self.deferred_drop_with.get(di).copied() {
+            self.fill(p);
+            di += 1;
+        }
+        self.deferred_drop_with.clear();
         Ok(())
     }
 
@@ -644,10 +777,23 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 let origin = self.v.loan(loan).origin;
                 let got = self.b.borrow(dest, kind, place, origin, span);
                 self.same(Table::Loans, got.0, loan.0)?;
+                self.emitted_input_loans += 1;
             }
             StmtKind::Assign { dest, value: Value::Aggregate { kind, ty, operands } } => {
                 let operands = self.reops(operands);
                 self.b.assign(dest, Value::Aggregate { kind, ty, operands }, span);
+            }
+            StmtKind::Assign { dest, value: Value::FormatArgs { template, args } } => {
+                let args = self.reops(args);
+                self.b.assign(dest, Value::FormatArgs { template, args }, span);
+            }
+            StmtKind::Assign { dest, value: Value::OffsetOf { ty, fields_start, fields_len } } => {
+                let mut names = Vec::with_capacity_in(usize::try_from(fields_len).unwrap_or(0), self.alloc);
+                for step in 0..fields_len {
+                    names.push(self.v.offset_of_field(fields_start, fields_len, step));
+                }
+                let (new_start, new_len) = self.b.new_offset_of_fields(&names);
+                self.b.assign(dest, Value::OffsetOf { ty, fields_start: new_start, fields_len: new_len }, span);
             }
             other => {
                 self.b.push(other, span);
@@ -728,6 +874,16 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 let args = self.reops(args);
                 self.b.terminate(StmtKind::TailCall { callee, args }, span);
             }
+            StmtKind::Do { operand, dest, resume, cancel } => {
+                let resume = if self.any_under(dest) {
+                    let r = self.b.new_block(v.block(resume).kind);
+                    self.pending.push(Pending::Return { block: r, dest, target: resume, span });
+                    r
+                } else {
+                    resume
+                };
+                self.b.terminate(StmtKind::Do { operand, dest, resume, cancel }, span);
+            }
             other => {
                 self.b.terminate(other, span);
             }
@@ -780,8 +936,96 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 let cases = self.b.cases(&self.cases);
                 self.b.terminate(StmtKind::Switch { on: Operand::Copy(discr), cases, otherwise: target }, span);
             }
+            Some(Plan::DropWith { spec, flag }) => {
+                self.clear_under(place, None, flag, span);
+                match flag {
+                    None => {
+                        if kind == BlockKind::Cleanup && self.plant == Plant::SkipDropWithUnwind {
+                            self.b.terminate(StmtKind::Goto(target), span);
+                        } else if self.emitted_input_loans == self.v.loans() {
+                            self.emit_drop_with(place, spec, target, unwind, kind, span);
+                        } else {
+                            let dw_block = self.b.new_block(kind);
+                            self.b.terminate(StmtKind::Goto(dw_block), span);
+                            self.deferred_drop_with.push(Pending::DropWith {
+                                block: dw_block,
+                                place,
+                                spec,
+                                target,
+                                unwind,
+                                kind,
+                                span,
+                            });
+                        }
+                    }
+                    Some(f) => {
+                        let Some(flag_row) = usize::try_from(f).ok().and_then(|i| self.flags.get(i)) else {
+                            return Err(ElabError::Copy { table: Table::Stmts, row: s.0 });
+                        };
+                        let flag_place = flag_row.flag;
+                        let guarded = self.b.new_block(kind);
+                        let cases = self.b.cases(&[(0, target)]);
+                        let on = Operand::Copy(flag_place);
+                        self.b.terminate(StmtKind::Switch { on, cases, otherwise: guarded }, span);
+                        let item = Pending::GuardedDropWith {
+                            block: guarded,
+                            flag: f,
+                            place,
+                            spec,
+                            target,
+                            unwind,
+                            kind,
+                            span,
+                        };
+                        if self.emitted_input_loans == self.v.loans() {
+                            self.pending.push(item);
+                        } else {
+                            self.deferred_drop_with.push(item);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Emits contextual teardown (`DropWith<C>`) in the currently open block: borrows the context
+    /// local into the borrow temporary and calls `callee(move place, move ctx_ref) -> ret_tmp`.
+    fn emit_drop_with(
+        &mut self,
+        place: Place,
+        spec_idx: u32,
+        target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    ) {
+        if kind == BlockKind::Cleanup && self.plant == Plant::SkipDropWithUnwind {
+            self.b.terminate(StmtKind::Goto(target), span);
+            return;
+        }
+        let Some(spec) = usize::try_from(spec_idx).ok().and_then(|i| self.drop_withs.get(i)).copied() else {
+            return;
+        };
+        let origin = self.b.origin(false);
+        self.b.mentions(spec.ctx_ref_local, origin);
+        let borrow_kind = if spec.borrow_mut { BorrowKind::Mut } else { BorrowKind::Shared };
+        self.b.borrow(spec.ctx_ref_place, borrow_kind, spec.ctx_place, origin, span);
+        let args = self.b.operands(&[Operand::Move(place), Operand::Move(spec.ctx_ref_place)]);
+        let call_unwind = match kind {
+            BlockKind::Cleanup => Unwind::Terminate,
+            BlockKind::Normal => unwind,
+        };
+        self.b.terminate(
+            StmtKind::Call {
+                callee: spec.callee,
+                args,
+                dest: Some(spec.ret_place),
+                target: Some(target),
+                unwind: call_unwind,
+            },
+            span,
+        );
     }
 
     /// Ends the open block with one drop of `place`, behind `flag` when it has one.
@@ -872,6 +1116,17 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 self.b.start(block);
                 self.set(flag as usize, false, span);
                 self.b.terminate(StmtKind::Drop { place, target, unwind }, span);
+            }
+            Pending::DropWith { block, place, spec, target, unwind, kind, span } => {
+                self.b.start(block);
+                self.emit_drop_with(place, spec, target, unwind, kind, span);
+            }
+            Pending::GuardedDropWith { block, flag, place, spec, target, unwind, kind, span } => {
+                self.b.start(block);
+                if let Ok(fi) = usize::try_from(flag) {
+                    self.set(fi, false, span);
+                }
+                self.emit_drop_with(place, spec, target, unwind, kind, span);
             }
             Pending::Return { block, dest, target, span } => {
                 self.b.start(block);

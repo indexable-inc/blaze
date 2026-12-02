@@ -17,7 +17,7 @@
 //! The same differential runs on a real crate as the command resolves it: blaze-scope
 //! crate_scope.rs `block_scopes_differential`, which `blaze check --names-oracle
 //! --block-scopes=bodies` runs once per crate (blaze-cli names/scope.rs). Needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`. Prints the verdicts first:
+//! toolchain under `$HOME/.blaze/toolchain`. Prints the verdicts first:
 //! `impls differential: AGREE ..`, `impls control: ..`.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -100,7 +100,7 @@ fn the_impl_table_is_the_same_under_both_strategies() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), USER.to_string())].into_boxed_slice());
@@ -290,7 +290,7 @@ impl<'t> SourceTexts<'t> for Unplaced<'t> {
 fn both_strategies(text: &'static str) -> (&'static [CrateInput<'static>], &'static Names<'static>, &'static Names<'static>, &'static blaze_ladder::crates::Texts<'static>) {
     let bump = blaze_own::testing::bump();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), text.to_string())].into_boxed_slice());

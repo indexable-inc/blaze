@@ -22,7 +22,7 @@
 //! Every body's outcome, with the checker's found and expected types, is in the assert's
 //! message, so a failure IS the probe output.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_panics.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -121,7 +121,7 @@ const MISMATCH: [(&str, &str); 1] = [("bad_defaults_inherent", "`Cli::parse_args
 #[test]
 fn bounded_value_path_args_are_inferred_not_defaulted() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/clt/src/main.rs".to_string(), TEMPO.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

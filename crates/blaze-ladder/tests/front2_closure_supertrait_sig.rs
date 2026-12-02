@@ -1,7 +1,7 @@
 //! End-to-end tests for closure signature deduction through supertraits of pending trait goals
 //! and `dyn SubTrait` trait-object principals (`blaze-typeck/src/rules/closure.rs`).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. No `rustc` invocations.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. No `rustc` invocations.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -224,7 +224,7 @@ fn closure_signatures_elaborate_supertraits_end_to_end() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain")))
+    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)))
         .expect("installed toolchain");
     let files = [("/closure_super/src/main.rs".to_owned(), PROGRAM.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

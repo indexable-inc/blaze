@@ -31,9 +31,9 @@ fn equal_text_in_two_crates_gives_two_signatures() {
 fn a_module_level_macro_call_is_a_signature_entry() {
     let text = "write_two!();\nfn host() {\n    write_two!();\n}\n";
     let outline = blaze_file_items::outline(text, Edition::E2021, blaze_own::testing::heap().alloc());
-    let calls: std::vec::Vec<bool> = outline.items().iter().filter(|i| i.kind() == ItemKind::MacroCall).map(|i| is_signature_entry(&outline, i)).collect();
-    assert_eq!(calls.first(), Some(&true), "the module-level call is an entry: {calls:?}");
-    assert!(calls.iter().skip(1).all(|entry| !entry), "a call inside a body is no entry: {calls:?}");
+    let mut calls = outline.items().iter().filter(|i| i.kind() == ItemKind::MacroCall).map(|i| is_signature_entry(&outline, i));
+    assert_eq!(calls.next(), Some(true), "the module-level call is an entry");
+    assert!(calls.all(|entry| !entry), "a call inside a body is no entry");
 }
 
 /// An entry's out: with no expansion it is its own head's out, unchanged (every existing

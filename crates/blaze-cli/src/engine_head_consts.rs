@@ -25,7 +25,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::index::{Index, LangTwice};
 use blaze_ladder::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_ladder::front2::tables::head::{ConstValues, StoreConsts};
+use blaze_ladder::front2::tables::head::{ConstValues, FreezeScratch, StoreConsts};
 use blaze_ladder::front2::tables::recorder::{MOST_READS, ReadSink, ReadsFull, TableRead};
 use blaze_ladder::front2::tables::view::Tables;
 use blaze_own::{Alloc, Bump};
@@ -38,20 +38,22 @@ use crate::engine_heads::Subjects;
 use crate::engine_tasks::WHOLE;
 
 /// One head's constant evaluator: front2's store evaluator over a names view of its own, with
-/// a prepared set made when the head first asks for a constant.
+/// a prepared set made when the head first asks for a constant and a reusable buckets scratch
+/// frame so repeated constant evaluations do not repeatedly reserve/unmap 512 MiB.
 pub(crate) struct HeadConsts<'r, 'n, S> {
     pub(crate) names: S,
     pub(crate) index: &'r Index<'n>,
     pub(crate) bump: Bump<'n>,
     prepared: Option<&'n Prepares<'n>>,
     sources: Option<&'n dyn BodySources>,
+    bucket_scratch: Option<FreezeScratch>,
     /// The constants asked of it.
     pub(crate) asked: u32,
 }
 
 impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
     pub(crate) fn new(names: S, index: &'r Index<'n>, bump: Bump<'n>) -> HeadConsts<'r, 'n, S> {
-        HeadConsts { names, index, bump, prepared: None, sources: None, asked: 0 }
+        HeadConsts { names, index, bump, prepared: None, sources: None, bucket_scratch: None, asked: 0 }
     }
 
     /// Attaches the body expansion sources (`include_str!`, `include_bytes!`, `env!`) used while
@@ -59,6 +61,30 @@ impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
     pub(crate) fn with_sources(mut self, sources: Option<&'n dyn BodySources>) -> HeadConsts<'r, 'n, S> {
         self.sources = sources;
         self
+    }
+
+    /// Evaluates constant `c` using caller-owned reusable `bucket_scratch`, avoiding a fresh
+    /// 512 MiB `FreezeScratch` reservation per constant.
+    pub(crate) fn eval_with_scratch(
+        &mut self,
+        store: &mut Store<'n>,
+        keys: &mut Keys,
+        c: LibKey,
+        bucket_scratch: &mut FreezeScratch,
+    ) -> Result<(), ConstFail>
+    where
+        S: NamesSource<'n>,
+    {
+        self.asked = self.asked.saturating_add(1);
+        let bump = self.bump;
+        let prepared = *self.prepared.get_or_insert_with(|| Prepares::new_in(bump));
+        let prev = store.sources;
+        if self.sources.is_some() {
+            store.sources = self.sources;
+        }
+        let res = StoreConsts { names: self.names, index: self.index, prepared }.eval_in_scratch(store, keys, c, bucket_scratch);
+        store.sources = prev;
+        res
     }
 }
 
@@ -71,7 +97,15 @@ impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
         if self.sources.is_some() {
             store.sources = self.sources;
         }
-        let res = StoreConsts { names: self.names, index: self.index, prepared }.eval(store, keys, c);
+        let bucket_scratch = match self.bucket_scratch.as_mut() {
+            Some(scratch) => scratch,
+            None => {
+                let scratch = FreezeScratch::new(512 << 20, 0, blaze_mem::Tag::Infer)
+                    .map_err(|_| ConstFail::Eval("could not reserve constant-evaluation buckets scratch frame".into()))?;
+                self.bucket_scratch.insert(scratch)
+            }
+        };
+        let res = StoreConsts { names: self.names, index: self.index, prepared }.eval_in_scratch(store, keys, c, bucket_scratch);
         store.sources = prev;
         res
     }

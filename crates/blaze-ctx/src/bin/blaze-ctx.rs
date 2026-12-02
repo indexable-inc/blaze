@@ -14,9 +14,9 @@
 use core::fmt;
 
 use blaze_ctx::{
-    CacheError, CrateSnapshot, CtxIndex, DEFAULT_BUDGET_TOKENS, FileSnapshot, FormatError, OutputFormat, QueryOpts,
-    RepoSnapshot, SearchError, area_report, area_to_value, doc_outline, domain_map_to_value, index_stats_to_value,
-    outline_to_value, render_value, search, search_result_to_value,
+    AreaOpts, CacheError, CrateSnapshot, CtxIndex, DEFAULT_BUDGET_TOKENS, FileSnapshot, FormatError, OutputFormat,
+    QueryOpts, RepoSnapshot, SearchError, area_report, area_to_value, collect_kb_anchor_paths, doc_outline,
+    domain_map_to_value, index_stats_to_value, outline_to_value, render_value, search, search_result_to_value,
 };
 use blaze_own::{AString, AVec, Alloc};
 use bstd::{
@@ -36,7 +36,7 @@ const INDEX_REL_PATH: &str = ".blaze/ctx-index.cbor";
 /// once, in its own arena: every crate's manifest and entry file, every doc and agent note.
 const REPO_BYTES: usize = 4 << 30;
 
-/// The bounds of one walk of `docs/` or `agents/<kind>/`.
+/// The bounds of one walk of `docs/`.
 const WALK: WalkLimits = WalkLimits { folders: 1 << 16, entries: 1 << 22, depth: 64 };
 
 #[bstd::main(root = dir("."))]
@@ -149,6 +149,7 @@ struct Flags<'r> {
     format: OutputFormat,
     budget: usize,
     expand_hops: bool,
+    include_stale: bool,
 }
 
 /// The repository's files one `index` reads, held in `'f`'s arena.
@@ -167,8 +168,10 @@ struct OwnedRepo<'f> {
     excluded: AVec<'static, AString<'static>>,
     crates: AVec<'static, OwnedCrate<'f>>,
     docs: AVec<'static, OwnedFile<'f>>,
-    howtos: AVec<'static, OwnedFile<'f>>,
-    annoyances: AVec<'static, OwnedFile<'f>>,
+    kb_facts: Option<OwnedFile<'f>>,
+    kb_dead_ends: Option<OwnedFile<'f>>,
+    kb_baselines: Option<OwnedFile<'f>>,
+    anchor_sha256: AVec<'static, (AString<'static>, [u8; 32])>,
 }
 
 impl Run<'_> {
@@ -194,21 +197,22 @@ impl Run<'_> {
                 "blaze-ctx — hierarchical repo context & hybrid search (blaze-tab)\n\n\
                  USAGE:\n\
                  \x20 blaze-ctx [--grant root=<dir>] index [--format tab|json]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand] [--include-stale]\n\
                  \x20 blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json] [--include-stale]\n\
                  \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]",
             )
             .map_err(CtxError::Out)
     }
 
     /// The flags and positional arguments after the subcommand (argument 1).
-    fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool) -> Result<Flags<'r>, CtxError<'r>> {
+    fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool, allow_stale: bool) -> Result<Flags<'r>, CtxError<'r>> {
         let mut flags = Flags {
             positional: AVec::new_in(self.alloc),
             format: OutputFormat::Tab,
             budget: DEFAULT_BUDGET_TOKENS,
             expand_hops: true,
+            include_stale: false,
         };
         let mut i = 2usize;
         while let Some(arg) = args.get(i) {
@@ -235,6 +239,10 @@ impl Run<'_> {
                     flags.expand_hops = false;
                     i += 1;
                 }
+                "--include-stale" if allow_stale => {
+                    flags.include_stale = true;
+                    i += 1;
+                }
                 flag if flag.starts_with("--") => return Err(CtxError::UnknownFlag(flag)),
                 pos => {
                     flags.positional.push(pos);
@@ -258,7 +266,7 @@ impl Run<'_> {
     // -----------------------------------------------------------------------------------------
 
     fn cmd_index<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
-        let flags = self.parse_flags(args, false)?;
+        let flags = self.parse_flags(args, false, false)?;
         if let Some(&first) = flags.positional.first() {
             return Err(CtxError::ExtraArgument { command: "index", first });
         }
@@ -307,15 +315,32 @@ impl Run<'_> {
             });
         }
         let doc_snaps = self.file_snaps(&owned.docs);
-        let howto_snaps = self.file_snaps(&owned.howtos);
-        let annoyance_snaps = self.file_snaps(&owned.annoyances);
+        let kb_facts = owned
+            .kb_facts
+            .as_ref()
+            .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
+        let kb_dead_ends = owned
+            .kb_dead_ends
+            .as_ref()
+            .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
+        let kb_baselines = owned
+            .kb_baselines
+            .as_ref()
+            .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
+        let mut anchor_refs: AVec<'static, (&str, [u8; 32])> =
+            AVec::with_capacity_in(owned.anchor_sha256.len(), self.alloc);
+        for (path, digest) in owned.anchor_sha256.iter() {
+            anchor_refs.push((path.as_str(), *digest));
+        }
 
         let snapshot = RepoSnapshot {
             excluded_paths: &excluded_refs,
             crates: &crate_snaps,
             docs: &doc_snaps,
-            howtos: &howto_snaps,
-            annoyances: &annoyance_snaps,
+            kb_facts,
+            kb_dead_ends,
+            kb_baselines,
+            anchor_sha256: &anchor_refs,
         };
 
         let (index, stats) = CtxIndex::build_incremental(existing.as_ref().map(|(idx, _)| idx), &snapshot, self.alloc);
@@ -358,7 +383,7 @@ impl Run<'_> {
     }
 
     fn cmd_query<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
-        let flags = self.parse_flags(args, true)?;
+        let flags = self.parse_flags(args, true, true)?;
         if flags.positional.is_empty() {
             return Err(CtxError::MissingArgument {
                 command: "query",
@@ -376,6 +401,7 @@ impl Run<'_> {
         let index = self.load_index(arena.alloc())?;
         let mut opts = QueryOpts::new(query_text.as_str(), flags.budget);
         opts.expand_hops = flags.expand_hops;
+        opts.include_stale = flags.include_stale;
         let res = search(&index, &opts, self.alloc).map_err(CtxError::Search)?;
         let val = search_result_to_value(&res, self.alloc);
         let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
@@ -383,7 +409,7 @@ impl Run<'_> {
     }
 
     fn cmd_outline<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
-        let flags = self.parse_flags(args, false)?;
+        let flags = self.parse_flags(args, false, false)?;
         let Some(&doc_path) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "outline",
@@ -400,7 +426,7 @@ impl Run<'_> {
     }
 
     fn cmd_area<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
-        let flags = self.parse_flags(args, false)?;
+        let flags = self.parse_flags(args, false, true)?;
         let Some(&target) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "area",
@@ -409,14 +435,14 @@ impl Run<'_> {
         };
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
-        let report = area_report(&index, target, self.alloc);
+        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, self.alloc);
         let val = area_to_value(&report, self.alloc);
         let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
         self.write_stdout(rendered.as_str())
     }
 
     fn cmd_map<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
-        let flags = self.parse_flags(args, false)?;
+        let flags = self.parse_flags(args, false, false)?;
         if let Some(&first) = flags.positional.first() {
             return Err(CtxError::ExtraArgument { command: "map", first });
         }
@@ -428,6 +454,7 @@ impl Run<'_> {
             index.docs.len(),
             index.notes.len(),
             index.edges.len(),
+            index.kb_summary(),
             self.alloc,
         );
         let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
@@ -450,15 +477,53 @@ impl Run<'_> {
         Ok(matches!(self.root.stat(self.cx, path).map_err(CtxError::Fs)?, Some(Meta { dir: false, .. })))
     }
 
+    /// Reads `path` if it exists as a regular file under `root`.
+    fn read_optional_file<'f>(&self, frame: &'f Frame, path: Path) -> Result<Option<OwnedFile<'f>>, CtxError<'static>> {
+        if !self.is_file(&path)? {
+            return Ok(None);
+        }
+        let bytes = self.read(frame, &path)?;
+        Ok(Some(OwnedFile { path, bytes }))
+    }
+
     fn collect_repo_files<'f>(&self, frame: &'f Frame) -> Result<OwnedRepo<'f>, CtxError<'static>> {
         let excluded = self.read_workspace_excludes(frame)?;
         let crates = self.collect_crates(frame)?;
         // Skip the generated doc index `docs/README.md` (not a primary design doc; avoids noisy
         // edges).
         let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
-        let howtos = self.collect_files(frame, &bstd::path!("agents/howto"), "json", &[], &[])?;
-        let annoyances = self.collect_files(frame, &bstd::path!("agents/annoyances"), "json", &[], &[])?;
-        Ok(OwnedRepo { excluded, crates, docs, howtos, annoyances })
+
+        // Read native KB JSONL stores if present (replacing legacy `agents/howto/` & `agents/annoyances/`).
+        let kb_facts = self.read_optional_file(frame, bstd::path!("agents/kb/facts.jsonl"))?;
+        let kb_dead_ends = self.read_optional_file(frame, bstd::path!("agents/kb/dead_ends.jsonl"))?;
+        let kb_baselines = self.read_optional_file(frame, bstd::path!("agents/kb/baselines.jsonl"))?;
+
+        // Scan anchored paths from `path_hashes` in `facts.jsonl` and `dead_ends.jsonl`, hashing
+        // each unique existing file with SHA-256 for anchor freshness verification.
+        let anchor_paths = {
+            let mut kb_slices: AVec<'static, &[u8]> = AVec::with_capacity_in(2, self.alloc);
+            if let Some(f) = &kb_facts {
+                kb_slices.push(f.bytes.as_slice());
+            }
+            if let Some(f) = &kb_dead_ends {
+                kb_slices.push(f.bytes.as_slice());
+            }
+            collect_kb_anchor_paths(kb_slices.as_slice(), self.alloc)
+        };
+        let mut anchor_sha256: AVec<'static, (AString<'static>, [u8; 32])> =
+            AVec::with_capacity_in(anchor_paths.len(), self.alloc);
+        for raw_path in anchor_paths {
+            let Ok(rel) = Path::new(raw_path.as_str()) else {
+                continue;
+            };
+            if self.is_file(&rel)? {
+                let bytes = self.read(frame, &rel)?;
+                let digest = blaze_sha256::digest(bytes.as_slice());
+                anchor_sha256.push((raw_path, digest));
+            }
+        }
+
+        Ok(OwnedRepo { excluded, crates, docs, kb_facts, kb_dead_ends, kb_baselines, anchor_sha256 })
     }
 
     /// `[workspace].exclude` of the root `Cargo.toml`; nothing when the root has no manifest.

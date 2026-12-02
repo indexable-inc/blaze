@@ -1,0 +1,17 @@
+[package]
+name = "blaze-paths"
+description = "Single canonical home for Blaze home-shelf and checkout-state paths under `.blaze/` (rule 30, zero-dep #![no_std])."
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

@@ -1,6 +1,8 @@
 //! An inherited bound on an associated type can become a bound on a concrete
 //! marker in the caller. Its impl then determines projections in either direction.
 
+#![no_std]
+
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::program_texts::ProgramTexts;
@@ -122,10 +124,8 @@ fn inherited_projection_bounds_use_the_concrete_impl() {
             if name == "wrong_receipt" {
                 assert!(d.text.contains("<Marker as RpcTypes>"), "{name}: {d:?}");
             }
-            println!("{name}: E0271 on RpcTypes::Receipt == Request");
         } else {
             assert!(v.diagnostics.is_empty(), "{name}: {v:?}");
-            println!("{name}: clean");
         }
     }
 }

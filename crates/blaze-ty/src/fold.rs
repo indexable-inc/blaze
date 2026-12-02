@@ -433,7 +433,7 @@ fn descend(st: &mut Stacks<'_>, tys: &Tys<'_>, vo: &mut dyn VarianceOf, f: Frame
     let (k, a, b) = tys.raw(n);
     let d = tys.desc(n);
     let depth = if d.binder { f.depth + 1 } else { f.depth };
-    let alias = if opens_alias(n.tag(), k) { IN_ALIAS } else { alias };
+    let alias = alias | if opens_alias(n.tag(), k) { IN_ALIAS } else { 0 };
     let def = if d.a == Role::Def { a } else { 0 };
     if d.b == Role::Child {
         let (pv, rule) = position(n.tag(), k, true);

@@ -78,7 +78,6 @@ blaze-tier 2
 blaze-toolchain 6
 blaze-typeck 42
 blaze-unit-graph 20
-blaze-wasi 1
 blaze-world 51
 edition 2
 gpu 1

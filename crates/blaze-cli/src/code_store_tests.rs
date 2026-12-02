@@ -47,8 +47,8 @@ impl bstd::error::Why for TestIgnore {
 }
 
 /// The DST oracle's words `what: e`, `e` ended once said ([`TestIgnore::OracleWords`]).
-fn told<E: core::fmt::Display>(what: &str, e: E) -> std::string::String {
-    let words = std::format!("{what}: {e}");
+fn told<E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, e: E) -> blaze_own::AString<'static> {
+    let words = bstd::mem::format_in!(alloc, "{what}: {e}");
     bstd::error::ignored(e, TestIgnore::OracleWords);
     words
 }
@@ -77,8 +77,8 @@ fn builder() -> Builder {
 }
 
 /// The text of model fn `n`.
-fn text(n: u32) -> std::string::String {
-    std::format!("fn f{n}() -> u32 {{ {n} }}")
+fn text(n: u32) -> blaze_own::AString<'static> {
+    bstd::mem::format_in!(blaze_own::testing::heap().alloc(), "fn f{n}() -> u32 {{ {n} }}")
 }
 
 /// The digest of what model fn `n`'s check read, version `v` (a callee's signature that moved
@@ -96,8 +96,10 @@ fn parts(n: u32) -> KeyParts {
 }
 
 /// Instance `n`'s one entry (rule 21): 1 to 300 bytes.
-fn entry(n: u32) -> std::vec::Vec<u8> {
-    (0..1 + (n as usize * 41) % 300).map(|i| (n as usize).wrapping_mul(151).wrapping_add(i) as u8).collect()
+fn entry(n: u32) -> blaze_own::AVec<'static, u8> {
+    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    out.extend((0..1 + (n as usize * 41) % 300).map(|i| (n as usize).wrapping_mul(151).wrapping_add(i) as u8));
+    out
 }
 
 /// An entry put by one process is read in place by the next, through the commit after the
@@ -136,7 +138,7 @@ fn entries_reach_the_next_process_and_are_read_in_place() {
         Err(StoreError::Failed { key, .. }) => assert_eq!(key, other),
         found => panic!("a record of another tag was read as a code entry: {found:?}"),
     }
-    std::println!("code store: 64 entries read in place in the next process; other bytes refused; another tag refused");
+    println!("code store: 64 entries read in place in the next process; other bytes refused; another tag refused");
 }
 
 /// `RecordRun`'s walk over the two program parts made from no text (the thread-local getter and
@@ -164,7 +166,7 @@ fn a_second_walk_over_the_home_store_emits_nothing() {
     assert_eq!(kept.get(code_key(&getter_parts(), &builder())).expect("a get"), Some(&made[..]), "the kept getter entry is not the bytes a fresh emission writes");
     let control_first = walk(&mut MemoryStore::new_in(heap.alloc()));
     let control = walk(&mut MemoryStore::new_in(heap.alloc()));
-    std::println!(
+    println!(
         "code store walk: first made {} found {}; second made {} found {}; control (memory store) second made {} found {}",
         first.0, first.1, second.0, second.1, control.0, control.1
     );
@@ -186,20 +188,21 @@ fn a_second_walk_over_the_home_store_emits_nothing() {
 fn every_covered_input_moved_alone_is_a_miss() {
     let base_parts = parts(1);
     let base = builder();
-    let mut moved: std::vec::Vec<(&str, CodeKey)> = std::vec::Vec::new();
     let with_parts = |p: KeyParts| code_key(&p, &base);
     let with_builder = |b: Builder| code_key(&base_parts, &b);
-    moved.push(("the body's text", with_parts(KeyParts { body: body_digest("fn f1() -> u32 { 2 }", Some(reads(1, 0))), ..base_parts })));
-    moved.push(("a callee's signature (the check's read list)", with_parts(KeyParts { body: body_digest(&text(1), Some(reads(1, 1))), ..base_parts })));
-    moved.push(("the ground facts", with_parts(KeyParts { ground: ContentId::of("code store test ground", b"moved"), ..base_parts })));
-    moved.push(("the symbol", with_parts(KeyParts { symbol: fn_symbol_of_name(b"other ground arguments"), ..base_parts })));
-    moved.push(("overflow checks", with_builder(Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base })));
-    moved.push(("debug assertions", with_builder(Builder { settings: Settings { debug_assertions: true, ..base.settings }, ..base })));
-    moved.push(("the panic strategy", with_builder(Builder { settings: Settings { panic: PanicStrategy::Abort, ..base.settings }, ..base })));
-    moved.push(("the tier", with_builder(Builder { tier: TierName::Optimized, ..base })));
-    moved.push(("the toolchain", with_builder(Builder { toolchain: ToolchainId([8; 32]), ..base })));
-    moved.push(("the target's LSE", with_builder(Builder { isa: Isa { lse: false, ..base.isa }, ..base })));
-    moved.push(("the target's OS", with_builder(Builder { isa: Isa { os: Os::Linux, ..base.isa }, ..base })));
+    let moved = [
+        ("the body's text", with_parts(KeyParts { body: body_digest("fn f1() -> u32 { 2 }", Some(reads(1, 0))), ..base_parts })),
+        ("a callee's signature (the check's read list)", with_parts(KeyParts { body: body_digest(text(1).as_str(), Some(reads(1, 1))), ..base_parts })),
+        ("the ground facts", with_parts(KeyParts { ground: ContentId::of("code store test ground", b"moved"), ..base_parts })),
+        ("the symbol", with_parts(KeyParts { symbol: fn_symbol_of_name(b"other ground arguments"), ..base_parts })),
+        ("overflow checks", with_builder(Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base })),
+        ("debug assertions", with_builder(Builder { settings: Settings { debug_assertions: true, ..base.settings }, ..base })),
+        ("the panic strategy", with_builder(Builder { settings: Settings { panic: PanicStrategy::Abort, ..base.settings }, ..base })),
+        ("the tier", with_builder(Builder { tier: TierName::Optimized, ..base })),
+        ("the toolchain", with_builder(Builder { toolchain: ToolchainId([8; 32]), ..base })),
+        ("the target's LSE", with_builder(Builder { isa: Isa { lse: false, ..base.isa }, ..base })),
+        ("the target's OS", with_builder(Builder { isa: Isa { os: Os::Linux, ..base.isa }, ..base })),
+    ];
     let comment = with_parts(KeyParts { body: body_digest("fn f1() -> u32 { /* why */ 1 }", Some(reads(1, 0))), ..base_parts });
 
     // record_key (body_ids.rs): one BodyCheck read and one crate fact.
@@ -215,11 +218,12 @@ fn every_covered_input_moved_alone_is_a_miss() {
     };
     let record_base = record(body_key, read, fact, &producer);
     let other_producers = Producers::for_tests(b"code store stale: another code builder");
-    let mut record_moved: std::vec::Vec<(&str, CodeKey)> = std::vec::Vec::new();
-    record_moved.push(("the BodyCheck key", record(ContentId::of("code store test body check", b"2"), read, fact, &producer)));
-    record_moved.push(("a read's digest", record(body_key, Read { digest: [5; 32], ..read }, fact, &producer)));
-    record_moved.push(("a crate fact's digest", record(body_key, read, Read { digest: [6; 32], ..fact }, &producer)));
-    record_moved.push(("the code builder's producer id", record(body_key, read, fact, &other_producers.get::<CodeBuilder>())));
+    let record_moved = [
+        ("the BodyCheck key", record(ContentId::of("code store test body check", b"2"), read, fact, &producer)),
+        ("a read's digest", record(body_key, Read { digest: [5; 32], ..read }, fact, &producer)),
+        ("a crate fact's digest", record(body_key, read, Read { digest: [6; 32], ..fact }, &producer)),
+        ("the code builder's producer id", record(body_key, read, fact, &other_producers.get::<CodeBuilder>())),
+    ];
 
     let lent = process(Sim::new(3, Faults::default()), 1);
     let mut store = HomeCodeStore::new(&lent);
@@ -242,7 +246,7 @@ fn every_covered_input_moved_alone_is_a_miss() {
         assert_eq!(store.get(*key).expect("a get"), None, "record_key: {input} moved and the old entry was found: stale code");
         record_misses += 1;
     }
-    std::println!(
+    println!(
         "code store stale: code_key {} inputs moved, {misses} misses, comment found; record_key {} inputs moved, {record_misses} misses",
         moved.len(),
         record_moved.len()
@@ -277,7 +281,7 @@ fn a_key_without_an_input_is_caught_by_the_two_values_refusal() {
     assert!(caught(KeyPlant::WithoutTier, optimized, 11), "a key without the tier was not caught");
     assert!(!caught(KeyPlant::None, release, 12), "the full key refused a release entry beside a dev one");
     assert!(!caught(KeyPlant::None, optimized, 13), "the full key refused an optimized entry beside a fast one");
-    std::println!("code store planted: WithoutOverflow caught by TwoValues; WithoutTier caught by TwoValues; unplanted both stand");
+    println!("code store planted: WithoutOverflow caught by TwoValues; WithoutTier caught by TwoValues; unplanted both stand");
 }
 
 /// Deterministic simulation test (Rule 43) for the lease-rearm, manifest-adoption, swept-record
@@ -332,22 +336,24 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         x
     }
 
-    let run_protocol_schedule = |seed: u64, plant: ProtocolPlant| -> Result<(), std::string::String> {
+    let run_protocol_schedule = |seed: u64, plant: ProtocolPlant| -> Result<(), blaze_own::AString<'static>> {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(seed, Faults::default())));
         let alloc = blaze_own::testing::heap().alloc();
         let mut next_nonce = 10u64;
         let mut boot_id = 1u64;
 
-        let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, nonce: u64, boot: u64, durable: bool| -> Result<Lent<SharedSim, StoreAlloc>, std::string::String> {
+        let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, nonce: u64, boot: u64, durable: bool| -> Result<Lent<SharedSim, StoreAlloc>, blaze_own::AString<'static>> {
             let mut settings = StoreSettings::default();
             settings.durable = durable;
             let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(boot), nonce }, alloc);
             cfg.liveness = Liveness::Reached;
-            open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).map_err(|e| told("open failed", e))
+            open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).map_err(|e| told(alloc, "open failed", e))
         };
-        let big_entry = |id: u32| -> std::vec::Vec<u8> {
-            (0..4096).map(|i| (id as usize).wrapping_mul(67).wrapping_add(i).wrapping_mul(13) as u8).collect()
+        let big_entry = |id: u32| -> blaze_own::AVec<'static, u8> {
+            let mut out = blaze_own::Vec::with_capacity_in(4096, alloc);
+            out.extend((0..4096).map(|i| (id as usize).wrapping_mul(67).wrapping_add(i).wrapping_mul(13) as u8));
+            out
         };
         let ptr_key = |id: u32| CodeKey(ContentId::of("dst lease gc ptr", &id.to_le_bytes()));
         let content_key = |id: u32| CodeKey(ContentId::of("dst lease gc content", &id.to_le_bytes()));
@@ -360,9 +366,9 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         {
             next_nonce += 1;
             let s = open_reached(&sim, next_nonce, boot_id, durable)?;
-            s.put(&base_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"baseline-durable").map_err(|e| told("seed base", e))?;
-            s.root_for("ans.base", &[base_key], ROOT_LIFE_NS).map_err(|e| told("root base", e))?;
-            after_answer(&root_cx(), &s, 0).map_err(|e| told("commit base", e))?;
+            s.put(&base_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"baseline-durable").map_err(|e| told(alloc, "seed base", e))?;
+            s.root_for("ans.base", &[base_key], ROOT_LIFE_NS).map_err(|e| told(alloc, "root base", e))?;
+            after_answer(&root_cx(), &s, 0).map_err(|e| told(alloc, "commit base", e))?;
         }
         {
             next_nonce += 1;
@@ -370,52 +376,52 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             let mut codes = HomeCodeStore::new(&s);
             for id in 0..4u32 {
                 let bytes = big_entry(id);
-                codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| std::format!("seed put {id}: {e}"))?;
-                codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| std::format!("seed point {id}: {e}"))?;
+                codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "seed put {id}: {e}"))?;
+                codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "seed point {id}: {e}"))?;
             }
             drop(codes);
-            after_answer(&root_cx(), &s, 0).map_err(|e| told("commit unrooted seed", e))?;
+            after_answer(&root_cx(), &s, 0).map_err(|e| told(alloc, "commit unrooted seed", e))?;
         }
 
         // Process `build` opens, runs a check-phase commit (`finish_store_for_check`), and rearms its lease.
         next_nonce += 1;
         let lent_build = open_reached(&sim, next_nonce, boot_id, durable)?;
         let check_key = CasKey(ContentId::of("dst check rec", &seed.to_le_bytes()));
-        lent_build.put(&check_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"checked-ok").map_err(|e| told("put check", e))?;
-        lent_build.root_for("ans.check", &[check_key], ROOT_LIFE_NS).map_err(|e| told("root check", e))?;
-        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told("check-phase after_answer", e))?;
+        lent_build.put(&check_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"checked-ok").map_err(|e| told(alloc, "put check", e))?;
+        lent_build.root_for("ans.check", &[check_key], ROOT_LIFE_NS).map_err(|e| told(alloc, "root check", e))?;
+        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told(alloc, "check-phase after_answer", e))?;
         if plant != ProtocolPlant::SkipRearmLease {
             lent_build.rearm_lease();
         }
         // `export_program` builds/puts `RunIds` AFTER `finish_store_for_check` rearmed the lease.
-        lent_build.put(&ids_table, Namespace::LOCAL, ReservedTag::Drive.tag(), b"run-ids-bytes").map_err(|e| told("put ids", e))?;
+        lent_build.put(&ids_table, Namespace::LOCAL, ReservedTag::Drive.tag(), b"run-ids-bytes").map_err(|e| told(alloc, "put ids", e))?;
 
         let mut codes = HomeCodeStore::new(&lent_build);
         if plant == ProtocolPlant::SkipLentEntries {
             codes.disable_lent_entries_for_test();
         }
 
-        let mut stepped: std::vec::Vec<(u32, bool)> = std::vec::Vec::new();
+        let mut stepped: blaze_own::AVec<'static, (u32, bool)> = blaze_own::Vec::new_in(alloc);
         let mut next_new_id = 10u32;
         let mut gc_runs = 0u32;
         let mut mid_commits = 0u32;
 
         // Step initial pre-existing entries (0,1 via `pointed`+`get`, 2,3 via `Put::Same`) before GC sweeps S1.
         for id in 0..2u32 {
-            let under = codes.pointed(ptr_key(id)).map_err(|e| std::format!("pointed {id}: {e}"))?.ok_or_else(|| std::format!("seed ptr {id} missing"))?;
+            let under = codes.pointed(ptr_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "pointed {id}: {e}"))?.ok_or_else(|| bstd::mem::format_in!(alloc, "seed ptr {id} missing"))?;
             if under != content_key(id) {
-                return Err(std::format!("seed ptr {id} pointed to wrong key"));
+                return Err(bstd::mem::format_in!(alloc, "seed ptr {id} pointed to wrong key"));
             }
-            let got = codes.get(under).map_err(|e| std::format!("get {id}: {e}"))?.ok_or_else(|| std::format!("seed content {id} missing"))?;
+            let got = codes.get(under).map_err(|e| bstd::mem::format_in!(alloc, "get {id}: {e}"))?.ok_or_else(|| bstd::mem::format_in!(alloc, "seed content {id} missing"))?;
             if got != big_entry(id).as_slice() {
-                return Err(std::format!("seed content {id} mismatch"));
+                return Err(bstd::mem::format_in!(alloc, "seed content {id} mismatch"));
             }
             stepped.push((id, true));
         }
         for id in 2..4u32 {
             let bytes = big_entry(id);
-            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| std::format!("put same {id}: {e}"))?;
-            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| std::format!("point same {id}: {e}"))?;
+            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put same {id}: {e}"))?;
+            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point same {id}: {e}"))?;
             stepped.push((id, true));
         }
 
@@ -428,28 +434,28 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             if force_gc || (!force_commit && !force_second_commit && choice < 3) {
                 next_nonce += 1;
                 let lent_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-                let _ = lent_gc.compact_foreground(32).map_err(|e| told(&std::format!("concurrent gc step {step}"), e))?;
+                let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "concurrent gc step {step}").as_str(), e))?;
                 gc_runs += 1;
             } else if force_commit || force_second_commit || choice < 6 {
                 let id = next_new_id;
                 next_new_id += 1;
                 let class = if (id % 3) == 0 { CodeClass::Toolchain } else { CodeClass::Program };
                 let bytes = big_entry(id);
-                codes.put(class, content_key(id), &bytes).map_err(|e| std::format!("put new {id}: {e}"))?;
-                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| std::format!("point new {id}: {e}"))?;
+                codes.put(class, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put new {id}: {e}"))?;
+                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point new {id}: {e}"))?;
                 stepped.push((id, true));
-                lent_build.commit().map_err(|e| told(&std::format!("mid-walk commit step {step}"), e))?;
+                lent_build.commit().map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "mid-walk commit step {step}").as_str(), e))?;
                 mid_commits += 1;
                 if lent_build.leases_len() == 0 {
-                    return Err(std::format!("seed {seed} step {step}: mid-walk commit acquired 0 leases (unprotected against concurrent GC)"));
+                    return Err(bstd::mem::format_in!(alloc, "seed {seed} step {step}: mid-walk commit acquired 0 leases (unprotected against concurrent GC)"));
                 }
             } else {
                 let id = next_new_id;
                 next_new_id += 1;
                 let class = if (id % 3) == 0 { CodeClass::Toolchain } else { CodeClass::Program };
                 let bytes = big_entry(id);
-                codes.put(class, content_key(id), &bytes).map_err(|e| std::format!("put new {id}: {e}"))?;
-                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| std::format!("point new {id}: {e}"))?;
+                codes.put(class, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put new {id}: {e}"))?;
+                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point new {id}: {e}"))?;
                 stepped.push((id, true));
             }
         }
@@ -458,29 +464,29 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         {
             next_nonce += 1;
             let lent_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-            let _ = lent_gc.compact_foreground(32).map_err(|e| told("post-loop gc", e))?;
+            let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, "post-loop gc", e))?;
         }
         {
             let id = next_new_id;
             next_new_id += 1;
             let bytes = big_entry(id);
-            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| std::format!("put tail {id}: {e}"))?;
-            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| std::format!("point tail {id}: {e}"))?;
+            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put tail {id}: {e}"))?;
+            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point tail {id}: {e}"))?;
             stepped.push((id, true));
-            lent_build.commit().map_err(|e| told("tail mid-walk commit", e))?;
+            lent_build.commit().map_err(|e| told(alloc, "tail mid-walk commit", e))?;
         }
 
         // Oracle Check A (in-build post-walk assembly): every stepped content key MUST be readable via `entry_of`.
-        for &(id, _) in &stepped {
-            let got = entry_of(&codes, content_key(id)).map_err(|e| std::format!("post-walk entry_of {id}: {e}"))?;
+        for &(id, _) in stepped.as_slice() {
+            let got = entry_of(&codes, content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "post-walk entry_of {id}: {e}"))?;
             if got != Some(big_entry(id).as_slice()) {
-                return Err(std::format!("seed {seed}: post-walk MissingEntry for stepped id {id}"));
+                return Err(bstd::mem::format_in!(alloc, "seed {seed}: post-walk MissingEntry for stepped id {id}"));
             }
         }
 
         // Restore any swept entries/pointers and root everything under `keep_program` + `keep_toolchain`.
         if plant != ProtocolPlant::SkipEnsurePersisted {
-            let _ = codes.ensure_persisted().map_err(|e| std::format!("ensure_persisted: {e}"))?;
+            let _ = codes.ensure_persisted().map_err(|e| bstd::mem::format_in!(alloc, "ensure_persisted: {e}"))?;
         }
         let walked = codes.reached();
         let tool_made = codes.toolchain_made();
@@ -492,9 +498,9 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             name: ListName::of(&shape),
             tables: [ids_table, ids_table],
         };
-        let (_prog_root, _) = keep_program(&lent_build, &today, None, &walked).map_err(|e| told("keep_program", e))?;
-        let _ = keep_toolchain(&lent_build, blaze_toolchain::PINNED, &tool_made, &[]).map_err(|e| told("keep_toolchain", e))?;
-        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told("closing after_answer", e))?;
+        let (_prog_root, _) = keep_program(&lent_build, &today, None, &walked).map_err(|e| told(alloc, "keep_program", e))?;
+        let _ = keep_toolchain(&lent_build, blaze_toolchain::PINNED, &tool_made, &[]).map_err(|e| told(alloc, "keep_toolchain", e))?;
+        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told(alloc, "closing after_answer", e))?;
         drop(lent_build);
 
         // Inject a failed sync on durable seeds + power cut (new boot), or process death on non-durable seeds.
@@ -503,9 +509,9 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             next_nonce += 1;
             let failing = open_reached(&sim, next_nonce, boot_id, true)?;
             let doomed = CasKey(ContentId::of("dst doomed sync", &seed.to_le_bytes()));
-            failing.put(&doomed, Namespace::LOCAL, ReservedTag::Code.tag(), b"sync-will-fail").map_err(|e| told("put doomed", e))?;
+            failing.put(&doomed, Namespace::LOCAL, ReservedTag::Code.tag(), b"sync-will-fail").map_err(|e| told(alloc, "put doomed", e))?;
             match failing.commit() {
-                Ok(_) => return Err(std::format!("seed {seed}: expected durable commit under fail_syncs to fail")),
+                Ok(_) => return Err(bstd::mem::format_in!(alloc, "seed {seed}: expected durable commit under fail_syncs to fail")),
                 Err(refused) => bstd::error::ignored(refused, TestIgnore::PlantedSync),
             }
             drop(failing);
@@ -514,7 +520,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         } else {
             next_nonce += 1;
             let sealer = open_reached(&sim, next_nonce, boot_id, false)?;
-            let _ = sealer.seal_foreground().map_err(|e| told("seal", e))?;
+            let _ = sealer.seal_foreground().map_err(|e| told(alloc, "seal", e))?;
             drop(sealer);
             sim.borrow_mut().processes_died();
         }
@@ -524,7 +530,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         next_nonce += 1;
         {
             let post_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-            let _ = post_gc.compact_foreground(32).map_err(|e| told("post-recovery gc", e))?;
+            let _ = post_gc.compact_foreground(32).map_err(|e| told(alloc, "post-recovery gc", e))?;
         }
 
         // Oracle Check B (freshly opened store after GC + crash/sync-fault recovery):
@@ -533,28 +539,28 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         next_nonce += 1;
         let verify = open_reached(&sim, next_nonce, boot_id, durable)?;
         if verify.leases_len() != 0 {
-            return Err(std::format!("seed {seed}: leaked {} lease(s) after closing commit", verify.leases_len()));
+            return Err(bstd::mem::format_in!(alloc, "seed {seed}: leaked {} lease(s) after closing commit", verify.leases_len()));
         }
-        if verify.get(&base_key).map_err(|e| told("verify base", e))?.map(|l| l.bytes) != Some(&b"baseline-durable"[..]) {
-            return Err(std::format!("seed {seed}: durable baseline missing after crash/sync-fault"));
+        if verify.get(&base_key).map_err(|e| told(alloc, "verify base", e))?.map(|l| l.bytes) != Some(&b"baseline-durable"[..]) {
+            return Err(bstd::mem::format_in!(alloc, "seed {seed}: durable baseline missing after crash/sync-fault"));
         }
-        if verify.get(&ids_table).map_err(|e| told("verify ids", e))?.map(|l| l.bytes) != Some(&b"run-ids-bytes"[..]) {
-            return Err(std::format!("seed {seed}: RunIds table missing after post-commit GC"));
+        if verify.get(&ids_table).map_err(|e| told(alloc, "verify ids", e))?.map(|l| l.bytes) != Some(&b"run-ids-bytes"[..]) {
+            return Err(bstd::mem::format_in!(alloc, "seed {seed}: RunIds table missing after post-commit GC"));
         }
         let verify_codes = HomeCodeStore::new(&verify);
-        for &(id, expect_ptr) in &stepped {
+        for &(id, expect_ptr) in stepped.as_slice() {
             if expect_ptr {
                 let target = verify_codes
                     .pointed(ptr_key(id))
-                    .map_err(|e| std::format!("fresh pointed {id}: {e}"))?
-                    .ok_or_else(|| std::format!("seed {seed}: fresh store missing pointer for id {id} (hole in closing root)"))?;
+                    .map_err(|e| bstd::mem::format_in!(alloc, "fresh pointed {id}: {e}"))?
+                    .ok_or_else(|| bstd::mem::format_in!(alloc, "seed {seed}: fresh store missing pointer for id {id} (hole in closing root)"))?;
                 if target != content_key(id) {
-                    return Err(std::format!("seed {seed}: fresh store wrong pointer target for id {id}"));
+                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: fresh store wrong pointer target for id {id}"));
                 }
             }
-            let got = entry_of(&verify_codes, ptr_key(id)).map_err(|e| std::format!("fresh entry_of {id}: {e}"))?;
+            let got = entry_of(&verify_codes, ptr_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "fresh entry_of {id}: {e}"))?;
             if got != Some(big_entry(id).as_slice()) {
-                return Err(std::format!("seed {seed}: fresh store missing/corrupt content for id {id}"));
+                return Err(bstd::mem::format_in!(alloc, "seed {seed}: fresh store missing/corrupt content for id {id}"));
             }
         }
         Ok(())
@@ -575,7 +581,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
     let caught_cache = run_protocol_schedule(2, ProtocolPlant::SkipLentEntries);
     assert!(caught_cache.is_err(), "control failed: oracle did not catch missing lent_entries (MissingEntry)");
 
-    std::println!(
+    println!(
         "dst lease+gc protocol: 24/24 seeds passed (crashes + sync failures + concurrent GC); all 3 planted controls caught"
     );
 }

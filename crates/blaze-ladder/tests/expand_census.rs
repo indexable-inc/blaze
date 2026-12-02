@@ -8,7 +8,7 @@
 //!
 //! Environment: `EXPAND_CENSUS_CRATES` (default `core,alloc,bstd`), `EXPAND_CENSUS_OUT` (the
 //! file the table is written to). It needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_census.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_census.rs does.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -93,7 +93,7 @@ fn expand_census() {
     let want = std::env::var("EXPAND_CENSUS_CRATES").unwrap_or_else(|_| "core,alloc,bstd".to_string());
     let out_path = std::env::var("EXPAND_CENSUS_OUT").ok();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

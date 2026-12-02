@@ -164,7 +164,7 @@ pub(crate) fn parse_ci_args(args: &bstd::args::Args) -> Result<CiArgs<'_>, CliEr
     while let Some(arg) = args.get(at) {
         at += 1;
         let mut next_val = |msg: &'static str| -> Result<&str, CliError> {
-            let val = args.get(at).ok_or(CliError::Usage(msg))?;
+            let val = args.get(at).ok_or_else(|| CliError::Usage(msg))?;
             at += 1;
             Ok(val)
         };
@@ -1042,6 +1042,8 @@ pub(crate) fn run(
                     select,
                     open: blaze_run::viewer::OpenExplore::No,
                     grants: &[],
+                    grants_specs: &[],
+                    raw_grants: &[],
                     args: &[],
                 };
                 let silent = blaze_screen::Unwatched;

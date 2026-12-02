@@ -7,20 +7,25 @@
 //! something its asks do not name (a schedule, a time). Nothing is retried, here or anywhere
 //! (rule 3): the finding is the answer.
 //!
-//! The form (integers little-endian). A 16-byte header: `BZTR`, the version, the kind (0 a pass,
-//! 1 a failure), seven zero bytes. Then the run's checkout (32 bytes) and its micros (u64).
+//! The form (integers little-endian, version 2). A 16-byte header: `BZTR`, version `2u32`,
+//! the kind (`0` a pass, `1` a failure).
 //!
-//! - A pass, 64 bytes in all: at 56 whether it was kept (0 kept, else 1 + the [`NotKept`]
-//!   reason's number), seven zero bytes.
-//! - A failure, 160 bytes and then its text and its output's tail: at 56 how it ended (0
-//!   panicked, 1 did not panic, 2 panicked without the expected text, 3 a signal, 4 timed out,
-//!   5 refused by the sandbox, 6 exited with no whole report: its exit code where a signal goes,
-//!   the torn report's byte count where the nanoseconds go); 57 whether a place is given; 58 what the sandbox refused; 59
-//!   zero; 60 the signal (i32); 64 nanoseconds after its start it was killed (u64); 72 the
-//!   place's item (32 bytes) and 104 its item-relative offset (u32); 108 the text's length (u32:
-//!   the panic message, or what the sandbox refused); 112 the output's digest (32 bytes); 144 the
-//!   output's whole length (u64); 152 the length of its tail kept here (u32); 156 four zero bytes.
-//!   A field its ending does not use is zero.
+//! - A pass, **canonical 16 bytes in all** (machine-free: NO `CheckoutKey` and NO `micros`, so
+//!   two worktrees or CI R2/P2P produce byte-identical pass records and never clash on
+//!   `TwoValues`, rule 21): bytes `0..4` = `BZTR`, `4..8` = `2u32`, `8` = `0u8` (`PASS`), `9` =
+//!   kept tag (`0` kept, else `1..=8` for [`NotKept`]), `10..16` = six zero bytes. Local `micros`
+//!   lives only in the per-checkout suite head (`BZTH`) row.
+//! - A failure (local diagnostic record), 160 bytes and then its text and its output's tail:
+//!   bytes `9..16` = seven zero bytes, `16..48` = the run's checkout (32 bytes), `48..56` = its
+//!   micros (`u64`); at 56 how it ended (0 panicked, 1 did not panic, 2 panicked without the
+//!   expected text, 3 a signal, 4 timed out, 5 refused by the sandbox, 6 exited with no whole
+//!   report: its exit code where a signal goes, the torn report's byte count where the nanoseconds
+//!   go); 57 whether a place is given; 58 what the sandbox refused; 59 zero; 60 the signal (i32);
+//!   64 nanoseconds after its start it was killed (u64); 72 the place's item (32 bytes) and 104
+//!   its item-relative offset (u32); 108 the text's length (u32: the panic message, or what the
+//!   sandbox refused); 112 the output's digest (32 bytes); 144 the output's whole length (u64);
+//!   152 the length of its tail kept here (u32); 156 four zero bytes. A field its ending does not
+//!   use is zero.
 //!
 //! [`open`] checks every length, tag and unused field once and reads in place: the text and the
 //! output borrow the record's bytes (rule 74). Equal values encode to equal bytes (rule 25).
@@ -47,22 +52,40 @@ pub const TEXT_CAP: usize = 16 * 1024;
 pub const FLAKY_RULE: u16 = 0xC0F9;
 
 const MAGIC: [u8; 4] = *b"BZTR";
-const VERSION: u32 = 1;
+/// `BZTR` format version 2: canonical 16-byte machine-free `Slot::Pass` records (no `CheckoutKey`,
+/// no `micros`) so cross-worktree and R2/P2P writes are byte-identical (`TwoValues`-free, rule 21).
+pub const VERSION: u32 = 2;
 const HEADER: usize = 16;
 const PASS: u8 = 0;
 const FAIL: u8 = 1;
-const PASS_LEN: usize = 64;
+/// Exact byte length of a canonical `BZTR` v2 `Slot::Pass` record.
+pub const PASS_LEN: usize = 16;
 const FAIL_FIXED: usize = 160;
 
 /// A run that passed.
+///
+/// In `BZTR` v2, only `kept` is serialized into the canonical 16-byte `Slot::Pass` record; `run`
+/// and `micros` are transient local metadata (persisted only in the local `BZTH` suite head row)
+/// and decode as zeroed (`CheckoutKey([0; 32])`, `0`) when opened from the store.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Passed {
-    /// The checkout it ran on: how a finding names the run.
+    /// Local checkout metadata when constructed in memory; never serialized in `BZTR` v2.
     pub run: CheckoutKey,
+    /// Local timing metadata when constructed in memory; kept only in `BZTH`, never in `BZTR` v2.
     pub micros: u64,
     /// Whether the pass may be kept, and when not, why, by name. Only a kept pass is filed
     /// ([`file`] refuses the other); a pass not kept is still reported.
     pub kept: Result<(), NotKept>,
+}
+
+impl Passed {
+    /// Canonical machine-free kept pass (`run = [0; 32]`, `micros = 0`, `kept = Ok(())`).
+    pub const KEPT: Passed = Passed::canonical(Ok(()));
+
+    /// Constructs a canonical machine-free [`Passed`] value matching `BZTR` v2 decode output.
+    pub const fn canonical(kept: Result<(), NotKept>) -> Passed {
+        Passed { run: CheckoutKey([0; 32]), micros: 0, kept }
+    }
 }
 
 /// An item-relative place (rule 71): the function instance and the byte offset in its item's
@@ -304,10 +327,10 @@ fn wire<'r>(ended: &Ended<'r>) -> Wire<'r> {
     }
 }
 
-fn header(out: &mut AVec<'_, u8>, kind: u8, run: &CheckoutKey, micros: u64) {
+fn fail_header(out: &mut AVec<'_, u8>, run: &CheckoutKey, micros: u64) {
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    out.push(kind);
+    out.push(FAIL);
     out.extend_from_slice(&[0; 7]);
     out.extend_from_slice(&run.0);
     out.extend_from_slice(&micros.to_le_bytes());
@@ -327,16 +350,22 @@ fn check_output(tail: usize, total: u64) -> Result<(), ResultError> {
 impl<'r> Verdict<'r> {
     /// The record's bytes, in `alloc`. Refuses a text over [`TEXT_CAP`] (see [`capped`]) and a
     /// tail that is not the last `min(total, OUTPUT_CAP)` bytes (see [`Captured::of`]).
+    ///
+    /// A `Verdict::Pass` encodes to the canonical machine-free 16-byte `BZTR` v2 record
+    /// (`b"BZTR" | 2u32 | 0u8 | kept | [0; 6]`), omitting `CheckoutKey` and `micros` so any two
+    /// worktrees or CI runners produce byte-identical bytes (zero `TwoValues` clashes, rule 21).
     pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, ResultError> {
         match self {
             Verdict::Pass(pass) => {
                 let mut out = Vec::with_capacity_in(PASS_LEN, alloc);
-                header(&mut out, PASS, &pass.run, pass.micros);
+                out.extend_from_slice(&MAGIC);
+                out.extend_from_slice(&VERSION.to_le_bytes());
+                out.push(PASS);
                 out.push(match pass.kept {
                     Ok(()) => 0,
                     Err(why) => not_kept_number(why),
                 });
-                out.extend_from_slice(&[0; 7]);
+                out.extend_from_slice(&[0; 6]);
                 Ok(out)
             }
             Verdict::Fail(fail) => {
@@ -346,7 +375,7 @@ impl<'r> Verdict<'r> {
                 }
                 check_output(fail.output.tail.len(), fail.output.total)?;
                 let mut out = Vec::with_capacity_in(FAIL_FIXED + w.text.len() + fail.output.tail.len(), alloc);
-                header(&mut out, FAIL, &fail.run, fail.micros);
+                fail_header(&mut out, &fail.run, fail.micros);
                 out.push(w.tag);
                 out.push(u8::from(w.place.is_some()));
                 out.push(w.refusal);
@@ -382,25 +411,24 @@ pub fn open(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     if bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
         return Err(ResultError::NotThisRecord);
     }
-    zero(bytes, 9, HEADER)?;
     match bytes[8] {
         PASS => open_pass(bytes),
-        FAIL => open_fail(bytes),
+        FAIL => {
+            zero(bytes, 9, HEADER)?;
+            open_fail(bytes)
+        }
         byte => Err(ResultError::Tag { at: 8, byte }),
     }
 }
 
 fn open_pass(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
-    if len < PASS_LEN {
-        return Err(ResultError::Short { len, least: PASS_LEN });
-    }
     if len != PASS_LEN {
         return Err(ResultError::Length { want: PASS_LEN, len });
     }
-    zero(bytes, 57, PASS_LEN)?;
-    let Some(kept) = not_kept_of(bytes[56]) else { return Err(ResultError::Tag { at: 56, byte: bytes[56] }) };
-    Ok(Verdict::Pass(Passed { run: CheckoutKey(key(bytes, 16)), micros: le64(bytes, 48), kept }))
+    zero(bytes, 10, PASS_LEN)?;
+    let Some(kept) = not_kept_of(bytes[9]) else { return Err(ResultError::Tag { at: 9, byte: bytes[9] }) };
+    Ok(Verdict::Pass(Passed::canonical(kept)))
 }
 
 fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
@@ -677,5 +705,151 @@ impl fmt::Display for NotKeptWords {
             NotKept::Threads => "started a thread with no reach set",
             NotKept::Untraced => "was not traced",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::Alloc;
+
+    use super::{
+        AtAddress, Captured, Ended, FLAKY_RULE, Failed, Filing, PASS_LEN, Passed, ResultError, Slot, VERSION, Verdict,
+        file, open,
+    };
+    use crate::plan::{Address, Failure, NotKept};
+    use crate::{CheckoutKey, TestId};
+
+    /// Proves that two worktrees with completely different `CheckoutKey`s and `micros` encode to
+    /// byte-identical 16-byte canonical `BZTR` v2 `Slot::Pass` records (zero `TwoValues` clash,
+    /// rule 21), and that legacy 64-byte `BZTR` v1 records are cleanly refused as `NotThisRecord`.
+    #[test]
+    fn two_worktrees_produce_byte_identical_16_byte_bztr_v2_pass_records() {
+        let pass_wt_a = Verdict::Pass(Passed {
+            run: CheckoutKey([0xAA; 32]),
+            micros: 1_234,
+            kept: Ok(()),
+        });
+        let pass_wt_b = Verdict::Pass(Passed {
+            run: CheckoutKey([0xBB; 32]),
+            micros: 987_654,
+            kept: Ok(()),
+        });
+        let Ok(bytes_a) = pass_wt_a.encode(Alloc::global()) else { panic!("wt_a pass must encode") };
+        let Ok(bytes_b) = pass_wt_b.encode(Alloc::global()) else { panic!("wt_b pass must encode") };
+
+        assert_eq!(bytes_a.len(), PASS_LEN);
+        assert_eq!(PASS_LEN, 16);
+        assert_eq!(bytes_a.as_slice(), bytes_b.as_slice(), "cross-worktree BZTR v2 pass records must be byte-identical");
+        assert_eq!(
+            bytes_a.as_slice(),
+            &[b'B', b'Z', b'T', b'R', 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "exact canonical 16-byte BZTR v2 pass layout",
+        );
+
+        let opened = open(bytes_a.as_slice());
+        assert_eq!(opened, Ok(Verdict::Pass(Passed::KEPT)));
+
+        // Every NotKept tag round-trips in the canonical 16-byte form without CheckoutKey or micros.
+        for why in [
+            NotKept::Clock,
+            NotKept::Network,
+            NotKept::WroteOutside,
+            NotKept::Foreign,
+            NotKept::Unsandboxed,
+            NotKept::Descriptor,
+            NotKept::Threads,
+            NotKept::Untraced,
+        ] {
+            let v1 = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 10, kept: Err(why) });
+            let v2 = Verdict::Pass(Passed { run: CheckoutKey([0x22; 32]), micros: 99, kept: Err(why) });
+            let Ok(b1) = v1.encode(Alloc::global()) else { panic!("v1 encode") };
+            let Ok(b2) = v2.encode(Alloc::global()) else { panic!("v2 encode") };
+            assert_eq!(b1.len(), 16);
+            assert_eq!(b1.as_slice(), b2.as_slice());
+            assert_eq!(open(b1.as_slice()), Ok(Verdict::Pass(Passed::canonical(Err(why)))));
+        }
+
+        // Control: legacy v1 64-byte pass record is rejected with NotThisRecord.
+        let mut v1_legacy = [0u8; 64];
+        v1_legacy[..4].copy_from_slice(b"BZTR");
+        v1_legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(open(&v1_legacy), Err(ResultError::NotThisRecord));
+        assert_eq!(VERSION, 2);
+    }
+
+    #[test]
+    fn bztr_v2_pass_validates_prefixes_padding_tags_and_length() {
+        let Ok(pass) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else { panic!("encode pass") };
+        let slice = pass.as_slice();
+        for len in 0..slice.len() {
+            assert_eq!(open(&slice[..len]), Err(ResultError::Short { len, least: 16 }));
+        }
+        let mut too_long = [0u8; 17];
+        too_long[..16].copy_from_slice(slice);
+        assert_eq!(open(&too_long), Err(ResultError::Length { want: 16, len: 17 }));
+
+        let mut bad_kind = [0u8; 16];
+        bad_kind.copy_from_slice(slice);
+        bad_kind[8] = 2;
+        assert_eq!(open(&bad_kind), Err(ResultError::Tag { at: 8, byte: 2 }));
+
+        let mut bad_kept = [0u8; 16];
+        bad_kept.copy_from_slice(slice);
+        bad_kept[9] = 9;
+        assert_eq!(open(&bad_kept), Err(ResultError::Tag { at: 9, byte: 9 }));
+
+        for pad in 10..16 {
+            let mut bad_pad = [0u8; 16];
+            bad_pad.copy_from_slice(slice);
+            bad_pad[pad] = 1;
+            assert_eq!(open(&bad_pad), Err(ResultError::NotZero { at: pad }));
+        }
+    }
+
+    #[test]
+    fn bztr_v2_fail_keeps_local_checkout_micros_and_flags_flaky_beside_canonical_pass() {
+        let test = TestId([0x0B; 32]);
+        let address = Address([0x2A; 32]);
+        let Ok(pass_bytes) = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 55, kept: Ok(()) })
+            .encode(Alloc::global())
+        else {
+            panic!("pass encode");
+        };
+        let Ok(Verdict::Pass(decoded_pass)) = open(pass_bytes.as_slice()) else {
+            panic!("pass decode");
+        };
+        let fail = Failed {
+            run: CheckoutKey([0x22; 32]),
+            micros: 42_000,
+            ended: Ended::Panicked { message: "boom", at: None },
+            output: Captured::of([0x33; 32], b"stderr"),
+        };
+        let Ok(fail_bytes) = Verdict::Fail(fail).encode(Alloc::global()) else { panic!("fail encode") };
+        assert_eq!(open(fail_bytes.as_slice()), Ok(Verdict::Fail(fail)));
+
+        let at = AtAddress { pass: Some(decoded_pass), failure: None };
+        let Ok(filed) = file(test, address, &at, &Verdict::Fail(fail)) else { panic!("file fail") };
+        assert_eq!(filed.filing, Filing::Write(Slot::Failure));
+        let Some(finding) = filed.flaky else { panic!("flaky finding expected") };
+        assert_eq!(finding.rule, FLAKY_RULE);
+        assert_eq!(finding.flaky.failed, CheckoutKey([0x22; 32]));
+        assert_eq!(finding.flaky.why, Failure::Panicked);
+    }
+
+    /// A `BZTR` record carrying the previous version (`VERSION - 1`, v1) is refused with
+    /// [`ResultError::NotThisRecord`] (rule persisted-state-round-trips).
+    #[test]
+    fn rejects_previous_version() {
+        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else {
+            panic!("encode pass");
+        };
+        assert_eq!(bytes.len(), PASS_LEN);
+        assert_eq!(open(bytes.as_slice()), Ok(Verdict::Pass(Passed::KEPT)));
+        assert_eq!(&bytes[4..8], &VERSION.to_le_bytes()[..]);
+
+        let previous = VERSION - 1;
+        assert_eq!(previous, 1);
+        bytes[4..8].copy_from_slice(&previous.to_le_bytes());
+        assert_eq!(open(bytes.as_slice()), Err(ResultError::NotThisRecord));
     }
 }

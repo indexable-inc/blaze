@@ -15,8 +15,9 @@
 //! - A smaller block stays warm, pages and all, until the class's warm bytes pass [`KEEP`].
 //!   Then the giver trims: it takes warm blocks off in steps of [`TRIM_STEP`], down to half of
 //!   [`KEEP`] or [`TRIM_FUEL`] steps, sorts them all, gives back every page that runs of
-//!   adjacent blocks cover whole, and moves those blocks to the cold stack; blocks that cover
-//!   no whole page stay warm, and the next trim waits for another half [`KEEP`] of frees.
+//!   adjacent blocks cover whole (batched through [`Region::purge_batch`]), and moves those
+//!   blocks to the cold stack; blocks that cover no whole page stay warm, and the next trim
+//!   waits for another half [`KEEP`] of frees.
 //! - A take pops a warm block first, then a cold one (made the process's again first: macOS
 //!   counts its pages back, Windows commits them), then carves.
 //!
@@ -52,6 +53,8 @@ use crate::sync::{Once, once, once_value};
 // The class's counts are `core`'s atomics even under `cfg(blaze_check)`, as tag's lines are:
 // process-wide counters every test shares, which a model execution would reset.
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+
+use blaze_own::blaze_int::{Int, idx};
 
 use crate::{
     MemError, Region, Tag,
@@ -92,13 +95,15 @@ pub const LARGEST: usize = CLASS_BYTES;
 /// targets.
 pub const MAX_ALIGN: usize = 4096;
 
-/// Blocks at least this large give their pages back as they are given: a block of 64 pages or
-/// more, whose owner wrote far more than the fault of each page costs to take it again.
-pub const AT_ONCE: usize = 256 << 10;
+/// Blocks at least this large give their pages back as they are given: 4 MiB or more, keeping
+/// small warm per-class caches of 2–4 blocks for `256 KiB..2 MiB` buffers instead of firing
+/// `madvise` on every drop and `MADV_FREE_REUSE` / page faults on every re-alloc.
+pub const AT_ONCE: usize = 4 << 20;
 
 /// The warm bytes a class of smaller blocks keeps, pages and all, before a giver trims it
-/// down to half of this: 1 MiB a class, halving idle dirty blocks without mid-wave slab thrash.
-pub const KEEP: usize = 1 << 20;
+/// down to half of this: 4 MiB a class, keeping 2–4 warm blocks for `1 MiB..2 MiB` classes
+/// without mid-wave slab thrash while bounding idle dirty blocks.
+pub const KEEP: usize = 4 << 20;
 
 /// The net bytes a thread gives or takes of one class before it adds them to the class's
 /// counts: a class's count is short of the truth by at most this per thread.
@@ -113,6 +118,10 @@ pub const TRIM_FUEL: usize = 64;
 
 /// The blocks one trim takes at most.
 pub const TRIM_MOST: usize = TRIM_STEP * TRIM_FUEL;
+
+/// The most purgeable contiguous runs [`Class::trim_to`] flushes in one [`Region::purge_batch`]
+/// call: 256 runs per batch (one `process_madvise` syscall and TLB shootdown on Linux).
+const PURGE_BATCH: usize = 256;
 
 const MIN_SHIFT: u32 = SMALLEST.trailing_zeros();
 const MAX_SHIFT: u32 = LARGEST.trailing_zeros();
@@ -250,6 +259,23 @@ struct Trimmed {
 /// the refusal (a typed [`MemError`]) and the next call of the class asks the kernel anew.
 static CLASS: [Once<Class>; CLASSES] = [const { once("blaze-mem blocks: a size class") }; CLASSES];
 
+/// Total bytes of cold (purged) free blocks cached across all size classes, on its own cache line
+/// so cold trims never false-share with hot counters. Signed because one thread's cold takes may
+/// fold before another thread's cold gives; [`cold_bytes`] clamps at 0.
+#[repr(align(128))]
+struct ColdBytes(AtomicI64);
+
+static COLD_BYTES: ColdBytes = ColdBytes(AtomicI64::new(0));
+
+impl Drop for Class {
+    fn drop(&mut self) {
+        let cold = *self.counts.cold.get_mut();
+        if cold != 0 {
+            COLD_BYTES.0.fetch_sub(cold, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Class {
     /// A class of `size`-byte blocks over `space` bytes of address space, at `slot` of
     /// [`CLASS`] (`None` for one of its own), its committed bytes held by no owner counted to
@@ -352,23 +378,29 @@ impl Class {
         debug_assert_eq!(offset % self.size, 0, "a block's start");
         let index = (offset / self.size) as u32;
         if self.at_once {
-            self.give_cold(index, offset);
-            return false;
+            return self.give_cold(index, offset);
         }
         self.warm.push(index, &self.links);
         true
     }
 
-    /// Gives a large block's pages back and puts it on the cold stack.
+    /// Gives a large block's pages back and puts it on the cold stack; if the kernel gave nothing
+    /// back (e.g. a target with no purge), leaves it warm (`true`) so unpurged resident pages are
+    /// never counted cold.
     #[inline(never)]
-    fn give_cold(&self, index: u32, offset: usize) {
+    fn give_cold(&self, index: u32, offset: usize) -> bool {
         // SAFETY: the giver gives the block up, so nothing reads it before writing it, and it
         // is touched again only by a take, which pops it off the cold stack and `reuse`s it
         // first; its pages are its own (`purge` rounds inward), no neighbor's.
         let given = unsafe { self.region.purge(offset, self.size) };
+        if given == 0 {
+            self.warm.push(index, &self.links);
+            return true;
+        }
         self.counts.given_back.fetch_add(given as u64, Ordering::Relaxed);
         self.cold.push(index, &self.links);
         self.gather(Free::Cold, 1);
+        false
     }
 
     /// Counts `blocks` more (or fewer) on the `free` stack: on the thread until they reach the
@@ -422,6 +454,7 @@ impl Class {
         match free {
             Free::Cold => {
                 self.counts.cold.fetch_add(bytes, Ordering::Relaxed);
+                COLD_BYTES.0.fetch_add(bytes, Ordering::Relaxed);
             }
             Free::Warm => {
                 let now = self.counts.warm.fetch_add(bytes, Ordering::Relaxed) + bytes;
@@ -493,56 +526,146 @@ impl Class {
         let mut taken = 0;
         let mut warm = self.counts.warm.load(Ordering::Relaxed);
         while taken < TRIM_MOST && warm > goal {
-            let step = TRIM_STEP.min(TRIM_MOST - taken);
-            let popped = self.warm.pop_some(&self.links, &mut held[taken..taken + step]);
+            let mut step = TRIM_STEP.min(TRIM_MOST - taken);
+            if goal > 0 {
+                let need = usize::try_from(warm - goal).unwrap_or(0).div_ceil(self.size);
+                step = step.min(need);
+            }
+            let Some(dst) = held.get_mut(taken..taken + step) else {
+                break;
+            };
+            let popped = self.warm.pop_some(&self.links, dst);
             if popped == 0 {
                 break;
             }
             taken += popped;
-            warm -= (popped * self.size) as i64;
+            warm -= (popped * self.size).narrow_or_stop::<i64>();
         }
-        let held = &mut held[..taken];
+        let (held, _) = held.split_at_mut(taken);
         held.sort_unstable();
         let mut trimmed = Trimmed::default();
-        // Cold blocks are packed to the front of `held` as each run is read.
+        // Cold blocks are packed to the front of `held` as each batch is flushed.
         let mut cold = 0;
-        let mut run = 0;
         // The blocks that stay warm, chained through their links: (top, bottom).
         let mut stays: Option<(u32, u32)> = None;
-        for at in 1..=taken {
-            if at < taken && held[at] == held[at - 1] + 1 {
-                continue;
-            }
-            let (first, len) = (held[run], at - run);
-            // SAFETY: every block of the run came off the warm stack in this trim, so it is this
-            // thread's alone and holds nothing anyone reads; it is touched again only through a
-            // take off a stack, which `reuse`s a cold block first. `purge` gives back only pages
-            // inside the run, none a neighbor's.
-            let given = unsafe { self.region.purge(first as usize * self.size, len * self.size) };
-            if given > 0 {
-                held.copy_within(run..at, cold);
-                cold += len;
-                trimmed.given_back += given;
-            } else {
-                for &block in &held[run..at] {
-                    match &mut stays {
-                        Some((top, _)) => {
-                            self.links.link(block).store(*top, Ordering::Relaxed);
-                            *top = block;
-                        }
-                        None => {
-                            self.links.link(block).store(NONE, Ordering::Relaxed);
-                            stays = Some((block, block));
-                        }
+        let page = crate::os::page_size();
+        let committed = self.region.committed();
+        let mut ranges: [core::ops::Range<usize>; PURGE_BATCH] = [const { 0..0 }; PURGE_BATCH];
+        let mut spans: [(u32, u32); PURGE_BATCH] = [(0, 0); PURGE_BATCH];
+        let mut batch_len = 0usize;
+
+        let chain_warm = |blocks: &[u32], stays: &mut Option<(u32, u32)>| {
+            for &block in blocks {
+                match stays {
+                    Some((top, _)) => {
+                        self.links.link(block).store(*top, Ordering::Relaxed);
+                        *top = block;
+                    }
+                    None => {
+                        self.links.link(block).store(NONE, Ordering::Relaxed);
+                        *stays = Some((block, block));
                     }
                 }
             }
+        };
+
+        let flush_batch = |batch_len: &mut usize,
+                           ranges: &[core::ops::Range<usize>; PURGE_BATCH],
+                           spans: &[(u32, u32); PURGE_BATCH],
+                           held: &mut [u32],
+                           cold: &mut usize,
+                           stays: &mut Option<(u32, u32)>,
+                           trimmed: &mut Trimmed| {
+            let count = *batch_len;
+            if count == 0 {
+                return;
+            }
+            *batch_len = 0;
+            let (batch_ranges, _) = ranges.split_at(count);
+            let (batch_spans, _) = spans.split_at(count);
+            // SAFETY: every block of every run in `batch_ranges` came off the warm stack in
+            // this trim, so it is this thread's alone and holds nothing anyone reads; it is
+            // touched again only through a take off a stack, which `reuse`s a cold block first.
+            // Each range was rounded inward to whole pages inside its run and clamped to
+            // `committed`, so no neighbor's page is touched.
+            let given = unsafe { self.region.purge_batch(batch_ranges) };
+            trimmed.given_back += given;
+            let mut rem = given;
+            for (range, &(s, e)) in batch_ranges.iter().zip(batch_spans.iter()) {
+                let (r_start, r_end) = (idx(s), idx(e));
+                let r_bytes = range.len();
+                if rem > 0 {
+                    rem = rem.saturating_sub(r_bytes);
+                    held.copy_within(r_start..r_end, *cold);
+                    *cold += r_end - r_start;
+                } else if let Some(slice) = held.get(r_start..r_end) {
+                    chain_warm(slice, stays);
+                }
+            }
+        };
+
+        let mut run = 0;
+        for at in 1..=taken {
+            if at < taken
+                && held
+                    .get(at)
+                    .zip(held.get(at - 1))
+                    .is_some_and(|(&cur, &prev)| cur == prev + 1)
+            {
+                continue;
+            }
+            let Some(&first) = held.get(run) else {
+                break;
+            };
+            let len = at - run;
+            let from = idx(first) * self.size;
+            let to = from.saturating_add(len * self.size);
+            let purgeable = crate::align::checked_align_up(from, page).and_then(|start| {
+                let end = crate::align::align_down(to, page).min(committed);
+                (end > start).then_some(start..end)
+            });
+            if let Some(range) = purgeable {
+                if let (Some(r_slot), Some(s_slot)) =
+                    (ranges.get_mut(batch_len), spans.get_mut(batch_len))
+                {
+                    *r_slot = range;
+                    *s_slot = (run.narrow_or_stop::<u32>(), at.narrow_or_stop::<u32>());
+                    batch_len += 1;
+                }
+                if batch_len == PURGE_BATCH {
+                    flush_batch(
+                        &mut batch_len,
+                        &ranges,
+                        &spans,
+                        held,
+                        &mut cold,
+                        &mut stays,
+                        &mut trimmed,
+                    );
+                }
+            } else if let Some(slice) = held.get(run..at) {
+                chain_warm(slice, &mut stays);
+            }
             run = at;
         }
-        let bytes = (cold * self.size) as i64;
-        self.cold.push_all(&held[..cold], &self.links);
-        self.counts.cold.fetch_add(bytes, Ordering::Relaxed);
-        self.counts.warm.fetch_sub(bytes, Ordering::Relaxed);
+        flush_batch(
+            &mut batch_len,
+            &ranges,
+            &spans,
+            held,
+            &mut cold,
+            &mut stays,
+            &mut trimmed,
+        );
+        let bytes = (cold * self.size).narrow_or_stop::<i64>();
+        if let Some(cold_slice) = held.get(..cold) {
+            self.cold.push_all(cold_slice, &self.links);
+        }
+        if bytes != 0 {
+            self.counts.cold.fetch_add(bytes, Ordering::Relaxed);
+            COLD_BYTES.0.fetch_add(bytes, Ordering::Relaxed);
+            self.counts.warm.fetch_sub(bytes, Ordering::Relaxed);
+        }
         if let Some((top, bottom)) = stays {
             self.warm.push_chain(top, bottom, &self.links);
         }
@@ -655,6 +778,15 @@ pub fn snapshot() -> Snapshot {
         }
     }
     snapshot
+}
+
+/// Total bytes of cold (purged) free blocks cached across all size classes: committed and counted
+/// to [`Tag::Chunks`], but their pages were given back to the kernel, so not resident. Folds the
+/// calling thread's gathered counts first.
+pub fn cold_bytes() -> usize {
+    let _ = tag::gathered(fold_thread);
+    let raw = COLD_BYTES.0.load(Ordering::Relaxed);
+    if raw <= 0 { 0 } else { usize::try_from(raw).unwrap_or(usize::MAX) }
 }
 
 /// Gives back whole pages held by warm free blocks across every initialized size class (for
@@ -1032,3 +1164,311 @@ impl Kept {
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests;
+
+#[cfg(all(test, not(blaze_check)))]
+mod vm_perf_tests {
+    use super::*;
+
+    /// Owned handle to a block in a stack-local [`Class`] (no `Box::leak`), mirroring [`Owned`]'s
+    /// take/give/fold path so tests leave zero leaked reservations or stale [`COLD_BYTES`].
+    struct LocalOwned<'a> {
+        at: NonNull<u8>,
+        class: &'a Class,
+    }
+
+    impl<'a> LocalOwned<'a> {
+        fn take(class: &'a Class, fill: Fill) -> Self {
+            let (at, warm) = class.take_raw(fill).expect("a block");
+            if warm {
+                class.fold(Free::Warm, -1, true);
+            }
+            LocalOwned { at, class }
+        }
+
+        fn as_ptr(&self) -> NonNull<u8> {
+            self.at
+        }
+
+        fn len(&self) -> usize {
+            self.class.size()
+        }
+
+        fn fill(&self, byte: u8) {
+            // SAFETY: the block is committed and exclusively owned by `self`.
+            unsafe { self.at.write_bytes(byte, self.len()) };
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: the block is committed and exclusively owned by `self`.
+            unsafe { core::slice::from_raw_parts(self.at.as_ptr(), self.len()) }
+        }
+    }
+
+    impl Drop for LocalOwned<'_> {
+        fn drop(&mut self) {
+            if self.class.give(self.at) {
+                self.class.fold(Free::Warm, 1, true);
+            }
+        }
+    }
+
+    /// Blocks in `256 KiB..=2 MiB` stay warm up to [`KEEP`] (4 MiB) with zero purges across
+    /// repeated drop/re-alloc cycles, and once freed past [`KEEP`], trimming retains half of
+    /// [`KEEP`] (2 MiB) warm instead of emptying the warm stack.
+    #[test]
+    fn warm_reuse_of_256k_to_2m_blocks_has_zero_purges() {
+        assert_eq!(AT_ONCE, 4 << 20);
+        assert_eq!(KEEP, 4 << 20);
+
+        for size in [256 << 10, 512 << 10, 1 << 20, 2 << 20] {
+            let class = Class::new(size, 16 << 20, None, Tag::Chunks).expect("a test class");
+            let keep_blocks = KEEP / size;
+            assert!(keep_blocks >= 2, "class {size} should keep at least 2 warm blocks");
+
+            // Repeated take/fill/drop cycles within KEEP must stay 100% warm with 0 purges.
+            for round in 0..6u8 {
+                let marker = round.wrapping_add(0x41);
+                let blocks: Vec<LocalOwned<'_>> =
+                    (0..keep_blocks).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+                if round > 0 {
+                    let prev = (round - 1).wrapping_add(0x41);
+                    for block in &blocks {
+                        assert_eq!(
+                            block.bytes()[0],
+                            prev,
+                            "warm {size}-byte block kept its resident bytes (no purge)"
+                        );
+                        assert_eq!(block.bytes()[size - 1], prev);
+                    }
+                }
+                for block in &blocks {
+                    block.fill(marker);
+                }
+                assert_eq!(class.carved(), keep_blocks as u32, "reused without carving");
+                drop(blocks);
+
+                let counters = class.counters();
+                assert_eq!(
+                    (counters.warm, counters.cold, counters.given_back, counters.trims),
+                    ((keep_blocks * size) as u64, 0, 0, 0),
+                    "class {size}, round {round}: must stay warm with zero purges: {counters:?}"
+                );
+            }
+
+            // Dropping one more block past KEEP trims excess to cold while keeping KEEP/2 warm.
+            let over: Vec<LocalOwned<'_>> =
+                (0..keep_blocks + 1).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            for block in &over {
+                block.fill(0x99);
+            }
+            drop(over);
+            let trimmed = class.counters();
+            assert_eq!(trimmed.trims, 1, "class {size} trimmed once past KEEP: {trimmed:?}");
+            assert_eq!(
+                trimmed.warm,
+                (KEEP / 2) as u64,
+                "class {size} kept KEEP/2 warm after trim: {trimmed:?}"
+            );
+            assert!(trimmed.cold > 0 && trimmed.given_back > 0, "class {size} purged excess");
+
+            // Re-taking all blocks drains both warm and cold without carving more.
+            let again: Vec<LocalOwned<'_>> =
+                (0..keep_blocks + 1).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
+            assert_eq!(class.carved(), (keep_blocks + 1) as u32);
+            let after = class.counters();
+            assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
+            drop(again);
+        }
+    }
+
+    /// [`Class::trim_to`] batches purgeable contiguous runs through [`Region::purge_batch`] across
+    /// multiple [`PURGE_BATCH`] chunks without touching neighboring live pages, and leaves runs
+    /// covering no whole page on the warm stack.
+    #[test]
+    fn batched_trim_to_flushes_across_batch_boundary_and_preserves_unpurgeable_runs() {
+        let page = crate::os::page_size();
+
+        // Part A: PURGE_BATCH + 64 disjoint 1-page runs -> flushes across two batches (256 + 64).
+        {
+            let disjoint = PURGE_BATCH + 64;
+            let total = disjoint * 2;
+            let class =
+                Class::new(page, (total + 4) * page, None, Tag::Chunks).expect("a page class");
+            let mut live: Vec<(usize, LocalOwned<'_>)> = Vec::with_capacity(total);
+            for i in 0..total {
+                let block = LocalOwned::take(&class, Fill::Any);
+                block.fill(((i % 251) + 1) as u8);
+                live.push((i, block));
+            }
+            // Hold off automatic trim while setting up all 320 disjoint runs (5 MiB > KEEP on
+            // 16 KiB pages), so one explicit `trim_to(0)` call exercises both batches (256 + 64).
+            class.counts.trim_at.store(i64::MAX, Ordering::Relaxed);
+            let (even, odd): (Vec<_>, Vec<_>) = live.into_iter().partition(|(i, _)| i % 2 == 0);
+            drop(even);
+
+            let trimmed = class.trim_to(0);
+            assert!(!trimmed.busy);
+            assert_eq!(
+                trimmed.given_back,
+                disjoint * page,
+                "every disjoint run across both batches was purged"
+            );
+            let counters = class.counters();
+            assert_eq!(
+                (counters.warm, counters.cold),
+                (0, (disjoint * page) as u64),
+                "{counters:?}"
+            );
+            for (i, block) in &odd {
+                let want = ((i % 251) + 1) as u8;
+                assert!(
+                    block.bytes().iter().all(|&b| b == want),
+                    "live neighbor block {i} stayed intact"
+                );
+            }
+
+            let retaken: Vec<LocalOwned<'_>> =
+                (0..disjoint).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
+            assert_eq!(class.carved(), total as u32, "every cold block recycled");
+            assert_eq!(class.counters().cold, 0);
+            for block in &retaken {
+                assert!(block.bytes().iter().all(|&b| b == 0), "zeroed on retake");
+            }
+            for (i, block) in &odd {
+                let want = ((i % 251) + 1) as u8;
+                assert!(block.bytes().iter().all(|&b| b == want));
+            }
+            drop(retaken);
+            drop(odd);
+        }
+
+        // Part B: mixed purgeable and unpurgeable runs in a single trim_to call.
+        {
+            let size = 64;
+            let per_page = page / size;
+            let total = 6 * per_page;
+            let class = Class::new(size, (total + per_page) * size, None, Tag::Chunks)
+                .expect("a 64B class");
+            let blocks: Vec<LocalOwned<'_>> = (0..total)
+                .map(|i| {
+                    let block = LocalOwned::take(&class, Fill::Any);
+                    block.fill(((i % 251) + 1) as u8);
+                    block
+                })
+                .collect();
+
+            let mut kept_live: Vec<(usize, LocalOwned<'_>)> = Vec::new();
+            let mut freed_count = 0usize;
+            for (i, block) in blocks.into_iter().enumerate() {
+                let pg = i / per_page;
+                let off = i % per_page;
+                let free = match pg {
+                    0 | 2 | 4 => true,      // 3 whole pages -> purgeable runs
+                    1 => off % 2 == 1,      // alternating blocks -> no whole page -> stays warm
+                    3 => off == 0,          // single block -> no whole page -> stays warm
+                    _ => false,             // page 5 stays live
+                };
+                if free {
+                    freed_count += 1;
+                    drop(block);
+                } else {
+                    kept_live.push((i, block));
+                }
+            }
+
+            let trimmed = class.trim_to(0);
+            assert!(!trimmed.busy);
+            assert_eq!(trimmed.given_back, 3 * page, "exactly the 3 whole pages were purged");
+            let stay_blocks = per_page / 2 + 1;
+            let counters = class.counters();
+            assert_eq!(
+                (counters.cold, counters.warm),
+                ((3 * page) as u64, (stay_blocks * size) as u64),
+                "{counters:?}"
+            );
+            for (i, block) in &kept_live {
+                let want = ((i % 251) + 1) as u8;
+                assert!(block.bytes().iter().all(|&b| b == want), "kept block {i} untouched");
+            }
+
+            let retaken: Vec<LocalOwned<'_>> =
+                (0..freed_count).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            assert_eq!(class.carved(), total as u32, "no block lost or duplicated");
+            let after = class.counters();
+            assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
+            let mut addrs: Vec<usize> = retaken
+                .iter()
+                .map(|b| b.as_ptr().as_ptr() as usize)
+                .chain(kept_live.iter().map(|(_, b)| b.as_ptr().as_ptr() as usize))
+                .collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            assert_eq!(addrs.len(), total, "every block address distinct");
+            drop(retaken);
+            drop(kept_live);
+        }
+    }
+
+    /// [`cold_bytes`] and [`tag::Snapshot::purged`] account for both `>= AT_ONCE` cold blocks and
+    /// trimmed smaller-class cold blocks, and clean up when blocks are retaken or a class drops.
+    #[test]
+    fn cold_bytes_and_snapshot_purged_account_for_cold_blocks() {
+        // Large (>= AT_ONCE) blocks purge immediately on drop into cold_bytes and Snapshot::purged.
+        {
+            let class = Class::new(AT_ONCE, 4 * AT_ONCE, None, Tag::Chunks).expect("4 MiB class");
+            let a = LocalOwned::take(&class, Fill::Any);
+            let b = LocalOwned::take(&class, Fill::Any);
+            a.fill(0xAA);
+            b.fill(0xBB);
+            drop(a);
+            drop(b);
+
+            assert_eq!(class.counters().cold, (2 * AT_ONCE) as u64);
+            assert!(
+                cold_bytes() >= 2 * AT_ONCE,
+                "cold_bytes {} must include 2 * AT_ONCE ({})",
+                cold_bytes(),
+                2 * AT_ONCE
+            );
+            let snap = crate::tag::snapshot();
+            assert!(
+                snap.purged >= (2 * AT_ONCE) as u64,
+                "Snapshot::purged {} must include cold block bytes ({})",
+                snap.purged,
+                2 * AT_ONCE
+            );
+            assert_eq!(snap.resident_committed(), snap.committed.saturating_sub(snap.purged));
+
+            let again = LocalOwned::take(&class, Fill::Zeroed);
+            assert_eq!(class.counters().cold, AT_ONCE as u64);
+            assert!(cold_bytes() >= AT_ONCE);
+            drop(again);
+            assert_eq!(class.counters().cold, (2 * AT_ONCE) as u64);
+            // Dropping `class` subtracts its remaining cold bytes from `COLD_BYTES`.
+        }
+
+        // Trimmed smaller-class blocks also contribute to cold_bytes and Snapshot::purged.
+        {
+            let size = 256 << 10;
+            let class = Class::new(size, 4 << 20, None, Tag::Chunks).expect("256 KiB class");
+            let blocks: Vec<LocalOwned<'_>> =
+                (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            for block in &blocks {
+                block.fill(0xCC);
+            }
+            drop(blocks);
+            assert_eq!(class.counters().cold, 0, "warm before trim");
+
+            let trimmed = class.trim_to(0);
+            assert_eq!(trimmed.given_back, 4 * size);
+            assert_eq!(class.counters().cold, (4 * size) as u64);
+            assert!(cold_bytes() >= 4 * size);
+            assert!(crate::tag::snapshot().purged >= (4 * size) as u64);
+
+            let retaken: Vec<LocalOwned<'_>> =
+                (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
+            assert_eq!(class.counters().cold, 0);
+            drop(retaken);
+        }
+    }
+}

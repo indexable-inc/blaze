@@ -19,7 +19,7 @@
 //! Before (tempo c0255wave87 and c0340wave89: 13 bodies, `get_transport`, `advance_one`, ..):
 //! the check loop tried to file the required fn's body and refused as `RequiredTraitFn`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 //! NOT YET RUN (written 2026-11-21 by a write-only lane).
 
 #![feature(allocator_api)]
@@ -197,7 +197,7 @@ fn check_bodies(bodies: &[&str]) -> Vec<(bool, String)> {
 fn check_program(text: &str, bodies: &[&str]) -> Vec<(bool, String)> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/rtf/src/main.rs";
     let files = [(root.to_owned(), text.to_owned())];
     let program = UserCrate {

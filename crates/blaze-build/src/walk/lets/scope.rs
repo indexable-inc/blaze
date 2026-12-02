@@ -96,7 +96,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(in crate::walk) fn let_anchor(&self, l: ExprId) -> Result<LetAnchor, BuildError> {
         let mut c = l.0;
         loop {
-            let (up, _) = *self.expr_parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?;
+            let (up, _) = self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?;
             if up == NO_EXPR {
                 return Err(malformed("a `let` condition outside an `if`"));
             }

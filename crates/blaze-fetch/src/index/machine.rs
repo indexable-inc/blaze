@@ -587,7 +587,7 @@ impl<'a> Index<'a> {
             let file = self.asked[at];
             match self.files[file as usize].phase {
                 Phase::Asked { deadline, .. } if deadline <= now => {
-                    self.asked.swap_remove(at);
+                    self.asked.remove_swap(at);
                     self.fail(file, IndexWhy::Net { failure: NetFailure::Timeout });
                 }
                 _ => at += 1,

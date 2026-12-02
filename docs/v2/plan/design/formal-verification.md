@@ -109,7 +109,7 @@ Andrew decided on 2026-11-10 that Lean is the prover and the Verus tier goes now
 proves every clause it proved: two provers are two trust bases and two lowerings of one spec.
 
 - **Deleted:** hir-ty-verus (the VIR lowering and the Z3 driver), `vendor/verus`,
-  `tools/v2/verus_strip.py`, the pinned Z3 and `BLAZE_Z3`. `.clippy.toml` bans the removed
+  tools/v2/verus_strip.py, the pinned Z3 and `BLAZE_Z3`. `.clippy.toml` bans the removed
   names with their replacements. [verus.md](verus.md) is the record.
 - **One home for specs.** The clauses are in the Rust source; the front end lowers them to
   clause groups; the translator states them in Lean and owns `proved(..)`, `Clause` and

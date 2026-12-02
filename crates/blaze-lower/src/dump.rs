@@ -864,7 +864,7 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
         },
         ROW_GENERIC_PARAM => match GenericParam::decode(n) {
             Ok(GenericParam::Lifetime { name, bounds }) => node(p, work, "lifetime", &[W::Name(name), W::Rows(bounds)]),
-            Ok(GenericParam::Type { name, bounds, default }) => match default {
+            Ok(GenericParam::Type { name, bounds, default, .. }) => match default {
                 Some(d) => node(p, work, "type", &[W::Name(name), W::Rows(bounds), W::S("="), W::Ty(d)]),
                 None => node(p, work, "type", &[W::Name(name), W::Rows(bounds)]),
             },

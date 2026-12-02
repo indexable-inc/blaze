@@ -1,26 +1,60 @@
 //! The producers' table, made once at the entry (decision D105; docs/v2/plan/design/producer-id.md).
 //!
-//! - `Row::CodeBuilder` is keyed by [`CODE_BUILDER_SOURCE`], computed at compile time by
-//!   `build.rs` via `blaze-producers` over the transitive dependency closure of every crate that
-//!   declares `producer = [.., "code-builder"]` (`blaze-ladder`, `blaze-drive`, and all compiler
-//!   crates they depend on — `blaze-build`, `blaze-emit`, `blaze-lir`, `blaze-typeck`,
-//!   `blaze-lower`, `blaze-scope`, `blaze-surface`, `blaze-solve`, `blaze-own`, `pins/`, lock rows,
-//!   plus target & `debug_assertions`), EXCLUDING `blaze-export` and `blaze-cli` CLI/export glue.
-//!   Rebuilding `blaze-cli` after editing `blaze-export` or CLI glue changes the binary's `LC_UUID`
-//!   without invalidating cached `CodeRecord`s in `~/.blaze/v2` (Rule 21, Rule 52).
-//! - Every other row (`Expander`, `Lowering`, `BodyChecker`, `Names`, `Whole`) stays keyed by the
-//!   running binary's linker id (`Host::build_id`) until its producing function moves out of
-//!   `blaze-cli`.
+//! - All 5 compiler-stage rows (`Expander`, `Lowering`, `Names`, `BodyChecker`, `CodeBuilder`)
+//!   are keyed by their compile-time `blaze-producers` transitive crate-closure digests
+//!   ([`EXPANDER_SOURCE`], [`LOWERING_SOURCE`], [`NAMES_SOURCE`], [`BODY_CHECKER_SOURCE`],
+//!   [`CODE_BUILDER_SOURCE`]) computed by `build.rs` plus target & `debug_assertions` cfg,
+//!   EXCLUDING `blaze-cli` CLI/TUI glue (and `blaze-export` for `CodeBuilder`). Rebuilding
+//!   `blaze-cli` after editing CLI/TUI/linker glue changes the binary's `LC_UUID` without
+//!   invalidating cached front-end or codegen records in `~/.blaze/v2` (Rule 21, Rule 52).
+//! - `Row::Whole` stays keyed by the running binary's linker id (`Host::build_id`).
+//! - [`table_from_code_ids`] is the Stage-3 per-fn `code_id_of` seam over [`Producers::of_code`],
+//!   ready to flip once Stage-2 carries `BlazeCodeId` without breaking Stage-1 bootstrap.
 
 use blaze_ids::producer::{Producers, Row};
 
-include!(concat!(env!("OUT_DIR"), "/code_builder_producer.rs"));
+include!(concat!(env!("OUT_DIR"), "/stage_producers.rs"));
 include!(concat!(env!("OUT_DIR"), "/pack_file_items_producer.rs"));
 
-/// The table: `Row::CodeBuilder` from its compile-time compiler-crate closure digest, and every
-/// other row from the running binary's linker id.
+/// The table: all 11 source-keyed stage rows (`Expander`, `Lowering`, `Names`, `BodyChecker`,
+/// `CodeBuilder`, `FileItems`, `Heads`, `Units`, `Scripts`, `Lint`, `Native`) from their
+/// compile-time source-closure digests, and `Row::Whole` from the running binary's linker id.
 pub fn table(build_id: &[u8]) -> Producers {
-    Producers::of_build_with_sources(build_id, &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)])
+    Producers::of_build_with_sources(
+        build_id,
+        &[
+            (Row::Expander, EXPANDER_SOURCE),
+            (Row::Lowering, LOWERING_SOURCE),
+            (Row::Names, NAMES_SOURCE),
+            (Row::BodyChecker, BODY_CHECKER_SOURCE),
+            (Row::CodeBuilder, CODE_BUILDER_SOURCE),
+            (Row::FileItems, FILE_ITEMS_SOURCE),
+            (Row::Heads, HEADS_SOURCE),
+            (Row::Units, UNITS_SOURCE),
+            (Row::Scripts, SCRIPTS_SOURCE),
+            (Row::Lint, LINT_SOURCE),
+            (Row::Native, NATIVE_SOURCE),
+        ],
+    )
+}
+
+/// Short 4-byte content tag folded from all 5 compiler-stage source digests so dev banners
+/// distinguish exact compiler source revisions without spawning git in sandboxed `build.rs`.
+pub(crate) const fn compiler_source_tag() -> [u8; 4] {
+    [
+        EXPANDER_SOURCE[0] ^ LOWERING_SOURCE[0] ^ NAMES_SOURCE[0] ^ BODY_CHECKER_SOURCE[0] ^ CODE_BUILDER_SOURCE[0],
+        EXPANDER_SOURCE[1] ^ LOWERING_SOURCE[1] ^ NAMES_SOURCE[1] ^ BODY_CHECKER_SOURCE[1] ^ CODE_BUILDER_SOURCE[1],
+        EXPANDER_SOURCE[2] ^ LOWERING_SOURCE[2] ^ NAMES_SOURCE[2] ^ BODY_CHECKER_SOURCE[2] ^ CODE_BUILDER_SOURCE[2],
+        EXPANDER_SOURCE[3] ^ LOWERING_SOURCE[3] ^ NAMES_SOURCE[3] ^ BODY_CHECKER_SOURCE[3] ^ CODE_BUILDER_SOURCE[3],
+    ]
+}
+
+/// Stage-3 per-function `code_id_of` producer table seam: constructs [`Producers`] from
+/// compile-time behaviour digests (`core::reflect::code_id_of`) under `"blaze producer of code 1"`,
+/// keeping `Row::Whole` on `build_id` unless overridden.
+#[allow(dead_code, reason = "Stage-3 per-fn code_id_of seam; wired once Stage-2 carries BlazeCodeId")]
+pub fn table_from_code_ids(build_id: &[u8], code_ids: &[(Row, [u8; 32])]) -> Producers {
+    Producers::of_code(build_id, code_ids)
 }
 
 #[cfg(test)]
@@ -28,11 +62,18 @@ mod tests {
     use std::path::Path;
 
     use blaze_ids::Hasher;
-    use blaze_ids::producer::{CodeBuilder, Names, Row, Whole};
+    use blaze_ids::producer::{
+        BodyChecker, CodeBuilder, Expander, FileItems, Heads, Lint, Lowering, Names, Native, Row,
+        Scripts, Units, Whole,
+    };
     use blaze_producers::{Digest, Entry, Step, Walk};
 
     use super::*;
 
+    const EXPANDER_DOMAIN: &str = "blaze-cli expander cfg 1";
+    const LOWERING_DOMAIN: &str = "blaze-cli lowering cfg 1";
+    const BODY_CHECKER_DOMAIN: &str = "blaze-cli body-checker cfg 1";
+    const NAMES_DOMAIN: &str = "blaze-cli names cfg 1";
     const CODE_BUILDER_DOMAIN: &str = "blaze-cli code-builder cfg 1";
     const PACK_FILE_ITEMS_DOMAIN: &str = "blaze-cli pack-file-items cfg 1";
     const PACK_FILE_ITEMS_ROOTS: [&str; 2] = ["blaze-file-items", "blaze-drive"];
@@ -91,19 +132,21 @@ mod tests {
         }
     }
 
-    fn walk_workspace_code_builder(
+    fn walk_workspace_row(
         workspace_root: &Path,
+        row: Row,
+        domain: &'static str,
         override_file: Option<(&str, &[u8])>,
     ) -> [u8; 32] {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut walk = Walk::for_row(Row::CodeBuilder, alloc).expect("for_row CodeBuilder");
+        let mut walk = Walk::for_row(row, alloc).expect("for_row");
         drive_walk_with_override(workspace_root, &mut walk, override_file);
-        let single = walk.finish_row(Row::CodeBuilder).expect("finish_row");
+        let single = walk.finish_row(row).expect("finish_row");
         let row_digest = match single.digest {
             Digest::Source(bytes) => bytes,
-            Digest::Refused(why) => panic!("CodeBuilder row refused: {why}"),
+            Digest::Refused(why) => panic!("{} row refused: {why}", row.name()),
         };
-        let mut hasher = Hasher::new(CODE_BUILDER_DOMAIN);
+        let mut hasher = Hasher::new(domain);
         hasher
             .part(&row_digest)
             .part(std::env::consts::ARCH.as_bytes())
@@ -111,6 +154,13 @@ mod tests {
             .part(CODE_BUILDER_TARGET_ENV.as_bytes())
             .part(&[u8::from(cfg!(debug_assertions))]);
         hasher.finish().0
+    }
+
+    fn walk_workspace_code_builder(
+        workspace_root: &Path,
+        override_file: Option<(&str, &[u8])>,
+    ) -> [u8; 32] {
+        walk_workspace_row(workspace_root, Row::CodeBuilder, CODE_BUILDER_DOMAIN, override_file)
     }
 
     fn walk_workspace_pack_file_items(
@@ -143,28 +193,65 @@ mod tests {
     }
 
     #[test]
-    fn code_builder_producer_is_nonzero_deterministic_and_decoupled_from_build_id() {
-        assert_ne!(CODE_BUILDER_SOURCE, [0u8; 32], "CODE_BUILDER_SOURCE must be non-zero");
-        let t1 = table(b"mach-o-uuid-build-1");
-        let t2 = table(b"mach-o-uuid-build-2");
-        assert_eq!(
-            t1.get::<CodeBuilder>(),
-            t2.get::<CodeBuilder>(),
-            "CodeBuilder must stay identical across binary LC_UUID rebuilds"
-        );
-        assert_eq!(table(b"mach-o-uuid-build-1"), t1, "table must be deterministic");
+    fn all_eleven_stage_producers_are_nonzero_deterministic_and_decoupled_from_build_id() {
+        for (name, digest) in [
+            ("EXPANDER_SOURCE", EXPANDER_SOURCE),
+            ("LOWERING_SOURCE", LOWERING_SOURCE),
+            ("NAMES_SOURCE", NAMES_SOURCE),
+            ("BODY_CHECKER_SOURCE", BODY_CHECKER_SOURCE),
+            ("CODE_BUILDER_SOURCE", CODE_BUILDER_SOURCE),
+            ("FILE_ITEMS_SOURCE", FILE_ITEMS_SOURCE),
+            ("HEADS_SOURCE", HEADS_SOURCE),
+            ("UNITS_SOURCE", UNITS_SOURCE),
+            ("SCRIPTS_SOURCE", SCRIPTS_SOURCE),
+            ("LINT_SOURCE", LINT_SOURCE),
+            ("NATIVE_SOURCE", NATIVE_SOURCE),
+        ] {
+            assert_ne!(digest, [0u8; 32], "{name} must be non-zero");
+        }
+        let t1 = table(b"build-a");
+        let t2 = table(b"build-b");
+        assert_eq!(t1.get::<Expander>(), t2.get::<Expander>(), "Expander stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Lowering>(), t2.get::<Lowering>(), "Lowering stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Names>(), t2.get::<Names>(), "Names stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<BodyChecker>(), t2.get::<BodyChecker>(), "BodyChecker stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<CodeBuilder>(), t2.get::<CodeBuilder>(), "CodeBuilder stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<FileItems>(), t2.get::<FileItems>(), "FileItems stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Heads>(), t2.get::<Heads>(), "Heads stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Units>(), t2.get::<Units>(), "Units stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Scripts>(), t2.get::<Scripts>(), "Scripts stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Lint>(), t2.get::<Lint>(), "Lint stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Native>(), t2.get::<Native>(), "Native stays identical across LC_UUID rebuilds");
+        assert_eq!(table(b"build-a"), t1, "table must be deterministic");
         assert_ne!(t1.get::<Whole>(), t2.get::<Whole>(), "Whole still tracks binary build id");
-        assert_ne!(t1.get::<Names>(), t2.get::<Names>(), "Names still tracks binary build id");
+
+        let c1 = table_from_code_ids(b"build-a", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
+        let c2 = table_from_code_ids(b"build-b", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
+        assert_eq!(c1.get::<CodeBuilder>(), c2.get::<CodeBuilder>());
+        assert_ne!(c1.get::<CodeBuilder>(), t1.get::<CodeBuilder>(), "of_code is domain-separated from of_build_with_sources");
+        assert_ne!(c1.get::<Whole>(), c2.get::<Whole>());
     }
 
     #[test]
     fn code_builder_changes_on_codegen_edit_and_ignores_export_and_cli_edits() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let live = walk_workspace_code_builder(&workspace_root, None);
-        assert_eq!(
-            live, CODE_BUILDER_SOURCE,
-            "build.rs CODE_BUILDER_SOURCE must match deterministic workspace walk"
-        );
+        for (row, domain, expected) in [
+            (Row::Expander, EXPANDER_DOMAIN, EXPANDER_SOURCE),
+            (Row::Lowering, LOWERING_DOMAIN, LOWERING_SOURCE),
+            (Row::BodyChecker, BODY_CHECKER_DOMAIN, BODY_CHECKER_SOURCE),
+            (Row::Names, NAMES_DOMAIN, NAMES_SOURCE),
+            (Row::CodeBuilder, CODE_BUILDER_DOMAIN, CODE_BUILDER_SOURCE),
+        ] {
+            let live = walk_workspace_row(&workspace_root, row, domain, None);
+            assert_eq!(live, expected, "build.rs {} must match deterministic workspace walk", row.name());
+            let with_cli_edit = walk_workspace_row(
+                &workspace_root,
+                row,
+                domain,
+                Some(("crates/blaze-cli/src/engine_export.rs", b"// simulated cli edit\n")),
+            );
+            assert_eq!(with_cli_edit, expected, "editing blaze-cli glue must keep {} stable", row.name());
+        }
 
         // Editing a codegen crate (`blaze-emit`) MUST change `ProducerId<CodeBuilder>`.
         let with_emit_edit = walk_workspace_code_builder(
@@ -186,15 +273,27 @@ mod tests {
             "editing blaze-export must keep ProducerId<CodeBuilder> stable"
         );
 
-        // Editing CLI glue (`blaze-cli`) MUST NOT change `ProducerId<CodeBuilder>`.
-        let with_cli_edit = walk_workspace_code_builder(
-            &workspace_root,
-            Some(("crates/blaze-cli/src/engine_export.rs", b"// simulated cli edit\n")),
-        );
-        assert_eq!(
-            with_cli_edit, CODE_BUILDER_SOURCE,
-            "editing blaze-cli glue must keep ProducerId<CodeBuilder> stable"
-        );
+        // Editing backend crates (`blaze-emit`, `blaze-lir`, `blaze-export`, `blaze-tier`,
+        // `blaze-code`, `blaze-native`) MUST NOT invalidate `ProducerId<BodyChecker>` (Rule 52).
+        for rel in [
+            "crates/blaze-emit/src/sota/mod.rs",
+            "crates/blaze-lir/src/lib.rs",
+            "crates/blaze-export/src/lib.rs",
+            "crates/blaze-tier/src/lib.rs",
+            "crates/blaze-code/src/lib.rs",
+            "crates/blaze-native/src/lib.rs",
+        ] {
+            let edited = walk_workspace_row(
+                &workspace_root,
+                Row::BodyChecker,
+                BODY_CHECKER_DOMAIN,
+                Some((rel, b"// simulated backend edit\n")),
+            );
+            assert_eq!(
+                edited, BODY_CHECKER_SOURCE,
+                "editing backend crate {rel} must NOT invalidate ProducerId<BodyChecker>"
+            );
+        }
     }
 
     /// Rule 21 / Rule 52 / Rule 54 proof for `PACK_FILE_ITEMS_SOURCE`:

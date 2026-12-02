@@ -121,16 +121,16 @@ impl<'a> SpawnAnswer<'a> {
         mut seen: AVec<'a, Seen<'a>>,
     ) -> Result<SpawnAnswer<'a>, AnswerError<'a>> {
         if let Some(at) = written.iter().position(|file| !guest_path_ok(&file.path)) {
-            return Err(AnswerError::Path { path: written.remove(at).path });
+            return Err(AnswerError::Path { path: written.remove_shift(at).path });
         }
         written.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         if let Some(twice) = written.windows(2).position(|pair| pair[0].path == pair[1].path) {
-            return Err(AnswerError::WrittenTwice { path: written.remove(twice + 1).path });
+            return Err(AnswerError::WrittenTwice { path: written.remove_shift(twice + 1).path });
         }
         seen.sort_unstable_by(|a, b| a.order(b));
         if let Some(twice) = seen.windows(2).position(|pair| pair[0].order(&pair[1]) == Ordering::Equal && pair[0] != pair[1])
         {
-            let path = match seen.remove(twice + 1) {
+            let path = match seen.remove_shift(twice + 1) {
                 Seen::Read { path, .. } | Seen::Miss { path } | Seen::List { path, .. } => path,
             };
             return Err(AnswerError::SeenTwice { path });

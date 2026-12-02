@@ -8,10 +8,11 @@ arena collections (no stored allocator)	crates/blaze-own	blaze_own::FrameVec
 arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::FrameMap
 base64	crates/blaze-base64	blaze_base64::Engine
 blake3	crates/blaze-blake3	blaze_blake3::hash
+blaze home and checkout paths	crates/blaze-paths	blaze_paths
 bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
 cbor	crates/blaze-cbor	blaze_cbor
-cli parsing (binaries)	crates/blaze-std	bstd::cli
-cli parsing (blaze itself)	crates/blaze-cli-spec	blaze_cli_spec::app
+cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
+codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
 deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
 diff and patch	crates/blaze-std	bstd::diff
 fnv-1a	crates/blaze-hash	blaze_hash::fnv
@@ -28,6 +29,7 @@ memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
 phf	crates/blaze-phf	blaze_phf::Phf
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix
+ragged rows (CSR)	crates/blaze-own	blaze_own::Lists
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256
@@ -37,4 +39,5 @@ text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
 toml	crates/blaze-toml	blaze_toml::Document
 unicode tables	crates/blaze-unicode	blaze_unicode
 url	crates/blaze-url	blaze_url::Url
+workspace query (sigs, fields, callers, deps, tests)	crates/blaze-ws-query	blaze_ws_query
 zstd	crates/blaze-zstd	blaze_zstd

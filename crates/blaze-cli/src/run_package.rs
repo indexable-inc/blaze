@@ -181,6 +181,8 @@ pub enum PickError {
     NotAMember { dir: Owned, packages: Owneds },
     /// `blaze run` with more than one `-p`: it runs one program.
     SeveralPackages { asked: Owneds },
+    /// `-p <selector>` query expression matched zero workspace packages.
+    EmptySelector { selector: Owned },
     /// `blaze test --bin <asked>`: no selected package has a binary `asked`; the binaries of
     /// the selected packages, each `package/bin`.
     TestBin { asked: Owned, bins: Owneds },
@@ -269,6 +271,9 @@ impl core::fmt::Display for PickError {
                 listed(f, asked)?;
                 write!(f, " ({rule})")
             }
+            PickError::EmptySelector { selector } => {
+                write!(f, "`-p {selector}` matched zero workspace packages ({rule})")
+            }
             PickError::TestBin { asked, bins } if bins.is_empty() => {
                 write!(f, "`blaze test --bin {asked}`: no selected package has a binary ({rule})")
             }
@@ -309,11 +314,43 @@ fn at_dir<'u, 'a>(members: &'u [Member<'a>], dir: &str) -> Result<Option<&'u Mem
 fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, frame: &Frame) -> Result<(&'u Member<'a>, &'u Target<'a>), PickError> {
     let members = units.members.as_slice();
     if select.test_packages.len() > 1 {
-        return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
+        let Some(asked) = select.bin else {
+            return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
+        };
+        let mut selected: Vec<&Member<'_>, &Frame> = Vec::with_capacity_in(select.test_packages.len(), frame);
+        for &pkg in select.test_packages {
+            let member = named(members, pkg)?;
+            if !selected.iter().any(|seen| core::ptr::eq(*seen, member)) {
+                selected.push(member);
+            }
+        }
+        let mut matches = selected.iter().copied().filter_map(|member| {
+            member.bins.iter().find(|bin| bin.name.as_str() == asked).map(|bin| (member, bin))
+        });
+        return match (matches.next(), matches.next()) {
+            (Some(found), None) => Ok(found),
+            (Some(_), Some(_)) => {
+                let packages = selected
+                    .iter()
+                    .filter(|member| member.bins.iter().any(|bin| bin.name.as_str() == asked))
+                    .map(|member| owned(member.name.as_str()))
+                    .collect();
+                Err(PickError::BinInSeveral { asked: owned(asked), packages })
+            }
+            (None, _) => {
+                let bins = selected
+                    .iter()
+                    .flat_map(|member| member.bins.iter().map(move |bin| (member, bin)))
+                    .map(|(member, bin)| owned(&std::format!("{}/{}", member.name.as_str(), bin.name.as_str())))
+                    .collect();
+                Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins })
+            }
+        };
     }
     let with_bins = || -> Owneds { members.iter().filter(|member| !member.bins.is_empty()).map(|member| owned(member.name.as_str())).collect() };
     let here = at_dir(members, select.member)?;
-    let member = match (select.package, select.bin, here) {
+    let asked_package = select.package.or_else(|| (select.test_packages.len() == 1).then(|| select.test_packages[0]));
+    let member = match (asked_package, select.bin, here) {
         (Some(asked), _, _) => named(members, asked)?,
         // In a member's folder that member is the package, its binaries the ones `--bin` names.
         (None, _, Some(member)) => member,
@@ -506,7 +543,7 @@ pub(crate) fn locate<'f>(cx: &Cx, fs: &Fs, checkout: &Checkout, frame: &'f Frame
         }
     }
     let laid = with_layout(&cx, &here, package, frame, |units, root_text| {
-        let root_manifest = units.manifests.get(units.root.0 as usize).ok_or(CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
+        let root_manifest = units.manifests.get(units.root.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
         let root = match root_manifest.as_str().strip_suffix(MANIFEST) {
             Some("") => "",
             Some(dir) => match dir.strip_suffix('/') {
@@ -829,7 +866,7 @@ pub(crate) fn pick<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame
     let cx = cx.span("blaze run: which program");
     with_layout(&cx, root, "", frame, |units, root_text| {
         let (member, bin) = choose(units, root_text, select, frame).map_err(CliError::RunPackage)?;
-        let manifest = units.manifests.get(member.manifest.0 as usize).ok_or(CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
+        let manifest = units.manifests.get(member.manifest.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
         let edition = match member.edition.blaze {
             Some(blaze) => blaze.manifest(),
             None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
@@ -1004,9 +1041,9 @@ fn with_layout<'f, T>(
         let needs = match layout.pass().map_err(|e| refused(&e))? {
             Pass::Need(needs) => needs,
             Pass::Done(units) => {
-                let root_path = units.manifests.get(units.root.0 as usize).ok_or(CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
+                let root_path = units.manifests.get(units.root.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
                 let (_, text) = read.iter().find(|(path, _)| *path == root_path.as_str())
-                    .ok_or(CliError::Text { what: "the root manifest is absent from the layout's reads (run_package.rs)" })?;
+                    .ok_or_else(|| CliError::Text { what: "the root manifest is absent from the layout's reads (run_package.rs)" })?;
                 return select(&units, text);
             }
         };
@@ -1402,6 +1439,21 @@ mod tests {
             }
             let two = Select { package: Some("b"), ..asked(&["a", "b"]) };
             refused_as(pick(cx, &root, two, cx.frame()), |e| matches!(e, CliError::RunPackage(PickError::SeveralPackages { .. })), "one program picked from two packages");
+            // Multi-package `-p` with `--bin` resolves the unique matching binary across the selected set.
+            let multi_bin = Select { bin: Some("a"), ..asked(&["a", "b"]) };
+            let picked_bin = pick(cx, &root, multi_bin, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!((picked_bin.package, picked_bin.bin), ("a", "a"));
+            let missing_bin = Select { bin: Some("nope"), ..asked(&["a", "b"]) };
+            refused_as(
+                pick(cx, &root, missing_bin, cx.frame()),
+                |e| matches!(e, CliError::RunPackage(PickError::NoSuchBin { .. })),
+                "missing bin across multi-package selection",
+            );
+            assert!(
+                PickError::EmptySelector { selector: owned("nonexistent-*") }
+                    .to_string()
+                    .contains("`-p nonexistent-*` matched zero workspace packages"),
+            );
             // A member folder no member is at is refused with the members.
             refused_as(
                 test_packages(cx, &root, Select { member: "c", ..Select::NONE }, cx.frame()),

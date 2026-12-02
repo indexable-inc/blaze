@@ -181,6 +181,9 @@ impl Run {
     ///
     /// When it is inside none: a hosted world's `Io` used on another thread than its run's,
     /// or after the run ended.
+    #[blaze::nopanic(trusted = "hosted Cx is only valid inside its bstd_hosted_start run")]
+    #[blaze::noalloc(trusted = "reads the thread-local current run pointer without allocating")]
+    #[blaze::nonblocking(trusted = "reads the thread-local current run pointer without blocking")]
     pub(crate) fn current<'a>() -> &'a Run {
         let run = CURRENT.get();
         if run.is_null() {

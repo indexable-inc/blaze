@@ -24,9 +24,10 @@ use core::alloc::Allocator;
 
 use blaze_lir::{
     Block, Op, Ty, View,
+    cfg::CfgAnalysis,
     func::{ParamKind, SigId},
 };
-use blaze_own::Vec;
+use blaze_own::{Vec, soa};
 use blaze_tier::{CallClobbers, Reg as TierReg, RegSet};
 
 use crate::enc::{FP, Reg, X0, X1, X2, X8, X9, X10, X11, X12, X13, X14, X15};
@@ -104,6 +105,179 @@ fn reg_u8(r: Reg) -> u8 {
 #[inline]
 fn sext32_u64(w: u32) -> u64 {
     i64::from(w.cast_signed()).cast_unsigned()
+}
+
+#[inline]
+fn has_flag(flags: &[u8], i: usize, bit: u8) -> bool {
+    (flags.get(i).copied().unwrap_or(0) & bit) != 0
+}
+
+#[inline]
+fn set_flag(flags: &mut [u8], i: usize, bit: u8, val: bool) {
+    if let Some(slot) = flags.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+}
+
+/// Zero-cost read-only boolean column lookup (`&[bool]` or a bit inside a packed `&[u16]` flag column).
+pub(crate) trait BoolCol: Copy {
+    fn at(self, i: usize) -> bool;
+}
+
+impl BoolCol for &[bool] {
+    #[inline(always)]
+    fn at(self, i: usize) -> bool {
+        self.get(i).copied().unwrap_or(false)
+    }
+}
+
+impl<const N: usize> BoolCol for &[bool; N] {
+    #[inline(always)]
+    fn at(self, i: usize) -> bool {
+        self.get(i).copied().unwrap_or(false)
+    }
+}
+
+impl<A: Allocator> BoolCol for &Vec<bool, A> {
+    #[inline(always)]
+    fn at(self, i: usize) -> bool {
+        self.get(i).copied().unwrap_or(false)
+    }
+}
+
+/// Packed `u16` flag-bit view implementing [`BoolCol`] with zero heap allocation.
+#[derive(Clone, Copy)]
+pub(crate) struct U16FlagBit<'a> {
+    pub flags: &'a [u16],
+    pub bit: u16,
+}
+
+impl BoolCol for U16FlagBit<'_> {
+    #[inline(always)]
+    fn at(self, i: usize) -> bool {
+        (self.flags.get(i).copied().unwrap_or(0) & self.bit) != 0
+    }
+}
+
+/// Zero-overhead lookup of whether an instruction crosses a clobbering call, supporting both
+/// packed `u8` flag columns (`FlagBitLookup`) and legacy `&[bool]` / `&Vec<bool, A>` test inputs.
+trait CrossesCallLookup {
+    fn crosses_call(&self, inst: usize) -> bool;
+}
+
+impl CrossesCallLookup for &[bool] {
+    #[inline]
+    fn crosses_call(&self, inst: usize) -> bool {
+        self.get(inst).copied().unwrap_or(false)
+    }
+}
+
+impl<A: Allocator> CrossesCallLookup for &Vec<bool, A> {
+    #[inline]
+    fn crosses_call(&self, inst: usize) -> bool {
+        self.get(inst).copied().unwrap_or(false)
+    }
+}
+
+struct FlagBitLookup<'a> {
+    flags: &'a [u8],
+    bit: u8,
+}
+
+impl CrossesCallLookup for FlagBitLookup<'_> {
+    #[inline]
+    fn crosses_call(&self, inst: usize) -> bool {
+        has_flag(self.flags, inst, self.bit)
+    }
+}
+
+const EXACT_HAS_ANY_USE: u8 = 1 << 0;
+const EXACT_HAS_HOT_USE: u8 = 1 << 1;
+const EXACT_IS_CLOBBERING_CALL: u8 = 1 << 2;
+const EXACT_VAL_CROSSES_CALL: u8 = 1 << 3;
+const EXACT_IS_BACK_PHI_ARG: u8 = 1 << 4;
+
+const BLK_CAN_RETURN: u8 = 1 << 0;
+const BLK_IS_COLD: u8 = 1 << 1;
+
+soa! {
+    /// Per-instruction exact-CFG liveness, weights, remat, and call-clobber state in one slab.
+    #[derive(Clone, Copy)]
+    struct ExactInstCoreRow, ExactInstCore, ExactInstCoreRef {
+        flags: u8 => flags / flags_mut,
+        use_weight: u32 => use_weight / use_weight_mut,
+        def_weight: u32 => def_weight / def_weight_mut,
+        max_use_depth: u32 => max_use_depth / max_use_depth_mut,
+        remat_val: Option<u64> => remat_val / remat_val_mut,
+        val_id: u32 => val_id / val_id_mut,
+        val_crossed_clobbers: CallClobbers => val_crossed_clobbers / val_crossed_clobbers_mut,
+    }
+}
+
+soa! {
+    /// Per-instruction exact-CFG pre-remat and coalescing hint columns in one slab.
+    #[derive(Clone, Copy)]
+    struct ExactInstHintRow, ExactInstHint, ExactInstHintRef {
+        pre_remat: AllocLoc => pre_remat / pre_remat_mut,
+        hint: u8 => hint / hint_mut,
+        phi_partner: u32 => phi_partner / phi_partner_mut,
+        phi_prio: u32 => phi_prio / phi_prio_mut,
+        back_partner_of: u32 => back_partner_of / back_partner_of_mut,
+        back_partner_prio: u32 => back_partner_prio / back_partner_prio_mut,
+    }
+}
+
+soa! {
+    /// Per-block exact-CFG reachability/cold flags and dense value-ID spans in one slab.
+    #[derive(Clone, Copy)]
+    struct ExactBlockRow, ExactBlockTable, ExactBlockRef {
+        flags: u8 => flags / flags_mut,
+        val_start: usize => val_start / val_start_mut,
+        val_end: usize => val_end / val_end_mut,
+    }
+}
+
+const LS_HAS_ANY_USE: u8 = 1 << 0;
+const LS_IS_BACK_PHI_ARG: u8 = 1 << 1;
+
+soa! {
+    /// Per-instruction RPO linear-scan intervals, weights, flags, and remat state in one slab.
+    #[derive(Clone, Copy)]
+    struct LinScanInstCoreRow, LinScanInstCore, LinScanInstCoreRef {
+        rpo_pos: usize => rpo_pos / rpo_pos_mut,
+        inst_block: u32 => inst_block / inst_block_mut,
+        last_use_pos: usize => last_use_pos / last_use_pos_mut,
+        flags: u8 => flags / flags_mut,
+        use_weight: u32 => use_weight / use_weight_mut,
+        def_weight: u32 => def_weight / def_weight_mut,
+        max_use_depth: u32 => max_use_depth / max_use_depth_mut,
+        remat_val: Option<u64> => remat_val / remat_val_mut,
+    }
+}
+
+soa! {
+    /// Per-instruction RPO linear-scan coalescing hint columns in one slab.
+    #[derive(Clone, Copy)]
+    struct LinScanInstHintRow, LinScanInstHint, LinScanInstHintRef {
+        hint: u8 => hint / hint_mut,
+        phi_partner: u32 => phi_partner / phi_partner_mut,
+        phi_prio: u32 => phi_prio / phi_prio_mut,
+        back_partner_of: u32 => back_partner_of / back_partner_of_mut,
+        back_partner_prio: u32 => back_partner_prio / back_partner_prio_mut,
+    }
+}
+
+soa! {
+    /// Per-block RPO instruction ranges `[start, end)` in one slab.
+    #[derive(Clone, Copy)]
+    struct RpoBlockRow, RpoBlockTable, RpoBlockRef {
+        start: usize => start / start_mut,
+        end: usize => end / end_mut,
+    }
 }
 
 /// Caller-saved allocatable GPRs (`X16`/`X17` stay permanently free as scratch/reload/cycle-breakers,
@@ -823,7 +997,7 @@ fn resolve_alias(alias_of: &[u32], v: usize) -> usize {
 /// - Dying operand of 128-bit vector `Select` (`bsl`/`bit`/`bif` in 1 instruction)
 fn preferred_inplace_operand(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     alias_of: &[u32],
     is_before: impl Fn(usize) -> bool,
     is_dying: impl Fn(usize) -> bool,
@@ -837,7 +1011,7 @@ fn preferred_inplace_operand(
     let len = view.len();
     let valid_src = |v: u32| -> Option<usize> {
         let vi = resolve_alias(alias_of, idx(v));
-        if vi >= len || !is_before(vi) || skip_alloc.get(vi).copied().unwrap_or(false) {
+        if vi >= len || !is_before(vi) || skip_alloc.at(vi) {
             return None;
         }
         let sty = view.tys.get(vi).copied().map_or(Ty::NONE, Ty);
@@ -897,7 +1071,7 @@ fn preferred_inplace_operand(
             let (ai, bi) = (resolve_alias(alias_of, raw_ai), resolve_alias(alias_of, idx(b)));
             let (oa, ob) = (op_of(ai), op_of(bi));
             // Fused `VecUadalp`: `add(add(acc, and(...)), lshr(...))` where the inner `add` is skipped.
-            if skip_alloc.get(raw_ai).copied().unwrap_or(false) && op_of(raw_ai) == Some(Op::Add) {
+            if skip_alloc.at(raw_ai) && op_of(raw_ai) == Some(Op::Add) {
                 if let Some(&iat_raw) = view.data.get(raw_ai) {
                     let iat = idx(iat_raw);
                     if let (Some(&ia), Some(&ib)) = (view.extra.get(iat), view.extra.get(iat + 1)) {
@@ -989,14 +1163,14 @@ fn preferred_inplace_operand(
 /// a 3-instruction `V31` bounce in `isel.rs`) whenever the accumulator itself cannot be reused.
 fn vec_fma_avoid_regs(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     loc_try: &[AllocLoc],
     inst: usize,
 ) -> (u8, u8) {
     let len = view.len();
     let vec_reg_of = |v: u32| -> u8 {
         let vi = idx(v);
-        if vi < len && skip_alloc.get(vi).copied().unwrap_or(false) && view.op(vi) == Op::Splat {
+        if vi < len && skip_alloc.at(vi) && view.op(vi) == Op::Splat {
             if let Some(&sv) = view.data.get(vi) {
                 return match loc_try.get(idx(sv)).copied() {
                     Some(AllocLoc::Fp(r)) => r,
@@ -1038,9 +1212,9 @@ fn vec_fma_avoid_regs(
                 return (NO_REG, NO_REG);
             };
             let (ai, bi) = (idx(a), idx(b));
-            if ai < len && skip_alloc.get(ai).copied().unwrap_or(false) && view.op(ai) == Op::Fmul {
+            if ai < len && skip_alloc.at(ai) && view.op(ai) == Op::Fmul {
                 mul_operands(ai)
-            } else if bi < len && skip_alloc.get(bi).copied().unwrap_or(false) && view.op(bi) == Op::Fmul {
+            } else if bi < len && skip_alloc.at(bi) && view.op(bi) == Op::Fmul {
                 mul_operands(bi)
             } else {
                 (NO_REG, NO_REG)
@@ -1051,7 +1225,7 @@ fn vec_fma_avoid_regs(
                 return (NO_REG, NO_REG);
             };
             let bi = idx(b);
-            if bi < len && skip_alloc.get(bi).copied().unwrap_or(false) && view.op(bi) == Op::Fmul {
+            if bi < len && skip_alloc.at(bi) && view.op(bi) == Op::Fmul {
                 mul_operands(bi)
             } else {
                 (NO_REG, NO_REG)
@@ -1062,9 +1236,9 @@ fn vec_fma_avoid_regs(
                 return (NO_REG, NO_REG);
             };
             let (ai, bi) = (idx(a), idx(b));
-            if ai < len && skip_alloc.get(ai).copied().unwrap_or(false) && view.op(ai) == Op::Mul {
+            if ai < len && skip_alloc.at(ai) && view.op(ai) == Op::Mul {
                 mul_operands(ai)
-            } else if bi < len && skip_alloc.get(bi).copied().unwrap_or(false) && view.op(bi) == Op::Mul {
+            } else if bi < len && skip_alloc.at(bi) && view.op(bi) == Op::Mul {
                 mul_operands(bi)
             } else {
                 (NO_REG, NO_REG)
@@ -1075,7 +1249,7 @@ fn vec_fma_avoid_regs(
                 return (NO_REG, NO_REG);
             };
             let bi = idx(b);
-            if bi < len && skip_alloc.get(bi).copied().unwrap_or(false) && view.op(bi) == Op::Mul {
+            if bi < len && skip_alloc.at(bi) && view.op(bi) == Op::Mul {
                 mul_operands(bi)
             } else {
                 (NO_REG, NO_REG)
@@ -1094,7 +1268,7 @@ const NO_VAL: u32 = u32::MAX;
 /// live at every emitted consumer site.
 fn for_each_expanded_use<A: Allocator>(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     inst: usize,
     work: &mut Vec<(usize, u32), A>,
     mut f: impl FnMut(usize, usize),
@@ -1109,7 +1283,7 @@ fn for_each_expanded_use<A: Allocator>(
         if vi >= len {
             continue;
         }
-        if skip_alloc.get(vi).copied().unwrap_or(false) {
+        if skip_alloc.at(vi) {
             if steps < max_steps {
                 steps += 1;
                 for_each_use(view, vi, |u| work.push((vi, u)));
@@ -1124,7 +1298,7 @@ fn for_each_expanded_use<A: Allocator>(
 /// condition or a specific edge argument), expanding iteratively through `skip_alloc`.
 fn for_each_expanded_val<A: Allocator>(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     user: usize,
     root: u32,
     work: &mut Vec<(usize, u32), A>,
@@ -1140,7 +1314,7 @@ fn for_each_expanded_val<A: Allocator>(
         if vi >= len {
             continue;
         }
-        if skip_alloc.get(vi).copied().unwrap_or(false) {
+        if skip_alloc.at(vi) {
             if steps < max_steps {
                 steps += 1;
                 for_each_use(view, vi, |u| work.push((vi, u)));
@@ -1272,8 +1446,8 @@ fn is_folded_imm_use(view: &View<'_>, user: usize, vi: usize, cval: u64) -> bool
 }
 
 /// True iff `inst` lowers to a non-tail call or runtime helper call that clobbers caller-saved registers.
-fn is_clobbering_call_inst(view: &View<'_>, tail_calls: &[bool], inst: usize) -> bool {
-    if tail_calls.get(inst).copied().unwrap_or(false) {
+fn is_clobbering_call_inst(view: &View<'_>, tail_calls: impl BoolCol, inst: usize) -> bool {
+    if tail_calls.at(inst) {
         return false;
     }
     let op = view.op(inst);
@@ -1428,43 +1602,17 @@ fn compute_rpo_and_loop_depth<A: Allocator + Copy>(
     alloc: A,
 ) -> (Vec<usize, A>, Vec<usize, A>, Vec<u32, A>) {
     let blocks = view.blocks();
-    let mut dfs_state: Vec<u8, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        dfs_state.push(0);
-    }
+    let cfg = CfgAnalysis::build(view, alloc);
+    let loops = cfg.loops(alloc);
     let mut rpo_blocks: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut dfs_stack: Vec<usize, A> = Vec::with_capacity_in(blocks.min(1024), alloc);
-    if blocks > 0 {
-        dfs_stack.push(0);
-        while let Some(b) = dfs_stack.pop() {
-            let st = dfs_state.get(b).copied().unwrap_or(2);
-            if st == 0 {
-                if let Some(s) = dfs_state.get_mut(b) {
-                    *s = 1;
-                }
-                dfs_stack.push(b);
-                let term = view.terminator(Block(u32_of(b)));
-                for_each_edge(view, term, |target_block, _, _| {
-                    let t = idx(target_block);
-                    if dfs_state.get(t).copied() == Some(0) {
-                        dfs_stack.push(t);
-                    }
-                });
-            } else if st == 1 {
-                if let Some(s) = dfs_state.get_mut(b) {
-                    *s = 2;
-                }
-                rpo_blocks.push(b);
-            }
-        }
-        rpo_blocks.reverse();
-        for b in 0..blocks {
-            if dfs_state.get(b).copied() == Some(0) {
-                rpo_blocks.push(b);
-            }
+    for &b in cfg.rpo.iter() {
+        rpo_blocks.push(idx(b));
+    }
+    for b in 0..blocks {
+        if !cfg.is_reachable(u32_of(b)) {
+            rpo_blocks.push(b);
         }
     }
-
     let mut rpo_idx: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
     for _ in 0..blocks {
         rpo_idx.push(0);
@@ -1474,53 +1622,7 @@ fn compute_rpo_and_loop_depth<A: Allocator + Copy>(
             *slot = rank;
         }
     }
-
-    let mut max_latch_rank: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        max_latch_rank.push(usize::MAX);
-    }
-    for (rank, &b) in rpo_blocks.iter().enumerate() {
-        let term = view.terminator(Block(u32_of(b)));
-        for_each_edge(view, term, |target_block, _, _| {
-            let tr = rpo_idx.get(idx(target_block)).copied().unwrap_or(blocks);
-            if tr <= rank {
-                if let Some(slot) = max_latch_rank.get_mut(tr) {
-                    if *slot == usize::MAX || rank > *slot {
-                        *slot = rank;
-                    }
-                }
-            }
-        });
-    }
-
-    let mut depth_diff: Vec<i32, A> = Vec::with_capacity_in(blocks + 1, alloc);
-    for _ in 0..=blocks {
-        depth_diff.push(0);
-    }
-    for (tr, &latch) in max_latch_rank.iter().enumerate() {
-        if latch != usize::MAX {
-            if let Some(s) = depth_diff.get_mut(tr) {
-                *s = s.saturating_add(1);
-            }
-            if let Some(e) = depth_diff.get_mut(latch + 1) {
-                *e = e.saturating_sub(1);
-            }
-        }
-    }
-
-    let mut block_depth: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        block_depth.push(0);
-    }
-    let mut cur_depth: i32 = 0;
-    for (rank, &b) in rpo_blocks.iter().enumerate() {
-        cur_depth = cur_depth.saturating_add(depth_diff.get(rank).copied().unwrap_or(0));
-        if let Some(slot) = block_depth.get_mut(b) {
-            *slot = u32::try_from(cur_depth.max(0)).unwrap_or(u32::MAX);
-        }
-    }
-
-    (rpo_blocks, rpo_idx, block_depth)
+    (rpo_blocks, rpo_idx, loops.depth)
 }
 
 /// Seeds ABI register hints for entry parameters (including `sret` in `X8`), landing-pad
@@ -1814,7 +1916,7 @@ fn finalize_allocation<A: Allocator>(
 /// (`blocks <= EXACT_CFG_MAX_BLOCKS` and allocated SSA values `<= EXACT_CFG_MAX_VALS`).
 fn fits_exact_cfg<A: Allocator + Copy>(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     alloc: A,
 ) -> bool {
     if view.blocks() > EXACT_CFG_MAX_BLOCKS {
@@ -1823,7 +1925,7 @@ fn fits_exact_cfg<A: Allocator + Copy>(
     let len = view.len();
     let mut typed_count = 0usize;
     for inst in 0..len {
-        if !skip_alloc.get(inst).copied().unwrap_or(false)
+        if !skip_alloc.at(inst)
             && view.tys.get(inst).copied().map_or(Ty::NONE, Ty) != Ty::NONE
         {
             typed_count += 1;
@@ -1846,7 +1948,7 @@ fn fits_exact_cfg<A: Allocator + Copy>(
     }
     let mut num_vals = 0usize;
     for inst in 0..len {
-        if !skip_alloc.get(inst).copied().unwrap_or(false)
+        if !skip_alloc.at(inst)
             && view.tys.get(inst).copied().map_or(Ty::NONE, Ty) != Ty::NONE
             && used.get(inst).copied().unwrap_or(false)
         {
@@ -1947,6 +2049,37 @@ pub(crate) fn allocate_with_ipra_and_order_profile<A: Allocator + Copy>(
     skip_alloc: &[bool],
     alias_of: &[u32],
     tail_calls: &[bool],
+    max_spill_slots: u32,
+    os: crate::Os,
+    call_clobbers: impl Fn(usize) -> CallClobbers,
+    scratch_order: Option<&ScratchOrder>,
+    layout: Option<&super::layout::BlockLayout<'_>>,
+    fast_mode: bool,
+    alloc: A,
+) -> Result<Allocation<A>, RegAllocError> {
+    allocate_with_ipra_and_order_flags(
+        view,
+        skip_alloc,
+        alias_of,
+        tail_calls,
+        max_spill_slots,
+        os,
+        call_clobbers,
+        scratch_order,
+        layout,
+        fast_mode,
+        alloc,
+    )
+}
+
+/// Like [`allocate_with_ipra_and_order_profile`], accepting any zero-cost [`BoolCol`] (such as
+/// packed `u16` flag columns from `InstCoreSoa`) without materializing temporary `Vec<bool>`s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn allocate_with_ipra_and_order_flags<A: Allocator + Copy>(
+    view: &View<'_>,
+    skip_alloc: impl BoolCol,
+    alias_of: &[u32],
+    tail_calls: impl BoolCol,
     max_spill_slots: u32,
     os: crate::Os,
     call_clobbers: impl Fn(usize) -> CallClobbers,
@@ -2083,7 +2216,7 @@ fn refine_gpr_moves<A: Allocator + Copy>(
     val_inst: &[usize],
     val_words: usize,
     interf: &[u64],
-    val_crosses_call: &[bool],
+    val_crosses_call: impl CrossesCallLookup,
     val_crossed_clobbers: &[CallClobbers],
     coalesce_edges: &[(u32, u32, u64)],
     edge_groups: &[(u32, u32)],
@@ -2350,7 +2483,7 @@ fn refine_gpr_moves<A: Allocator + Copy>(
         if u32::from(r) == FP && !allow_fp {
             return false;
         }
-        if !val_crosses_call.get(u_inst).copied().unwrap_or(false) {
+        if !val_crosses_call.crosses_call(u_inst) {
             return true;
         }
         if (19..=28).contains(&r) {
@@ -3509,9 +3642,9 @@ fn refine_gpr_moves<A: Allocator + Copy>(
 #[allow(clippy::too_many_arguments)]
 fn allocate_exact_cfg<A: Allocator + Copy>(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     alias_of: &[u32],
-    tail_calls: &[bool],
+    tail_calls: impl BoolCol,
     max_spill_slots: u32,
     os: crate::Os,
     call_clobbers: impl Fn(usize) -> CallClobbers,
@@ -3522,405 +3655,753 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
 ) -> Result<Allocation<A>, RegAllocError> {
     let len = view.len();
     let blocks = view.blocks();
-    let mut has_any_use: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut use_weight: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut def_weight: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut max_use_depth: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut has_hot_use: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut is_clobbering_call: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut call_positions: Vec<usize, A> = Vec::new_in(alloc);
-    let mut remat_val: Vec<Option<u64>, A> = Vec::with_capacity_in(len, alloc);
-    for i in 0..len {
-        has_any_use.push(false);
-        use_weight.push(0);
-        def_weight.push(0);
-        max_use_depth.push(0);
-        has_hot_use.push(false);
-        is_clobbering_call.push(false);
-        remat_val.push(extract_remat_const(view, i));
-    }
+    let mut inst_core = ExactInstCore::from_elem_in(
+        ExactInstCoreRow {
+            flags: 0,
+            use_weight: 0,
+            def_weight: 0,
+            max_use_depth: 0,
+            remat_val: None,
+            val_id: NO_VAL,
+            val_crossed_clobbers: CallClobbers::EMPTY,
+        },
+        len,
+        alloc,
+    );
+    let mut inst_hint = ExactInstHint::from_elem_in(
+        ExactInstHintRow {
+            pre_remat: AllocLoc::None,
+            hint: NO_REG,
+            phi_partner: u32::MAX,
+            phi_prio: 0,
+            back_partner_of: u32::MAX,
+            back_partner_prio: 0,
+        },
+        len,
+        alloc,
+    );
+    let mut blk_soa = ExactBlockTable::from_elem_in(
+        ExactBlockRow { flags: 0, val_start: 0, val_end: 0 },
+        blocks,
+        alloc,
+    );
 
-    // 0. Compute RPO-ordered, header-deduplicated loop nesting depth in O(B + E) and identify cold
-    //    dead-end blocks (blocks that can never reach `Op::Return` and are not in a loop,
-    //    e.g. panic/bounds-check/trap/unwind blocks).
-    let (_rpo_blocks, rpo_idx, block_depth) = compute_rpo_and_loop_depth(view, alloc);
-    let mut can_return: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        let term = view.terminator(Block(u32_of(b)));
-        can_return.push(matches!(view.op(term), Op::Return | Op::TailCall | Op::TailCallIndirect));
-    }
-    loop {
-        let mut changed = false;
-        for b in (0..blocks).rev() {
-            if can_return.get(b).copied().unwrap_or(false) {
-                continue;
-            }
-            let term = view.terminator(Block(u32_of(b)));
-            let mut reaches_ret = false;
-            for_each_edge(view, term, |target_block, _, _| {
-                if can_return.get(idx(target_block)).copied().unwrap_or(false) {
-                    reaches_ret = true;
-                }
-            });
-            if reaches_ret {
-                if let Some(slot) = can_return.get_mut(b) {
-                    *slot = true;
-                }
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut is_cold_block: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        let cold = !can_return.get(b).copied().unwrap_or(false)
-            && block_depth.get(b).copied().unwrap_or(0) == 0;
-        is_cold_block.push(cold);
-    }
+    let (
+        call_positions,
+        val_inst,
+        val_words,
+        interf,
+        pre_remat_count,
+        coalesce_edges,
+        edge_groups,
+        phi_adj_off,
+        phi_adj,
+    ) = {
+        let (
+            exact_flags,
+            use_weight,
+            def_weight,
+            max_use_depth,
+            remat_val,
+            val_id,
+            val_crossed_clobbers,
+        ) = inst_core.columns_mut();
+        let (
+            pre_remat,
+            hint,
+            phi_partner,
+            phi_prio,
+            back_partner_of,
+            back_partner_prio,
+        ) = inst_hint.columns_mut();
+        let (blk_flags, blk_val_start, blk_val_end) = blk_soa.columns_mut();
 
-    // 1. Scan emitted instructions: record clobbering call sites, loop-weighted use priorities,
-    //    exact non-immediate use depths, and hot-vs-cold use status (expanding through `skip_alloc`).
-    let mut work: Vec<(usize, u32), A> = Vec::with_capacity_in(16, alloc);
-    for b in 0..blocks {
-        let raw_depth = block_depth.get(b).copied().unwrap_or(0);
-        let depth = raw_depth.min(3);
-        let b_weight = 1u32 << depth.saturating_mul(7); // 1x outer, 128x depth-1, 16384x depth-2, 2097152x depth-3+
-        let b_is_cold = is_cold_block.get(b).copied().unwrap_or(false);
-        let range = view.block(Block(u32_of(b)));
-        for inst in range {
-            if skip_alloc.get(inst).copied().unwrap_or(false) {
-                continue;
-            }
-            let op = view.op(inst);
-            if is_clobbering_call_inst(view, tail_calls, inst) {
-                call_positions.push(inst);
-                if let Some(slot) = is_clobbering_call.get_mut(inst) {
-                    *slot = true;
-                }
-            }
-            // Record defining block weight; non-constants pay a store on spill at def, while
-            // constants are weighted by net rematerialized use savings (`use_weight - def_weight`).
-            if let Some(dw) = def_weight.get_mut(inst) {
-                *dw = b_weight;
-            }
-            if remat_val.get(inst).copied().flatten().is_none() {
-                if let Some(w) = use_weight.get_mut(inst) {
-                    *w = w.saturating_add(b_weight);
-                }
-            }
-            for_each_expanded_use(view, skip_alloc, inst, &mut work, |user, vi| {
-                if let Some(u) = has_any_use.get_mut(vi) {
-                    *u = true;
-                }
-                let imm_folded = remat_val
-                    .get(vi)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|cval| is_folded_imm_use(view, user, vi, cval));
-                if !imm_folded {
-                    if let Some(w) = use_weight.get_mut(vi) {
-                        *w = w.saturating_add(b_weight);
-                    }
-                    if let Some(md) = max_use_depth.get_mut(vi) {
-                        if raw_depth > *md {
-                            *md = raw_depth;
-                        }
-                    }
-                }
-            });
-            // Track whether any non-cold path reads each operand (edge args belong to their target block
-            // so `br(oob, (panic_blk, &[loc]), (ok_blk, &[]))` keeps `loc` cold-only!).
-            if matches!(op, Op::Jump | Op::Br | Op::Switch) {
-                if !b_is_cold && matches!(op, Op::Br | Op::Switch) {
-                    if let Some(&d) = view.data.get(inst) {
-                        if let Some(&cond_or_scrut) = view.extra.get(idx(d)) {
-                            for_each_expanded_val(view, skip_alloc, inst, cond_or_scrut, &mut work, |_, vi| {
-                                if let Some(h) = has_hot_use.get_mut(vi) {
-                                    *h = true;
-                                }
-                            });
-                        }
-                    }
-                }
-                for_each_edge(view, inst, |target_block, args_start, args_len| {
-                    if !is_cold_block.get(idx(target_block)).copied().unwrap_or(false) {
-                        if let Some(args) = view.extra.get(args_start..args_start + args_len) {
-                            for &arg_raw in args {
-                                for_each_expanded_val(view, skip_alloc, inst, arg_raw, &mut work, |_, vi| {
-                                    if let Some(h) = has_hot_use.get_mut(vi) {
-                                        *h = true;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                });
-            } else if !b_is_cold {
-                for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
-                    if let Some(h) = has_hot_use.get_mut(vi) {
-                        *h = true;
-                    }
-                });
-            }
+        let mut call_positions: Vec<usize, A> = Vec::new_in(alloc);
+        for (i, slot) in remat_val.iter_mut().enumerate() {
+            *slot = extract_remat_const(view, i);
         }
-    }
+        let remat_val: &[Option<u64>] = remat_val;
 
-    // 1b. Exact CFG backward liveness + exact `crosses_call` + exact symmetric interference matrix!
-    // Assign dense value IDs `0..num_vals` to every used, non-skipped SSA value in block/program order.
-    let mut val_id: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut val_inst: Vec<usize, A> = Vec::with_capacity_in(len / 2 + 1, alloc);
-    let mut blk_val_start: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut blk_val_end: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..len {
-        val_id.push(NO_VAL);
-    }
-    for b in 0..blocks {
-        let start_id = val_inst.len();
-        let range = view.block(Block(u32_of(b)));
-        for inst in range {
-            if skip_alloc.get(inst).copied().unwrap_or(false) {
-                continue;
-            }
-            let ty = view.tys.get(inst).copied().map_or(Ty::NONE, Ty);
-            if ty != Ty::NONE && has_any_use.get(inst).copied().unwrap_or(false) {
-                let id = u32_of(val_inst.len());
-                val_inst.push(inst);
-                if let Some(slot) = val_id.get_mut(inst) {
-                    *slot = id;
-                }
-            }
-        }
-        blk_val_start.push(start_id);
-        blk_val_end.push(val_inst.len());
-    }
-    let num_vals = val_inst.len();
-    let val_words = num_vals.div_ceil(64);
-
-    // Initialize `live_in[b]` with the upward-exposed uses of block `b`, then iterate to fixed point:
-    // `live_in[b] = upward_use[b] | U_{s in succ(b)} (live_in[s] \ defs(b))`.
-    let mut live_in: Vec<u64, A> = Vec::with_capacity_in(blocks.saturating_mul(val_words), alloc);
-    for _ in 0..blocks.saturating_mul(val_words) {
-        live_in.push(0);
-    }
-    if val_words > 0 {
+        // 0. Compute RPO-ordered, header-deduplicated loop nesting depth in O(B + E) and identify cold
+        //    dead-end blocks (blocks that can never reach `Op::Return` and are not in a loop,
+        //    e.g. panic/bounds-check/trap/unwind blocks).
+        let (_rpo_blocks, rpo_idx, block_depth) = compute_rpo_and_loop_depth(view, alloc);
         for b in 0..blocks {
-            let b_base = b.saturating_mul(val_words);
-            let range = view.block(Block(u32_of(b)));
-            for inst in range.rev() {
-                if skip_alloc.get(inst).copied().unwrap_or(false) {
-                    continue;
-                }
-                let def_vid = val_id.get(inst).copied().unwrap_or(NO_VAL);
-                if def_vid != NO_VAL {
-                    let d = idx(def_vid);
-                    if let Some(slot) = live_in.get_mut(b_base + (d >> 6)) {
-                        *slot &= !(1u64 << (d & 63));
-                    }
-                }
-                for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
-                    let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
-                    if u_vid != NO_VAL {
-                        let u = idx(u_vid);
-                        if let Some(slot) = live_in.get_mut(b_base + (u >> 6)) {
-                            *slot |= 1u64 << (u & 63);
-                        }
-                    }
-                });
+            let term = view.terminator(Block(u32_of(b)));
+            if matches!(view.op(term), Op::Return | Op::TailCall | Op::TailCallIndirect) {
+                set_flag(blk_flags, b, BLK_CAN_RETURN, true);
             }
         }
         loop {
             let mut changed = false;
             for b in (0..blocks).rev() {
-                let lo = blk_val_start.get(b).copied().unwrap_or(0);
-                let hi = blk_val_end.get(b).copied().unwrap_or(0);
-                let b_base = b.saturating_mul(val_words);
+                if has_flag(blk_flags, b, BLK_CAN_RETURN) {
+                    continue;
+                }
                 let term = view.terminator(Block(u32_of(b)));
+                let mut reaches_ret = false;
                 for_each_edge(view, term, |target_block, _, _| {
-                    let s_base = idx(target_block).saturating_mul(val_words);
-                    for w in 0..val_words {
-                        let sw = live_in.get(s_base + w).copied().unwrap_or(0);
-                        let filtered = mask_out_range(w, sw, lo, hi);
-                        if let Some(bw) = live_in.get_mut(b_base + w) {
-                            let next = *bw | filtered;
-                            if next != *bw {
-                                *bw = next;
-                                changed = true;
-                            }
-                        }
+                    if has_flag(blk_flags, idx(target_block), BLK_CAN_RETURN) {
+                        reaches_ret = true;
                     }
                 });
+                if reaches_ret {
+                    set_flag(blk_flags, b, BLK_CAN_RETURN, true);
+                    changed = true;
+                }
             }
             if !changed {
                 break;
             }
         }
-    }
-
-    // Exact per-block backward walk computing exact `val_crosses_call`, `val_crossed_clobbers`,
-    // and symmetric SSA interference bitmatrix `interf` (`num_vals x val_words`).
-    let mut val_crosses_call: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut val_crossed_clobbers: Vec<CallClobbers, A> = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        val_crosses_call.push(false);
-        val_crossed_clobbers.push(CallClobbers::EMPTY);
-    }
-    let mut interf: Vec<u64, A> = Vec::with_capacity_in(num_vals.saturating_mul(val_words), alloc);
-    for _ in 0..num_vals.saturating_mul(val_words) {
-        interf.push(0);
-    }
-    let mut live: Vec<u64, A> = Vec::with_capacity_in(val_words, alloc);
-    for _ in 0..val_words {
-        live.push(0);
-    }
-    if val_words > 0 {
         for b in 0..blocks {
-            for slot in live.iter_mut() {
-                *slot = 0;
+            let cold = !has_flag(blk_flags, b, BLK_CAN_RETURN)
+                && block_depth.get(b).copied().unwrap_or(0) == 0;
+            if cold {
+                set_flag(blk_flags, b, BLK_IS_COLD, true);
             }
-            let term = view.terminator(Block(u32_of(b)));
-            for_each_edge(view, term, |target_block, _, _| {
-                let s_base = idx(target_block).saturating_mul(val_words);
-                for w in 0..val_words {
-                    let sw = live_in.get(s_base + w).copied().unwrap_or(0);
-                    if let Some(lw) = live.get_mut(w) {
-                        *lw |= sw;
-                    }
-                }
-            });
+        }
+        let blk_flags: &[u8] = blk_flags;
+
+        // 1. Scan emitted instructions: record clobbering call sites, loop-weighted use priorities,
+        //    exact non-immediate use depths, and hot-vs-cold use status (expanding through `skip_alloc`).
+        let mut work: Vec<(usize, u32), A> = Vec::with_capacity_in(16, alloc);
+        for b in 0..blocks {
+            let raw_depth = block_depth.get(b).copied().unwrap_or(0);
+            let depth = raw_depth.min(3);
+            let b_weight = 1u32 << depth.saturating_mul(7); // 1x outer, 128x depth-1, 16384x depth-2, 2097152x depth-3+
+            let b_is_cold = has_flag(blk_flags, b, BLK_IS_COLD);
             let range = view.block(Block(u32_of(b)));
-            for inst in range.rev() {
-                if skip_alloc.get(inst).copied().unwrap_or(false) {
+            for inst in range {
+                if skip_alloc.at(inst) {
                     continue;
                 }
-                let def_vid = val_id.get(inst).copied().unwrap_or(NO_VAL);
-                if def_vid != NO_VAL {
-                    let d = idx(def_vid);
-                    let d_word = d >> 6;
-                    let d_bit = 1u64 << (d & 63);
-                    if let Some(lw) = live.get_mut(d_word) {
-                        *lw &= !d_bit;
-                    }
-                    let d_base = d.saturating_mul(val_words);
-                    for w in 0..val_words {
-                        let mut lw = live.get(w).copied().unwrap_or(0);
-                        if lw == 0 {
-                            continue;
-                        }
-                        if let Some(slot) = interf.get_mut(d_base + w) {
-                            *slot |= lw;
-                        }
-                        while lw != 0 {
-                            let tz = idx(lw.trailing_zeros());
-                            let u = w.saturating_mul(64) + tz;
-                            if let Some(uslot) = interf.get_mut(u.saturating_mul(val_words) + d_word) {
-                                *uslot |= d_bit;
-                            }
-                            lw &= lw - 1;
-                        }
-                    }
-                    // Non-read-before-write ops cannot reuse a dying operand's register.
-                    if view.op(inst) != Op::Param && !is_rbw(view, inst) {
-                        for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
-                            let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
-                            if u_vid != NO_VAL && u_vid != def_vid {
-                                let u = idx(u_vid);
-                                if let Some(slot) = interf.get_mut(d_base + (u >> 6)) {
-                                    *slot |= 1u64 << (u & 63);
-                                }
-                                if let Some(uslot) = interf.get_mut(u.saturating_mul(val_words) + d_word) {
-                                    *uslot |= d_bit;
-                                }
-                            }
-                        });
+                let op = view.op(inst);
+                if is_clobbering_call_inst(view, tail_calls, inst) {
+                    call_positions.push(inst);
+                    set_flag(exact_flags, inst, EXACT_IS_CLOBBERING_CALL, true);
+                }
+                // Record defining block weight; non-constants pay a store on spill at def, while
+                // constants are weighted by net rematerialized use savings (`use_weight - def_weight`).
+                if let Some(dw) = def_weight.get_mut(inst) {
+                    *dw = b_weight;
+                }
+                if remat_val.get(inst).copied().flatten().is_none() {
+                    if let Some(w) = use_weight.get_mut(inst) {
+                        *w = w.saturating_add(b_weight);
                     }
                 }
-                // Only values genuinely live AFTER this clobbering call in the CFG cross it!
-                if is_clobbering_call.get(inst).copied().unwrap_or(false) {
-                    let clob = effective_call_clobbers(view, inst, call_clobbers(inst));
-                    for w in 0..val_words {
-                        let mut lw = live.get(w).copied().unwrap_or(0);
-                        while lw != 0 {
-                            let tz = idx(lw.trailing_zeros());
-                            let u = w.saturating_mul(64) + tz;
-                            if let Some(&u_inst) = val_inst.get(u) {
-                                if let Some(cc) = val_crosses_call.get_mut(u_inst) {
-                                    *cc = true;
-                                }
-                                if let Some(cb) = val_crossed_clobbers.get_mut(u_inst) {
-                                    cb.clobbered = cb.clobbered.union(clob.clobbered);
-                                }
-                            }
-                            lw &= lw - 1;
+                for_each_expanded_use(view, skip_alloc, inst, &mut work, |user, vi| {
+                    set_flag(exact_flags, vi, EXACT_HAS_ANY_USE, true);
+                    let imm_folded = remat_val
+                        .get(vi)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|cval| is_folded_imm_use(view, user, vi, cval));
+                    if !imm_folded {
+                        if let Some(w) = use_weight.get_mut(vi) {
+                            *w = w.saturating_add(b_weight);
                         }
-                    }
-                }
-                for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
-                    let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
-                    if u_vid != NO_VAL {
-                        let u = idx(u_vid);
-                        if let Some(lw) = live.get_mut(u >> 6) {
-                            *lw |= 1u64 << (u & 63);
+                        if let Some(md) = max_use_depth.get_mut(vi) {
+                            if raw_depth > *md {
+                                *md = raw_depth;
+                            }
                         }
                     }
                 });
+                // Track whether any non-cold path reads each operand (edge args belong to their target block
+                // so `br(oob, (panic_blk, &[loc]), (ok_blk, &[]))` keeps `loc` cold-only!).
+                if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                    if !b_is_cold && matches!(op, Op::Br | Op::Switch) {
+                        if let Some(&d) = view.data.get(inst) {
+                            if let Some(&cond_or_scrut) = view.extra.get(idx(d)) {
+                                for_each_expanded_val(view, skip_alloc, inst, cond_or_scrut, &mut work, |_, vi| {
+                                    set_flag(exact_flags, vi, EXACT_HAS_HOT_USE, true);
+                                });
+                            }
+                        }
+                    }
+                    for_each_edge(view, inst, |target_block, args_start, args_len| {
+                        if !has_flag(blk_flags, idx(target_block), BLK_IS_COLD) {
+                            if let Some(args) = view.extra.get(args_start..args_start + args_len) {
+                                for &arg_raw in args {
+                                    for_each_expanded_val(view, skip_alloc, inst, arg_raw, &mut work, |_, vi| {
+                                        set_flag(exact_flags, vi, EXACT_HAS_HOT_USE, true);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                } else if !b_is_cold {
+                    for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
+                        set_flag(exact_flags, vi, EXACT_HAS_HOT_USE, true);
+                    });
+                }
             }
-            // All live `Op::Param`s of the same block are defined simultaneously on block entry.
-            let params = view.params(Block(u32_of(b)));
-            for p1 in params.start..params.end {
-                let v1 = val_id.get(p1).copied().unwrap_or(NO_VAL);
-                if v1 == NO_VAL {
+        }
+
+        // 1b. Exact CFG backward liveness + exact `crosses_call` + exact symmetric interference matrix!
+        // Assign dense value IDs `0..num_vals` to every used, non-skipped SSA value in block/program order.
+        let mut val_inst: Vec<usize, A> = Vec::with_capacity_in(len / 2 + 1, alloc);
+        for b in 0..blocks {
+            let start_id = val_inst.len();
+            let range = view.block(Block(u32_of(b)));
+            for inst in range {
+                if skip_alloc.at(inst) {
                     continue;
                 }
-                let u1 = idx(v1);
-                for p2 in (p1 + 1)..params.end {
-                    let v2 = val_id.get(p2).copied().unwrap_or(NO_VAL);
-                    if v2 == NO_VAL {
+                let ty = view.tys.get(inst).copied().map_or(Ty::NONE, Ty);
+                if ty != Ty::NONE && has_flag(exact_flags, inst, EXACT_HAS_ANY_USE) {
+                    let id = u32_of(val_inst.len());
+                    val_inst.push(inst);
+                    if let Some(slot) = val_id.get_mut(inst) {
+                        *slot = id;
+                    }
+                }
+            }
+            if let Some(slot) = blk_val_start.get_mut(b) {
+                *slot = start_id;
+            }
+            if let Some(slot) = blk_val_end.get_mut(b) {
+                *slot = val_inst.len();
+            }
+        }
+        let val_id: &[u32] = val_id;
+        let num_vals = val_inst.len();
+        let val_words = num_vals.div_ceil(64);
+
+        // Initialize `live_in[b]` with the upward-exposed uses of block `b`, then iterate to fixed point:
+        // `live_in[b] = upward_use[b] | U_{s in succ(b)} (live_in[s] \ defs(b))`.
+        let mut live_in: Vec<u64, A> = Vec::with_capacity_in(blocks.saturating_mul(val_words), alloc);
+        for _ in 0..blocks.saturating_mul(val_words) {
+            live_in.push(0);
+        }
+        if val_words > 0 {
+            for b in 0..blocks {
+                let b_base = b.saturating_mul(val_words);
+                let range = view.block(Block(u32_of(b)));
+                for inst in range.rev() {
+                    if skip_alloc.at(inst) {
                         continue;
                     }
-                    let u2 = idx(v2);
-                    if let Some(slot) = interf.get_mut(u1.saturating_mul(val_words) + (u2 >> 6)) {
-                        *slot |= 1u64 << (u2 & 63);
+                    let def_vid = val_id.get(inst).copied().unwrap_or(NO_VAL);
+                    if def_vid != NO_VAL {
+                        let d = idx(def_vid);
+                        if let Some(slot) = live_in.get_mut(b_base + (d >> 6)) {
+                            *slot &= !(1u64 << (d & 63));
+                        }
                     }
-                    if let Some(slot) = interf.get_mut(u2.saturating_mul(val_words) + (u1 >> 6)) {
-                        *slot |= 1u64 << (u1 & 63);
+                    for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
+                        let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
+                        if u_vid != NO_VAL {
+                            let u = idx(u_vid);
+                            if let Some(slot) = live_in.get_mut(b_base + (u >> 6)) {
+                                *slot |= 1u64 << (u & 63);
+                            }
+                        }
+                    });
+                }
+            }
+            loop {
+                let mut changed = false;
+                for b in (0..blocks).rev() {
+                    let lo = blk_val_start.get(b).copied().unwrap_or(0);
+                    let hi = blk_val_end.get(b).copied().unwrap_or(0);
+                    let b_base = b.saturating_mul(val_words);
+                    let term = view.terminator(Block(u32_of(b)));
+                    for_each_edge(view, term, |target_block, _, _| {
+                        let s_base = idx(target_block).saturating_mul(val_words);
+                        for w in 0..val_words {
+                            let sw = live_in.get(s_base + w).copied().unwrap_or(0);
+                            let filtered = mask_out_range(w, sw, lo, hi);
+                            if let Some(bw) = live_in.get_mut(b_base + w) {
+                                let next = *bw | filtered;
+                                if next != *bw {
+                                    *bw = next;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // Exact per-block backward walk computing exact `val_crosses_call`, `val_crossed_clobbers`,
+        // and symmetric SSA interference bitmatrix `interf` (`num_vals x val_words`).
+        let mut interf: Vec<u64, A> = Vec::with_capacity_in(num_vals.saturating_mul(val_words), alloc);
+        for _ in 0..num_vals.saturating_mul(val_words) {
+            interf.push(0);
+        }
+        let mut live: Vec<u64, A> = Vec::with_capacity_in(val_words, alloc);
+        for _ in 0..val_words {
+            live.push(0);
+        }
+        if val_words > 0 {
+            for b in 0..blocks {
+                for slot in live.iter_mut() {
+                    *slot = 0;
+                }
+                let term = view.terminator(Block(u32_of(b)));
+                for_each_edge(view, term, |target_block, _, _| {
+                    let s_base = idx(target_block).saturating_mul(val_words);
+                    for w in 0..val_words {
+                        let sw = live_in.get(s_base + w).copied().unwrap_or(0);
+                        if let Some(lw) = live.get_mut(w) {
+                            *lw |= sw;
+                        }
+                    }
+                });
+                let range = view.block(Block(u32_of(b)));
+                for inst in range.rev() {
+                    if skip_alloc.at(inst) {
+                        continue;
+                    }
+                    let def_vid = val_id.get(inst).copied().unwrap_or(NO_VAL);
+                    if def_vid != NO_VAL {
+                        let d = idx(def_vid);
+                        let d_word = d >> 6;
+                        let d_bit = 1u64 << (d & 63);
+                        if let Some(lw) = live.get_mut(d_word) {
+                            *lw &= !d_bit;
+                        }
+                        let d_base = d.saturating_mul(val_words);
+                        for w in 0..val_words {
+                            let mut lw = live.get(w).copied().unwrap_or(0);
+                            if lw == 0 {
+                                continue;
+                            }
+                            if let Some(slot) = interf.get_mut(d_base + w) {
+                                *slot |= lw;
+                            }
+                            while lw != 0 {
+                                let tz = idx(lw.trailing_zeros());
+                                let u = w.saturating_mul(64) + tz;
+                                if let Some(uslot) = interf.get_mut(u.saturating_mul(val_words) + d_word) {
+                                    *uslot |= d_bit;
+                                }
+                                lw &= lw - 1;
+                            }
+                        }
+                        // Non-read-before-write ops cannot reuse a dying operand's register.
+                        if view.op(inst) != Op::Param && !is_rbw(view, inst) {
+                            for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
+                                let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
+                                if u_vid != NO_VAL && u_vid != def_vid {
+                                    let u = idx(u_vid);
+                                    if let Some(slot) = interf.get_mut(d_base + (u >> 6)) {
+                                        *slot |= 1u64 << (u & 63);
+                                    }
+                                    if let Some(uslot) = interf.get_mut(u.saturating_mul(val_words) + d_word) {
+                                        *uslot |= d_bit;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    // Only values genuinely live AFTER this clobbering call in the CFG cross it!
+                    if has_flag(exact_flags, inst, EXACT_IS_CLOBBERING_CALL) {
+                        let clob = effective_call_clobbers(view, inst, call_clobbers(inst));
+                        for w in 0..val_words {
+                            let mut lw = live.get(w).copied().unwrap_or(0);
+                            while lw != 0 {
+                                let tz = idx(lw.trailing_zeros());
+                                let u = w.saturating_mul(64) + tz;
+                                if let Some(&u_inst) = val_inst.get(u) {
+                                    set_flag(exact_flags, u_inst, EXACT_VAL_CROSSES_CALL, true);
+                                    if let Some(cb) = val_crossed_clobbers.get_mut(u_inst) {
+                                        cb.clobbered = cb.clobbered.union(clob.clobbered);
+                                    }
+                                }
+                                lw &= lw - 1;
+                            }
+                        }
+                    }
+                    for_each_expanded_use(view, skip_alloc, inst, &mut work, |_, vi| {
+                        let u_vid = val_id.get(vi).copied().unwrap_or(NO_VAL);
+                        if u_vid != NO_VAL {
+                            let u = idx(u_vid);
+                            if let Some(lw) = live.get_mut(u >> 6) {
+                                *lw |= 1u64 << (u & 63);
+                            }
+                        }
+                    });
+                }
+                // All live `Op::Param`s of the same block are defined simultaneously on block entry.
+                let params = view.params(Block(u32_of(b)));
+                for p1 in params.start..params.end {
+                    let v1 = val_id.get(p1).copied().unwrap_or(NO_VAL);
+                    if v1 == NO_VAL {
+                        continue;
+                    }
+                    let u1 = idx(v1);
+                    for p2 in (p1 + 1)..params.end {
+                        let v2 = val_id.get(p2).copied().unwrap_or(NO_VAL);
+                        if v2 == NO_VAL {
+                            continue;
+                        }
+                        let u2 = idx(v2);
+                        if let Some(slot) = interf.get_mut(u1.saturating_mul(val_words) + (u2 >> 6)) {
+                            *slot |= 1u64 << (u2 & 63);
+                        }
+                        if let Some(slot) = interf.get_mut(u2.saturating_mul(val_words) + (u1 >> 6)) {
+                            *slot |= 1u64 << (u1 & 63);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 1c. Pre-rematerialize cheap call-crossing 1-inst constants and cold-only `DataAddr`/`FuncAddr`
-    //     so they NEVER burn callee-saved GPRs (`x19..x28`) or execute dead `adrp + add` in hot prologues!
-    let mut pre_remat: Vec<AllocLoc, A> = Vec::with_capacity_in(len, alloc);
-    let mut pre_remat_count = 0u32;
-    for inst in 0..len {
-        if skip_alloc.get(inst).copied().unwrap_or(false)
-            || !has_any_use.get(inst).copied().unwrap_or(false)
-        {
-            pre_remat.push(AllocLoc::None);
-            continue;
-        }
-        if let Some(cval) = remat_val.get(inst).copied().flatten() {
-            let one_inst = const_mat_cost(cval) == 1;
-            let crosses = val_crosses_call.get(inst).copied().unwrap_or(false);
-            let depth = max_use_depth.get(inst).copied().unwrap_or(0);
-            if crosses && one_inst && (depth == 0 || cval == 0) {
-                pre_remat.push(AllocLoc::RematConst(cval));
-                pre_remat_count += 1;
+        // 1c. Pre-rematerialize cheap call-crossing 1-inst constants and cold-only `DataAddr`/`FuncAddr`
+        //     so they NEVER burn callee-saved GPRs (`x19..x28`) or execute dead `adrp + add` in hot prologues!
+        let mut pre_remat_count = 0u32;
+        for inst in 0..len {
+            if skip_alloc.at(inst)
+                || !has_flag(exact_flags, inst, EXACT_HAS_ANY_USE)
+            {
                 continue;
             }
+            if let Some(cval) = remat_val.get(inst).copied().flatten() {
+                let one_inst = const_mat_cost(cval) == 1;
+                let crosses = has_flag(exact_flags, inst, EXACT_VAL_CROSSES_CALL);
+                let depth = max_use_depth.get(inst).copied().unwrap_or(0);
+                if crosses && one_inst && (depth == 0 || cval == 0) {
+                    if let Some(slot) = pre_remat.get_mut(inst) {
+                        *slot = AllocLoc::RematConst(cval);
+                    }
+                    pre_remat_count += 1;
+                    continue;
+                }
+            }
+            if matches!(view.op(inst), Op::DataAddr | Op::FuncAddr)
+                && !has_flag(exact_flags, inst, EXACT_HAS_HOT_USE)
+            {
+                if let Some(slot) = pre_remat.get_mut(inst) {
+                    *slot = AllocLoc::RematGlobal(u32_of(inst));
+                }
+                pre_remat_count += 1;
+            }
         }
-        if matches!(view.op(inst), Op::DataAddr | Op::FuncAddr)
-            && !has_hot_use.get(inst).copied().unwrap_or(true)
-        {
-            pre_remat.push(AllocLoc::RematGlobal(u32_of(inst)));
-            pre_remat_count += 1;
-            continue;
+        let pre_remat: &[AllocLoc] = pre_remat;
+
+        let vals_interfere = |u: usize, v: usize| -> bool {
+            if u == v || val_words == 0 {
+                return false;
+            }
+            let (Some(&uid), Some(&vid)) = (val_id.get(u), val_id.get(v)) else {
+                return false;
+            };
+            if uid == NO_VAL || vid == NO_VAL {
+                return false;
+            }
+            let ui = idx(uid);
+            let vi = idx(vid);
+            interf
+                .get(ui.saturating_mul(val_words) + (vi >> 6))
+                .is_some_and(|&w| (w & (1u64 << (vi & 63))) != 0)
+        };
+
+        // 2. Coalescing hints: entry params (incl. `sret` in X8), return value (`X0`/`V0`),
+        //    block-param (`phi`) back-edges & non-interfering forward edges, and in-place 2-address
+        //    accumulators (`fmla`/`mla`/`ins`/`add`/`sub`).
+        seed_abi_and_return_hints(view, alias_of, os, hint);
+
+        // Compact symmetric per-value phi-copy affinity CSR (`phi_adj_off`, `phi_adj`), coalescable
+        // edge cost list (`coalesce_edges`), and per-CFG-edge parallel-copy ranges (`edge_groups`)
+        // for bidirectional multi-edge coalescing, immediate joint co-coloring, and cycle-swap cost
+        // modeling.
+        let mut coalesce_edges: Vec<(u32, u32, u64), A> = Vec::new_in(alloc);
+        let mut edge_groups: Vec<(u32, u32), A> = Vec::new_in(alloc);
+        let (phi_adj_off, phi_adj) = {
+            let mut phi_raw: Vec<(u32, u32, u32, u32), A> = Vec::new_in(alloc);
+            for b in 0..blocks {
+                let term = view.terminator(Block(u32_of(b)));
+                if view.op(term) == Op::Return {
+                    continue;
+                }
+                let b_depth = block_depth.get(b).copied().unwrap_or(0);
+                let b_rpo = rpo_idx.get(b).copied().unwrap_or(0);
+                let b_rpo_u32 = u32_of(b_rpo);
+                for_each_edge(view, term, |target_block, args_start, args_len| {
+                    let target_params = view.params(Block(target_block));
+                    let n = args_len.min(target_params.len());
+                    let is_back = rpo_idx.get(idx(target_block)).copied().unwrap_or(blocks) <= b_rpo;
+                    let target_cold = if let Some(bl) = layout {
+                        bl.is_cold.get(idx(target_block)).copied().unwrap_or(false)
+                    } else {
+                        has_flag(blk_flags, idx(target_block), BLK_IS_COLD)
+                    };
+                    let eff_depth = if target_cold && !is_back { 0 } else { b_depth };
+                    let depth_prio = eff_depth.saturating_add(1).min(FWD_EDGE_PRIO_MAX);
+                    let edge_prio = if is_back { BACK_EDGE_PRIO_BIT | depth_prio } else { depth_prio };
+                    let fallback_weight = (1u64 << eff_depth.min(3).saturating_mul(7))
+                        .saturating_mul(if is_back { 2 } else { 1 });
+                    let edge_weight = if let Some(bl) = layout {
+                        let solved_w = bl
+                            .edge_weight_between(b, idx(target_block))
+                            .min(MAX_EDGE_WEIGHT);
+                        if solved_w > 0 {
+                            solved_w.saturating_mul(if is_back { 2 } else { 1 })
+                        } else {
+                            fallback_weight
+                        }
+                    } else {
+                        fallback_weight
+                    };
+                    let group_start = coalesce_edges.len();
+                    if let Some(args) = view.extra.get(args_start..args_start + n) {
+                        for (k, &arg_raw) in args.iter().enumerate() {
+                            let p = target_params.start + k;
+                            let arg = resolve_alias(alias_of, idx(arg_raw));
+                            if arg >= len
+                                || p >= len
+                                || arg == p
+                                || pre_remat.get(arg).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
+                                || pre_remat.get(p).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
+                            {
+                                continue;
+                            }
+                            let p_ty = view.tys.get(p).copied().map_or(Ty::NONE, Ty);
+                            let arg_ty = view.tys.get(arg).copied().map_or(Ty::NONE, Ty);
+                            let bank = reg_bank(view, arg_ty);
+                            if bank == 0 || bank != reg_bank(view, p_ty) {
+                                continue;
+                            }
+                            if vals_interfere(arg, p) {
+                                continue;
+                            }
+                            let arg_u32 = u32_of(arg);
+                            let p_u32 = u32_of(p);
+                            if !skip_alloc.at(arg)
+                                && !skip_alloc.at(p)
+                                && val_id.get(arg).copied().unwrap_or(NO_VAL) != NO_VAL
+                                && val_id.get(p).copied().unwrap_or(NO_VAL) != NO_VAL
+                            {
+                                phi_raw.push((arg_u32, p_u32, edge_prio, b_rpo_u32));
+                                phi_raw.push((p_u32, arg_u32, edge_prio, b_rpo_u32));
+                                coalesce_edges.push((arg_u32, p_u32, edge_weight));
+                            }
+                            if arg > p {
+                                let cur = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
+                                let cur_prio = phi_prio.get(arg).copied().unwrap_or(0);
+                                if cur == u32::MAX || edge_prio > cur_prio {
+                                    if let Some(slot) = phi_partner.get_mut(arg) {
+                                        *slot = p_u32;
+                                    }
+                                    if let Some(pslot) = phi_prio.get_mut(arg) {
+                                        *pslot = edge_prio;
+                                    }
+                                    if is_back
+                                        && !skip_alloc.at(arg)
+                                        && remat_val.get(arg).copied().flatten().is_none()
+                                        && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
+                                    {
+                                        set_flag(exact_flags, arg, EXACT_IS_BACK_PHI_ARG, true);
+                                        let cur_bp = back_partner_of.get(p).copied().unwrap_or(u32::MAX);
+                                        let cur_bp_prio = back_partner_prio.get(p).copied().unwrap_or(0);
+                                        if cur_bp == u32::MAX || edge_prio > cur_bp_prio {
+                                            if let Some(bpslot) = back_partner_of.get_mut(p) {
+                                                *bpslot = arg_u32;
+                                            }
+                                            if let Some(bppslot) = back_partner_prio.get_mut(p) {
+                                                *bppslot = edge_prio;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if remat_val.get(arg).copied().flatten().is_none()
+                                && (!has_flag(exact_flags, p, EXACT_VAL_CROSSES_CALL)
+                                    || has_flag(exact_flags, arg, EXACT_VAL_CROSSES_CALL))
+                            {
+                                let cur = phi_partner.get(p).copied().unwrap_or(u32::MAX);
+                                let cur_prio = phi_prio.get(p).copied().unwrap_or(0);
+                                if cur == arg_u32 {
+                                    if let Some(pslot) = phi_prio.get_mut(p) {
+                                        *pslot = merge_phi_prio(cur_prio, edge_prio);
+                                    }
+                                } else if cur == u32::MAX || edge_prio > cur_prio {
+                                    if let Some(slot) = phi_partner.get_mut(p) {
+                                        *slot = arg_u32;
+                                    }
+                                    if let Some(pslot) = phi_prio.get_mut(p) {
+                                        *pslot = edge_prio;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let group_end = coalesce_edges.len();
+                    let group_len = group_end.saturating_sub(group_start);
+                    if (2..=MAX_PARALLEL_COPY_GROUP).contains(&group_len)
+                        && edge_groups.len() < MAX_EDGE_GROUPS
+                    {
+                        edge_groups.push((u32_of(group_start), u32_of(group_end)));
+                    }
+                });
+            }
+
+            // Deduplicate & accumulate priorities per `(src, dst)` pair, keeping earliest edge RPO,
+            // then sort each node's neighbors by descending priority, ascending edge RPO (favoring
+            // earlier branches such as Position 0 over Position 1 at equal loop depth), and
+            // deterministic ascending `neighbor_inst` tie-break.
+            phi_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut phi_dedup: Vec<(u32, u32, u32, u32), A> = Vec::with_capacity_in(phi_raw.len(), alloc);
+            for &(u, v, prio, edge_rpo) in &phi_raw {
+                if let Some(last) = phi_dedup.last_mut()
+                    && last.0 == u
+                    && last.1 == v
+                {
+                    last.2 = merge_phi_prio(last.2, prio);
+                    if edge_rpo < last.3 {
+                        last.3 = edge_rpo;
+                    }
+                    continue;
+                }
+                phi_dedup.push((u, v, prio, edge_rpo));
+            }
+            phi_dedup.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+
+            let mut off: Vec<u32, A> = Vec::with_capacity_in(len + 1, alloc);
+            let mut adj: Vec<(u32, u32), A> = Vec::with_capacity_in(phi_dedup.len(), alloc);
+            let mut cur_idx = 0usize;
+            for u in 0..len {
+                off.push(u32_of(adj.len()));
+                let u_u32 = u32_of(u);
+                while let Some(&(src, dst, prio, _)) = phi_dedup.get(cur_idx) {
+                    if src != u_u32 {
+                        break;
+                    }
+                    adj.push((dst, prio));
+                    cur_idx += 1;
+                }
+            }
+            off.push(u32_of(adj.len()));
+            (off, adj)
+        };
+
+        // Propagate loop back-edge `phi_partner` backward through in-place accumulator chains.
+        for inst in (0..len).rev() {
+            if skip_alloc.at(inst)
+                || pre_remat.get(inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
+            {
+                continue;
+            }
+            let partner = phi_partner.get(inst).copied().unwrap_or(u32::MAX);
+            if partner == u32::MAX {
+                continue;
+            }
+            let pi = idx(partner);
+            if let Some(acc) =
+                preferred_inplace_operand(view, skip_alloc, alias_of, |vi| vi < inst, |ci| !vals_interfere(inst, ci), inst)
+            {
+                if acc > pi
+                    && pre_remat.get(acc).copied().unwrap_or(AllocLoc::None) == AllocLoc::None
+                    && !vals_interfere(inst, acc)
+                    && phi_partner.get(acc).copied() == Some(u32::MAX)
+                {
+                    if let Some(slot) = phi_partner.get_mut(acc) {
+                        *slot = partner;
+                    }
+                }
+            }
         }
-        pre_remat.push(AllocLoc::None);
-    }
+
+        // Coalesce destructive 2-address accumulators & zero-copy ops into non-interfering source operands.
+        for inst in 0..len {
+            if skip_alloc.at(inst)
+                || pre_remat.get(inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
+            {
+                continue;
+            }
+            if phi_partner.get(inst).copied() != Some(u32::MAX) || !is_rbw(view, inst) {
+                continue;
+            }
+            if let Some(src) =
+                preferred_inplace_operand(view, skip_alloc, alias_of, |vi| vi < inst, |ci| !vals_interfere(inst, ci), inst)
+            {
+                if pre_remat.get(src).copied().unwrap_or(AllocLoc::None) == AllocLoc::None
+                    && remat_val.get(src).copied().flatten().is_none()
+                    && !matches!(view.op(src), Op::DataAddr | Op::FuncAddr)
+                    && !vals_interfere(inst, src)
+                {
+                    if let Some(slot) = phi_partner.get_mut(inst) {
+                        *slot = u32_of(src);
+                    }
+                }
+            }
+        }
+
+        propagate_extract_lane0_hints(view, hint, (0..len).rev());
+
+        // Boost loop back-edge phi arguments by +1 before backward `phi_partner` propagation so
+        // Phase 2 colors `loop_param` -> `back_phi_arg` (claiming `loop_param`'s reg) -> same-depth temp.
+        for arg in 0..len {
+            if has_flag(exact_flags, arg, EXACT_IS_BACK_PHI_ARG) {
+                if let Some(w) = use_weight.get_mut(arg) {
+                    *w = w.saturating_add(1);
+                }
+            }
+        }
+
+        // Propagate priority weights and return-value hints backward along `phi_partner` chains.
+        for arg in (0..len).rev() {
+            let p = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
+            if p != u32::MAX {
+                let pi = idx(p);
+                if remat_val.get(pi).copied().flatten().is_none()
+                    && !matches!(view.op(pi), Op::DataAddr | Op::FuncAddr)
+                {
+                    let aw = use_weight.get(arg).copied().unwrap_or(0).saturating_add(1);
+                    if let Some(pw) = use_weight.get_mut(pi) {
+                        if aw > *pw {
+                            *pw = aw;
+                        }
+                    }
+                }
+                let ah = hint.get(arg).copied().unwrap_or(NO_REG);
+                if ah != NO_REG {
+                    if let Some(ph) = hint.get_mut(pi) {
+                        if *ph == NO_REG {
+                            *ph = ah;
+                        }
+                    }
+                }
+            }
+        }
+
+        (
+            call_positions,
+            val_inst,
+            val_words,
+            interf,
+            pre_remat_count,
+            coalesce_edges,
+            edge_groups,
+            phi_adj_off,
+            phi_adj,
+        )
+    };
+    drop(blk_soa);
+
+    let (
+        exact_flags,
+        use_weight,
+        def_weight,
+        max_use_depth,
+        remat_val,
+        val_id,
+        val_crossed_clobbers,
+    ) = inst_core.columns();
+    let (pre_remat, hint, phi_partner, _phi_prio, back_partner_of, back_partner_prio) =
+        inst_hint.columns();
 
     let vals_interfere = |u: usize, v: usize| -> bool {
         if u == v || val_words == 0 {
@@ -3939,296 +4420,6 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
             .is_some_and(|&w| (w & (1u64 << (vi & 63))) != 0)
     };
 
-    // 2. Coalescing hints: entry params (incl. `sret` in X8), return value (`X0`/`V0`),
-    //    block-param (`phi`) back-edges & non-interfering forward edges, and in-place 2-address
-    //    accumulators (`fmla`/`mla`/`ins`/`add`/`sub`).
-    let mut hint: Vec<u8, A> = Vec::with_capacity_in(len, alloc);
-    let mut phi_partner: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut phi_prio: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut is_back_phi_arg: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut back_partner_of: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut back_partner_prio: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        hint.push(NO_REG);
-        phi_partner.push(u32::MAX);
-        phi_prio.push(0);
-        is_back_phi_arg.push(false);
-        back_partner_of.push(u32::MAX);
-        back_partner_prio.push(0);
-    }
-
-    seed_abi_and_return_hints(view, alias_of, os, &mut hint);
-
-    // Compact symmetric per-value phi-copy affinity CSR (`phi_adj_off`, `phi_adj`), coalescable
-    // edge cost list (`coalesce_edges`), and per-CFG-edge parallel-copy ranges (`edge_groups`)
-    // for bidirectional multi-edge coalescing, immediate joint co-coloring, and cycle-swap cost
-    // modeling.
-    let mut coalesce_edges: Vec<(u32, u32, u64), A> = Vec::new_in(alloc);
-    let mut edge_groups: Vec<(u32, u32), A> = Vec::new_in(alloc);
-    let (phi_adj_off, phi_adj) = {
-        let mut phi_raw: Vec<(u32, u32, u32, u32), A> = Vec::new_in(alloc);
-        for b in 0..blocks {
-            let term = view.terminator(Block(u32_of(b)));
-            if view.op(term) == Op::Return {
-                continue;
-            }
-            let b_depth = block_depth.get(b).copied().unwrap_or(0);
-            let b_rpo = rpo_idx.get(b).copied().unwrap_or(0);
-            let b_rpo_u32 = u32_of(b_rpo);
-            for_each_edge(view, term, |target_block, args_start, args_len| {
-                let target_params = view.params(Block(target_block));
-                let n = args_len.min(target_params.len());
-                let is_back = rpo_idx.get(idx(target_block)).copied().unwrap_or(blocks) <= b_rpo;
-                let target_cold = if let Some(bl) = layout {
-                    bl.is_cold.get(idx(target_block)).copied().unwrap_or(false)
-                } else {
-                    is_cold_block.get(idx(target_block)).copied().unwrap_or(false)
-                };
-                let eff_depth = if target_cold && !is_back { 0 } else { b_depth };
-                let depth_prio = eff_depth.saturating_add(1).min(FWD_EDGE_PRIO_MAX);
-                let edge_prio = if is_back { BACK_EDGE_PRIO_BIT | depth_prio } else { depth_prio };
-                let fallback_weight = (1u64 << eff_depth.min(3).saturating_mul(7))
-                    .saturating_mul(if is_back { 2 } else { 1 });
-                let edge_weight = if let Some(bl) = layout {
-                    let solved_w = bl
-                        .edge_weight_between(b, idx(target_block))
-                        .min(MAX_EDGE_WEIGHT);
-                    if solved_w > 0 {
-                        solved_w.saturating_mul(if is_back { 2 } else { 1 })
-                    } else {
-                        fallback_weight
-                    }
-                } else {
-                    fallback_weight
-                };
-                let group_start = coalesce_edges.len();
-                if let Some(args) = view.extra.get(args_start..args_start + n) {
-                    for (k, &arg_raw) in args.iter().enumerate() {
-                        let p = target_params.start + k;
-                        let arg = resolve_alias(alias_of, idx(arg_raw));
-                        if arg >= len
-                            || p >= len
-                            || arg == p
-                            || pre_remat.get(arg).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
-                            || pre_remat.get(p).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
-                        {
-                            continue;
-                        }
-                        let p_ty = view.tys.get(p).copied().map_or(Ty::NONE, Ty);
-                        let arg_ty = view.tys.get(arg).copied().map_or(Ty::NONE, Ty);
-                        let bank = reg_bank(view, arg_ty);
-                        if bank == 0 || bank != reg_bank(view, p_ty) {
-                            continue;
-                        }
-                        if vals_interfere(arg, p) {
-                            continue;
-                        }
-                        let arg_u32 = u32_of(arg);
-                        let p_u32 = u32_of(p);
-                        if !skip_alloc.get(arg).copied().unwrap_or(false)
-                            && !skip_alloc.get(p).copied().unwrap_or(false)
-                            && val_id.get(arg).copied().unwrap_or(NO_VAL) != NO_VAL
-                            && val_id.get(p).copied().unwrap_or(NO_VAL) != NO_VAL
-                        {
-                            phi_raw.push((arg_u32, p_u32, edge_prio, b_rpo_u32));
-                            phi_raw.push((p_u32, arg_u32, edge_prio, b_rpo_u32));
-                            coalesce_edges.push((arg_u32, p_u32, edge_weight));
-                        }
-                        if arg > p {
-                            let cur = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
-                            let cur_prio = phi_prio.get(arg).copied().unwrap_or(0);
-                            if cur == u32::MAX || edge_prio > cur_prio {
-                                if let Some(slot) = phi_partner.get_mut(arg) {
-                                    *slot = p_u32;
-                                }
-                                if let Some(pslot) = phi_prio.get_mut(arg) {
-                                    *pslot = edge_prio;
-                                }
-                                if is_back
-                                    && !skip_alloc.get(arg).copied().unwrap_or(false)
-                                    && remat_val.get(arg).copied().flatten().is_none()
-                                    && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
-                                {
-                                    if let Some(bslot) = is_back_phi_arg.get_mut(arg) {
-                                        *bslot = true;
-                                    }
-                                    let cur_bp = back_partner_of.get(p).copied().unwrap_or(u32::MAX);
-                                    let cur_bp_prio = back_partner_prio.get(p).copied().unwrap_or(0);
-                                    if cur_bp == u32::MAX || edge_prio > cur_bp_prio {
-                                        if let Some(bpslot) = back_partner_of.get_mut(p) {
-                                            *bpslot = arg_u32;
-                                        }
-                                        if let Some(bppslot) = back_partner_prio.get_mut(p) {
-                                            *bppslot = edge_prio;
-                                        }
-                                    }
-                                }
-                            }
-                        } else if remat_val.get(arg).copied().flatten().is_none()
-                            && (!val_crosses_call.get(p).copied().unwrap_or(false)
-                                || val_crosses_call.get(arg).copied().unwrap_or(false))
-                        {
-                            let cur = phi_partner.get(p).copied().unwrap_or(u32::MAX);
-                            let cur_prio = phi_prio.get(p).copied().unwrap_or(0);
-                            if cur == arg_u32 {
-                                if let Some(pslot) = phi_prio.get_mut(p) {
-                                    *pslot = merge_phi_prio(cur_prio, edge_prio);
-                                }
-                            } else if cur == u32::MAX || edge_prio > cur_prio {
-                                if let Some(slot) = phi_partner.get_mut(p) {
-                                    *slot = arg_u32;
-                                }
-                                if let Some(pslot) = phi_prio.get_mut(p) {
-                                    *pslot = edge_prio;
-                                }
-                            }
-                        }
-                    }
-                }
-                let group_end = coalesce_edges.len();
-                let group_len = group_end.saturating_sub(group_start);
-                if (2..=MAX_PARALLEL_COPY_GROUP).contains(&group_len)
-                    && edge_groups.len() < MAX_EDGE_GROUPS
-                {
-                    edge_groups.push((u32_of(group_start), u32_of(group_end)));
-                }
-            });
-        }
-
-        // Deduplicate & accumulate priorities per `(src, dst)` pair, keeping earliest edge RPO,
-        // then sort each node's neighbors by descending priority, ascending edge RPO (favoring
-        // earlier branches such as Position 0 over Position 1 at equal loop depth), and
-        // deterministic ascending `neighbor_inst` tie-break.
-        phi_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut phi_dedup: Vec<(u32, u32, u32, u32), A> = Vec::with_capacity_in(phi_raw.len(), alloc);
-        for &(u, v, prio, edge_rpo) in &phi_raw {
-            if let Some(last) = phi_dedup.last_mut()
-                && last.0 == u
-                && last.1 == v
-            {
-                last.2 = merge_phi_prio(last.2, prio);
-                if edge_rpo < last.3 {
-                    last.3 = edge_rpo;
-                }
-                continue;
-            }
-            phi_dedup.push((u, v, prio, edge_rpo));
-        }
-        phi_dedup.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-
-        let mut off: Vec<u32, A> = Vec::with_capacity_in(len + 1, alloc);
-        let mut adj: Vec<(u32, u32), A> = Vec::with_capacity_in(phi_dedup.len(), alloc);
-        let mut cur_idx = 0usize;
-        for u in 0..len {
-            off.push(u32_of(adj.len()));
-            let u_u32 = u32_of(u);
-            while let Some(&(src, dst, prio, _)) = phi_dedup.get(cur_idx) {
-                if src != u_u32 {
-                    break;
-                }
-                adj.push((dst, prio));
-                cur_idx += 1;
-            }
-        }
-        off.push(u32_of(adj.len()));
-        (off, adj)
-    };
-
-    // Propagate loop back-edge `phi_partner` backward through in-place accumulator chains.
-    for inst in (0..len).rev() {
-        if skip_alloc.get(inst).copied().unwrap_or(false)
-            || pre_remat.get(inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
-        {
-            continue;
-        }
-        let partner = phi_partner.get(inst).copied().unwrap_or(u32::MAX);
-        if partner == u32::MAX {
-            continue;
-        }
-        let pi = idx(partner);
-        if let Some(acc) =
-            preferred_inplace_operand(view, skip_alloc, alias_of, |vi| vi < inst, |ci| !vals_interfere(inst, ci), inst)
-        {
-            if acc > pi
-                && pre_remat.get(acc).copied().unwrap_or(AllocLoc::None) == AllocLoc::None
-                && !vals_interfere(inst, acc)
-                && phi_partner.get(acc).copied() == Some(u32::MAX)
-            {
-                if let Some(slot) = phi_partner.get_mut(acc) {
-                    *slot = partner;
-                }
-            }
-        }
-    }
-
-    // Coalesce destructive 2-address accumulators & zero-copy ops into non-interfering source operands.
-    for inst in 0..len {
-        if skip_alloc.get(inst).copied().unwrap_or(false)
-            || pre_remat.get(inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
-        {
-            continue;
-        }
-        if phi_partner.get(inst).copied() != Some(u32::MAX) || !is_rbw(view, inst) {
-            continue;
-        }
-        if let Some(src) =
-            preferred_inplace_operand(view, skip_alloc, alias_of, |vi| vi < inst, |ci| !vals_interfere(inst, ci), inst)
-        {
-            if pre_remat.get(src).copied().unwrap_or(AllocLoc::None) == AllocLoc::None
-                && remat_val.get(src).copied().flatten().is_none()
-                && !matches!(view.op(src), Op::DataAddr | Op::FuncAddr)
-                && !vals_interfere(inst, src)
-            {
-                if let Some(slot) = phi_partner.get_mut(inst) {
-                    *slot = u32_of(src);
-                }
-            }
-        }
-    }
-
-    propagate_extract_lane0_hints(view, &mut hint, (0..len).rev());
-
-    // Boost loop back-edge phi arguments by +1 before backward `phi_partner` propagation so
-    // Phase 2 colors `loop_param` -> `back_phi_arg` (claiming `loop_param`'s reg) -> same-depth temp.
-    for (arg, &is_back_arg) in is_back_phi_arg.iter().enumerate() {
-        if is_back_arg {
-            if let Some(w) = use_weight.get_mut(arg) {
-                *w = w.saturating_add(1);
-            }
-        }
-    }
-
-    // Propagate priority weights and return-value hints backward along `phi_partner` chains.
-    for arg in (0..len).rev() {
-        let p = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
-        if p != u32::MAX {
-            let pi = idx(p);
-            if remat_val.get(pi).copied().flatten().is_none()
-                && !matches!(view.op(pi), Op::DataAddr | Op::FuncAddr)
-            {
-                let aw = use_weight.get(arg).copied().unwrap_or(0).saturating_add(1);
-                if let Some(pw) = use_weight.get_mut(pi) {
-                    if aw > *pw {
-                        *pw = aw;
-                    }
-                }
-            }
-            let ah = hint.get(arg).copied().unwrap_or(NO_REG);
-            if ah != NO_REG {
-                if let Some(ph) = hint.get_mut(pi) {
-                    if *ph == NO_REG {
-                        *ph = ah;
-                    }
-                }
-            }
-        }
-    }
-
     #[derive(Clone, Copy)]
     struct Candidate {
         inst: usize,
@@ -4238,7 +4429,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
     }
     let mut prog_order: Vec<Candidate, A> = Vec::with_capacity_in(len, alloc);
     for inst in 0..len {
-        if skip_alloc.get(inst).copied().unwrap_or(false)
+        if skip_alloc.at(inst)
             || pre_remat.get(inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None
         {
             continue;
@@ -4311,9 +4502,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
 
     let run_coloring = |order: &[Candidate]| -> Result<ColoringResult<A>, RegAllocError> {
         let mut loc_try: Vec<AllocLoc, A> = Vec::with_capacity_in(len, alloc);
-        for &loc in &pre_remat {
-            loc_try.push(loc);
-        }
+        loc_try.extend_from_slice(pre_remat);
         let busy_len = 32usize.saturating_mul(val_words);
         let mut gpr_busy: Vec<u64, A> = Vec::with_capacity_in(busy_len, alloc);
         let mut fp_busy: Vec<u64, A> = Vec::with_capacity_in(busy_len, alloc);
@@ -4368,7 +4557,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
                     if loc_try.get(u_inst).copied().unwrap_or(AllocLoc::None) != AllocLoc::None {
                         continue;
                     }
-                    let u_crosses_call = val_crosses_call.get(u_inst).copied().unwrap_or(false);
+                    let u_crosses_call = has_flag(exact_flags, u_inst, EXACT_VAL_CROSSES_CALL);
                     let u_clobbers = if u_crosses_call {
                         val_crossed_clobbers
                             .get(u_inst)
@@ -4460,7 +4649,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
             };
             let secondary_hint = hint.get(inst).copied().unwrap_or(NO_REG);
 
-            let crosses_call = val_crosses_call.get(inst).copied().unwrap_or(false);
+            let crosses_call = has_flag(exact_flags, inst, EXACT_VAL_CROSSES_CALL);
             let crossed_clobbers = val_crossed_clobbers
                 .get(inst)
                 .copied()
@@ -4639,7 +4828,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
                         if view.tys.get(si).copied().map(Ty) != Some(Ty::I128) {
                             return None;
                         }
-                        if !skip_alloc.get(si).copied().unwrap_or(false) {
+                        if !skip_alloc.at(si) {
                             match loc_try.get(si).copied() {
                                 Some(AllocLoc::GprPair(lo, _)) => Some(lo),
                                 _ => None,
@@ -4681,7 +4870,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
                     if loc_try.get(bpi).copied().unwrap_or(AllocLoc::None) != AllocLoc::None {
                         return None;
                     }
-                    if skip_alloc.get(bpi).copied().unwrap_or(false)
+                    if skip_alloc.at(bpi)
                         || remat_val.get(bpi).copied().flatten().is_some()
                         || matches!(view.op(bpi), Op::DataAddr | Op::FuncAddr)
                     {
@@ -4698,7 +4887,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
                     if vals_interfere(inst, bpi) {
                         return None;
                     }
-                    let crosses_call = val_crosses_call.get(bpi).copied().unwrap_or(false);
+                    let crosses_call = has_flag(exact_flags, bpi, EXACT_VAL_CROSSES_CALL);
                     let clobbers = val_crossed_clobbers
                         .get(bpi)
                         .copied()
@@ -4941,12 +5130,12 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
             view,
             alias_of,
             os,
-            &val_id,
+            val_id,
             &val_inst,
             val_words,
             &interf,
-            &val_crosses_call,
-            &val_crossed_clobbers,
+            FlagBitLookup { flags: exact_flags, bit: EXACT_VAL_CROSSES_CALL },
+            val_crossed_clobbers,
             &coalesce_edges,
             &edge_groups,
             abi_weight,
@@ -4972,6 +5161,14 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
     ))
 }
 
+#[inline]
+fn ls_intervals_conflict(s: usize, e: usize, s_rbw: bool, start: usize, end: usize, cur_rbw: bool) -> bool {
+    (start < e && s < end)
+        || start == s
+        || (start == e && !cur_rbw)
+        || (end == s && !s_rbw)
+}
+
 /// O(N log K) RPO-ordered linear-scan register allocator for mega-functions exceeding the
 /// exact-CFG bitmatrix budget (`num_vals > EXACT_CFG_MAX_VALS || blocks > EXACT_CFG_MAX_BLOCKS`).
 ///
@@ -4981,9 +5178,9 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
 #[allow(clippy::too_many_arguments)]
 fn allocate_linear_scan_rpo<A: Allocator + Copy>(
     view: &View<'_>,
-    skip_alloc: &[bool],
+    skip_alloc: impl BoolCol,
     alias_of: &[u32],
-    tail_calls: &[bool],
+    tail_calls: impl BoolCol,
     max_spill_slots: u32,
     os: crate::Os,
     call_clobbers: impl Fn(usize) -> CallClobbers,
@@ -4998,86 +5195,151 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
     //     in O(B + E) time with zero recursion.
     let (rpo_blocks, rpo_idx, block_depth) = compute_rpo_and_loop_depth(view, alloc);
 
-    let mut rpo_block_start: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut rpo_block_end: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        rpo_block_start.push(0);
-        rpo_block_end.push(0);
-    }
-    let mut rpo_pos: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
-    let mut rpo_to_inst: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
-    let mut inst_block: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        rpo_pos.push(0);
-        inst_block.push(0);
-    }
-    for &b in &rpo_blocks {
-        let b_start = rpo_to_inst.len();
-        let range = view.block(Block(u32_of(b)));
-        for inst in range {
-            let p = rpo_to_inst.len();
-            rpo_to_inst.push(inst);
-            if let Some(slot) = rpo_pos.get_mut(inst) {
-                *slot = p;
-            }
-            if let Some(slot) = inst_block.get_mut(inst) {
-                *slot = u32_of(b);
-            }
-        }
-        let b_end = rpo_to_inst.len();
-        if let Some(slot) = rpo_block_start.get_mut(b) {
-            *slot = b_start;
-        }
-        if let Some(slot) = rpo_block_end.get_mut(b) {
-            *slot = b_end;
-        }
-    }
+    let mut inst_core = LinScanInstCore::from_elem_in(
+        LinScanInstCoreRow {
+            rpo_pos: 0,
+            inst_block: 0,
+            last_use_pos: 0,
+            flags: 0,
+            use_weight: 0,
+            def_weight: 0,
+            max_use_depth: 0,
+            remat_val: None,
+        },
+        len,
+        alloc,
+    );
+    let mut inst_hint = LinScanInstHint::from_elem_in(
+        LinScanInstHintRow {
+            hint: NO_REG,
+            phi_partner: u32::MAX,
+            phi_prio: 0,
+            back_partner_of: u32::MAX,
+            back_partner_prio: 0,
+        },
+        len,
+        alloc,
+    );
+    let mut rpo_blk_soa = RpoBlockTable::from_elem_in(RpoBlockRow { start: 0, end: 0 }, blocks, alloc);
 
-    // 1. Compute RPO live intervals `[rpo_pos[def], last_use_pos[def]]`, sorted RPO call sites,
-    //    and loop-weighted spill priorities.
-    let mut last_use_pos: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
-    let mut has_any_use: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut use_weight: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut def_weight: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut max_use_depth: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut remat_val: Vec<Option<u64>, A> = Vec::with_capacity_in(len, alloc);
-    let mut call_rpo_positions: Vec<(usize, usize), A> = Vec::new_in(alloc);
-    let mut call_positions: Vec<usize, A> = Vec::new_in(alloc);
-    for i in 0..len {
-        last_use_pos.push(rpo_pos.get(i).copied().unwrap_or(0));
-        has_any_use.push(false);
-        use_weight.push(0);
-        def_weight.push(0);
-        max_use_depth.push(0);
-        remat_val.push(extract_remat_const(view, i));
-    }
+    let (rpo_to_inst, call_rpo_positions, call_positions) = {
+        let (
+            rpo_pos,
+            inst_block,
+            last_use_pos,
+            ls_flags,
+            use_weight,
+            def_weight,
+            max_use_depth,
+            remat_val,
+        ) = inst_core.columns_mut();
+        let (hint, phi_partner, phi_prio, back_partner_of, back_partner_prio) =
+            inst_hint.columns_mut();
+        let (rpo_block_start, rpo_block_end) = rpo_blk_soa.columns_mut();
 
-    for &b in &rpo_blocks {
-        let raw_depth = block_depth.get(b).copied().unwrap_or(0);
-        let depth = raw_depth.min(3);
-        let b_weight = 1u32 << depth.saturating_mul(7); // 1x outer, 128x depth-1, 16384x depth-2, 2097152x depth-3+
-        let range = view.block(Block(u32_of(b)));
-        for inst in range {
-            let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
-            if !skip_alloc.get(inst).copied().unwrap_or(false)
-                && is_clobbering_call_inst(view, tail_calls, inst)
-            {
-                call_rpo_positions.push((inst_pos, inst));
-                call_positions.push(inst);
-            }
-            if let Some(dw) = def_weight.get_mut(inst) {
-                *dw = b_weight;
-            }
-            if remat_val.get(inst).copied().flatten().is_none() {
-                if let Some(w) = use_weight.get_mut(inst) {
-                    *w = w.saturating_add(b_weight);
+        let mut rpo_to_inst: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
+        for &b in &rpo_blocks {
+            let b_start = rpo_to_inst.len();
+            let range = view.block(Block(u32_of(b)));
+            for inst in range {
+                let p = rpo_to_inst.len();
+                rpo_to_inst.push(inst);
+                if let Some(slot) = rpo_pos.get_mut(inst) {
+                    *slot = p;
+                }
+                if let Some(slot) = inst_block.get_mut(inst) {
+                    *slot = u32_of(b);
                 }
             }
-            for_each_use(view, inst, |v| {
-                let vi = idx(v);
-                if vi < len {
-                    if let Some(u) = has_any_use.get_mut(vi) {
-                        *u = true;
+            let b_end = rpo_to_inst.len();
+            if let Some(slot) = rpo_block_start.get_mut(b) {
+                *slot = b_start;
+            }
+            if let Some(slot) = rpo_block_end.get_mut(b) {
+                *slot = b_end;
+            }
+        }
+        let rpo_pos: &[usize] = rpo_pos;
+        let inst_block: &[u32] = inst_block;
+        let rpo_block_start: &[usize] = rpo_block_start;
+        let rpo_block_end: &[usize] = rpo_block_end;
+
+        // 1. Compute RPO live intervals `[rpo_pos[def], last_use_pos[def]]`, sorted RPO call sites,
+        //    and loop-weighted spill priorities.
+        let mut call_rpo_positions: Vec<(usize, usize), A> = Vec::new_in(alloc);
+        let mut call_positions: Vec<usize, A> = Vec::new_in(alloc);
+        for i in 0..len {
+            if let Some(lu) = last_use_pos.get_mut(i) {
+                *lu = rpo_pos.get(i).copied().unwrap_or(0);
+            }
+            if let Some(rv) = remat_val.get_mut(i) {
+                *rv = extract_remat_const(view, i);
+            }
+        }
+        let remat_val: &[Option<u64>] = remat_val;
+
+        for &b in &rpo_blocks {
+            let raw_depth = block_depth.get(b).copied().unwrap_or(0);
+            let depth = raw_depth.min(3);
+            let b_weight = 1u32 << depth.saturating_mul(7); // 1x outer, 128x depth-1, 16384x depth-2, 2097152x depth-3+
+            let range = view.block(Block(u32_of(b)));
+            for inst in range {
+                let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
+                if !skip_alloc.at(inst)
+                    && is_clobbering_call_inst(view, tail_calls, inst)
+                {
+                    call_rpo_positions.push((inst_pos, inst));
+                    call_positions.push(inst);
+                }
+                if let Some(dw) = def_weight.get_mut(inst) {
+                    *dw = b_weight;
+                }
+                if remat_val.get(inst).copied().flatten().is_none() {
+                    if let Some(w) = use_weight.get_mut(inst) {
+                        *w = w.saturating_add(b_weight);
+                    }
+                }
+                for_each_use(view, inst, |v| {
+                    let vi = idx(v);
+                    if vi < len {
+                        set_flag(ls_flags, vi, LS_HAS_ANY_USE, true);
+                        let imm_folded = remat_val
+                            .get(vi)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|cval| is_folded_imm_use(view, inst, vi, cval));
+                        if !imm_folded {
+                            if let Some(w) = use_weight.get_mut(vi) {
+                                *w = w.saturating_add(b_weight);
+                            }
+                            if let Some(md) = max_use_depth.get_mut(vi) {
+                                if raw_depth > *md {
+                                    *md = raw_depth;
+                                }
+                            }
+                        }
+                        if let Some(lu) = last_use_pos.get_mut(vi) {
+                            if inst_pos > *lu {
+                                *lu = inst_pos;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // Propagate fused producers' operand lifetimes and loop weights in reverse RPO order.
+        for &inst in rpo_to_inst.iter().rev() {
+            if skip_alloc.at(inst) {
+                let consumer_end = last_use_pos.get(inst).copied().unwrap_or(0);
+                let consumer_w = use_weight.get(inst).copied().unwrap_or(0);
+                let consumer_d = max_use_depth.get(inst).copied().unwrap_or(0);
+                for_each_use(view, inst, |v| {
+                    let vi = idx(v);
+                    if let Some(lu) = last_use_pos.get_mut(vi) {
+                        if consumer_end > *lu {
+                            *lu = consumer_end;
+                        }
                     }
                     let imm_folded = remat_val
                         .get(vi)
@@ -5086,390 +5348,336 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
                         .is_some_and(|cval| is_folded_imm_use(view, inst, vi, cval));
                     if !imm_folded {
                         if let Some(w) = use_weight.get_mut(vi) {
-                            *w = w.saturating_add(b_weight);
+                            if consumer_w > *w {
+                                *w = consumer_w;
+                            }
                         }
                         if let Some(md) = max_use_depth.get_mut(vi) {
-                            if raw_depth > *md {
-                                *md = raw_depth;
+                            if consumer_d > *md {
+                                *md = consumer_d;
                             }
-                        }
-                    }
-                    if let Some(lu) = last_use_pos.get_mut(vi) {
-                        if inst_pos > *lu {
-                            *lu = inst_pos;
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    // Propagate fused producers' operand lifetimes and loop weights in reverse RPO order.
-    for &inst in rpo_to_inst.iter().rev() {
-        if skip_alloc.get(inst).copied().unwrap_or(false) {
-            let consumer_end = last_use_pos.get(inst).copied().unwrap_or(0);
-            let consumer_w = use_weight.get(inst).copied().unwrap_or(0);
-            let consumer_d = max_use_depth.get(inst).copied().unwrap_or(0);
-            for_each_use(view, inst, |v| {
-                let vi = idx(v);
-                if let Some(lu) = last_use_pos.get_mut(vi) {
-                    if consumer_end > *lu {
-                        *lu = consumer_end;
-                    }
-                }
-                let imm_folded = remat_val
-                    .get(vi)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|cval| is_folded_imm_use(view, inst, vi, cval));
-                if !imm_folded {
-                    if let Some(w) = use_weight.get_mut(vi) {
-                        if consumer_w > *w {
-                            *w = consumer_w;
-                        }
-                    }
-                    if let Some(md) = max_use_depth.get_mut(vi) {
-                        if consumer_d > *md {
-                            *md = consumer_d;
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    // Extend RPO live intervals across backward RPO edges (loops & backward unwind edges) to a
-    // fixed point. Deduplicate by `target_start` (keeping max `ext_end`), and only scan values
-    // whose live interval crosses a block boundary.
-    let mut back_edges: Vec<(usize, usize), A> = Vec::new_in(alloc);
-    for &b in &rpo_blocks {
-        let term = view.terminator(Block(u32_of(b)));
-        let term_pos = rpo_pos.get(term).copied().unwrap_or(0);
-        let term_is_invoke = matches!(view.op(term), Op::Invoke | Op::InvokeIndirect);
-        for_each_edge(view, term, |target_block, _, _| {
-            let target_start = rpo_block_start.get(idx(target_block)).copied().unwrap_or(usize::MAX);
-            if target_start <= term_pos {
-                let ext_end = if term_is_invoke { term_pos.saturating_add(1) } else { term_pos };
-                back_edges.push((target_start, ext_end));
-            }
-        });
-    }
-    if !back_edges.is_empty() {
-        back_edges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-        let mut unique_edges: Vec<(usize, usize), A> = Vec::with_capacity_in(back_edges.len(), alloc);
-        for &(ts, ee) in &back_edges {
-            if unique_edges.last().is_none_or(|&(prev_ts, _)| prev_ts != ts) {
-                unique_edges.push((ts, ee));
-            }
-        }
-        let mut cross_vals: Vec<(usize, usize), A> = Vec::new_in(alloc);
-        let mut skip_list: Vec<usize, A> = Vec::new_in(alloc);
-        for (pos, &inst) in rpo_to_inst.iter().enumerate() {
-            if skip_alloc.get(inst).copied().unwrap_or(false) {
-                skip_list.push(inst);
-            }
-            if has_any_use.get(inst).copied().unwrap_or(false) {
-                let b = idx(inst_block.get(inst).copied().unwrap_or(0));
-                let b_end = rpo_block_end.get(b).copied().unwrap_or(0);
-                let lu = last_use_pos.get(inst).copied().unwrap_or(0);
-                if lu >= b_end {
-                    cross_vals.push((pos, inst));
-                }
-            }
-        }
-        loop {
-            let mut changed = false;
-            for &(target_start, ext_end) in &unique_edges {
-                let hi_idx = cross_vals.partition_point(|&(v_pos, _)| v_pos < target_start);
-                if let Some(slice) = cross_vals.get(..hi_idx) {
-                    for &(_, v) in slice {
-                        if let Some(lu) = last_use_pos.get_mut(v) {
-                            if *lu >= target_start && *lu < ext_end {
-                                *lu = ext_end;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-            for &inst in skip_list.iter().rev() {
-                let consumer_end = last_use_pos.get(inst).copied().unwrap_or(0);
-                for_each_use(view, inst, |v| {
-                    let vi = idx(v);
-                    if let Some(lu) = last_use_pos.get_mut(vi) {
-                        if consumer_end > *lu {
-                            *lu = consumer_end;
                         }
                     }
                 });
             }
         }
-    }
 
-    // 2. Coalescing hints in RPO order: entry params, return values, block-param forward/back edges,
-    //    and in-place 2-address accumulators.
-    let mut hint: Vec<u8, A> = Vec::with_capacity_in(len, alloc);
-    let mut phi_partner: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut phi_prio: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut is_back_phi_arg: Vec<bool, A> = Vec::with_capacity_in(len, alloc);
-    let mut back_partner_of: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mut back_partner_prio: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        hint.push(NO_REG);
-        phi_partner.push(u32::MAX);
-        phi_prio.push(0);
-        is_back_phi_arg.push(false);
-        back_partner_of.push(u32::MAX);
-        back_partner_prio.push(0);
-    }
-
-    seed_abi_and_return_hints(view, alias_of, os, &mut hint);
-
-    #[inline]
-    fn intervals_conflict(s: usize, e: usize, s_rbw: bool, start: usize, end: usize, cur_rbw: bool) -> bool {
-        (start < e && s < end)
-            || start == s
-            || (start == e && !cur_rbw)
-            || (end == s && !s_rbw)
-    }
-
-    let interval_crosses_call = |s_pos: usize, e_pos: usize| -> bool {
-        let first_call = call_rpo_positions.partition_point(|&(c_pos, _)| c_pos <= s_pos);
-        call_rpo_positions.get(first_call).is_some_and(|&(c_pos, _)| c_pos < e_pos)
-    };
-    for (rank, &b) in rpo_blocks.iter().enumerate() {
-        let term = view.terminator(Block(u32_of(b)));
-        if view.op(term) == Op::Return {
-            continue;
+        // Extend RPO live intervals across backward RPO edges (loops & backward unwind edges) to a
+        // fixed point. Deduplicate by `target_start` (keeping max `ext_end`), and only scan values
+        // whose live interval crosses a block boundary.
+        let mut back_edges: Vec<(usize, usize), A> = Vec::new_in(alloc);
+        for &b in &rpo_blocks {
+            let term = view.terminator(Block(u32_of(b)));
+            let term_pos = rpo_pos.get(term).copied().unwrap_or(0);
+            let term_is_invoke = matches!(view.op(term), Op::Invoke | Op::InvokeIndirect);
+            for_each_edge(view, term, |target_block, _, _| {
+                let target_start = rpo_block_start.get(idx(target_block)).copied().unwrap_or(usize::MAX);
+                if target_start <= term_pos {
+                    let ext_end = if term_is_invoke { term_pos.saturating_add(1) } else { term_pos };
+                    back_edges.push((target_start, ext_end));
+                }
+            });
         }
-        let b_depth = block_depth.get(b).copied().unwrap_or(0);
-        for_each_edge(view, term, |target_block, args_start, args_len| {
-            let target_params = view.params(Block(target_block));
-            let n = args_len.min(target_params.len());
-            let is_back = rpo_idx.get(idx(target_block)).copied().unwrap_or(blocks) <= rank;
-            let depth_prio = b_depth.saturating_add(1).min(FWD_EDGE_PRIO_MAX);
-            let back_prio = if is_back { BACK_EDGE_PRIO_BIT | depth_prio } else { 0 };
-            if let Some(args) = view.extra.get(args_start..args_start + n) {
-                for (k, &arg_raw) in args.iter().enumerate() {
-                    let p = target_params.start + k;
-                    let arg = resolve_alias(alias_of, idx(arg_raw));
-                    if arg >= len || p >= len || arg == p {
-                        continue;
+        if !back_edges.is_empty() {
+            back_edges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut unique_edges: Vec<(usize, usize), A> = Vec::with_capacity_in(back_edges.len(), alloc);
+            for &(ts, ee) in &back_edges {
+                if unique_edges.last().is_none_or(|&(prev_ts, _)| prev_ts != ts) {
+                    unique_edges.push((ts, ee));
+                }
+            }
+            let mut cross_vals: Vec<(usize, usize), A> = Vec::new_in(alloc);
+            let mut skip_list: Vec<usize, A> = Vec::new_in(alloc);
+            for (pos, &inst) in rpo_to_inst.iter().enumerate() {
+                if skip_alloc.at(inst) {
+                    skip_list.push(inst);
+                }
+                if has_flag(ls_flags, inst, LS_HAS_ANY_USE) {
+                    let b = idx(inst_block.get(inst).copied().unwrap_or(0));
+                    let b_end = rpo_block_end.get(b).copied().unwrap_or(0);
+                    let lu = last_use_pos.get(inst).copied().unwrap_or(0);
+                    if lu >= b_end {
+                        cross_vals.push((pos, inst));
                     }
-                    let p_ty = view.tys.get(p).copied().map_or(Ty::NONE, Ty);
-                    let arg_ty = view.tys.get(arg).copied().map_or(Ty::NONE, Ty);
-                    let bank = reg_bank(view, arg_ty);
-                    if bank == 0 || bank != reg_bank(view, p_ty) {
-                        continue;
-                    }
-                    let (Some(&p_start), Some(&arg_start)) = (rpo_pos.get(p), rpo_pos.get(arg)) else {
-                        continue;
-                    };
-                    if arg_start > p_start {
-                        let cur = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
-                        let cur_prio = phi_prio.get(arg).copied().unwrap_or(0);
-                        if cur == u32::MAX || back_prio > cur_prio {
-                            if let Some(slot) = phi_partner.get_mut(arg) {
-                                *slot = u32_of(p);
-                            }
-                            if let Some(pslot) = phi_prio.get_mut(arg) {
-                                *pslot = back_prio;
-                            }
-                            if is_back
-                                && !skip_alloc.get(arg).copied().unwrap_or(false)
-                                && remat_val.get(arg).copied().flatten().is_none()
-                                && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
-                            {
-                                if let Some(bslot) = is_back_phi_arg.get_mut(arg) {
-                                    *bslot = true;
+                }
+            }
+            loop {
+                let mut changed = false;
+                for &(target_start, ext_end) in &unique_edges {
+                    let hi_idx = cross_vals.partition_point(|&(v_pos, _)| v_pos < target_start);
+                    if let Some(slice) = cross_vals.get(..hi_idx) {
+                        for &(_, v) in slice {
+                            if let Some(lu) = last_use_pos.get_mut(v) {
+                                if *lu >= target_start && *lu < ext_end {
+                                    *lu = ext_end;
+                                    changed = true;
                                 }
-                                let p_end = last_use_pos.get(p).copied().unwrap_or(p_start).max(p_start);
-                                let arg_end = last_use_pos.get(arg).copied().unwrap_or(arg_start).max(arg_start);
-                                if !intervals_conflict(
-                                    p_start,
-                                    p_end,
-                                    is_rbw(view, p),
-                                    arg_start,
-                                    arg_end,
-                                    is_rbw(view, arg),
-                                ) {
-                                    let cur_bp = back_partner_of.get(p).copied().unwrap_or(u32::MAX);
-                                    let cur_bp_prio = back_partner_prio.get(p).copied().unwrap_or(0);
-                                    if cur_bp == u32::MAX || back_prio > cur_bp_prio {
-                                        if let Some(bpslot) = back_partner_of.get_mut(p) {
-                                            *bpslot = u32_of(arg);
-                                        }
-                                        if let Some(bppslot) = back_partner_prio.get_mut(p) {
-                                            *bppslot = back_prio;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                for &inst in skip_list.iter().rev() {
+                    let consumer_end = last_use_pos.get(inst).copied().unwrap_or(0);
+                    for_each_use(view, inst, |v| {
+                        let vi = idx(v);
+                        if let Some(lu) = last_use_pos.get_mut(vi) {
+                            if consumer_end > *lu {
+                                *lu = consumer_end;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let last_use_pos: &[usize] = last_use_pos;
+
+        // 2. Coalescing hints in RPO order: entry params, return values, block-param forward/back edges,
+        //    and in-place 2-address accumulators.
+        seed_abi_and_return_hints(view, alias_of, os, hint);
+
+        let interval_crosses_call = |s_pos: usize, e_pos: usize| -> bool {
+            let first_call = call_rpo_positions.partition_point(|&(c_pos, _)| c_pos <= s_pos);
+            call_rpo_positions.get(first_call).is_some_and(|&(c_pos, _)| c_pos < e_pos)
+        };
+        for (rank, &b) in rpo_blocks.iter().enumerate() {
+            let term = view.terminator(Block(u32_of(b)));
+            if view.op(term) == Op::Return {
+                continue;
+            }
+            let b_depth = block_depth.get(b).copied().unwrap_or(0);
+            for_each_edge(view, term, |target_block, args_start, args_len| {
+                let target_params = view.params(Block(target_block));
+                let n = args_len.min(target_params.len());
+                let is_back = rpo_idx.get(idx(target_block)).copied().unwrap_or(blocks) <= rank;
+                let depth_prio = b_depth.saturating_add(1).min(FWD_EDGE_PRIO_MAX);
+                let back_prio = if is_back { BACK_EDGE_PRIO_BIT | depth_prio } else { 0 };
+                if let Some(args) = view.extra.get(args_start..args_start + n) {
+                    for (k, &arg_raw) in args.iter().enumerate() {
+                        let p = target_params.start + k;
+                        let arg = resolve_alias(alias_of, idx(arg_raw));
+                        if arg >= len || p >= len || arg == p {
+                            continue;
+                        }
+                        let p_ty = view.tys.get(p).copied().map_or(Ty::NONE, Ty);
+                        let arg_ty = view.tys.get(arg).copied().map_or(Ty::NONE, Ty);
+                        let bank = reg_bank(view, arg_ty);
+                        if bank == 0 || bank != reg_bank(view, p_ty) {
+                            continue;
+                        }
+                        let (Some(&p_start), Some(&arg_start)) = (rpo_pos.get(p), rpo_pos.get(arg)) else {
+                            continue;
+                        };
+                        if arg_start > p_start {
+                            let cur = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
+                            let cur_prio = phi_prio.get(arg).copied().unwrap_or(0);
+                            if cur == u32::MAX || back_prio > cur_prio {
+                                if let Some(slot) = phi_partner.get_mut(arg) {
+                                    *slot = u32_of(p);
+                                }
+                                if let Some(pslot) = phi_prio.get_mut(arg) {
+                                    *pslot = back_prio;
+                                }
+                                if is_back
+                                    && !skip_alloc.at(arg)
+                                    && remat_val.get(arg).copied().flatten().is_none()
+                                    && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
+                                {
+                                    set_flag(ls_flags, arg, LS_IS_BACK_PHI_ARG, true);
+                                    let p_end = last_use_pos.get(p).copied().unwrap_or(p_start).max(p_start);
+                                    let arg_end = last_use_pos.get(arg).copied().unwrap_or(arg_start).max(arg_start);
+                                    if !ls_intervals_conflict(
+                                        p_start,
+                                        p_end,
+                                        is_rbw(view, p),
+                                        arg_start,
+                                        arg_end,
+                                        is_rbw(view, arg),
+                                    ) {
+                                        let cur_bp = back_partner_of.get(p).copied().unwrap_or(u32::MAX);
+                                        let cur_bp_prio = back_partner_prio.get(p).copied().unwrap_or(0);
+                                        if cur_bp == u32::MAX || back_prio > cur_bp_prio {
+                                            if let Some(bpslot) = back_partner_of.get_mut(p) {
+                                                *bpslot = u32_of(arg);
+                                            }
+                                            if let Some(bppslot) = back_partner_prio.get_mut(p) {
+                                                *bppslot = back_prio;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    } else if arg_start < p_start
-                        && !skip_alloc.get(arg).copied().unwrap_or(false)
-                        && !skip_alloc.get(p).copied().unwrap_or(false)
-                        && has_any_use.get(p).copied().unwrap_or(false)
-                        && remat_val.get(arg).copied().flatten().is_none()
-                        && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
-                    {
-                        let p_end = last_use_pos.get(p).copied().unwrap_or(p_start).max(p_start);
-                        let arg_end = last_use_pos.get(arg).copied().unwrap_or(arg_start).max(arg_start);
-                        if !intervals_conflict(
-                            p_start,
-                            p_end,
-                            is_rbw(view, p),
-                            arg_start,
-                            arg_end,
-                            is_rbw(view, arg),
-                        ) && (!interval_crosses_call(p_start, p_end)
-                            || interval_crosses_call(arg_start, arg_end))
+                        } else if arg_start < p_start
+                            && !skip_alloc.at(arg)
+                            && !skip_alloc.at(p)
+                            && has_flag(ls_flags, p, LS_HAS_ANY_USE)
+                            && remat_val.get(arg).copied().flatten().is_none()
+                            && !matches!(view.op(arg), Op::DataAddr | Op::FuncAddr)
                         {
-                            let arg_u32 = u32_of(arg);
-                            let cur = phi_partner.get(p).copied().unwrap_or(u32::MAX);
-                            let cur_prio = phi_prio.get(p).copied().unwrap_or(0);
-                            if cur == arg_u32 {
-                                if let Some(pslot) = phi_prio.get_mut(p) {
-                                    if cur_prio < BACK_EDGE_PRIO_BIT {
-                                        *pslot = merge_phi_prio(cur_prio, depth_prio);
-                                    }
-                                }
-                            } else if cur == u32::MAX || depth_prio > cur_prio {
-                                if let Some(slot) = phi_partner.get_mut(p) {
-                                    *slot = arg_u32;
-                                }
-                                if let Some(pslot) = phi_prio.get_mut(p) {
-                                    *pslot = depth_prio;
-                                }
-                            }
-                            // Also seed read-only joint-free lookup on `arg` for loop forward
-                            // edges (strictly lower priority than back-edges; never inserts out
-                            // of order into `BusySet::Monotonic`).
-                            if bank == 3 && depth_prio >= 2 {
-                                let p_u32 = u32_of(p);
-                                let cur_bp = back_partner_of.get(arg).copied().unwrap_or(u32::MAX);
-                                let cur_bp_prio = back_partner_prio.get(arg).copied().unwrap_or(0);
-                                if cur_bp == p_u32 {
-                                    if let Some(bppslot) = back_partner_prio.get_mut(arg) {
-                                        if cur_bp_prio < BACK_EDGE_PRIO_BIT {
-                                            *bppslot = merge_phi_prio(cur_bp_prio, depth_prio);
+                            let p_end = last_use_pos.get(p).copied().unwrap_or(p_start).max(p_start);
+                            let arg_end = last_use_pos.get(arg).copied().unwrap_or(arg_start).max(arg_start);
+                            if !ls_intervals_conflict(
+                                p_start,
+                                p_end,
+                                is_rbw(view, p),
+                                arg_start,
+                                arg_end,
+                                is_rbw(view, arg),
+                            ) && (!interval_crosses_call(p_start, p_end)
+                                || interval_crosses_call(arg_start, arg_end))
+                            {
+                                let arg_u32 = u32_of(arg);
+                                let cur = phi_partner.get(p).copied().unwrap_or(u32::MAX);
+                                let cur_prio = phi_prio.get(p).copied().unwrap_or(0);
+                                if cur == arg_u32 {
+                                    if let Some(pslot) = phi_prio.get_mut(p) {
+                                        if cur_prio < BACK_EDGE_PRIO_BIT {
+                                            *pslot = merge_phi_prio(cur_prio, depth_prio);
                                         }
                                     }
-                                } else if cur_bp == u32::MAX || depth_prio > cur_bp_prio {
-                                    if let Some(bpslot) = back_partner_of.get_mut(arg) {
-                                        *bpslot = p_u32;
+                                } else if cur == u32::MAX || depth_prio > cur_prio {
+                                    if let Some(slot) = phi_partner.get_mut(p) {
+                                        *slot = arg_u32;
                                     }
-                                    if let Some(bppslot) = back_partner_prio.get_mut(arg) {
-                                        *bppslot = depth_prio;
+                                    if let Some(pslot) = phi_prio.get_mut(p) {
+                                        *pslot = depth_prio;
+                                    }
+                                }
+                                // Also seed read-only joint-free lookup on `arg` for loop forward
+                                // edges (strictly lower priority than back-edges; never inserts out
+                                // of order into `BusySet::Monotonic`).
+                                if bank == 3 && depth_prio >= 2 {
+                                    let p_u32 = u32_of(p);
+                                    let cur_bp = back_partner_of.get(arg).copied().unwrap_or(u32::MAX);
+                                    let cur_bp_prio = back_partner_prio.get(arg).copied().unwrap_or(0);
+                                    if cur_bp == p_u32 {
+                                        if let Some(bppslot) = back_partner_prio.get_mut(arg) {
+                                            if cur_bp_prio < BACK_EDGE_PRIO_BIT {
+                                                *bppslot = merge_phi_prio(cur_bp_prio, depth_prio);
+                                            }
+                                        }
+                                    } else if cur_bp == u32::MAX || depth_prio > cur_bp_prio {
+                                        if let Some(bpslot) = back_partner_of.get_mut(arg) {
+                                            *bpslot = p_u32;
+                                        }
+                                        if let Some(bppslot) = back_partner_prio.get_mut(arg) {
+                                            *bppslot = depth_prio;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
-    }
+            });
+        }
 
-    // Propagate loop back-edge `phi_partner` backward through in-place accumulator chains (reverse RPO).
-    for &inst in rpo_to_inst.iter().rev() {
-        if skip_alloc.get(inst).copied().unwrap_or(false) {
-            continue;
-        }
-        let partner = phi_partner.get(inst).copied().unwrap_or(u32::MAX);
-        if partner == u32::MAX {
-            continue;
-        }
-        let pi = idx(partner);
-        let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
-        let pi_pos = rpo_pos.get(pi).copied().unwrap_or(usize::MAX);
-        if let Some(acc) = preferred_inplace_operand(
-            view,
-            skip_alloc,
-            alias_of,
-            |vi| rpo_pos.get(vi).copied().unwrap_or(usize::MAX) < inst_pos,
-            |ci| last_use_pos.get(ci).copied() == Some(inst_pos),
-            inst,
-        ) {
-            if rpo_pos.get(acc).copied().unwrap_or(0) > pi_pos
-                && last_use_pos.get(acc).copied() == Some(inst_pos)
-                && phi_partner.get(acc).copied() == Some(u32::MAX)
-            {
-                if let Some(slot) = phi_partner.get_mut(acc) {
-                    *slot = partner;
-                }
+        // Propagate loop back-edge `phi_partner` backward through in-place accumulator chains (reverse RPO).
+        for &inst in rpo_to_inst.iter().rev() {
+            if skip_alloc.at(inst) {
+                continue;
             }
-        }
-    }
-
-    // Coalesce destructive 2-address accumulators & zero-copy ops into dying source operands (RPO).
-    for &inst in &rpo_to_inst {
-        if skip_alloc.get(inst).copied().unwrap_or(false) {
-            continue;
-        }
-        if phi_partner.get(inst).copied() != Some(u32::MAX) || !is_rbw(view, inst) {
-            continue;
-        }
-        let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
-        if let Some(src) = preferred_inplace_operand(
-            view,
-            skip_alloc,
-            alias_of,
-            |vi| rpo_pos.get(vi).copied().unwrap_or(usize::MAX) < inst_pos,
-            |ci| last_use_pos.get(ci).copied() == Some(inst_pos),
-            inst,
-        ) {
-            if last_use_pos.get(src).copied() == Some(inst_pos)
-                && remat_val.get(src).copied().flatten().is_none()
-                && !matches!(view.op(src), Op::DataAddr | Op::FuncAddr)
-            {
-                if let Some(slot) = phi_partner.get_mut(inst) {
-                    *slot = u32_of(src);
-                }
+            let partner = phi_partner.get(inst).copied().unwrap_or(u32::MAX);
+            if partner == u32::MAX {
+                continue;
             }
-        }
-    }
-
-    propagate_extract_lane0_hints(view, &mut hint, rpo_to_inst.iter().copied().rev());
-
-    // Boost loop back-edge phi arguments by +1 before backward `phi_partner` propagation so
-    // Phase 2 colors `loop_param` -> `back_phi_arg` (claiming `loop_param`'s reg) -> same-depth temp.
-    for (arg, &is_back_arg) in is_back_phi_arg.iter().enumerate() {
-        if is_back_arg {
-            if let Some(w) = use_weight.get_mut(arg) {
-                *w = w.saturating_add(1);
-            }
-        }
-    }
-
-    // Propagate priority weights and return-value hints backward along `phi_partner` chains (reverse RPO).
-    for &arg in rpo_to_inst.iter().rev() {
-        let p = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
-        if p != u32::MAX {
-            let pi = idx(p);
-            if remat_val.get(pi).copied().flatten().is_none()
-                && !matches!(view.op(pi), Op::DataAddr | Op::FuncAddr)
-            {
-                let aw = use_weight.get(arg).copied().unwrap_or(0).saturating_add(1);
-                if let Some(pw) = use_weight.get_mut(pi) {
-                    if aw > *pw {
-                        *pw = aw;
-                    }
-                }
-            }
-            let ah = hint.get(arg).copied().unwrap_or(NO_REG);
-            if ah != NO_REG {
-                if let Some(ph) = hint.get_mut(pi) {
-                    if *ph == NO_REG {
-                        *ph = ah;
+            let pi = idx(partner);
+            let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
+            let pi_pos = rpo_pos.get(pi).copied().unwrap_or(usize::MAX);
+            if let Some(acc) = preferred_inplace_operand(
+                view,
+                skip_alloc,
+                alias_of,
+                |vi| rpo_pos.get(vi).copied().unwrap_or(usize::MAX) < inst_pos,
+                |ci| last_use_pos.get(ci).copied() == Some(inst_pos),
+                inst,
+            ) {
+                if rpo_pos.get(acc).copied().unwrap_or(0) > pi_pos
+                    && last_use_pos.get(acc).copied() == Some(inst_pos)
+                    && phi_partner.get(acc).copied() == Some(u32::MAX)
+                {
+                    if let Some(slot) = phi_partner.get_mut(acc) {
+                        *slot = partner;
                     }
                 }
             }
         }
-    }
+
+        // Coalesce destructive 2-address accumulators & zero-copy ops into dying source operands (RPO).
+        for &inst in &rpo_to_inst {
+            if skip_alloc.at(inst) {
+                continue;
+            }
+            if phi_partner.get(inst).copied() != Some(u32::MAX) || !is_rbw(view, inst) {
+                continue;
+            }
+            let inst_pos = rpo_pos.get(inst).copied().unwrap_or(0);
+            if let Some(src) = preferred_inplace_operand(
+                view,
+                skip_alloc,
+                alias_of,
+                |vi| rpo_pos.get(vi).copied().unwrap_or(usize::MAX) < inst_pos,
+                |ci| last_use_pos.get(ci).copied() == Some(inst_pos),
+                inst,
+            ) {
+                if last_use_pos.get(src).copied() == Some(inst_pos)
+                    && remat_val.get(src).copied().flatten().is_none()
+                    && !matches!(view.op(src), Op::DataAddr | Op::FuncAddr)
+                {
+                    if let Some(slot) = phi_partner.get_mut(inst) {
+                        *slot = u32_of(src);
+                    }
+                }
+            }
+        }
+
+        propagate_extract_lane0_hints(view, hint, rpo_to_inst.iter().copied().rev());
+
+        // Boost loop back-edge phi arguments by +1 before backward `phi_partner` propagation so
+        // Phase 2 colors `loop_param` -> `back_phi_arg` (claiming `loop_param`'s reg) -> same-depth temp.
+        for arg in 0..len {
+            if has_flag(ls_flags, arg, LS_IS_BACK_PHI_ARG) {
+                if let Some(w) = use_weight.get_mut(arg) {
+                    *w = w.saturating_add(1);
+                }
+            }
+        }
+
+        // Propagate priority weights and return-value hints backward along `phi_partner` chains (reverse RPO).
+        for &arg in rpo_to_inst.iter().rev() {
+            let p = phi_partner.get(arg).copied().unwrap_or(u32::MAX);
+            if p != u32::MAX {
+                let pi = idx(p);
+                if remat_val.get(pi).copied().flatten().is_none()
+                    && !matches!(view.op(pi), Op::DataAddr | Op::FuncAddr)
+                {
+                    let aw = use_weight.get(arg).copied().unwrap_or(0).saturating_add(1);
+                    if let Some(pw) = use_weight.get_mut(pi) {
+                        if aw > *pw {
+                            *pw = aw;
+                        }
+                    }
+                }
+                let ah = hint.get(arg).copied().unwrap_or(NO_REG);
+                if ah != NO_REG {
+                    if let Some(ph) = hint.get_mut(pi) {
+                        if *ph == NO_REG {
+                            *ph = ah;
+                        }
+                    }
+                }
+            }
+        }
+
+        (rpo_to_inst, call_rpo_positions, call_positions)
+    };
+    drop(rpo_blk_soa);
+
+    let (rpo_pos, _inst_block, last_use_pos, ls_flags, use_weight, def_weight, max_use_depth, remat_val) =
+        inst_core.columns();
+    let (hint, phi_partner, _phi_prio, back_partner_of, _back_partner_prio) = inst_hint.columns();
 
     // 3. Two-Phase O(N log K) RPO Linear-Scan + Greedy Priority-Weighted Coloring + IPRA + Remat!
     #[derive(Clone, Copy)]
@@ -5482,11 +5690,11 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
     }
     let mut prog_order: Vec<Candidate, A> = Vec::with_capacity_in(len, alloc);
     for (pos, &inst) in rpo_to_inst.iter().enumerate() {
-        if skip_alloc.get(inst).copied().unwrap_or(false) {
+        if skip_alloc.at(inst) {
             continue;
         }
         let ty = view.tys.get(inst).copied().map_or(Ty::NONE, Ty);
-        if ty == Ty::NONE || !has_any_use.get(inst).copied().unwrap_or(false) {
+        if ty == Ty::NONE || !has_flag(ls_flags, inst, LS_HAS_ANY_USE) {
             continue;
         }
         let cval = remat_val.get(inst).copied().flatten();
@@ -5529,16 +5737,16 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
         fn is_free(&self, start: usize, end: usize, cur_rbw: bool) -> bool {
             match self {
                 Self::Monotonic(None) => true,
-                Self::Monotonic(Some((s, e, s_rbw))) => !intervals_conflict(*s, *e, *s_rbw, start, end, cur_rbw),
+                Self::Monotonic(Some((s, e, s_rbw))) => !ls_intervals_conflict(*s, *e, *s_rbw, start, end, cur_rbw),
                 Self::Bucketed { long, buckets } => {
-                    if long.iter().any(|&(s, e, s_rbw)| intervals_conflict(s, e, s_rbw, start, end, cur_rbw)) {
+                    if long.iter().any(|&(s, e, s_rbw)| ls_intervals_conflict(s, e, s_rbw, start, end, cur_rbw)) {
                         return false;
                     }
                     let lo_b = (start >> BUSY_BUCKET_SHIFT).saturating_sub(1);
                     let hi_b = (end >> BUSY_BUCKET_SHIFT).min(buckets.len().saturating_sub(1));
                     if let Some(slice) = buckets.get(lo_b..=hi_b) {
                         for b in slice {
-                            if b.iter().any(|&(s, e, s_rbw)| intervals_conflict(s, e, s_rbw, start, end, cur_rbw)) {
+                            if b.iter().any(|&(s, e, s_rbw)| ls_intervals_conflict(s, e, s_rbw, start, end, cur_rbw)) {
                                 return false;
                             }
                         }
@@ -5856,7 +6064,7 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
                         if view.tys.get(si).copied().map(Ty) != Some(Ty::I128) {
                             return None;
                         }
-                        if !skip_alloc.get(si).copied().unwrap_or(false) {
+                        if !skip_alloc.at(si) {
                             match loc_try.get(si).copied() {
                                 Some(AllocLoc::GprPair(lo, _)) => Some(lo),
                                 _ => None,
@@ -5880,8 +6088,8 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
                     let bpi = idx(bp_raw);
                     let bp_uncolored = loc_try.get(bpi).copied().unwrap_or(AllocLoc::None) == AllocLoc::None;
                     if bp_uncolored
-                        && !skip_alloc.get(bpi).copied().unwrap_or(false)
-                        && has_any_use.get(bpi).copied().unwrap_or(false)
+                        && !skip_alloc.at(bpi)
+                        && has_flag(ls_flags, bpi, LS_HAS_ANY_USE)
                     {
                         let bp_start = rpo_pos.get(bpi).copied().unwrap_or(0);
                         let bp_end = last_use_pos.get(bpi).copied().unwrap_or(bp_start).max(bp_start);
@@ -6769,6 +6977,230 @@ mod tests {
         assert!(
             emitted.relocs.iter().any(|r| r.target == blaze_code::record::OWN_RELRO),
             "rematerialized cold DataAddr must still emit OWN_RELRO relocations at the cold panic site"
+        );
+    }
+
+    #[test]
+    fn remat_global_indirect_callee_call_and_invoke() {
+        let alloc = test_alloc();
+
+        // 1. Cold `Op::CallIndirect` whose callee is an `Op::FuncAddr` defined in entry:
+        //    regalloc assigns `AllocLoc::RematGlobal`, and `isel` must rematerialize it into `X17`.
+        {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let cold_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+            let cold_ref = b.reference(RefKind::Func, 0);
+
+            let entry = b.create_block(BlockKind::Normal);
+            let cold_blk = b.create_block(BlockKind::Normal);
+            let ok_ret = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let flag = b.param(Ty::I64);
+            let c0 = b.iconst(Ty::I64, 0);
+            let cold_fn = b.func_addr(cold_ref);
+            let is_zero = b.icmp(IntCond::Eq, flag, c0);
+            b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[flag]));
+
+            b.begin(cold_blk);
+            b.call_indirect(Flags::NONE, cold_fn, cold_sig, &[flag]);
+            b.unreachable();
+
+            b.begin(ok_ret);
+            let r = b.param(Ty::I64);
+            b.ret(&[r]);
+
+            let func = b.finish_checked().expect("cold CallIndirect FuncAddr LIR builds");
+            let view = func.view();
+            let n_inst = view.len();
+            let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            for _ in 0..n_inst {
+                skip.push(false);
+                tail.push(false);
+            }
+            let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+                .expect("regalloc succeeds for cold CallIndirect FuncAddr");
+            assert_eq!(
+                ra.loc_of[cold_fn.index()],
+                AllocLoc::RematGlobal(u32_of(cold_fn.index())),
+                "cold-only FuncAddr callee must be assigned AllocLoc::RematGlobal"
+            );
+
+            let emitted = super::super::isel::emit_sota_a64(
+                view,
+                &ExtFuncNames,
+                super::super::CallMode::DirectBl,
+                Machine::LSE,
+                true,
+                alloc,
+            )
+            .expect("emit_sota_a64 succeeds for cold CallIndirect with RematGlobal callee");
+            assert!(
+                emitted
+                    .relocs
+                    .iter()
+                    .any(|r| r.kind == blaze_tier::RelocKind::GotPage21),
+                "rematerialized indirect callee must emit GOT relocation into X17"
+            );
+        }
+
+        // 2. Cold `Op::InvokeIndirect` whose callee is an `Op::FuncAddr` defined in entry:
+        //    both normal (`unreachable`) and cleanup (`resume`) exits are cold, so `FuncAddr`
+        //    gets `AllocLoc::RematGlobal` and `isel` emits `adrp/ldr x17` + `blr x17` + unwind row.
+        {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let cold_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+            let cold_ref = b.reference(RefKind::Func, 0);
+
+            let entry = b.create_block(BlockKind::Normal);
+            let cold_blk = b.create_block(BlockKind::Normal);
+            let cold_normal = b.create_block(BlockKind::Normal);
+            let pad = b.create_block(BlockKind::Cleanup);
+            let ok_ret = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let flag = b.param(Ty::I64);
+            let c0 = b.iconst(Ty::I64, 0);
+            let cold_fn = b.func_addr(cold_ref);
+            let is_zero = b.icmp(IntCond::Eq, flag, c0);
+            b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[flag]));
+
+            b.begin(cold_blk);
+            b.invoke_indirect(Flags::NONE, cold_fn, cold_sig, &[flag], cold_normal, pad);
+
+            b.begin(cold_normal);
+            b.unreachable();
+
+            b.begin(pad);
+            let exc = b.param(Ty::PTR);
+            b.resume(exc);
+
+            b.begin(ok_ret);
+            let r = b.param(Ty::I64);
+            b.ret(&[r]);
+
+            let func = b.finish_checked().expect("cold InvokeIndirect FuncAddr LIR builds");
+            let view = func.view();
+            let n_inst = view.len();
+            let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            for _ in 0..n_inst {
+                skip.push(false);
+                tail.push(false);
+            }
+            let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+                .expect("regalloc succeeds for cold InvokeIndirect FuncAddr");
+            assert_eq!(
+                ra.loc_of[cold_fn.index()],
+                AllocLoc::RematGlobal(u32_of(cold_fn.index())),
+                "cold-only InvokeIndirect FuncAddr callee must be assigned AllocLoc::RematGlobal"
+            );
+
+            let emitted = super::super::isel::emit_sota_a64(
+                view,
+                &ExtFuncNames,
+                super::super::CallMode::DirectBl,
+                Machine::LSE,
+                true,
+                alloc,
+            )
+            .expect("emit_sota_a64 succeeds for cold InvokeIndirect with RematGlobal callee");
+            assert!(
+                emitted
+                    .relocs
+                    .iter()
+                    .any(|r| r.kind == blaze_tier::RelocKind::GotPage21),
+                "rematerialized InvokeIndirect callee must emit GOT relocation into X17"
+            );
+            assert!(
+                !emitted.unwind.is_empty(),
+                "cold InvokeIndirect must still emit unwind metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn remat_global_sret_and_dead_cmpxchg_ptr() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let sret_param = Param { kind: blaze_lir::func::ParamKind::Sret, ..Param::of(Ty::PTR) };
+        let sret_sig = b.sig(Conv::C, Variadic::No, &[sret_param, Param::of(Ty::I64)], &[]);
+        let callee_ref = b.reference(RefKind::Func, 0);
+        let sret_ref = b.reference(RefKind::Func, 1);
+        let sret_data = b.data(&[0u8; 32], 8, &[]);
+        let cas_data = b.data(&[0u8; 8], 8, &[]);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let cold_blk = b.create_block(BlockKind::Normal);
+        let ok_ret = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let flag = b.param(Ty::I64);
+        let c0 = b.iconst(Ty::I64, 0);
+        let c1 = b.iconst(Ty::I64, 1);
+        let c2 = b.iconst(Ty::I64, 2);
+        let sret_buf = b.data_addr(sret_data);
+        let cas_buf = b.data_addr(cas_data);
+        let res = b.call(Flags::NONE, callee_ref, callee_sig, &[flag]);
+        let is_zero = b.icmp(IntCond::Eq, res, c0);
+        b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[res]));
+
+        b.begin(cold_blk);
+        let cas_flags = Flags::NONE
+            .with_ordering(blaze_lir::Ordering::SeqCst)
+            .with_failure(blaze_lir::Ordering::Relaxed);
+        let _ = b.cmpxchg(cas_flags, cas_buf, c1, c2, MemAttrs::aligned(3));
+        b.call(Flags::NONE, sret_ref, sret_sig, &[sret_buf, flag]);
+        b.unreachable();
+
+        b.begin(ok_ret);
+        let r = b.param(Ty::I64);
+        b.ret(&[r]);
+
+        let func = b.finish_checked().expect("cold sret + dead cmpxchg LIR builds");
+        let view = func.view();
+        let n_inst = view.len();
+        let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+        let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+        for _ in 0..n_inst {
+            skip.push(false);
+            tail.push(false);
+        }
+        let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+            .expect("regalloc succeeds for cold sret + dead cmpxchg");
+        assert_eq!(
+            ra.loc_of[sret_buf.index()],
+            AllocLoc::RematGlobal(u32_of(sret_buf.index())),
+            "cold-only sret DataAddr must be assigned AllocLoc::RematGlobal"
+        );
+        assert_eq!(
+            ra.loc_of[cas_buf.index()],
+            AllocLoc::RematGlobal(u32_of(cas_buf.index())),
+            "cold-only cmpxchg ptr DataAddr must be assigned AllocLoc::RematGlobal"
+        );
+        assert_eq!(ra.loc_of[c1.index()], AllocLoc::RematConst(1));
+        assert_eq!(ra.loc_of[c2.index()], AllocLoc::RematConst(2));
+
+        let emitted = super::super::isel::emit_sota_a64(
+            view,
+            &ExtFuncNames,
+            super::super::CallMode::DirectBl,
+            Machine::LSE,
+            true,
+            alloc,
+        )
+        .expect("emit_sota_a64 succeeds for RematGlobal sret + dead cmpxchg with RematConst args");
+        assert!(
+            emitted.relocs.iter().any(|r| r.target == blaze_code::record::OWN_RELRO),
+            "rematerialized cold sret and cmpxchg DataAddrs must emit OWN_RELRO relocations"
         );
     }
 

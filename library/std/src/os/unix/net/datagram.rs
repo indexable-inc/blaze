@@ -98,9 +98,11 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<UnixDatagram> {
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::Bind)?;
         unsafe {
             let socket = UnixDatagram::unbound()?;
-            let (addr, len) = sockaddr_un(path.as_ref())?;
+            let (addr, len) = sockaddr_un(path)?;
 
             cvt(libc::bind(socket.as_raw_fd(), (&raw const addr) as *const _, len as _))?;
 
@@ -131,6 +133,10 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
     pub fn bind_addr(socket_addr: &SocketAddr) -> io::Result<UnixDatagram> {
+        crate::sys::provider::caps::check_net_unix(
+            socket_addr.as_pathname().unwrap_or(Path::new("")),
+            crate::sys::provider::caps::NetOp::Bind,
+        )?;
         unsafe {
             let socket = UnixDatagram::unbound()?;
             cvt(libc::bind(
@@ -217,8 +223,10 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
     pub fn connect<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::Connect)?;
         unsafe {
-            let (addr, len) = sockaddr_un(path.as_ref())?;
+            let (addr, len) = sockaddr_un(path)?;
 
             cvt(libc::connect(self.as_raw_fd(), (&raw const addr) as *const _, len))?;
         }
@@ -250,6 +258,10 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
     pub fn connect_addr(&self, socket_addr: &SocketAddr) -> io::Result<()> {
+        crate::sys::provider::caps::check_net_unix(
+            socket_addr.as_pathname().unwrap_or(Path::new("")),
+            crate::sys::provider::caps::NetOp::Connect,
+        )?;
         unsafe {
             cvt(libc::connect(
                 self.as_raw_fd(),
@@ -530,8 +542,10 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
     pub fn send_to<P: AsRef<Path>>(&self, buf: &[u8], path: P) -> io::Result<usize> {
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::SendTo)?;
         unsafe {
-            let (addr, len) = sockaddr_un(path.as_ref())?;
+            let (addr, len) = sockaddr_un(path)?;
 
             let count = cvt(libc::sendto(
                 self.as_raw_fd(),
@@ -568,6 +582,10 @@ impl UnixDatagram {
     /// ```
     #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
     pub fn send_to_addr(&self, buf: &[u8], socket_addr: &SocketAddr) -> io::Result<usize> {
+        crate::sys::provider::caps::check_net_unix(
+            socket_addr.as_pathname().unwrap_or(Path::new("")),
+            crate::sys::provider::caps::NetOp::SendTo,
+        )?;
         unsafe {
             let count = cvt(libc::sendto(
                 self.as_raw_fd(),
@@ -651,7 +669,9 @@ impl UnixDatagram {
         ancillary: &mut SocketAncillary<'_>,
         path: P,
     ) -> io::Result<usize> {
-        send_vectored_with_ancillary_to(&self.0, Some(path.as_ref()), bufs, ancillary)
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::SendTo)?;
+        send_vectored_with_ancillary_to(&self.0, Some(path), bufs, ancillary)
     }
 
     /// Sends data and ancillary data on the socket.

@@ -26,7 +26,7 @@
 //! CONTROL (rule 23): with every `PathNs::Type` in blaze-lower typeck.rs `path` replaced by
 //! `PathNs::Value`, `a` and `p` are E0574 again, and the other rows do not change.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_items.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_items.rs.
 
 #![feature(allocator_api)]
 
@@ -51,7 +51,7 @@ const EDITION: &str = "2024";
 /// tests/front2_items.rs.
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

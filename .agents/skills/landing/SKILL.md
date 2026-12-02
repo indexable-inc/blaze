@@ -11,18 +11,20 @@ description: "How a change gets to main: the hello-world smoke run on the Mac wi
 
 After finishing a change, immediately land/merge it through a pull request and fast-forward/update
 the base branch head you branched off of — never leave finished work sitting unmerged on a stale
-branch. Land small and often through a pull request: `python3 .github/scripts/land.py '{"what":
-"what the branch does", "smoke": "smoke.txt"}'` opens it with the smoke quote in its body (the block
-`scripts/src/bin/smoke.rs` prints, first line `blaze-smoke 2`, for a release blaze built from the
-branch's head, which contains origin/main), waits for the merge gate, and merges once the gate
-passes and the quote still holds for the head GitHub has (`'{"follow": true}'` resumes the waiting).
-It refuses to open, resume or merge without that quote (`proof-before-merge`); the gate's compile
-and unit tests do not stand in for it, and an admin merge needs it as much as any other. Never push
-to main. Sessions that share main land in turns: before the last `git merge origin/main` and its
-smoke, a session tells the others it is landing, they hold main until it says the merge is in (or
-thirty minutes pass), and it then says what moved and which files; a quote is made once, not once
-per session that moved main under it. `land.py` waits for the checks: start it in the background and
-go on with other work.
+branch. Once local tests, `gate`, and the Rule-68 `blaze-smoke 2` proof pass on the exact clean
+`HEAD`, admin-merge the PR (`gh pr merge --admin --merge`) at once and fast-forward local `main`
+rather than stalling on queues. Land small and often through a pull request: `python3
+.github/scripts/land.py '{"what": "what the branch does", "smoke": "smoke.txt"}'` opens it with the
+smoke quote in its body (the block `scripts/src/bin/smoke.rs` prints, first line `blaze-smoke 2`,
+for a release blaze built from the branch's head, which contains origin/main), waits for the merge
+gate, and merges once the gate passes and the quote still holds for the head GitHub has
+(`'{"follow": true}'` resumes the waiting). It refuses to open, resume or merge without that quote
+(`proof-before-merge`); the gate's compile and unit tests do not stand in for it, and an admin merge
+needs it as much as any other. Never push to main. Sessions that share main land in turns: before
+the last `git merge origin/main` and its smoke, a session tells the others it is landing, they hold
+main until it says the merge is in (or thirty minutes pass), and it then says what moved and which
+files; a quote is made once, not once per session that moved main under it. `land.py` waits for the
+checks: start it in the background and go on with other work.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 

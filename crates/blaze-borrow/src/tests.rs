@@ -3148,7 +3148,7 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
     );
 }
 
-/// Wave 5 Cluster B soundness (`wasmtime::Memory::data_and_store_mut` / `From<&'a mut T> for
+/// Wave 5 Cluster B soundness (`Memory::data_and_store_mut` / `From<&'a mut T> for
 /// StoreContextMut<'a, T::Data>` with `Caller<'b, Host>` carrying lifetime `'b`):
 /// - Positive: when `AsContext::Data` is selected for `Caller<'b, Host>`, `'a` ties invariantly
 ///   AND `AsContext`'s impl where-clause (`where 'b: 'static`) IS enforced on `'b`!

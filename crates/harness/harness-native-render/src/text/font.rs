@@ -1,7 +1,7 @@
 //! The fonts text is set in, as the platform has them, and all den's typesetter asks of the platform: finding one by
 //! name and falling back for what it lacks, its metrics and advances, the data the typesetter shapes from, and drawing
 //! a glyph or an outline into coverage. CoreText and CoreGraphics on macOS (text/font_mac.rs); fontdb, skrifa and
-//! tiny-skia on Linux (text/font_linux.rs, docs/linux.md). Everything above this (shaping, breaking, the atlas) is the
+//! tiny-skia on Linux (text/font_linux.rs, den:docs/linux.md). Everything above this (shaping, breaking, the atlas) is the
 //! same on both.
 use read_fonts::model::Source;
 

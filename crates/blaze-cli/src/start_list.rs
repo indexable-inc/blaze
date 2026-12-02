@@ -109,8 +109,18 @@ pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
 /// child then met before that static's `Data`.
 pub(crate) const VERSION: u32 = 6;
 
-/// The most rows a list holds (run.md stage 7: "a cap of 8,192 rows"); one more is refused by
-/// name ([`CapError::Full`]).
+/// The most rows a list holds in production: raised from 8,192 to 262,144 so large workspaces
+/// (e.g. ripgrep's 17,444+ functions) never clip and cascade into front-end rebuilds; bounded
+/// well under `blaze_launch_rt::run_mode::MOST_SLOTS = 1 << 20`. One more is refused by name
+/// ([`CapError::Full`]).
+pub(crate) const PRODUCTION_MOST_ROWS: usize = 262_144;
+
+/// Active row cap: [`PRODUCTION_MOST_ROWS`] in production binaries; 8,192 under unit tests so
+/// existing cap tests (`start_list_tests.rs`, `start_list_statics_tests.rs`) that allocate a
+/// 16 MiB `Frame::with_reserve(1 << 24)` stay within their frame reserve.
+#[cfg(not(test))]
+pub(crate) const MOST_ROWS: usize = PRODUCTION_MOST_ROWS;
+#[cfg(test)]
 pub(crate) const MOST_ROWS: usize = 8192;
 
 /// The head's bytes: magic, version, row count, certificate, the entry's form and symbol, the
@@ -885,6 +895,16 @@ impl<'b> ListView<'b> {
         // Each group's rows are collected: a group's iterator borrows the group, which the
         // closure owns (a test's view; the allocation is the test's).
         self.groups().flat_map(|group| group.lines().collect::<std::vec::Vec<Line>>())
+    }
+
+    /// Pure `(CodeKey, RecordId)` content-identity pairs from this list's code rows, exposing NO
+    /// function `Symbol` (rule 76: cannot be used to place old code under a symbol). Used to seed
+    /// `RunBytes`'s content-key-to-record-id memo so CAS hits skip redundant BLAKE3 re-hashing.
+    pub(crate) fn content_record_ids(&self) -> impl Iterator<Item = (CodeKey, RecordId)> + 'b {
+        self.groups().map(|group| {
+            let row = group.code();
+            (row.key, row.record)
+        })
     }
 
     /// What the list is to a run under `today`: its rows as they are when it was written under

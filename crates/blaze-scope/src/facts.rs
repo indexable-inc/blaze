@@ -80,6 +80,13 @@ pub trait ScopeFacts {
         let e = self.expansion(call)?;
         Ok(f(e.as_ref()))
     }
+
+    /// Whether `call` resolved to `def` provably cannot emit `Slot::Rules` (`macro_rules!`),
+    /// `Slot::Mod(_, true)` (`#[macro_use] mod`), or any non-transparent item-position macro
+    /// call into the calling fragment's textual scope. Default `false` (conservative).
+    fn call_textual_transparent(&self, _call: ItemKey, _def: ItemKey) -> bool {
+        false
+    }
 }
 
 /// [`ScopeFacts`] over the records an [`Items`] reads: names are the records' string-table

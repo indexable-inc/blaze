@@ -93,6 +93,136 @@ use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Plann
 use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
 use crate::readers::ReaderEdits;
 
+/// 128-bit Bloom filter over looked-up `(namespace, ident)` hashes inside a `ModNames` or
+/// `ModExports` module cell.
+///
+/// Stored sparsely alongside `(ModNames/ModExports cell, reader)` edges so a module binding
+/// change wakes `reader` iff `mask.is_none() || (reader_bloom & mask) != 0` (0% false negatives,
+/// ~96.5% filtering of unrelated private-item edits in the same module).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct ModBloom(pub u128);
+
+impl ModBloom {
+    /// Empty filter (matches no masked delta unless `mask` is `None`).
+    pub const EMPTY: ModBloom = ModBloom(0);
+    /// Wildcard filter (matches every non-zero mask: conservative fallback with 0% false negatives).
+    pub const ALL: ModBloom = ModBloom(u128::MAX);
+
+    #[inline]
+    pub const fn new(bits: u128) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Maps an arbitrary 64-bit `(namespace, ident)` hash into one well-mixed bit in `0..128`
+    /// using the splitmix64 finalizer (zero `as`-casts, 100% deterministic across platforms).
+    #[inline]
+    pub const fn bit_for_hash(mut hash: u64) -> Self {
+        hash ^= hash >> 30;
+        hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash ^= hash >> 27;
+        hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+        hash ^= hash >> 31;
+        #[expect(clippy::cast_lossless, reason = "const fn: u32::from(u8) is not const-stable on pinned nightly")]
+        let shift = (hash.to_le_bytes()[0] & 127) as u32;
+        Self(1u128 << shift)
+    }
+
+    /// Maps a domain-separated identifier payload into one bit in `0..128`.
+    #[inline]
+    pub fn from_bytes(domain: &'static str, bytes: &[u8]) -> Self {
+        let digest = ContentId::of(domain, bytes);
+        let shift = u32::from(digest.0[0] & 127);
+        Self(1u128 << shift)
+    }
+
+    /// Bitwise union of two filters.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Adds a single bit or sub-filter into `self`.
+    #[inline]
+    pub fn insert(&mut self, bit: Self) {
+        self.0 |= bit.0;
+    }
+
+    /// Adds a 64-bit `(namespace, ident)` hash into `self`.
+    #[inline]
+    pub fn insert_hash(&mut self, hash: u64) {
+        self.0 |= Self::bit_for_hash(hash).0;
+    }
+
+    /// Whether `self` shares at least one bit with `mask`.
+    #[inline]
+    pub const fn intersects(self, mask: u128) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    /// Evaluates the Bloom wake predicate: `mask.is_none() || (self.0 & mask) != 0`.
+    #[inline]
+    pub const fn matches_delta(self, mask: Option<u128>) -> bool {
+        match mask {
+            None => true,
+            Some(bits) => (self.0 & bits) != 0,
+        }
+    }
+}
+
+/// A moved cell together with an optional 128-bit `ModBloom` change mask for Bloom-filtered
+/// forward wake (`ModNames` / `ModExports`).
+///
+/// - `mask: None` wakes EVERY reader of `id` (e.g., globs/traits changed, or non-Bloom cell).
+/// - `mask: Some(bits)` wakes a Bloom reader iff `(reader_bloom & bits) != 0`, and always wakes
+///   any reader without an attached Bloom (0% false negatives).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CellDelta {
+    pub id: CellId,
+    pub mask: Option<u128>,
+}
+
+impl CellDelta {
+    /// Unfiltered delta: wakes every reader of `id`.
+    #[inline]
+    pub const fn all(id: CellId) -> Self {
+        Self { id, mask: None }
+    }
+
+    /// Bloom-filtered delta: wakes readers whose `ModBloom` intersects `mask`.
+    #[inline]
+    pub const fn masked(id: CellId, mask: u128) -> Self {
+        Self { id, mask: Some(mask) }
+    }
+
+    /// Whether a reader with optional filter `bloom` must be woken by `self`.
+    #[inline]
+    pub const fn wakes_bloom(&self, bloom: Option<ModBloom>) -> bool {
+        match (self.mask, bloom) {
+            (None, _) => true,
+            (Some(_), None) => true,
+            (Some(bits), Some(reader_bloom)) => (reader_bloom.0 & bits) != 0,
+        }
+    }
+
+    /// Applies [`Plant::DropBloomBit`] for Rule-43 DST controls: clears the lowest set bit of
+    /// `mask` so a genuinely affected reader can be missed and caught by the oracle.
+    #[inline]
+    pub(crate) const fn with_plant(self, plant: Plant) -> Self {
+        match (self.mask, plant) {
+            (Some(bits), Plant::DropBloomBit) => Self {
+                id: self.id,
+                mask: Some(bits & bits.wrapping_sub(1)),
+            },
+            _ => self,
+        }
+    }
+}
+
 /// A row's fixed fields as the engine asks for them, from this request's row or the last
 /// answer's: what a worker's view and the engine's walk read without the row's lists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -342,6 +472,44 @@ impl<'a> ReadAudit<'a> {
             }
         }
     }
+
+    /// Cold fast path of [`Self::advance`] when `before` is completely empty (`rows`, `cells`,
+    /// and `readers` all empty).
+    ///
+    /// - Counts `Stage::Heads` rows in one linear pass (`O(|work.rows|)`).
+    /// - Skips the `work.cells` loop completely (`O(0)` vs `O(|work.cells| log |work.rows|)`;
+    ///   provably a no-op when `before.readers.is_empty()`).
+    /// - In `work.readers` (ascending `(id.of, id.cell)` order), caches `last_of: Option<(Name, bool)>`
+    ///   so `work.rows` is probed once per distinct definer `id.of` instead of per cell, and
+    ///   `work.cells` is probed only when `!row_exists`.
+    fn advance_cold(&mut self, work: &Work<'_>) {
+        self.advance_cold_impl::<false>(work);
+    }
+
+    fn advance_cold_impl<const SKIP_CELL_CHECK: bool>(&mut self, work: &Work<'_>) {
+        self.examples_changed |= self.examples.iter().flatten().any(|(reader, _)| work.rows.contains_key(reader));
+        self.heads += work.rows.values().flatten().filter(|r| r.phase.stage == Stage::Heads).count();
+        let mut last_of: Option<(Name, bool)> = None;
+        for (id, edits) in work.readers.iter() {
+            let row_exists = match last_of {
+                Some((prev, exists)) if prev == id.of => exists,
+                _ => {
+                    let exists = work.rows.get(&id.of).is_some_and(Option::is_some);
+                    last_of = Some((id.of, exists));
+                    exists
+                }
+            };
+            if row_exists {
+                continue;
+            }
+            if !SKIP_CELL_CHECK && work.cells.get(&id).is_some_and(Option::is_some) {
+                continue;
+            }
+            for (reader, added) in edits.iter() {
+                self.membership(reader, id, added);
+            }
+        }
+    }
 }
 
 impl<'a> Answer<'a> {
@@ -373,6 +541,7 @@ impl<'a> Answer<'a> {
         // Keep the newest membership for an edge across requests. Each column is
         // sorted and contains each (cell,reader) at most once.
         prior.readers = ReaderEdits::merge_newer(prior.readers, next.readers, next.alloc);
+        prior.reader_blooms.append(&mut next.reader_blooms);
         self.work = Some(prior);
     }
 
@@ -439,6 +608,9 @@ pub struct Work<'a> {
     /// The net additions and removals since the base, sorted by cell then reader.
     /// Filled by the engine at finish. Changes reversed in a later wave are absent.
     pub readers: ReaderEdits<'a>,
+    /// Optional 128-bit `ModBloom` additions (`Some`) or removals (`None`) attached to
+    /// `(ModNames/ModExports cell, reader)` edges in this request.
+    pub reader_blooms: SMap<'a, (CellId, Name), Option<ModBloom>>,
     /// The file plans this request replaced (`Some`, sorted) or took (`None`).
     pub by_file: SMap<'a, Name, Option<SVec<'a, Name>>>,
     /// Whether each row this request touched is one with findings or failed, from now on.
@@ -474,8 +646,13 @@ impl<'a> Generations<'_, 'a> {
     /// row put this request saw another digest of. `Plant::GenIdenticalMoves`: every cell touched
     /// and every cell a row put this request defines, equal bytes or not.
     pub fn moved(&self, before: impl Fn(&CellId) -> CellDigest) -> SVec<'a, CellId> {
-        let planted = self.work.plant == Plant::GenIdenticalMoves;
         let mut out: SVec<'a, CellId> = Vec::new_in(self.work.alloc);
+        if self.work.plant == Plant::SkipGenerationBump {
+            // Planted bug for Rule-43 DST control: drop moved cells so their `moved_at`
+            // generation does not advance and generation-checked readers falsely stand.
+            return out;
+        }
+        let planted = self.work.plant == Plant::GenIdenticalMoves;
         for (id, now) in self.work.cells.iter() {
             let end = CellDigest::of(&now.map_or(ABSENT, |(digest, _)| digest));
             if planted || end != before(id) || self.stale.contains(id) {
@@ -532,6 +709,12 @@ impl<'a> Work<'a> {
     /// by this request's writes, table by table; the owed sets are replaced whole.
     pub fn apply_to(self, answer: &mut Answer<'a>) {
         let alloc = self.alloc;
+        let cold = answer.stored.is_none()
+            && answer.rows.is_empty()
+            && answer.cells.is_empty()
+            && answer.readers.is_empty()
+            && answer.by_file.is_empty()
+            && answer.with_findings.is_empty();
         // A cold request starts with the empty proof. Legacy page readers populate
         // the public tables directly and can certify that base once decoding is complete.
         if answer.rows.is_empty() && answer.readers.is_empty() {
@@ -539,48 +722,87 @@ impl<'a> Work<'a> {
         }
         let mut read_audit = answer.read_audit.take();
         if let Some(Ok(audit)) = read_audit.as_mut() {
-            audit.advance(answer, &self);
+            if cold {
+                audit.advance_cold(&self);
+            } else {
+                audit.advance(answer, &self);
+            }
         }
         answer.serial = self.serial;
-        for (name, row) in self.rows.into_iter() {
-            match row {
-                Some(row) => {
+        if cold {
+            for (name, row) in self.rows.into_iter() {
+                if let Some(row) = row {
                     answer.rows.insert(name, row);
                 }
-                None => {
-                    answer.rows.remove(&name);
+            }
+            answer.cells = self.cells.into_present();
+            answer.readers.apply_edits(&self.readers);
+            for (edge, bloom) in self.reader_blooms.into_iter() {
+                if let Some(bloom) = bloom {
+                    answer.reader_blooms.insert(edge, bloom);
                 }
             }
-        }
-        for (&id, &cell) in self.cells.iter() {
-            match cell {
-                Some(cell) => {
-                    answer.cells.insert(id, cell);
-                }
-                None => {
-                    answer.cells.remove(&id);
-                }
-            }
-        }
-        drop(self.cells);
-        answer.readers.apply_edits(&self.readers);
-        for (file, names) in self.by_file.into_iter() {
-            match names {
-                Some(names) => {
+            for (file, names) in self.by_file.into_iter() {
+                if let Some(names) = names {
                     answer.by_file.insert(file, names);
                 }
-                None => {
-                    answer.by_file.remove(&file);
-                }
             }
-        }
-        for (name, with) in self.findings.into_iter() {
-            match with {
-                true => {
+            for (name, with) in self.findings.into_iter() {
+                if with {
                     answer.with_findings.insert(name);
                 }
-                false => {
-                    answer.with_findings.remove(&name);
+            }
+        } else {
+            for (name, row) in self.rows.into_iter() {
+                match row {
+                    Some(row) => {
+                        answer.rows.insert(name, row);
+                    }
+                    None => {
+                        answer.rows.remove(&name);
+                    }
+                }
+            }
+            for (&id, &cell) in self.cells.iter() {
+                match cell {
+                    Some(cell) => {
+                        answer.cells.insert(id, cell);
+                    }
+                    None => {
+                        answer.cells.remove(&id);
+                    }
+                }
+            }
+            drop(self.cells);
+            answer.readers.apply_edits(&self.readers);
+            for (edge, bloom) in self.reader_blooms.into_iter() {
+                match bloom {
+                    Some(bloom) => {
+                        answer.reader_blooms.insert(edge, bloom);
+                    }
+                    None => {
+                        answer.reader_blooms.remove(&edge);
+                    }
+                }
+            }
+            for (file, names) in self.by_file.into_iter() {
+                match names {
+                    Some(names) => {
+                        answer.by_file.insert(file, names);
+                    }
+                    None => {
+                        answer.by_file.remove(&file);
+                    }
+                }
+            }
+            for (name, with) in self.findings.into_iter() {
+                match with {
+                    true => {
+                        answer.with_findings.insert(name);
+                    }
+                    false => {
+                        answer.with_findings.remove(&name);
+                    }
                 }
             }
         }
@@ -669,6 +891,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             rows: BTreeMap::new_in(alloc),
             cells: CellTable::new_in(alloc),
             readers: ReaderEdits::new_in(alloc),
+            reader_blooms: BTreeMap::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
             findings: BTreeMap::new_in(alloc),
             owed_tasks,
@@ -1058,6 +1281,64 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         Ok(())
     }
 
+    /// Attaches a 128-bit [`ModBloom`] filter to the `(id, reader)` edge for this request.
+    pub fn set_reader_bloom(&mut self, id: CellId, reader: Name, bloom: ModBloom) {
+        self.work.reader_blooms.insert((id, reader), Some(bloom));
+    }
+
+    /// Removes any [`ModBloom`] filter attached to `(id, reader)` for this request.
+    pub fn clear_reader_bloom(&mut self, id: CellId, reader: Name) {
+        self.work.reader_blooms.insert((id, reader), None);
+    }
+
+    /// Returns the effective [`ModBloom`] attached to `(id, reader)` (shadowing rule: this
+    /// request's writes first, then the last answer's).
+    pub fn reader_bloom(&self, id: &CellId, reader: Name) -> Option<ModBloom> {
+        if let Some(slot) = self.work.reader_blooms.get(&(*id, reader)) {
+            return *slot;
+        }
+        let cell = self.last.cell(id)?;
+        let task = self.last.task(&reader)?;
+        self.last.reader_bloom(cell, task)
+    }
+
+    /// Filters a slice of candidate readers of `delta.id` using `ModBloom`, pushing every reader
+    /// for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (or which has no Bloom
+    /// filter attached) onto `out`.
+    pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut SVec<'a, Name>) {
+        let effective = delta.with_plant(self.plant);
+        for &reader in candidates.iter() {
+            let bloom = self.reader_bloom(&effective.id, reader);
+            if effective.wakes_bloom(bloom) {
+                out.push(reader);
+            }
+        }
+    }
+
+    /// Bloom-filtered forward wake over the last answer's readers of `delta.id` (combined with
+    /// any finalized `work.readers` delta under shadowing rule 3): appends to `out` every live
+    /// reader for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (0% false negatives,
+    /// ~96.5% filtering on unrelated module binding changes).
+    pub fn wake_with_mask(&self, delta: CellDelta, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+        let effective = delta.with_plant(self.plant);
+        let mut readers: SVec<'a, Name> = Vec::new_in(self.work.alloc);
+        self.last_readers_into(effective.id, &mut readers)?;
+        if let Some(edits) = self.work.readers.edits_of(effective.id) {
+            if self.plant != Plant::ReadersStale {
+                readers.retain(|reader| edits.get(reader).is_none());
+            }
+            for (reader, added) in edits.iter() {
+                if added {
+                    readers.push(reader);
+                }
+            }
+            readers.sort_unstable();
+            readers.dedup();
+        }
+        self.wake_with_mask_from_readers(delta, &readers, out);
+        Ok(())
+    }
+
     /// The request's writes to the reverse index, at its end (the engine's finish).
     pub fn put_readers(&mut self, mut edits: ReaderEdits<'a>) -> Result<(), EngineError> {
         // Within a phase and across waves the live index always answers with the latest
@@ -1233,5 +1514,289 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// `Plant::OwedForgotten`: the owed cells dropped.
     pub fn forget_owed_cells(&mut self) {
         self.work.owed_cells.clear();
+    }
+}
+
+#[cfg(test)]
+mod cold_apply_tests {
+    use super::*;
+    use blaze_sim::{Broke, Config, Tape, check, control};
+    use crate::engine::by_cell;
+    use crate::readers::{Mapped, Paired, ReaderIndex};
+    use crate::sim::{broke_harness, broke_oracle, oracle_msg};
+
+    fn mk_name(kind: Kind, n: u32) -> Name {
+        Name::new(kind, ContentId::of("overlay cold apply test name", &n.to_le_bytes()))
+    }
+
+    fn mk_cell(of: Name, sel: u8) -> CellId {
+        CellId { of, cell: Cell([sel; 16]) }
+    }
+
+    fn mk_row<'a>(
+        name: Name,
+        stage: Stage,
+        file: Name,
+        reads: SVec<'a, (CellId, ContentId)>,
+        alloc: SharedAlloc<'a>,
+    ) -> Row<'a> {
+        let by = by_cell(name, &reads, alloc).expect("distinct reads in test row");
+        Row {
+            key: Key(ContentId::of("row key", &name.subject.0)),
+            phase: Phase::new(stage, 0),
+            file,
+            source: ContentId([3; 32]),
+            out: ContentId([5; 32]),
+            serial: Gen(1),
+            defines: Vec::new_in(alloc),
+            reads,
+            by_cell: by,
+            findings: 0,
+            inline: false,
+            failed: false,
+        }
+    }
+
+    /// Deterministically builds a cold `Work` from `seed` with mixed `Some`/`None` rows,
+    /// `Stage::Heads` vs other stages, mixed `Some`/`None` cells (including orphan cells whose
+    /// definer row is absent or `None`), mixed files/findings, and multi-selector reader edges.
+    fn build_cold_work<'a>(seed: u64, use_paired: bool, alloc: SharedAlloc<'a>) -> Work<'a> {
+        let file_kept = mk_name(Kind::FileItems, 1);
+        let file_dropped = mk_name(Kind::FileItems, 2);
+        let mut rows: SMap<'a, Name, Option<Row<'a>>> = BTreeMap::new_in(alloc);
+        let mut cells: CellTable<'a, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
+        let mut by_file: SMap<'a, Name, Option<SVec<'a, Name>>> = BTreeMap::new_in(alloc);
+        let mut findings: SMap<'a, Name, bool> = BTreeMap::new_in(alloc);
+
+        let mut paired = Paired::new_in(alloc, Plant::None);
+        let mut mapped = Mapped::new_in(alloc, Plant::None);
+
+        // Definers: mix of present Heads/Bodies rows, None tombstones, and absent definers,
+        // across both Kind::Signature and ordinary kinds.
+        let mut definers: SVec<'a, Name> = Vec::new_in(alloc);
+        for d in 0..16u32 {
+            let kind = match d % 4 {
+                0 => Kind::Signature,
+                1 => Kind::Given,
+                2 => Kind::Code,
+                _ => Kind::BodyCheck,
+            };
+            let definer = mk_name(kind, 100 + d);
+            definers.push(definer);
+            let h = seed.wrapping_add(u64::from(d) * 31);
+            match d % 4 {
+                0 | 1 if (h & 1) == 0 => {
+                    let stage = if (h & 2) == 0 { Stage::Heads } else { Stage::Bodies };
+                    rows.insert(definer, Some(mk_row(definer, stage, file_kept, Vec::new_in(alloc), alloc)));
+                }
+                2 => {
+                    // Explicit None row tombstone.
+                    rows.insert(definer, None);
+                }
+                _ => {
+                    // Absent from `work.rows` completely.
+                }
+            }
+            // Four selectors per definer to exercise the `last_of` prefix cache.
+            for sel in 0..4u8 {
+                let cid = mk_cell(definer, sel);
+                match sel {
+                    0 => {
+                        // Present cell (even when definer row is absent/None: orphan cell).
+                        cells.insert(cid, Some((ContentId([sel + 10; 32]), Gen(1))));
+                    }
+                    1 => {
+                        // Tombstoned cell.
+                        cells.insert(cid, None);
+                    }
+                    _ => {
+                        // Absent cell.
+                    }
+                }
+            }
+        }
+        cells.finish_order();
+
+        // 12 reader rows reading multiple selectors across all definers so >8 ordinary missing
+        // memberships and multiple signature missing memberships are present.
+        let mut file_members: SVec<'a, Name> = Vec::new_in(alloc);
+        for r in 0..12u32 {
+            let reader = mk_name(Kind::BodyCheck, 500 + r);
+            file_members.push(reader);
+            let mut reads: SVec<'a, (CellId, ContentId)> = Vec::new_in(alloc);
+            for (di, &definer) in definers.iter().enumerate() {
+                if ((seed.wrapping_add(u64::from(r) * 7 + di as u64)) & 1) == 0 || di < 4 {
+                    for sel in 0..4u8 {
+                        let cid = mk_cell(definer, sel);
+                        let seen = cells.get(&cid).and_then(|v| *v).map_or(ABSENT, |(d, _)| d);
+                        reads.push((cid, seen));
+                        if use_paired {
+                            paired.write(cid, reader, true);
+                        } else {
+                            mapped.write(cid, reader, true);
+                        }
+                    }
+                }
+            }
+            let stage = if r % 3 == 0 { Stage::Heads } else { Stage::Bodies };
+            rows.insert(reader, Some(mk_row(reader, stage, file_kept, reads, alloc)));
+            findings.insert(reader, r % 2 == 0);
+        }
+        file_members.sort_unstable();
+        by_file.insert(file_kept, Some(file_members));
+        by_file.insert(file_dropped, None);
+
+        let readers = if use_paired { paired.finish(alloc) } else { mapped.finish(alloc) };
+        Work {
+            alloc,
+            serial: Gen(1),
+            plant: Plant::None,
+            rows,
+            cells,
+            readers,
+            reader_blooms: BTreeMap::new_in(alloc),
+            by_file,
+            findings,
+            owed_tasks: BTreeMap::new_in(alloc),
+            owed_cells: BTreeMap::new_in(alloc),
+        }
+    }
+
+    fn apply_reference<'a>(work: Work<'a>, answer: &mut Answer<'a>) {
+        let alloc = work.alloc;
+        let mut audit = ReadAudit::from_answer(answer, alloc);
+        audit.advance(answer, &work);
+        answer.serial = work.serial;
+        for (name, row) in work.rows.into_iter() {
+            match row {
+                Some(row) => {
+                    answer.rows.insert(name, row);
+                }
+                None => {
+                    answer.rows.remove(&name);
+                }
+            }
+        }
+        for (&id, &cell) in work.cells.iter() {
+            match cell {
+                Some(cell) => {
+                    answer.cells.insert(id, cell);
+                }
+                None => {
+                    answer.cells.remove(&id);
+                }
+            }
+        }
+        answer.readers.apply_edits(&work.readers);
+        for (file, names) in work.by_file.into_iter() {
+            match names {
+                Some(names) => {
+                    answer.by_file.insert(file, names);
+                }
+                None => {
+                    answer.by_file.remove(&file);
+                }
+            }
+        }
+        for (name, with) in work.findings.into_iter() {
+            match with {
+                true => {
+                    answer.with_findings.insert(name);
+                }
+                false => {
+                    answer.with_findings.remove(&name);
+                }
+            }
+        }
+        answer.owed_tasks = work.owed_tasks;
+        answer.owed_cells = work.owed_cells;
+        audit.refresh_examples(answer);
+        answer.read_audit = Some(Ok(audit));
+    }
+
+    #[test]
+    fn advance_cold_matches_advance_across_mixed_work() {
+        let alloc = blaze_own::testing::heap().shared();
+        check(Config::cases(32), |tape: &Tape| -> Result<(), Broke> {
+            let seed = tape.next_u64("cold work seed");
+            let use_paired = tape.coin("use compact Paired ReaderEdits");
+            let work_ref = build_cold_work(seed, use_paired, alloc);
+            let work_cold = build_cold_work(seed, use_paired, alloc);
+
+            let mut ans_ref = Answer::new_in(alloc);
+            let mut ans_cold = Answer::new_in(alloc);
+            apply_reference(work_ref, &mut ans_ref);
+            work_cold.apply_to(&mut ans_cold);
+
+            let audit_ref = ans_ref.read_audit().map_err(|e| broke_harness(format_args!("ref audit failed: {e}")))?;
+            let audit_cold = ans_cold.read_audit().map_err(|e| broke_oracle(format_args!("cold audit failed: {e}")))?;
+
+            if audit_ref.heads != audit_cold.heads {
+                return Err(broke_oracle(format_args!("heads mismatch: {} vs {}", audit_ref.heads, audit_cold.heads)));
+            }
+            if audit_ref.signatures != audit_cold.signatures {
+                return Err(broke_oracle(format_args!("signatures mismatch: {} vs {}", audit_ref.signatures, audit_cold.signatures)));
+            }
+            oracle_msg(audit_ref.missing == audit_cold.missing, "missing set mismatch")?;
+            oracle_msg(audit_ref.examples == audit_cold.examples, "examples mismatch")?;
+            oracle_msg(ans_ref.rows == ans_cold.rows, "rows mismatch")?;
+            oracle_msg(ans_ref.cells == ans_cold.cells, "cells mismatch")?;
+            oracle_msg(ans_ref.cells.iter().eq(ans_cold.cells.iter()), "cells iter order mismatch")?;
+            oracle_msg(ans_ref.readers == ans_cold.readers, "readers mismatch")?;
+            oracle_msg(ans_ref.by_file == ans_cold.by_file, "by_file mismatch")?;
+            oracle_msg(ans_ref.with_findings == ans_cold.with_findings, "with_findings mismatch")?;
+            oracle_msg(ans_ref.serial == ans_cold.serial, "serial mismatch")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn control_advance_cold_planted_bug_is_caught() {
+        let alloc = blaze_own::testing::heap().shared();
+        const MISMATCH: &str = "cold audit differs from reference";
+        control(Config::cases(16), false, true, MISMATCH, |tape: &Tape, skip_cell_check: bool| -> Result<(), Broke> {
+            let seed = tape.next_u64("seed");
+            let empty = Answer::new_in(alloc);
+            let work = build_cold_work(seed, true, alloc);
+            let mut audit_ref = ReadAudit::from_answer(&empty, alloc);
+            let mut audit_cold = ReadAudit::from_answer(&empty, alloc);
+            audit_ref.advance(&empty, &work);
+            if skip_cell_check {
+                audit_cold.advance_cold_impl::<true>(&work);
+            } else {
+                audit_cold.advance_cold_impl::<false>(&work);
+            }
+            if audit_ref.heads == audit_cold.heads
+                && audit_ref.signatures == audit_cold.signatures
+                && audit_ref.missing == audit_cold.missing
+            {
+                Ok(())
+            } else {
+                Err(broke_oracle(format_args!(
+                    "{MISMATCH}: ref=({}, {}, {}) cold=({}, {}, {})",
+                    audit_ref.heads,
+                    audit_ref.signatures,
+                    audit_ref.missing.len(),
+                    audit_cold.heads,
+                    audit_cold.signatures,
+                    audit_cold.missing.len(),
+                )))
+            }
+        });
+    }
+
+    #[test]
+    fn uncertified_non_cold_answer_keeps_missing_read_audit() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut answer = Answer::new_in(alloc);
+        let existing = mk_name(Kind::Given, 1);
+        let file = mk_name(Kind::FileItems, 1);
+        answer.rows.insert(existing, mk_row(existing, Stage::Heads, file, Vec::new_in(alloc), alloc));
+        // Simulate an uncertified decoded answer (`read_audit` is `None`, `rows` non-empty).
+        assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(0) })));
+
+        let work = build_cold_work(7, true, alloc);
+        work.apply_to(&mut answer);
+        assert!(matches!(answer.read_audit(), Err(EngineError::MissingReadAudit { serial: Gen(1) })));
     }
 }

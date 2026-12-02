@@ -378,7 +378,7 @@ impl Zygotes for SimZygote<'_> {
                     self.reaped = true;
                     // The reap lands anywhere in the batch: a pipe read and a `waitpid` race.
                     let place = self.tape.index(self.heard.len() + 1, "where the reap falls");
-                    self.heard.insert(place, Item::Exited(status));
+                    self.heard.insert_shift(place, Item::Exited(status));
                 }
                 return Ok(());
             }

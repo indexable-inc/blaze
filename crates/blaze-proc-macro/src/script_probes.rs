@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_build_script::probe_ask::Snippet;
 use blaze_own::{AVec, Alloc};
-use blaze_wasi::Stop;
+use crate::vfs::Stop;
 
 use crate::record::{DirStore, FilesError};
 use crate::script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal};

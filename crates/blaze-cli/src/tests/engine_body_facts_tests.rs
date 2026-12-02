@@ -51,10 +51,10 @@ fn a_body_s_facts_read_back_as_written_and_bad_bytes_are_refused() {
     for class in classes {
         for covers in [&[][..], &KEYS[..1], &KEYS[..]] {
             let bytes = made(class, covers);
-            assert_eq!(facts::read(&bytes), Ok(BodyFacts { class, covers, typed: None }), "{class:?} over {} keys reads back", covers.len());
+            assert_eq!(facts::read(&bytes), Ok(BodyFacts { class, covers, typed: None, body_ir: None }), "{class:?} over {} keys reads back", covers.len());
             assert_eq!(made(class, covers), bytes, "{class:?}: two writes of one value are equal bytes (rule 25)");
             let typed = made_typed(class, covers, Some(TYPED));
-            assert_eq!(facts::read(&typed), Ok(BodyFacts { class, covers, typed: Some(TYPED) }), "{class:?} over {} keys with a typed record reads back", covers.len());
+            assert_eq!(facts::read(&typed), Ok(BodyFacts { class, covers, typed: Some(TYPED), body_ir: None }), "{class:?} over {} keys with a typed record reads back", covers.len());
             assert_ne!(typed, bytes, "{class:?}: the typed record's key is in the bytes, so the facts record's key moves with it (rule 21)");
             let keys: std::vec::Vec<u128> = facts::read(&bytes).expect("reads").covered().map(|key| key.0).collect();
             assert_eq!(keys, covers.iter().map(|key| u128::from_be_bytes(*key)).collect::<std::vec::Vec<_>>(), "the keys as the old payload's checker keys");
@@ -89,7 +89,7 @@ fn a_body_s_facts_read_back_as_written_and_bad_bytes_are_refused() {
     twice[36..52].copy_from_slice(&first);
     assert_eq!(facts::read(&twice), Err(BodyFactsError::Unsorted { at: 1 }), "a key twice");
     // The typed mark: another value, and a typed key cut short or followed by a byte.
-    assert_eq!(facts::read(&edited(good.len() - 1, 2)), Err(BodyFactsError::TypedMark { mark: 2 }), "a typed mark of no meaning");
+    assert_eq!(facts::read(&edited(good.len() - 2, 2)), Err(BodyFactsError::TypedMark { mark: 2 }), "a typed mark of no meaning");
     let with_typed = made_typed(Class::Clean, &KEYS, Some(TYPED));
     assert_eq!(facts::read(&with_typed[..with_typed.len() - 1]), Err(BodyFactsError::Size { count: 2, len: with_typed.len() - 1 }), "a typed key cut short");
     let mut past = with_typed.clone();

@@ -590,7 +590,7 @@ impl<'p, 'a> Push<'p, 'a> {
             }
             let merged = Run::new(generation, shards).map_err(|why| refused(&self.root_object, None, why))?;
             // The two runs merged (newest first) become the one.
-            self.runs.remove(0);
+            self.runs.remove_shift(0);
             self.runs[0] = merged;
             self.merging = None;
             self.report.merges += 1;

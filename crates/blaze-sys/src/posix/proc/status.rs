@@ -127,15 +127,21 @@ impl stat {
 unsafe extern "C" {
     /// `int fstat(int fd, struct stat *buf)` (sys/stat.h): the status of the open file `fd`.
     /// replaces libc::fstat
+    #[blaze::noalloc(trusted = "POSIX fstat C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fstat C syscall")]
     pub fn fstat(fd: c_int, buf: *mut stat) -> c_int;
 
     /// `int mkfifo(const char *path, mode_t mode)` (sys/stat.h): a named pipe made at `path`.
     /// replaces libc::mkfifo
+    #[blaze::noalloc(trusted = "POSIX mkfifo C syscall")]
+    #[blaze::nopanic(trusted = "POSIX mkfifo C syscall")]
     pub fn mkfifo(path: *const c_char, mode: mode_t) -> c_int;
 
     /// `int fchown(int fd, uid_t owner, gid_t group)` (unistd.h): the open file's owner and
     /// group set; `uid_t::MAX` or `gid_t::MAX` (-1) leaves one as it is.
     /// replaces libc::fchown
+    #[blaze::noalloc(trusted = "POSIX fchown C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fchown C syscall")]
     pub fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int;
 }
 
@@ -153,6 +159,8 @@ unsafe extern "C" {
     /// that refuses a path whose last part does not exist).
     /// replaces libc::realpath
     #[link_name = "realpath$DARWIN_EXTSN"]
+    #[blaze::noalloc(trusted = "POSIX realpath C syscall")]
+    #[blaze::nopanic(trusted = "POSIX realpath C syscall")]
     pub fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
 }
 
@@ -255,7 +263,11 @@ pub fn realpath_into<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8],
         let Some(src) = resolved.get(..len) else {
             return Err(Errno::NameTooLong);
         };
-        dst.copy_from_slice(src);
+        let mut i = 0usize;
+        while let (Some(d), Some(&s)) = (dst.get_mut(i), src.get(i)) {
+            *d = s;
+            i = i.wrapping_add(1);
+        }
         Ok(dst)
     }
     #[cfg(target_os = "linux")]
@@ -484,6 +496,8 @@ unsafe extern "C" {
     /// `int renameat(int from_dir, const char *from, int to_dir, const char *to)` (stdio.h).
     /// The typed call on both systems is [`rename_at`].
     /// replaces libc::renameat
+    #[blaze::noalloc(trusted = "POSIX renameat C syscall")]
+    #[blaze::nopanic(trusted = "POSIX renameat C syscall")]
     pub fn renameat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char) -> c_int;
 }
 
@@ -590,6 +604,8 @@ unsafe extern "C" {
     /// `int fstatfs(int fd, struct statfs *buf)` (sys/mount.h): the file system the open file
     /// `fd` is on.
     /// replaces libc::fstatfs
+    #[blaze::noalloc(trusted = "POSIX fstatfs C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fstatfs C syscall")]
     pub fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
 }
 
@@ -722,6 +738,8 @@ unsafe extern "C" {
     /// made a copy of `from` that shares its blocks (APFS); [`Errno::NotSup`] on a volume that
     /// cannot, [`Errno::XDev`] across volumes.
     /// replaces libc::clonefile
+    #[blaze::noalloc(trusted = "macOS clonefile C syscall")]
+    #[blaze::nopanic(trusted = "macOS clonefile C syscall")]
     pub fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
 }
 
@@ -879,6 +897,8 @@ unsafe extern "C" {
     /// u_int32_t position, int options)` (sys/xattr.h, macOS: a resource fork's position and
     /// `XATTR_*` options beside Linux's arguments).
     /// replaces libc::setxattr
+    #[blaze::noalloc(trusted = "macOS setxattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS setxattr C syscall")]
     pub fn setxattr(
         path: *const c_char,
         name: *const c_char,
@@ -890,11 +910,15 @@ unsafe extern "C" {
 
     /// `int removexattr(const char *path, const char *name, int options)` (sys/xattr.h).
     /// replaces libc::removexattr
+    #[blaze::noalloc(trusted = "macOS removexattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS removexattr C syscall")]
     pub fn removexattr(path: *const c_char, name: *const c_char, options: c_int) -> c_int;
 
     /// `ssize_t fgetxattr(int fd, const char *name, void *value, size_t size, u_int32_t
     /// position, int options)` (sys/xattr.h): the attribute's length; [`Errno::NoData`] where
     /// it is absent (macOS's `ENOATTR` is the same number).
     /// replaces libc::fgetxattr
+    #[blaze::noalloc(trusted = "macOS fgetxattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS fgetxattr C syscall")]
     pub fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize, position: u32, options: c_int) -> isize;
 }

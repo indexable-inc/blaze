@@ -53,8 +53,8 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{Lent, LentError, ROOT_LIFE_NS, Sliced};
-use blaze_keyed::kind::{TagReach, reach_of};
+use blaze_cas::plain::{Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
+use blaze_keyed::kind::{ReservedTag, TagReach, reach_of};
 use blaze_core::Driver;
 use blaze_toolchain::ToolchainId;
 
@@ -98,6 +98,22 @@ pub(crate) enum TestSuite {}
 
 impl Class for TestSuite {
     const WHAT: &'static str = "a test suite's kept results";
+}
+
+/// A program's pre-placed relocatable mmap warm-boot image (`BZBI01`, boot_image.rs).
+#[derive(Debug)]
+pub(crate) enum WarmBootImage {}
+
+impl Class for WarmBootImage {
+    const WHAT: &'static str = "a program's warm boot image";
+}
+
+/// A checkout/workspace `RunIds` delta anchor and its `BZRM` manifest + `BZRC` radix shards.
+#[derive(Debug)]
+pub(crate) enum RunIdsAnchor {}
+
+impl Class for RunIdsAnchor {
+    const WHAT: &'static str = "a run ids delta anchor";
 }
 
 /// The proof that a root of class `C` names some keys from the next commit on: only the
@@ -149,6 +165,16 @@ impl RootName {
     /// A test suite's kept results root: `test.` and the 64 hex of the suite's id.
     pub(crate) fn test_suite(suite: &blaze_ids::ContentId) -> RootName {
         RootName::of(b"test.", &suite.0)
+    }
+
+    /// A program's warm-boot image root: `boot.` and the 64 hex of the image root's id.
+    pub(crate) fn warm_boot_image(image: &blaze_ids::ContentId) -> RootName {
+        RootName::of(b"boot.", &image.0)
+    }
+
+    /// A `RunIds` delta anchor root: `rida.` and the 64 hex of its pointer key.
+    pub(crate) fn run_ids_anchor(ptr: &CasKey) -> RootName {
+        RootName::of(b"rida.", &ptr.0.0)
     }
 
     fn of(word: &[u8; 5], id: &[u8; 32]) -> RootName {
@@ -216,9 +242,44 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
     }
     // The index sorts and dedups (blaze-cas `Plain::index`); its cap is the store's refusal.
     let store = |why| RootError::Store { class: Program::WHAT, root, why };
-    let index = lent.index(&keys).map_err(store)?;
-    let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
+    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(1 + today.tables.len(), *lent.alloc());
+    indexes.push(lent.index(&keys).map_err(store)?);
+    // Include any beside-index filed alongside a run table (`BZRM` manifest -> `BZRC` shards)
+    // so `Liveness::Reached` follows one level into every referenced radix shard.
+    for &table in &today.tables {
+        let bkey = beside_key(table);
+        if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
+            indexes.push(bkey);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
     Ok((Rooted::new(at), kept))
+}
+
+/// Pins a `RunIds` delta anchor (`ptr`, `anchor`, `table` manifest) plus the manifest's
+/// `beside_key(table)` shard index (when present) under `rida.<ptr>` for [`ROOT_LIFE_NS`], so
+/// reused `BZRC` radix shards survive `Liveness::Reached` GC sweeps across checkouts and edits.
+#[cfg_attr(not(test), allow(dead_code, reason = "wired from engine_start.rs save_last_body_ids_if_moved by Coordinator"))]
+pub(crate) fn keep_run_ids_anchor<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    anchor: CasKey,
+    table: CasKey,
+) -> Result<Rooted<RunIdsAnchor>, RootError> {
+    let root = RootName::run_ids_anchor(&ptr);
+    let store = |why| RootError::Store { class: RunIdsAnchor::WHAT, root, why };
+    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(2, *lent.alloc());
+    indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?);
+    let bkey = beside_key(table);
+    if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
+        indexes.push(bkey);
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
+    Ok(Rooted::new(at))
 }
 
 /// Renews an existing program root's lease in O(1) without overwriting or unrooting any of its
@@ -236,6 +297,20 @@ pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_
 pub(crate) fn keep_test_suite<D: Driver>(lent: &Lent<D, StoreAlloc>, suite: &blaze_ids::ContentId, keys: &[CasKey]) -> Result<Rooted<TestSuite>, RootError> {
     let root = RootName::test_suite(suite);
     let store = |why| RootError::Store { class: TestSuite::WHAT, root, why };
+    let index = lent.index(keys).map_err(store)?;
+    let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
+    Ok(Rooted::new(at))
+}
+
+/// Pins a program's `BZBI01` warm-boot image CAS pointer and record keys under `boot.<id>` for
+/// [`ROOT_LIFE_NS`].
+pub(crate) fn keep_warm_boot_image<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    image: &blaze_ids::ContentId,
+    keys: &[CasKey],
+) -> Result<Rooted<WarmBootImage>, RootError> {
+    let root = RootName::warm_boot_image(image);
+    let store = |why| RootError::Store { class: WarmBootImage::WHAT, root, why };
     let index = lent.index(keys).map_err(store)?;
     let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
     Ok(Rooted::new(at))

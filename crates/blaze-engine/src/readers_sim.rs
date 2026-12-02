@@ -589,3 +589,89 @@ fn interned_soa_reader_index_round_trip_and_memory_density() {
     let pairs_m: StdVec<_> = finished_m.pairs().collect();
     assert_eq!(pairs_p, pairs_m, "Paired::finish must match Mapped::finish entry-for-entry");
 }
+
+/// Randomized Rule-43 DST for `ModBloom` + `CellDelta` Bloom-filtered forward wake:
+/// simulates a module cell exporting `SYMBOLS` symbols read by `READERS` tasks (each looking up
+/// 4–6 symbols from the module), mutating 1 symbol at a time, and asserting:
+/// - **0% false negatives**: every reader that actually queried the mutated symbol is ALWAYS woken.
+/// - **High selectivity (~96.5%)**: Bloom filtering skips the vast majority of unrelated readers.
+/// - **Planted-bug control (`Plant::DropBloomBit`)**: dropping a bit from the delta mask produces
+///   a false negative that the oracle catches.
+fn bloom_wake_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    const SYMBOLS: usize = 128;
+    const READERS_N: usize = 96;
+    let a = alloc();
+    let definer = scale_name(900_000);
+    let mod_cell = CellId { of: definer, cell: Cell([0xB1; 16]) };
+    let symbol_hashes: StdVec<u64> = (0..SYMBOLS)
+        .map(|s| {
+            let dig = ContentId::of("mod bloom sym", &(s as u64).to_le_bytes());
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&dig.0[..8]);
+            u64::from_le_bytes(w)
+        })
+        .collect();
+
+    let mut answer = Answer::new_in(a);
+    let mut reader_pairs = blaze_own::Vec::with_capacity_in(READERS_N, a);
+    let mut reader_syms: StdVec<(Name, StdVec<usize>)> = StdVec::with_capacity(READERS_N);
+    for r in 0..READERS_N {
+        let reader = scale_name(r as u32);
+        let k = 4 + tape.index(3, "lookups per reader");
+        let mut syms = StdVec::with_capacity(k);
+        let mut bloom = crate::ModBloom::EMPTY;
+        for _ in 0..k {
+            let sym = tape.index(SYMBOLS, "queried symbol");
+            syms.push(sym);
+            bloom.insert_hash(symbol_hashes[sym]);
+        }
+        reader_pairs.push((mod_cell, reader));
+        answer.reader_blooms.insert((mod_cell, reader), bloom);
+        reader_syms.push((reader, syms));
+    }
+    answer.readers = crate::engine::Readers::from_pairs(reader_pairs, a);
+
+    let overlay = crate::overlay::Overlay::new_in(answer, crate::engine::Gen(1), plant, a)
+        .map_err(|e| Broke::Harness(format!("Overlay::new_in failed: {e}")))?;
+    let mut total_candidates = 0u64;
+    let mut total_woken = 0u64;
+    let mut woken: SVec<'static, Name> = blaze_own::Vec::new_in(a);
+    let rounds = 6 + tape.index(6, "mutation rounds");
+    for _ in 0..rounds {
+        let mutated_sym = tape.index(SYMBOLS, "mutated symbol");
+        let delta = crate::CellDelta::masked(mod_cell, crate::ModBloom::bit_for_hash(symbol_hashes[mutated_sym]).0);
+        woken.clear();
+        overlay
+            .wake_with_mask(delta, &mut woken)
+            .map_err(|e| Broke::Harness(format!("wake_with_mask failed: {e}")))?;
+        let woken_set: BTreeSet<Name> = woken.iter().copied().collect();
+        total_candidates += READERS_N as u64;
+        total_woken += woken_set.len() as u64;
+        for (reader, syms) in reader_syms.iter() {
+            if syms.contains(&mutated_sym) && !woken_set.contains(reader) {
+                return Err(Broke::Oracle(format!(
+                    "bloom wake false negative: reader {reader:?} queried symbol {mutated_sym} but was not woken"
+                )));
+            }
+        }
+    }
+    if plant == Plant::None {
+        // Expected selectivity with 128-bit Bloom and k=4..6 lookups is ~95-96.5%; assert >= 85% skipped.
+        if total_woken * 100 > total_candidates * 15 {
+            return Err(Broke::Oracle(format!(
+                "bloom wake selectivity too low: woke {total_woken}/{total_candidates} candidates"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bloom_wake_filters_unrelated_edits_with_zero_false_negatives() {
+    check(SimConfig::cases(200), |tape| bloom_wake_case(tape, Plant::None));
+}
+
+#[test]
+fn control_drop_bloom_bit_is_caught() {
+    control(SimConfig::cases(200), Plant::None, Plant::DropBloomBit, "bloom wake false negative", bloom_wake_case);
+}

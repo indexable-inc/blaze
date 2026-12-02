@@ -161,7 +161,7 @@ pub(crate) fn run(
     mode: Mode,
 ) -> Result<Status, CliError> {
     let target = match mode {
-        Mode::Dry => args.get(2).filter(|word| !word.starts_with("--")).ok_or(CliError::Usage("blaze engine-dry <file>: a source file's path in the checkout, as its crate names it"))?,
+        Mode::Dry => args.get(2).filter(|word| !word.starts_with("--")).ok_or_else(|| CliError::Usage("blaze engine-dry <file>: a source file's path in the checkout, as its crate names it"))?,
         Mode::Keys => "",
     };
     let flags = crate::flags(args)?;
@@ -306,7 +306,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         // 1. OUTLINE, today, by the Outlines stage's own code.
         let (t, before) = (phases.now(), stored.pages_read_line());
         let Some(row_page) = page_for(stored, file, Ask::Row)? else { return Ok(Err(DryRefused::NoRow { slot })) };
-        let Some(row) = row_page.row(file) else { return Ok(Err(DryRefused::NoRow { slot })) };
+        let Some(row) = stored.row_on(row_page, file).map_err(crate::engine_answer::page_error)? else { return Ok(Err(DryRefused::NoRow { slot })) };
         let Some(edition) = Self::edition_of(old_id, old_flags, row.facts.source) else { return Ok(Err(DryRefused::NoEdition { slot })) };
         let (flags, _, id) = sweep::probe_slot(cx, self.root, &FromMeta::now(phases.clock()), slot, old_flags & sweep::MODULE != 0, frame)?;
         if flags & sweep::ABSENT != 0 {
@@ -343,7 +343,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         let mut moved: SVec<'a, Moved> = Vec::new_in(alloc);
         edit::moved_cells(file, row.defines(), &done.defines, &mut moved);
         let defined = done.defines.len();
-        let Some(record_key) = row_page.record(file) else { return Ok(Err(DryRefused::NoRecord { slot })) };
+        let Some(record_key) = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)? else { return Ok(Err(DryRefused::NoRecord { slot })) };
         let held = store.get(cx, record_key)?.ok_or(crate::engine_check::EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old_record = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(crate::engine_check::EngineCheckError::OutlineBack)?;
         let mut woken: SVec<'a, (Name, Woken)> = Vec::new_in(alloc);
@@ -391,12 +391,17 @@ impl<'d, 'a> Dry<'d, 'a> {
         let (t, before) = (phases.now(), stored.pages_read_line());
         let mut second: SVec<'a, Name> = Vec::new_in(alloc);
         for &(name, _) in entering.iter() {
-            let Some(page) = page_for(stored, name, Ask::Row)? else { continue };
-            let Some(row) = page.row(name) else { continue };
+            let Some(row) = edit::row_for(stored, name)? else { continue };
             for (cell, _) in row.defines() {
                 let id = CellId { of: name, cell };
                 let Some(list) = edit::page_for(stored, blaze_engine::pages::readers_slot(&id), Ask::Readers)? else { continue };
-                second.extend(list.readers(&id).filter(|reader| woken.binary_search_by(|(woke, _)| woke.cmp(reader)).is_err()));
+                stored
+                    .for_each_reader_on(list, &id, |reader| {
+                        if woken.binary_search_by(|(woke, _)| woke.cmp(&reader)).is_err() {
+                            second.push(reader);
+                        }
+                    })
+                    .map_err(crate::engine_answer::page_error)?;
             }
         }
         second.sort_unstable();
@@ -408,12 +413,29 @@ impl<'d, 'a> Dry<'d, 'a> {
         let (t, before) = (phases.now(), stored.pages_read_line());
         let mut hot = (0usize, None::<CellId>);
         for &(name, _) in entering.iter() {
-            let Some(row) = page_for(stored, name, Ask::Row)?.and_then(|page| page.row(name)) else { continue };
-            for (read, _) in row.reads() {
-                let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&read), Ask::Readers)? else { continue };
-                let readers = page.readers(&read).len();
+            let Some(row) = edit::row_for(stored, name)? else { continue };
+            let mut count_hot = |read: CellId| -> Result<(), CliError> {
+                let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&read), Ask::Readers)? else { return Ok(()) };
+                let tasks = if page.is_compact() {
+                    stored.task_table().map_err(crate::engine_answer::page_error)?
+                } else {
+                    None
+                };
+                let readers = page.readers_ids(&read, tasks).len();
                 if readers > hot.0 {
                     hot = (readers, Some(read));
+                }
+                Ok(())
+            };
+            if row.is_gen_reads() {
+                if let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? {
+                    for read in row.gen_reads_with_tasks(tasks) {
+                        count_hot(read)?;
+                    }
+                }
+            } else {
+                for (read, _) in row.reads() {
+                    count_hot(read)?;
                 }
             }
         }
@@ -461,7 +483,7 @@ impl<'d, 'a> Dry<'d, 'a> {
                 line(text, format_args!("  {} {how}: {path}:{line_no} `{}`", name.kind.name(), first.trim()));
                 continue;
             }
-            let file = page_for(self.stored, name, Ask::Row)?.and_then(|page| page.row(name)).map(|row| row.facts.file);
+            let file = edit::row_for(self.stored, name)?.map(|row| row.facts.file);
             let shown = file.and_then(|file| (0..self.leaves.len()).map(|k| self.leaves.path(k)).find(|leaf| Name::file(leaf.as_bytes()) == file));
             match shown {
                 Some(file_path) => line(text, format_args!("  {name} {how}: in {file_path}")),

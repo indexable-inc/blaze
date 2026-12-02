@@ -39,6 +39,7 @@ use super::{
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     arith::{iconst_value, sext, wide_value},
+    cfg::{CfgAnalysis, LoopAnalysis},
     func::{MemAttrsRec, ParamFactsRec, RefId, RefKind, SlotId},
     op::{Field, Layout},
     verify,
@@ -231,11 +232,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -900,238 +896,42 @@ struct CfgInfo<A: Allocator> {
     blocks: usize,
     /// Per instruction: owning block id.
     inst_block: Vec<u32, A>,
-    /// CSR predecessors per block (`pred_items[pred_starts[b]..pred_starts[b+1]]`), unique.
-    pred_starts: Vec<u32, A>,
-    pred_items: Vec<u32, A>,
-    /// Reachable blocks in Reverse Post-Order (entry block `0` always first).
-    rpo: Vec<u32, A>,
-    /// Per block: position in `rpo`, or `NONE` if unreachable.
-    rpo_idx: Vec<u32, A>,
-    /// Per block: immediate dominator (`0` for entry, `NONE` if unreachable).
-    idom: Vec<u32, A>,
-    /// Per block: `true` if block has a reducible loop backedge `latch -> b` where `b` dominates `latch`.
-    is_loop_header: Vec<bool, A>,
-    /// Per block: `true` if block has an irreducible backedge `p -> b` (`rpo_idx[p] >= rpo_idx[b]`
-    /// and `b` does not dominate `p`).
-    is_irreducible_header: Vec<bool, A>,
+    /// Canonical flat CSR CFG + dominators.
+    cfg: CfgAnalysis<A>,
+    /// Loop header & irreducibility classification.
+    loops: LoopAnalysis<A>,
 }
 
 impl<A: Allocator + Copy> CfgInfo<A> {
     fn build(view: &View<'_>, alloc: A) -> Self {
         let blocks = view.blocks();
         let len = view.len();
-
         let mut inst_block = filled(len, 0u32, &alloc);
-        let mut succ_starts = filled(blocks.saturating_add(1), 0u32, &alloc);
-        let mut succ_items: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
-        let mut pred_counts = filled(blocks.saturating_add(1), 0u32, &alloc);
-
-        // Pass 1: build CSR successors (deduplicated per block) and count incoming unique edges.
         for b in 0..blocks {
             let b32 = to_u32(b);
             for inst in view.block(Block(b32)) {
                 set_at(&mut inst_block, inst, b32);
             }
-            let start = succ_items.len();
-            set_at(&mut succ_starts, b, to_u32(start));
-            let term = view.terminator(Block(b32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let existing = succ_items.get(start..).unwrap_or(&[]);
-                    if !existing.iter().any(|&s| s == edge.block) {
-                        succ_items.push(edge.block);
-                        let tb_next = to_idx(edge.block).saturating_add(1);
-                        if let Some(c) = pred_counts.get_mut(tb_next) {
-                            *c = c.saturating_add(1);
-                        }
-                    }
-                }
-            });
         }
-        set_at(&mut succ_starts, blocks, to_u32(succ_items.len()));
-
-        // Prefix-sum predecessor CSR offsets and populate `pred_items`.
-        for b in 0..blocks {
-            let prev = at_u32(&pred_counts, b);
-            let next_i = b.saturating_add(1);
-            let cur = at_u32(&pred_counts, next_i);
-            set_at(&mut pred_counts, next_i, prev.saturating_add(cur));
-        }
-        let pred_starts = pred_counts;
-        let total_preds = to_idx(at_u32(&pred_starts, blocks));
-        let mut pred_items = filled(total_preds, 0u32, &alloc);
-        let mut pred_fill = filled(blocks, 0u32, &alloc);
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            let s0 = to_idx(at_u32(&succ_starts, b));
-            let s1 = to_idx(at_u32(&succ_starts, b.saturating_add(1)));
-            for &succ in succ_items.get(s0..s1).unwrap_or(&[]) {
-                let si = to_idx(succ);
-                let base = at_u32(&pred_starts, si);
-                let off = at_u32(&pred_fill, si);
-                set_at(&mut pred_items, to_idx(base.saturating_add(off)), b32);
-                set_at(&mut pred_fill, si, off.saturating_add(1));
-            }
-        }
-
-        // Iterative DFS to compute RPO (bounded by `2 * blocks + 2 * edges + 2`, zero recursion).
-        let mut seen = filled(blocks, false, &alloc);
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut stack_blk: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut stack_pos: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack_blk.push(0);
-            stack_pos.push(0);
-        }
-        let dfs_bound = blocks
-            .saturating_mul(2)
-            .saturating_add(succ_items.len().saturating_mul(2))
-            .saturating_add(2);
-        for _ in 0..dfs_bound {
-            let Some(&b) = stack_blk.last() else {
-                break;
-            };
-            let pos = stack_pos.last().copied().unwrap_or(0);
-            let bi = to_idx(b);
-            let s0 = to_idx(at_u32(&succ_starts, bi));
-            let s1 = to_idx(at_u32(&succ_starts, bi.saturating_add(1)));
-            let succs = succ_items.get(s0..s1).unwrap_or(&[]);
-            if to_idx(pos) < succs.len() {
-                if let Some(top_pos) = stack_pos.last_mut() {
-                    *top_pos = pos.saturating_add(1);
-                }
-                let s = at_u32(succs, to_idx(pos));
-                let si = to_idx(s);
-                if !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    stack_blk.push(s);
-                    stack_pos.push(0);
-                }
-            } else {
-                post.push(b);
-                let _ = stack_blk.pop();
-                let _ = stack_pos.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), alloc);
-        let mut rpo_idx = filled(blocks, NONE, &alloc);
-        for (idx, &b) in post.iter().rev().enumerate() {
-            rpo.push(b);
-            set_at(&mut rpo_idx, to_idx(b), to_u32(idx));
-        }
-
-        // Cooper-Harvey-Kennedy iterative immediate dominators (bounded by `2 * blocks + 2`).
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let dom_bound = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..dom_bound {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let bi = to_idx(b);
-                let p0 = to_idx(at_u32(&pred_starts, bi));
-                let p1 = to_idx(at_u32(&pred_starts, bi.saturating_add(1)));
-                let mut new_dom = NONE;
-                for &p in pred_items.get(p0..p1).unwrap_or(&[]) {
-                    if at_u32(&idom, to_idx(p)) == NONE {
-                        continue;
-                    }
-                    new_dom = if new_dom == NONE {
-                        p
-                    } else {
-                        intersect_dom(&idom, &rpo_idx, p, new_dom)
-                    };
-                }
-                if new_dom != at_u32(&idom, bi) {
-                    set_at(&mut idom, bi, new_dom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        let mut cfg = Self {
-            blocks,
-            inst_block,
-            pred_starts,
-            pred_items,
-            rpo,
-            rpo_idx,
-            idom,
-            is_loop_header: filled(blocks, false, &alloc),
-            is_irreducible_header: filled(blocks, false, &alloc),
-        };
-
-        // Classify reducible natural loop headers and irreducible loop headers.
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            let b_rpo = at_u32(&cfg.rpo_idx, b);
-            if b_rpo == NONE {
-                continue;
-            }
-            let p0 = to_idx(at_u32(&cfg.pred_starts, b));
-            let p1 = to_idx(at_u32(&cfg.pred_starts, b.saturating_add(1)));
-            let mut has_red_backedge = false;
-            let mut has_irred_backedge = false;
-            for &p in cfg.pred_items.get(p0..p1).unwrap_or(&[]) {
-                let p_rpo = at_u32(&cfg.rpo_idx, to_idx(p));
-                if p_rpo == NONE {
-                    continue;
-                }
-                if cfg.dominates(b32, p) {
-                    has_red_backedge = true;
-                } else if p_rpo >= b_rpo {
-                    has_irred_backedge = true;
-                }
-            }
-            if has_red_backedge {
-                set_at(&mut cfg.is_loop_header, b, true);
-            }
-            if has_irred_backedge {
-                set_at(&mut cfg.is_irreducible_header, b, true);
-            }
-        }
-
-        cfg
+        let cfg = CfgAnalysis::build(view, alloc);
+        let loops = cfg.loops(alloc);
+        Self { blocks, inst_block, cfg, loops }
     }
 
     #[inline]
     fn preds(&self, b: u32) -> &[u32] {
-        let bi = to_idx(b);
-        let p0 = to_idx(at_u32(&self.pred_starts, bi));
-        let p1 = to_idx(at_u32(&self.pred_starts, bi.saturating_add(1)));
-        self.pred_items.get(p0..p1).unwrap_or(&[])
+        self.cfg.preds(b)
     }
 
     #[inline]
     fn reachable(&self, b: u32) -> bool {
-        at_u32(&self.rpo_idx, to_idx(b)) != NONE
+        self.cfg.is_reachable(b)
     }
 
     /// Returns `true` when block `a` dominates block `b` (both reachable).
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if !self.reachable(a) || !self.reachable(b) {
-            return false;
-        }
-        for _ in 0..=self.blocks {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            let next = at_u32(&self.idom, to_idx(b));
-            if next == NONE || next == b {
-                return false;
-            }
-            b = next;
-        }
-        false
+    #[inline]
+    fn dominates(&self, a: u32, b: u32) -> bool {
+        self.cfg.dominates(a, b)
     }
 
     /// Collects all blocks in the natural loop of reducible header `header` into `out_body`,
@@ -1191,33 +991,6 @@ impl<A: Allocator + Copy> CfgInfo<A> {
 
         (outside_count, preheader)
     }
-}
-
-fn intersect_dom(idom: &[u32], rpo_idx: &[u32], mut a: u32, mut b: u32) -> u32 {
-    let bound = idom.len().saturating_mul(2).saturating_add(2);
-    for _ in 0..bound {
-        if a == b {
-            return a;
-        }
-        let ra = at_u32(rpo_idx, to_idx(a));
-        let rb = at_u32(rpo_idx, to_idx(b));
-        if ra > rb {
-            let next = at_u32(idom, to_idx(a));
-            if next == NONE || next == a {
-                return b;
-            }
-            a = next;
-        } else if rb > ra {
-            let next = at_u32(idom, to_idx(b));
-            if next == NONE || next == b {
-                return a;
-            }
-            b = next;
-        } else {
-            return a;
-        }
-    }
-    a
 }
 
 // ============================================================================
@@ -1828,7 +1601,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     let mut loop_clobbered_escaped: Vec<u32, A> = Vec::new_in(alloc);
 
     // Walk reachable blocks in RPO order!
-    for &b in &cfg.rpo {
+    for &b in &cfg.cfg.rpo {
         let bi = to_idx(b);
         cur_writes.clear();
         reach_preds.clear();
@@ -1845,10 +1618,10 @@ fn forward_loads_memssa<A: Allocator + Copy>(
 
         if b == 0 || reach_preds.is_empty() {
             // Entry block: starts at `LIVE_ON_ENTRY` with empty active writes.
-        } else if at_bool(&cfg.is_irreducible_header, bi) {
+        } else if cfg.loops.is_irreducible(b) {
             // Irreducible loop header: opaque `MemPhi` barrier on mutable partitions;
             // immutable `DataAddr` loads from `idom[b]` remain valid forever.
-            let idom_b = at_u32(&cfg.idom, bi);
+            let idom_b = cfg.cfg.idom(b);
             if idom_b != NONE && at_bool(&block_done, to_idx(idom_b)) {
                 let di = to_idx(idom_b);
                 let ws = to_idx(at_u32(&exit_write_start, di));
@@ -1873,7 +1646,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 let nv = graph.push_phi(b, &phi_scratch);
                 set_at(&mut cur_slot_ver, ne, nv);
             }
-        } else if at_bool(&cfg.is_loop_header, bi) {
+        } else if cfg.loops.is_header(b) {
             // Reducible natural loop header: compute loop body & modified partitions.
             let (outside_count, preheader) = cfg.collect_natural_loop(
                 b,
@@ -1901,7 +1674,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             let imm_src = if single_pre_ready {
                 preheader
             } else {
-                at_u32(&cfg.idom, bi)
+                cfg.cfg.idom(b)
             };
             if imm_src != NONE && at_bool(&block_done, to_idx(imm_src)) {
                 let si = to_idx(imm_src);
@@ -2031,7 +1804,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         } else {
             // Multi-predecessor acyclic join: preserve partitions unmodified across all incoming
             // paths from `idom[b]`; insert `MemPhi` barriers on any partition modified on any path.
-            let idom_b = at_u32(&cfg.idom, bi);
+            let idom_b = cfg.cfg.idom(b);
             let idom_ready = idom_b != NONE && at_bool(&block_done, to_idx(idom_b));
             // Immutable `DataAddr` loads from `idom[b]` are always valid across any join.
             if idom_ready {
@@ -2740,13 +2513,13 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let iconst_op = op_byte(Op::Iconst);
-    let iconst_wide_op = op_byte(Op::IconstWide);
-    let lshr_op = op_byte(Op::Lshr);
-    let shl_op = op_byte(Op::Shl);
-    let or_op = op_byte(Op::Or);
-    let trunc_op = op_byte(Op::Trunc);
-    let zext_op = op_byte(Op::Zext);
+    let iconst_op = Op::Iconst.to_byte();
+    let iconst_wide_op = Op::IconstWide.to_byte();
+    let lshr_op = Op::Lshr.to_byte();
+    let shl_op = Op::Shl.to_byte();
+    let or_op = Op::Or.to_byte();
+    let trunc_op = Op::Trunc.to_byte();
+    let zext_op = Op::Zext.to_byte();
     let ptr_bits = view.head.ptr_bits;
 
     for b in 0..blocks {
@@ -3568,10 +3341,10 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
     let mut clobbered_slots = filled(view.slots.len(), false, &alloc);
 
     for h in 1..blocks {
-        if !at_bool(&cfg.is_loop_header, h) || at_bool(&cfg.is_irreducible_header, h) {
+        let header = to_u32(h);
+        if !cfg.loops.is_header(header) || cfg.loops.is_irreducible(header) {
             continue;
         }
-        let header = to_u32(h);
         let (outside_count, preheader) =
             cfg.collect_natural_loop(header, &mut in_loop, &mut body, &mut work);
         if outside_count != 1 || preheader == NONE {
@@ -3690,7 +3463,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             }
         }
 
-        body.sort_unstable_by_key(|&bb| (at_u32(&cfg.rpo_idx, to_idx(bb)), bb));
+        body.sort_unstable_by_key(|&bb| (cfg.cfg.rpo_num(bb), bb));
         for &bb in &body {
             for inst in view.block(Block(bb)) {
                 if at_u32(&hoist_to, inst) != NONE || view.op(inst) != Op::Load {
@@ -3790,12 +3563,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     if at_u32(&hoist_to, dep) == NONE {
                         set_at(&mut hoist_to, dep, preheader);
                         let db = at_u32(&cfg.inst_block, dep);
-                        let drpo = at_u32(&cfg.rpo_idx, to_idx(db));
+                        let drpo = cfg.cfg.rpo_num(db);
                         hoisted_insts.push((preheader, drpo, dep));
                     }
                 }
                 set_at(&mut hoist_to, inst, preheader);
-                let irpo = at_u32(&cfg.rpo_idx, to_idx(bb));
+                let irpo = cfg.cfg.rpo_num(bb);
                 hoisted_insts.push((preheader, irpo, inst));
                 total_hoisted = total_hoisted.saturating_add(1);
             }
@@ -4497,9 +4270,9 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    let memset_op = op_byte(Op::Memset);
-    let memcpy_op = op_byte(Op::Memcpy);
-    let memmove_op = op_byte(Op::Memmove);
+    let memset_op = Op::Memset.to_byte();
+    let memcpy_op = Op::Memcpy.to_byte();
+    let memmove_op = Op::Memmove.to_byte();
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -5048,8 +4821,8 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let load_op = op_byte(Op::Load);
-    let store_op = op_byte(Op::Store);
+    let load_op = Op::Load.to_byte();
+    let store_op = Op::Store.to_byte();
     let blocks = work_view.blocks();
     for b in 0..blocks {
         let b32 = to_u32(b);

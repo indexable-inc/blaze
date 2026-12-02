@@ -29,6 +29,7 @@
 
 use core::cmp::Ordering;
 
+use blaze_int::Cast;
 use blaze_own::{AVec, Alloc};
 
 use crate::ids::{Def, Mutability, Region};
@@ -683,6 +684,245 @@ pub fn infer_and_check_methods<'a>(
 }
 
 // =================================================================================================
+// Zero-Allocation 256-Bit Partial-Borrow View Types (`&mut S.{a, b}` / `&S.{c}`)
+// =================================================================================================
+
+/// Fixed 256-bit field bitset (`[u64; 4]`) for zero-allocation partial-borrow view types
+/// (`&mut S.{a, b}`, `&S.{c}`).
+///
+/// Represents any subset of up to 256 struct fields (`0..256`) with `Copy`, `const fn`
+/// set-algebra operations and zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldSet(pub [u64; 4]);
+
+impl FieldSet {
+    /// Maximum number of fields directly tracked in a [`FieldSet`].
+    pub const MAX_FIELDS: u16 = 256;
+
+    /// Empty field set (`S.{}` — borrows no fields).
+    pub const EMPTY: Self = Self([0, 0, 0, 0]);
+
+    /// Full field set (`&S` / `&mut S` — borrows all fields of `S`).
+    pub const ALL: Self = Self([u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
+
+    /// Constructs a singleton set containing only `field` (or [`Self::EMPTY`] if `field >= 256`).
+    #[inline]
+    pub const fn singleton(field: u16) -> Self {
+        let word = field >> 6;
+        let bit = Cast::<u16, u32>::widen(field & 63);
+        let mask = 1u64 << bit;
+        match word {
+            0 => Self([mask, 0, 0, 0]),
+            1 => Self([0, mask, 0, 0]),
+            2 => Self([0, 0, mask, 0]),
+            3 => Self([0, 0, 0, mask]),
+            _ => Self::EMPTY,
+        }
+    }
+
+    /// Returns `self` with `field` added (`const`-friendly builder).
+    #[inline]
+    pub const fn with(self, field: u16) -> Self {
+        self.union(Self::singleton(field))
+    }
+
+    /// Constructs a [`FieldSet`] containing every field id in `fields`.
+    #[inline]
+    pub fn from_fields(fields: &[u16]) -> Self {
+        let mut set = Self::EMPTY;
+        for &f in fields {
+            set = set.union(Self::singleton(f));
+        }
+        set
+    }
+
+    /// Set union (`self ∪ other`).
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        let Self([a0, a1, a2, a3]) = self;
+        let Self([b0, b1, b2, b3]) = other;
+        Self([a0 | b0, a1 | b1, a2 | b2, a3 | b3])
+    }
+
+    /// Set intersection (`self ∩ other`).
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        let Self([a0, a1, a2, a3]) = self;
+        let Self([b0, b1, b2, b3]) = other;
+        Self([a0 & b0, a1 & b1, a2 & b2, a3 & b3])
+    }
+
+    /// Set difference (`self \ other`).
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        let Self([a0, a1, a2, a3]) = self;
+        let Self([b0, b1, b2, b3]) = other;
+        Self([a0 & !b0, a1 & !b1, a2 & !b2, a3 & !b3])
+    }
+
+    /// Returns `true` iff no fields are set.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        let Self([w0, w1, w2, w3]) = *self;
+        (w0 | w1 | w2 | w3) == 0
+    }
+
+    /// Returns `true` iff every field in `self` is also present in `other` (`self ⊆ other`).
+    #[inline]
+    pub const fn is_subset_of(&self, other: &Self) -> bool {
+        let Self([a0, a1, a2, a3]) = *self;
+        let Self([b0, b1, b2, b3]) = *other;
+        ((a0 & !b0) | (a1 & !b1) | (a2 & !b2) | (a3 & !b3)) == 0
+    }
+
+    /// Returns `true` iff `self` and `other` share no fields (`self ∩ other == ∅`).
+    #[inline]
+    pub const fn is_disjoint(&self, other: &Self) -> bool {
+        let Self([a0, a1, a2, a3]) = *self;
+        let Self([b0, b1, b2, b3]) = *other;
+        ((a0 & b0) | (a1 & b1) | (a2 & b2) | (a3 & b3)) == 0
+    }
+
+    /// Returns `true` iff `field` is present in `self`.
+    #[inline]
+    pub const fn contains(&self, field: u16) -> bool {
+        let Self([w0, w1, w2, w3]) = *self;
+        let word = field >> 6;
+        let bit = Cast::<u16, u32>::widen(field & 63);
+        let mask = 1u64 << bit;
+        match word {
+            0 => (w0 & mask) != 0,
+            1 => (w1 & mask) != 0,
+            2 => (w2 & mask) != 0,
+            3 => (w3 & mask) != 0,
+            _ => false,
+        }
+    }
+
+    /// Number of fields set in `self` (`0..=256`).
+    #[inline]
+    pub const fn count(&self) -> u32 {
+        let Self([w0, w1, w2, w3]) = *self;
+        w0.count_ones() + w1.count_ones() + w2.count_ones() + w3.count_ones()
+    }
+}
+
+/// Borrow mutability of a homogeneous partial-borrow [`PlaceViewTy`] (`&S.{...}` vs `&mut S.{...}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ViewMut {
+    /// Shared borrow (`&S.{...}`): read-only, compatible with concurrent shared borrows.
+    Shared,
+    /// Exclusive mutable borrow (`&mut S.{...}`): read/write, conflicts with any overlapping borrow.
+    Mut,
+}
+
+impl ViewMut {
+    /// Converts into [`FieldPerm`].
+    #[inline]
+    pub const fn to_field_perm(self) -> FieldPerm {
+        match self {
+            Self::Shared => FieldPerm::Shared,
+            Self::Mut => FieldPerm::Unique,
+        }
+    }
+
+    /// Converts from [`FieldPerm`].
+    #[inline]
+    pub const fn from_field_perm(perm: FieldPerm) -> Self {
+        match perm {
+            FieldPerm::Shared => Self::Shared,
+            FieldPerm::Unique => Self::Mut,
+        }
+    }
+}
+
+/// Partial-borrow view type on a struct place (`&mut S.{a, b}` or `&S.{c}`), carrying zero heap
+/// allocations and identical single-pointer machine ABI to `&S` / `&mut S`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlaceViewTy {
+    /// Nominal struct type identifier (`Def.0` / ADT id).
+    pub struct_id: u32,
+    /// Shared (`&`) or exclusive (`&mut`) view permission.
+    pub mutability: ViewMut,
+    /// Exact subset of fields accessible through this view (`FieldSet::ALL` for whole `&S`/`&mut S`).
+    pub fields: FieldSet,
+}
+
+impl PlaceViewTy {
+    /// Constructs a partial-borrow view type on `struct_id`.
+    #[inline]
+    pub const fn new(struct_id: u32, mutability: ViewMut, fields: FieldSet) -> Self {
+        Self { struct_id, mutability, fields }
+    }
+
+    /// Constructs a shared partial view `&S.{fields}`.
+    #[inline]
+    pub const fn shared(struct_id: u32, fields: FieldSet) -> Self {
+        Self { struct_id, mutability: ViewMut::Shared, fields }
+    }
+
+    /// Constructs a mutable partial view `&mut S.{fields}`.
+    #[inline]
+    pub const fn unique(struct_id: u32, fields: FieldSet) -> Self {
+        Self { struct_id, mutability: ViewMut::Mut, fields }
+    }
+
+    /// Whole-struct shared borrow `&S` (`FieldSet::ALL`).
+    #[inline]
+    pub const fn whole_shared(struct_id: u32) -> Self {
+        Self { struct_id, mutability: ViewMut::Shared, fields: FieldSet::ALL }
+    }
+
+    /// Whole-struct mutable borrow `&mut S` (`FieldSet::ALL`).
+    #[inline]
+    pub const fn whole_mut(struct_id: u32) -> Self {
+        Self { struct_id, mutability: ViewMut::Mut, fields: FieldSet::ALL }
+    }
+
+    /// Returns `true` iff two simultaneous views of the same struct conflict under XOR mutability:
+    /// `(self.mutability == Mut || other.mutability == Mut) && !self.fields.is_disjoint(&other.fields)`.
+    #[inline]
+    pub const fn conflicts_with(&self, other: &Self) -> bool {
+        self.struct_id == other.struct_id
+            && (matches!(self.mutability, ViewMut::Mut)
+                || matches!(other.mutability, ViewMut::Mut))
+            && !self.fields.is_disjoint(&other.fields)
+    }
+
+    /// Returns `true` iff `self` can soundly narrow/reborrow to `target`:
+    /// same struct, `target.fields ⊆ self.fields`, and `Mut -> Mut|Shared` / `Shared -> Shared`.
+    #[inline]
+    pub const fn can_narrow_to(&self, target: &Self) -> bool {
+        let mut_ok = match (self.mutability, target.mutability) {
+            (ViewMut::Mut, ViewMut::Mut | ViewMut::Shared) => true,
+            (ViewMut::Shared, ViewMut::Shared) => true,
+            (ViewMut::Shared, ViewMut::Mut) => false,
+        };
+        self.struct_id == target.struct_id && mut_ok && target.fields.is_subset_of(&self.fields)
+    }
+
+    /// Splits `&mut S.{a, b, c}` (or `&S.{a, b, c}`) into two disjoint views
+    /// `(&mut S.{subset}, &mut S.{fields \ subset})`, returning `None` if `subset ⊈ self.fields`.
+    #[inline]
+    pub const fn split(&self, subset: FieldSet) -> Option<(Self, Self)> {
+        if !subset.is_subset_of(&self.fields) {
+            return None;
+        }
+        let left = Self {
+            struct_id: self.struct_id,
+            mutability: self.mutability,
+            fields: subset,
+        };
+        let right = Self {
+            struct_id: self.struct_id,
+            mutability: self.mutability,
+            fields: self.fields.difference(subset),
+        };
+        Some((left, right))
+    }
+}
+
+// =================================================================================================
 // Tests (View Type Acceptance & Refusal Fixtures)
 // =================================================================================================
 
@@ -848,5 +1088,71 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn field_set_256_const_ops_and_place_view_ty_split_narrow_conflict() {
+        // Test across all 4 u64 words (bits 0, 63, 64, 127, 128, 191, 192, 255) plus OOB 256.
+        const S_A: FieldSet = FieldSet::singleton(0).union(FieldSet::singleton(64));
+        const S_B: FieldSet = FieldSet::singleton(128).union(FieldSet::singleton(255));
+        const S_AB: FieldSet = S_A.union(S_B);
+
+        assert_eq!(FieldSet::EMPTY.count(), 0);
+        assert!(FieldSet::EMPTY.is_empty());
+        assert_eq!(FieldSet::ALL.count(), 256);
+        assert_eq!(FieldSet::singleton(256), FieldSet::EMPTY);
+        assert!(!FieldSet::ALL.contains(256));
+
+        assert_eq!(S_A.count(), 2);
+        assert_eq!(S_B.count(), 2);
+        assert_eq!(S_AB.count(), 4);
+        assert!(S_A.contains(0));
+        assert!(S_A.contains(64));
+        assert!(!S_A.contains(128));
+        assert!(S_B.contains(128));
+        assert!(S_B.contains(255));
+        assert!(S_A.is_disjoint(&S_B));
+        assert!(!S_AB.is_disjoint(&S_A));
+        assert!(S_A.is_subset_of(&S_AB));
+        assert!(S_AB.is_subset_of(&FieldSet::ALL));
+        assert!(!S_AB.is_subset_of(&S_A));
+        assert_eq!(S_AB.intersect(S_A), S_A);
+        assert_eq!(S_AB.difference(S_A), S_B);
+
+        // PlaceViewTy split, narrowing, and conflict rules.
+        let struct_id = 42u32;
+        let full_mut = PlaceViewTy::whole_mut(struct_id);
+        let full_shared = PlaceViewTy::whole_shared(struct_id);
+        let view_ab_mut = PlaceViewTy::unique(struct_id, S_AB);
+        let view_a_mut = PlaceViewTy::unique(struct_id, S_A);
+        let view_b_mut = PlaceViewTy::unique(struct_id, S_B);
+        let view_a_shared = PlaceViewTy::shared(struct_id, S_A);
+        let view_other_struct = PlaceViewTy::unique(99, S_A);
+
+        // Auto-narrowing: &mut S -> &mut S.{...} and &S.{...}; &S -> &S.{...} only.
+        assert!(full_mut.can_narrow_to(&view_ab_mut));
+        assert!(full_mut.can_narrow_to(&view_a_shared));
+        assert!(full_shared.can_narrow_to(&view_a_shared));
+        assert!(!full_shared.can_narrow_to(&view_a_mut));
+        assert!(view_ab_mut.can_narrow_to(&view_a_mut));
+        assert!(view_ab_mut.can_narrow_to(&view_a_shared));
+        assert!(!view_a_mut.can_narrow_to(&view_ab_mut));
+        assert!(!view_a_mut.can_narrow_to(&view_other_struct));
+
+        // Disjoint split of `&mut S.{0, 64, 128, 255}` into `(&mut S.{0, 64}, &mut S.{128, 255})`.
+        let Some((left, right)) = view_ab_mut.split(S_A) else {
+            panic!("split of valid subset must succeed");
+        };
+        assert_eq!(left, view_a_mut);
+        assert_eq!(right, view_b_mut);
+        assert!(!left.conflicts_with(&right));
+        assert!(view_a_mut.split(S_B).is_none());
+
+        // Conflicts: overlapping Mut vs Mut and Mut vs Shared conflict; Shared vs Shared does not.
+        assert!(view_ab_mut.conflicts_with(&view_a_mut));
+        assert!(view_ab_mut.conflicts_with(&view_a_shared));
+        assert!(view_a_shared.conflicts_with(&view_ab_mut));
+        assert!(!view_a_shared.conflicts_with(&view_a_shared));
+        assert!(!view_a_mut.conflicts_with(&view_other_struct));
     }
 }

@@ -10,8 +10,11 @@
 //! proven to be App Store-compatible.
 
 pub fn fill_bytes(bytes: &mut [u8]) {
-    // blaze: a process given a provider takes its bytes from the seed (`sys::provider`); every
-    // other process is as the nightly's.
+    // blaze: capability gate / deterministic seed / mock hook (`sys::provider::caps`), then
+    // legacy provider (`sys::provider`); every unrestricted process is as the nightly's.
+    if crate::sys::provider::caps::random_fill(bytes) {
+        return;
+    }
     if crate::sys::provider::fill(bytes) {
         return;
     }

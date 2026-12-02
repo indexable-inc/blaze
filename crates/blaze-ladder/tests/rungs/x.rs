@@ -104,9 +104,9 @@ pub fn on_shelf(edition: &str) -> bool {
     edition.starts_with("blaze-")
 }
 
-/// The toolchain's shelf: `<home>/.blaze/v2/toolchain`.
+/// The toolchain's shelf: `<home>/.blaze/toolchain`.
 pub fn shelf() -> String {
-    format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME"))
+    format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN)
 }
 
 /// Every WHOLE `x-*` and `x0-*` rung's directory name under `front2` (the ladder's `front2`

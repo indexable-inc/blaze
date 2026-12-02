@@ -1,4 +1,4 @@
-//! harness-native-ui-prims: the primitive prefabs and the one call that sets up the generic UI passes (docs/ui-model.md).
+//! harness-native-ui-prims: the primitive prefabs and the one call that sets up the generic UI passes (den:docs/ui-model.md).
 //!
 //! The host calls [`register`] with the other components and loads [`SCENES`] after its tokens. The layout, draw and input
 //! passes are modules (`harness-native-ui-layout`, `harness-native-ui-draw`, `harness-native-ui-input`) the host installs with its other built-in modules;

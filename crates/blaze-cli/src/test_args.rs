@@ -37,6 +37,50 @@ use blaze_run::zygote::{self, PoolError};
 /// A test's bound when `--deadline` is not given (test.md, "One process per test": 60 s).
 pub(crate) const DEFAULT_DEADLINE: Nanos = Nanos(60_000_000_000);
 
+/// Target-level filter for `blaze test` before `--` (`--lib`, `--test <name>`, `--bin <name>`).
+/// Empty (`!lib && tests.is_empty() && bins.is_empty()`) selects every test target of the chosen
+/// package(s); non-empty selects ONLY the union of the named target(s) so unchecked sibling
+/// targets in the same package are never checked, walked, or built.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct TestTargetFilter<'w> {
+    pub lib: bool,
+    pub tests: &'w [&'w str],
+    pub bins: &'w [&'w str],
+}
+
+impl<'w> TestTargetFilter<'w> {
+    pub(crate) const ALL: TestTargetFilter<'static> = TestTargetFilter { lib: false, tests: &[], bins: &[] };
+
+    pub(crate) const fn is_empty(self) -> bool {
+        !self.lib && self.tests.is_empty() && self.bins.is_empty()
+    }
+
+    /// Single `--bin <name>` tag preserved for `CheckScope::Test::bin` when only one binary target
+    /// is asked (no `--lib`, no `--test`, one `--bin`); `None` otherwise (where `bin_roots` carries
+    /// the exact sorted target root paths).
+    pub(crate) const fn single_bin(self) -> Option<&'w str> {
+        if !self.lib && self.tests.is_empty() && self.bins.len() == 1 {
+            Some(self.bins[0])
+        } else {
+            None
+        }
+    }
+
+    /// Whether a Cargo test target `(kind, name)` (`"lib"`, `"bin"`, `"test"`, `"example"`,
+    /// `"bench"`) passes this target filter.
+    pub(crate) fn matches_target(self, kind: &str, name: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        match kind {
+            "lib" => self.lib,
+            "test" => self.tests.contains(&name),
+            "bin" => self.bins.contains(&name),
+            _ => false,
+        }
+    }
+}
+
 /// The words the design takes, for the refusal's text.
 const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline";
 
@@ -334,6 +378,9 @@ mod tests {
             Row { words: &["-Zunstable-options"], want: Err(TestArgsError::NotTaken { flag: "-Zunstable-options" }) },
             Row { words: &["--bench"], want: Err(TestArgsError::NotTaken { flag: "--bench" }) },
             Row { words: &["--skipper"], want: Err(TestArgsError::NotTaken { flag: "--skipper" }) },
+            Row { words: &["--lib"], want: Err(TestArgsError::NotTaken { flag: "--lib" }) },
+            Row { words: &["--test", "smoke"], want: Err(TestArgsError::NotTaken { flag: "--test" }) },
+            Row { words: &["--bin", "app"], want: Err(TestArgsError::NotTaken { flag: "--bin" }) },
             Row { words: &["--format", "terse"], want: Err(TestArgsError::BadValue { flag: "--format", value: "terse", want: "`json` or `pretty`" }) },
             Row { words: &["--format=junit"], want: Err(TestArgsError::BadValue { flag: "--format", value: "junit", want: "`json` or `pretty`" }) },
             Row { words: &["--format", "json", "--format", "json"], want: Err(TestArgsError::TwoValues { flag: "--format" }) },
@@ -407,5 +454,76 @@ mod tests {
             self.0.extend_from_slice(s.as_bytes());
             Ok(())
         }
+    }
+
+    #[test]
+    fn test_target_filter_parses_cli_flags_and_matches_targets() {
+        use super::TestTargetFilter;
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let a = args_of(&[
+            "blaze",
+            "test",
+            "-p",
+            "blaze-ladder",
+            "--lib",
+            "--test",
+            "it_a",
+            "--test",
+            "it_b",
+            "--bin",
+            "tool",
+            "--",
+            "poly_canon",
+        ]);
+        let mut pkgs = blaze_own::Vec::new_in(&frame);
+        let parsed = match crate::parse_flags_in(&a, &frame, |p| pkgs.push(p)) {
+            Ok(p) => p,
+            Err(e) => panic!("test target flags: {e}"),
+        };
+        assert_eq!(pkgs.as_slice(), &["blaze-ladder"]);
+        assert!(parsed.test_lib);
+        assert_eq!(parsed.test_targets.as_slice(), &["it_a", "it_b"]);
+        assert_eq!(parsed.test_bins.as_slice(), &["tool"]);
+        assert_eq!(parsed.select.bin, Some("tool"));
+        assert_eq!(parsed.program.as_slice(), &["poly_canon"]);
+
+        let filter = TestTargetFilter {
+            lib: parsed.test_lib,
+            tests: parsed.test_targets.as_slice(),
+            bins: parsed.test_bins.as_slice(),
+        };
+        assert!(!filter.is_empty());
+        assert_eq!(filter.single_bin(), None);
+        assert!(filter.matches_target("lib", ""));
+        assert!(filter.matches_target("test", "it_a"));
+        assert!(filter.matches_target("test", "it_b"));
+        assert!(!filter.matches_target("test", "it_other"));
+        assert!(filter.matches_target("bin", "tool"));
+        assert!(!filter.matches_target("bin", "other"));
+        assert!(!filter.matches_target("example", "ex"));
+
+        let only_lib = TestTargetFilter { lib: true, tests: &[], bins: &[] };
+        assert!(only_lib.matches_target("lib", ""));
+        assert!(!only_lib.matches_target("test", "it_a"));
+        assert!(!only_lib.matches_target("bin", "tool"));
+        assert_eq!(only_lib.single_bin(), None);
+
+        let only_bin = TestTargetFilter { lib: false, tests: &[], bins: &["tool"] };
+        assert_eq!(only_bin.single_bin(), Some("tool"));
+        assert!(only_bin.matches_target("bin", "tool"));
+        assert!(!only_bin.matches_target("lib", ""));
+
+        assert!(TestTargetFilter::ALL.is_empty());
+        assert!(TestTargetFilter::ALL.matches_target("lib", ""));
+        assert!(TestTargetFilter::ALL.matches_target("test", "anything"));
+        assert!(TestTargetFilter::ALL.matches_target("example", "ex"));
     }
 }

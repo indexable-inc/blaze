@@ -33,7 +33,7 @@
 //! `ITEM GRAIN: before: first clean, second clean`
 //! `ITEM GRAIN: body edit: first reported with <n> diagnostics, second clean and equal at its new place; whole-file stale refusals 0`
 //! `ITEM GRAIN: signature edit: second fresh at item grain, read as edited, first still read; item refusals 0, whole-file stale refusals 0`
-//! It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs.
+//! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs.
 
 #![feature(allocator_api)]
 
@@ -210,7 +210,7 @@ fn errors(records: &Records<'_>) -> Vec<String> {
 #[test]
 fn an_edited_body_is_checked_over_the_old_records() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BEFORE.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

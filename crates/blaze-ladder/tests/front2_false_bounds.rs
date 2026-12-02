@@ -1,7 +1,7 @@
 //! Bounds and types the checker refused that Rust accepts, each reduced from a body left out of
 //! tempo's build (census g044908), checked through front2 with the real core; each class with a
 //! control the language refuses, which must stay refused. Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_bounds.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_bounds.rs does.
 //!
 //! The classes:
 //! - An item a specializing impl does not define is the one of the impl it specializes (RFC
@@ -169,7 +169,7 @@ struct Case<B> {
 #[test]
 fn false_bounds_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/fb/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

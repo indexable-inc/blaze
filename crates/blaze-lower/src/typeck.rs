@@ -532,7 +532,8 @@ pub struct TypeckBody<'a> {
 }
 
 /// Whether an `inline for` iterates over one aggregate, lockstep-zips two (`zip_fields(lhs, rhs)`),
-/// or iterates over the variants of an enum type (`variants::<T>()`).
+/// iterates over the variants of an enum type (`variants::<T>()`), or iterates over the fields of
+/// a struct/tuple/record type (`fields::<T>()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineForKind {
     /// `inline for pat in iter { body }`.
@@ -541,6 +542,8 @@ pub enum InlineForKind {
     Zip { lhs: ExprId, rhs: ExprId },
     /// `inline for pat in variants::<T>() { body }`.
     Variants { ty: PTy, ty_arg: TypeId },
+    /// `inline for pat in fields::<T>() { body }`.
+    Fields { ty: PTy, ty_arg: TypeId },
 }
 
 /// One lowered `inline for pat in iter { body }` expression recorded on [`TypeckBody`].
@@ -1707,6 +1710,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                 } else if let Some(ty_arg) = variants_call(self.v, iter)? {
                     let ty = self.ty(ty_arg)?;
                     InlineForKind::Variants { ty, ty_arg }
+                } else if let Some(ty_arg) = fields_call(self.v, iter)? {
+                    let ty = self.ty(ty_arg)?;
+                    InlineForKind::Fields { ty, ty_arg }
                 } else {
                     InlineForKind::Single { iter }
                 };
@@ -2181,8 +2187,8 @@ fn zip_fields_call(v: &View<'_>, iter: ExprId) -> Result<Option<(ExprId, ExprId)
     Ok(Some((ExprId(lhs), ExprId(rhs))))
 }
 
-/// Recognizes `variants::<T>()` as an `inline for` iterable, returning `T`.
-fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+/// Recognizes `<expected_name>::<T>()` as an `inline for` iterable, returning `T`.
+fn type_iter_call(v: &View<'_>, iter: ExprId, expected_name: &str) -> Result<Option<TypeId>, Refused> {
     let Expr::Call { callee, args } = v.expr(iter)? else {
         return Ok(None);
     };
@@ -2206,7 +2212,7 @@ fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> 
     let Some(name) = s.name else {
         return Ok(None);
     };
-    if v.name_text(name)? != "variants" {
+    if v.name_text(name)? != expected_name {
         return Ok(None);
     }
     let [arg_row] = *v.rows(s.args)? else {
@@ -2216,6 +2222,16 @@ fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> 
         return Ok(None);
     };
     Ok(Some(ty_arg))
+}
+
+/// Recognizes `variants::<T>()` as an `inline for` iterable, returning `T`.
+fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+    type_iter_call(v, iter, "variants")
+}
+
+/// Recognizes `fields::<T>()` as an `inline for` iterable, returning `T`.
+fn fields_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+    type_iter_call(v, iter, "fields")
 }
 
 /// Prepares unexpanded `inline for pat in iter { body }` sites for the pre-unroll typeck pass:
@@ -2283,7 +2299,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     };
                 }
             }
-            InlineForKind::Variants { .. } => {
+            InlineForKind::Variants { .. } | InlineForKind::Fields { .. } => {
                 if let Some(call_slot) = out.exprs.get_mut(site.iter.ix()) {
                     let prev = core::mem::replace(call_slot, tc::Expr::Missing);
                     if let tc::Expr::Call { callee, .. } = prev

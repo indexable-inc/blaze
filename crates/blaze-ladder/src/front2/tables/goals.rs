@@ -10,8 +10,8 @@
 //! stays the body's.
 
 use core::alloc::Allocator;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_hash::shared::InsertCapped;
 use blaze_own::Vec;
 use blaze_solve::{Certainty, Def};
 use blaze_solve::assembly::Via;
@@ -82,12 +82,12 @@ struct Row<A: Allocator> {
     reads_digest: u64,
 }
 
-/// The request's table (module docs), backed by one [`blaze_core::SharedMap`] in the allocator
-/// its maker hands it (`SharedAlloc<'static>` in `engine_bodies.rs`; a test's
-/// `blaze_own::testing::heap().shared()`) and dropped when `Bodies` ends (rule 70).
+/// The request's table (module docs), backed directly by one [`blaze_core::SharedMap`]
+/// (internally 256 cache-line-isolated shards) in the allocator its maker hands it
+/// (`SharedAlloc<'static>` in `engine_bodies.rs`; a test's `blaze_own::testing::heap().shared()`)
+/// and dropped when `Bodies` ends (rule 70).
 pub struct GoalTable<A: Allocator + Clone> {
     opts: GoalTableOpts,
-    len: AtomicUsize,
     rows: blaze_core::SharedMap<u128, Row<A>, A>,
     alloc: A,
 }
@@ -96,7 +96,6 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalTable<A> {
     pub fn new_in(opts: GoalTableOpts, alloc: A) -> GoalTable<A> {
         GoalTable {
             opts,
-            len: AtomicUsize::new(0),
             rows: blaze_core::SharedMap::new_in("ladder.goals", alloc),
             alloc,
         }
@@ -104,11 +103,11 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalTable<A> {
 
     /// The rows the table holds.
     pub fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.rows.is_empty()
     }
 }
 
@@ -146,8 +145,7 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
             return if r.words.as_slice() == key.words { Ok(false) } else { Err(ShareRefused::Collision { digest: key.digest }) };
         }
         let most = self.opts.most;
-        if self.len.fetch_add(1, Ordering::Relaxed) >= most {
-            self.len.fetch_sub(1, Ordering::Relaxed);
+        if rows.is_at_cap(&key.digest, most) {
             return Err(ShareRefused::Full { most });
         }
         let mut words = Vec::with_capacity_in(key.words.len(), self.alloc);
@@ -167,13 +165,13 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
             reads,
             reads_digest: goal.reads_digest,
         };
-        match rows.try_insert(key.digest, row) {
+        match rows.insert_if_under_cap(key.digest, row, most) {
             Ok(_) => Ok(true),
             // Another worker put it first: its row stays (equal by the key, rule 25).
-            Err(lost) => {
-                self.len.fetch_sub(1, Ordering::Relaxed);
+            Err(InsertCapped::Occupied(lost)) => {
                 if lost.current.words.as_slice() == key.words { Ok(false) } else { Err(ShareRefused::Collision { digest: key.digest }) }
             }
+            Err(InsertCapped::Full(_)) => Err(ShareRefused::Full { most }),
         }
     }
 }
@@ -226,5 +224,66 @@ mod tests {
         assert_eq!(table.put(inner_key, inner_goal), Ok(false));
         assert_eq!(table.contains(inner_key), Ok(false));
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn goal_table_shards_distribute_and_enforce_cap() {
+        let alloc = blaze_own::testing::heap().shared();
+        let goal = SharedGoal {
+            ans: None,
+            required_depth: 1,
+            overflow: false,
+            reads: &[SRead { question: SQ::Lang(Lang::Sized), digest: 3 }],
+            reads_digest: 42,
+        };
+
+        // Zero cap refuses every new entry immediately.
+        let empty = GoalTable::new_in(GoalTableOpts { share: share_opts_same_scope(), most: 0 }, alloc);
+        assert_eq!(
+            empty.put(GoalKey { digest: 1, words: &[1u32] }, goal),
+            Err(ShareRefused::Full { most: 0 }),
+        );
+        assert!(empty.is_empty());
+
+        // Small cap (< 256 internal shards): exact total cap enforcement + duplicate/collision handling.
+        let small = GoalTable::new_in(GoalTableOpts { share: share_opts_same_scope(), most: 128 }, alloc);
+        for i in 0u128..128 {
+            let words = [u32::try_from(i).unwrap_or(0)];
+            let key = GoalKey { digest: i, words: &words };
+            assert_eq!(small.put(key, goal), Ok(true));
+            assert_eq!(small.contains(key), Ok(true));
+        }
+        assert_eq!(small.len(), 128);
+        assert_eq!(
+            small.put(GoalKey { digest: 128, words: &[128u32] }, goal),
+            Err(ShareRefused::Full { most: 128 }),
+        );
+        // Existing keys still resolve as duplicate/collision even when the table is full.
+        assert_eq!(small.put(GoalKey { digest: 0, words: &[0u32] }, goal), Ok(false));
+        assert_eq!(
+            small.put(GoalKey { digest: 0, words: &[999u32] }, goal),
+            Err(ShareRefused::Collision { digest: 0 }),
+        );
+        assert_eq!(small.len(), 128);
+
+        // Sharded cap (>= 256 internal shards, 2 per shard): distributes across shards and bounds total <= 512.
+        let sharded = GoalTable::new_in(GoalTableOpts { share: share_opts_same_scope(), most: 512 }, alloc);
+        let mut inserted = 0usize;
+        let mut refused = 0usize;
+        for i in 0u128..2048 {
+            let words = [u32::try_from(i).unwrap_or(0)];
+            let key = GoalKey { digest: i, words: &words };
+            match sharded.put(key, goal) {
+                Ok(true) => {
+                    inserted += 1;
+                    assert_eq!(sharded.contains(key), Ok(true));
+                }
+                Err(ShareRefused::Full { most: 512 }) => refused += 1,
+                other => panic!("unexpected put result at {i}: {other:?}"),
+            }
+        }
+        assert!(inserted > 0 && inserted <= 512, "expected 0 < inserted <= 512, got {inserted}");
+        assert!(refused > 0, "expected per-shard cap refusals after 2048 distinct keys");
+        assert_eq!(sharded.len(), inserted);
     }
 }

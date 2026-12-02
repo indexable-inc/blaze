@@ -217,7 +217,7 @@ impl<A: Allocator> Recorder<A> {
             kind::WAIT_ENDED => {
                 // A wait whose beginning the ring lost before the drain read it is not tracked.
                 if let Some(row) = self.find(lane, event.value) {
-                    let wait = self.waits.swap_remove(row);
+                    let wait = self.waits.remove_swap(row);
                     let took = at.since(wait.began);
                     if took > self.config.hitch && wait.seen != Seen::Saved {
                         self.save_for_wait(Reason::Hitch { class: wait.class, took }, at, out);

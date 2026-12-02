@@ -13,13 +13,16 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use blaze_body::body::PTy;
+use blaze_body::body::{ExprId, ItemKey, List, Mutbl, PTy, PatId};
 use blaze_body::{
-    Block, Body, Callee, ConstKind, LocalKind, Operand, Place, Proj, Stmt, StmtKind, Unwind, Value, Verified,
-    verify,
+    Block, BlockKind, Body, BodyBuilder, BorrowKind, Callee, CalleeId, ConstKind, Local, LocalDecl,
+    LocalKind, Operand, Place, Proj, Role, Span, Stmt, StmtKind, Unwind, Value, Verified, verify,
 };
 
-use crate::{DropFacts, DropState, Field, NeedsDrop, Part, PartState, Plant, elaborate_planted};
+use crate::{
+    DropFacts, DropState, DropWithPlan, ElabError, Field, NeedsDrop, Part, PartState, Plant,
+    elaborate_planted,
+};
 
 /// A table of answers: the state at each drop row, and the types that need no drop or are
 /// generic (every other type needs drop).
@@ -593,9 +596,6 @@ bb1:
 
 #[test]
 fn out_of_block_order_loans_replay_without_id_mismatch() {
-    use blaze_body::body::{ExprId, Mutbl};
-    use blaze_body::{BlockKind, BodyBuilder, BorrowKind, LocalDecl, Role, Span};
-
     let a = test_alloc();
     let mut b = BodyBuilder::new_in(a);
     let _r0 = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
@@ -689,4 +689,693 @@ bb6:
     assert!(printed.contains("cancelled"), "cancelled preserved:\n{printed}");
     assert!(printed.contains("flag _2"), "drop flag created for _2:\n{printed}");
     assert_eq!(first_bad_drop(&out), None, "zero double-drops or leaked drops on both resume and cancel:\n{printed}");
+}
+
+/// Test `DropFacts` supporting per-statement `DropWithPlan` answers.
+struct DropWithFacts<'a> {
+    at: &'a [(Stmt, DropState<'static>)],
+    plans: &'a [(Stmt, DropWithPlan)],
+    no_drop: &'a [u32],
+}
+
+impl DropFacts for DropWithFacts<'_> {
+    fn at(&self, drop: Stmt) -> DropState<'_> {
+        match self.at.iter().find(|&&(s, _)| s == drop) {
+            Some(&(_, d)) => d,
+            None => panic!("the table has no DropState for {drop}"),
+        }
+    }
+
+    fn needs_drop(&self, ty: PTy) -> NeedsDrop {
+        if self.no_drop.contains(&ty.0) { NeedsDrop::No } else { NeedsDrop::Yes }
+    }
+
+    fn bool_ty(&self) -> PTy {
+        PTy(1)
+    }
+
+    fn drop_with(&self, drop: Stmt) -> DropWithPlan {
+        match self.plans.iter().find(|&&(s, _)| s == drop) {
+            Some(&(_, p)) => p,
+            None => DropWithPlan::Normal,
+        }
+    }
+}
+
+/// Path-walking oracle for contextual `DropWith<C>` teardown:
+/// - verifies `out` via `blaze_body::verify`,
+/// - checks no unelaborated raw `Drop` remains for `linear_local`,
+/// - checks every `drop_with_callee` call receives `[Move(linear_place), Move(ctx_ref)]` where
+///   `linear_place` is initialized and `ctx_ref` holds a live `expected_borrow` of `expected_ctx`,
+/// - checks every `drop_with_callee` call in a `BlockKind::Cleanup` block uses `Unwind::Terminate`,
+/// - checks `linear_local` is never leaked (still `INIT`) at `StorageDead`, `Return`, or `Resume`.
+fn first_bad_drop_with(
+    out: &Body<Global>,
+    linear_local: Local,
+    expected_ctx: Local,
+    expected_borrow: BorrowKind,
+    drop_with_callee: CalleeId,
+) -> Option<String> {
+    let v = verify(out).expect("elaborated DropWith body verifies");
+    let places = v.places();
+    let under = move |p: Place| (0..places).map(Place).filter(move |&q| v.is_prefix(p, q));
+    let set = |st: &mut Vec<u8>, p: Place, to: u8| {
+        for q in under(p) {
+            st[q.index()] = to;
+        }
+    };
+    let moved = |st: &mut Vec<u8>, o: Operand| {
+        if let Operand::Move(p) = o {
+            set(st, p, MOVED);
+        }
+    };
+    let mut start = vec![UNINIT; usize::try_from(places).expect("places fit usize")];
+    for q in 0..places {
+        let l = v.place(Place(q)).local.0;
+        if l >= 1 && l <= v.args() {
+            start[usize::try_from(q).expect("place fits usize")] = INIT;
+        }
+    }
+    let locals_n = usize::try_from(v.locals()).expect("locals fit usize");
+    let mut stack = vec![(
+        Block(0),
+        start,
+        vec![None::<bool>; locals_n],
+        vec![None::<(Local, BorrowKind)>; locals_n],
+        0u32,
+    )];
+    while let Some((block, mut st, mut fl, mut borrowed_ctx, depth)) = stack.pop() {
+        if depth >= DEPTH {
+            continue;
+        }
+        let row = v.block(block);
+        for s in row.stmts.start..row.stmts.end - 1 {
+            match v.stmt(Stmt(s)).kind {
+                StmtKind::Assign { dest, value } => {
+                    for o in value_operands(v, value) {
+                        moved(&mut st, o);
+                    }
+                    let l = v.place(dest).local;
+                    if let Value::Borrow { kind, place, .. } = value {
+                        if st[place.index()] != INIT {
+                            return Some(format!(
+                                "{} borrowed while not initialized at {}",
+                                name(v, place),
+                                Stmt(s)
+                            ));
+                        }
+                        borrowed_ctx[l.index()] = Some((v.place(place).local, kind));
+                    } else {
+                        borrowed_ctx[l.index()] = None;
+                    }
+                    set(&mut st, dest, INIT);
+                    if let Value::Use(Operand::Const(c)) = value
+                        && let LocalKind::DropFlag(_) = v.local(l).kind
+                        && let ConstKind::Scalar { bits } = v.konst(c).kind
+                    {
+                        fl[l.index()] = Some(bits != 0);
+                    }
+                }
+                StmtKind::StorageLive(l) => {
+                    set(&mut st, v.local_place(l), UNINIT);
+                    borrowed_ctx[l.index()] = None;
+                }
+                StmtKind::StorageDead(l) => {
+                    if l == linear_local && st[v.local_place(l).index()] == INIT {
+                        return Some(format!("{l} leaked (still init) at dead {}", Stmt(s)));
+                    }
+                    set(&mut st, v.local_place(l), UNINIT);
+                    borrowed_ctx[l.index()] = None;
+                }
+                _ => {}
+            }
+        }
+        let t = v.terminator(block);
+        let next = depth + 1;
+        match v.stmt(t).kind {
+            StmtKind::Goto(b) => stack.push((b, st, fl, borrowed_ctx, next)),
+            StmtKind::Switch { on, cases, otherwise } => {
+                let known = match on {
+                    Operand::Copy(p) if v.place(p).parent.is_none() => fl[v.place(p).local.index()],
+                    _ => None,
+                };
+                let taken: Vec<Block> = match known {
+                    Some(b) => vec![v.cases(cases).find(|c| c.0 == u128::from(b)).map_or(otherwise, |c| c.1)],
+                    None => v.cases(cases).map(|c| c.1).chain([otherwise]).collect(),
+                };
+                for b in taken {
+                    stack.push((b, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                }
+            }
+            StmtKind::Call { callee, args, dest, target, unwind } => {
+                if callee == drop_with_callee {
+                    let arg_list: Vec<Operand> = v.ops(args).collect();
+                    let [Operand::Move(val_place), Operand::Move(ctx_ref_place)] = arg_list.as_slice() else {
+                        return Some(format!("drop_with call at {t} had unexpected args: {arg_list:?}"));
+                    };
+                    if v.place(*val_place).local != linear_local {
+                        return Some(format!("drop_with call at {t} moved wrong local {}", name(v, *val_place)));
+                    }
+                    if st[val_place.index()] != INIT {
+                        return Some(format!("{} dropped_with while not init at {t}", name(v, *val_place)));
+                    }
+                    let ctx_ref_local = v.place(*ctx_ref_place).local;
+                    if st[ctx_ref_place.index()] != INIT {
+                        return Some(format!("ctx_ref {ctx_ref_local} not init at {t}"));
+                    }
+                    if borrowed_ctx[ctx_ref_local.index()] != Some((expected_ctx, expected_borrow)) {
+                        return Some(format!(
+                            "ctx_ref {ctx_ref_local} borrow mismatch at {t}: got {:?}",
+                            borrowed_ctx[ctx_ref_local.index()]
+                        ));
+                    }
+                    if st[v.local_place(expected_ctx).index()] != INIT {
+                        return Some(format!("context {expected_ctx} not init at {t}"));
+                    }
+                    if row.kind == BlockKind::Cleanup && unwind != Unwind::Terminate {
+                        return Some(format!("cleanup drop_with call at {t} must unwind terminate, got {unwind:?}"));
+                    }
+                }
+                if let Callee::Value(o) = v.callee(callee) {
+                    moved(&mut st, o);
+                }
+                for o in v.ops(args) {
+                    moved(&mut st, o);
+                }
+                if let Unwind::Cleanup(c) = unwind {
+                    stack.push((c, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                }
+                if let (Some(d), Some(b)) = (dest, target) {
+                    set(&mut st, d, INIT);
+                    stack.push((b, st, fl, borrowed_ctx, next));
+                }
+            }
+            StmtKind::Drop { place, target, unwind } => {
+                if v.place(place).local == linear_local {
+                    return Some(format!("unelaborated raw drop of linear {} at {t}", name(v, place)));
+                }
+                set(&mut st, place, DROPPED);
+                if let Unwind::Cleanup(c) = unwind {
+                    stack.push((c, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                }
+                stack.push((target, st, fl, borrowed_ctx, next));
+            }
+            StmtKind::Return | StmtKind::Resume => {
+                if st[v.local_place(linear_local).index()] == INIT {
+                    return Some(format!("{linear_local} leaked (still init) at {t} ({:?})", v.stmt(t).kind));
+                }
+            }
+            StmtKind::Assert { target, unwind, .. } => {
+                if let Unwind::Cleanup(c) = unwind {
+                    stack.push((c, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                }
+                stack.push((target, st, fl, borrowed_ctx, next));
+            }
+            StmtKind::Suspend { resume, cancel } => {
+                stack.push((cancel, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                stack.push((resume, st, fl, borrowed_ctx, next));
+            }
+            StmtKind::InlineAsm { target, unwind, .. } => {
+                if let Unwind::Cleanup(c) = unwind {
+                    stack.push((c, st.clone(), fl.clone(), borrowed_ctx.clone(), next));
+                }
+                if let Some(b) = target {
+                    stack.push((b, st, fl, borrowed_ctx, next));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `DropState::Init` on normal exit rewrites `Drop(place)` into `Borrow(ctx)` + `Call(drop_with, [Move(place), Move(ctx_ref)])`
+/// for both shared (`&C`) and exclusive (`&mut C`) contexts, even when `needs_drop(ty) == NeedsDrop::No`
+/// (linear types have no `Drop` impl).
+#[test]
+fn drop_with_init_normal_exit_shared_and_mut() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Mut });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let lin_p = b.local_place(lin);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let f_dw = b.callee(Callee::Method { key: ItemKey(0xd001), args: List::EMPTY });
+
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let drop_stmt = b.terminate(StmtKind::Drop { place: lin_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb2);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build DropWith init body");
+    let v = verify(&input).expect("verify input body");
+
+    for (borrow_mut, ref_ty, want_borrow, want_kind) in [
+        (false, PTy(7), "borrow shared _1", BorrowKind::Shared),
+        (true, PTy(8), "borrow mut _1", BorrowKind::Mut),
+    ] {
+        let at = [(drop_stmt, DropState::Init)];
+        let plans = [(
+            drop_stmt,
+            DropWithPlan::Elaborate {
+                callee: f_dw,
+                context_local: ctx,
+                borrow_mut,
+                context_ref_ty: ref_ty,
+                unit_ty: PTy(0),
+            },
+        )];
+        let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 7, 8] };
+        let out = elaborate_planted(v, &facts, a, Plant::None).expect("elaborate DropWith Init");
+        verify(&out).expect("elaborated DropWith Init body verifies");
+        let printed = print(&out);
+        assert!(!printed.contains("drop _2"), "raw drop must be replaced:\n{printed}");
+        assert!(printed.contains(want_borrow), "expected `{want_borrow}`:\n{printed}");
+        assert!(printed.contains("call method kd001<0,0>(move _2, move _"), "expected drop_with call:\n{printed}");
+        assert_eq!(first_bad_drop(&out), None, "in:\n{printed}");
+        assert_eq!(first_bad_drop_with(&out, lin, ctx, want_kind, f_dw), None, "in:\n{printed}");
+    }
+}
+
+/// `DropState::Uninit` (already consumed/moved) becomes `Goto(target)` with zero calls and zero errors
+/// even when `DropWithPlan::MissingContext` or `DropWithPlan::AmbiguousContext` is reported.
+#[test]
+fn drop_with_uninit_consumed_becomes_goto_even_without_context() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Not });
+    let tmp = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+    let lin_p = b.local_place(lin);
+    let tmp_p = b.local_place(tmp);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let f_consume = b.callee(Callee::FnItem { key: ItemKey(0x2), args: List::EMPTY });
+    let f_dw = b.callee(Callee::Method { key: ItemKey(0xd001), args: List::EMPTY });
+
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    let bb3 = b.new_block(BlockKind::Normal);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let consume_args = b.operands(&[Operand::Move(lin_p)]);
+    b.terminate(
+        StmtKind::Call {
+            callee: f_consume,
+            args: consume_args,
+            dest: Some(tmp_p),
+            target: Some(bb2),
+            unwind: Unwind::Continue,
+        },
+        Span::default(),
+    );
+
+    b.start(bb2);
+    let drop_stmt = b.terminate(StmtKind::Drop { place: lin_p, target: bb3, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb3);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build consumed DropWith body");
+    let v = verify(&input).expect("verify input body");
+
+    let cases = [
+        DropWithPlan::MissingContext { required_ty: PTy(7) },
+        DropWithPlan::AmbiguousContext { first: ctx, second: lin },
+        DropWithPlan::Elaborate {
+            callee: f_dw,
+            context_local: ctx,
+            borrow_mut: false,
+            context_ref_ty: PTy(7),
+            unit_ty: PTy(0),
+        },
+    ];
+    for plan in cases {
+        let at = [(drop_stmt, DropState::Uninit)];
+        let plans = [(drop_stmt, plan)];
+        let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 7] };
+        let out = elaborate_planted(v, &facts, a, Plant::None).expect("consumed linear drop must succeed");
+        verify(&out).expect("elaborated consumed DropWith body verifies");
+        let printed = print(&out);
+        assert!(printed.contains("goto bb3"), "expected goto bb3:\n{printed}");
+        assert!(!printed.contains("drop _2"), "raw drop must be removed:\n{printed}");
+        assert!(!printed.contains("kd001"), "drop_with must not be called for consumed value:\n{printed}");
+        assert_eq!(first_bad_drop(&out), None, "in:\n{printed}");
+        assert_eq!(first_bad_drop_with(&out, lin, ctx, BorrowKind::Shared, f_dw), None, "in:\n{printed}");
+    }
+}
+
+/// `DropState::Maybe` (conditional consumption + fallible call / `?` / unwind) emits a drop-flag
+/// guarded `DropWith` call on both normal and cleanup paths; planted bugs `KeepFlagAtMove` and
+/// `SkipDropWithUnwind` are both caught by the path oracle.
+#[test]
+fn drop_with_maybe_uses_drop_flag_on_normal_and_cleanup_paths() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let cond = b.new_local(LocalDecl { ty: PTy(1), kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let tmp = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+    let ret_p = b.local_place(ret);
+    let cond_p = b.local_place(cond);
+    let lin_p = b.local_place(lin);
+    let tmp_p = b.local_place(tmp);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let f_consume = b.callee(Callee::FnItem { key: ItemKey(0x2), args: List::EMPTY });
+    let f_work = b.callee(Callee::FnItem { key: ItemKey(0x3), args: List::EMPTY });
+    let f_dw = b.callee(Callee::Method { key: ItemKey(0xd001), args: List::EMPTY });
+
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    let bb3 = b.new_block(BlockKind::Normal);
+    let bb4 = b.new_block(BlockKind::Normal);
+    let bb5 = b.new_block(BlockKind::Normal);
+    let bb6 = b.new_block(BlockKind::Cleanup);
+    let bb7 = b.new_block(BlockKind::Cleanup);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let cases = b.cases(&[(0, bb3)]);
+    b.terminate(StmtKind::Switch { on: Operand::Copy(cond_p), cases, otherwise: bb2 }, Span::default());
+
+    b.start(bb2);
+    let consume_args = b.operands(&[Operand::Move(lin_p)]);
+    b.terminate(
+        StmtKind::Call {
+            callee: f_consume,
+            args: consume_args,
+            dest: Some(tmp_p),
+            target: Some(bb3),
+            unwind: Unwind::Continue,
+        },
+        Span::default(),
+    );
+
+    b.start(bb3);
+    let work_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_work, args: work_args, dest: Some(ret_p), target: Some(bb4), unwind: Unwind::Cleanup(bb6) },
+        Span::default(),
+    );
+
+    b.start(bb4);
+    let normal_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb5, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb5);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    b.start(bb6);
+    let cleanup_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb7, unwind: Unwind::Terminate }, Span::default());
+
+    b.start(bb7);
+    b.terminate(StmtKind::Resume, Span::default());
+
+    let input = b.finish().expect("build Maybe DropWith body");
+    let v = verify(&input).expect("verify input body");
+
+    let plan = DropWithPlan::Elaborate {
+        callee: f_dw,
+        context_local: ctx,
+        borrow_mut: false,
+        context_ref_ty: PTy(7),
+        unit_ty: PTy(0),
+    };
+    let at = [(normal_drop, DropState::Maybe), (cleanup_drop, DropState::Maybe)];
+    let plans = [(normal_drop, plan), (cleanup_drop, plan)];
+    let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 7] };
+
+    let out = elaborate_planted(v, &facts, a, Plant::None).expect("elaborate Maybe DropWith");
+    verify(&out).expect("elaborated Maybe DropWith verifies");
+    let printed = print(&out);
+    assert!(printed.contains("flag _3"), "expected drop flag for _3:\n{printed}");
+    assert!(printed.contains("borrow shared _1"), "expected shared borrow of context:\n{printed}");
+    assert!(printed.contains("call method kd001<0,0>(move _3, move _"), "expected drop_with call:\n{printed}");
+    assert!(!printed.contains("drop _3"), "no raw drop may remain:\n{printed}");
+    assert_eq!(first_bad_drop(&out), None, "in:\n{printed}");
+    assert_eq!(first_bad_drop_with(&out, lin, ctx, BorrowKind::Shared, f_dw), None, "in:\n{printed}");
+
+    // Planted-bug control 1: keeping the drop flag across an explicit move causes double-teardown.
+    let bad_move = elaborate_planted(v, &facts, a, Plant::KeepFlagAtMove).expect("planted KeepFlagAtMove builds");
+    verify(&bad_move).expect("planted KeepFlagAtMove body verifies");
+    let caught_move = first_bad_drop_with(&bad_move, lin, ctx, BorrowKind::Shared, f_dw)
+        .expect("oracle must catch KeepFlagAtMove");
+    assert!(caught_move.contains("dropped_with while not init"), "{caught_move}");
+
+    // Planted-bug control 2: skipping DropWith in cleanup blocks leaks the linear value on unwind.
+    let bad_unwind = elaborate_planted(v, &facts, a, Plant::SkipDropWithUnwind).expect("planted SkipDropWithUnwind builds");
+    verify(&bad_unwind).expect("planted SkipDropWithUnwind body verifies");
+    let caught_unwind = first_bad_drop_with(&bad_unwind, lin, ctx, BorrowKind::Shared, f_dw)
+        .expect("oracle must catch SkipDropWithUnwind");
+    assert!(caught_unwind.contains("leaked (still init)"), "{caught_unwind}");
+}
+
+/// Unwind cleanup block `DropWith` runs with `Unwind::Terminate` (matching `drop-with.md` rule 5),
+/// and `Plant::SkipDropWithUnwind` is caught by the path oracle.
+#[test]
+fn drop_with_unwind_cleanup_terminates_and_planted_bug_is_caught() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Mut });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let ret_p = b.local_place(ret);
+    let lin_p = b.local_place(lin);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let f_may_panic = b.callee(Callee::FnItem { key: ItemKey(0x3), args: List::EMPTY });
+    let f_dw = b.callee(Callee::Method { key: ItemKey(0xd002), args: List::EMPTY });
+
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    let bb3 = b.new_block(BlockKind::Normal);
+    let bb4 = b.new_block(BlockKind::Cleanup);
+    let bb5 = b.new_block(BlockKind::Cleanup);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let work_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call {
+            callee: f_may_panic,
+            args: work_args,
+            dest: Some(ret_p),
+            target: Some(bb2),
+            unwind: Unwind::Cleanup(bb4),
+        },
+        Span::default(),
+    );
+
+    b.start(bb2);
+    let normal_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb3, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb3);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    b.start(bb4);
+    let cleanup_drop = b.terminate(StmtKind::Drop { place: lin_p, target: bb5, unwind: Unwind::Unreachable }, Span::default());
+
+    b.start(bb5);
+    b.terminate(StmtKind::Resume, Span::default());
+
+    let input = b.finish().expect("build unwind DropWith body");
+    let v = verify(&input).expect("verify input body");
+
+    let plan = DropWithPlan::Elaborate {
+        callee: f_dw,
+        context_local: ctx,
+        borrow_mut: true,
+        context_ref_ty: PTy(8),
+        unit_ty: PTy(0),
+    };
+    let at = [(normal_drop, DropState::Init), (cleanup_drop, DropState::Init)];
+    let plans = [(normal_drop, plan), (cleanup_drop, plan)];
+    let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 8] };
+
+    let out = elaborate_planted(v, &facts, a, Plant::None).expect("elaborate unwind DropWith");
+    let ov = verify(&out).expect("elaborated unwind DropWith verifies");
+    let cleanup_term = ov.stmt(ov.terminator(bb4)).kind;
+    assert!(
+        matches!(cleanup_term, StmtKind::Call { callee, unwind: Unwind::Terminate, .. } if callee == f_dw),
+        "cleanup block must invoke drop_with with Unwind::Terminate, got {cleanup_term:?}"
+    );
+    assert_eq!(first_bad_drop_with(&out, lin, ctx, BorrowKind::Mut, f_dw), None);
+
+    let planted = elaborate_planted(v, &facts, a, Plant::SkipDropWithUnwind).expect("planted unwind DropWith builds");
+    verify(&planted).expect("planted unwind DropWith verifies");
+    let caught = first_bad_drop_with(&planted, lin, ctx, BorrowKind::Mut, f_dw)
+        .expect("oracle must catch SkipDropWithUnwind leak");
+    assert!(caught.contains("leaked (still init)"), "{caught}");
+}
+
+/// `DropWithPlan::MissingContext` and `DropWithPlan::AmbiguousContext` return exact typed `ElabError`
+/// values whenever the linear place is not `DropState::Uninit` (no silent fallback).
+#[test]
+fn drop_with_missing_and_ambiguous_context_return_typed_errors() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx1 = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let ctx2 = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Not });
+    let lin_p = b.local_place(lin);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let drop_stmt = b.terminate(StmtKind::Drop { place: lin_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb2);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build error DropWith body");
+    let v = verify(&input).expect("verify input body");
+
+    for state in [DropState::Init, DropState::Maybe] {
+        let at = [(drop_stmt, state)];
+        let missing = [(drop_stmt, DropWithPlan::MissingContext { required_ty: PTy(7) })];
+        let facts_missing = DropWithFacts { at: &at, plans: &missing, no_drop: &[0, 1, 2, 6, 7] };
+        assert_eq!(
+            elaborate_planted(v, &facts_missing, a, Plant::None).err(),
+            Some(ElabError::DropWithMissingContext { stmt: drop_stmt, place: lin_p, required_ty: PTy(7) }),
+        );
+
+        let ambig = [(drop_stmt, DropWithPlan::AmbiguousContext { first: ctx1, second: ctx2 })];
+        let facts_ambig = DropWithFacts { at: &at, plans: &ambig, no_drop: &[0, 1, 2, 6, 7] };
+        assert_eq!(
+            elaborate_planted(v, &facts_ambig, a, Plant::None).err(),
+            Some(ElabError::DropWithAmbiguousContext { stmt: drop_stmt, place: lin_p, first: ctx1, second: ctx2 }),
+        );
+    }
+}
+
+/// A `DropWith` drop placed in an earlier block than an original input `Value::Borrow` preserves
+/// every original input `Loan` ID (including `Activate(loan)`) while elaborating cleanly.
+#[test]
+fn drop_with_before_later_input_loan_preserves_loan_ids() {
+    let a = Global;
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: PTy(6), kind: LocalKind::Arg(0), mutbl: Mutbl::Mut });
+    let cond = b.new_local(LocalDecl { ty: PTy(1), kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+    let lin = b.new_local(LocalDecl { ty: PTy(2), kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let r_tmp = b.new_local(LocalDecl { ty: PTy(7), kind: LocalKind::Temp(ExprId(0), Role::Borrow), mutbl: Mutbl::Not });
+    let ctx_p = b.local_place(ctx);
+    let cond_p = b.local_place(cond);
+    let lin_p = b.local_place(lin);
+    let r_tmp_p = b.local_place(r_tmp);
+    let o0 = b.origin(false);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let f_dw = b.callee(Callee::Method { key: ItemKey(0xd001), args: List::EMPTY });
+
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    let bb3 = b.new_block(BlockKind::Normal);
+    let bb4 = b.new_block(BlockKind::Normal);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let cases = b.cases(&[(0, bb3)]);
+    b.terminate(StmtKind::Switch { on: Operand::Copy(cond_p), cases, otherwise: bb2 }, Span::default());
+
+    // Earlier block: DropWith runs BEFORE bb3's original input loan L0.
+    b.start(bb2);
+    let drop_early = b.terminate(StmtKind::Drop { place: lin_p, target: bb4, unwind: Unwind::Continue }, Span::default());
+
+    // Later block: issues original input loan L0 and activates it before its own DropWith.
+    b.start(bb3);
+    let l0 = b.borrow(r_tmp_p, BorrowKind::TwoPhase, ctx_p, o0, Span::default());
+    b.push(StmtKind::Activate(l0), Span::default());
+    let drop_late = b.terminate(StmtKind::Drop { place: lin_p, target: bb4, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb4);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build early DropWith + later loan body");
+    let v = verify(&input).expect("verify input body");
+
+    let plan = DropWithPlan::Elaborate {
+        callee: f_dw,
+        context_local: ctx,
+        borrow_mut: false,
+        context_ref_ty: PTy(7),
+        unit_ty: PTy(0),
+    };
+    let at = [(drop_early, DropState::Init), (drop_late, DropState::Init)];
+    let plans = [(drop_early, plan), (drop_late, plan)];
+    let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 7] };
+
+    let out = elaborate_planted(v, &facts, a, Plant::None).expect("elaborate preserving later input loan ID");
+    let ov = verify(&out).expect("elaborated body verifies");
+    assert_eq!(ov.loan(l0).kind, BorrowKind::TwoPhase, "original input L0 must keep its ID");
+    assert_eq!(first_bad_drop(&out), None);
+    assert_eq!(first_bad_drop_with(&out, lin, ctx, BorrowKind::Shared, f_dw), None);
 }

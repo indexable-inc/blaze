@@ -29,23 +29,25 @@ use blaze_own::{Vec as OwnVec, testing::TestHeap};
 use blaze_sim::{Broken, Config, Point, PointId, Tape, check, controls};
 
 use super::{
-    AllocRole, BceHoistOpts, GemmOpts, MachEGraphOpts, ModuloSchedOpts, Plant, PortCostModel, RegBudget,
-    SimdIdiomOpts, SimplifyError, SuperoptCache, SuperoptOpts, AmacOpts, aegraph_optimize, apply_semantic_proofs,
-    auto_vectorize_loops, auto_vectorize_loops_with_width, coalesce_cfg, co_optimize_regions, compact_dead_slots,
-    dead, dead_strip_assumes, eliminate_redundant_checks, fuse_adjacent_loops, hoist_loop_bounds_checks,
-    hoist_loop_invariants, if_convert, insert_software_prefetch, interchange_and_tile_loops, interleave_amac_loops,
-    lower_byte_lut_loops, lower_crc32_table_loops, lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks,
-    materialize_strength_reduction, optimize_gemm_loops, optimize_mach_egraph, optimize_memory, optimize_memssa,
-    partition_cold_blocks, promote_heap_to_stack, propagate, propagate_planted, reorder_blocks_rpo, rotate_loops,
-    scalar_replace, schedule_dag, simplify, slp_vectorize, sota_optimize_fixpoint, speculative_devirt,
-    superopt_a64, swing_modulo_schedule, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops,
-    unswitch_loops, vectorize_iv_div_loops, vectorize_memchr_loops,
+    AllocRole, AmacOpts, BceHoistOpts, GemmOpts, IndirectTarget, MachEGraphOpts, ModuloSchedOpts, Plant,
+    PortCostModel, RegBudget, SimdIdiomOpts, SimplifyError, SuperoptCache, SuperoptOpts, aegraph_optimize,
+    apply_semantic_proofs, auto_vectorize_loops, auto_vectorize_loops_with_width, coalesce_cfg, co_optimize_regions,
+    compact_dead_slots, dead, dead_strip_assumes, eliminate_redundant_checks, fuse_adjacent_loops,
+    hoist_loop_bounds_checks, hoist_loop_invariants, if_convert, insert_software_prefetch,
+    interchange_and_tile_loops, interleave_amac_loops, lower_byte_lut_loops, lower_crc32_table_loops,
+    lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks, materialize_strength_reduction,
+    optimize_gemm_loops, optimize_mach_egraph, optimize_memory, optimize_memssa, partition_cold_blocks,
+    promote_heap_to_stack, propagate, propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace,
+    schedule_dag, simplify, slp_vectorize, sota_optimize_fixpoint, speculative_devirt, superopt_a64,
+    swing_modulo_schedule, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
+    vectorize_iv_div_loops, vectorize_memchr_loops,
 };
 use crate::{
-    View, VerifyError,
+    Block, BlockKind, Builder, Flags, Full, IntCond, Ty, VerifyError, View,
     body::Bodies,
+    builder::{Param, Variadic},
     eval::{self, EvalError, Outcome, Val},
-    func::Func,
+    func::{Conv, Func, RefKind, SigId},
     inline::{InlinePolicy, NoWeights, TRIVIAL},
     lto::{ModuleBody, lto_optimize_module},
     op::Op,
@@ -493,7 +495,7 @@ fn lower_simd_idioms_is_sound() {
 #[test]
 fn if_convert_is_sound() {
     pass_is_sound("if_convert(1)", RUNS, |v, _| if_convert(v, 1, TestHeap).map(|out| out.func));
-    pass_is_sound("if_convert(4)", RUNS, |v, _| if_convert(v, 4, TestHeap).map(|out| out.func));
+    pass_is_sound("if_convert(4)", FIRES, |v, _| if_convert(v, 4, TestHeap).map(|out| out.func));
 }
 
 #[test]
@@ -546,9 +548,9 @@ fn sota_optimize_fixpoint_is_sound() {
 
 #[test]
 fn aegraph_passes_are_sound() {
-    pass_is_sound("aegraph_optimize", RUNS, |v, _| aegraph_optimize(v, TestHeap).map(|out| out.func));
+    pass_is_sound("aegraph_optimize", FIRES, |v, _| aegraph_optimize(v, TestHeap).map(|out| out.func));
     pass_is_sound("hoist_loop_invariants", RUNS, |v, _| hoist_loop_invariants(v, TestHeap).map(|(func, _)| func));
-    pass_is_sound("materialize_strength_reduction", RUNS, |v, _| {
+    pass_is_sound("materialize_strength_reduction", FIRES, |v, _| {
         materialize_strength_reduction(v, TestHeap).map(|(func, _)| func)
     });
 }
@@ -586,7 +588,7 @@ fn block_placement_is_sound() {
     pass_is_sound("partition_cold_blocks(log cold)", RUNS, |v, _| {
         partition_cold_blocks(v, |r| r == LOG_REF.0, TestHeap).map(|out| out.func)
     });
-    pass_is_sound("reorder_blocks_rpo", RUNS, |v, _| {
+    pass_is_sound("reorder_blocks_rpo", FIRES, |v, _| {
         reorder_blocks_rpo(v, TestHeap).map(|out| out.map_or_else(|| unchanged(v), |out| out.func))
     });
     pass_is_sound("tail_duplicate_dispatch", RUNS, |v, _| tail_duplicate_dispatch(v, TestHeap).map(|out| out.func));
@@ -609,12 +611,23 @@ fn co_optimize_regions_is_sound() {
     }
 }
 
-/// With no indirect-call profile: the pass must leave a function with no `call_indirect` as
-/// it means.
+/// With no indirect-call profile, and with a monomorphic profile targeting [`PURE_REF`] at every
+/// `Op::CallIndirect` site (exercising guarded direct devirtualization under non-RPO layouts too).
 #[test]
 fn speculative_devirt_is_sound() {
     pass_is_sound("speculative_devirt(no targets)", RUNS, |v, _| {
         speculative_devirt(v, &[], 50, TestHeap).map(|out| out.func)
+    });
+    pass_is_sound("speculative_devirt(monomorphic)", FIRES, |v, _| {
+        let mut targets: OwnVec<IndirectTarget, TestHeap> = OwnVec::new_in(TestHeap);
+        for inst in 0..v.len() {
+            if v.op(inst) == Op::CallIndirect {
+                let at = v.data[inst] as usize;
+                let sig = SigId(v.extra[at + 1]);
+                targets.push(IndirectTarget::monomorphic(inst as u32, PURE_REF, sig, 90));
+            }
+        }
+        speculative_devirt(v, &targets, 50, TestHeap).map(|out| out.func)
     });
 }
 
@@ -631,7 +644,7 @@ fn apply_semantic_proofs_is_sound() {
 
 #[test]
 fn schedule_dag_is_sound() {
-    pass_is_sound("schedule_dag", RUNS, |v, _| schedule_dag(v, TestHeap).map(|out| out.func));
+    pass_is_sound("schedule_dag", FIRES, |v, _| schedule_dag(v, TestHeap).map(|out| out.func));
 }
 
 /// Without a cache, and with one cache shared by every case (a rewrite cached from one
@@ -692,4 +705,238 @@ fn lto_optimize_module_is_sound() {
         same_meaning(PASS, tape, &tally, changed, (before, &callees), (root.func.view(), &optimized))
     });
     tally.say(PASS);
+}
+
+// --- Targeted regressions for Class B (`Ty::I1` strength reduction) and Class A (non-RPO layout).
+
+/// Regression: `add(x: i1, x: i1)` must evaluate to `0` for both `x = 0` and `x = 1`.
+/// Rewriting `add(x, x)` to `shl(x, 1)` on `Ty::I1` miscompiled `x = 1` to `1 << (1 & 0) = 1`.
+#[test]
+fn egraph_strength_reduction_preserves_i1_self_add() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I1)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I1);
+    let sum = b.binary(Op::Add, Flags::NONE, x, x);
+    b.ret(&[sum]);
+    let func = b.finish_checked().expect("valid i1 self-add function");
+
+    let (sr_func, _) = materialize_strength_reduction(func.view(), TestHeap).expect("strength reduction");
+    let ae_func = aegraph_optimize(func.view(), TestHeap).expect("aegraph_optimize").func;
+    let sota_func =
+        sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("sota_optimize").func;
+
+    for (name, after) in [
+        ("original", func.view()),
+        ("materialize_strength_reduction", sr_func.view()),
+        ("aegraph_optimize", ae_func.view()),
+        ("sota_optimize_fixpoint", sota_func.view()),
+    ] {
+        verify(after).unwrap_or_else(|e| panic!("{name} failed verify: {e}\n{}", print(after)));
+        for bit in [0u128, 1u128] {
+            let out = eval::run_in(after, &[Val::Int(bit)], BEFORE_FUEL, TestHeap)
+                .unwrap_or_else(|e| panic!("{name} failed eval on {bit}: {e}"));
+            match out {
+                Outcome::Returned(vals) => {
+                    assert_eq!(
+                        vals.as_slice(),
+                        &[Val::Int(0)],
+                        "{name} miscompiled add(i1({bit}), i1({bit})):\n{}",
+                        print(after),
+                    );
+                }
+                other => panic!("{name} returned unexpected outcome {other:?} on {bit}"),
+            }
+        }
+    }
+}
+
+/// Regression: a multi-block function whose dominating setup block sits at the LAST block index
+/// (full-reverse non-RPO layout) with a counted loop, diamond, narrow switch, and indirect call
+/// must verify and preserve exact semantics through every Class A pass and the full SOTA pipeline.
+#[test]
+fn non_rpo_layout_survives_full_sota_pipeline() {
+    // Build a pure callee `pure(a: i64, b: i64) -> i64 = (a ^ b) + 1`.
+    let mut pb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let pure_sig_c = pb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    pb.set_signature(pure_sig_c);
+    let pe = pb.create_block(BlockKind::Normal);
+    pb.begin(pe);
+    let (pa, p_b) = (pb.param(Ty::I64), pb.param(Ty::I64));
+    let px = pb.binary(Op::Xor, Flags::NONE, pa, p_b);
+    let p1 = pb.iconst(Ty::I64, 1);
+    let pr = pb.binary(Op::Add, Flags::NONE, px, p1);
+    pb.ret(&[pr]);
+    let pure_fn = pb.finish_checked().expect("pure callee");
+
+    // Build `f(n: i64, x: i64, y: i32) -> i64` with setup values in `Block(1)` so full reverse
+    // places `setup` at `Block(blocks - 1)` — strictly dominating every earlier non-entry block.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let pure_ref = b.reference(RefKind::Func, 0);
+    let pure_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I32)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+
+    let entry = b.create_block(BlockKind::Normal);
+    let setup = b.create_block(BlockKind::Normal);
+    let header = b.create_block(BlockKind::Normal);
+    let body = b.create_block(BlockKind::Normal);
+    let arm0 = b.create_block(BlockKind::Normal);
+    let arm1 = b.create_block(BlockKind::Normal);
+    let arm_def = b.create_block(BlockKind::Normal);
+    let sw_join = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let (n, x, y) = (b.param(Ty::I64), b.param(Ty::I64), b.param(Ty::I32));
+    b.jump((setup, &[]));
+
+    b.begin(setup);
+    let cap = b.iconst(Ty::I64, 6);
+    let bound = b.binary(Op::Umin, Flags::NONE, n, cap);
+    let k7 = b.iconst(Ty::I64, 7);
+    let x_plus = b.binary(Op::Add, Flags::NONE, x, k7);
+    let y64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, y);
+    let fp = b.func_addr(pure_ref);
+    let b1 = b.convert(Op::Trunc, Flags::NONE, Ty::I1, x);
+    let i1_self = b.binary(Op::Add, Flags::NONE, b1, b1);
+    let i1_wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, i1_self);
+    let init_acc = b.binary(Op::Xor, Flags::NONE, x_plus, i1_wide);
+    let zero = b.iconst(Ty::I64, 0);
+    b.jump((header, &[zero, init_acc]));
+
+    b.begin(header);
+    let i = b.param(Ty::I64);
+    let acc = b.param(Ty::I64);
+    let keep = b.icmp(IntCond::Ult, i, bound);
+    b.br(Flags::NONE, keep, (body, &[]), (exit, &[acc]));
+
+    b.begin(body);
+    let tag8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, i);
+    let mask3 = b.iconst(Ty::I8, 3);
+    let sel = b.binary(Op::And, Flags::NONE, tag8, mask3);
+    b.switch(sel, (arm_def, &[]), &[(0, (arm0, &[])), (1, (arm1, &[]))]);
+
+    b.begin(arm0);
+    let a0 = b.binary(Op::Add, Flags::NONE, acc, x_plus);
+    b.jump((sw_join, &[a0]));
+
+    b.begin(arm1);
+    let a1 = b.binary(Op::Xor, Flags::NONE, acc, y64);
+    b.jump((sw_join, &[a1]));
+
+    b.begin(arm_def);
+    let ad = b.binary(Op::Sub, Flags::NONE, acc, x_plus);
+    b.jump((sw_join, &[ad]));
+
+    b.begin(sw_join);
+    let joined = b.param(Ty::I64);
+    let called = b.call_indirect(Flags::NONE, fp, pure_sig, &[joined, x_plus]);
+    let one = b.iconst(Ty::I64, 1);
+    let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+    b.jump((header, &[i_next, called]));
+
+    b.begin(exit);
+    let out_v = b.param(Ty::I64);
+    let fin = b.binary(Op::Xor, Flags::NONE, out_v, x_plus);
+    b.ret(&[fin]);
+
+    let rpo_func = b.finish_checked().expect("valid RPO fixture");
+
+    // Reverse non-entry blocks `1..blocks` so `setup` is at `Block(blocks - 1)`.
+    let view = rpo_func.view();
+    let nb = view.blocks();
+    let mut order: OwnVec<u32, TestHeap> = OwnVec::with_capacity_in(nb, TestHeap);
+    for blk in 0..nb {
+        order.push(blk as u32);
+    }
+    order[1..nb].reverse();
+    let mut blk_map = super::dce::filled(nb, 0u32, &TestHeap);
+    for (new_b, &old_b) in order.iter().enumerate() {
+        blk_map[old_b as usize] = new_b as u32;
+    }
+    let mut non_rpo = view.to_func_in(TestHeap);
+    non_rpo.ops.clear();
+    non_rpo.flags.clear();
+    non_rpo.tys.clear();
+    non_rpo.data.clear();
+    non_rpo.extra.clear();
+    non_rpo.attrs.clear();
+    non_rpo.locs.clear();
+    non_rpo.block_starts.clear();
+    non_rpo.block_kinds.clear();
+    let mut val_map = super::dce::filled(view.len(), super::dce::NONE, &TestHeap);
+    let mut fixups: OwnVec<super::dce::ValFixup, TestHeap> = OwnVec::new_in(TestHeap);
+    for &old_b in &order {
+        non_rpo.block_starts.push(non_rpo.ops.len() as u32);
+        non_rpo.block_kinds.push(view.block_kinds[old_b as usize]);
+        for inst in view.block(Block(old_b)) {
+            let m = super::dce::copy_remapped_with_fixups(
+                &view,
+                inst,
+                &val_map,
+                Some(&blk_map),
+                &mut non_rpo,
+                &mut fixups,
+            );
+            val_map[inst] = m;
+        }
+    }
+    super::dce::apply_val_fixups(&mut non_rpo, &val_map, &fixups, "non_rpo_fixture").expect("fixups");
+    verify(non_rpo.view()).expect("non-RPO fixture must verify");
+
+    let callees = Callees { pure: pure_fn.view(), log: pure_fn.view() };
+    let v = non_rpo.view();
+    let mut devirt_targets: OwnVec<IndirectTarget, TestHeap> = OwnVec::new_in(TestHeap);
+    for inst in 0..v.len() {
+        if v.op(inst) == Op::CallIndirect {
+            let at = v.data[inst] as usize;
+            devirt_targets.push(IndirectTarget::monomorphic(inst as u32, pure_ref, SigId(v.extra[at + 1]), 95));
+        }
+    }
+
+    let outputs: [(&str, Func<TestHeap>); 16] = [
+        ("sota_optimize_fixpoint", sota_optimize_fixpoint(v, RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("sota").func),
+        ("schedule_dag", schedule_dag(v, TestHeap).expect("schedule_dag").func),
+        ("optimize_mach_egraph", optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).expect("mach_egraph").func),
+        ("superopt_a64", superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).expect("superopt_a64").func),
+        ("if_convert", if_convert(v, 4, TestHeap).expect("if_convert").func),
+        ("tail_duplicate_dispatch", tail_duplicate_dispatch(v, TestHeap).expect("taildup").func),
+        ("speculative_devirt", speculative_devirt(v, &devirt_targets, 50, TestHeap).expect("devirt").func),
+        ("rotate_loops", rotate_loops(v, TestHeap).expect("rotate_loops").func),
+        ("unroll_scalar_loops", unroll_scalar_loops(v, TestHeap).expect("unroll").func),
+        ("swing_modulo_schedule", swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), TestHeap).expect("modulo_sched").func),
+        ("auto_vectorize_loops", auto_vectorize_loops(v, TestHeap).expect("vectorize").func),
+        ("unswitch_loops", unswitch_loops(v, 4, TestHeap).expect("unswitch").func),
+        ("insert_software_prefetch", insert_software_prefetch(v, 8, TestHeap).expect("prefetch").func),
+        ("lower_simd_idioms", lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap).expect("simd_idioms").func),
+        ("interleave_amac_loops", interleave_amac_loops(v, AmacOpts::apple_silicon(), TestHeap).expect("amac").func),
+        ("fuse_and_tile", {
+            let f1 = fuse_adjacent_loops(v, TestHeap).expect("fuse").func;
+            interchange_and_tile_loops(f1.view(), 8, TestHeap).expect("tile").func
+        }),
+    ];
+
+    for (name, out) in &outputs {
+        verify(out.view()).unwrap_or_else(|e| panic!("{name} broke non-RPO fixture: {e}\n{}", print(out.view())));
+        for args in [
+            [Val::Int(0), Val::Int(0), Val::Int(0)],
+            [Val::Int(1), Val::Int(1), Val::Int(42)],
+            [Val::Int(3), Val::Int(0x1234), Val::Int(7)],
+            [Val::Int(6), Val::Int(u64::MAX as u128), Val::Int(0x8000_0000)],
+        ] {
+            let want = eval::run_calls_in(v, random::ROOT, &args, BEFORE_FUEL, &callees, TestHeap)
+                .unwrap_or_else(|e| panic!("fixture failed eval at {args:?}: {e}"));
+            let got = eval::run_calls_in(out.view(), random::ROOT, &args, AFTER_FUEL, &callees, TestHeap)
+                .unwrap_or_else(|e| panic!("{name} failed eval at {args:?}: {e}\n{}", print(out.view())));
+            assert_eq!(got, want, "{name} changed semantics on non-RPO fixture at {args:?}");
+        }
+    }
 }

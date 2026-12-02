@@ -29,13 +29,13 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled, for_each_use},
+    dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
-    op::{Field, Layout},
     verify,
 };
 
@@ -155,11 +155,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -440,7 +435,7 @@ fn push_inst<A: Allocator>(
     attr: u32,
 ) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -668,167 +663,6 @@ fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> Intrin
     IntrinsicId(id)
 }
 
-#[derive(Clone, Copy)]
-enum ValFixup {
-    Data { inst: usize, old_val: u32 },
-    Extra { pos: usize, old_val: u32 },
-}
-
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at(view.ops, inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let inst_data = at(view.data, inst);
-    let new_inst = func.ops.len();
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let mapped = at(val_map, to_idx(inst_data));
-            if mapped == NONE {
-                fixups.push(ValFixup::Data { inst: new_inst, old_val: inst_data });
-                0
-            } else {
-                mapped
-            }
-        }
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = at(view.extra, p);
-                        let mapped = at(val_map, to_idx(old));
-                        if mapped == NONE {
-                            fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                            func.extra.push(0);
-                        } else {
-                            func.extra.push(mapped);
-                        }
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let mapped = at(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at(view.extra, p));
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let mapped = at(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at(view.extra, p));
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                let old = at(view.extra, p + k);
-                                let mapped = at(val_map, to_idx(old));
-                                if mapped == NONE {
-                                    fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                    func.extra.push(0);
-                                } else {
-                                    func.extra.push(mapped);
-                                }
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
 /// Copies `outer_preheader`'s terminator (`Op::Jump` or `Op::Br`), redirecting the edge targeting
 /// `old_header` to `(dispatch_blk, [])` while keeping any other arm unchanged.
 fn copy_redirected_preheader_term<A: Allocator>(
@@ -902,7 +736,7 @@ fn copy_redirected_preheader_term<A: Allocator>(
         push_inst(func, Op::Br, Flags(at(view.flags, term)), Ty::NONE, dst, 0);
         return;
     }
-    let _ = copy_remapped(view, term, val_map, func, fixups);
+    let _ = copy_remapped_with_fixups(view, term, val_map, None, func, fixups);
 }
 
 // ---------------------------------------------------------------------------
@@ -911,8 +745,7 @@ fn copy_redirected_preheader_term<A: Allocator>(
 
 struct CfgInfo<A: Allocator> {
     inst_block: Vec<u32, A>,
-    preds: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
+    cfg: CfgAnalysis<A>,
 }
 
 impl<A: Allocator + Copy> CfgInfo<A> {
@@ -920,136 +753,25 @@ impl<A: Allocator + Copy> CfgInfo<A> {
         let blocks = view.blocks();
         let len = view.len();
         let mut inst_block = filled(len, 0u32, &alloc);
-        let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-        for _ in 0..blocks {
-            preds.push(Vec::new_in(alloc));
-            succs.push(Vec::new_in(alloc));
-        }
-
         for b in 0..blocks {
             let b32 = to_u32(b);
             for inst in view.block(Block(b32)) {
                 set_at(&mut inst_block, inst, b32);
             }
-            let term = view.terminator(Block(b32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if let Some(st) = succs.get_mut(b)
-                        && st.scan_for(&edge.block).is_none()
-                    {
-                        st.push(edge.block);
-                    }
-                    if let Some(pt) = preds.get_mut(tb)
-                        && pt.scan_for(&b32).is_none()
-                    {
-                        pt.push(b32);
-                    }
-                }
-            });
         }
-
-        // Reverse postorder via explicit iterative stack.
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = filled(blocks, false, &alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, 0));
-        }
-        let max_dfs = blocks.saturating_mul(8).saturating_add(16);
-        for _ in 0..max_dfs {
-            let Some(&(b, next_idx)) = stack.last() else {
-                break;
-            };
-            let maybe_succ = succs.get(to_idx(b)).and_then(|s| s.get(next_idx).copied());
-            if let Some(s) = maybe_succ {
-                if let Some(top) = stack.last_mut() {
-                    top.1 += 1;
-                }
-                if !at(&seen, to_idx(s)) {
-                    set_at(&mut seen, to_idx(s), true);
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b);
-                let _ = stack.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), alloc);
-        let mut order = filled(blocks, NONE, &alloc);
-        for (i, &b) in post.iter().rev().enumerate() {
-            rpo.push(b);
-            set_at(&mut order, to_idx(b), to_u32(i));
-        }
-
-        // Cooper-Harvey-Kennedy iterative dominators.
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let max_rounds = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..max_rounds {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new_idom = NONE;
-                if let Some(p_list) = preds.get(to_idx(b)) {
-                    for &p in p_list {
-                        if at(&idom, to_idx(p)) == NONE {
-                            continue;
-                        }
-                        new_idom = if new_idom == NONE {
-                            p
-                        } else {
-                            dom_intersect(&idom, &order, p, new_idom)
-                        };
-                    }
-                }
-                if new_idom != at(&idom, to_idx(b)) {
-                    set_at(&mut idom, to_idx(b), new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        Self { inst_block, preds, idom }
+        let cfg = CfgAnalysis::build(view, alloc);
+        Self { inst_block, cfg }
     }
 
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if at(&self.idom, to_idx(a)) == NONE || at(&self.idom, to_idx(b)) == NONE {
-            return false;
-        }
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = at(&self.idom, to_idx(b));
-        }
-        false
+    #[inline]
+    fn preds(&self, b: u32) -> &[u32] {
+        self.cfg.preds(b)
     }
-}
 
-fn dom_intersect(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    let bound = idom.len().saturating_mul(2).saturating_add(2);
-    for _ in 0..bound {
-        if a == b {
-            return a;
-        }
-        if at(order, to_idx(a)) > at(order, to_idx(b)) {
-            a = at(idom, to_idx(a));
-        } else {
-            b = at(idom, to_idx(b));
-        }
+    #[inline]
+    fn dominates(&self, a: u32, b: u32) -> bool {
+        self.cfg.dominates(a, b)
     }
-    a
 }
 
 struct CountedLoop<A: Allocator> {
@@ -1360,12 +1082,9 @@ fn discover_counted_loops<A: Allocator + Copy>(
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let Some(p_list) = cfg.preds.get(h) else {
-            continue;
-        };
         let mut back_latches: Vec<u32, A> = Vec::new_in(alloc);
         let mut outside_preds: Vec<u32, A> = Vec::new_in(alloc);
-        for &p in p_list {
+        for &p in cfg.preds(header) {
             if cfg.dominates(header, p) {
                 back_latches.push(p);
                 all_natural_loops.push((header, p));
@@ -1397,13 +1116,11 @@ fn discover_counted_loops<A: Allocator + Copy>(
             let Some(cur) = work.pop() else {
                 break;
             };
-            if let Some(cp) = cfg.preds.get(to_idx(cur)) {
-                for &pred in cp {
-                    if !at(&in_loop, to_idx(pred)) {
-                        set_at(&mut in_loop, to_idx(pred), true);
-                        block_count += 1;
-                        work.push(pred);
-                    }
+            for &pred in cfg.preds(cur) {
+                if !at(&in_loop, to_idx(pred)) {
+                    set_at(&mut in_loop, to_idx(pred), true);
+                    block_count += 1;
+                    work.push(pred);
                 }
             }
         }
@@ -3948,7 +3665,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let range = view.block(Block(b32));
         let term = range.end - 1;
         for inst in range.start..term {
-            let nv = copy_remapped(&view, inst, &val_map, &mut func, &mut fixups);
+            let nv = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, inst, nv);
         }
         let redir = at(&preheader_redirect, b);
@@ -3957,7 +3674,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
             copy_redirected_preheader_term(&view, term, old_h, redir, &val_map, &mut func, &mut fixups);
             set_at(&mut val_map, term, to_u32(func.ops.len().saturating_sub(1)));
         } else {
-            let nv = copy_remapped(&view, term, &val_map, &mut func, &mut fixups);
+            let nv = copy_remapped_with_fixups(&view, term, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, term, nv);
         }
     }

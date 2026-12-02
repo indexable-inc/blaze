@@ -1289,7 +1289,7 @@ mod tests {
         let mut world = crate::fixture::Fx::new();
         let unit = world.unit();
         let byte = world.u8();
-        let owner = world.func("make", 1, &[], unit, std::vec![]);
+        let owner = world.func("make", 1, &[], unit, Default::default());
         world.const_param(owner, 0, byte);
         world.coroutines.push((owner, 0, unit, unit));
         let roots = [1, 2].map(|bits| {
@@ -1359,7 +1359,7 @@ mod tests {
         world.t.register_record_schema(schema, &[Name::of("buf")]).expect("schema");
 
         // `trait Assoc { type Out; }`
-        let assoc_tr = world.tr("Assoc", 1, std::vec![], &["Out"]);
+        let assoc_tr = world.tr("Assoc", 1, Default::default(), &["Out"]);
         let carrier_a = world.strukt("CarrierA", 1, &[]);
         world.const_param(carrier_a, 0, usize_t);
         let carrier_b = world.strukt("CarrierB", 1, &[]);
@@ -1375,24 +1375,24 @@ mod tests {
         let rec_n_plain = world.t.intern_record_with_defaults(schema, rec_fields_n, 0).expect("rec_n_plain");
 
         let self_a = crate::fixture::Fx::adt(&mut world, carrier_a, &[n_param]);
-        let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], std::vec![]);
+        let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], Default::default());
         world.const_param(imp_a, 0, usize_t);
 
         let self_b = crate::fixture::Fx::adt(&mut world, carrier_b, &[n_param]);
-        let imp_b = world.imp("impl_assoc_b", 1, self_b, Some((assoc_tr, &[])), &[("Out", rec_n_b)], std::vec![]);
+        let imp_b = world.imp("impl_assoc_b", 1, self_b, Some((assoc_tr, &[])), &[("Out", rec_n_b)], Default::default());
         world.const_param(imp_b, 0, usize_t);
 
         let self_plain = crate::fixture::Fx::adt(&mut world, carrier_plain, &[n_param]);
-        let imp_plain = world.imp("impl_assoc_plain", 1, self_plain, Some((assoc_tr, &[])), &[("Out", rec_n_plain)], std::vec![]);
+        let imp_plain = world.imp("impl_assoc_plain", 1, self_plain, Some((assoc_tr, &[])), &[("Out", rec_n_plain)], Default::default());
         world.const_param(imp_plain, 0, usize_t);
 
         // `trait Take { fn take(self); }` with `impl<T> Take for Wrap<T>`.
-        let take_tr = world.tr("Take", 1, std::vec![], &[]);
+        let take_tr = world.tr("Take", 1, Default::default(), &[]);
         let trait_take = world.trait_fn(take_tr, "take", true, &[], unit);
         let wrap = world.strukt("Wrap", 1, &[]);
         let t_param = world.param(0);
         let wrap_t = crate::fixture::Fx::adt(&mut world, wrap, &[t_param]);
-        let imp_wrap = world.imp("impl_take_wrap", 1, wrap_t, Some((take_tr, &[])), &[], std::vec![]);
+        let imp_wrap = world.imp("impl_take_wrap", 1, wrap_t, Some((take_tr, &[])), &[], Default::default());
         let impl_take = world.impl_fn(imp_wrap, "take", true, &[], unit);
 
         world.finish();

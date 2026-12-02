@@ -62,8 +62,7 @@ const RULE: &str = "docs/v2/plan/design/end-state.md, D180: no package from a re
 
 /// How each name D180 lists goes, from its table (2026-11-20). windows-sys: the owner's word of
 /// 2026-11-20 replaces D180's row: blaze-sys gains its own Windows surface.
-const HOW: [(&str, &str); 15] = [
-    ("wasmtime", "D175: compile-time code runs natively; deleted at the switch"),
+const HOW: [(&str, &str); 14] = [
     ("sonic-rs", "the legacy report goes; JSON out by blaze's own writer"),
     ("quinn-proto", "LAST: blaze's own TLS 1.3 and HTTP client; until then vendored and pinned"),
     ("rustls", "LAST: blaze's own TLS 1.3 and HTTP client; until then vendored and pinned"),

@@ -14,6 +14,7 @@
 use core::{alloc::Allocator, fmt, iter::FusedIterator};
 
 use crate::{
+    Int,
     error::{AllocFailure, fail},
     vec::{Vec, out_of_bounds},
 };
@@ -132,8 +133,22 @@ impl<T, A: Allocator> Lists<T, A> {
     }
 
     /// Every item, row after row.
+    #[inline]
     pub fn items(&self) -> &[T] {
         &self.items
+    }
+
+    /// Every item, row after row, to change in place (each row's length stays fixed).
+    #[inline]
+    pub fn items_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+
+    /// Where each row ends in [`Lists::items`] (length `len()`, non-decreasing; empty when there
+    /// are no rows).
+    #[inline]
+    pub fn ends(&self) -> &[u32] {
+        &self.ends
     }
 
     fn start(&self, row: usize) -> usize {
@@ -163,9 +178,19 @@ impl<T, A: Allocator> Lists<T, A> {
         &mut self.items[start..end]
     }
 
+    /// Row `row`'s items, or `None` if `row >= self.len()`.
+    #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        let end = *self.ends.get(row)? as usize;
-        Some(&self.items[self.start(row)..end])
+        let end = self.ends.get(row)?.widen_to::<usize>();
+        self.items.get(self.start(row)..end)
+    }
+
+    /// Row `row`'s items, to change in place, or `None` if `row >= self.len()`.
+    #[inline]
+    pub fn get_mut(&mut self, row: usize) -> Option<&mut [T]> {
+        let end = self.ends.get(row)?.widen_to::<usize>();
+        let start = self.start(row);
+        self.items.get_mut(start..end)
     }
 
     /// Pushes a row of `items`; its index. One extend and one push: going through
@@ -201,6 +226,94 @@ impl<T, A: Allocator> Lists<T, A> {
         // Room for one end was reserved above: this does not allocate.
         self.ends.push(end);
         row
+    }
+
+    /// Fallible form of [`Lists::push_row`]. Leaves `self` unchanged on allocation or `u32` end
+    /// overflow failure, and drops already-pushed items if `items` panics mid-iteration.
+    #[inline]
+    pub fn try_push_row(&mut self, items: impl IntoIterator<Item = T>) -> Result<usize, AllocFailure> {
+        /// Cuts the items back to the row's start unless the row was closed: a panic in the
+        /// iterator or an early error leaves the lists as they were.
+        struct Cut<'a, T, A: Allocator> {
+            items: &'a mut Vec<T, A>,
+            start: usize,
+        }
+        impl<T, A: Allocator> Drop for Cut<'_, T, A> {
+            fn drop(&mut self) {
+                self.items.truncate(self.start);
+            }
+        }
+
+        let row = self.ends.len();
+        self.ends.try_reserve(1)?;
+        let iter = items.into_iter();
+        let (lower, _) = iter.size_hint();
+        let start = self.items.len();
+        let min_end = start.checked_add(lower).ok_or(AllocFailure::CapacityOverflow {
+            what: WHAT,
+            len: start,
+            additional: lower,
+        })?;
+        let _ = end_of(min_end, lower)?;
+        if lower > 0 {
+            self.items.try_reserve(lower)?;
+        }
+        let max_items = u32::MAX.widen_to::<usize>();
+        let cut = Cut { items: &mut self.items, start };
+        for item in iter {
+            if cut.items.len() >= max_items {
+                return Err(AllocFailure::CapacityOverflow {
+                    what: WHAT,
+                    len: start,
+                    additional: cut.items.len().saturating_sub(start).saturating_add(1),
+                });
+            }
+            if let Err(refused) = cut.items.try_push(item) {
+                return Err(refused.why);
+            }
+        }
+        let end = end_of(cut.items.len(), 0)?;
+        if let Err(refused) = self.ends.try_push(end) {
+            return Err(refused.why);
+        }
+        core::mem::forget(cut);
+        Ok(row)
+    }
+
+    /// Appends a new row copied from `slice`, returning its row index.
+    #[track_caller]
+    #[inline]
+    pub fn push_slice(&mut self, slice: &[T]) -> usize
+    where
+        T: Copy,
+    {
+        match self.try_push_slice(slice) {
+            Ok(row) => row,
+            Err(failure) => fail(failure),
+        }
+    }
+
+    /// Fallible form of [`Lists::push_slice`]. Leaves `self` unchanged on failure.
+    #[inline]
+    pub fn try_push_slice(&mut self, slice: &[T]) -> Result<usize, AllocFailure>
+    where
+        T: Copy,
+    {
+        let row = self.ends.len();
+        let start = self.items.len();
+        let new_len = start.checked_add(slice.len()).ok_or(AllocFailure::CapacityOverflow {
+            what: WHAT,
+            len: start,
+            additional: slice.len(),
+        })?;
+        let end = end_of(new_len, slice.len())?;
+        self.ends.try_reserve(1)?;
+        self.items.try_extend_from_slice(slice)?;
+        if let Err(refused) = self.ends.try_push(end) {
+            self.items.truncate(start);
+            return Err(refused.why);
+        }
+        Ok(row)
     }
 
     /// Opens a row at the end, filled by the [`OpenRow`]'s pushes and closed when it drops:
@@ -338,6 +451,16 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
 }
 
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let (&end, rest) = self.ends.split_last()?;
+        self.ends = rest;
+        let start = rest.last().map_or(self.start, |prev| prev.widen_to::<usize>());
+        self.items.get(start..end.widen_to::<usize>())
+    }
+}
+
 impl<T> ExactSizeIterator for Iter<'_, T> {}
 
 impl<T> FusedIterator for Iter<'_, T> {}
@@ -363,5 +486,219 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for Lists<T, A> {
 impl<T: PartialEq, A: Allocator, B: Allocator> PartialEq<Lists<T, B>> for Lists<T, A> {
     fn eq(&self, other: &Lists<T, B>) -> bool {
         self.ends.as_slice() == other.ends.as_slice() && self.items.as_slice() == other.items.as_slice()
+    }
+}
+
+impl<T: Eq, A: Allocator> Eq for Lists<T, A> {}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::alloc::Global;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::vec::Vec as StdVec;
+
+    use crate::{
+        AllocFailure,
+        lists::Lists,
+        testing::{Counting, every_failure},
+    };
+
+    #[test]
+    fn lists_empty_push_slice_row_iter_and_clear() {
+        let counting = Counting::new(&Global);
+        {
+            let mut lists = Lists::<u32, _>::new_in(&counting);
+            assert!(lists.is_empty());
+            assert_eq!(lists.len(), 0);
+            assert_eq!(lists.items_len(), 0);
+            assert_eq!(lists.ends(), &[]);
+            assert_eq!(lists.get(0), None);
+            assert_eq!(lists.get_mut(0), None);
+            assert_eq!(lists.iter().len(), 0);
+            assert_eq!(lists.iter().next(), None);
+            assert_eq!(lists.iter().next_back(), None);
+
+            assert_eq!(lists.push_row([10, 20, 30]), 0);
+            assert_eq!(lists.push_slice(&[]), 1);
+            assert_eq!(lists.push_slice(&[40, 50]), 2);
+            assert_eq!(lists.push_row(core::iter::empty()), 3);
+            assert_eq!(lists.push_row([60]), 4);
+
+            assert!(!lists.is_empty());
+            assert_eq!(lists.len(), 5);
+            assert_eq!(lists.items_len(), 6);
+            assert_eq!(lists.ends(), &[3, 3, 5, 5, 6]);
+            assert_eq!(lists.items(), &[10, 20, 30, 40, 50, 60]);
+
+            assert_eq!(lists.get(0), Some(&[10, 20, 30][..]));
+            assert_eq!(lists.get(1), Some(&[][..]));
+            assert_eq!(lists.get(2), Some(&[40, 50][..]));
+            assert_eq!(lists.get(3), Some(&[][..]));
+            assert_eq!(lists.get(4), Some(&[60][..]));
+            assert_eq!(lists.get(5), None);
+
+            if let Some(r) = lists.get_mut(2) {
+                r[1] = 55;
+            }
+            assert_eq!(lists.get(2), Some(&[40, 55][..]));
+            lists.items_mut()[0] = 11;
+            assert_eq!(lists.row(0), &[11, 20, 30]);
+
+            let forward: StdVec<&[u32]> = lists.iter().collect();
+            assert_eq!(forward, std::vec![&[11, 20, 30][..], &[][..], &[40, 55][..], &[][..], &[60][..]]);
+
+            let reverse: StdVec<&[u32]> = lists.iter().rev().collect();
+            assert_eq!(reverse, std::vec![&[60][..], &[][..], &[40, 55][..], &[][..], &[11, 20, 30][..]]);
+
+            let mut mixed = lists.iter();
+            assert_eq!(mixed.len(), 5);
+            assert_eq!(mixed.next(), Some(&[11, 20, 30][..]));
+            assert_eq!(mixed.next_back(), Some(&[60][..]));
+            assert_eq!(mixed.len(), 3);
+            assert_eq!(mixed.next(), Some(&[][..]));
+            assert_eq!(mixed.next_back(), Some(&[][..]));
+            assert_eq!(mixed.next(), Some(&[40, 55][..]));
+            assert_eq!(mixed.next(), None);
+            assert_eq!(mixed.next_back(), None);
+
+            lists.clear();
+            assert!(lists.is_empty());
+            assert_eq!(lists.len(), 0);
+            assert_eq!(lists.items_len(), 0);
+            assert_eq!(lists.ends(), &[]);
+            assert_eq!(lists.get(0), None);
+
+            assert_eq!(lists.push_slice(&[7, 8]), 0);
+            assert_eq!(lists.get(0), Some(&[7, 8][..]));
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn lists_with_capacity_and_equality() {
+        let counting = Counting::new(&Global);
+        {
+            let mut a = Lists::<u16, _>::with_capacity_in(4, 10, &counting);
+            let mut b = Lists::<u16, _>::new_in(&counting);
+            a.push_slice(&[1, 2, 3]);
+            a.push_row([4]);
+            b.push_row([1, 2, 3]);
+            b.push_slice(&[4]);
+            assert_eq!(a, b);
+            b.push_slice(&[]);
+            assert_ne!(a, b);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn lists_push_row_rolls_back_and_drops_on_iterator_panic() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Tracked(u32);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        DROPS.store(0, Ordering::Relaxed);
+
+        let counting = Counting::new(&Global);
+        {
+            let mut lists = Lists::<Tracked, _>::new_in(&counting);
+            lists.push_row([Tracked(1), Tracked(2)]);
+            assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                lists.push_row((0..5u32).map(|i| {
+                    if i == 3 {
+                        panic!("boom mid-row");
+                    }
+                    Tracked(10 + i)
+                }));
+            }));
+            assert!(panicked.is_err());
+            // The 3 items yielded before the panic were dropped; committed row 0 remains intact.
+            assert_eq!(DROPS.load(Ordering::Relaxed), 3);
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists.items_len(), 2);
+            assert_eq!(lists.ends(), &[2]);
+
+            let panicked_try = catch_unwind(AssertUnwindSafe(|| {
+                let _ = lists.try_push_row((0..4u32).map(|i| {
+                    if i == 2 {
+                        panic!("boom mid-try-row");
+                    }
+                    Tracked(20 + i)
+                }));
+            }));
+            assert!(panicked_try.is_err());
+            assert_eq!(DROPS.load(Ordering::Relaxed), 5);
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists.items_len(), 2);
+            assert_eq!(lists.ends(), &[2]);
+
+            let row0: StdVec<u32> = lists.row(0).iter().map(|t| t.0).collect();
+            assert_eq!(row0, std::vec![1, 2]);
+        }
+        assert_eq!(DROPS.load(Ordering::Relaxed), 7);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn lists_zst_values_work_and_drop_cleanly() {
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct ZstDrop;
+        impl Drop for ZstDrop {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ZST_DROPS.store(0, Ordering::Relaxed);
+
+        let counting = Counting::new(&Global);
+        {
+            let mut lists = Lists::<ZstDrop, _>::new_in(&counting);
+            lists.push_row([ZstDrop, ZstDrop]);
+            lists.push_row(core::iter::empty());
+            lists.push_row([ZstDrop, ZstDrop, ZstDrop]);
+            assert_eq!(lists.len(), 3);
+            assert_eq!(lists.items_len(), 5);
+            assert_eq!(lists.get(0).map(|r| r.len()), Some(2));
+            assert_eq!(lists.get(1).map(|r| r.len()), Some(0));
+            assert_eq!(lists.get(2).map(|r| r.len()), Some(3));
+            lists.clear();
+            assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 5);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn lists_try_forms_fail_cleanly_at_every_allocation() {
+        every_failure(&Global, |alloc| {
+            let mut lists = Lists::<u32, _>::try_with_capacity_in(1, 2, alloc)?;
+            lists.try_push_row([1, 2])?;
+            lists.try_push_slice(&[3, 4, 5, 6])?;
+            lists.try_push_row(core::iter::empty())?;
+            lists.try_push_row(7..20u32)?;
+            assert_eq!(lists.len(), 4);
+            assert_eq!(lists.get(0), Some(&[1, 2][..]));
+            assert_eq!(lists.get(1), Some(&[3, 4, 5, 6][..]));
+            assert_eq!(lists.get(2), Some(&[][..]));
+            assert_eq!(lists.get(3).map(|r| r.len()), Some(13));
+            Ok::<(), AllocFailure>(())
+        })
+        .unwrap();
+
+        every_failure(&Global, |alloc| {
+            let mut lists = Lists::<u64, _>::new_in(alloc);
+            for row in 0..8u64 {
+                lists.try_push_slice(&[row, row + 1, row + 2])?;
+            }
+            assert_eq!(lists.len(), 8);
+            assert_eq!(lists.items_len(), 24);
+            Ok::<(), AllocFailure>(())
+        })
+        .unwrap();
     }
 }

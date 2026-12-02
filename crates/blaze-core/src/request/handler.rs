@@ -10,15 +10,16 @@
 use core::fmt;
 
 use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
-use blaze_own::{Alloc, Brand, FixedVec, Vec};
+use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
 
+use super::{DriverVec, fmt_into};
 use crate::handle::{
     Conn as ConnHandle, ConnKind, Dir, DirKind, ExitKind, File, FileKind, Flushed, HandleError,
     HandleTable, HandleTableOpts, LeakedHandles, Listener, ListenerKind, Lock as LockHandle,
     LockKind, ReadOnly, ReadWrite, SocketKind, TaskId, Unflushed,
 };
 use crate::request::net::{
-    Accept, CloseConn, Connect, Listen, NetError, RecvInto, SendFrom, Unlisten,
+    Accept, CloseConn, Connect, Listen, NetError, RecvInto, SendFrom, Unlisten, share_address,
 };
 use crate::request::{
     BufError, ByteLen, ByteOffset, Close, CopyData, DmaBuf, FillRandom, FilledBuf, Flush,
@@ -93,9 +94,9 @@ pub struct DriverHandler<'io, 'd, D: Driver> {
     root_dir: Dir<'io, ReadWrite>,
     scratch: Vec<u8, Alloc<'io>>,
     inbox: Vec<Completion, Alloc<'io>>,
-    submit_buf: std::vec::Vec<Effect>,
-    poll_buf: std::vec::Vec<Completion>,
-    net_buf: std::vec::Vec<u8>,
+    submit_buf: DriverVec<Effect>,
+    poll_buf: DriverVec<Completion>,
+    net_buf: DriverVec<u8>,
     next_tag: u64,
 }
 
@@ -111,14 +112,17 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         alloc: Alloc<'io>,
     ) -> Self {
         let files = HandleTable::new(HandleTableOpts { brand, max_slots: 256, alloc });
-        let mut dirs = HandleTable::new(HandleTableOpts { brand, max_slots: 64, alloc });
+        let (dirs, root_id) = HandleTable::with_initial(
+            HandleTableOpts { brand, max_slots: 64, alloc },
+            task,
+            DirName::Root,
+        );
         let conns = HandleTable::new(HandleTableOpts { brand, max_slots: 256, alloc });
         let listeners = HandleTable::new(HandleTableOpts { brand, max_slots: 64, alloc });
         let sockets = HandleTable::new(HandleTableOpts { brand, max_slots: 64, alloc });
         let locks = HandleTable::new(HandleTableOpts { brand, max_slots: 128, alloc });
-        let root_id = dirs.insert(task, DirName::Root).expect("root dir slot");
         let root_dir = Dir::from_id(root_id);
-        let scratch = Vec::with_capacity_in(LENT_READ_MAX.0 as usize, alloc);
+        let scratch = Vec::with_capacity_in(usize::try_from(LENT_READ_MAX.0).unwrap_or(usize::MAX), alloc);
         let inbox = Vec::new_in(alloc);
         Self {
             driver,
@@ -133,9 +137,9 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             root_dir,
             scratch,
             inbox,
-            submit_buf: std::vec::Vec::new(),
-            poll_buf: std::vec::Vec::new(),
-            net_buf: std::vec::Vec::new(),
+            submit_buf: DriverVec::default(),
+            poll_buf: DriverVec::default(),
+            net_buf: DriverVec::default(),
             next_tag: 1,
         }
     }
@@ -168,33 +172,19 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let mut leaked_sockets: Vec<Dgram, Alloc<'io>> = Vec::new_in(self.alloc);
         let mut leaked_locks: Vec<OpenLockEntry, Alloc<'io>> = Vec::new_in(self.alloc);
 
-        let file_count = self
-            .files
-            .reclaim_task(self.task, ExitKind::Cancelled, |_| {})
-            .expect("cancelled reclaim is infallible");
-        let conn_count = self
-            .conns
-            .reclaim_task(self.task, ExitKind::Cancelled, |c| leaked_conns.push(c))
-            .expect("cancelled reclaim is infallible");
-        let listener_count = self
-            .listeners
-            .reclaim_task(self.task, ExitKind::Cancelled, |l| leaked_listeners.push(l))
-            .expect("cancelled reclaim is infallible");
-        let socket_count = self
-            .sockets
-            .reclaim_task(self.task, ExitKind::Cancelled, |s| leaked_sockets.push(s))
-            .expect("cancelled reclaim is infallible");
-        let lock_count = self
-            .locks
-            .reclaim_task(self.task, ExitKind::Cancelled, |lk| leaked_locks.push(lk))
-            .expect("cancelled reclaim is infallible");
+        let file_count = self.files.reclaim_cancelled(self.task, |_| {});
+        let conn_count = self.conns.reclaim_cancelled(self.task, |c| leaked_conns.push(c));
+        let listener_count =
+            self.listeners.reclaim_cancelled(self.task, |l| leaked_listeners.push(l));
+        let socket_count = self.sockets.reclaim_cancelled(self.task, |s| leaked_sockets.push(s));
+        let lock_count = self.locks.reclaim_cancelled(self.task, |lk| leaked_locks.push(lk));
 
         for conn in leaked_conns.as_slice() {
             let tag = self.alloc_tag();
             let _ = self.run_effect(Effect::Hangup { conn: *conn, tag });
         }
         for entry in leaked_listeners.as_slice() {
-            let _ = self.unlisten_tag(entry.tag, Some(entry.addr.clone()));
+            let _ = self.unlisten_tag(entry.tag, Some(share_address(&entry.addr)));
         }
         for sock in leaked_sockets.as_slice() {
             let tag = self.alloc_tag();
@@ -287,14 +277,19 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                     let _ = self.run_effect(Effect::Hangup { conn, tag: hangup_tag });
                 }
                 Done::Failed(e) => return Ok(Err(NetError::from_io(addr, e))),
-                other => panic!("unexpected Unlisten completion: {other:?}"),
+                other => {
+                    return Ok(Err(NetError::Io {
+                        addr,
+                        message: fmt_into(format_args!("unexpected Unlisten completion: {other:?}")),
+                    }));
+                }
             }
         }
         Err(DriverHandlerError::Stalled { tag: listen_tag })
     }
 
     fn map_io_err(path: FileName, err: crate::IoError) -> FsError {
-        let msg = err.to_string();
+        let msg = err.0;
         if msg.contains("No space") || msg.contains("ENOSPC") || msg.contains("full") {
             FsError::NoSpace { path }
         } else if msg.contains("NotFound")
@@ -312,24 +307,26 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     fn map_dir_err(dir: DirName, err: crate::IoError) -> FsError {
         match dir {
             DirName::Named(path) => Self::map_io_err(path, err),
-            DirName::Root => FsError::Io { path: None, message: err.to_string() },
+            DirName::Root => FsError::Io { path: None, message: err.0 },
         }
     }
 
     fn resolve_path(base: &DirName, path: &FileName) -> FileName {
         match base {
-            DirName::Root => path.clone(),
-            DirName::Named(prefix) => {
-                let joined = format!("{prefix}/{path}");
-                FileName::new(&joined).unwrap_or_else(|| path.clone())
-            }
+            DirName::Root => path.share(),
+            DirName::Named(prefix) => blaze_mem::scratch::with_string(|joined| {
+                use core::fmt::Write as _;
+                let _ = write!(joined, "{prefix}/{path}");
+                FileName::new(joined)
+            })
+            .unwrap_or_else(|| path.share()),
         }
     }
 
     fn resolve_dir(base: &DirName, target: &DirName) -> DirName {
         match (base, target) {
-            (DirName::Root, _) => target.clone(),
-            (DirName::Named(_), DirName::Root) => base.clone(),
+            (DirName::Root, _) => target.share(),
+            (DirName::Named(_), DirName::Root) => base.share(),
             (DirName::Named(_), DirName::Named(sub)) => {
                 DirName::Named(Self::resolve_path(base, sub))
             }
@@ -348,16 +345,21 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<File<'io, Unflushed>, FsError>, DriverHandlerError> {
         let OpenWrite { dir, path, create: _, truncate } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         if truncate {
             let tag = self.alloc_tag();
-            match self.run_effect(Effect::Truncate { file: full_path.clone(), len: 0, tag })? {
+            match self.run_effect(Effect::Truncate { file: full_path.share(), len: 0, tag })? {
                 Done::Truncated => {}
                 Done::Failed(e) => return Ok(Err(Self::map_io_err(full_path, e))),
-                other => panic!("unexpected Truncate completion: {other:?}"),
+                other => {
+                    return Ok(Err(FsError::Io {
+                        path: Some(full_path),
+                        message: fmt_into(format_args!("unexpected Truncate completion: {other:?}")),
+                    }));
+                }
             }
         }
         let id = self
@@ -374,16 +376,21 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<File<'io, ReadOnly>, FsError>, DriverHandlerError> {
         let OpenRead { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Stat { file: full_path.clone(), tag })? {
+        match self.run_effect(Effect::Stat { file: full_path.share(), tag })? {
             Done::Stat(Some(_)) => {}
             Done::Stat(None) => return Ok(Err(FsError::NotFound { path: full_path })),
             Done::Failed(e) => return Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected Stat completion: {other:?}"),
+            other => {
+                return Ok(Err(FsError::Io {
+                    path: Some(full_path),
+                    message: fmt_into(format_args!("unexpected Stat completion: {other:?}")),
+                }));
+            }
         }
         let id = self
             .files
@@ -394,7 +401,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     #[inline(never)]
     fn exec_close(&mut self, req: Close<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Close { file } = req;
+        let file = req.into_file();
         Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
     }
 
@@ -403,7 +410,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &'s mut self,
         req: Read<'io>,
     ) -> Result<Result<&'s [u8], FsError>, DriverHandlerError> {
-        let Read { file, at, len } = req;
+        let (file, at, len) = req.into_parts();
         if len.0 > LENT_READ_MAX.0 {
             return Ok(Err(FsError::LimitExceeded {
                 requested: u64::from(len.0),
@@ -411,14 +418,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             }));
         }
         let path = match self.files.get(file) {
-            Ok(entry) => entry.path.clone(),
+            Ok(entry) => entry.path.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Read {
-            file: path.clone(),
+            file: path.share(),
             at: at.0,
-            len: len.0 as usize,
+            len: usize::try_from(len.0).unwrap_or(usize::MAX),
             tag,
         })? {
             Done::Read(bytes) => {
@@ -427,7 +434,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 Ok(Ok(self.scratch.as_slice()))
             }
             Done::Failed(e) => Ok(Err(Self::map_io_err(path, e))),
-            other => panic!("unexpected Read completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(path),
+                message: fmt_into(format_args!("unexpected Read completion: {other:?}")),
+            })),
         }
     }
 
@@ -438,24 +448,40 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<FilledBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
         let ReadInto { file, at, mut buf } = req;
         let path = match self.files.get(file) {
-            Ok(entry) => entry.path.clone(),
+            Ok(entry) => entry.path.share(),
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
         let pre_sized = !buf.is_empty();
         let want = if pre_sized { buf.len() } else { buf.capacity() };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Read { file: path.clone(), at: at.0, len: want, tag })? {
+        let done = match self.run_effect(Effect::Read { file: path.share(), at: at.0, len: want, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
+                let src = bytes.get(..n).unwrap_or(&[]);
                 if pre_sized {
-                    buf.as_mut_slice()[..n].copy_from_slice(&bytes[..n]);
+                    if let Some(dst) = buf.as_mut_slice().get_mut(..n) {
+                        dst.copy_from_slice(src);
+                    }
                 } else {
-                    buf.bytes.extend_from_slice(&bytes[..n]);
+                    buf.bytes.extend_from_slice(src);
                 }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(n as u32) }))
+                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).unwrap_or(u32::MAX)) }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
-            other => panic!("unexpected ReadInto completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("unexpected ReadInto completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -466,12 +492,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<DmaBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
         let WriteFrom { file, at, buf } = req;
         let path = match self.files.get(file) {
-            Ok(entry) if entry.writable => entry.path.clone(),
+            Ok(entry) if entry.writable => entry.path.share(),
             Ok(entry) => {
                 return Ok(Err(BufError {
                     buf,
                     error: FsError::Io {
-                        path: Some(entry.path.clone()),
+                        path: Some(entry.path.share()),
                         message: "file handle is read-only".into(),
                     },
                 }));
@@ -479,18 +505,31 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
         let tag = self.alloc_tag();
-        let mut payload = std::vec::Vec::with_capacity(buf.len());
+        let mut payload = DriverVec::default();
         payload.extend_from_slice(buf.as_slice());
         // Use Append for offset-0 writes so `Sim::crash` exercises unsynced tearing.
         let effect = if at.0 == 0 {
-            Effect::Append { file: path.clone(), bytes: payload, tag }
+            Effect::Append { file: path.share(), bytes: payload, tag }
         } else {
-            Effect::WriteAt { file: path.clone(), at: at.0, bytes: payload, tag }
+            Effect::WriteAt { file: path.share(), at: at.0, bytes: payload, tag }
         };
-        match self.run_effect(effect)? {
+        let done = match self.run_effect(effect) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Appended | Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
-            other => panic!("unexpected WriteFrom completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("unexpected WriteFrom completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -504,11 +543,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     > {
         let Flush { file } = req;
         let path = match self.files.get(file.id()) {
-            Ok(entry) => entry.path.clone(),
+            Ok(entry) => entry.path.share(),
             Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Sync { file: path.clone(), tag })? {
+        let done = match self.run_effect(Effect::Sync { file: path.share(), tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match done {
             Done::Synced => {
                 let id = file.into_id();
                 let flushed = File::<Flushed>::from_id(id);
@@ -516,7 +562,13 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 Ok(Ok((flushed, proof)))
             }
             Done::Failed(e) => Ok(Err((file, Self::map_io_err(path, e)))),
-            other => panic!("unexpected Sync completion: {other:?}"),
+            other => Ok(Err((
+                file,
+                FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("unexpected Sync completion: {other:?}")),
+                },
+            ))),
         }
     }
 
@@ -527,13 +579,20 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<FilledBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
         let ReadAll { dir, path, max, mut buf } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
         let full_path = Self::resolve_path(&base, &path);
         // Explicitly check existence so absent is NEVER misread as empty!
         let stat_tag = self.alloc_tag();
-        match self.run_effect(Effect::Stat { file: full_path.clone(), tag: stat_tag })? {
+        let stat_done = match self.run_effect(Effect::Stat { file: full_path.share(), tag: stat_tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match stat_done {
             Done::Stat(None) => {
                 return Ok(Err(BufError { buf, error: FsError::NotFound { path: full_path } }));
             }
@@ -547,27 +606,49 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Done::Failed(e) => {
                 return Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) }));
             }
-            other => panic!("unexpected Stat completion: {other:?}"),
+            other => {
+                return Ok(Err(BufError {
+                    buf,
+                    error: FsError::Io {
+                        path: Some(full_path),
+                        message: fmt_into(format_args!("unexpected Stat completion: {other:?}")),
+                    },
+                }));
+            }
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::ReadAll { file: full_path.clone(), tag })? {
+        let read_done = match self.run_effect(Effect::ReadAll { file: full_path.share(), tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match read_done {
             Done::Read(bytes) => {
-                if (bytes.len() as u64) > max.0 {
+                let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if byte_len > max.0 {
                     return Ok(Err(BufError {
                         buf,
                         error: FsError::LimitExceeded {
-                            requested: bytes.len() as u64,
+                            requested: byte_len,
                             max: max.0,
                         },
                     }));
                 }
                 buf.clear();
                 buf.bytes.extend_from_slice(&bytes);
-                let filled = ByteLen(bytes.len() as u32);
+                let filled = ByteLen(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
                 Ok(Ok(FilledBuf { buf, filled }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
-            other => panic!("unexpected ReadAll completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: Some(full_path),
+                    message: fmt_into(format_args!("unexpected ReadAll completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -578,15 +659,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
         let RenameFlushed { dir, flushed, to } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let to_full = Self::resolve_path(&base, &to);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Rename { from: flushed.path, to: to_full.clone(), tag })? {
+        match self.run_effect(Effect::Rename { from: flushed.path, to: to_full.share(), tag })? {
             Done::Renamed => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(to_full, e))),
-            other => panic!("unexpected Rename completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(to_full),
+                message: fmt_into(format_args!("unexpected Rename completion: {other:?}")),
+            })),
         }
     }
 
@@ -597,7 +681,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
         let RenameUnsynced { dir, from, to } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let from_full = Self::resolve_path(&base, &from);
@@ -605,12 +689,15 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         match self.run_effect(Effect::RenameUnsynced {
             from: from_full,
-            to: to_full.clone(),
+            to: to_full.share(),
             tag,
         })? {
             Done::Renamed => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(to_full, e))),
-            other => panic!("unexpected RenameUnsynced completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(to_full),
+                message: fmt_into(format_args!("unexpected RenameUnsynced completion: {other:?}")),
+            })),
         }
     }
 
@@ -619,16 +706,19 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: SyncDir<'io>,
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let SyncDir { dir } = req;
+        let dir = req.into_dir();
         let dir_name = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::SyncDir { dir: dir_name.clone(), tag })? {
+        match self.run_effect(Effect::SyncDir { dir: dir_name.share(), tag })? {
             Done::Synced => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_dir_err(dir_name, e))),
-            other => panic!("unexpected SyncDir completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: dir_name.name().map(Share::share),
+                message: fmt_into(format_args!("unexpected SyncDir completion: {other:?}")),
+            })),
         }
     }
 
@@ -639,15 +729,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<Option<Meta>, FsError>, DriverHandlerError> {
         let Stat { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Stat { file: full_path.clone(), tag })? {
+        match self.run_effect(Effect::Stat { file: full_path.share(), tag })? {
             Done::Stat(meta) => Ok(Ok(meta)),
             Done::Failed(e) => Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected Stat completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(full_path),
+                message: fmt_into(format_args!("unexpected Stat completion: {other:?}")),
+            })),
         }
     }
 
@@ -655,15 +748,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     fn exec_list(&mut self, req: List<'io>) -> Result<Result<Listing, FsError>, DriverHandlerError> {
         let List { scope, dir } = req;
         let base = match self.dirs.get(scope.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let target = Self::resolve_dir(&base, &dir);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Entries { dir: target.clone(), tag })? {
+        match self.run_effect(Effect::Entries { dir: target.share(), tag })? {
             Done::Entries(listing) => Ok(Ok(*listing)),
             Done::Failed(e) => Ok(Err(Self::map_dir_err(target, e))),
-            other => panic!("unexpected Entries completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: target.name().map(Share::share),
+                message: fmt_into(format_args!("unexpected Entries completion: {other:?}")),
+            })),
         }
     }
 
@@ -671,15 +767,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     fn exec_remove(&mut self, req: Remove<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
         let Remove { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Remove { file: full_path.clone(), tag })? {
+        match self.run_effect(Effect::Remove { file: full_path.share(), tag })? {
             Done::Removed => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected Remove completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(full_path),
+                message: fmt_into(format_args!("unexpected Remove completion: {other:?}")),
+            })),
         }
     }
 
@@ -690,15 +789,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
         let MakeDir { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::MakeDir { dir: full_path.clone(), tag })? {
+        match self.run_effect(Effect::MakeDir { dir: full_path.share(), tag })? {
             Done::MadeDir => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected MakeDir completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(full_path),
+                message: fmt_into(format_args!("unexpected MakeDir completion: {other:?}")),
+            })),
         }
     }
 
@@ -709,15 +811,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
         let RemoveDir { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::RemoveDir { dir: full_path.clone(), tag })? {
+        match self.run_effect(Effect::RemoveDir { dir: full_path.share(), tag })? {
             Done::RemovedDir => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected RemoveDir completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(full_path),
+                message: fmt_into(format_args!("unexpected RemoveDir completion: {other:?}")),
+            })),
         }
     }
 
@@ -726,22 +831,25 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Truncate<'io>,
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Truncate { file, len } = req;
+        let (file, len) = req.into_parts();
         let path = match self.files.get(file) {
-            Ok(entry) if entry.writable => entry.path.clone(),
+            Ok(entry) if entry.writable => entry.path.share(),
             Ok(entry) => {
                 return Ok(Err(FsError::Io {
-                    path: Some(entry.path.clone()),
+                    path: Some(entry.path.share()),
                     message: "file handle is read-only".into(),
                 }));
             }
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Truncate { file: path.clone(), len: len.0, tag })? {
+        match self.run_effect(Effect::Truncate { file: path.share(), len: len.0, tag })? {
             Done::Truncated => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(path, e))),
-            other => panic!("unexpected Truncate completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(path),
+                message: fmt_into(format_args!("unexpected Truncate completion: {other:?}")),
+            })),
         }
     }
 
@@ -752,12 +860,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<LockOutcome<'io>, FsError>, DriverHandlerError> {
         let Lock { dir, path, mode } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = Self::resolve_path(&base, &path);
         let lock_tag = self.alloc_tag();
-        match self.run_effect(Effect::Lock { file: full_path.clone(), mode, tag: lock_tag })? {
+        match self.run_effect(Effect::Lock { file: full_path.share(), mode, tag: lock_tag })? {
             Done::Locked => match self
                 .locks
                 .insert(self.task, OpenLockEntry { path: full_path, tag: lock_tag })
@@ -772,13 +880,16 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             },
             Done::Contended => Ok(Ok(LockOutcome::Contended)),
             Done::Failed(e) => Ok(Err(Self::map_io_err(full_path, e))),
-            other => panic!("unexpected Lock completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(full_path),
+                message: fmt_into(format_args!("unexpected Lock completion: {other:?}")),
+            })),
         }
     }
 
     #[inline(never)]
     fn exec_unlock(&mut self, req: Unlock<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Unlock { lock } = req;
+        let lock = req.into_lock();
         let entry = match self.locks.remove(lock, self.task) {
             Ok(e) => e,
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
@@ -787,7 +898,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         match self.run_effect(Effect::Unlock { lock: entry.tag, tag })? {
             Done::Unlocked => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(entry.path, e))),
-            other => panic!("unexpected Unlock completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(entry.path),
+                message: fmt_into(format_args!("unexpected Unlock completion: {other:?}")),
+            })),
         }
     }
 
@@ -798,16 +912,19 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<ByteOffset, FsError>, DriverHandlerError> {
         let CopyData { dir, from, to } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let from_full = Self::resolve_path(&base, &from);
         let to_full = Self::resolve_path(&base, &to);
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::CopyData { from: from_full, to: to_full.clone(), tag })? {
+        match self.run_effect(Effect::CopyData { from: from_full, to: to_full.share(), tag })? {
             Done::Copied { bytes } => Ok(Ok(ByteOffset(bytes))),
             Done::Failed(e) => Ok(Err(Self::map_io_err(to_full, e))),
-            other => panic!("unexpected CopyData completion: {other:?}"),
+            other => Ok(Err(FsError::Io {
+                path: Some(to_full),
+                message: fmt_into(format_args!("unexpected CopyData completion: {other:?}")),
+            })),
         }
     }
 
@@ -818,17 +935,30 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ) -> Result<Result<DmaBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
         let WriteDurable { dir, path, buf } = req;
         let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.clone(),
+            Ok(d) => d.share(),
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
         let full_path = Self::resolve_path(&base, &path);
         let tag = self.alloc_tag();
-        let mut payload = std::vec::Vec::with_capacity(buf.len());
+        let mut payload = DriverVec::default();
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Write { file: full_path.clone(), bytes: payload, tag })? {
+        let done = match self.run_effect(Effect::Write { file: full_path.share(), bytes: payload, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
-            other => panic!("unexpected Write completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: Some(full_path),
+                    message: fmt_into(format_args!("unexpected Write completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -840,7 +970,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let Listen { addr, _brand: _ } = req;
         let listen_tag = self.alloc_tag();
         self.submit_one(Effect::Listen {
-            at: addr.clone(),
+            at: share_address(&addr),
             options: crate::sockopt::Tcp::DEFAULT,
             tag: listen_tag,
         });
@@ -858,7 +988,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         }
         let id = match self
             .listeners
-            .insert(self.task, OpenListenerEntry { tag: listen_tag, addr: addr.clone() })
+            .insert(self.task, OpenListenerEntry { tag: listen_tag, addr: share_address(&addr) })
         {
             Ok(id) => id,
             Err(e) => {
@@ -874,9 +1004,9 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Accept<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DriverHandlerError> {
-        let Accept { listener } = req;
+        let listener = req.into_listener();
         let (listen_tag, addr) = match self.listeners.get(listener) {
-            Ok(entry) => (entry.tag, entry.addr.clone()),
+            Ok(entry) => (entry.tag, share_address(&entry.addr)),
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
         };
         match self.wait_for_tag(listen_tag)? {
@@ -893,7 +1023,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             }
             Done::Unlistened => Ok(Err(NetError::Closed)),
             Done::Failed(e) => Ok(Err(NetError::from_io(Some(addr), e))),
-            other => panic!("unexpected Accept completion: {other:?}"),
+            other => Ok(Err(NetError::Io {
+                addr: Some(addr),
+                message: fmt_into(format_args!("unexpected Accept completion: {other:?}")),
+            })),
         }
     }
 
@@ -905,7 +1038,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let Connect { addr, _brand: _ } = req;
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Connect {
-            at: addr.clone(),
+            at: share_address(&addr),
             options: crate::sockopt::Tcp::DEFAULT,
             tag,
         })? {
@@ -921,7 +1054,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 Ok(Ok(ConnHandle::from_id(id)))
             }
             Done::Failed(e) => Ok(Err(NetError::from_io(Some(addr), e))),
-            other => panic!("unexpected Connect completion: {other:?}"),
+            other => Ok(Err(NetError::Io {
+                addr: Some(addr),
+                message: fmt_into(format_args!("unexpected Connect completion: {other:?}")),
+            })),
         }
     }
 
@@ -939,7 +1075,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let mut payload = core::mem::take(&mut self.net_buf);
         payload.clear();
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag })? {
+        let done = match self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Sent(returned) => {
                 self.net_buf = returned;
                 Ok(Ok(buf))
@@ -949,7 +1092,13 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 Ok(Err(BufError { buf, error: NetError::from_io(None, error) }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: NetError::from_io(None, e) })),
-            other => panic!("unexpected Send completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: NetError::Io {
+                    addr: None,
+                    message: fmt_into(format_args!("unexpected Send completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -969,23 +1118,39 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         let mut into = core::mem::take(&mut self.net_buf);
         into.clear();
-        match self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag })? {
+        let done = match self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
+                let src = bytes.get(..n).unwrap_or(&[]);
                 if pre_sized {
-                    buf.as_mut_slice()[..n].copy_from_slice(&bytes[..n]);
+                    if let Some(dst) = buf.as_mut_slice().get_mut(..n) {
+                        dst.copy_from_slice(src);
+                    }
                 } else {
-                    buf.bytes.extend_from_slice(&bytes[..n]);
+                    buf.bytes.extend_from_slice(src);
                 }
                 self.net_buf = bytes;
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(n as u32) }))
+                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).unwrap_or(u32::MAX)) }))
             }
             Done::Broken { buffer, error } => {
                 self.net_buf = buffer;
                 Ok(Err(BufError { buf, error: NetError::from_io(None, error) }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: NetError::from_io(None, e) })),
-            other => panic!("unexpected Recv completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: NetError::Io {
+                    addr: None,
+                    message: fmt_into(format_args!("unexpected Recv completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -994,7 +1159,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: CloseConn<'io>,
     ) -> Result<Result<(), NetError>, DriverHandlerError> {
-        let CloseConn { conn } = req;
+        let conn = req.into_conn();
         let raw_conn = match self.conns.remove(conn, self.task) {
             Ok(c) => c,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -1003,7 +1168,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         match self.run_effect(Effect::Hangup { conn: raw_conn, tag })? {
             Done::HungUp => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(NetError::from_io(None, e))),
-            other => panic!("unexpected Hangup completion: {other:?}"),
+            other => Ok(Err(NetError::Io {
+                addr: None,
+                message: fmt_into(format_args!("unexpected Hangup completion: {other:?}")),
+            })),
         }
     }
 
@@ -1012,7 +1180,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Unlisten<'io>,
     ) -> Result<Result<(), NetError>, DriverHandlerError> {
-        let Unlisten { listener } = req;
+        let listener = req.into_listener();
         let entry = match self.listeners.remove(listener, self.task) {
             Ok(e) => e,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -1022,11 +1190,11 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     #[inline(never)]
     fn exec_sleep(&mut self, req: Sleep) -> Result<(), DriverHandlerError> {
-        let Sleep { after } = req;
+        let after = req.into_after();
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Timer { after, tag })? {
             Done::Fired => Ok(()),
-            other => panic!("unexpected Timer completion: {other:?}"),
+            _ => Err(DriverHandlerError::Stalled { tag }),
         }
     }
 
@@ -1042,27 +1210,43 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             return Ok(Err(BufError {
                 buf,
                 error: FsError::LimitExceeded {
-                    requested: want as u64,
-                    max: RANDOM_MOST as u64,
+                    requested: u64::try_from(want).unwrap_or(u64::MAX),
+                    max: u64::try_from(RANDOM_MOST).unwrap_or(u64::MAX),
                 },
             }));
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Random { len: want, tag })? {
+        let done = match self.run_effect(Effect::Random { len: want, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Random(bytes) => {
                 let n = bytes.len().min(want);
+                let src = bytes.get(..n).unwrap_or(&[]);
                 if pre_sized {
-                    buf.as_mut_slice()[..n].copy_from_slice(&bytes[..n]);
+                    if let Some(dst) = buf.as_mut_slice().get_mut(..n) {
+                        dst.copy_from_slice(src);
+                    }
                 } else {
-                    buf.bytes.extend_from_slice(&bytes[..n]);
+                    buf.bytes.extend_from_slice(src);
                 }
                 Ok(Ok(buf))
             }
             Done::Failed(e) => Ok(Err(BufError {
                 buf,
-                error: FsError::Io { path: None, message: e.to_string() },
+                error: FsError::Io { path: None, message: e.0 },
             })),
-            other => panic!("unexpected Random completion: {other:?}"),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: None,
+                    message: fmt_into(format_args!("unexpected Random completion: {other:?}")),
+                },
+            })),
         }
     }
 
@@ -1078,9 +1262,23 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_write_from(first)? {
+        let write_ans = match self.exec_write_from(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let Flush { file } = second;
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match write_ans {
             Ok(buf) => {
-                let flushed = self.exec_flush(second)?;
+                let flushed = match self.exec_flush(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        buf.release();
+                        return Err(e);
+                    }
+                };
                 Ok(ChainOutcome::Both(Ok(buf), flushed))
             }
             Err(buf_err) => {
@@ -1105,13 +1303,26 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_flush(first)? {
-            Ok(flushed) => {
-                let synced = self.exec_sync_dir(second)?;
-                Ok(ChainOutcome::Both(Ok(flushed), synced))
+        let flush_ans = match self.exec_flush(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match flush_ans {
+            Ok((flushed, proof)) => {
+                let synced = match self.exec_sync_dir(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        let _ = self.files.remove(flushed.into_id(), self.task);
+                        return Err(e);
+                    }
+                };
+                Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }
@@ -1123,13 +1334,20 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
     ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DriverHandlerError> {
         let (first, second) = req.split();
-        match self.exec_rename_flushed(first)? {
+        let rename_ans = match self.exec_rename_flushed(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match rename_ans {
             Ok(()) => {
                 let synced = self.exec_sync_dir(second)?;
                 Ok(ChainOutcome::Both(Ok(()), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }
@@ -1139,27 +1357,28 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     fn exec_batch_stat<const CAP: usize>(
         &mut self,
         batch: Batch<Stat<'io>, CAP>,
-    ) -> Result<FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>, DriverHandlerError> {
-        let mut ready: FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> = FixedVec::new();
+    ) -> Result<
+        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
+        DriverHandlerError,
+    > {
+        let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
+            blaze_machine::FixedVec::new();
         let mut pending: FixedVec<(Tag, u16, FileName), CAP> = FixedVec::new();
         self.submit_buf.clear();
 
         for (idx, Stat { dir, path }) in batch.into_items().into_iter().enumerate() {
-            let index = u16::try_from(idx).expect("batch slot index fits in u16");
+            let index = u16::try_from(idx).unwrap_or(u16::MAX);
             let base = match self.dirs.get(dir.id()) {
-                Ok(d) => d.clone(),
+                Ok(d) => d.share(),
                 Err(e) => {
-                    ready
-                        .push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) })
-                        .ok()
-                        .expect("batch ready fits CAP");
+                    let _ = ready.push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) });
                     continue;
                 }
             };
             let full_path = Self::resolve_path(&base, &path);
             let tag = self.alloc_tag();
-            self.submit_buf.push(Effect::Stat { file: full_path.clone(), tag });
-            pending.push((tag, index, full_path)).ok().expect("batch pending fits CAP");
+            self.submit_buf.push(Effect::Stat { file: full_path.share(), tag });
+            let _ = pending.push((tag, index, full_path));
         }
 
         if pending.is_empty() {
@@ -1178,12 +1397,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                     let answer = match comp.done {
                         Done::Stat(meta) => Ok(meta),
                         Done::Failed(e) => Err(Self::map_io_err(full_path, e)),
-                        other => panic!("unexpected Stat completion in batch: {other:?}"),
+                        other => Err(FsError::Io {
+                            path: Some(full_path),
+                            message: fmt_into(format_args!(
+                                "unexpected Stat completion in batch: {other:?}"
+                            )),
+                        }),
                     };
-                    ready
-                        .push(BatchReady { index, answer })
-                        .ok()
-                        .expect("batch ready fits CAP");
+                    let _ = ready.push(BatchReady { index, answer });
                 } else {
                     self.inbox.push(comp);
                 }
@@ -1192,12 +1413,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 return Ok(ready);
             }
             if n == 0 {
-                let tag = pending.as_slice()[0].0;
+                let tag = pending.as_slice().first().map_or(Tag(0), |(t, _, _)| *t);
                 return Err(DriverHandlerError::Stalled { tag });
             }
         }
 
-        let tag = pending.as_slice()[0].0;
+        let tag = pending.as_slice().first().map_or(Tag(0), |(t, _, _)| *t);
         Err(DriverHandlerError::Stalled { tag })
     }
 
@@ -1384,7 +1605,7 @@ impl<'io, 'd, D: Driver, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
         &mut self,
         request: Batch<Stat<'io>, CAP>,
         deliver: impl FnOnce(
-            Perform<FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
+            Perform<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
         ) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.exec_batch_stat(request)?;

@@ -36,7 +36,7 @@ use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, Box, OsStr, String, Vec, format_in, format_into, vec_in};
 
-use crate::settings::{FileWhy, Place, Unread, opt_text, read_json, read_whole};
+use crate::settings::{FileWhy, Place, Unread, read_json, read_whole};
 use crate::{
     Bounded,
     bucket::{Bucket, Failure, drive::drive},
@@ -187,7 +187,7 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
     let unix_s = || now_s + start.elapsed().as_secs();
     let clock = Clock { since_start: &since_start, unix_s: &unix_s };
     let (alloc, shared) = (heap.alloc(), heap.shared());
-    let connect: Connect<'_, '_, 'a> = &mut |settings| {
+    let connect: Connect<'_, '_, 'a> = &mut |settings: &Settings<'a>| {
         let bucket = HttpBucket::new(settings, env, clock, shared, alloc)?;
         Ok(Box::new_in(bucket, alloc) as Box<dyn Bucket<'a> + '_, Alloc<'a>>)
     };
@@ -381,13 +381,14 @@ struct PushInput<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for PushInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<PushInput<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["toolchain", "namespace", "tier", "bundle"])?;
         let alloc = *c.alloc();
-        Ok(PushInput {
-            toolchain: c.req("toolchain")?,
-            namespace: opt_text(c, "namespace")?.unwrap_or_else(|| String::from_str_in("public", alloc)),
-            tier: opt_text(c, "tier")?.unwrap_or_else(|| String::from_str_in("top", alloc)),
-            bundle: c.opt("bundle")?,
+        c.fields(|f| {
+            Ok(PushInput {
+                toolchain: f.take("toolchain")?,
+                namespace: f.take_opt("namespace")?.unwrap_or_else(|| String::from_str_in("public", alloc)),
+                tier: f.take_opt("tier")?.unwrap_or_else(|| String::from_str_in("top", alloc)),
+                bundle: f.take_opt("bundle")?,
+            })
         })
     }
 }
@@ -399,8 +400,7 @@ struct BundleInput<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for BundleInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<BundleInput<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["target", "cfg"])?;
-        Ok(BundleInput { target: c.req("target")?, cfg: c.req("cfg")? })
+        c.fields(|f| Ok(BundleInput { target: f.take("target")?, cfg: f.take("cfg")? }))
     }
 }
 
@@ -569,8 +569,15 @@ struct SignInput<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for SignInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<SignInput<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["namespace", "serial", "issued", "keys", "out"])?;
-        Ok(SignInput { namespace: c.req("namespace")?, serial: c.req("serial")?, issued: c.req("issued")?, keys: c.req("keys")?, out: c.req("out")? })
+        c.fields(|f| {
+            Ok(SignInput {
+                namespace: f.take("namespace")?,
+                serial: f.take("serial")?,
+                issued: f.take("issued")?,
+                keys: f.take("keys")?,
+                out: f.take("out")?,
+            })
+        })
     }
 }
 
@@ -585,8 +592,15 @@ struct KeyInput<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for KeyInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<KeyInput<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["key", "roles", "from", "until", "revoked"])?;
-        Ok(KeyInput { key: c.req("key")?, roles: c.req("roles")?, from: c.req("from")?, until: c.req("until")?, revoked: c.opt("revoked")?.unwrap_or(false) })
+        c.fields(|f| {
+            Ok(KeyInput {
+                key: f.take("key")?,
+                roles: f.take("roles")?,
+                from: f.take("from")?,
+                until: f.take("until")?,
+                revoked: f.take_opt("revoked")?.unwrap_or(false),
+            })
+        })
     }
 }
 

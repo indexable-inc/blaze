@@ -931,6 +931,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.index_beside(owner, keys)
     }
 
+    /// [`Plain::index_beside_presorted`].
+    pub fn index_beside_presorted(&mut self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, StoreError> {
+        self.core.index_beside_presorted(owner_beside, bytes, crc)
+    }
+
+    /// [`Plain::index_beside_presorted_batch_par`].
+    pub fn index_beside_presorted_batch_par<P: Par>(&mut self, items: &[(Key, &[u8], u32)], par: &P) -> Result<(), StoreError> {
+        self.core.index_beside_presorted_batch_par(items, par)
+    }
+
     /// [`Plain::release_lease`].
     pub fn release_lease(&mut self) {
         self.core.release_lease()

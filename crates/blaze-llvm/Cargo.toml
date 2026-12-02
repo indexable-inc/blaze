@@ -1,0 +1,39 @@
+[package]
+name = "blaze-llvm"
+description = "blaze's one-way LLVM optimizing tier: Verified LIR -> textual LLVM IR (.ll) -> confined blaze-opt child helper (pinned LLVM 23.1.4) -> Mach-O/ELF native object -> Emitted (bzcode10)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Every buffer, string and table in the caller's allocator.
+blaze-own.workspace = true
+# Content digests for body fact ids.
+blaze-blake3.workspace = true
+# Verified columnar SSA LIR input.
+blaze-lir.workspace = true
+# Tier seam (`Tier`, `TierName`, `TierError`, `Emitted`, `Machine`, `Names`, `record::seal`).
+blaze-tier.workspace = true
+# Code record leaf types (`Target`, `Space`, `Symbol`, `Word`, `PositionRow`, `TrapSource`, `unwind`, `trap`, `tls`).
+blaze-code.workspace = true
+# Relocatable Mach-O / ELF object reader (`blaze_native::object::read`).
+blaze-native.workspace = true
+# Run keys and read-list rows (`InstanceKey`, `CodeId`, `Read`, `Inlined`).
+blaze-run.workspace = true
+# Thin driver alone (`driver.rs`): bstd's served child, channel and deadlines.
+blaze-std.workspace = true
+
+[dev-dependencies]
+# `blaze_own::testing::heap()`: a test's root allocator (D102).
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

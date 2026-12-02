@@ -46,7 +46,8 @@ use core::{
     marker::PhantomData,
     mem::{self, DropGuard, ManuallyDrop, MaybeUninit},
     ops::{Bound, Index, RangeBounds},
-    ptr::{self, NonNull},
+    ptr::NonNull,
+    slice,
 };
 
 #[cfg(test)]
@@ -55,6 +56,7 @@ use crate::{
     error::{AllocFailure, fail},
     fixed::FixedVec,
     make::CloneIn,
+    out_ref::{OutRef, OutSlice},
     vec::Refused,
 };
 
@@ -79,6 +81,35 @@ const MOST_NODES: usize = MOST_HEIGHT + 1;
 
 const WHAT: &str = "BTreeMap";
 
+/// A raw handle to a live node of either kind; which one is given by its height (`0` for a leaf),
+/// tracked by the owning tree or lifetime-scoped handle.
+#[repr(transparent)]
+struct Node<K, V>(NonNull<Leaf<K, V>>);
+
+impl<K, V> Clone for Node<K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for Node<K, V> {}
+
+impl<K, V> PartialEq for Node<K, V> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<K, V> Eq for Node<K, V> {}
+
+impl<K, V> fmt::Debug for Node<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Node").field(&self.0).finish()
+    }
+}
+
 /// A leaf, and the first part of every internal node.
 ///
 /// # Invariants
@@ -91,7 +122,7 @@ struct Leaf<K, V> {
     parent_idx: u16,
     keys: [MaybeUninit<K>; CAPACITY],
     vals: [MaybeUninit<V>; CAPACITY],
-    parent: Option<NonNull<Leaf<K, V>>>,
+    parent: Option<Node<K, V>>,
 }
 
 /// An internal node: a leaf's columns and `len + 1` edges, every edge's keys between the keys on
@@ -99,192 +130,810 @@ struct Leaf<K, V> {
 #[repr(C)]
 struct Internal<K, V> {
     leaf: Leaf<K, V>,
-    edges: [MaybeUninit<NonNull<Leaf<K, V>>>; CAPACITY + 1],
+    edges: [MaybeUninit<Node<K, V>>; CAPACITY + 1],
 }
 
-/// A node of either kind; which one is said by its height (0 for a leaf), kept by whoever
-/// holds the pointer.
-type Node<K, V> = NonNull<Leaf<K, V>>;
+impl<K, V> Leaf<K, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= CAPACITY);
+        self.len = u16::try_from(len).unwrap_or(u16::MAX);
+    }
+
+    #[inline]
+    fn parent(&self) -> Option<(Node<K, V>, usize)> {
+        self.parent.map(|up| (up, usize::from(self.parent_idx)))
+    }
+
+    #[inline]
+    fn orphan(&mut self) {
+        self.parent = None;
+    }
+
+    #[inline]
+    fn set_parent(&mut self, up: Node<K, V>, idx: usize) {
+        debug_assert!(idx <= CAPACITY);
+        self.parent = Some(up);
+        self.parent_idx = u16::try_from(idx).unwrap_or(u16::MAX);
+    }
+
+    #[inline]
+    fn keys_init(&self) -> &[K] {
+        let n = self.len();
+        // SAFETY: `Leaf` maintains the invariant that `keys[..n]` are initialized.
+        unsafe { slice::from_raw_parts(self.keys.as_ptr().cast::<K>(), n) }
+    }
+
+    #[inline]
+    fn keys_init_mut(&mut self) -> &mut [K] {
+        let n = self.len();
+        // SAFETY: `Leaf` maintains the invariant that `keys[..n]` are initialized and `&mut self`
+        // grants exclusive access.
+        unsafe { slice::from_raw_parts_mut(self.keys.as_mut_ptr().cast::<K>(), n) }
+    }
+
+    #[inline]
+    fn vals_init(&self) -> &[V] {
+        let n = self.len();
+        // SAFETY: `Leaf` maintains the invariant that `vals[..n]` are initialized.
+        unsafe { slice::from_raw_parts(self.vals.as_ptr().cast::<V>(), n) }
+    }
+
+    #[inline]
+    fn vals_init_mut(&mut self) -> &mut [V] {
+        let n = self.len();
+        // SAFETY: `Leaf` maintains the invariant that `vals[..n]` are initialized and `&mut self`
+        // grants exclusive access.
+        unsafe { slice::from_raw_parts_mut(self.vals.as_mut_ptr().cast::<V>(), n) }
+    }
+
+    #[inline]
+    fn key_ref(&self, idx: usize) -> &K {
+        debug_assert!(idx < self.len());
+        // SAFETY: `idx < self.len()` is guaranteed by the caller.
+        unsafe { self.keys_init().get_unchecked(idx) }
+    }
+
+    #[inline]
+    fn key_mut(&mut self, idx: usize) -> &mut K {
+        debug_assert!(idx < self.len());
+        // SAFETY: `idx < self.len()` is guaranteed by the caller.
+        unsafe { self.keys_init_mut().get_unchecked_mut(idx) }
+    }
+
+    #[inline]
+    fn val_ref(&self, idx: usize) -> &V {
+        debug_assert!(idx < self.len());
+        // SAFETY: `idx < self.len()` is guaranteed by the caller.
+        unsafe { self.vals_init().get_unchecked(idx) }
+    }
+
+    #[inline]
+    fn val_mut(&mut self, idx: usize) -> &mut V {
+        debug_assert!(idx < self.len());
+        // SAFETY: `idx < self.len()` is guaranteed by the caller.
+        unsafe { self.vals_init_mut().get_unchecked_mut(idx) }
+    }
+
+    #[inline]
+    fn key_val(&self, idx: usize) -> (&K, &V) {
+        (self.key_ref(idx), self.val_ref(idx))
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, idx: usize) -> (&K, &mut V) {
+        let n = self.len();
+        debug_assert!(idx < n);
+        // SAFETY: `idx < n` is within initialized `keys[..n]`; `self.keys` and `self.vals` are
+        // disjoint struct fields.
+        let key = unsafe { self.keys.get_unchecked(idx).assume_init_ref() };
+        // SAFETY: `idx < n` is within initialized `vals[..n]` and exclusively borrowed via `self`.
+        let val = unsafe { self.vals.get_unchecked_mut(idx).assume_init_mut() };
+        (key, val)
+    }
+
+    /// Where `key` is in this node: `Ok(i)` at entry `i`, `Err(i)` below edge `i`.
+    fn search<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q>,
+    {
+        for (i, here) in self.keys_init().iter().enumerate() {
+            match key.cmp(here.borrow()) {
+                Ordering::Greater => {}
+                Ordering::Equal => return Ok(i),
+                Ordering::Less => return Err(i),
+            }
+        }
+        Err(self.len())
+    }
+
+    /// How many keys of this node are below `key`, or (`or_equal`) not above it.
+    fn count_below<Q: Ord + ?Sized>(&self, key: &Q, or_equal: bool) -> usize
+    where
+        K: Borrow<Q>,
+    {
+        for (i, here) in self.keys_init().iter().enumerate() {
+            match here.borrow().cmp(key) {
+                Ordering::Less => {}
+                Ordering::Equal if or_equal => {}
+                Ordering::Equal | Ordering::Greater => return i,
+            }
+        }
+        self.len()
+    }
+
+    /// Appends `(key, val)` at the end of a non-full node.
+    #[inline]
+    fn push_kv(&mut self, key: K, val: V) {
+        let n = self.len();
+        debug_assert!(n < CAPACITY);
+        if let (Some(k), Some(v)) = (self.keys.get_mut(n), self.vals.get_mut(n)) {
+            OutRef::from_uninit(k).write(key);
+            OutRef::from_uninit(v).write(val);
+            self.set_len(n + 1);
+        }
+    }
+
+    /// Inserts `(key, val)` at `idx` of a non-full node, shifting `idx..len` right by one.
+    #[inline]
+    fn insert_kv(&mut self, idx: usize, key: K, val: V) {
+        let n = self.len();
+        debug_assert!(n < CAPACITY && idx <= n);
+        if let (Some(ks), Some(vs)) = (self.keys.get_mut(idx..=n), self.vals.get_mut(idx..=n)) {
+            ks.rotate_right(1);
+            vs.rotate_right(1);
+            if let (Some(k), Some(v)) = (ks.first_mut(), vs.first_mut()) {
+                OutRef::from_uninit(k).write(key);
+                OutRef::from_uninit(v).write(val);
+            }
+            self.set_len(n + 1);
+        }
+    }
+
+    /// Removes and returns the entry at `idx`, shifting `idx + 1..len` left by one.
+    #[inline]
+    fn remove_kv(&mut self, idx: usize) -> (K, V) {
+        let n = self.len();
+        debug_assert!(idx < n);
+        // SAFETY: `idx < n` lies in initialized `keys[..n]`; rotating it past `n - 1` and
+        // decrementing `len` transfers ownership out so it is never read or dropped again.
+        let key = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+        // SAFETY: `idx < n` lies in initialized `vals[..n]`; ownership transfers out cleanly.
+        let val = unsafe { self.vals.get_unchecked(idx).assume_init_read() };
+        if let Some(ks) = self.keys.get_mut(idx..n) {
+            ks.rotate_left(1);
+        }
+        if let Some(vs) = self.vals.get_mut(idx..n) {
+            vs.rotate_left(1);
+        }
+        self.set_len(n - 1);
+        (key, val)
+    }
+
+    /// Replaces the entry at `idx` with `(key, val)`, returning the previous pair.
+    #[inline]
+    fn replace_kv(&mut self, idx: usize, key: K, val: V) -> (K, V) {
+        let old_k = mem::replace(self.key_mut(idx), key);
+        let old_v = mem::replace(self.val_mut(idx), val);
+        (old_k, old_v)
+    }
+
+    /// Swaps entry `idx` of `self` with entry `other_idx` of `other`.
+    #[inline]
+    fn swap_entry_with(&mut self, idx: usize, other: &mut Leaf<K, V>, other_idx: usize) {
+        debug_assert!(idx < self.len() && other_idx < other.len());
+        if let (Some(ak), Some(bk)) = (self.keys.get_mut(idx), other.keys.get_mut(other_idx)) {
+            mem::swap(ak, bk);
+        }
+        if let (Some(av), Some(bv)) = (self.vals.get_mut(idx), other.vals.get_mut(other_idx)) {
+            mem::swap(av, bv);
+        }
+    }
+
+    /// Moves entries `from..self.len()` onto the end of `dst`.
+    #[inline]
+    fn move_suffix_to(&mut self, from: usize, dst: &mut Leaf<K, V>) {
+        let n = self.len();
+        debug_assert!(from <= n);
+        let count = n - from;
+        let dst_n = dst.len();
+        debug_assert!(dst_n + count <= CAPACITY);
+        if let (Some(sk), Some(dk)) = (self.keys.get_mut(from..n), dst.keys.get_mut(dst_n..dst_n + count)) {
+            sk.swap_with_slice(dk);
+        }
+        if let (Some(sv), Some(dv)) = (self.vals.get_mut(from..n), dst.vals.get_mut(dst_n..dst_n + count)) {
+            sv.swap_with_slice(dv);
+        }
+        self.set_len(from);
+        dst.set_len(dst_n + count);
+    }
+
+    /// Moves the first `count` entries of `self` onto the end of `dst` and empties `self`.
+    #[inline]
+    fn move_prefix_to(&mut self, count: usize, dst: &mut Leaf<K, V>) {
+        let n = self.len();
+        debug_assert!(count <= n);
+        let dst_n = dst.len();
+        debug_assert!(dst_n + count <= CAPACITY);
+        if let (Some(sk), Some(dk)) = (self.keys.get_mut(..count), dst.keys.get_mut(dst_n..dst_n + count)) {
+            sk.swap_with_slice(dk);
+        }
+        if let (Some(sv), Some(dv)) = (self.vals.get_mut(..count), dst.vals.get_mut(dst_n..dst_n + count)) {
+            sv.swap_with_slice(dv);
+        }
+        self.set_len(0);
+        dst.set_len(dst_n + count);
+    }
+
+    /// Moves entries after `m` into empty `dst` and returns entry `m` (the median).
+    #[inline]
+    fn split_kv_into(&mut self, dst: &mut Leaf<K, V>, m: usize) -> (K, V) {
+        debug_assert!(m < self.len() && dst.len() == 0);
+        self.move_suffix_to(m + 1, dst);
+        self.remove_kv(m)
+    }
+}
+
+impl<K, V> Internal<K, V> {
+    #[inline]
+    fn edge(&self, i: usize) -> Node<K, V> {
+        debug_assert!(i <= self.leaf.len());
+        // SAFETY: `Internal` maintains the invariant that `edges[..=leaf.len()]` are initialized.
+        unsafe { self.edges.get_unchecked(i).assume_init() }
+    }
+
+    #[inline]
+    fn write_edge_slot(&mut self, i: usize, child: Node<K, V>) {
+        debug_assert!(i <= CAPACITY);
+        if let Some(slot) = self.edges.get_mut(i) {
+            OutRef::from_uninit(slot).write(child);
+        }
+    }
+
+    #[inline]
+    fn shift_edges_right(&mut self, from: usize, count: usize) {
+        if count > 0 {
+            self.edges.copy_within(from..from + count, from + 1);
+        }
+    }
+
+    #[inline]
+    fn shift_edges_left(&mut self, from: usize, count: usize) {
+        if count > 0 {
+            self.edges.copy_within(from..from + count, from - 1);
+        }
+    }
+
+    #[inline]
+    fn copy_edges_to(&self, from: usize, dst: &mut Internal<K, V>, to: usize, count: usize) {
+        if count > 0 {
+            if let (Some(src), Some(dst_slice)) =
+                (self.edges.get(from..from + count), dst.edges.get_mut(to..to + count))
+            {
+                dst_slice.copy_from_slice(src);
+            }
+        }
+    }
+
+    /// Points children at edges `from..=to` back at `self_ptr`.
+    fn adopt(&self, self_ptr: Node<K, V>, from: usize, to: usize) {
+        for i in from..=to {
+            let mut child = self.edge(i);
+            // SAFETY: every child edge of `self` is a live node in a distinct allocation from
+            // `self` and from every other sibling edge, exclusively reachable via `&mut self`.
+            unsafe { child.0.as_mut() }.set_parent(self_ptr, i);
+        }
+    }
+
+    /// Writes `child` at edge `i` and points it back at `self_ptr`.
+    #[inline]
+    fn set_edge(&mut self, self_ptr: Node<K, V>, i: usize, child: Node<K, V>) {
+        self.write_edge_slot(i, child);
+        self.adopt(self_ptr, i, i);
+    }
+
+    /// Borrows `self.leaf` together with its two adjacent leaf children at edges `s` and `s + 1`.
+    #[inline]
+    fn child_leaves_mut(&mut self, s: usize) -> (&mut Leaf<K, V>, &mut Leaf<K, V>, &mut Leaf<K, V>) {
+        debug_assert!(s < self.leaf.len());
+        let mut left_ptr = self.edge(s);
+        let mut right_ptr = self.edge(s + 1);
+        debug_assert_ne!(left_ptr, right_ptr);
+        // SAFETY: `left_ptr` and `right_ptr` are distinct height-0 children owned by `self`,
+        // disjoint from `self` and from each other, with borrows bounded by `&mut self`.
+        let (left, right) = unsafe { (left_ptr.0.as_mut(), right_ptr.0.as_mut()) };
+        (&mut self.leaf, left, right)
+    }
+
+    /// Borrows `self.leaf` together with its two adjacent internal children at edges `s` and `s + 1`.
+    #[inline]
+    fn child_internals_mut(
+        &mut self,
+        s: usize,
+    ) -> (&mut Leaf<K, V>, &mut Internal<K, V>, &mut Internal<K, V>, Node<K, V>, Node<K, V>) {
+        debug_assert!(s < self.leaf.len());
+        let mut left_ptr = self.edge(s);
+        let mut right_ptr = self.edge(s + 1);
+        debug_assert_ne!(left_ptr, right_ptr);
+        // SAFETY: `left_ptr` and `right_ptr` are distinct internal children owned by `self`,
+        // disjoint from `self` and from each other, with borrows bounded by `&mut self`.
+        let (left, right) = unsafe {
+            (
+                left_ptr.0.cast::<Internal<K, V>>().as_mut(),
+                right_ptr.0.cast::<Internal<K, V>>().as_mut(),
+            )
+        };
+        (&mut self.leaf, left, right, left_ptr, right_ptr)
+    }
+
+    /// Inserts `(key, value)` at `idx` and `right` as edge `idx + 1`, updating moved children's
+    /// parent indices.
+    fn fit_entry(&mut self, self_ptr: Node<K, V>, idx: usize, key: K, value: V, right: Node<K, V>) {
+        let n = self.leaf.len();
+        self.leaf.insert_kv(idx, key, value);
+        self.shift_edges_right(idx + 1, n - idx);
+        self.write_edge_slot(idx + 1, right);
+        self.adopt(self_ptr, idx + 1, n + 1);
+    }
+
+    /// Splits entries after `m` (and their edges) into empty `dst`, returning median `m`.
+    fn split_into(&mut self, dst_ptr: Node<K, V>, dst: &mut Internal<K, V>, m: usize) -> (K, V) {
+        let n = self.leaf.len();
+        let moved = n - m - 1;
+        let median = self.leaf.split_kv_into(&mut dst.leaf, m);
+        self.copy_edges_to(m + 1, dst, 0, moved + 1);
+        dst.adopt(dst_ptr, 0, moved);
+        median
+    }
+
+    /// Moves one entry from child `s` to child `s + 1` through `self`'s entry `s`.
+    fn rotate_right(&mut self, s: usize, child_height: usize) {
+        if child_height == 0 {
+            let (up_leaf, left, right) = self.child_leaves_mut(s);
+            let (lk, lv) = left.remove_kv(left.len() - 1);
+            let (uk, uv) = up_leaf.replace_kv(s, lk, lv);
+            right.insert_kv(0, uk, uv);
+        } else {
+            let (up_leaf, left, right, _, right_ptr) = self.child_internals_mut(s);
+            let ln = left.leaf.len();
+            let rn = right.leaf.len();
+            let moved_edge = left.edge(ln);
+            let (lk, lv) = left.leaf.remove_kv(ln - 1);
+            let (uk, uv) = up_leaf.replace_kv(s, lk, lv);
+            right.leaf.insert_kv(0, uk, uv);
+            right.shift_edges_right(0, rn + 1);
+            right.write_edge_slot(0, moved_edge);
+            right.adopt(right_ptr, 0, rn + 1);
+        }
+    }
+
+    /// Moves one entry from child `s + 1` to child `s` through `self`'s entry `s`.
+    fn rotate_left(&mut self, s: usize, child_height: usize) {
+        if child_height == 0 {
+            let (up_leaf, left, right) = self.child_leaves_mut(s);
+            let (rk, rv) = right.remove_kv(0);
+            let (uk, uv) = up_leaf.replace_kv(s, rk, rv);
+            left.push_kv(uk, uv);
+        } else {
+            let (up_leaf, left, right, left_ptr, right_ptr) = self.child_internals_mut(s);
+            let ln = left.leaf.len();
+            let rn = right.leaf.len();
+            let moved_edge = right.edge(0);
+            let (rk, rv) = right.leaf.remove_kv(0);
+            let (uk, uv) = up_leaf.replace_kv(s, rk, rv);
+            left.leaf.push_kv(uk, uv);
+            left.set_edge(left_ptr, ln + 1, moved_edge);
+            right.shift_edges_left(1, rn);
+            right.adopt(right_ptr, 0, rn - 1);
+        }
+    }
+
+    /// Merges children `s` and `s + 1` with `self`'s entry `s` into child `s`, freeing child `s + 1`.
+    fn merge<A: Allocator>(&mut self, self_ptr: Node<K, V>, s: usize, child_height: usize, alloc: &A) {
+        let un = self.leaf.len();
+        let right_ptr = self.edge(s + 1);
+        if child_height == 0 {
+            let (up_leaf, left, right) = self.child_leaves_mut(s);
+            let (uk, uv) = up_leaf.remove_kv(s);
+            left.push_kv(uk, uv);
+            let rn = right.len();
+            right.move_prefix_to(rn, left);
+        } else {
+            let (up_leaf, left, right, left_ptr, _) = self.child_internals_mut(s);
+            let (uk, uv) = up_leaf.remove_kv(s);
+            let ln = left.leaf.len();
+            let rn = right.leaf.len();
+            left.leaf.push_kv(uk, uv);
+            let keep = rn;
+            // The planted bug (rule 53): the merge forgets the right child's last entry and its
+            // last edge, a whole subtree; the tree keeps its shape, and the entries lost are told
+            // to the map so its length stays the count of what it holds.
+            #[cfg(test)]
+            let keep = if rn > 0 && plant::on(Plant::BTreeMergeForgetsChild) {
+                let lost_child: NodeRef<'_, K, V> = NodeRef {
+                    ptr: right.edge(rn),
+                    height: child_height - 1,
+                    _borrow: PhantomData,
+                };
+                plant::lose(1 + lost_child.count_entries());
+                rn - 1
+            } else {
+                keep
+            };
+            right.leaf.move_prefix_to(keep, &mut left.leaf);
+            right.copy_edges_to(0, left, ln + 1, keep + 1);
+            left.adopt(left_ptr, ln + 1, ln + 1 + keep);
+        }
+        self.shift_edges_left(s + 2, un - s - 1);
+        if s + 1 <= un - 1 {
+            self.adopt(self_ptr, s + 1, un - 1);
+        }
+        // SAFETY: `right_ptr` was detached from `self`, all its kept entries/edges moved into
+        // `left_ptr`, and it was allocated from `alloc` with `child_height`'s layout.
+        unsafe { free_node(right_ptr, child_height, alloc) };
+    }
+}
 
 fn node_layout<K, V>(height: usize) -> Layout {
     let plain = if height == 0 { Layout::new::<Leaf<K, V>>() } else { Layout::new::<Internal<K, V>>() };
-    match plain.align_to(LINE) {
-        Ok(layout) => layout,
-        Err(_) => unreachable!("a cache line is a power of two far below isize::MAX"),
-    }
+    plain.align_to(LINE).unwrap_or(plain)
 }
 
 /// A fresh node with no entries, no parent and (internal) no edges written.
 fn new_node<K, V, A: Allocator>(height: usize, alloc: &A) -> Result<Node<K, V>, AllocFailure> {
     let layout = node_layout::<K, V>(height);
-    let Ok(block) = alloc.allocate(layout) else { return Err(AllocFailure::Refused { what: WHAT, layout }) };
+    let Ok(block) = alloc.allocate(layout) else {
+        return Err(AllocFailure::Refused { what: WHAT, layout });
+    };
     let node = block.cast::<Leaf<K, V>>();
-    // SAFETY: the block is fresh, sized and aligned for a node of this height (`node_layout`);
-    // the header is written before anything reads it.
-    unsafe {
-        (&raw mut (*node.as_ptr()).len).write(0);
-        (&raw mut (*node.as_ptr()).parent_idx).write(0);
-        (&raw mut (*node.as_ptr()).parent).write(None);
-    }
-    Ok(node)
+    // SAFETY: `block` is freshly allocated with `node_layout::<K, V>(height)` (at least `Leaf`'s
+    // size and alignment); projecting the three disjoint header fields to `&mut MaybeUninit`
+    // avoids reading uninit bytes and lets `OutRef` initialize them safely.
+    let (len_slot, parent_idx_slot, parent_slot) = unsafe {
+        let ptr = node.as_ptr();
+        (
+            &mut *(&raw mut (*ptr).len).cast::<MaybeUninit<u16>>(),
+            &mut *(&raw mut (*ptr).parent_idx).cast::<MaybeUninit<u16>>(),
+            &mut *(&raw mut (*ptr).parent).cast::<MaybeUninit<Option<Node<K, V>>>>(),
+        )
+    };
+    OutRef::from_uninit(len_slot).write(0);
+    OutRef::from_uninit(parent_idx_slot).write(0);
+    OutRef::from_uninit(parent_slot).write(None);
+    Ok(Node(node))
 }
-
-// Every function below that takes a `Node` is `unsafe`: the node is live, of the height given
-// (or internal, for the edge functions), every index is within its columns, and the slots read
-// are written. Each says only what it adds.
 
 /// Frees `node`. The caller has moved or dropped what it held, and nothing reads it after.
 unsafe fn free_node<K, V, A: Allocator>(node: Node<K, V>, height: usize, alloc: &A) {
-    // SAFETY: the node is `alloc`'s, made by `new_node` with this height's layout.
-    unsafe { alloc.deallocate(node.cast(), node_layout::<K, V>(height)) }
+    // SAFETY: `node` was allocated from `alloc` by `new_node` with `height`'s layout.
+    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height)) }
 }
 
-#[inline]
-unsafe fn len<K, V>(node: Node<K, V>) -> usize {
-    // SAFETY: the node is live.
-    usize::from(unsafe { (*node.as_ptr()).len })
-}
+// Raw field accessors on `Node<K, V>` for `SpanMut` (`IterMut`, `RangeMut`) and `IntoIter`.
+//
+// `IterMut` and `RangeMut` may yield multiple `&'a mut V` references into the same node
+// concurrently, so traversal and value projection MUST use raw field projections rather than
+// constructing `&Leaf<K, V>` or `&mut Leaf<K, V>` covering other slots in `vals`.
+impl<K, V> Node<K, V> {
+    #[inline]
+    unsafe fn raw_len(self) -> usize {
+        // SAFETY: `self` points to a live node and `len` is initialized and never mutably aliased.
+        usize::from(unsafe { (&raw const (*self.0.as_ptr()).len).read() })
+    }
 
-#[inline]
-unsafe fn set_len<K, V>(node: Node<K, V>, len: usize) {
-    debug_assert!(len <= CAPACITY);
-    // SAFETY: the node is live; `len <= CAPACITY` fits a `u16`.
-    unsafe { (*node.as_ptr()).len = len as u16 };
-}
+    #[inline]
+    unsafe fn raw_parent(self) -> Option<(Node<K, V>, usize)> {
+        // SAFETY: `self` points to a live node and `parent`/`parent_idx` are initialized and
+        // disjoint from `vals`.
+        let (up, at) = unsafe {
+            (
+                (&raw const (*self.0.as_ptr()).parent).read(),
+                (&raw const (*self.0.as_ptr()).parent_idx).read(),
+            )
+        };
+        up.map(|up| (up, usize::from(at)))
+    }
 
-#[inline]
-unsafe fn key_at<K, V>(node: Node<K, V>, i: usize) -> *mut K {
-    // SAFETY: the node is live and `i` within its key column.
-    unsafe { (&raw mut (*node.as_ptr()).keys).cast::<K>().add(i) }
-}
+    #[inline]
+    unsafe fn raw_edge(self, i: usize) -> Node<K, V> {
+        // SAFETY: `self` points to a live `Internal<K, V>` (`repr(C)` with `leaf` first) and
+        // edge `i <= len` is initialized and disjoint from `vals`.
+        unsafe { (&raw const (*self.0.as_ptr().cast::<Internal<K, V>>()).edges).cast::<Node<K, V>>().add(i).read() }
+    }
 
-#[inline]
-unsafe fn val_at<K, V>(node: Node<K, V>, i: usize) -> *mut V {
-    // SAFETY: the node is live and `i` within its value column.
-    unsafe { (&raw mut (*node.as_ptr()).vals).cast::<V>().add(i) }
-}
+    #[inline]
+    unsafe fn raw_key_ref<'a>(self, i: usize) -> &'a K {
+        // SAFETY: `self` is live for `'a` and `keys[i]` (`i < len`) is initialized and read-only.
+        unsafe { &*(&raw const (*self.0.as_ptr()).keys).cast::<K>().add(i) }
+    }
 
-#[inline]
-unsafe fn edges<K, V>(node: Node<K, V>) -> *mut Node<K, V> {
-    // SAFETY: the node is internal, so the block is an `Internal`, whose first field is its
-    // `Leaf` (`repr(C)`).
-    unsafe { (&raw mut (*node.as_ptr().cast::<Internal<K, V>>()).edges).cast::<Node<K, V>>() }
-}
+    #[inline]
+    unsafe fn raw_val_mut<'a>(self, i: usize) -> &'a mut V {
+        // SAFETY: `self` is live for `'a`, `vals[i]` (`i < len`) is initialized, and the caller
+        // guarantees unique access to slot `i`.
+        unsafe { &mut *(&raw mut (*self.0.as_ptr()).vals).cast::<V>().add(i) }
+    }
 
-#[inline]
-unsafe fn edge_at<K, V>(node: Node<K, V>, i: usize) -> Node<K, V> {
-    // SAFETY: edge `i <= len` of an internal node is written.
-    unsafe { *edges(node).add(i) }
-}
-
-/// The node's parent and its edge there.
-#[inline]
-unsafe fn parent<K, V>(node: Node<K, V>) -> Option<(Node<K, V>, usize)> {
-    // SAFETY: the node is live.
-    let (up, at) = unsafe { ((*node.as_ptr()).parent, (*node.as_ptr()).parent_idx) };
-    up.map(|up| (up, usize::from(at)))
-}
-
-/// Makes `node` a root.
-#[inline]
-unsafe fn orphan<K, V>(node: Node<K, V>) {
-    // SAFETY: the node is live.
-    unsafe { (*node.as_ptr()).parent = None };
-}
-
-/// Writes `child` at edge `i` of `node` and points it back.
-#[inline]
-unsafe fn set_edge<K, V>(node: Node<K, V>, i: usize, child: Node<K, V>) {
-    // SAFETY: the node is internal and `i <= CAPACITY`; the child is live. `i` fits a `u16`.
-    unsafe {
-        edges(node).add(i).write(child);
-        (*child.as_ptr()).parent = Some(node);
-        (*child.as_ptr()).parent_idx = i as u16;
+    #[inline]
+    unsafe fn raw_read_entry(self, i: usize) -> (K, V) {
+        // SAFETY: `self` is live and entry `i < len` is initialized; caller transfers ownership out.
+        let key = unsafe { (&raw const (*self.0.as_ptr()).keys).cast::<K>().add(i).read() };
+        // SAFETY: `self` is live and `vals[i]` (`i < len`) is initialized; ownership transfers out.
+        let val = unsafe { (&raw const (*self.0.as_ptr()).vals).cast::<V>().add(i).read() };
+        (key, val)
     }
 }
 
-/// Points edges `from..=to` of `node` back at it, after they moved.
-unsafe fn adopt<K, V>(node: Node<K, V>, from: usize, to: usize) {
-    for i in from..=to {
-        // SAFETY: edges `from..=to` are written.
-        unsafe { set_edge(node, i, edge_at(node, i)) };
+/// Lifetime-scoped shared handle to a live node inside a [`BTreeMap`], keeping full allocation
+/// provenance in `ptr` while proving liveness and immutability for `'a`.
+struct NodeRef<'a, K, V> {
+    ptr: Node<K, V>,
+    height: usize,
+    _borrow: PhantomData<&'a (K, V)>,
+}
+
+impl<K, V> Clone for NodeRef<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-/// Moves `count` entries of `src` from `from` to `dst` at `to`; the ranges may overlap.
-unsafe fn move_kv<K, V>(src: Node<K, V>, from: usize, dst: Node<K, V>, to: usize, count: usize) {
-    // SAFETY: both ranges are within the columns; the source slots are written and are read
-    // once more only after something is written there again.
-    unsafe {
-        ptr::copy(key_at(src, from), key_at(dst, to), count);
-        ptr::copy(val_at(src, from), val_at(dst, to), count);
+impl<K, V> Copy for NodeRef<'_, K, V> {}
+
+impl<'a, K, V> NodeRef<'a, K, V> {
+    #[inline]
+    fn leaf(self) -> &'a Leaf<K, V> {
+        // SAFETY: `NodeRef<'a>` is constructed only from a live tree borrowed for `'a`.
+        unsafe { self.ptr.0.as_ref() }
     }
-}
 
-/// Moves `count` edges of `src` from `from` to `dst` at `to`; the ranges may overlap.
-unsafe fn move_edges<K, V>(src: Node<K, V>, from: usize, dst: Node<K, V>, to: usize, count: usize) {
-    // SAFETY: both nodes are internal and both ranges within `CAPACITY + 1` edges.
-    unsafe { ptr::copy(edges(src).add(from), edges(dst).add(to), count) };
-}
+    #[inline]
+    fn internal(self) -> &'a Internal<K, V> {
+        debug_assert!(self.height > 0);
+        // SAFETY: `self.height > 0` proves `self.ptr` was allocated as `Internal<K, V>` and is
+        // immutably borrowed for `'a`.
+        unsafe { self.ptr.0.cast::<Internal<K, V>>().as_ref() }
+    }
 
-/// Where `key` is in `node`: `Ok(i)` at entry `i`, `Err(i)` below edge `i`.
-unsafe fn search_node<K: Borrow<Q>, V, Q: Ord + ?Sized>(node: Node<K, V>, key: &Q) -> Result<usize, usize> {
-    // SAFETY: the node is live.
-    let n = unsafe { len(node) };
-    for i in 0..n {
-        // SAFETY: key `i < len` is written.
-        let here: &K = unsafe { &*key_at(node, i) };
-        match key.cmp(here.borrow()) {
-            Ordering::Greater => {}
-            Ordering::Equal => return Ok(i),
-            Ordering::Less => return Err(i),
+    #[inline]
+    fn child(self, i: usize) -> NodeRef<'a, K, V> {
+        NodeRef { ptr: self.internal().edge(i), height: self.height - 1, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn parent(self) -> Option<(NodeRef<'a, K, V>, usize)> {
+        self.leaf()
+            .parent()
+            .map(|(up, idx)| (NodeRef { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
+    }
+
+    fn first_gap(self) -> Gap<K, V> {
+        let mut cur = self;
+        while cur.height > 0 {
+            cur = cur.child(0);
+        }
+        Gap { leaf: cur.ptr, idx: 0 }
+    }
+
+    fn last_gap(self) -> Gap<K, V> {
+        let mut cur = self;
+        while cur.height > 0 {
+            let n = cur.leaf().len();
+            cur = cur.child(n);
+        }
+        Gap { leaf: cur.ptr, idx: cur.leaf().len() }
+    }
+
+    /// The entry right after `gap`, climbing parent pointers as needed.
+    fn next_kv(self, idx: usize) -> At<K, V> {
+        let mut cur = self;
+        let mut idx = idx;
+        while idx == cur.leaf().len() {
+            let Some((up, at)) = cur.parent() else {
+                panic!("blaze_own::{WHAT}: an iteration passed the last entry: the keys' `Ord` is not a total order")
+            };
+            cur = up;
+            idx = at;
+        }
+        At { node: cur.ptr, height: cur.height, idx }
+    }
+
+    /// The entry right before `gap`, climbing parent pointers as needed.
+    fn prev_kv(self, idx: usize) -> At<K, V> {
+        let mut cur = self;
+        let mut idx = idx;
+        while idx == 0 {
+            let Some((up, at)) = cur.parent() else {
+                panic!("blaze_own::{WHAT}: an iteration passed the first entry: the keys' `Ord` is not a total order")
+            };
+            cur = up;
+            idx = at;
+        }
+        At { node: cur.ptr, height: cur.height, idx: idx - 1 }
+    }
+
+    /// The gap right after entry `idx` of `self`.
+    fn gap_after(self, idx: usize) -> Gap<K, V> {
+        if self.height == 0 {
+            return Gap { leaf: self.ptr, idx: idx + 1 };
+        }
+        let mut cur = self.child(idx + 1);
+        while cur.height > 0 {
+            cur = cur.child(0);
+        }
+        Gap { leaf: cur.ptr, idx: 0 }
+    }
+
+    /// The gap right before entry `idx` of `self`.
+    fn gap_before(self, idx: usize) -> Gap<K, V> {
+        if self.height == 0 {
+            return Gap { leaf: self.ptr, idx };
+        }
+        let mut cur = self.child(idx);
+        while cur.height > 0 {
+            let n = cur.leaf().len();
+            cur = cur.child(n);
+        }
+        Gap { leaf: cur.ptr, idx: cur.leaf().len() }
+    }
+
+    /// The gap past every key below `key`, or (`or_equal`) not above it.
+    fn seek<Q: Ord + ?Sized>(self, key: &Q, or_equal: bool) -> Gap<K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut cur = self;
+        loop {
+            let i = cur.leaf().count_below(key, or_equal);
+            if cur.height == 0 {
+                return Gap { leaf: cur.ptr, idx: i };
+            }
+            cur = cur.child(i);
         }
     }
-    Err(n)
-}
 
-/// How many keys of `node` are below `key`, or (`or_equal`) not above it.
-unsafe fn count_below<K: Borrow<Q>, V, Q: Ord + ?Sized>(node: Node<K, V>, key: &Q, or_equal: bool) -> usize {
-    // SAFETY: the node is live.
-    let n = unsafe { len(node) };
-    for i in 0..n {
-        // SAFETY: key `i < len` is written.
-        let here: &K = unsafe { &*key_at(node, i) };
-        match here.borrow().cmp(key) {
-            Ordering::Less => {}
-            Ordering::Equal if or_equal => {}
-            Ordering::Equal | Ordering::Greater => return i,
+    /// `key` found, or the gap where it would go.
+    fn search<Q: Ord + ?Sized>(self, key: &Q) -> Result<At<K, V>, Gap<K, V>>
+    where
+        K: Borrow<Q>,
+    {
+        let mut cur = self;
+        loop {
+            match cur.leaf().search(key) {
+                Ok(idx) => return Ok(At { node: cur.ptr, height: cur.height, idx }),
+                Err(idx) if cur.height == 0 => return Err(Gap { leaf: cur.ptr, idx }),
+                Err(idx) => cur = cur.child(idx),
+            }
         }
     }
-    n
-}
 
-/// The entries in the subtree of `node`.
-unsafe fn count_entries<K, V>(node: Node<K, V>, height: usize) -> usize {
-    // SAFETY: the node is live, of this height, its edges written.
-    unsafe {
-        if height == 0 {
-            return len(node);
+    /// Total entries in this subtree.
+    fn count_entries(self) -> usize {
+        if self.height == 0 {
+            return self.leaf().len();
         }
-        let mut stack: FixedVec<(Node<K, V>, usize, usize), MOST_NODES> = FixedVec::new();
-        let mut total = len(node);
-        let _ = stack.push((node, height, 0));
-        while let Some((cur, h, edge)) = stack.last_mut() {
+        let mut stack: FixedVec<(NodeRef<'a, K, V>, usize), MOST_NODES> = FixedVec::new();
+        let mut total = self.leaf().len();
+        let _ = stack.push((self, 0));
+        while let Some((cur, edge)) = stack.last_mut() {
             let cur_node = *cur;
-            let cur_h = *h;
             let idx = *edge;
-            if idx > len(cur_node) {
-                stack.pop();
+            if idx > cur_node.leaf().len() {
+                let _ = stack.pop();
                 continue;
             }
             *edge = idx + 1;
-            let child = edge_at(cur_node, idx);
-            total += len(child);
-            if cur_h > 1 {
-                let _ = stack.push((child, cur_h - 1, 0));
+            let child = cur_node.child(idx);
+            total += child.leaf().len();
+            if child.height > 0 {
+                let _ = stack.push((child, 0));
             }
         }
         total
+    }
+}
+
+/// Lifetime-scoped exclusive handle to a live node inside a [`BTreeMap`].
+struct NodeMut<'a, K, V> {
+    ptr: Node<K, V>,
+    height: usize,
+    _borrow: PhantomData<&'a mut (K, V)>,
+}
+
+impl<'a, K, V> NodeMut<'a, K, V> {
+    #[inline]
+    fn as_ref(&self) -> NodeRef<'_, K, V> {
+        NodeRef { ptr: self.ptr, height: self.height, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn leaf(&self) -> &Leaf<K, V> {
+        self.as_ref().leaf()
+    }
+
+    #[inline]
+    fn leaf_mut(&mut self) -> &mut Leaf<K, V> {
+        // SAFETY: `NodeMut<'a>` has exclusive access to `self.ptr` for `'a`.
+        unsafe { self.ptr.0.as_mut() }
+    }
+
+    #[inline]
+    fn into_leaf_mut(mut self) -> &'a mut Leaf<K, V> {
+        // SAFETY: `NodeMut<'a>` owns exclusive access to `self.ptr` for `'a`.
+        unsafe { self.ptr.0.as_mut() }
+    }
+
+    #[inline]
+    fn internal_mut(&mut self) -> &mut Internal<K, V> {
+        debug_assert!(self.height > 0);
+        // SAFETY: `self.height > 0` proves `self.ptr` is an `Internal<K, V>` exclusively borrowed.
+        unsafe { self.ptr.0.cast::<Internal<K, V>>().as_mut() }
+    }
+
+    #[inline]
+    fn into_child(self, i: usize) -> NodeMut<'a, K, V> {
+        let ptr = self.as_ref().internal().edge(i);
+        NodeMut { ptr, height: self.height - 1, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn into_parent(self) -> Option<(NodeMut<'a, K, V>, usize)> {
+        self.leaf()
+            .parent()
+            .map(|(up, idx)| (NodeMut { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
+    }
+
+    /// Puts `(key, value)` in at `idx` of a node with room; for an internal node, `right` becomes
+    /// edge `idx + 1`.
+    fn fit(&mut self, idx: usize, key: K, value: V, right: Option<Node<K, V>>) {
+        match right {
+            None => self.leaf_mut().insert_kv(idx, key, value),
+            Some(right_child) => {
+                let ptr = self.ptr;
+                self.internal_mut().fit_entry(ptr, idx, key, value, right_child);
+            }
+        }
+    }
+
+    /// Moves entries after `m` (and their edges) into empty `dst` and returns median `m`.
+    fn split_into(&mut self, dst: &mut OwnedNode<K, V>, m: usize) -> (K, V) {
+        if self.height == 0 {
+            self.leaf_mut().split_kv_into(dst.leaf_mut(), m)
+        } else {
+            let dst_ptr = dst.ptr;
+            self.internal_mut().split_into(dst_ptr, dst.internal_mut(), m)
+        }
+    }
+}
+
+/// An unattached, freshly allocated node owned exclusively until spliced into a tree or freed.
+struct OwnedNode<K, V> {
+    ptr: Node<K, V>,
+    height: usize,
+}
+
+impl<K, V> OwnedNode<K, V> {
+    fn new<A: Allocator>(height: usize, alloc: &A) -> Result<Self, AllocFailure> {
+        Ok(Self { ptr: new_node(height, alloc)?, height })
+    }
+
+    #[inline]
+    fn leaf_mut(&mut self) -> &mut Leaf<K, V> {
+        // SAFETY: `OwnedNode` has sole unaliased ownership of `self.ptr`.
+        unsafe { self.ptr.0.as_mut() }
+    }
+
+    #[inline]
+    fn internal_mut(&mut self) -> &mut Internal<K, V> {
+        debug_assert!(self.height > 0);
+        // SAFETY: `OwnedNode` has sole unaliased ownership of `self.ptr` allocated as `Internal`.
+        unsafe { self.ptr.0.cast::<Internal<K, V>>().as_mut() }
     }
 }
 
@@ -324,438 +973,316 @@ impl<K, V> PartialEq for Gap<K, V> {
     }
 }
 
-unsafe fn first_gap<K, V>(root: Node<K, V>, height: usize) -> Gap<K, V> {
-    let mut node = root;
-    for _ in 0..height {
-        // SAFETY: the nodes above the leaves are internal.
-        node = unsafe { edge_at(node, 0) };
+/// The gap right after `at` using raw field projections (never aliasing `vals`).
+unsafe fn gap_after_raw<K, V>(at: At<K, V>) -> Gap<K, V> {
+    if at.height == 0 {
+        return Gap { leaf: at.node, idx: at.idx + 1 };
+    }
+    // SAFETY: `at.height > 0` implies `at.node` is internal with edge `at.idx + 1` and all
+    // descendants down to height 0 are internal.
+    let mut node = unsafe { at.node.raw_edge(at.idx + 1) };
+    for _ in 1..at.height {
+        // SAFETY: every node above height 0 is internal with edge 0.
+        node = unsafe { node.raw_edge(0) };
     }
     Gap { leaf: node, idx: 0 }
 }
 
-unsafe fn last_gap<K, V>(root: Node<K, V>, height: usize) -> Gap<K, V> {
-    let mut node = root;
-    for _ in 0..height {
-        // SAFETY: the nodes above the leaves are internal.
-        node = unsafe { edge_at(node, len(node)) };
-    }
-    // SAFETY: the leaf is live.
-    Gap { leaf: node, idx: unsafe { len(node) } }
-}
-
-/// The gap past every key below `key`, or (`or_equal`) not above it.
-unsafe fn seek<K: Borrow<Q>, V, Q: Ord + ?Sized>(root: Node<K, V>, height: usize, key: &Q, or_equal: bool) -> Gap<K, V> {
-    let (mut node, mut height) = (root, height);
-    loop {
-        // SAFETY: the node is live; the gap lies below edge `i` of an internal node.
-        unsafe {
-            let i = count_below(node, key, or_equal);
-            if height == 0 {
-                return Gap { leaf: node, idx: i };
-            }
-            node = edge_at(node, i);
-        }
-        height -= 1;
-    }
-}
-
-/// `key` found, or the gap where it would go.
-unsafe fn search_tree<K: Borrow<Q>, V, Q: Ord + ?Sized>(root: Node<K, V>, height: usize, key: &Q) -> Result<At<K, V>, Gap<K, V>> {
-    let (mut node, mut height) = (root, height);
-    loop {
-        // SAFETY: the node is live; below a leaf there is nothing, above it every node is
-        // internal.
-        match unsafe { search_node(node, key) } {
-            Ok(idx) => return Ok(At { node, height, idx }),
-            Err(idx) if height == 0 => return Err(Gap { leaf: node, idx }),
-            // SAFETY: as above.
-            Err(idx) => node = unsafe { edge_at(node, idx) },
-        }
-        height -= 1;
-    }
-}
-
-/// The entry after `gap`. Past the last one only through a comparison that is not a total
-/// order (a range whose ends cross), where it stops with a panic.
-unsafe fn next_kv<K, V>(gap: Gap<K, V>) -> At<K, V> {
-    let (mut node, mut idx, mut height) = (gap.leaf, gap.idx, 0);
-    // SAFETY: the nodes climbed are live.
-    while idx == unsafe { len(node) } {
-        // SAFETY: as above.
-        let Some((up, at)) = (unsafe { parent(node) }) else {
-            panic!("blaze_own::{WHAT}: an iteration passed the last entry: the keys' `Ord` is not a total order")
-        };
-        (node, idx, height) = (up, at, height + 1);
-    }
-    At { node, height, idx }
-}
-
-/// The entry before `gap`; as [`next_kv`] past the first.
-unsafe fn prev_kv<K, V>(gap: Gap<K, V>) -> At<K, V> {
-    let (mut node, mut idx, mut height) = (gap.leaf, gap.idx, 0);
-    while idx == 0 {
-        // SAFETY: the nodes climbed are live.
-        let Some((up, at)) = (unsafe { parent(node) }) else {
-            panic!("blaze_own::{WHAT}: an iteration passed the first entry: the keys' `Ord` is not a total order")
-        };
-        (node, idx, height) = (up, at, height + 1);
-    }
-    At { node, height, idx: idx - 1 }
-}
-
-/// The gap right after the entry `at`.
-unsafe fn gap_after<K, V>(at: At<K, V>) -> Gap<K, V> {
-    if at.height == 0 {
-        return Gap { leaf: at.node, idx: at.idx + 1 };
-    }
-    // SAFETY: an internal entry has an edge after it, and every node below it to the leaves is
-    // internal.
-    unsafe {
-        let mut node = edge_at(at.node, at.idx + 1);
-        for _ in 1..at.height {
-            node = edge_at(node, 0);
-        }
-        Gap { leaf: node, idx: 0 }
-    }
-}
-
-/// The gap right before the entry `at`.
-unsafe fn gap_before<K, V>(at: At<K, V>) -> Gap<K, V> {
+/// The gap right before `at` using raw field projections (never aliasing `vals`).
+unsafe fn gap_before_raw<K, V>(at: At<K, V>) -> Gap<K, V> {
     if at.height == 0 {
         return Gap { leaf: at.node, idx: at.idx };
     }
-    // SAFETY: as `gap_after`.
-    unsafe {
-        let mut node = edge_at(at.node, at.idx);
-        for _ in 1..at.height {
-            node = edge_at(node, len(node));
-        }
-        Gap { leaf: node, idx: len(node) }
+    // SAFETY: `at.height > 0` implies `at.node` is internal with edge `at.idx` and all
+    // descendants down to height 0 are internal.
+    let mut node = unsafe { at.node.raw_edge(at.idx) };
+    for _ in 1..at.height {
+        // SAFETY: `node` is a live internal node.
+        let n = unsafe { node.raw_len() };
+        // SAFETY: edge `n` of a live internal node is initialized.
+        node = unsafe { node.raw_edge(n) };
     }
+    // SAFETY: `node` is a live leaf of the tree.
+    let idx = unsafe { node.raw_len() };
+    Gap { leaf: node, idx }
 }
 
-/// The entries between two gaps, taken from either end.
-struct Span<K, V> {
+/// The entries between two gaps in a shared borrow of a tree (`Iter`, `Range`).
+struct SpanRef<'a, K, V> {
     front: Gap<K, V>,
     back: Gap<K, V>,
+    _borrow: PhantomData<&'a (K, V)>,
 }
 
-impl<K, V> Clone for Span<K, V> {
+impl<K, V> Clone for SpanRef<'_, K, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<K, V> Copy for Span<K, V> {}
+impl<K, V> Copy for SpanRef<'_, K, V> {}
 
-impl<K, V> Span<K, V> {
-    /// Both ends of the tree.
-    unsafe fn whole(root: Node<K, V>, height: usize) -> Span<K, V> {
-        // SAFETY: the tree is live.
-        unsafe { Span { front: first_gap(root, height), back: last_gap(root, height) } }
+impl<'a, K, V> SpanRef<'a, K, V> {
+    fn new(front: Gap<K, V>, back: Gap<K, V>) -> Self {
+        Self { front, back, _borrow: PhantomData }
     }
 
-    unsafe fn next(&mut self) -> Option<At<K, V>> {
+    fn whole(root: NodeRef<'a, K, V>) -> Self {
+        Self::new(root.first_gap(), root.last_gap())
+    }
+
+    #[inline]
+    fn leaf_ref(&self, ptr: Node<K, V>) -> NodeRef<'a, K, V> {
+        NodeRef { ptr, height: 0, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn at_ref(&self, at: At<K, V>) -> NodeRef<'a, K, V> {
+        NodeRef { ptr: at.node, height: at.height, _borrow: PhantomData }
+    }
+
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
         if self.front == self.back {
             return None;
         }
-        // SAFETY: an entry lies between the gaps.
-        unsafe {
-            let at = next_kv(self.front);
-            self.front = gap_after(at);
-            Some(at)
-        }
+        let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx);
+        let at_ref = self.at_ref(at);
+        self.front = at_ref.gap_after(at.idx);
+        Some(at_ref.leaf().key_val(at.idx))
     }
 
-    unsafe fn next_back(&mut self) -> Option<At<K, V>> {
+    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
         if self.front == self.back {
             return None;
         }
-        // SAFETY: an entry lies between the gaps.
-        unsafe {
-            let at = prev_kv(self.back);
-            self.back = gap_before(at);
-            Some(at)
-        }
+        let at = self.leaf_ref(self.back.leaf).prev_kv(self.back.idx);
+        let at_ref = self.at_ref(at);
+        self.back = at_ref.gap_before(at.idx);
+        Some(at_ref.leaf().key_val(at.idx))
     }
 }
 
-/// The nodes one change makes before it moves anything.
-struct Spares<K, V> {
-    leaf: Option<Node<K, V>>,
-    internals: FixedVec<Node<K, V>, MOST_NODES>,
+/// The entries between two gaps in a mutable borrow of a tree (`IterMut`, `RangeMut`), using raw
+/// field projections so concurrently live `&'a mut V` values in the same node never alias.
+struct SpanMut<'a, K, V> {
+    front: Gap<K, V>,
+    back: Gap<K, V>,
+    _borrow: PhantomData<(&'a K, &'a mut V)>,
 }
 
-impl<K, V> Spares<K, V> {
+impl<'a, K, V> SpanMut<'a, K, V> {
+    fn new(front: Gap<K, V>, back: Gap<K, V>) -> Self {
+        Self { front, back, _borrow: PhantomData }
+    }
+
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
+        if self.front == self.back {
+            return None;
+        }
+        let (mut node, mut idx, mut height) = (self.front.leaf, self.front.idx, 0);
+        // SAFETY: `front != back` in a tree mutably borrowed for `'a`; raw field reads never alias `vals`.
+        while idx == unsafe { node.raw_len() } {
+            // SAFETY: every climbed node is live for `'a`.
+            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
+                panic!("blaze_own::{WHAT}: an iteration passed the last entry: the keys' `Ord` is not a total order")
+            };
+            (node, idx, height) = (up, at, height + 1);
+        }
+        let at = At { node, height, idx };
+        // SAFETY: `at` is a live entry of the tree borrowed for `'a`.
+        self.front = unsafe { gap_after_raw(at) };
+        // SAFETY: `front` advanced past `at` and never crosses `back`, so `(k, v)` is yielded uniquely.
+        Some(unsafe { (at.node.raw_key_ref(at.idx), at.node.raw_val_mut(at.idx)) })
+    }
+
+    fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
+        if self.front == self.back {
+            return None;
+        }
+        let (mut node, mut idx, mut height) = (self.back.leaf, self.back.idx, 0);
+        while idx == 0 {
+            // SAFETY: `front != back` in a tree mutably borrowed for `'a`; raw field reads never alias `vals`.
+            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
+                panic!("blaze_own::{WHAT}: an iteration passed the first entry: the keys' `Ord` is not a total order")
+            };
+            (node, idx, height) = (up, at, height + 1);
+        }
+        let at = At { node, height, idx: idx - 1 };
+        // SAFETY: `at` is a live entry of the tree borrowed for `'a`.
+        self.back = unsafe { gap_before_raw(at) };
+        // SAFETY: `back` retreated past `at` and never crosses `front`, so `(k, v)` is yielded uniquely.
+        Some(unsafe { (at.node.raw_key_ref(at.idx), at.node.raw_val_mut(at.idx)) })
+    }
+}
+
+/// The nodes one change pre-allocates before it moves anything; unconsumed spares are freed on drop.
+struct Spares<'a, K, V, A: Allocator> {
+    leaf: Option<OwnedNode<K, V>>,
+    internals: FixedVec<OwnedNode<K, V>, MOST_NODES>,
+    alloc: &'a A,
+}
+
+impl<'a, K, V, A: Allocator> Spares<'a, K, V, A> {
     /// A leaf (when `leaf`) and `internals` internal nodes, or none and why.
-    fn make<A: Allocator>(leaf: bool, internals: usize, alloc: &A) -> Result<Spares<K, V>, AllocFailure> {
+    fn make(leaf: bool, internals: usize, alloc: &'a A) -> Result<Self, AllocFailure> {
         assert!(internals <= MOST_NODES, "blaze_own::{WHAT}: a tree taller than {MOST_HEIGHT}");
-        let mut made = DropGuard::new(Spares { leaf: None, internals: FixedVec::new() }, |made| {
-            // SAFETY: the spares are `alloc`'s and hold nothing.
-            unsafe { made.free(alloc) }
-        });
+        let mut made = Spares { leaf: None, internals: FixedVec::new(), alloc };
         if leaf {
-            made.leaf = Some(new_node(0, alloc)?);
+            made.leaf = Some(OwnedNode::new(0, alloc)?);
         }
         for _ in 0..internals {
-            let node = new_node(1, alloc)?;
-            if made.internals.push(node).is_err() {
-                unreachable!("at most {MOST_NODES} internal nodes, checked above");
-            }
+            let node = OwnedNode::new(1, alloc)?;
+            let pushed = made.internals.push(node).is_ok();
+            debug_assert!(pushed, "at most {MOST_NODES} internal nodes, checked above");
         }
-        Ok(DropGuard::dismiss(made))
+        Ok(made)
     }
 
-    fn leaf(&mut self) -> Node<K, V> {
+    fn take_leaf(&mut self) -> OwnedNode<K, V> {
         match self.leaf.take() {
             Some(leaf) => leaf,
             None => unreachable!("the leaves a change needs were counted before it"),
         }
     }
 
-    fn internal(&mut self) -> Node<K, V> {
+    fn take_internal(&mut self, height: usize) -> OwnedNode<K, V> {
         match self.internals.pop() {
-            Some(node) => node,
+            Some(mut node) => {
+                node.height = height;
+                node
+            }
             None => unreachable!("the internal nodes a change needs were counted before it"),
         }
     }
+}
 
-    /// Frees what is left: nothing, after a change that counted right.
-    unsafe fn free<A: Allocator>(self, alloc: &A) {
-        // SAFETY: each spare is `alloc`'s, of its kind's layout, and holds nothing.
-        unsafe {
-            if let Some(leaf) = self.leaf {
-                free_node(leaf, 0, alloc);
-            }
-            for &node in self.internals.iter() {
-                free_node(node, 1, alloc);
-            }
+impl<K, V, A: Allocator> Drop for Spares<'_, K, V, A> {
+    fn drop(&mut self) {
+        if let Some(leaf) = self.leaf.take() {
+            // SAFETY: unconsumed leaf spare was allocated from `self.alloc` and holds no entries.
+            unsafe { free_node(leaf.ptr, 0, self.alloc) };
+        }
+        while let Some(node) = self.internals.pop() {
+            // SAFETY: unconsumed internal spare was allocated from `self.alloc` with internal layout
+            // and holds no entries.
+            unsafe { free_node(node.ptr, 1, self.alloc) };
         }
     }
 }
 
-/// Puts `(key, value)` in at `idx` of a node with room; for an internal node, `right` becomes
-/// the edge after it.
-unsafe fn fit<K, V>(node: Node<K, V>, idx: usize, key: K, value: V, right: Option<Node<K, V>>) {
-    // SAFETY: the node has room for one more entry and edge; `idx <= len`.
-    unsafe {
-        let n = len(node);
-        move_kv(node, idx, node, idx + 1, n - idx);
-        key_at(node, idx).write(key);
-        val_at(node, idx).write(value);
-        set_len(node, n + 1);
-        if let Some(right) = right {
-            move_edges(node, idx + 1, node, idx + 2, n - idx);
-            set_edge(node, idx + 1, right);
-            adopt(node, idx + 2, n + 1);
-        }
-    }
-}
-
-/// Moves the entries after `m` (and their edges) of `node` into the empty `new`, and takes entry
-/// `m` out: the median that goes up.
-unsafe fn split<K, V>(node: Node<K, V>, new: Node<K, V>, height: usize, m: usize) -> (K, V) {
-    // SAFETY: `m < len`; `new` is empty and of `node`'s height.
-    unsafe {
-        let n = len(node);
-        let moved = n - m - 1;
-        let median = (key_at(node, m).read(), val_at(node, m).read());
-        move_kv(node, m + 1, new, 0, moved);
-        if height > 0 {
-            move_edges(node, m + 1, new, 0, moved + 1);
-            adopt(new, 0, moved);
-        }
-        set_len(node, m);
-        set_len(new, moved);
-        median
-    }
-}
-
-/// Moves one entry from the child at edge `s` of `up` to the child at `s + 1`, through
-/// `up`'s entry `s`; the children are of `height`.
-unsafe fn rotate_right<K, V>(up: Node<K, V>, s: usize, height: usize) {
-    // SAFETY: both children exist; the left has an entry to give, the right room for it.
-    unsafe {
-        let (left, right) = (edge_at(up, s), edge_at(up, s + 1));
-        let (ln, rn) = (len(left), len(right));
-        move_kv(right, 0, right, 1, rn);
-        key_at(right, 0).write(key_at(up, s).read());
-        val_at(right, 0).write(val_at(up, s).read());
-        key_at(up, s).write(key_at(left, ln - 1).read());
-        val_at(up, s).write(val_at(left, ln - 1).read());
-        if height > 0 {
-            move_edges(right, 0, right, 1, rn + 1);
-            set_edge(right, 0, edge_at(left, ln));
-            adopt(right, 1, rn + 1);
-        }
-        set_len(left, ln - 1);
-        set_len(right, rn + 1);
-    }
-}
-
-/// Moves one entry from the child at edge `s + 1` of `up` to the child at `s`, through `up`'s
-/// entry `s`.
-unsafe fn rotate_left<K, V>(up: Node<K, V>, s: usize, height: usize) {
-    // SAFETY: as `rotate_right`, the other way.
-    unsafe {
-        let (left, right) = (edge_at(up, s), edge_at(up, s + 1));
-        let (ln, rn) = (len(left), len(right));
-        key_at(left, ln).write(key_at(up, s).read());
-        val_at(left, ln).write(val_at(up, s).read());
-        key_at(up, s).write(key_at(right, 0).read());
-        val_at(up, s).write(val_at(right, 0).read());
-        move_kv(right, 1, right, 0, rn - 1);
-        if height > 0 {
-            set_edge(left, ln + 1, edge_at(right, 0));
-            move_edges(right, 1, right, 0, rn);
-            adopt(right, 0, rn - 1);
-        }
-        set_len(left, ln + 1);
-        set_len(right, rn - 1);
-    }
-}
-
-/// Merges the children at edges `s` and `s + 1` of `up`, with `up`'s entry `s` between them,
-/// into the left one, and frees the right; `up` loses an entry and an edge.
-unsafe fn merge<K, V, A: Allocator>(up: Node<K, V>, s: usize, height: usize, alloc: &A) {
-    // SAFETY: both children exist and `len(left) + 1 + len(right) <= CAPACITY`.
-    unsafe {
-        let (left, right) = (edge_at(up, s), edge_at(up, s + 1));
-        let (ln, rn, un) = (len(left), len(right), len(up));
-        key_at(left, ln).write(key_at(up, s).read());
-        val_at(left, ln).write(val_at(up, s).read());
-        move_kv(up, s + 1, up, s, un - s - 1);
-        move_edges(up, s + 2, up, s + 1, un - s - 1);
-        adopt(up, s + 1, un - 1);
-        set_len(up, un - 1);
-        let keep = rn;
-        // The planted bug (rule 53): the merge forgets the right child's last entry and its last
-        // edge, a whole subtree; the tree keeps its shape, and the entries lost are told to the
-        // map so its length stays the count of what it holds.
-        #[cfg(test)]
-        let keep = if height > 0 && rn > 0 && plant::on(Plant::BTreeMergeForgetsChild) {
-            plant::lose(1 + count_entries(edge_at(right, rn), height - 1));
-            rn - 1
-        } else {
-            keep
-        };
-        move_kv(right, 0, left, ln + 1, keep);
-        if height > 0 {
-            move_edges(right, 0, left, ln + 1, keep + 1);
-            adopt(left, ln + 1, ln + 1 + keep);
-        }
-        set_len(left, ln + 1 + keep);
-        free_node(right, height, alloc);
-    }
-}
-
-/// Copies the subtree of `src` with `copy`, into nodes of `alloc`: the copy and its entries'
-/// count. A failure or a panic in `copy` drops what was copied and frees its nodes.
-unsafe fn clone_tree<K, V, K2, V2, B: Allocator>(
-    src: Node<K, V>,
+/// An owned root subtree under construction during [`clone_tree`]; drops all entries and frees
+/// all nodes on error or panic unless released via [`OwnedSubtree::into_parts`].
+struct OwnedSubtree<'a, K, V, A: Allocator> {
+    root: Node<K, V>,
     height: usize,
+    len: usize,
+    alloc: &'a A,
+}
+
+impl<'a, K, V, A: Allocator> OwnedSubtree<'a, K, V, A> {
+    fn new(root: Node<K, V>, height: usize, len: usize, alloc: &'a A) -> Self {
+        Self { root, height, len, alloc }
+    }
+
+    fn into_parts(self) -> (Node<K, V>, usize) {
+        let parts = (self.root, self.len);
+        mem::forget(self);
+        parts
+    }
+}
+
+impl<K, V, A: Allocator> Drop for OwnedSubtree<'_, K, V, A> {
+    fn drop(&mut self) {
+        // SAFETY: `self.root` is an exclusively owned root allocated from `self.alloc` at
+        // `self.height` holding `self.len` entries; `into_parts` forgets `self` so `drop`
+        // runs only on error or unwind.
+        drop(unsafe { IntoIter::from_root(Some(self.root), self.height, self.len, self.alloc) });
+    }
+}
+
+/// Copies the subtree of `root` with `copy`, into nodes of `alloc`: the copy and its entries'
+/// count. A failure or a panic in `copy` drops what was copied and frees its nodes.
+fn clone_tree<K, V, K2, V2, B: Allocator>(
+    root: NodeRef<'_, K, V>,
     alloc: &B,
     copy: &mut impl FnMut(&K, &V) -> Result<(K2, V2), AllocFailure>,
 ) -> Result<(Node<K2, V2>, usize), AllocFailure> {
-    enum FrameState<K2, V2> {
+    enum FrameState<'b, K2, V2, B: Allocator> {
         First,
-        Child { dst: Node<K2, V2>, made: usize, next_i: usize, pending: (K2, V2) },
+        Child { dst: OwnedSubtree<'b, K2, V2, B>, next_i: usize, pending: (K2, V2) },
     }
-    struct Frame<K, V, K2, V2> {
-        src: Node<K, V>,
-        height: usize,
-        state: FrameState<K2, V2>,
+    struct Frame<'a, 'b, K, V, K2, V2, B: Allocator> {
+        src: NodeRef<'a, K, V>,
+        state: FrameState<'b, K2, V2, B>,
     }
-    let mut stack = DropGuard::new(
-        FixedVec::<Frame<K, V, K2, V2>, MOST_NODES>::new(),
-        |mut stack| {
-            while let Some(frame) = stack.pop() {
-                if let FrameState::Child { dst, made, .. } = frame.state {
-                    // SAFETY: the node is `alloc`'s, a root, holding `made` entries below it.
-                    drop(unsafe { IntoIter::from_root(Some(dst), frame.height, made, alloc) });
-                }
-            }
-        },
-    );
-    let mut cur_src = src;
-    let mut cur_h = height;
+    let mut stack: FixedVec<Frame<'_, '_, K, V, K2, V2, B>, MOST_NODES> = FixedVec::new();
+    let mut cur_src = root;
     loop {
-        while cur_h > 0 {
-            let _ = stack.push(Frame { src: cur_src, height: cur_h, state: FrameState::First });
-            // SAFETY: an internal source has edge 0.
-            cur_src = unsafe { edge_at(cur_src, 0) };
-            cur_h -= 1;
+        while cur_src.height > 0 {
+            let _ = stack.push(Frame { src: cur_src, state: FrameState::First });
+            cur_src = cur_src.child(0);
         }
-        // SAFETY: the source leaf is live.
-        let leaf_n = unsafe { len(cur_src) };
-        let leaf = new_node::<K2, V2, B>(0, alloc)?;
-        let mut leaf_made = DropGuard::new(0usize, |made| {
-            // SAFETY: the leaf is `alloc`'s, a root, holding `made` entries.
-            drop(unsafe { IntoIter::from_root(Some(leaf), 0, made, alloc) })
+        let src_leaf = cur_src.leaf();
+        let leaf_n = src_leaf.len();
+        let mut leaf = OwnedNode::<K2, V2>::new(0, alloc)?;
+        let leaf_guard = DropGuard::new(leaf.ptr, |ptr| {
+            // SAFETY: `ptr` is a freshly allocated empty leaf from `alloc`; `keys_out`/`vals_out`
+            // already dropped any partially initialized prefix on error or unwind.
+            unsafe { free_node(ptr, 0, alloc) };
         });
-        for i in 0..leaf_n {
-            // SAFETY: entry `i < len` of the source is written.
-            let (key, value) = unsafe { copy(&*key_at(cur_src, i), &*val_at(cur_src, i))? };
-            // SAFETY: slot `i` of the new leaf is free and within it.
-            unsafe {
-                key_at(leaf, i).write(key);
-                val_at(leaf, i).write(value);
-                set_len(leaf, i + 1);
+        {
+            let dst = leaf.leaf_mut();
+            if let (Some(ks), Some(vs)) = (dst.keys.get_mut(..leaf_n), dst.vals.get_mut(..leaf_n)) {
+                let mut keys_out = OutSlice::from_uninit_slice(ks);
+                let mut vals_out = OutSlice::from_uninit_slice(vs);
+                for (src_k, src_v) in src_leaf.keys_init().iter().zip(src_leaf.vals_init().iter()) {
+                    let (key, value) = copy(src_k, src_v)?;
+                    let k_ok = keys_out.push_init(key).is_ok();
+                    let v_ok = vals_out.push_init(value).is_ok();
+                    debug_assert!(k_ok && v_ok, "OutSlice capacity equals `leaf_n`");
+                }
+                debug_assert!(keys_out.is_full() && vals_out.is_full(), "all `leaf_n` leaf entries were initialized");
+                let _ = keys_out.finish_prefix();
+                let _ = vals_out.finish_prefix();
+                dst.set_len(leaf_n);
             }
-            *leaf_made += 1;
         }
-        let mut child = leaf;
-        let mut child_len = DropGuard::dismiss(leaf_made);
+        let mut child = OwnedSubtree::new(DropGuard::dismiss(leaf_guard), 0, leaf_n, alloc);
         loop {
             let Some(frame) = stack.pop() else {
-                DropGuard::dismiss(stack);
-                return Ok((child, child_len));
+                return Ok(child.into_parts());
             };
-            let (dst, made, next_i) = match frame.state {
+            let (dst, next_i) = match frame.state {
                 FrameState::First => {
-                    let first_made = DropGuard::new((), |()| {
-                        // SAFETY: the copied child is `alloc`'s, a root, holding `child_len` entries.
-                        drop(unsafe { IntoIter::from_root(Some(child), frame.height - 1, child_len, alloc) })
-                    });
-                    let node = new_node::<K2, V2, B>(frame.height, alloc)?;
-                    DropGuard::dismiss(first_made);
-                    // SAFETY: the node is internal and empty.
-                    unsafe { set_edge(node, 0, child) };
-                    (node, child_len, 0)
+                    let mut node = OwnedNode::<K2, V2>::new(frame.src.height, alloc)?;
+                    let (child_ptr, child_len) = child.into_parts();
+                    let node_ptr = node.ptr;
+                    node.internal_mut().set_edge(node_ptr, 0, child_ptr);
+                    (OwnedSubtree::new(node_ptr, frame.src.height, child_len, alloc), 0)
                 }
-                FrameState::Child { dst, made, next_i, pending: (key, value) } => {
-                    // SAFETY: slot `next_i` and edge `next_i + 1` of the node are free and within it.
-                    unsafe {
-                        key_at(dst, next_i).write(key);
-                        val_at(dst, next_i).write(value);
-                        set_len(dst, next_i + 1);
-                        set_edge(dst, next_i + 1, child);
-                    }
-                    (dst, made + 1 + child_len, next_i + 1)
+                FrameState::Child { dst, next_i, pending: (key, value) } => {
+                    let (child_ptr, child_len) = child.into_parts();
+                    let dst_h = dst.height;
+                    let (dst_ptr, made) = dst.into_parts();
+                    let mut dst_node = OwnedNode { ptr: dst_ptr, height: dst_h };
+                    let dst_int = dst_node.internal_mut();
+                    dst_int.leaf.push_kv(key, value);
+                    dst_int.set_edge(dst_ptr, next_i + 1, child_ptr);
+                    (OwnedSubtree::new(dst_ptr, dst_h, made + 1 + child_len, alloc), next_i + 1)
                 }
             };
-            // SAFETY: the source is live.
-            let n = unsafe { len(frame.src) };
-            if next_i < n {
-                let node_guard = DropGuard::new((), |()| {
-                    // SAFETY: the node is `alloc`'s, a root, holding `made` entries below it.
-                    drop(unsafe { IntoIter::from_root(Some(dst), frame.height, made, alloc) })
-                });
-                // SAFETY: entry `next_i` and edge `next_i + 1` of the source are written.
-                let pending = unsafe { copy(&*key_at(frame.src, next_i), &*val_at(frame.src, next_i))? };
-                DropGuard::dismiss(node_guard);
+            let src_leaf = frame.src.leaf();
+            if next_i < src_leaf.len() {
+                let (src_k, src_v) = src_leaf.key_val(next_i);
+                let pending = copy(src_k, src_v)?;
                 let _ = stack.push(Frame {
                     src: frame.src,
-                    height: frame.height,
-                    state: FrameState::Child { dst, made, next_i, pending },
+                    state: FrameState::Child { dst, next_i, pending },
                 });
-                // SAFETY: edge `next_i + 1` of the source is written.
-                cur_src = unsafe { edge_at(frame.src, next_i + 1) };
-                cur_h = frame.height - 1;
+                cur_src = frame.src.child(next_i + 1);
                 break;
             }
             child = dst;
-            child_len = made;
         }
     }
 }
@@ -800,17 +1327,37 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
         &self.alloc
     }
 
-    fn span(&self) -> Option<Span<K, V>> {
-        // SAFETY: the tree is live and borrowed with the map.
-        self.root.map(|root| unsafe { Span::whole(root, self.height) })
+    #[inline]
+    fn root_ref(&self) -> Option<NodeRef<'_, K, V>> {
+        self.root.map(|ptr| NodeRef { ptr, height: self.height, _borrow: PhantomData })
+    }
+
+    #[inline]
+    fn node_ref(&self, ptr: Node<K, V>, height: usize) -> NodeRef<'_, K, V> {
+        NodeRef { ptr, height, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn node_mut(&mut self, ptr: Node<K, V>, height: usize) -> NodeMut<'_, K, V> {
+        NodeMut { ptr, height, _borrow: PhantomData }
+    }
+
+    fn span_ref(&self) -> Option<SpanRef<'_, K, V>> {
+        self.root_ref().map(SpanRef::whole)
+    }
+
+    fn span_mut(&mut self) -> Option<SpanMut<'_, K, V>> {
+        let root = self.root_ref()?;
+        Some(SpanMut::new(root.first_gap(), root.last_gap()))
     }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter { span: self.span(), left: self.len, _borrow: PhantomData }
+        Iter { span: self.span_ref(), left: self.len }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        IterMut { span: self.span(), left: self.len, _borrow: PhantomData }
+        let left = self.len;
+        IterMut { span: self.span_mut(), left }
     }
 
     pub fn keys(&self) -> Keys<'_, K, V> {
@@ -826,47 +1373,31 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        let root = self.root?;
-        // SAFETY: a non-empty tree's first leaf has an entry 0, borrowed with the map.
-        unsafe {
-            let gap = first_gap(root, self.height);
-            Some((&*key_at(gap.leaf, 0), &*val_at(gap.leaf, 0)))
-        }
+        let gap = self.root_ref()?.first_gap();
+        Some(self.node_ref(gap.leaf, 0).leaf().key_val(0))
     }
 
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        let root = self.root?;
-        // SAFETY: a non-empty tree's last leaf has an entry before its last gap.
-        unsafe {
-            let gap = last_gap(root, self.height);
-            Some((&*key_at(gap.leaf, gap.idx - 1), &*val_at(gap.leaf, gap.idx - 1)))
-        }
+        let gap = self.root_ref()?.last_gap();
+        Some(self.node_ref(gap.leaf, 0).leaf().key_val(gap.idx - 1))
     }
 
     /// The first entry, taken out.
-    pub fn pop_first(&mut self) -> Option<(K, V)> {
-        let root = self.root?;
-        // SAFETY: entry 0 of the first leaf is this map's.
-        unsafe {
-            let gap = first_gap(root, self.height);
-            Some(self.remove_at(At { node: gap.leaf, height: 0, idx: 0 }))
-        }
+    pub fn pop_first(#[blaze::consumes] &mut self) -> Option<(K, V)> {
+        let gap = self.root_ref()?.first_gap();
+        Some(self.remove_at(At { node: gap.leaf, height: 0, idx: 0 }))
     }
 
     /// The last entry, taken out.
-    pub fn pop_last(&mut self) -> Option<(K, V)> {
-        let root = self.root?;
-        // SAFETY: the entry before the last gap is this map's.
-        unsafe {
-            let gap = last_gap(root, self.height);
-            Some(self.remove_at(At { node: gap.leaf, height: 0, idx: gap.idx - 1 }))
-        }
+    pub fn pop_last(#[blaze::consumes] &mut self) -> Option<(K, V)> {
+        let gap = self.root_ref()?.last_gap();
+        Some(self.remove_at(At { node: gap.leaf, height: 0, idx: gap.idx - 1 }))
     }
 
     /// Drops every entry and frees every node; a panicking drop drops the rest.
     pub fn clear(&mut self) {
         let (root, height, len) = (self.root.take(), mem::take(&mut self.height), mem::take(&mut self.len));
-        // SAFETY: the nodes were this map's, which no longer holds them; they are `alloc`'s.
+        // SAFETY: the nodes belonged exclusively to `self` and were allocated from `self.alloc`.
         drop(unsafe { IntoIter::from_root(root, height, len, &*self.alloc) });
     }
 
@@ -877,9 +1408,8 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
         mut copy: impl FnMut(&K, &V) -> Result<(K2, V2), AllocFailure>,
     ) -> Result<BTreeMap<K2, V2, B>, AllocFailure> {
         let mut out = BTreeMap::new_in(alloc);
-        if let Some(root) = self.root {
-            // SAFETY: the source tree is live and borrowed for the copy.
-            let (copied, len) = unsafe { clone_tree(root, self.height, &*out.alloc, &mut copy)? };
+        if let Some(root) = self.root_ref() {
+            let (copied, len) = clone_tree(root, &*out.alloc, &mut copy)?;
             (out.root, out.height, out.len) = (Some(copied), self.height, len);
         }
         Ok(out)
@@ -909,162 +1439,160 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
         }
     }
 
-    /// Takes the entry at `at` out and restores the least fill; runs no user code.
-    ///
-    /// # Safety
-    ///
-    /// `at` is an entry of this map.
-    unsafe fn remove_at(&mut self, at: At<K, V>) -> (K, V) {
-        // SAFETY: `at` is this map's; an internal entry swaps with the one before it, the last
-        // of a leaf, which is then taken from the leaf. No comparison runs while the keys are
-        // out of order.
-        unsafe {
-            let (leaf, idx) = if at.height == 0 {
-                (at.node, at.idx)
-            } else {
-                let gap = gap_before(at);
-                ptr::swap(key_at(at.node, at.idx), key_at(gap.leaf, gap.idx - 1));
-                ptr::swap(val_at(at.node, at.idx), val_at(gap.leaf, gap.idx - 1));
-                (gap.leaf, gap.idx - 1)
-            };
-            let n = len(leaf);
-            let entry = (key_at(leaf, idx).read(), val_at(leaf, idx).read());
-            move_kv(leaf, idx + 1, leaf, idx, n - idx - 1);
-            set_len(leaf, n - 1);
-            self.len -= 1;
-            self.rebalance(leaf);
-            entry
+    /// Pops and frees the root when it holds 0 entries, promoting its single child if internal.
+    fn pop_empty_root(&mut self) {
+        let Some(root) = self.root else { return };
+        debug_assert_eq!(self.node_ref(root, self.height).leaf().len(), 0);
+        if self.height == 0 {
+            // SAFETY: `root` is the empty leaf root owned exclusively by `self`.
+            unsafe { free_node(root, 0, &*self.alloc) };
+            (self.root, self.height) = (None, 0);
+        } else {
+            let child = self.node_ref(root, self.height).internal().edge(0);
+            self.node_mut(child, self.height - 1).leaf_mut().orphan();
+            // SAFETY: `root` is the empty internal root detached above and owned by `self`.
+            unsafe { free_node(root, self.height, &*self.alloc) };
+            (self.root, self.height) = (Some(child), self.height - 1);
         }
+    }
+
+    /// Takes the entry at `at` out and restores the least fill; runs no user code.
+    fn remove_at(&mut self, at: At<K, V>) -> (K, V) {
+        let (leaf, entry) = if at.height == 0 {
+            let entry = self.node_mut(at.node, 0).leaf_mut().remove_kv(at.idx);
+            (at.node, entry)
+        } else {
+            let gap = self.node_ref(at.node, at.height).gap_before(at.idx);
+            let mut at_ptr = at.node;
+            let mut leaf_ptr = gap.leaf;
+            debug_assert_ne!(at_ptr, leaf_ptr);
+            // SAFETY: `at.height > 0` and `gap.leaf` is at height 0, so they are distinct live
+            // nodes owned exclusively by `self`.
+            let (at_leaf, pred_leaf) = unsafe { (at_ptr.0.as_mut(), leaf_ptr.0.as_mut()) };
+            at_leaf.swap_entry_with(at.idx, pred_leaf, gap.idx - 1);
+            let entry = pred_leaf.remove_kv(gap.idx - 1);
+            (gap.leaf, entry)
+        };
+        self.len -= 1;
+        self.rebalance(leaf);
+        entry
     }
 
     /// From a leaf that lost an entry up: a node under the least fill borrows from a sibling
     /// that has one to spare, else merges with one, which takes an entry from its parent; the
     /// root goes when it empties.
-    unsafe fn rebalance(&mut self, leaf: Node<K, V>) {
-        let (mut node, mut height) = (leaf, 0);
-        // SAFETY: every node visited is this map's: the leaf, then the parents.
-        unsafe {
-            loop {
-                let n = len(node);
-                let Some((up, at)) = parent(node) else {
-                    if n == 0 {
-                        if height == 0 {
-                            free_node(node, 0, &*self.alloc);
-                            (self.root, self.height) = (None, 0);
-                        } else {
-                            let child = edge_at(node, 0);
-                            orphan(child);
-                            free_node(node, height, &*self.alloc);
-                            (self.root, self.height) = (Some(child), self.height - 1);
-                        }
-                    }
-                    return;
-                };
-                if n >= MIN {
-                    return;
+    fn rebalance(&mut self, leaf: Node<K, V>) {
+        let mut cur_ptr = leaf;
+        let mut height = 0usize;
+        loop {
+            let (n, parent) = {
+                let r = self.node_ref(cur_ptr, height);
+                (r.leaf().len(), r.leaf().parent())
+            };
+            let Some((up_ptr, at)) = parent else {
+                if n == 0 {
+                    self.pop_empty_root();
                 }
-                if at > 0 && len(edge_at(up, at - 1)) > MIN {
-                    rotate_right(up, at - 1, height);
-                    return;
-                }
-                if at < len(up) && len(edge_at(up, at + 1)) > MIN {
-                    rotate_left(up, at, height);
-                    return;
-                }
-                merge(up, if at > 0 { at - 1 } else { at }, height, &*self.alloc);
-                #[cfg(test)]
-                {
-                    self.len -= plant::take_lost();
-                }
-                (node, height) = (up, height + 1);
+                return;
+            };
+            if n >= MIN {
+                return;
             }
+            let (can_borrow_left, can_borrow_right) = {
+                let up_ref = self.node_ref(up_ptr, height + 1);
+                (
+                    at > 0 && up_ref.child(at - 1).leaf().len() > MIN,
+                    at < up_ref.leaf().len() && up_ref.child(at + 1).leaf().len() > MIN,
+                )
+            };
+            if can_borrow_left {
+                self.node_mut(up_ptr, height + 1).internal_mut().rotate_right(at - 1, height);
+                return;
+            }
+            if can_borrow_right {
+                self.node_mut(up_ptr, height + 1).internal_mut().rotate_left(at, height);
+                return;
+            }
+            let merge_at = if at > 0 { at - 1 } else { at };
+            let mut up_node = NodeMut { ptr: up_ptr, height: height + 1, _borrow: PhantomData };
+            up_node.internal_mut().merge(up_ptr, merge_at, height, &*self.alloc);
+            #[cfg(test)]
+            {
+                self.len -= plant::take_lost();
+            }
+            (cur_ptr, height) = (up_ptr, height + 1);
         }
     }
 
     /// Frees roots left with no entries: an internal one gives way to its only child.
-    unsafe fn drop_empty_roots(&mut self) {
-        // SAFETY: the root is this map's.
-        unsafe {
-            while let Some(root) = self.root
-                && len(root) == 0
-            {
-                if self.height == 0 {
-                    free_node(root, 0, &*self.alloc);
-                    (self.root, self.height) = (None, 0);
-                } else {
-                    let child = edge_at(root, 0);
-                    orphan(child);
-                    free_node(root, self.height, &*self.alloc);
-                    (self.root, self.height) = (Some(child), self.height - 1);
-                }
-            }
+    fn drop_empty_roots(&mut self) {
+        while let Some(root) = self.root
+            && self.node_ref(root, self.height).leaf().len() == 0
+        {
+            self.pop_empty_root();
         }
     }
 
     /// After a cut that left the right border's nodes with any number of entries: from the root
     /// down, each border child takes from or merges with its left sibling until it holds more
-    /// than the least fill, so a merge below it leaves it at the least fill or more. A sibling
-    /// off the border holds at least the least fill, so a merge (when the two fit one node)
-    /// gives more than it, and a theft (when they do not) leaves the sibling at it.
-    unsafe fn fix_right_border(&mut self) {
-        // SAFETY: the nodes are this map's; the border's nodes but the root are fixed before
-        // their children are looked at.
-        unsafe {
-            self.drop_empty_roots();
-            let Some(mut node) = self.root else { return };
-            let mut height = self.height;
-            while height > 0 {
-                let n = len(node);
-                let mut child = edge_at(node, n);
-                let c = len(child);
-                if c <= MIN {
-                    let sibling = edge_at(node, n - 1);
-                    if len(sibling) + c < CAPACITY {
-                        merge(node, n - 1, height - 1, &*self.alloc);
-                        child = sibling;
-                        if len(node) == 0 {
-                            orphan(child);
-                            free_node(node, height, &*self.alloc);
-                            (self.root, self.height) = (Some(child), self.height - 1);
-                        }
-                    } else {
-                        for _ in c..=MIN {
-                            rotate_right(node, n - 1, height - 1);
-                        }
+    /// than the least fill, so a merge below it leaves it at the least fill or more.
+    fn fix_right_border(&mut self) {
+        self.drop_empty_roots();
+        let Some(mut cur_ptr) = self.root else { return };
+        let mut height = self.height;
+        while height > 0 {
+            let cur_ref = self.node_ref(cur_ptr, height);
+            let n = cur_ref.leaf().len();
+            let mut child_ptr = cur_ref.internal().edge(n);
+            let c = cur_ref.child(n).leaf().len();
+            if c <= MIN {
+                let sibling_ptr = cur_ref.internal().edge(n - 1);
+                let sib_len = cur_ref.child(n - 1).leaf().len();
+                if sib_len + c < CAPACITY {
+                    let mut cur_node = NodeMut { ptr: cur_ptr, height, _borrow: PhantomData };
+                    cur_node.internal_mut().merge(cur_ptr, n - 1, height - 1, &*self.alloc);
+                    child_ptr = sibling_ptr;
+                    if self.node_ref(cur_ptr, height).leaf().len() == 0 {
+                        self.pop_empty_root();
+                    }
+                } else {
+                    let mut cur_node = NodeMut { ptr: cur_ptr, height, _borrow: PhantomData };
+                    let cur_int = cur_node.internal_mut();
+                    for _ in c..=MIN {
+                        cur_int.rotate_right(n - 1, height - 1);
                     }
                 }
-                (node, height) = (child, height - 1);
             }
+            (cur_ptr, height) = (child_ptr, height - 1);
         }
     }
 
     /// [`BTreeMap::fix_right_border`], mirrored: the left border, taking from right siblings.
-    unsafe fn fix_left_border(&mut self) {
-        // SAFETY: as `fix_right_border`.
-        unsafe {
-            self.drop_empty_roots();
-            let Some(mut node) = self.root else { return };
-            let mut height = self.height;
-            while height > 0 {
-                let child = edge_at(node, 0);
-                let c = len(child);
-                if c <= MIN {
-                    let sibling = edge_at(node, 1);
-                    if c + len(sibling) < CAPACITY {
-                        merge(node, 0, height - 1, &*self.alloc);
-                        if len(node) == 0 {
-                            orphan(child);
-                            free_node(node, height, &*self.alloc);
-                            (self.root, self.height) = (Some(child), self.height - 1);
-                        }
-                    } else {
-                        for _ in c..=MIN {
-                            rotate_left(node, 0, height - 1);
-                        }
+    fn fix_left_border(&mut self) {
+        self.drop_empty_roots();
+        let Some(mut cur_ptr) = self.root else { return };
+        let mut height = self.height;
+        while height > 0 {
+            let cur_ref = self.node_ref(cur_ptr, height);
+            let child_ptr = cur_ref.internal().edge(0);
+            let c = cur_ref.child(0).leaf().len();
+            if c <= MIN {
+                let sib_len = cur_ref.child(1).leaf().len();
+                if c + sib_len < CAPACITY {
+                    let mut cur_node = NodeMut { ptr: cur_ptr, height, _borrow: PhantomData };
+                    cur_node.internal_mut().merge(cur_ptr, 0, height - 1, &*self.alloc);
+                    if self.node_ref(cur_ptr, height).leaf().len() == 0 {
+                        self.pop_empty_root();
+                    }
+                } else {
+                    let mut cur_node = NodeMut { ptr: cur_ptr, height, _borrow: PhantomData };
+                    let cur_int = cur_node.internal_mut();
+                    for _ in c..=MIN {
+                        cur_int.rotate_left(0, height - 1);
                     }
                 }
-                (node, height) = (child, height - 1);
             }
+            (cur_ptr, height) = (child_ptr, height - 1);
         }
     }
 }
@@ -1074,9 +1602,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     where
         K: Borrow<Q>,
     {
-        let root = self.root?;
-        // SAFETY: the tree is live.
-        unsafe { search_tree(root, self.height, key).ok() }
+        self.root_ref()?.search(key).ok()
     }
 
     pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
@@ -1084,8 +1610,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         K: Borrow<Q>,
     {
         let at = self.find(key)?;
-        // SAFETY: an entry of this map, borrowed with it.
-        Some(unsafe { &*val_at(at.node, at.idx) })
+        Some(self.node_ref(at.node, at.height).leaf().val_ref(at.idx))
     }
 
     pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
@@ -1093,8 +1618,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         K: Borrow<Q>,
     {
         let at = self.find(key)?;
-        // SAFETY: as `get`.
-        Some(unsafe { (&*key_at(at.node, at.idx), &*val_at(at.node, at.idx)) })
+        Some(self.node_ref(at.node, at.height).leaf().key_val(at.idx))
     }
 
     pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
@@ -1102,8 +1626,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         K: Borrow<Q>,
     {
         let at = self.find(key)?;
-        // SAFETY: an entry of this map, borrowed mutably with it.
-        Some(unsafe { &mut *val_at(at.node, at.idx) })
+        Some(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx))
     }
 
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
@@ -1147,28 +1670,32 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     where
         K: Borrow<Q>,
     {
-        let gap = match self.root {
-            None => None,
-            // SAFETY: the tree is live.
-            Some(root) => match unsafe { search_tree(root, self.height, key) } {
-                // SAFETY: an entry of this map, borrowed mutably with it.
-                Ok(at) => return Ok(unsafe { &mut *val_at(at.node, at.idx) }),
-                Err(gap) => Some(gap),
+        let found = match self.root_ref() {
+            None => Err(None),
+            Some(root) => match root.search(key) {
+                Ok(at) => Ok(at),
+                Err(gap) => Err(Some(gap)),
             },
         };
-        let (owned, value) = make(key);
-        if owned.borrow().cmp(key) != Ordering::Equal {
-            panic!("BTreeMap::get_or_insert_with: `make` gave a key not equal to the one looked up");
+        match found {
+            Ok(at) => Ok(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx)),
+            Err(gap) => {
+                let (owned, value) = make(key);
+                if owned.borrow().cmp(key) != Ordering::Equal {
+                    panic!("BTreeMap::get_or_insert_with: `make` gave a key not equal to the one looked up");
+                }
+                // The gap is where any key equal to `key` goes, and nothing changed the map since.
+                VacantEntry { key: owned, gap, map: self }.try_insert(value)
+            }
         }
-        // The gap is where any key equal to `key` goes, and nothing changed the map since.
-        VacantEntry { key: owned, gap, map: self }.try_insert(value)
     }
 
     /// The entry for `key`, there or not.
-    pub fn entry(&mut self, key: K) -> Entry<'_, K, V, A> {
-        let Some(root) = self.root else { return Entry::Vacant(VacantEntry { key, gap: None, map: self }) };
-        // SAFETY: the tree is live.
-        match unsafe { search_tree(root, self.height, &key) } {
+    pub fn entry(#[blaze::consumes] &mut self, key: K) -> Entry<'_, K, V, A> {
+        let Some(root) = self.root_ref() else {
+            return Entry::Vacant(VacantEntry { key, gap: None, map: self });
+        };
+        match root.search(&key) {
             Ok(at) => Entry::Occupied(OccupiedEntry { at, map: self }),
             Err(gap) => Entry::Vacant(VacantEntry { key, gap: Some(gap), map: self }),
         }
@@ -1176,7 +1703,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// Puts `value` under `key`, giving back the value it replaced (the key already there is
     /// kept); or, when a node could not be had, the pair, with the map as it was.
-    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
+    pub fn try_insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Result<Option<V>, Refused<(K, V)>> {
         match self.entry(key) {
             Entry::Occupied(mut there) => Ok(Some(there.insert(value))),
             Entry::Vacant(free) => free.try_insert(value).map(|_| None),
@@ -1185,32 +1712,31 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// [`BTreeMap::try_insert`], panicking with the [`AllocFailure`].
     #[track_caller]
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Option<V> {
         match self.try_insert(key, value) {
             Ok(old) => old,
             Err(refused) => fail(refused.why),
         }
     }
 
-    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    pub fn remove<Q: Ord + ?Sized>(#[blaze::consumes] &mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
         self.remove_entry(key).map(|(_, value)| value)
     }
 
-    pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    pub fn remove_entry<Q: Ord + ?Sized>(#[blaze::consumes] &mut self, key: &Q) -> Option<(K, V)>
     where
         K: Borrow<Q>,
     {
         let at = self.find(key)?;
-        // SAFETY: `find` found it in this map.
-        Some(unsafe { self.remove_at(at) })
+        Some(self.remove_at(at))
     }
 
-    /// The span of `range`; panics, as std's does, on a range whose start is past its end or
-    /// that starts and ends at one excluded key.
-    fn span_of<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: &R) -> Option<Span<K, V>>
+    /// The bounding gaps of `range`; panics, as std's does, on a range whose start is past its
+    /// end or that starts and ends at one excluded key.
+    fn range_gaps<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: &R) -> Option<(Gap<K, V>, Gap<K, V>)>
     where
         K: Borrow<Q>,
     {
@@ -1224,63 +1750,54 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                 Ordering::Less | Ordering::Equal => {}
             }
         }
-        let root = self.root?;
-        // SAFETY: the tree is live; the gaps are found before the span is used.
-        unsafe {
-            let front = match start {
-                Bound::Included(s) => seek(root, self.height, s, false),
-                Bound::Excluded(s) => seek(root, self.height, s, true),
-                Bound::Unbounded => first_gap(root, self.height),
-            };
-            let back = match end {
-                Bound::Included(e) => seek(root, self.height, e, true),
-                Bound::Excluded(e) => seek(root, self.height, e, false),
-                Bound::Unbounded => last_gap(root, self.height),
-            };
-            Some(Span { front, back })
-        }
+        let root = self.root_ref()?;
+        let front = match start {
+            Bound::Included(s) => root.seek(s, false),
+            Bound::Excluded(s) => root.seek(s, true),
+            Bound::Unbounded => root.first_gap(),
+        };
+        let back = match end {
+            Bound::Included(e) => root.seek(e, true),
+            Bound::Excluded(e) => root.seek(e, false),
+            Bound::Unbounded => root.last_gap(),
+        };
+        Some((front, back))
     }
 
     pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> Range<'_, K, V>
     where
         K: Borrow<Q>,
     {
-        Range { span: self.span_of(&range), _borrow: PhantomData }
+        Range { span: self.range_gaps(&range).map(|(front, back)| SpanRef::new(front, back)) }
     }
 
     pub fn range_mut<Q: Ord + ?Sized, R: RangeBounds<Q>>(&mut self, range: R) -> RangeMut<'_, K, V>
     where
         K: Borrow<Q>,
     {
-        RangeMut { span: self.span_of(&range), _borrow: PhantomData }
+        RangeMut { span: self.range_gaps(&range).map(|(front, back)| SpanMut::new(front, back)) }
     }
 
     /// Keeps the entries `keep` says to, in order. A panic in `keep` or in a dropped value's
     /// drop leaves the map holding the entries not yet taken out.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let Some(root) = self.root else { return };
-        // SAFETY: the tree is live.
-        let mut gap = unsafe { first_gap(root, self.height) };
+        let Some(root) = self.root_ref() else { return };
+        let mut gap = root.first_gap();
         // Entries after `gap`, each looked at once.
         let mut after = self.len;
         while after > 0 {
             after -= 1;
-            // SAFETY: `after + 1` entries follow the gap, in this map.
-            let at = unsafe { next_kv(gap) };
-            // SAFETY: the entry is live; `keep` borrows it for the call only.
-            let (k, v) = unsafe { (&*key_at(at.node, at.idx), &mut *val_at(at.node, at.idx)) };
+            let at = self.node_ref(gap.leaf, 0).next_kv(gap.idx);
+            let (k, v) = self.node_mut(at.node, at.height).into_leaf_mut().entry_mut(at.idx);
             if keep(k, v) {
-                // SAFETY: as above.
-                gap = unsafe { gap_after(at) };
+                gap = self.node_ref(at.node, at.height).gap_after(at.idx);
                 continue;
             }
-            // SAFETY: an entry of this map.
-            let (key, value) = unsafe { self.remove_at(at) };
+            let (key, value) = self.remove_at(at);
             drop(value);
-            let Some(root) = self.root else { return };
+            let Some(root) = self.root_ref() else { return };
             // The rebalance moved entries: the rest follow the gap where the key was.
-            // SAFETY: the tree is live.
-            gap = unsafe { seek(root, self.height, &key, false) };
+            gap = root.seek(&key, false);
         }
     }
 
@@ -1289,7 +1806,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     /// had: the entries not yet moved are dropped.
     pub fn append<B: Allocator>(&mut self, other: &mut BTreeMap<K, V, B>) {
         let (root, height, len) = (other.root.take(), mem::take(&mut other.height), mem::take(&mut other.len));
-        // SAFETY: the nodes were `other`'s, which no longer holds them; they are its allocator's.
+        // SAFETY: the nodes belonged exclusively to `other` and were allocated from `other.alloc`.
         let theirs = unsafe { IntoIter::from_root(root, height, len, &*other.alloc) };
         for (key, value) in theirs {
             self.insert(key, value);
@@ -1306,68 +1823,70 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         A: AllocatorClone,
     {
         let mut right = BTreeMap::new_in((*self.alloc).clone());
-        let Some(root) = self.root else { return Ok(right) };
+        let Some(root) = self.root_ref() else { return Ok(right) };
         // The cut's place on each level, from the root down.
         let mut cuts: FixedVec<usize, MOST_NODES> = FixedVec::new();
-        let mut node = root;
-        for height in (0..=self.height).rev() {
-            // SAFETY: the node is live; above the leaves it is internal.
-            let i = unsafe { count_below(node, key, false) };
-            if cuts.push(i).is_err() {
-                unreachable!("a tree is at most {MOST_HEIGHT} high");
+        let mut cur = root;
+        loop {
+            let i = cur.leaf().count_below(key, false);
+            let pushed = cuts.push(i).is_ok();
+            debug_assert!(pushed, "a tree is at most {MOST_HEIGHT} high");
+            if cur.height == 0 {
+                break;
             }
-            if height > 0 {
-                // SAFETY: as above.
-                node = unsafe { edge_at(node, i) };
-            }
+            cur = cur.child(i);
         }
+        let root_ptr = root.ptr;
         let mut spares = Spares::make(true, self.height, &*self.alloc)?;
-        // SAFETY: from here on no user code runs. Each level's node keeps the entries before the
-        // cut and edge `i`, whose part after the cut is the next level's new node; the new nodes
-        // take the rest, so both trees have the old height and their borders are fixed after.
-        unsafe {
-            let (mut left, mut above, mut top) = (root, None, None);
-            for (level, &i) in cuts.iter().enumerate() {
-                let height = self.height - level;
-                let new = if height == 0 { spares.leaf() } else { spares.internal() };
-                let n = len(left);
-                move_kv(left, i, new, 0, n - i);
-                if height > 0 {
-                    move_edges(left, i + 1, new, 1, n - i);
-                    adopt(new, 1, n - i);
-                }
-                set_len(left, i);
-                set_len(new, n - i);
-                match above {
-                    Some(up) => set_edge(up, 0, new),
-                    None => top = Some(new),
-                }
-                above = Some(new);
-                if height > 0 {
-                    left = edge_at(left, i);
+        let mut left_node: NodeMut<'_, K, V> = NodeMut { ptr: root_ptr, height: self.height, _borrow: PhantomData };
+        let mut above: Option<(Node<K, V>, usize)> = None;
+        let mut top: Option<Node<K, V>> = None;
+        for (level, &i) in cuts.iter().enumerate() {
+            let height = self.height - level;
+            let mut new = if height == 0 { spares.take_leaf() } else { spares.take_internal(height) };
+            let new_ptr = new.ptr;
+            if height == 0 {
+                left_node.leaf_mut().move_suffix_to(i, new.leaf_mut());
+            } else {
+                let left_int = left_node.internal_mut();
+                let n = left_int.leaf.len();
+                let moved = n - i;
+                let new_int = new.internal_mut();
+                left_int.leaf.move_suffix_to(i, &mut new_int.leaf);
+                left_int.copy_edges_to(i + 1, new_int, 1, moved);
+                if moved > 0 {
+                    new_int.adopt(new_ptr, 1, moved);
                 }
             }
-            spares.free(&*self.alloc);
-            (right.root, right.height) = (top, self.height);
-            self.fix_right_border();
-            // A planted merge's lost entries: this side's are taken from its length, the other
-            // side's length is counted below.
-            #[cfg(test)]
-            {
-                self.len -= plant::take_lost();
+            match above {
+                Some((up_ptr, up_h)) => {
+                    let mut up = NodeMut { ptr: up_ptr, height: up_h, _borrow: PhantomData };
+                    up.internal_mut().set_edge(up_ptr, 0, new_ptr);
+                }
+                None => top = Some(new_ptr),
             }
-            right.fix_left_border();
-            #[cfg(test)]
-            {
-                plant::take_lost();
+            above = Some((new_ptr, height));
+            if height > 0 {
+                left_node = left_node.into_child(i);
             }
-            let moved = match right.root {
-                Some(root) => count_entries(root, right.height),
-                None => 0,
-            };
-            right.len = moved;
-            self.len -= moved;
         }
+        drop(spares);
+        (right.root, right.height) = (top, self.height);
+        self.fix_right_border();
+        // A planted merge's lost entries: this side's are taken from its length, the other
+        // side's length is counted below.
+        #[cfg(test)]
+        {
+            self.len -= plant::take_lost();
+        }
+        right.fix_left_border();
+        #[cfg(test)]
+        {
+            plant::take_lost();
+        }
+        let moved = right.root_ref().map_or(0, NodeRef::count_entries);
+        right.len = moved;
+        self.len -= moved;
         Ok(right)
     }
 
@@ -1386,45 +1905,34 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// Puts `(key, value)` in the empty map.
     fn try_insert_first(&mut self, key: K, value: V) -> Result<(Node<K, V>, usize), Refused<(K, V)>> {
-        let leaf = match new_node::<K, V, A>(0, &*self.alloc) {
+        let mut leaf = match OwnedNode::<K, V>::new(0, &*self.alloc) {
             Ok(leaf) => leaf,
             Err(why) => return Err(Refused { value: (key, value), why }),
         };
-        // SAFETY: the leaf is fresh, with room.
-        unsafe {
-            key_at(leaf, 0).write(key);
-            val_at(leaf, 0).write(value);
-            set_len(leaf, 1);
-        }
-        (self.root, self.height, self.len) = (Some(leaf), 0, 1);
-        Ok((leaf, 0))
+        leaf.leaf_mut().push_kv(key, value);
+        let ptr = leaf.ptr;
+        (self.root, self.height, self.len) = (Some(ptr), 0, 1);
+        Ok((ptr, 0))
     }
 
     /// Puts `(key, value)` in at `idx` of `leaf`, splitting full nodes on the way up: where the
     /// entry ended up, or the pair back when the nodes the splits need could not be had (made
     /// before anything moves, so the map is as it was).
-    ///
-    /// # Safety
-    ///
-    /// `leaf` is a leaf of this map and `idx` the place of `key` in it.
-    unsafe fn insert_at(&mut self, leaf: Node<K, V>, idx: usize, key: K, value: V) -> Result<(Node<K, V>, usize), Refused<(K, V)>> {
+    fn insert_at(&mut self, leaf: Node<K, V>, idx: usize, key: K, value: V) -> Result<(Node<K, V>, usize), Refused<(K, V)>> {
         // Count the splits: every full node from the leaf up, and a new root when all are.
-        let (mut splits_leaf, mut internals) = (false, 0);
-        let (mut node, mut height) = (leaf, 0);
-        // SAFETY: the nodes climbed are this map's.
-        unsafe {
-            while len(node) == CAPACITY {
-                if height == 0 {
-                    splits_leaf = true;
-                } else {
+        let (mut splits_leaf, mut internals) = (false, 0usize);
+        let mut probe = self.node_ref(leaf, 0);
+        while probe.leaf().len() == CAPACITY {
+            if probe.height == 0 {
+                splits_leaf = true;
+            } else {
+                internals += 1;
+            }
+            match probe.parent() {
+                Some((up, _)) => probe = up,
+                None => {
                     internals += 1;
-                }
-                match parent(node) {
-                    Some((up, _)) => (node, height) = (up, height + 1),
-                    None => {
-                        internals += 1;
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -1432,63 +1940,69 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             Ok(spares) => spares,
             Err(why) => return Err(Refused { value: (key, value), why }),
         };
-        let (mut node, mut height, mut idx) = (leaf, 0, idx);
+        let mut cur = NodeMut { ptr: leaf, height: 0, _borrow: PhantomData };
+        let mut idx = idx;
         let (mut key, mut value, mut right) = (key, value, None);
         // Where the new entry went, once it is in a node and not the median going up.
         let mut landed: Option<(Node<K, V>, usize)> = None;
-        // SAFETY: no user code runs. A full node of 15 and the entry coming in make 16: 7 stay,
-        // the 8th goes up and 8 move to the new node. The entry lands in the left half (`idx <
-        // 7`), is the median (`idx == 7`), or lands in the right half.
-        let at = unsafe {
-            loop {
-                if len(node) < CAPACITY {
-                    fit(node, idx, key, value, right);
-                    break landed.unwrap_or((node, idx));
+        let at = loop {
+            if cur.leaf().len() < CAPACITY {
+                cur.fit(idx, key, value, right);
+                break landed.unwrap_or((cur.ptr, idx));
+            }
+            let height = cur.height;
+            let mut new = if height == 0 { spares.take_leaf() } else { spares.take_internal(height) };
+            let new_ptr = new.ptr;
+            let median = if idx < B - 1 {
+                let median = cur.split_into(&mut new, B - 2);
+                cur.fit(idx, key, value, right);
+                if landed.is_none() {
+                    landed = Some((cur.ptr, idx));
                 }
-                let new = if height == 0 { spares.leaf() } else { spares.internal() };
-                let median = if idx < B - 1 {
-                    let median = split(node, new, height, B - 2);
-                    fit(node, idx, key, value, right);
-                    if landed.is_none() {
-                        landed = Some((node, idx));
-                    }
-                    median
-                } else if idx == B - 1 {
-                    move_kv(node, B - 1, new, 0, B);
-                    if let Some(right) = right {
-                        set_edge(new, 0, right);
-                        move_edges(node, B, new, 1, B);
-                        adopt(new, 1, B);
-                    }
-                    set_len(node, B - 1);
-                    set_len(new, B);
-                    (key, value)
+                median
+            } else if idx == B - 1 {
+                if height == 0 {
+                    cur.leaf_mut().move_suffix_to(B - 1, new.leaf_mut());
                 } else {
-                    let median = split(node, new, height, B - 1);
-                    fit(new, idx - B, key, value, right);
-                    if landed.is_none() {
-                        landed = Some((new, idx - B));
+                    let cur_int = cur.internal_mut();
+                    let new_int = new.internal_mut();
+                    cur_int.leaf.move_suffix_to(B - 1, &mut new_int.leaf);
+                    if let Some(right_child) = right {
+                        new_int.write_edge_slot(0, right_child);
+                        cur_int.copy_edges_to(B, new_int, 1, B);
+                        new_int.adopt(new_ptr, 0, B);
                     }
-                    median
-                };
-                match parent(node) {
-                    Some((up, at)) => {
-                        (node, height, idx) = (up, height + 1, at);
-                        (key, value) = median;
-                        right = Some(new);
-                    }
-                    None => {
-                        let root = spares.internal();
-                        set_edge(root, 0, node);
-                        fit(root, 0, median.0, median.1, Some(new));
-                        (self.root, self.height) = (Some(root), self.height + 1);
-                        break landed.unwrap_or((root, 0));
-                    }
+                }
+                (key, value)
+            } else {
+                let median = cur.split_into(&mut new, B - 1);
+                let mut new_mut = NodeMut { ptr: new_ptr, height, _borrow: PhantomData };
+                new_mut.fit(idx - B, key, value, right);
+                if landed.is_none() {
+                    landed = Some((new_ptr, idx - B));
+                }
+                median
+            };
+            let cur_ptr = cur.ptr;
+            match cur.into_parent() {
+                Some((up, at)) => {
+                    cur = up;
+                    idx = at;
+                    (key, value) = median;
+                    right = Some(new_ptr);
+                }
+                None => {
+                    let mut root = spares.take_internal(self.height + 1);
+                    let root_ptr = root.ptr;
+                    let root_int = root.internal_mut();
+                    root_int.set_edge(root_ptr, 0, cur_ptr);
+                    root_int.fit_entry(root_ptr, 0, median.0, median.1, new_ptr);
+                    (self.root, self.height) = (Some(root_ptr), self.height + 1);
+                    break landed.unwrap_or((root_ptr, 0));
                 }
             }
         };
-        // SAFETY: the spares are `alloc`'s and hold nothing (none are left).
-        unsafe { spares.free(&*self.alloc) };
+        drop(spares);
         self.len += 1;
         Ok(at)
     }
@@ -1501,7 +2015,7 @@ unsafe impl<#[may_dangle] K, #[may_dangle] V, A: Allocator> Drop for BTreeMap<K,
     fn drop(&mut self) {
         // SAFETY: the allocator is taken once, here, and the map is not used after.
         let alloc = unsafe { ManuallyDrop::take(&mut self.alloc) };
-        // SAFETY: the nodes are this map's and its allocator's.
+        // SAFETY: the nodes belonged exclusively to `self` and were allocated from `alloc`.
         drop(unsafe { IntoIter::from_root(self.root.take(), self.height, self.len, alloc) });
     }
 }
@@ -1598,7 +2112,7 @@ impl<K, V, A: Allocator> IntoIterator for BTreeMap<K, V, A> {
         let mut map = ManuallyDrop::new(self);
         // SAFETY: the allocator is taken once and the map is never dropped.
         let alloc = unsafe { ManuallyDrop::take(&mut map.alloc) };
-        // SAFETY: the nodes were the map's and are its allocator's.
+        // SAFETY: the nodes belonged exclusively to `map` and were allocated from `alloc`.
         unsafe { IntoIter::from_root(map.root, map.height, map.len, alloc) }
     }
 }
@@ -1691,21 +2205,18 @@ impl<'a, K: Ord, V, A: Allocator> VacantEntry<'a, K, V, A> {
 
     /// Puts `value` in under the key: a borrow of it, or the pair back when a node could not be
     /// had, with the map as it was.
-    pub fn try_insert(self, value: V) -> Result<&'a mut V, Refused<(K, V)>> {
+    pub fn try_insert(#[blaze::consumes] self, #[blaze::consumes] value: V) -> Result<&'a mut V, Refused<(K, V)>> {
         let VacantEntry { key, gap, map } = self;
         let (node, idx) = match gap {
             None => map.try_insert_first(key, value)?,
-            // SAFETY: the gap was found for the key in this map, unchanged since: the entry
-            // borrows it.
-            Some(gap) => unsafe { map.insert_at(gap.leaf, gap.idx, key, value)? },
+            Some(gap) => map.insert_at(gap.leaf, gap.idx, key, value)?,
         };
-        // SAFETY: the entry just written, in a map borrowed for `'a`.
-        Ok(unsafe { &mut *val_at(node, idx) })
+        Ok(map.node_mut(node, 0).into_leaf_mut().val_mut(idx))
     }
 
     /// [`VacantEntry::try_insert`], panicking with the [`AllocFailure`].
     #[track_caller]
-    pub fn insert(self, value: V) -> &'a mut V {
+    pub fn insert(#[blaze::consumes] self, #[blaze::consumes] value: V) -> &'a mut V {
         match self.try_insert(value) {
             Ok(value) => value,
             Err(refused) => fail(refused.why),
@@ -1715,23 +2226,19 @@ impl<'a, K: Ord, V, A: Allocator> VacantEntry<'a, K, V, A> {
 
 impl<'a, K: Ord, V, A: Allocator> OccupiedEntry<'a, K, V, A> {
     pub fn key(&self) -> &K {
-        // SAFETY: the entry is the map's, borrowed with it.
-        unsafe { &*key_at(self.at.node, self.at.idx) }
+        self.map.node_ref(self.at.node, self.at.height).leaf().key_ref(self.at.idx)
     }
 
     pub fn get(&self) -> &V {
-        // SAFETY: as `key`.
-        unsafe { &*val_at(self.at.node, self.at.idx) }
+        self.map.node_ref(self.at.node, self.at.height).leaf().val_ref(self.at.idx)
     }
 
     pub fn get_mut(&mut self) -> &mut V {
-        // SAFETY: as `key`, borrowed mutably.
-        unsafe { &mut *val_at(self.at.node, self.at.idx) }
+        self.map.node_mut(self.at.node, self.at.height).into_leaf_mut().val_mut(self.at.idx)
     }
 
     pub fn into_mut(self) -> &'a mut V {
-        // SAFETY: the map is borrowed mutably for `'a`.
-        unsafe { &mut *val_at(self.at.node, self.at.idx) }
+        self.map.node_mut(self.at.node, self.at.height).into_leaf_mut().val_mut(self.at.idx)
     }
 
     /// Puts `value` in place of the one there, given back.
@@ -1740,8 +2247,7 @@ impl<'a, K: Ord, V, A: Allocator> OccupiedEntry<'a, K, V, A> {
     }
 
     pub fn remove_entry(self) -> (K, V) {
-        // SAFETY: the entry is the map's, unchanged since it was found.
-        unsafe { self.map.remove_at(self.at) }
+        self.map.remove_at(self.at)
     }
 
     pub fn remove(self) -> V {
@@ -1754,19 +2260,18 @@ impl<'a, K: Ord, V, A: Allocator> OccupiedEntry<'a, K, V, A> {
 
 /// The entries in order, borrowed; from either end.
 pub struct Iter<'a, K, V> {
-    span: Option<Span<K, V>>,
+    span: Option<SpanRef<'a, K, V>>,
     left: usize,
-    _borrow: PhantomData<&'a (K, V)>,
 }
 
 // SAFETY: it hands out `&K` and `&V` only.
 unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
-// SAFETY: as above.
+// SAFETY: it hands out `&K` and `&V` only.
 unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
-        Iter { span: self.span, left: self.left, _borrow: PhantomData }
+        Iter { span: self.span, left: self.left }
     }
 }
 
@@ -1778,11 +2283,7 @@ impl<'a, K: 'a, V: 'a> Iterator for Iter<'a, K, V> {
             return None;
         }
         self.left -= 1;
-        // SAFETY: `left + 1` entries are in the span, of a map borrowed for `'a`.
-        unsafe {
-            let at = self.span.as_mut()?.next()?;
-            Some((&*key_at(at.node, at.idx), &*val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1796,11 +2297,7 @@ impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Iter<'a, K, V> {
             return None;
         }
         self.left -= 1;
-        // SAFETY: as `next`.
-        unsafe {
-            let at = self.span.as_mut()?.next_back()?;
-            Some((&*key_at(at.node, at.idx), &*val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next_back()
     }
 }
 
@@ -1813,9 +2310,8 @@ impl<'a, K: 'a, V: 'a> FusedIterator for Iter<'a, K, V> {}
 
 /// The entries in order, values borrowed mutably; from either end.
 pub struct IterMut<'a, K, V> {
-    span: Option<Span<K, V>>,
+    span: Option<SpanMut<'a, K, V>>,
     left: usize,
-    _borrow: PhantomData<(&'a K, &'a mut V)>,
 }
 
 // SAFETY: it hands out `&K` and `&mut V`, each entry once.
@@ -1831,12 +2327,7 @@ impl<'a, K: 'a, V: 'a> Iterator for IterMut<'a, K, V> {
             return None;
         }
         self.left -= 1;
-        // SAFETY: as `Iter::next`, the map borrowed mutably; each entry is handed out once, the
-        // two ends never passing each other.
-        unsafe {
-            let at = self.span.as_mut()?.next()?;
-            Some((&*key_at(at.node, at.idx), &mut *val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1850,17 +2341,13 @@ impl<'a, K: 'a, V: 'a> DoubleEndedIterator for IterMut<'a, K, V> {
             return None;
         }
         self.left -= 1;
-        // SAFETY: as `next`.
-        unsafe {
-            let at = self.span.as_mut()?.next_back()?;
-            Some((&*key_at(at.node, at.idx), &mut *val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next_back()
     }
 }
 
 impl<'a, K: 'a, V: 'a> ExactSizeIterator for IterMut<'a, K, V> {}
 
-// SAFETY: as `Iter`'s.
+// SAFETY: `size_hint` is `left`, lowered by one on each step.
 unsafe impl<K, V> core::iter::TrustedLen for IterMut<'_, K, V> {}
 
 impl<'a, K: 'a, V: 'a> FusedIterator for IterMut<'a, K, V> {}
@@ -1969,18 +2456,17 @@ impl<'a, K: 'a, V: 'a> FusedIterator for ValuesMut<'a, K, V> {}
 
 /// The entries of a range of keys, in order; from either end.
 pub struct Range<'a, K, V> {
-    span: Option<Span<K, V>>,
-    _borrow: PhantomData<&'a (K, V)>,
+    span: Option<SpanRef<'a, K, V>>,
 }
 
-// SAFETY: as `Iter`.
+// SAFETY: it hands out `&K` and `&V` only.
 unsafe impl<K: Sync, V: Sync> Send for Range<'_, K, V> {}
-// SAFETY: as `Iter`.
+// SAFETY: it hands out `&K` and `&V` only.
 unsafe impl<K: Sync, V: Sync> Sync for Range<'_, K, V> {}
 
 impl<K, V> Clone for Range<'_, K, V> {
     fn clone(&self) -> Self {
-        Range { span: self.span, _borrow: PhantomData }
+        Range { span: self.span }
     }
 }
 
@@ -1988,22 +2474,13 @@ impl<'a, K: 'a, V: 'a> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        // SAFETY: the span's ends are gaps of a map borrowed for `'a`; an entry lies between
-        // them when they differ.
-        unsafe {
-            let at = self.span.as_mut()?.next()?;
-            Some((&*key_at(at.node, at.idx), &*val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next()
     }
 }
 
 impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Range<'a, K, V> {
     fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
-        // SAFETY: as `next`.
-        unsafe {
-            let at = self.span.as_mut()?.next_back()?;
-            Some((&*key_at(at.node, at.idx), &*val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next_back()
     }
 }
 
@@ -2011,35 +2488,25 @@ impl<'a, K: 'a, V: 'a> FusedIterator for Range<'a, K, V> {}
 
 /// The entries of a range of keys, values borrowed mutably.
 pub struct RangeMut<'a, K, V> {
-    span: Option<Span<K, V>>,
-    _borrow: PhantomData<(&'a K, &'a mut V)>,
+    span: Option<SpanMut<'a, K, V>>,
 }
 
-// SAFETY: as `IterMut`.
+// SAFETY: it hands out `&K` and `&mut V`, each entry once.
 unsafe impl<K: Sync, V: Send> Send for RangeMut<'_, K, V> {}
-// SAFETY: as `IterMut`.
+// SAFETY: `&RangeMut` gives nothing.
 unsafe impl<K: Sync, V: Sync> Sync for RangeMut<'_, K, V> {}
 
 impl<'a, K: 'a, V: 'a> Iterator for RangeMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
 
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        // SAFETY: as `Range::next`, the map borrowed mutably; the ends never pass each other, so
-        // each entry is handed out once.
-        unsafe {
-            let at = self.span.as_mut()?.next()?;
-            Some((&*key_at(at.node, at.idx), &mut *val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next()
     }
 }
 
 impl<'a, K: 'a, V: 'a> DoubleEndedIterator for RangeMut<'a, K, V> {
     fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
-        // SAFETY: as `next`.
-        unsafe {
-            let at = self.span.as_mut()?.next_back()?;
-            Some((&*key_at(at.node, at.idx), &mut *val_at(at.node, at.idx)))
-        }
+        self.span.as_mut()?.next_back()
     }
 }
 
@@ -2047,7 +2514,7 @@ impl<'a, K: 'a, V: 'a> FusedIterator for RangeMut<'a, K, V> {}
 
 /// The entries in order, owned; from either end. Each node is freed as both ends have left it.
 pub struct IntoIter<K, V, A: Allocator> {
-    span: Option<Span<K, V>>,
+    ends: Option<(Gap<K, V>, Gap<K, V>)>,
     left: usize,
     alloc: A,
     _owns: PhantomData<(K, V)>,
@@ -2064,9 +2531,11 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
     /// The caller gives up the tree under `root` (`height`, `len` entries, no parent), whose
     /// nodes are `alloc`'s.
     unsafe fn from_root(root: Option<Node<K, V>>, height: usize, len: usize, alloc: A) -> IntoIter<K, V, A> {
-        // SAFETY: the tree is live.
-        let span = root.map(|root| unsafe { Span::whole(root, height) });
-        IntoIter { span, left: len, alloc, _owns: PhantomData }
+        let ends = root.map(|ptr| {
+            let root_ref: NodeRef<'_, K, V> = NodeRef { ptr, height, _borrow: PhantomData };
+            (root_ref.first_gap(), root_ref.last_gap())
+        });
+        IntoIter { ends, left: len, alloc, _owns: PhantomData }
     }
 
     /// The next entry, read out; the nodes the front climbs out of are freed, all their entries
@@ -2076,21 +2545,26 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
             return None;
         }
         self.left -= 1;
-        let span = self.span.as_mut()?;
-        // SAFETY: `left + 1` entries are left between the ends. A node the front climbs out of
-        // holds none of them and no gap of the back, and is freed once; its parent is read first.
-        unsafe {
-            let (mut node, mut idx, mut height) = (span.front.leaf, span.front.idx, 0);
-            while idx == len(node) {
-                let Some((up, at)) = parent(node) else { unreachable!("an entry is left after the front") };
-                free_node(node, height, &self.alloc);
-                (node, idx, height) = (up, at, height + 1);
-            }
-            let at = At { node, height, idx };
-            let entry = (key_at(node, idx).read(), val_at(node, idx).read());
-            span.front = gap_after(at);
-            Some(entry)
+        let (front, _) = self.ends.as_mut()?;
+        let (mut node, mut idx, mut height) = (front.leaf, front.idx, 0);
+        // SAFETY: `left + 1` entries remain between `front` and `back`; every node climbed out of
+        // is owned by `self`, holds no remaining entries, and has its parent read before freeing.
+        while idx == unsafe { node.raw_len() } {
+            // SAFETY: `node` is live and owned by `self`.
+            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
+                debug_assert!(false, "an entry is left after the front");
+                return None;
+            };
+            // SAFETY: `node` was allocated from `self.alloc` with `height`'s layout and is empty.
+            unsafe { free_node(node, height, &self.alloc) };
+            (node, idx, height) = (up, at, height + 1);
         }
+        let at = At { node, height, idx };
+        // SAFETY: `at` is an unyielded entry owned by `self`.
+        let entry = unsafe { node.raw_read_entry(idx) };
+        // SAFETY: `at` lies in the live portion of `self`'s tree.
+        *front = unsafe { gap_after_raw(at) };
+        Some(entry)
     }
 
     /// [`IntoIter::dying_next`] from the back.
@@ -2099,36 +2573,38 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
             return None;
         }
         self.left -= 1;
-        let span = self.span.as_mut()?;
-        // SAFETY: as `dying_next`, mirrored.
-        unsafe {
-            let (mut node, mut idx, mut height) = (span.back.leaf, span.back.idx, 0);
-            while idx == 0 {
-                let Some((up, at)) = parent(node) else { unreachable!("an entry is left before the back") };
-                free_node(node, height, &self.alloc);
-                (node, idx, height) = (up, at, height + 1);
-            }
-            let at = At { node, height, idx: idx - 1 };
-            let entry = (key_at(node, idx - 1).read(), val_at(node, idx - 1).read());
-            span.back = gap_before(at);
-            Some(entry)
+        let (_, back) = self.ends.as_mut()?;
+        let (mut node, mut idx, mut height) = (back.leaf, back.idx, 0);
+        while idx == 0 {
+            // SAFETY: `node` is live and owned by `self`.
+            let Some((up, at)) = (unsafe { node.raw_parent() }) else {
+                debug_assert!(false, "an entry is left before the back");
+                return None;
+            };
+            // SAFETY: `node` was allocated from `self.alloc` with `height`'s layout and is empty.
+            unsafe { free_node(node, height, &self.alloc) };
+            (node, idx, height) = (up, at, height + 1);
         }
+        let at = At { node, height, idx: idx - 1 };
+        // SAFETY: `at` is an unyielded entry owned by `self`.
+        let entry = unsafe { node.raw_read_entry(idx - 1) };
+        // SAFETY: `at` lies in the live portion of `self`'s tree.
+        *back = unsafe { gap_before_raw(at) };
+        Some(entry)
     }
 
     /// With every entry taken: frees the front's leaf and its parents, the only nodes left.
     fn free_rest(&mut self) {
-        let Some(span) = self.span.take() else { return };
-        let (mut node, mut height) = (span.front.leaf, 0);
-        // SAFETY: the nodes left are the front's leaf and the nodes above it; none holds an
-        // entry and each is freed once, its parent read first.
-        unsafe {
-            loop {
-                let up = parent(node);
-                free_node(node, height, &self.alloc);
-                match up {
-                    Some((up, _)) => (node, height) = (up, height + 1),
-                    None => break,
-                }
+        let Some((front, _)) = self.ends.take() else { return };
+        let (mut node, mut height) = (front.leaf, 0);
+        loop {
+            // SAFETY: the remaining spine nodes are owned by `self` and hold no entries.
+            let up = unsafe { node.raw_parent() };
+            // SAFETY: `node` was allocated from `self.alloc` with `height`'s layout.
+            unsafe { free_node(node, height, &self.alloc) };
+            match up {
+                Some((up, _)) => (node, height) = (up, height + 1),
+                None => break,
             }
         }
     }
@@ -2159,8 +2635,8 @@ unsafe impl<K, V, A: Allocator> core::iter::TrustedLen for IntoIter<K, V, A> {}
 
 impl<K, V, A: Allocator> FusedIterator for IntoIter<K, V, A> {}
 
-// SAFETY (`may_dangle`): as the map's: it drops the `K`s and `V`s it owns and reads nothing else
-// of them.
+// SAFETY (`may_dangle`): it drops the `K`s and `V`s it owns (`PhantomData<(K, V)>`) and reads
+// nothing else of them.
 unsafe impl<#[may_dangle] K, #[may_dangle] V, A: Allocator> Drop for IntoIter<K, V, A> {
     fn drop(&mut self) {
         // A panicking drop leaves the guard to drop the rest and free the nodes.
@@ -2502,21 +2978,18 @@ impl<K: Ord + fmt::Debug, V, A: Allocator> BTreeMap<K, V, A> {
     /// least fill and the root not empty, keys strictly increasing in order, each child pointing
     /// back at its parent and edge, and the length the count of entries.
     pub(crate) fn invariants(&self) -> Result<(), std::string::String> {
-        let Some(root) = self.root else {
+        let Some(root) = self.root_ref() else {
             return match (self.len, self.height) {
                 (0, 0) => Ok(()),
                 (len, height) => Err(std::format!("no root, but a length of {len} and a height of {height}")),
             };
         };
-        // SAFETY: the tree is live and borrowed.
-        unsafe {
-            if parent(root).is_some() {
-                return Err(std::string::String::from("the root has a parent"));
-            }
-            let count = check_node(root, self.height, None, None, true)?;
-            if count != self.len {
-                return Err(std::format!("{count} entries, but a length of {}", self.len));
-            }
+        if root.leaf().parent().is_some() {
+            return Err(std::string::String::from("the root has a parent"));
+        }
+        let count = check_tree(root)?;
+        if count != self.len {
+            return Err(std::format!("{count} entries, but a length of {}", self.len));
         }
         Ok(())
     }
@@ -2531,50 +3004,70 @@ impl<T: Ord + fmt::Debug, A: Allocator> BTreeSet<T, A> {
 }
 
 #[cfg(test)]
-unsafe fn check_node<K: Ord + fmt::Debug, V>(
-    node: Node<K, V>,
-    height: usize,
-    low: Option<&K>,
-    high: Option<&K>,
-    root: bool,
-) -> Result<usize, std::string::String> {
-    // SAFETY: the node is live, of this height.
-    unsafe {
-        let n = len(node);
-        if root && n == 0 {
+fn check_tree<'a, K: Ord + fmt::Debug, V>(root: NodeRef<'a, K, V>) -> Result<usize, std::string::String> {
+    struct Frame<'a, K, V> {
+        node: NodeRef<'a, K, V>,
+        low: Option<&'a K>,
+        high: Option<&'a K>,
+        next_edge: usize,
+    }
+    fn validate_node<'a, K: Ord + fmt::Debug, V>(
+        node: NodeRef<'a, K, V>,
+        low: Option<&'a K>,
+        high: Option<&'a K>,
+        is_root: bool,
+    ) -> Result<usize, std::string::String> {
+        let leaf = node.leaf();
+        let n = leaf.len();
+        if is_root && n == 0 {
             return Err(std::string::String::from("the root is empty"));
         }
-        if !root && n < MIN {
-            return Err(std::format!("a node at height {height} holds {n}, under {MIN}"));
+        if !is_root && n < MIN {
+            return Err(std::format!("a node at height {} holds {n}, under {MIN}", node.height));
         }
         let mut before = low;
-        for i in 0..n {
-            let key = &*key_at(node, i);
-            if let Some(before) = before
-                && before >= key
+        for key in leaf.keys_init() {
+            if let Some(prev) = before
+                && prev >= key
             {
-                return Err(std::format!("{key:?} at height {height} follows {before:?}"));
+                return Err(std::format!("{key:?} at height {} follows {prev:?}", node.height));
             }
             before = Some(key);
         }
         if let (Some(last), Some(high)) = (before, high)
             && last >= high
         {
-            return Err(std::format!("{last:?} at height {height} is not below {high:?}"));
+            return Err(std::format!("{last:?} at height {} is not below {high:?}", node.height));
         }
-        if height == 0 {
-            return Ok(n);
-        }
-        let mut count = n;
-        for i in 0..=n {
-            let child = edge_at(node, i);
-            if parent(child) != Some((node, i)) {
-                return Err(std::format!("edge {i} at height {height} points back elsewhere"));
-            }
-            let low = if i == 0 { low } else { Some(&*key_at(node, i - 1)) };
-            let high = if i == n { high } else { Some(&*key_at(node, i)) };
-            count += check_node(child, height - 1, low, high, false)?;
-        }
-        Ok(count)
+        Ok(n)
     }
+
+    let mut stack: FixedVec<Frame<'a, K, V>, MOST_NODES> = FixedVec::new();
+    let mut count = validate_node(root, None, None, true)?;
+    if root.height > 0 {
+        let _ = stack.push(Frame { node: root, low: None, high: None, next_edge: 0 });
+    }
+    while let Some(frame) = stack.last_mut() {
+        let parent_node = frame.node;
+        let parent_int = parent_node.internal();
+        let n = parent_int.leaf.len();
+        let i = frame.next_edge;
+        if i > n {
+            let _ = stack.pop();
+            continue;
+        }
+        frame.next_edge = i + 1;
+        let child = parent_node.child(i);
+        if child.leaf().parent() != Some((parent_node.ptr, i)) {
+            return Err(std::format!("edge {i} at height {} points back elsewhere", parent_node.height));
+        }
+        let keys = parent_int.leaf.keys_init();
+        let low = if i == 0 { frame.low } else { Some(&keys[i - 1]) };
+        let high = if i == n { frame.high } else { Some(&keys[i]) };
+        count += validate_node(child, low, high, false)?;
+        if child.height > 0 {
+            let _ = stack.push(Frame { node: child, low, high, next_edge: 0 });
+        }
+    }
+    Ok(count)
 }

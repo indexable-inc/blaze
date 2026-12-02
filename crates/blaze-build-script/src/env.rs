@@ -109,7 +109,7 @@ impl<'a> Env<'a> {
         match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
             Ok(_) => Err(VarTaken { var }),
             Err(at) => {
-                self.vars.insert(at, (AString::from_str_in(var, alloc), AString::from_str_in(guest, alloc)));
+                self.vars.insert_shift(at, (AString::from_str_in(var, alloc), AString::from_str_in(guest, alloc)));
                 Ok(())
             }
         }
@@ -146,7 +146,7 @@ impl Env<'_> {
                 // The keyed environment never holds a job variable (`env` sets none); a caller's
                 // own `Env` that did is overridden, as the last `export` would.
                 Ok(at) => vars[at].1 = value,
-                Err(at) => vars.insert(at, (String::from_str_in(name, alloc), value)),
+                Err(at) => vars.insert_shift(at, (String::from_str_in(name, alloc), value)),
             }
         }
         RunEnv { vars }

@@ -620,6 +620,12 @@ const fn row_byte(row: Row) -> u8 {
         Row::Names => 3,
         Row::CodeBuilder => 4,
         Row::Whole => 5,
+        Row::FileItems => 6,
+        Row::Heads => 7,
+        Row::Units => 8,
+        Row::Scripts => 9,
+        Row::Lint => 10,
+        Row::Native => 11,
     }
 }
 

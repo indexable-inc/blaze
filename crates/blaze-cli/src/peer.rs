@@ -768,7 +768,7 @@ impl Bzs1Cache {
         while (guard.bytes.saturating_add(len) > BZS1_CACHE_MAX_BYTES || guard.order.len() >= BZS1_CACHE_MAX_ENTRIES)
             && !guard.order.is_empty()
         {
-            let (evict_id, evict_len) = guard.order.remove(0);
+            let (evict_id, evict_len) = guard.order.remove_shift(0);
             if guard.entries.remove(&evict_id).is_some() {
                 guard.bytes = guard.bytes.saturating_sub(evict_len);
             }
@@ -1611,9 +1611,13 @@ impl SegzPeerConn {
     /// Fetches one `BZS1` segment over this connection (sending `Connection: keep-alive` when
     /// `keep_alive == true`, or `Connection: close` otherwise) and cryptographically verifies its
     /// full canonical `BLPS` BLAKE3 digest and `Namespace::PUBLIC` BEFORE returning any bytes.
+    ///
+    /// Takes `self` by value and returns the updated connection (still open when keep-alive
+    /// succeeded, or closed) alongside the fetch result so the linear [`Conn`] moves by value
+    /// without `Option::take` or `Option::replace`.
     #[expect(clippy::too_many_arguments, reason = "verified keep-alive segment fetch takes explicit capabilities and buffer")]
     pub(crate) fn fetch_verified<'w, A: Allocator + Copy>(
-        &mut self,
+        self,
         cx: &Cx,
         clock: &Clock,
         expected: ContentId,
@@ -1621,25 +1625,30 @@ impl SegzPeerConn {
         keep_alive: bool,
         wire_out: &'w mut OwnVec<u8, A>,
         alloc: A,
-    ) -> Result<VerifiedWireSegment<'w, A>, SegzFetchError> {
+    ) -> (Self, Result<VerifiedWireSegment<'w, A>, SegzFetchError>) {
+        let SegzPeerConn { peer, conn } = self;
         let conn_cx = cx.until(clock.after(CONN_WAIT));
         let hex_bytes = blaze_hex::encode_array::<32, 64>(&expected.0);
-        let hex_str = core::str::from_utf8(&hex_bytes).map_err(|_| SegzFetchError::BadResponse("digest hex"))?;
+        let hex_str = match core::str::from_utf8(&hex_bytes) {
+            Ok(s) => s,
+            Err(_) => return (SegzPeerConn { peer, conn }, Err(SegzFetchError::BadResponse("digest hex"))),
+        };
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
         let req = bstd::mem::format_in!(
             cx.frame(),
             "GET {SEGZ_ROUTE_PREFIX}{hex_str} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n\r\n",
-            self.peer,
+            peer,
         );
-        let Some(conn) = self.conn.take() else {
-            return Err(SegzFetchError::BadResponse("peer connection already closed"));
+        let Some(conn) = conn else {
+            return (SegzPeerConn { peer, conn: None }, Err(SegzFetchError::BadResponse("peer connection already closed")));
         };
         let finish_conn = |c: Conn| {
             let _ = c.finish(&cx.until(clock.after(CLOSE_WAIT)));
         };
+        let closed = || SegzPeerConn { peer, conn: None };
         if let Err(err) = conn.send_all(&conn_cx, req.as_str().as_bytes()) {
             finish_conn(conn);
-            return Err(SegzFetchError::Net(err.kind));
+            return (closed(), Err(SegzFetchError::Net(err.kind)));
         }
 
         let mut head_buf = [0u8; MAX_REQUEST_HEAD];
@@ -1651,21 +1660,21 @@ impl SegzPeerConn {
             }
             let Some(tail) = head_buf.get_mut(head_got..) else {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("response head exceeded bound"));
+                return (closed(), Err(SegzFetchError::BadResponse("response head exceeded bound")));
             };
             if tail.is_empty() {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("response head exceeded bound"));
+                return (closed(), Err(SegzFetchError::BadResponse("response head exceeded bound")));
             }
             match conn.read_into(tail).wait(&conn_cx) {
                 Ok(0) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::BadResponse("truncated response head"));
+                    return (closed(), Err(SegzFetchError::BadResponse("truncated response head")));
                 }
                 Ok(n) => head_got += n,
                 Err(err) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::Net(err.kind));
+                    return (closed(), Err(SegzFetchError::Net(err.kind)));
                 }
             }
         };
@@ -1674,7 +1683,7 @@ impl SegzPeerConn {
             Some(s) => s,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("non-UTF-8 response head"));
+                return (closed(), Err(SegzFetchError::BadResponse("non-UTF-8 response head")));
             }
         };
         let status = match head_str
@@ -1686,21 +1695,18 @@ impl SegzPeerConn {
             Some(code) => code,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("missing HTTP status"));
+                return (closed(), Err(SegzFetchError::BadResponse("missing HTTP status")));
             }
         };
         let server_keep_alive = keep_alive && response_allows_keep_alive(head_str);
         if status != 200 {
-            if server_keep_alive {
-                // `replace`, not an assignment: the old value (None, taken above) is handed back
-                // and finished, never dropped behind `&mut self`.
-                if let Some(old) = self.conn.replace(conn) {
-                    finish_conn(old);
-                }
+            let kept = if server_keep_alive {
+                Some(conn)
             } else {
                 finish_conn(conn);
-            }
-            return Err(SegzFetchError::HttpStatus(status));
+                None
+            };
+            return (SegzPeerConn { peer, conn: kept }, Err(SegzFetchError::HttpStatus(status)));
         }
         let content_len = match head_str.lines().skip(1).find_map(|line| {
             let (name, val) = line.split_once(':')?;
@@ -1709,18 +1715,18 @@ impl SegzPeerConn {
             Some(len) => len,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("missing Content-Length"));
+                return (closed(), Err(SegzFetchError::BadResponse("missing Content-Length")));
             }
         };
         if content_len > MAX_SEGZ_BYTES {
             finish_conn(conn);
-            return Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES });
+            return (closed(), Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES }));
         }
         let target_len = match usize::try_from(content_len) {
             Ok(len) => len,
             Err(_) => {
                 finish_conn(conn);
-                return Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES });
+                return (closed(), Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES }));
             }
         };
 
@@ -1730,7 +1736,7 @@ impl SegzPeerConn {
         let initial = head_buf.get(body_start..head_got).unwrap_or(&[]);
         if initial.len() > target_len {
             finish_conn(conn);
-            return Err(SegzFetchError::BadResponse("extra bytes past Content-Length"));
+            return (closed(), Err(SegzFetchError::BadResponse("extra bytes past Content-Length")));
         }
         if let Some(dst) = wire_out.as_mut_slice().get_mut(..initial.len()) {
             dst.copy_from_slice(initial);
@@ -1740,44 +1746,46 @@ impl SegzPeerConn {
         while filled < target_len {
             if reads >= SEGZ_FETCH_READS_MOST {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("exceeded bounded read count"));
+                return (closed(), Err(SegzFetchError::BadResponse("exceeded bounded read count")));
             }
             reads += 1;
             let Some(tail) = wire_out.as_mut_slice().get_mut(filled..target_len) else {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("body slice"));
+                return (closed(), Err(SegzFetchError::BadResponse("body slice")));
             };
             match conn.read_into(tail).wait(&conn_cx) {
                 Ok(0) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::BadResponse("truncated BZS1 body"));
+                    return (closed(), Err(SegzFetchError::BadResponse("truncated BZS1 body")));
                 }
                 Ok(n) => filled += n,
                 Err(err) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::Net(err.kind));
+                    return (closed(), Err(SegzFetchError::Net(err.kind)));
                 }
             }
         }
-        if server_keep_alive {
-            // As above: the old value (None, taken above) is handed back and finished.
-            if let Some(old) = self.conn.replace(conn) {
-                finish_conn(old);
-            }
+        let kept = if server_keep_alive {
+            Some(conn)
         } else {
             finish_conn(conn);
-        }
+            None
+        };
+        let next = SegzPeerConn { peer, conn: kept };
 
         // Verify full BZS1 structure AND streaming BLPS BLAKE3 digest BEFORE returning any record!
-        let verified = decode_wire_segment_verified(wire_out.as_slice(), max_raw_len, alloc).map_err(SegzFetchError::Wire)?;
+        let verified = match decode_wire_segment_verified(wire_out.as_slice(), max_raw_len, alloc) {
+            Ok(v) => v,
+            Err(err) => return (next, Err(SegzFetchError::Wire(err))),
+        };
         let described = verified.described();
         if described.namespace != Namespace::PUBLIC {
-            return Err(SegzFetchError::NotPublic(described.namespace));
+            return (next, Err(SegzFetchError::NotPublic(described.namespace)));
         }
         if described.digest != expected {
-            return Err(SegzFetchError::DigestMismatch { wanted: expected, got: described.digest });
+            return (next, Err(SegzFetchError::DigestMismatch { wanted: expected, got: described.digest }));
         }
-        Ok(verified)
+        (next, Ok(verified))
     }
 
     /// Explicitly finishes the linear TCP connection.
@@ -1805,8 +1813,8 @@ pub(crate) fn fetch_verified_segz_from_peer<'w, A: Allocator + Copy>(
     wire_out: &'w mut OwnVec<u8, A>,
     alloc: A,
 ) -> Result<VerifiedWireSegment<'w, A>, SegzFetchError> {
-    let mut client = SegzPeerConn::connect(cx, net, clock, peer)?;
-    let result = client.fetch_verified(cx, clock, expected, max_raw_len, false, wire_out, alloc);
+    let client = SegzPeerConn::connect(cx, net, clock, peer)?;
+    let (client, result) = client.fetch_verified(cx, clock, expected, max_raw_len, false, wire_out, alloc);
     client.finish(cx, clock);
     result
 }
@@ -1824,7 +1832,7 @@ pub(crate) fn run(
     out: &Out,
 ) -> Result<Status, CliError> {
     let cfg = parse_args(args).map_err(CliError::Peer)?;
-    let net = net.ok_or(CliError::Peer(PeerError::NoNet))?;
+    let net = net.ok_or_else(|| CliError::Peer(PeerError::NoNet))?;
     let frame = cx.frame();
 
     let cargo_home = match (crate::env_var(env, "CARGO_HOME")?, crate::env_var(env, "HOME")?) {
@@ -2109,7 +2117,7 @@ mod tests {
 
             let key_bytes = crate::fetch::key_hex(&planned_unit.key());
             let key_str = core::str::from_utf8(&key_bytes).expect("hex");
-            let stored_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/.blaze/v2/sources/{key_str}", sub.as_str());
+            let stored_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/{}/{key_str}", sub.as_str(), blaze_paths::home::SOURCES);
             let stored = {
                 let mut rec = Bytes::new_in(cx.frame(), "read stored BLZFPK03");
                 if fs.root().read_all(cx, &Path::new(stored_rel.as_str()).expect("stored path"), &mut rec).is_ok() {
@@ -2540,35 +2548,35 @@ mod tests {
             assert_eq!(found.mask, 0b11, "peer must advertise both raw BLPS segments");
 
             // Reuse ONE HTTP/1.1 keep-alive connection for 3 requests: seg1, seg2, seg1 again.
-            let mut client = SegzPeerConn::connect(cx, &net, &clock, found.addr).expect("connect keep-alive");
+            let client = SegzPeerConn::connect(cx, &net, &clock, found.addr).expect("connect keep-alive");
             let mut wire_buf = OwnVec::new_in(alloc);
 
-            {
-                let v1 = client
-                    .fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc)
-                    .expect("first GET seg1");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc);
+                let v1 = res.expect("first GET seg1");
                 assert_eq!(v1.described().digest, digest1);
                 assert_eq!(v1.len(), records1.len());
-            }
+                client
+            };
             assert!(client.is_open(), "keep-alive connection must remain open after first GET");
             assert_eq!(wire_buf.len(), wire1.len());
 
-            {
-                let v2 = client
-                    .fetch_verified(cx, &clock, digest2, u64::try_from(raw2_buf.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc)
-                    .expect("second GET seg2 on same keep-alive connection");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest2, u64::try_from(raw2_buf.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc);
+                let v2 = res.expect("second GET seg2 on same keep-alive connection");
                 assert_eq!(v2.described().digest, digest2);
                 assert_eq!(v2.len(), recs2.len());
-            }
+                client
+            };
             assert!(client.is_open(), "keep-alive connection must remain open after second GET");
 
-            {
-                let v1_again = client
-                    .fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), false, &mut wire_buf, alloc)
-                    .expect("third GET seg1 (cached BZS1) on same keep-alive connection");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), false, &mut wire_buf, alloc);
+                let v1_again = res.expect("third GET seg1 (cached BZS1) on same keep-alive connection");
                 assert_eq!(v1_again.described().digest, digest1);
                 assert_eq!(v1_again.len(), records1.len());
-            }
+                client
+            };
             assert!(!client.is_open(), "Connection: close must close the client connection");
             client.finish(cx, &clock);
 

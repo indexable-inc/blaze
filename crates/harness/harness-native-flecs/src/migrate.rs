@@ -1,4 +1,4 @@
-//! Component schema versions and migrations (docs/hot-reload.md, "Migrations").
+//! Component schema versions and migrations (den:docs/hot-reload.md, "Migrations").
 //!
 //! Every `Layout` type records a [`Golden`] (its version, size, alignment, fields) in an inventory; `layouts.lock` is the
 //! committed copy and the derive checks it at compile time. When a layout changes, the component's version is bumped and a

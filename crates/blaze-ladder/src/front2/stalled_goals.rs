@@ -622,7 +622,7 @@ pub(crate) mod tests {
 
     pub(crate) fn fixture_toolchain() -> Toolchain {
         let home = std::env::var("HOME").expect("HOME");
-        Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("fixture toolchain")
+        Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
     }
 
     /// WHEN an async block's interior is exact: its witness was lowered (blaze-flow-lower

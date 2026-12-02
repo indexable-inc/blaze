@@ -59,6 +59,7 @@ mod autofix;
 pub mod dup;
 mod engine;
 mod fix;
+mod linear_in_loop;
 mod marks;
 mod matcher;
 mod message;
@@ -306,7 +307,8 @@ pub enum Rule {
     UnusedMut = 44,
     /// Calling `.leak()` / `Box::leak` / `Vec::leak` outside process-root initialization: bump
     /// arenas should use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()` (backed
-    /// by `BumpAlloc`), and intentional `'static` allocations should use `ProgramArena` or `const`.
+    /// by `BumpAlloc`), and intentional long-lived arena allocations should use
+    /// `blaze_own::ArenaBase`/`Ref32` or `const`.
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
     /// Three or more adjacent `Vec`/`AVec`/`StdVec` local declarations or struct fields where a
@@ -364,6 +366,21 @@ pub enum Rule {
     /// `blaze-typeck` (`rules/capability.rs`), never by this crate's token pass ([`Rule::typed`]).
     /// Error at every step ([`Step::levels`]). The lint `blaze::suspend_in_sans_io`.
     SuspendInSansIo = 59,
+    /// An `O(N)` collection shift or linear scan (`insert_shift`, `remove_shift`, `insert(0, ..)`,
+    /// `remove(0)`, `.iter().{any,find,position,rposition}(..)`, `.iter().rev().find(..)`,
+    /// `.scan_for(..)`, or `.contains(..)` on a `Vec`/slice) inside a `for`/`while`/`loop` body,
+    /// creating hidden `O(N²)` complexity. Default-on from [`Step::Suggest`] up.
+    /// The lint `blaze::linear_in_loop`.
+    LinearInLoop = 60,
+    /// A `#[blaze::coarse_key]` ADT passed (directly or transitively) as a parameter to a
+    /// `#[blaze::item_query]` function: a TYPED rule, decided by `blaze-typeck`
+    /// (`rules/capability.rs`), never by this crate's token pass ([`Rule::typed`]). Error at
+    /// every step ([`Step::levels`]). The lint `blaze::coarse_key_in_item_query`.
+    CoarseKeyInItemQuery = 61,
+    /// `unsafe` code (`unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`,
+    /// `#[unsafe(..)]`) disallowed when `--allow-unsafe` is not enabled. Error when enabled
+    /// ([`Step::levels`]). The lint `blaze::unsafe_disallowed`.
+    UnsafeDisallowed = 62,
 }
 
 impl Rule {
@@ -408,7 +425,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 50] = [
+    const BUILT_IN: [Rule; 53] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -459,6 +476,9 @@ impl Rule {
         Rule::CapabilityInSansIo,
         Rule::LocalBorrowAcrossDo,
         Rule::SuspendInSansIo,
+        Rule::LinearInLoop,
+        Rule::CoarseKeyInItemQuery,
+        Rule::UnsafeDisallowed,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -536,6 +556,9 @@ impl Rule {
             Rule::CapabilityInSansIo => "capability-in-sans-io",
             Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
             Rule::SuspendInSansIo => "suspend-in-sans-io",
+            Rule::LinearInLoop => "linear-in-loop",
+            Rule::CoarseKeyInItemQuery => "coarse-key-in-item-query",
+            Rule::UnsafeDisallowed => "unsafe-disallowed",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -587,6 +610,9 @@ impl Rule {
             Rule::CapabilityInSansIo => Some("capability_in_sans_io"),
             Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
             Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
+            Rule::LinearInLoop => Some("linear_in_loop"),
+            Rule::CoarseKeyInItemQuery => Some("coarse_key_in_item_query"),
+            Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
             _ => None,
         }
     }
@@ -609,6 +635,7 @@ impl Rule {
                 | Rule::CapabilityInSansIo
                 | Rule::LocalBorrowAcrossDo
                 | Rule::SuspendInSansIo
+                | Rule::CoarseKeyInItemQuery
         )
     }
 
@@ -646,7 +673,7 @@ impl Rule {
         }
         match self {
             Rule::Allocs => TestBits::CFG,
-            Rule::UnsafeComment | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
+            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
             _ => TestBits::ANY,
         }
     }
@@ -859,6 +886,14 @@ pub enum Template {
     HeapLeak = 410,
     /// 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or struct fields; argument: count.
     ParallelVecs = 420,
+    /// An `O(N)` collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`)
+    /// inside a loop body (`O(N²)` total).
+    LinearShiftInLoop = 430,
+    /// An `O(N)` linear scan (`.iter().{any,find,position,rposition}(..)`, `.iter().rev().find(..)`,
+    /// `.scan_for(..)`, or `.contains(..)` on a `Vec`/slice) inside a loop body (`O(N²)` total).
+    LinearScanInLoop = 431,
+    /// `unsafe` code disallowed when `--allow-unsafe` is not enabled.
+    UnsafeDisallowed = 440,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -919,6 +954,8 @@ impl Template {
             400 => Rule::UnusedMut,
             410 => Rule::HeapLeak,
             420 => Rule::ParallelVecs,
+            430..=431 => Rule::LinearInLoop,
+            440 => Rule::UnsafeDisallowed,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1020,6 +1057,9 @@ impl Template {
             Template::UnusedMut => "unused-mut",
             Template::HeapLeak => "heap-leak",
             Template::ParallelVecs => "parallel-vecs",
+            Template::LinearShiftInLoop => "linear-shift-in-loop",
+            Template::LinearScanInLoop => "linear-scan-in-loop",
+            Template::UnsafeDisallowed => "unsafe-disallowed",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -1575,6 +1615,11 @@ impl Levels {
     pub const fn of(&self, rule: Rule) -> Level {
         self.0[rule as usize - 1]
     }
+
+    pub const fn with(mut self, rule: Rule, level: Level) -> Levels {
+        self.0[rule as usize - 1] = level;
+        self
+    }
 }
 
 /// The step of AGENTS.md's adoption ladder a project is on: which of these rules it gets, and at
@@ -1599,16 +1644,17 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count` is a defect class in any Rust (a count
-    /// that a new variant leaves stale); its fix names a nightly feature, which blaze's own
-    /// toolchain has.
-    pub const SUGGEST: [Rule; 4] = [Rule::UnsafeComment, Rule::Untyped, Rule::Recursion, Rule::VariantCount];
+    /// The rules of [`Step::Suggest`]. `variant-count` and `linear-in-loop` are defect classes in
+    /// any Rust (a count that a new variant leaves stale; an `O(N)` collection shift or scan
+    /// inside a loop creating `O(N²)` blowup).
+    pub const SUGGEST: [Rule; 5] = [Rule::UnsafeComment, Rule::Untyped, Rule::Recursion, Rule::VariantCount, Rule::LinearInLoop];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 13] = [
+    pub const EDITION: [Rule; 14] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
         Rule::VariantCount,
+        Rule::LinearInLoop,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1646,7 +1692,7 @@ impl Step {
             Step::Rust => RuleSet::only(&[]),
             Step::Suggest => RuleSet::only(&Step::SUGGEST),
             Step::Edition => RuleSet::only(&Step::EDITION),
-            Step::Strict => RuleSet::only(&Rule::HOUSE).with(Rule::VariantCount),
+            Step::Strict => RuleSet::only(&Rule::HOUSE).with(Rule::VariantCount).with(Rule::LinearInLoop),
         }
     }
 
@@ -1657,17 +1703,19 @@ impl Step {
     /// `unsafe-op-in-unsafe-fn` is Rust's own warning, advice at every step (the levels start
     /// as advice).
     pub const fn levels(self) -> Levels {
-        let mut levels = Levels::ADVICE.0;
-        levels[Rule::ArgsInline as usize - 1] = match self {
+        let args_inline = match self {
             Step::Rust | Step::Suggest => Level::Off,
             Step::Edition => Level::Advice,
             Step::Strict => Level::Error,
         };
-        levels[Rule::CostContract as usize - 1] = Level::Error;
-        levels[Rule::CapabilityInSansIo as usize - 1] = Level::Error;
-        levels[Rule::LocalBorrowAcrossDo as usize - 1] = Level::Error;
-        levels[Rule::SuspendInSansIo as usize - 1] = Level::Error;
-        Levels(levels)
+        Levels::ADVICE
+            .with(Rule::ArgsInline, args_inline)
+            .with(Rule::CostContract, Level::Error)
+            .with(Rule::CapabilityInSansIo, Level::Error)
+            .with(Rule::LocalBorrowAcrossDo, Level::Error)
+            .with(Rule::SuspendInSansIo, Level::Error)
+            .with(Rule::CoarseKeyInItemQuery, Level::Error)
+            .with(Rule::UnsafeDisallowed, Level::Error)
     }
 }
 

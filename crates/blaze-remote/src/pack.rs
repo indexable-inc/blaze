@@ -1,0 +1,1894 @@
+//! Segment-packed remote & LAN P2P fetch (`BZPK` v1):
+//!
+//! 1. [`VerifiedPackIndex`]: proof-carrying, zero-copy reader for a `BZPK` v1 pack index
+//!    (`pack-<hex64>`, [`Object::PackIndex`]). Verifies byte length, digest (`PACK_INDEX_DOMAIN`),
+//!    magic/version/namespace, segment & record bounds, and strict ascending sort order ONCE
+//!    (Rule 74).
+//! 2. [`encode_pack_index`]: deterministic, canonical encoder for `BZPK` v1 pack indices.
+//! 3. [`PackFetchMachine`]: pure `#![blaze::sans_io]` planner and wave driver that:
+//!    - deduplicates overlapping segments and records across multiple `VerifiedPackIndex` closures;
+//!    - enforces a hard `wire_bytes_most` budget BEFORE emitting any request (Rule 18);
+//!    - chooses per segment between single-GET `BZS1` (`Object::SegmentWire`) and coalesced
+//!      `BLPS` byte ranges (`Object::Segment`) by payload density;
+//!    - probes LAN P2P peers (`ProbePeers`) FIRST for whole-segment wire fetches and falls over
+//!      to origin fetches on peer miss or first peer error (never silently retrying a failed peer);
+//!    - verifies every `BZS1` wire segment via [`decode_wire_segment_verified`] and every raw
+//!      range record via [`crate::segment::value_digest`] BEFORE handing any bytes to the caller
+//!      (Rule 74).
+
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::fmt;
+
+use blaze_cas::plain::Namespace;
+use blaze_ids::ContentId;
+use blaze_keyed::kind::Tag;
+use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
+use blaze_own::{Alloc, Vec};
+
+use crate::read::form::{
+    COUNT_MOST, Object, PACK_INDEX_DOMAIN, PACK_INDEX_MOST, PACK_RECORDS_MOST, PACK_SEGMENTS_MOST,
+    Refused,
+};
+use crate::read::machine::OriginError;
+use crate::wire::{id_at, put_u32, put_u64, u32_at, u64_at};
+use crate::wire_segment::{WIRE_MIN_LEN, WIRE_MOST, WireSegmentError, decode_wire_segment_verified};
+
+/// Pack index magic bytes (`BZPK`).
+pub const PACK_MAGIC: [u8; 4] = *b"BZPK";
+/// Pack index format version.
+pub const PACK_VERSION: u32 = 1;
+/// Fixed header length in bytes.
+pub const PACK_HEADER: usize = 64;
+/// Fixed segment directory row length in bytes.
+pub const PACK_SEG_ROW: usize = 64;
+/// Fixed record directory row length in bytes.
+pub const PACK_REC_ROW: usize = 80;
+
+/// One segment referenced by a `BZPK` v1 pack index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PackSegment {
+    /// Canonical `BLPS` format-3 BLAKE3 segment digest.
+    pub segment: ContentId,
+    /// Exact raw `BLPS` segment byte length (`seg-<segment>`).
+    pub raw_len: u64,
+    /// Exact `BZS1` wire segment byte length (`segz-<segment>`).
+    pub wire_len: u64,
+    /// Byte offset of the `BLPS` index inside `seg-<segment>`.
+    pub index_at: u64,
+    /// Total records in `seg-<segment>`.
+    pub count: u32,
+}
+
+/// One record indexed by a `BZPK` v1 pack index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PackRecord {
+    /// Content-addressed record key.
+    pub key: ContentId,
+    /// Expected `crate::segment::value_digest(tag, payload)`.
+    pub value_digest: ContentId,
+    /// Payload byte offset inside `seg-<segment>`.
+    pub offset: u64,
+    /// Payload byte length.
+    pub len: u32,
+    /// Index into the pack's segment table.
+    pub seg_idx: u16,
+    /// Record kind tag (`blaze_keyed::kind::Tag`).
+    pub tag: Tag,
+}
+
+/// Why [`encode_pack_index`] refused to build a `BZPK` v1 pack index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackEncodeError {
+    TooManySegments { count: usize, most: u32 },
+    TooManyRecords { count: usize, most: u32 },
+    InvalidSegment { index: usize, what: &'static str },
+    InvalidRecord { index: usize, what: &'static str },
+    DuplicateSegment { segment: ContentId },
+    DuplicateRecord { key: ContentId },
+    TooLarge { len: u64, most: u64 },
+}
+
+impl fmt::Display for PackEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackEncodeError::TooManySegments { count, most } => {
+                write!(f, "BZPK pack has {count} segments, past the {most} bound")
+            }
+            PackEncodeError::TooManyRecords { count, most } => {
+                write!(f, "BZPK pack has {count} records, past the {most} bound")
+            }
+            PackEncodeError::InvalidSegment { index, what } => {
+                write!(f, "BZPK pack segment {index} is invalid: {what}")
+            }
+            PackEncodeError::InvalidRecord { index, what } => {
+                write!(f, "BZPK pack record {index} is invalid: {what}")
+            }
+            PackEncodeError::DuplicateSegment { segment } => {
+                write!(f, "BZPK pack lists duplicate segment {segment}")
+            }
+            PackEncodeError::DuplicateRecord { key } => {
+                write!(f, "BZPK pack lists duplicate record {key}")
+            }
+            PackEncodeError::TooLarge { len, most } => {
+                write!(f, "BZPK pack is {len} bytes, past the {most} bound")
+            }
+        }
+    }
+}
+
+impl core::error::Error for PackEncodeError {}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn validate_segment(seg: &PackSegment) -> Result<(), &'static str> {
+    if seg.raw_len > SEGMENT_MOST || seg.raw_len < (HEADER + FOOTER) as u64 {
+        return Err("raw segment length out of bounds");
+    }
+    if seg.wire_len > WIRE_MOST || seg.wire_len < WIRE_MIN_LEN {
+        return Err("wire segment length out of bounds");
+    }
+    if seg.count > COUNT_MOST {
+        return Err("segment record count past COUNT_MOST");
+    }
+    let Some(end) = seg
+        .index_at
+        .checked_add(u64::from(seg.count).saturating_mul(ENTRY as u64))
+        .and_then(|v| v.checked_add(FOOTER as u64))
+    else {
+        return Err("segment index range overflows");
+    };
+    if seg.index_at < HEADER as u64 || end != seg.raw_len {
+        return Err("segment index does not lie between header and footer");
+    }
+    Ok(())
+}
+
+/// Encodes a canonical `BZPK` v1 pack index into `out`, sorting segments by `segment` digest and
+/// records by `key` (remapping `seg_idx` deterministically so caller input order never affects a
+/// single output byte, Rule 25). Returns the `PACK_INDEX_DOMAIN` digest (`Object::PackIndex`).
+pub fn encode_pack_index(
+    namespace: Namespace,
+    closure_id: ContentId,
+    segments: &[PackSegment],
+    records: &[PackRecord],
+    out: &mut Vec<u8, Alloc<'_>>,
+) -> Result<ContentId, PackEncodeError> {
+    if segments.len() > PACK_SEGMENTS_MOST as usize {
+        return Err(PackEncodeError::TooManySegments {
+            count: segments.len(),
+            most: PACK_SEGMENTS_MOST,
+        });
+    }
+    if records.len() > PACK_RECORDS_MOST as usize {
+        return Err(PackEncodeError::TooManyRecords {
+            count: records.len(),
+            most: PACK_RECORDS_MOST,
+        });
+    }
+    let total_u64 = (PACK_HEADER as u64)
+        .saturating_add((segments.len() as u64).saturating_mul(PACK_SEG_ROW as u64))
+        .saturating_add((records.len() as u64).saturating_mul(PACK_REC_ROW as u64));
+    if total_u64 > PACK_INDEX_MOST {
+        return Err(PackEncodeError::TooLarge {
+            len: total_u64,
+            most: PACK_INDEX_MOST,
+        });
+    }
+
+    let alloc = *out.allocator();
+    // Sort segments by digest and record old->new index permutation.
+    let mut seg_order: Vec<(ContentId, usize), Alloc<'_>> =
+        Vec::with_capacity_in(segments.len(), alloc);
+    for (i, seg) in segments.iter().enumerate() {
+        validate_segment(seg)
+            .map_err(|what| PackEncodeError::InvalidSegment { index: i, what })?;
+        seg_order.push((seg.segment, i));
+    }
+    seg_order.sort_unstable_by_key(|(id, _)| *id);
+    for pair in seg_order.as_slice().windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(PackEncodeError::DuplicateSegment { segment: pair[0].0 });
+        }
+    }
+    let mut remap: Vec<u16, Alloc<'_>> = Vec::with_capacity_in(segments.len(), alloc);
+    remap.resize(segments.len(), 0);
+    for (new_idx, &(_, old_idx)) in seg_order.iter().enumerate() {
+        let new_u16 = u16::try_from(new_idx).map_err(|_| PackEncodeError::TooManySegments {
+            count: segments.len(),
+            most: PACK_SEGMENTS_MOST,
+        })?;
+        remap[old_idx] = new_u16;
+    }
+
+    let mut sorted_recs: Vec<PackRecord, Alloc<'_>> = Vec::with_capacity_in(records.len(), alloc);
+    for (i, rec) in records.iter().enumerate() {
+        let old_seg_idx = usize::from(rec.seg_idx);
+        let Some(seg) = segments.get(old_seg_idx) else {
+            return Err(PackEncodeError::InvalidRecord {
+                index: i,
+                what: "seg_idx out of range",
+            });
+        };
+        let Some(end) = rec.offset.checked_add(u64::from(rec.len)) else {
+            return Err(PackEncodeError::InvalidRecord {
+                index: i,
+                what: "offset + len overflows",
+            });
+        };
+        if rec.offset < HEADER as u64 || end > seg.index_at {
+            return Err(PackEncodeError::InvalidRecord {
+                index: i,
+                what: "payload range lies outside segment payload region",
+            });
+        }
+        sorted_recs.push(PackRecord {
+            seg_idx: remap[old_seg_idx],
+            ..*rec
+        });
+    }
+    sorted_recs.sort_unstable_by_key(|r| r.key);
+    for pair in sorted_recs.as_slice().windows(2) {
+        if pair[0].key == pair[1].key {
+            return Err(PackEncodeError::DuplicateRecord { key: pair[0].key });
+        }
+    }
+
+    out.clear();
+    out.reserve(total_u64 as usize);
+    out.extend_from_slice(&PACK_MAGIC);
+    put_u32(out, PACK_VERSION);
+    put_u64(out, namespace.0);
+    put_u32(out, segments.len() as u32);
+    put_u32(out, records.len() as u32);
+    put_u64(out, 0);
+    out.extend_from_slice(&closure_id.0);
+    debug_assert_eq!(out.len(), PACK_HEADER);
+
+    for &(_, old_idx) in seg_order.iter() {
+        let seg = &segments[old_idx];
+        out.extend_from_slice(&seg.segment.0);
+        put_u64(out, seg.raw_len);
+        put_u64(out, seg.wire_len);
+        put_u64(out, seg.index_at);
+        put_u32(out, seg.count);
+        put_u32(out, 0);
+    }
+
+    for rec in sorted_recs.iter() {
+        out.extend_from_slice(&rec.key.0);
+        out.extend_from_slice(&rec.value_digest.0);
+        put_u64(out, rec.offset);
+        put_u32(out, rec.len);
+        out.extend_from_slice(&rec.seg_idx.to_le_bytes());
+        out.extend_from_slice(&rec.tag.0.to_le_bytes());
+    }
+    debug_assert_eq!(out.len() as u64, total_u64);
+
+    Ok(ContentId::of(PACK_INDEX_DOMAIN, out.as_slice()))
+}
+
+/// Proof-carrying, zero-copy handle to a `BZPK` v1 pack index (Rule 74).
+///
+/// Only [`VerifiedPackIndex::verify`] constructs one, after verifying:
+/// - exact byte length within [`PACK_INDEX_MOST`];
+/// - `PACK_INDEX_DOMAIN` BLAKE3 digest against `expected_digest`;
+/// - magic (`BZPK`), version (`1`), namespace, reserved words;
+/// - every segment's `raw_len`, `wire_len`, `index_at`, `count` bounds and strict ascending order;
+/// - every record's `seg_idx`, payload `[offset..offset+len]` inside its segment's payload area,
+///   and strict ascending `key` order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VerifiedPackIndex<'a> {
+    bytes: &'a [u8],
+    digest: ContentId,
+    namespace: Namespace,
+    closure_id: ContentId,
+    segments: u32,
+    records: u32,
+}
+
+impl<'a> VerifiedPackIndex<'a> {
+    /// Verifies `bytes` as a canonical `BZPK` v1 pack index for `(expected_digest, expected_namespace)`.
+    pub fn verify(
+        bytes: &'a [u8],
+        expected_digest: ContentId,
+        expected_namespace: Namespace,
+    ) -> Result<VerifiedPackIndex<'a>, Refused> {
+        let object = Object::PackIndex(expected_digest);
+        let bad = |what, at| Refused::Malformed { object, what, at };
+        let len_u64 = bytes.len() as u64;
+        if len_u64 > PACK_INDEX_MOST {
+            return Err(Refused::TooLarge {
+                object,
+                what: "a pack index's length",
+                len: len_u64,
+                most: PACK_INDEX_MOST,
+            });
+        }
+        if bytes.len() < PACK_HEADER {
+            return Err(bad("shorter than the 64-byte BZPK header", len_u64));
+        }
+        if !crate::planted(crate::Plant::SkipPackDigest)
+            && ContentId::of(PACK_INDEX_DOMAIN, bytes) != expected_digest
+        {
+            return Err(Refused::Digest { object });
+        }
+        if bytes[0..4] != PACK_MAGIC {
+            return Err(bad("does not start with `BZPK`", 0));
+        }
+        let version = u32_at(bytes, 4);
+        if version != PACK_VERSION {
+            return Err(Refused::Format {
+                object,
+                found: version,
+                wanted: PACK_VERSION,
+            });
+        }
+        let found_ns = Namespace(u64_at(bytes, 8));
+        if found_ns != expected_namespace {
+            return Err(Refused::Namespace {
+                found: found_ns,
+                wanted: expected_namespace,
+            });
+        }
+        let segments = u32_at(bytes, 16);
+        if segments > PACK_SEGMENTS_MOST {
+            return Err(Refused::TooLarge {
+                object,
+                what: "its segments",
+                len: u64::from(segments),
+                most: u64::from(PACK_SEGMENTS_MOST),
+            });
+        }
+        let records = u32_at(bytes, 20);
+        if records > PACK_RECORDS_MOST {
+            return Err(Refused::TooLarge {
+                object,
+                what: "its records",
+                len: u64::from(records),
+                most: u64::from(PACK_RECORDS_MOST),
+            });
+        }
+        if u64_at(bytes, 24) != 0 {
+            return Err(bad("reserved header word is not zero", 24));
+        }
+        let closure_id = id_at(bytes, 32);
+
+        let segs_len = (segments as usize).saturating_mul(PACK_SEG_ROW);
+        let recs_len = (records as usize).saturating_mul(PACK_REC_ROW);
+        let expected_len = PACK_HEADER.saturating_add(segs_len).saturating_add(recs_len);
+        if bytes.len() != expected_len {
+            return Err(bad("byte length does not match header counts", len_u64));
+        }
+
+        let skip_bounds = crate::planted(crate::Plant::SkipPackBounds);
+        let skip_sort = crate::planted(crate::Plant::SkipPackSort);
+
+        // Validate segment table once.
+        let mut prev_seg: Option<ContentId> = None;
+        for i in 0..segments as usize {
+            let at = PACK_HEADER + i * PACK_SEG_ROW;
+            let row = &bytes[at..at + PACK_SEG_ROW];
+            if u32_at(row, 60) != 0 {
+                return Err(bad("segment row reserved word is not zero", at as u64));
+            }
+            let seg = decode_seg_row(row);
+            if !skip_bounds {
+                if let Err(what) = validate_segment(&seg) {
+                    return Err(bad(what, at as u64));
+                }
+            }
+            if !skip_sort && let Some(prev) = prev_seg && prev >= seg.segment {
+                return Err(bad("segment rows are not strictly ascending", at as u64));
+            }
+            prev_seg = Some(seg.segment);
+        }
+
+        // Validate record table once.
+        let recs_start = PACK_HEADER + segs_len;
+        let mut prev_key: Option<ContentId> = None;
+        for i in 0..records as usize {
+            let at = recs_start + i * PACK_REC_ROW;
+            let row = &bytes[at..at + PACK_REC_ROW];
+            let rec = decode_rec_row(row);
+            let seg_idx = usize::from(rec.seg_idx);
+            if seg_idx >= segments as usize {
+                return Err(bad("record seg_idx out of segment table bounds", at as u64));
+            }
+            if !skip_bounds {
+                let seg_at = PACK_HEADER + seg_idx * PACK_SEG_ROW;
+                let seg = decode_seg_row(&bytes[seg_at..seg_at + PACK_SEG_ROW]);
+                let end = rec.offset.checked_add(u64::from(rec.len));
+                if rec.offset < HEADER as u64 || end.is_none_or(|e| e > seg.index_at) {
+                    return Err(bad(
+                        "record payload lies outside segment payload region",
+                        at as u64,
+                    ));
+                }
+            }
+            if !skip_sort && let Some(prev) = prev_key && prev >= rec.key {
+                return Err(bad("record rows are not strictly ascending", at as u64));
+            }
+            prev_key = Some(rec.key);
+        }
+
+        Ok(VerifiedPackIndex {
+            bytes,
+            digest: expected_digest,
+            namespace: expected_namespace,
+            closure_id,
+            segments,
+            records,
+        })
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn namespace(&self) -> Namespace {
+        self.namespace
+    }
+
+    pub fn closure_id(&self) -> ContentId {
+        self.closure_id
+    }
+
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segments as usize
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records as usize
+    }
+
+    pub fn segment(&self, index: usize) -> Option<PackSegment> {
+        if index >= self.segments as usize {
+            return None;
+        }
+        let at = PACK_HEADER + index * PACK_SEG_ROW;
+        Some(decode_seg_row(&self.bytes[at..at + PACK_SEG_ROW]))
+    }
+
+    pub fn record(&self, index: usize) -> Option<PackRecord> {
+        if index >= self.records as usize {
+            return None;
+        }
+        let at = PACK_HEADER + (self.segments as usize) * PACK_SEG_ROW + index * PACK_REC_ROW;
+        Some(decode_rec_row(&self.bytes[at..at + PACK_REC_ROW]))
+    }
+
+    /// Zero-copy binary search for `key` inside this verified pack index.
+    pub fn lookup(&self, key: &ContentId) -> Option<PackRecord> {
+        let recs_start = PACK_HEADER + (self.segments as usize) * PACK_SEG_ROW;
+        let n = self.records as usize;
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = recs_start + mid * PACK_REC_ROW;
+            let cur = &self.bytes[at..at + 32];
+            match cur.cmp(&key.0[..]) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => {
+                    return Some(decode_rec_row(&self.bytes[at..at + PACK_REC_ROW]));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn decode_seg_row(row: &[u8]) -> PackSegment {
+    PackSegment {
+        segment: id_at(row, 0),
+        raw_len: u64_at(row, 32),
+        wire_len: u64_at(row, 40),
+        index_at: u64_at(row, 48),
+        count: u32_at(row, 56),
+    }
+}
+
+fn decode_rec_row(row: &[u8]) -> PackRecord {
+    PackRecord {
+        key: id_at(row, 0),
+        value_digest: id_at(row, 32),
+        offset: u64_at(row, 64),
+        len: u32_at(row, 72),
+        seg_idx: u16_at(row, 76),
+        tag: Tag(u16_at(row, 78)),
+    }
+}
+
+// --- Sans-IO PackFetchMachine ---
+
+/// Explicit bounds and density thresholds for [`PackFetchMachine`] (Rule 18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PackFetchLimits {
+    /// Hard cap on total wire bytes requested across the entire fetch plan.
+    pub wire_bytes_most: u64,
+    /// Maximum byte length of one coalesced `BLPS` range read.
+    pub range_most: u32,
+    /// Maximum byte gap between two payloads still merged into one coalesced `BLPS` range.
+    pub gap_most: u32,
+    /// Density threshold numerator/denominator: choose whole `BZS1` (`Object::SegmentWire`) when
+    /// `coalesced_range_bytes * density_den >= wire_len * density_num`.
+    /// Default `1 / 2` (50%): once coalesced raw range bytes reach half the compressed wire
+    /// segment size (or exceed it), a single compressed `BZS1` GET beats ranged reads.
+    pub whole_density_num: u64,
+    pub whole_density_den: u64,
+    /// Maximum concurrent actions emitted in one wave (also caps LAN `HAVE_SEGZ` probe size <= 32).
+    pub in_flight_most: u32,
+    /// Per-action deadline from emission time.
+    pub ask_ns: u64,
+    /// Total fetch deadline from `plan()`/`poll()`.
+    pub batch_ns: u64,
+}
+
+impl PackFetchLimits {
+    pub const DEFAULT: PackFetchLimits = PackFetchLimits {
+        wire_bytes_most: 512 << 20,
+        range_most: 1 << 20,
+        gap_most: 4 << 10,
+        whole_density_num: 1,
+        whole_density_den: 2,
+        in_flight_most: 16,
+        ask_ns: 30_000_000_000,
+        batch_ns: 120_000_000_000,
+    };
+}
+
+/// Strategy chosen by [`PackFetchMachine`] for one unique segment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegmentStrategy {
+    /// Fetch the entire `BZS1` wire segment (`Object::SegmentWire`, LAN P2P first when enabled).
+    WireWhole,
+    /// Fetch coalesced payload byte ranges from the raw `BLPS` segment (`Object::Segment`).
+    RawRanges,
+}
+
+/// Summary of the planned fetch returned by [`PackFetchMachine::plan`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PackFetchPlan {
+    pub unique_segments: u32,
+    pub unique_records: u32,
+    pub wire_segments: u32,
+    pub range_segments: u32,
+    pub coalesced_ranges: u32,
+    pub planned_wire_bytes: u64,
+}
+
+/// Why [`PackFetchMachine`] stopped or refused a pack/reply (Rule 3, Rule 19).
+#[derive(Debug)]
+pub enum PackFetchError {
+    /// Two added packs referenced the same segment digest with conflicting metadata.
+    ConflictingSegment { segment: ContentId },
+    /// Two added packs referenced the same record key with conflicting value digest or tag.
+    ConflictingRecord { key: ContentId },
+    /// Total planned wire bytes exceed [`PackFetchLimits::wire_bytes_most`] (refused before IO).
+    WireCapExceeded { planned: u64, most: u64 },
+    /// A record's length exceeds `range_most` and cannot be fetched under the configured bounds.
+    RangeTooLarge { segment: ContentId, len: u64, most: u64 },
+    /// Origin failed to serve an object.
+    Origin { object: Object, error: OriginError },
+    /// Origin answered fewer bytes than expected.
+    Short { object: Object, got: u64, wanted: u64 },
+    /// Action exceeded its deadline.
+    Late { object: Object, waited_ns: u64 },
+    /// Wire segment failed `BZS1` decode or canonical `BLPS` digest/metadata verification.
+    WireSegment { segment: ContentId, error: WireSegmentError },
+    /// Wire segment decoded cleanly but its metadata did not match the pack's segment row.
+    WireMetadataMismatch { segment: ContentId },
+    /// A ranged payload's `value_digest` did not match the verified pack index.
+    PayloadDigestMismatch { segment: ContentId, key: ContentId },
+    /// Machine was already planned or called out of order.
+    Misuse { what: &'static str },
+}
+
+impl fmt::Display for PackFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackFetchError::ConflictingSegment { segment } => {
+                write!(f, "packs disagree on metadata for segment {segment}")
+            }
+            PackFetchError::ConflictingRecord { key } => {
+                write!(f, "packs disagree on value digest or tag for record {key}")
+            }
+            PackFetchError::WireCapExceeded { planned, most } => {
+                write!(f, "planned pack fetch is {planned} wire bytes, past the {most} cap")
+            }
+            PackFetchError::RangeTooLarge { segment, len, most } => {
+                write!(f, "segment {segment} range is {len} bytes, past the {most} cap")
+            }
+            PackFetchError::Origin { object, error } => {
+                write!(f, "{object}: origin failed ({error:?})")
+            }
+            PackFetchError::Short { object, got, wanted } => {
+                write!(f, "{object}: origin answered {got} of {wanted} bytes")
+            }
+            PackFetchError::Late { object, waited_ns } => {
+                write!(f, "{object}: timed out after {} ms", waited_ns / 1_000_000)
+            }
+            PackFetchError::WireSegment { segment, error } => {
+                write!(f, "segz-{segment}: {error}")
+            }
+            PackFetchError::WireMetadataMismatch { segment } => {
+                write!(f, "segz-{segment}: decoded metadata does not match BZPK segment row")
+            }
+            PackFetchError::PayloadDigestMismatch { segment, key } => {
+                write!(f, "seg-{segment}: record {key} failed value_digest verification")
+            }
+            PackFetchError::Misuse { what } => write!(f, "pack fetch machine misuse: {what}"),
+        }
+    }
+}
+
+impl core::error::Error for PackFetchError {}
+
+/// An action emitted by [`PackFetchMachine::poll`] for the thin driver to execute.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackAction {
+    /// Probe LAN `blaze peer`s for the `WireWhole` segments in `wave_id` (slice indices
+    /// `seg_start..seg_end` into [`PackFetchMachine::probe_segments`]).
+    ProbePeers {
+        wave_id: u32,
+        seg_start: u32,
+        seg_count: u32,
+    },
+    /// Fetch whole `BZS1` wire segment from the discovered LAN peer.
+    FetchPeerWire {
+        id: u32,
+        segment: ContentId,
+        raw_len: u64,
+        wire_len: u64,
+        deadline_ns: u64,
+    },
+    /// Fetch whole `BZS1` wire segment from the remote origin (`Object::SegmentWire`).
+    FetchOriginWire {
+        id: u32,
+        object: Object,
+        segment: ContentId,
+        raw_len: u64,
+        wire_len: u64,
+        deadline_ns: u64,
+    },
+    /// Fetch one coalesced byte range `[at..at+len)` from the raw `BLPS` segment (`Object::Segment`).
+    FetchOriginRange {
+        id: u32,
+        object: Object,
+        segment: ContentId,
+        at: u64,
+        len: u32,
+        deadline_ns: u64,
+    },
+}
+
+/// Polling result from [`PackFetchMachine::poll`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackPoll {
+    /// Driver must execute emitted actions and report completions before `until_ns`.
+    Waiting { until_ns: u64 },
+    /// Every needed record has been verified and delivered.
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PlannedRecord {
+    key: ContentId,
+    value_digest: ContentId,
+    offset: u64,
+    len: u32,
+    tag: Tag,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PlannedRange {
+    seg_idx: u32,
+    at: u64,
+    len: u32,
+    rec_start: u32,
+    rec_count: u32,
+    state: TransferState,
+    action_id: u32,
+    deadline_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TransferState {
+    Pending,
+    InFlight,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WireSlotState {
+    NeedsProbe,
+    Probing,
+    PeerPending,
+    PeerInFlight,
+    OriginPending,
+    OriginInFlight,
+    Done,
+}
+
+struct PlannedSegment<'a> {
+    meta: PackSegment,
+    namespace: Namespace,
+    records: Vec<PlannedRecord, Alloc<'a>>,
+    strategy: SegmentStrategy,
+    wire_state: WireSlotState,
+    action_id: u32,
+    deadline_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveKind {
+    PeerWire { seg_idx: u32 },
+    OriginWire { seg_idx: u32 },
+    OriginRange { range_idx: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ActiveSlot {
+    id: u32,
+    kind: ActiveKind,
+    deadline_ns: u64,
+}
+
+/// Pure sans-IO fetch planner & state machine over one or more [`VerifiedPackIndex`] closures.
+pub struct PackFetchMachine<'a> {
+    alloc: Alloc<'a>,
+    limits: PackFetchLimits,
+    planned: bool,
+    lan_enabled: bool,
+    peer_disabled: bool,
+    segments: Vec<PlannedSegment<'a>, Alloc<'a>>,
+    /// Flattened records referenced by `PlannedRange` slices.
+    range_records: Vec<PlannedRecord, Alloc<'a>>,
+    ranges: Vec<PlannedRange, Alloc<'a>>,
+    /// Segment digests for active LAN `ProbePeers` waves (parallel to `probe_seg_indices`).
+    probe_digests: Vec<ContentId, Alloc<'a>>,
+    probe_seg_indices: Vec<u32, Alloc<'a>>,
+    active_probe_wave: Option<u32>,
+    next_wave_id: u32,
+    next_action_id: u32,
+    active: Vec<ActiveSlot, Alloc<'a>>,
+    started_ns: Option<u64>,
+    pub stats: PackFetchStats,
+}
+
+/// Counters recorded by [`PackFetchMachine`] during execution.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct PackFetchStats {
+    pub peer_probes: u32,
+    pub peer_wire_hits: u32,
+    pub peer_wire_failures: u32,
+    pub origin_wire_fetches: u32,
+    pub origin_range_fetches: u32,
+    pub wire_bytes_received: u64,
+    pub records_verified: u32,
+}
+
+impl<'a> PackFetchMachine<'a> {
+    pub fn new(limits: PackFetchLimits, alloc: Alloc<'a>) -> PackFetchMachine<'a> {
+        PackFetchMachine {
+            alloc,
+            limits,
+            planned: false,
+            lan_enabled: false,
+            peer_disabled: false,
+            segments: Vec::new_in(alloc),
+            range_records: Vec::new_in(alloc),
+            ranges: Vec::new_in(alloc),
+            probe_digests: Vec::new_in(alloc),
+            probe_seg_indices: Vec::new_in(alloc),
+            active_probe_wave: None,
+            next_wave_id: 1,
+            next_action_id: 1,
+            active: Vec::new_in(alloc),
+            started_ns: None,
+            stats: PackFetchStats::default(),
+        }
+    }
+
+    /// Adds a verified pack closure to the fetch set, deduplicating overlapping segments and
+    /// records across all added packs. If `needed_keys` is `Some(keys)`, only records whose key
+    /// appears in `keys` are scheduled; if `None`, all records in `pack` are scheduled.
+    pub fn add_pack(
+        &mut self,
+        pack: VerifiedPackIndex<'_>,
+        needed_keys: Option<&[ContentId]>,
+    ) -> Result<(), PackFetchError> {
+        if self.planned {
+            return Err(PackFetchError::Misuse {
+                what: "cannot call add_pack after plan()",
+            });
+        }
+        let mut sorted_need: Vec<ContentId, Alloc<'a>> = Vec::new_in(self.alloc);
+        if let Some(keys) = needed_keys {
+            sorted_need.reserve(keys.len());
+            sorted_need.extend_from_slice(keys);
+            sorted_need.sort_unstable();
+            sorted_need.dedup();
+            if sorted_need.is_empty() {
+                return Ok(());
+            }
+        }
+        let rec_count = pack.record_count();
+        for i in 0..rec_count {
+            let Some(rec) = pack.record(i) else { continue };
+            if !sorted_need.is_empty() && sorted_need.as_slice().binary_search(&rec.key).is_err() {
+                continue;
+            }
+            let Some(seg_meta) = pack.segment(usize::from(rec.seg_idx)) else {
+                continue;
+            };
+            let seg_slot = match self
+                .segments
+                .as_slice()
+                .binary_search_by_key(&seg_meta.segment, |s| s.meta.segment)
+            {
+                Ok(idx) => {
+                    let existing = &self.segments[idx];
+                    if existing.meta != seg_meta || existing.namespace != pack.namespace() {
+                        return Err(PackFetchError::ConflictingSegment {
+                            segment: seg_meta.segment,
+                        });
+                    }
+                    idx
+                }
+                Err(idx) => {
+                    self.segments.insert_shift(
+                        idx,
+                        PlannedSegment {
+                            meta: seg_meta,
+                            namespace: pack.namespace(),
+                            records: Vec::new_in(self.alloc),
+                            strategy: SegmentStrategy::RawRanges,
+                            wire_state: WireSlotState::OriginPending,
+                            action_id: 0,
+                            deadline_ns: 0,
+                        },
+                    );
+                    idx
+                }
+            };
+            let seg = &mut self.segments[seg_slot];
+            let planned_rec = PlannedRecord {
+                key: rec.key,
+                value_digest: rec.value_digest,
+                offset: rec.offset,
+                len: rec.len,
+                tag: rec.tag,
+            };
+            match seg
+                .records
+                .as_slice()
+                .binary_search_by_key(&rec.key, |r| r.key)
+            {
+                Ok(at) => {
+                    let existing = seg.records[at];
+                    if existing.value_digest != planned_rec.value_digest
+                        || existing.tag != planned_rec.tag
+                    {
+                        return Err(PackFetchError::ConflictingRecord { key: rec.key });
+                    }
+                }
+                Err(at) => {
+                    seg.records.insert_shift(at, planned_rec);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes the fetch plan: coalesces byte ranges per segment, selects `WireWhole` (`BZS1`)
+    /// vs `RawRanges` (`BLPS`) by density, and enforces [`PackFetchLimits::wire_bytes_most`]
+    /// BEFORE emitting any action (Rule 18).
+    pub fn plan(&mut self, lan_enabled: bool) -> Result<PackFetchPlan, PackFetchError> {
+        if self.planned {
+            return Err(PackFetchError::Misuse {
+                what: "plan() called twice",
+            });
+        }
+        self.lan_enabled = lan_enabled;
+        self.ranges.clear();
+        self.range_records.clear();
+
+        let mut summary = PackFetchPlan {
+            unique_segments: 0,
+            unique_records: 0,
+            wire_segments: 0,
+            range_segments: 0,
+            coalesced_ranges: 0,
+            planned_wire_bytes: 0,
+        };
+
+        let gap_most = u64::from(self.limits.gap_most);
+        let range_most = u64::from(self.limits.range_most.max(1));
+        let den = self.limits.whole_density_den.max(1);
+        let num = self.limits.whole_density_num;
+
+        // Temporary coalescing buffer per segment.
+        let mut by_off: Vec<PlannedRecord, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seg_ranges: Vec<(u64, u32, usize, usize), Alloc<'a>> = Vec::new_in(self.alloc);
+
+        for (seg_idx, seg) in self.segments.iter_mut().enumerate() {
+            if seg.records.is_empty() {
+                seg.wire_state = WireSlotState::Done;
+                continue;
+            }
+            summary.unique_segments = summary.unique_segments.saturating_add(1);
+            summary.unique_records = summary
+                .unique_records
+                .saturating_add(u32::try_from(seg.records.len()).unwrap_or(u32::MAX));
+
+            by_off.clear();
+            by_off.extend_from_slice(seg.records.as_slice());
+            by_off.sort_unstable_by_key(|r| (r.offset, r.key));
+
+            // Coalesce payload ranges sorted by offset.
+            seg_ranges.clear();
+            let mut coalesced_bytes: u64 = 0;
+            let mut cur_start: u64 = 0;
+            let mut cur_end: u64 = 0;
+            let mut cur_rec_lo: usize = 0;
+            let mut has_cur = false;
+            let mut any_exceeds_range = false;
+
+            for (i, rec) in by_off.iter().enumerate() {
+                let rec_len = u64::from(rec.len);
+                if rec_len > range_most {
+                    any_exceeds_range = true;
+                }
+                let rec_end = rec.offset.saturating_add(rec_len);
+                if !has_cur {
+                    cur_start = rec.offset;
+                    cur_end = rec_end;
+                    cur_rec_lo = i;
+                    has_cur = true;
+                } else {
+                    let gap = rec.offset.saturating_sub(cur_end);
+                    let merged_end = cur_end.max(rec_end);
+                    let merged_len = merged_end.saturating_sub(cur_start);
+                    if gap <= gap_most && merged_len <= range_most {
+                        cur_end = merged_end;
+                    } else {
+                        let span = cur_end.saturating_sub(cur_start);
+                        coalesced_bytes = coalesced_bytes.saturating_add(span);
+                        seg_ranges.push((
+                            cur_start,
+                            u32::try_from(span).unwrap_or(u32::MAX),
+                            cur_rec_lo,
+                            i - cur_rec_lo,
+                        ));
+                        cur_start = rec.offset;
+                        cur_end = rec_end;
+                        cur_rec_lo = i;
+                    }
+                }
+            }
+            if has_cur {
+                let span = cur_end.saturating_sub(cur_start);
+                coalesced_bytes = coalesced_bytes.saturating_add(span);
+                seg_ranges.push((
+                    cur_start,
+                    u32::try_from(span).unwrap_or(u32::MAX),
+                    cur_rec_lo,
+                    by_off.len() - cur_rec_lo,
+                ));
+            }
+
+            // Density rule: choose `WireWhole` (`BZS1`) if coalesced raw ranges are dense relative
+            // to the compressed wire segment length, or if a single record exceeds `range_most`
+            // while fitting in the wire segment.
+            let lhs = u128::from(coalesced_bytes).saturating_mul(u128::from(den));
+            let rhs = u128::from(seg.meta.wire_len).saturating_mul(u128::from(num));
+            let use_wire = any_exceeds_range || lhs >= rhs || coalesced_bytes >= seg.meta.wire_len;
+
+            if use_wire {
+                seg.strategy = SegmentStrategy::WireWhole;
+                seg.wire_state = if lan_enabled {
+                    WireSlotState::NeedsProbe
+                } else {
+                    WireSlotState::OriginPending
+                };
+                summary.wire_segments = summary.wire_segments.saturating_add(1);
+                summary.planned_wire_bytes = summary
+                    .planned_wire_bytes
+                    .saturating_add(seg.meta.wire_len);
+            } else {
+                seg.strategy = SegmentStrategy::RawRanges;
+                seg.wire_state = WireSlotState::Done;
+                summary.range_segments = summary.range_segments.saturating_add(1);
+                summary.planned_wire_bytes =
+                    summary.planned_wire_bytes.saturating_add(coalesced_bytes);
+                let rec_base = self.range_records.len();
+                self.range_records.extend_from_slice(by_off.as_slice());
+                for &(at, len, rel_lo, count) in seg_ranges.iter() {
+                    if u64::from(len) > range_most {
+                        return Err(PackFetchError::RangeTooLarge {
+                            segment: seg.meta.segment,
+                            len: u64::from(len),
+                            most: range_most,
+                        });
+                    }
+                    self.ranges.push(PlannedRange {
+                        seg_idx: u32::try_from(seg_idx).unwrap_or(u32::MAX),
+                        at,
+                        len,
+                        rec_start: u32::try_from(rec_base + rel_lo).unwrap_or(u32::MAX),
+                        rec_count: u32::try_from(count).unwrap_or(u32::MAX),
+                        state: TransferState::Pending,
+                        action_id: 0,
+                        deadline_ns: 0,
+                    });
+                    summary.coalesced_ranges = summary.coalesced_ranges.saturating_add(1);
+                }
+            }
+        }
+
+        if summary.planned_wire_bytes > self.limits.wire_bytes_most {
+            return Err(PackFetchError::WireCapExceeded {
+                planned: summary.planned_wire_bytes,
+                most: self.limits.wire_bytes_most,
+            });
+        }
+
+        self.planned = true;
+        Ok(summary)
+    }
+
+    /// Strategy chosen for segment `segment` after [`PackFetchMachine::plan`].
+    pub fn strategy_of(&self, segment: &ContentId) -> Option<SegmentStrategy> {
+        let idx = self
+            .segments
+            .as_slice()
+            .binary_search_by_key(segment, |s| s.meta.segment)
+            .ok()?;
+        Some(self.segments[idx].strategy)
+    }
+
+    /// Segment digests for an emitted [`PackAction::ProbePeers`].
+    pub fn probe_segments(&self, seg_start: u32, seg_count: u32) -> &[ContentId] {
+        let start = seg_start as usize;
+        let end = start.saturating_add(seg_count as usize);
+        self.probe_digests.as_slice().get(start..end).unwrap_or(&[])
+    }
+
+    /// Advances the machine at `now_ns`, emitting bounded concurrent actions into `out`.
+    pub fn poll(
+        &mut self,
+        now_ns: u64,
+        out: &mut Vec<PackAction, Alloc<'_>>,
+    ) -> Result<PackPoll, PackFetchError> {
+        if !self.planned {
+            return Err(PackFetchError::Misuse {
+                what: "poll() called before plan()",
+            });
+        }
+        let started = *self.started_ns.get_or_insert(now_ns);
+        let batch_deadline = started.saturating_add(self.limits.batch_ns);
+
+        // 1. Expire any timed-out active transfers (Rule 18).
+        for slot in self.active.iter() {
+            if now_ns > slot.deadline_ns {
+                let object = match slot.kind {
+                    ActiveKind::PeerWire { seg_idx } | ActiveKind::OriginWire { seg_idx } => {
+                        Object::SegmentWire(self.segments[seg_idx as usize].meta.segment)
+                    }
+                    ActiveKind::OriginRange { range_idx } => {
+                        let r = self.ranges[range_idx as usize];
+                        Object::Segment(self.segments[r.seg_idx as usize].meta.segment)
+                    }
+                };
+                return Err(PackFetchError::Late {
+                    object,
+                    waited_ns: now_ns.saturating_sub(started),
+                });
+            }
+        }
+
+        let cap = (self.limits.in_flight_most.max(1) as usize).min(32);
+
+        // 2. If LAN P2P is active and no probe is in flight, probe a wave of `NeedsProbe`
+        //    `WireWhole` segments FIRST before asking the remote origin.
+        if self.lan_enabled && !self.peer_disabled && self.active_probe_wave.is_none() {
+            self.probe_digests.clear();
+            self.probe_seg_indices.clear();
+            for (idx, seg) in self.segments.iter_mut().enumerate() {
+                if seg.strategy == SegmentStrategy::WireWhole
+                    && seg.wire_state == WireSlotState::NeedsProbe
+                {
+                    seg.wire_state = WireSlotState::Probing;
+                    self.probe_digests.push(seg.meta.segment);
+                    self.probe_seg_indices
+                        .push(u32::try_from(idx).unwrap_or(u32::MAX));
+                    if self.probe_digests.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            if !self.probe_digests.is_empty() {
+                let wave_id = self.next_wave_id;
+                self.next_wave_id = self.next_wave_id.saturating_add(1);
+                self.active_probe_wave = Some(wave_id);
+                self.stats.peer_probes = self.stats.peer_probes.saturating_add(1);
+                out.push(PackAction::ProbePeers {
+                    wave_id,
+                    seg_start: 0,
+                    seg_count: u32::try_from(self.probe_digests.len()).unwrap_or(u32::MAX),
+                });
+            }
+        }
+
+        // 3. Emit `FetchPeerWire`, `FetchOriginWire`, and `FetchOriginRange` up to `in_flight_most`.
+        let ask_deadline = now_ns
+            .saturating_add(self.limits.ask_ns)
+            .min(batch_deadline);
+
+        for (idx, seg) in self.segments.iter_mut().enumerate() {
+            if self.active.len() >= cap {
+                break;
+            }
+            if seg.strategy != SegmentStrategy::WireWhole {
+                continue;
+            }
+            match seg.wire_state {
+                WireSlotState::PeerPending if !self.peer_disabled => {
+                    let id = self.next_action_id;
+                    self.next_action_id = self.next_action_id.saturating_add(1);
+                    seg.wire_state = WireSlotState::PeerInFlight;
+                    seg.action_id = id;
+                    seg.deadline_ns = ask_deadline;
+                    self.active.push(ActiveSlot {
+                        id,
+                        kind: ActiveKind::PeerWire {
+                            seg_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                        },
+                        deadline_ns: ask_deadline,
+                    });
+                    out.push(PackAction::FetchPeerWire {
+                        id,
+                        segment: seg.meta.segment,
+                        raw_len: seg.meta.raw_len,
+                        wire_len: seg.meta.wire_len,
+                        deadline_ns: ask_deadline,
+                    });
+                }
+                WireSlotState::PeerPending | WireSlotState::OriginPending => {
+                    let id = self.next_action_id;
+                    self.next_action_id = self.next_action_id.saturating_add(1);
+                    seg.wire_state = WireSlotState::OriginInFlight;
+                    seg.action_id = id;
+                    seg.deadline_ns = ask_deadline;
+                    self.active.push(ActiveSlot {
+                        id,
+                        kind: ActiveKind::OriginWire {
+                            seg_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                        },
+                        deadline_ns: ask_deadline,
+                    });
+                    out.push(PackAction::FetchOriginWire {
+                        id,
+                        object: Object::SegmentWire(seg.meta.segment),
+                        segment: seg.meta.segment,
+                        raw_len: seg.meta.raw_len,
+                        wire_len: seg.meta.wire_len,
+                        deadline_ns: ask_deadline,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for (idx, range) in self.ranges.iter_mut().enumerate() {
+            if self.active.len() >= cap {
+                break;
+            }
+            if range.state != TransferState::Pending {
+                continue;
+            }
+            let id = self.next_action_id;
+            self.next_action_id = self.next_action_id.saturating_add(1);
+            range.state = TransferState::InFlight;
+            range.action_id = id;
+            range.deadline_ns = ask_deadline;
+            let segment = self.segments[range.seg_idx as usize].meta.segment;
+            self.active.push(ActiveSlot {
+                id,
+                kind: ActiveKind::OriginRange {
+                    range_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                },
+                deadline_ns: ask_deadline,
+            });
+            out.push(PackAction::FetchOriginRange {
+                id,
+                object: Object::Segment(segment),
+                segment,
+                at: range.at,
+                len: range.len,
+                deadline_ns: ask_deadline,
+            });
+        }
+
+        // 4. Determine completion or next deadline.
+        let any_wire_left = self
+            .segments
+            .iter()
+            .any(|s| s.strategy == SegmentStrategy::WireWhole && s.wire_state != WireSlotState::Done);
+        let any_range_left = self
+            .ranges
+            .iter()
+            .any(|r| r.state != TransferState::Done);
+        if !any_wire_left && !any_range_left && self.active.is_empty() && self.active_probe_wave.is_none() {
+            return Ok(PackPoll::Done);
+        }
+        let until_ns = self
+            .active
+            .iter()
+            .map(|a| a.deadline_ns)
+            .min()
+            .unwrap_or(ask_deadline);
+        Ok(PackPoll::Waiting { until_ns })
+    }
+
+    /// Reports the bitmask of `probe_segments` held by a LAN peer for `wave_id`.
+    /// Passing `None` (no peer answered or probe failed) disables LAN peer probing for the
+    /// remainder of this fetch and routes the probed wave to the origin.
+    pub fn peer_probed(&mut self, wave_id: u32, hit_mask: Option<u32>) -> Result<(), PackFetchError> {
+        if self.active_probe_wave != Some(wave_id) {
+            return Err(PackFetchError::Misuse {
+                what: "peer_probed for unknown or inactive wave_id",
+            });
+        }
+        self.active_probe_wave = None;
+        match hit_mask {
+            Some(mask) => {
+                for (bit, &seg_idx) in self.probe_seg_indices.iter().enumerate() {
+                    let seg = &mut self.segments[seg_idx as usize];
+                    if bit < 32 && (mask & (1u32 << bit)) != 0 {
+                        seg.wire_state = WireSlotState::PeerPending;
+                    } else {
+                        seg.wire_state = WireSlotState::OriginPending;
+                    }
+                }
+            }
+            None => {
+                self.peer_disabled = true;
+                for &seg_idx in self.probe_seg_indices.iter() {
+                    self.segments[seg_idx as usize].wire_state = WireSlotState::OriginPending;
+                }
+                for seg in self.segments.iter_mut() {
+                    if seg.strategy == SegmentStrategy::WireWhole
+                        && matches!(seg.wire_state, WireSlotState::NeedsProbe | WireSlotState::PeerPending)
+                    {
+                        seg.wire_state = WireSlotState::OriginPending;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivers raw `BZS1` wire bytes for a `FetchPeerWire` or `FetchOriginWire` action `id`,
+    /// verifying the full canonical `BLPS` BLAKE3 digest and metadata ONCE via
+    /// [`decode_wire_segment_verified`] before invoking `on_record(key, tag, payload)` for each
+    /// needed record in that segment (Rule 74).
+    ///
+    /// On a LAN peer failure or corrupt wire bytes from a peer, turns off LAN peer acceleration
+    /// for the rest of the fetch and schedules that segment from the origin (never silently
+    /// retrying the peer). On an origin failure or corrupt origin bytes, returns `Err`.
+    pub fn wire_received(
+        &mut self,
+        id: u32,
+        bytes: Result<&[u8], OriginError>,
+        now_ns: u64,
+        mut on_record: impl FnMut(ContentId, Tag, &[u8]),
+    ) -> Result<(), PackFetchError> {
+        let Some(pos) = self.active.iter().position(|slot| slot.id == id) else {
+            return Err(PackFetchError::Misuse {
+                what: "wire_received for unknown action id",
+            });
+        };
+        let slot = self.active.remove_shift(pos);
+        let (is_peer, seg_idx) = match slot.kind {
+            ActiveKind::PeerWire { seg_idx } => (true, seg_idx as usize),
+            ActiveKind::OriginWire { seg_idx } => (false, seg_idx as usize),
+            ActiveKind::OriginRange { .. } => {
+                return Err(PackFetchError::Misuse {
+                    what: "wire_received called for range action id",
+                });
+            }
+        };
+        let seg = &mut self.segments[seg_idx];
+        let meta = seg.meta;
+        let expected_ns = seg.namespace;
+        let object = Object::SegmentWire(meta.segment);
+
+        let wire = match bytes {
+            Ok(b) if b.len() as u64 == meta.wire_len => {
+                if now_ns > slot.deadline_ns {
+                    if is_peer {
+                        self.disable_peer_and_route_origin(seg_idx);
+                        return Ok(());
+                    }
+                    return Err(PackFetchError::Late {
+                        object,
+                        waited_ns: now_ns.saturating_sub(self.started_ns.unwrap_or(now_ns)),
+                    });
+                }
+                b
+            }
+            Ok(b) => {
+                if is_peer {
+                    self.disable_peer_and_route_origin(seg_idx);
+                    return Ok(());
+                }
+                return Err(PackFetchError::Short {
+                    object,
+                    got: b.len() as u64,
+                    wanted: meta.wire_len,
+                });
+            }
+            Err(error) => {
+                if is_peer {
+                    self.disable_peer_and_route_origin(seg_idx);
+                    return Ok(());
+                }
+                return Err(PackFetchError::Origin { object, error });
+            }
+        };
+
+        let verified = match decode_wire_segment_verified(wire, meta.raw_len, self.alloc) {
+            Ok(v) => v,
+            Err(error) => {
+                if is_peer {
+                    self.disable_peer_and_route_origin(seg_idx);
+                    return Ok(());
+                }
+                return Err(PackFetchError::WireSegment {
+                    segment: meta.segment,
+                    error,
+                });
+            }
+        };
+        let desc = verified.described();
+        if desc.digest != meta.segment
+            || desc.count != meta.count
+            || desc.index_at != meta.index_at
+            || desc.namespace != expected_ns
+        {
+            if is_peer {
+                self.disable_peer_and_route_origin(seg_idx);
+                return Ok(());
+            }
+            return Err(PackFetchError::WireMetadataMismatch {
+                segment: meta.segment,
+            });
+        }
+
+        // Verify ALL needed records BEFORE delivering any to `on_record` (Rule 74).
+        let needed = seg.records.as_slice();
+        let mut matched_needed = 0usize;
+        for (key, tag, payload) in verified.iter() {
+            if let Ok(at) = needed.binary_search_by_key(&key, |r| r.key) {
+                let want = needed[at];
+                if want.tag != tag || crate::segment::value_digest(tag, payload) != want.value_digest
+                {
+                    if is_peer {
+                        self.disable_peer_and_route_origin(seg_idx);
+                        return Ok(());
+                    }
+                    return Err(PackFetchError::PayloadDigestMismatch {
+                        segment: meta.segment,
+                        key,
+                    });
+                }
+                matched_needed += 1;
+            }
+        }
+        if matched_needed != needed.len() {
+            if is_peer {
+                self.disable_peer_and_route_origin(seg_idx);
+                return Ok(());
+            }
+            return Err(PackFetchError::WireMetadataMismatch {
+                segment: meta.segment,
+            });
+        }
+        for (key, tag, payload) in verified.iter() {
+            if needed.binary_search_by_key(&key, |r| r.key).is_ok() {
+                on_record(key, tag, payload);
+                self.stats.records_verified = self.stats.records_verified.saturating_add(1);
+            }
+        }
+
+        seg.wire_state = WireSlotState::Done;
+        self.stats.wire_bytes_received = self
+            .stats
+            .wire_bytes_received
+            .saturating_add(wire.len() as u64);
+        if is_peer {
+            self.stats.peer_wire_hits = self.stats.peer_wire_hits.saturating_add(1);
+        } else {
+            self.stats.origin_wire_fetches = self.stats.origin_wire_fetches.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn disable_peer_and_route_origin(&mut self, failed_seg_idx: usize) {
+        self.peer_disabled = true;
+        self.stats.peer_wire_failures = self.stats.peer_wire_failures.saturating_add(1);
+        self.segments[failed_seg_idx].wire_state = WireSlotState::OriginPending;
+        for seg in self.segments.iter_mut() {
+            if seg.strategy == SegmentStrategy::WireWhole
+                && matches!(seg.wire_state, WireSlotState::NeedsProbe | WireSlotState::PeerPending)
+            {
+                seg.wire_state = WireSlotState::OriginPending;
+            }
+        }
+    }
+
+    /// Delivers raw bytes for a `FetchOriginRange` action `id`, verifying EVERY record inside the
+    /// coalesced range against its `value_digest` from the `VerifiedPackIndex` BEFORE delivering
+    /// ANY record in that range to `on_record` (Rule 74).
+    pub fn range_received(
+        &mut self,
+        id: u32,
+        bytes: Result<&[u8], OriginError>,
+        now_ns: u64,
+        mut on_record: impl FnMut(ContentId, Tag, &[u8]),
+    ) -> Result<(), PackFetchError> {
+        let Some(pos) = self.active.iter().position(|slot| slot.id == id) else {
+            return Err(PackFetchError::Misuse {
+                what: "range_received for unknown action id",
+            });
+        };
+        let slot = self.active.remove_shift(pos);
+        let range_idx = match slot.kind {
+            ActiveKind::OriginRange { range_idx } => range_idx as usize,
+            _ => {
+                return Err(PackFetchError::Misuse {
+                    what: "range_received called for wire action id",
+                });
+            }
+        };
+        let range = self.ranges[range_idx];
+        let seg_id = self.segments[range.seg_idx as usize].meta.segment;
+        let object = Object::Segment(seg_id);
+
+        if now_ns > slot.deadline_ns {
+            return Err(PackFetchError::Late {
+                object,
+                waited_ns: now_ns.saturating_sub(self.started_ns.unwrap_or(now_ns)),
+            });
+        }
+        let buf = bytes.map_err(|error| PackFetchError::Origin { object, error })?;
+        if buf.len() != range.len as usize {
+            return Err(PackFetchError::Short {
+                object,
+                got: buf.len() as u64,
+                wanted: u64::from(range.len),
+            });
+        }
+
+        let start = range.rec_start as usize;
+        let end = start + range.rec_count as usize;
+        let recs = &self.range_records.as_slice()[start..end];
+
+        // Verify ALL records in the range BEFORE delivering any (Rule 74).
+        for rec in recs {
+            let rel = (rec.offset - range.at) as usize;
+            let payload = buf
+                .get(rel..rel + rec.len as usize)
+                .ok_or(PackFetchError::Short {
+                    object,
+                    got: buf.len() as u64,
+                    wanted: u64::from(range.len),
+                })?;
+            if crate::segment::value_digest(rec.tag, payload) != rec.value_digest {
+                return Err(PackFetchError::PayloadDigestMismatch {
+                    segment: seg_id,
+                    key: rec.key,
+                });
+            }
+        }
+        for rec in recs {
+            let rel = (rec.offset - range.at) as usize;
+            let payload = &buf[rel..rel + rec.len as usize];
+            on_record(rec.key, rec.tag, payload);
+            self.stats.records_verified = self.stats.records_verified.saturating_add(1);
+        }
+
+        self.ranges[range_idx].state = TransferState::Done;
+        self.stats.origin_range_fetches = self.stats.origin_range_fetches.saturating_add(1);
+        self.stats.wire_bytes_received = self
+            .stats
+            .wire_bytes_received
+            .saturating_add(buf.len() as u64);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_cas::plain::{Entry, check_segment, seal_segment};
+    use blaze_keyed::exec::RecordRef;
+    use blaze_keyed::kind::ReservedTag;
+    use blaze_own::Vec as OwnVec;
+    use blaze_sim::{Broke, Config, Tape};
+
+    use crate::wire_segment::encode_wire_segment;
+
+    struct BuiltSeg<'a> {
+        meta: PackSegment,
+        raw: OwnVec<u8, Alloc<'a>>,
+        wire: OwnVec<u8, Alloc<'a>>,
+        records: OwnVec<(PackRecord, OwnVec<u8, Alloc<'a>>), Alloc<'a>>,
+    }
+
+    fn build_segment<'a>(
+        seed: u64,
+        n_records: usize,
+        payload_min: usize,
+        payload_max: usize,
+        alloc: Alloc<'a>,
+    ) -> BuiltSeg<'a> {
+        let mut raw_recs: OwnVec<(ContentId, Tag, OwnVec<u8, Alloc<'a>>), Alloc<'a>> =
+            OwnVec::with_capacity_in(n_records, alloc);
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for i in 0..n_records {
+            let mut key_seed = [0u8; 16];
+            key_seed[..8].copy_from_slice(&seed.to_le_bytes());
+            key_seed[8..].copy_from_slice(&(i as u64).to_le_bytes());
+            let key = ContentId::of("pack test key", &key_seed);
+            let span = (payload_max - payload_min).max(1);
+            let len = payload_min + (next_u64() as usize % span);
+            let mut payload = OwnVec::with_capacity_in(len, alloc);
+            let base = (next_u64() & 0xff) as u8;
+            for j in 0..len {
+                payload.push(base.wrapping_add((j % 13) as u8));
+            }
+            let tag = if i % 3 == 0 {
+                ReservedTag::Code.tag()
+            } else {
+                ReservedTag::Drive.tag()
+            };
+            raw_recs.push((key, tag, payload));
+        }
+        let mut refs: OwnVec<(RecordRef, &[u8]), Alloc<'a>> =
+            OwnVec::with_capacity_in(n_records, alloc);
+        for (k, t, p) in raw_recs.as_slice() {
+            refs.push((RecordRef { key: *k, tag: *t }, p.as_slice()));
+        }
+        let mut raw_std = [0u8; 0].to_vec();
+        let desc = seal_segment(Namespace::PUBLIC, refs.as_slice(), &mut raw_std).expect("seal");
+        let checked = check_segment(&raw_std).expect("check");
+        assert_eq!(checked.digest, desc.digest);
+        let mut raw = OwnVec::with_capacity_in(raw_std.len(), alloc);
+        raw.extend_from_slice(&raw_std);
+        let mut wire = OwnVec::new_in(alloc);
+        encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode wire");
+
+        let mut records = OwnVec::with_capacity_in(checked.count as usize, alloc);
+        for i in 0..checked.count as usize {
+            let off = checked.index_at as usize + i * ENTRY;
+            let entry = Entry::decode(&raw.as_slice()[off..off + ENTRY]).expect("entry");
+            let mut payload = OwnVec::with_capacity_in(entry.len as usize, alloc);
+            payload.extend_from_slice(&raw.as_slice()[entry.at as usize..entry.at as usize + entry.len as usize]);
+            let vdig = crate::segment::value_digest(entry.tag, payload.as_slice());
+            records.push((
+                PackRecord {
+                    key: entry.key,
+                    value_digest: vdig,
+                    offset: entry.at,
+                    len: entry.len,
+                    seg_idx: 0,
+                    tag: entry.tag,
+                },
+                payload,
+            ));
+        }
+        BuiltSeg {
+            meta: PackSegment {
+                segment: checked.digest,
+                raw_len: raw.len() as u64,
+                wire_len: wire.len() as u64,
+                index_at: checked.index_at,
+                count: checked.count,
+            },
+            raw,
+            wire,
+            records,
+        }
+    }
+
+    fn verify_tamper_case(tape: &Tape, plant: crate::Plant) -> Result<(), Broke> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let seed = tape.below(1 << 24, "seed");
+        let s0 = build_segment(seed + 1, 4, 32, 128, alloc);
+        let s1 = build_segment(seed + 2, 4, 32, 128, alloc);
+        let segs = [s0.meta, s1.meta];
+        let mut recs: OwnVec<PackRecord, Alloc<'_>> = OwnVec::new_in(alloc);
+        for (r, _) in s0.records.as_slice() {
+            recs.push(PackRecord { seg_idx: 0, ..*r });
+        }
+        for (r, _) in s1.records.as_slice() {
+            recs.push(PackRecord { seg_idx: 1, ..*r });
+        }
+        let mut buf = OwnVec::new_in(alloc);
+        let closure = ContentId::of("closure", &seed.to_le_bytes());
+        let digest = encode_pack_index(Namespace::PUBLIC, closure, &segs, recs.as_slice(), &mut buf)
+            .map_err(|_| Broke::Harness("encode failed".into()))?;
+
+        // Control: valid bytes verify cleanly under Plant::None.
+        crate::PLANT.set(crate::Plant::None);
+        let valid = VerifiedPackIndex::verify(buf.as_slice(), digest, Namespace::PUBLIC)
+            .map_err(|_| Broke::Oracle("valid pack refused".into()))?;
+        if valid.segment_count() != 2 || valid.record_count() != recs.len() {
+            return Err(Broke::Oracle("verified counts mismatch".into()));
+        }
+
+        // Apply tamper according to drawn fault class.
+        let fault = tape.below(3, "fault");
+        let mut tampered: OwnVec<u8, Alloc<'_>> = OwnVec::with_capacity_in(buf.len(), alloc);
+        tampered.extend_from_slice(buf.as_slice());
+        let mut expected_digest = digest;
+        match fault {
+            0 => {
+                let pos = PACK_HEADER + (tape.below((tampered.len() - PACK_HEADER) as u64, "pos") as usize);
+                tampered.as_mut_slice()[pos] ^= 0x55;
+            }
+            1 => {
+                let recs_start = PACK_HEADER + 2 * PACK_SEG_ROW;
+                let bad_off = s0.meta.raw_len + 16;
+                tampered.as_mut_slice()[recs_start + 64..recs_start + 72]
+                    .copy_from_slice(&bad_off.to_le_bytes());
+                expected_digest = ContentId::of(PACK_INDEX_DOMAIN, tampered.as_slice());
+            }
+            _ => {
+                let mut a = [0u8; PACK_SEG_ROW];
+                let mut b = [0u8; PACK_SEG_ROW];
+                a.copy_from_slice(&tampered.as_slice()[PACK_HEADER..PACK_HEADER + PACK_SEG_ROW]);
+                b.copy_from_slice(&tampered.as_slice()[PACK_HEADER + PACK_SEG_ROW..PACK_HEADER + 2 * PACK_SEG_ROW]);
+                tampered.as_mut_slice()[PACK_HEADER..PACK_HEADER + PACK_SEG_ROW].copy_from_slice(&b);
+                tampered.as_mut_slice()[PACK_HEADER + PACK_SEG_ROW..PACK_HEADER + 2 * PACK_SEG_ROW]
+                    .copy_from_slice(&a);
+                expected_digest = ContentId::of(PACK_INDEX_DOMAIN, tampered.as_slice());
+            }
+        }
+
+        crate::PLANT.set(plant);
+        let res = VerifiedPackIndex::verify(tampered.as_slice(), expected_digest, Namespace::PUBLIC);
+        crate::PLANT.set(crate::Plant::None);
+        if res.is_ok() {
+            let kind = match fault {
+                0 => "forged digest accepted",
+                1 => "out-of-bounds offset accepted",
+                _ => "unsorted segments accepted",
+            };
+            return Err(Broke::Oracle(kind.into()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_index_verifier_refuses_tampering_and_planted_controls_are_caught() {
+        blaze_sim::check(Config::cases(64), |tape| verify_tamper_case(tape, crate::Plant::None));
+        blaze_sim::control(
+            Config::cases(96),
+            crate::Plant::None,
+            crate::Plant::SkipPackDigest,
+            "forged digest accepted",
+            verify_tamper_case,
+        );
+        blaze_sim::control(
+            Config::cases(96),
+            crate::Plant::None,
+            crate::Plant::SkipPackBounds,
+            "out-of-bounds offset accepted",
+            verify_tamper_case,
+        );
+        blaze_sim::control(
+            Config::cases(96),
+            crate::Plant::None,
+            crate::Plant::SkipPackSort,
+            "unsorted segments accepted",
+            verify_tamper_case,
+        );
+    }
+
+    /// DST for [`PackFetchMachine`]: overlapping closures, sparse vs dense record selection,
+    /// LAN P2P peer hits/misses/corruption failover, and strict `wire_bytes_most` enforcement.
+    #[test]
+    fn pack_fetch_machine_dst_dedups_selects_density_and_verifies_every_record() {
+        blaze_sim::check(Config::cases(48), |tape| {
+            let alloc = blaze_own::testing::heap().alloc();
+            let seed = tape.below(1 << 24, "seed");
+            let seg_a = build_segment(seed + 10, 12, 128, 512, alloc);
+            let seg_b = build_segment(seed + 20, 12, 128, 512, alloc);
+            let seg_c = build_segment(seed + 30, 12, 128, 512, alloc);
+            let all_segs = [&seg_a, &seg_b, &seg_c];
+
+            let make_pack = |indices: &[usize], tag_byte: u8| -> Result<(OwnVec<u8, Alloc<'_>>, ContentId), Broke> {
+                let mut metas: OwnVec<PackSegment, Alloc<'_>> = OwnVec::new_in(alloc);
+                let mut recs: OwnVec<PackRecord, Alloc<'_>> = OwnVec::new_in(alloc);
+                for (local_i, &gi) in indices.iter().enumerate() {
+                    metas.push(all_segs[gi].meta);
+                    for (r, _) in all_segs[gi].records.as_slice() {
+                        recs.push(PackRecord { seg_idx: local_i as u16, ..*r });
+                    }
+                }
+                let mut buf = OwnVec::new_in(alloc);
+                let digest = encode_pack_index(
+                    Namespace::PUBLIC,
+                    ContentId([tag_byte; 32]),
+                    metas.as_slice(),
+                    recs.as_slice(),
+                    &mut buf,
+                )
+                .map_err(|_| Broke::Harness("encode pack failed".into()))?;
+                Ok((buf, digest))
+            };
+
+            let (p1_bytes, p1_dig) = make_pack(&[0, 1], 1)?;
+            let (p2_bytes, p2_dig) = make_pack(&[1, 2], 2)?;
+            let p1 = VerifiedPackIndex::verify(p1_bytes.as_slice(), p1_dig, Namespace::PUBLIC)
+                .map_err(|_| Broke::Oracle("p1 verify failed".into()))?;
+            let p2 = VerifiedPackIndex::verify(p2_bytes.as_slice(), p2_dig, Namespace::PUBLIC)
+                .map_err(|_| Broke::Oracle("p2 verify failed".into()))?;
+
+            let mut wanted: OwnVec<ContentId, Alloc<'_>> = OwnVec::new_in(alloc);
+            wanted.push(seg_a.records.as_slice()[0].0.key);
+            for (r, _) in seg_b.records.as_slice() {
+                wanted.push(r.key);
+            }
+            let c_take = 1 + (tape.below(seg_c.records.len() as u64, "c_take") as usize);
+            for (r, _) in seg_c.records.as_slice().iter().take(c_take) {
+                wanted.push(r.key);
+            }
+
+            // Cap enforcement check: cap = 1 byte must be refused BEFORE any fetch.
+            {
+                let mut tiny = PackFetchMachine::new(
+                    PackFetchLimits { wire_bytes_most: 1, ..PackFetchLimits::DEFAULT },
+                    alloc,
+                );
+                tiny.add_pack(p1, Some(wanted.as_slice()))
+                    .map_err(|_| Broke::Oracle("tiny add1 failed".into()))?;
+                tiny.add_pack(p2, Some(wanted.as_slice()))
+                    .map_err(|_| Broke::Oracle("tiny add2 failed".into()))?;
+                match tiny.plan(true) {
+                    Err(PackFetchError::WireCapExceeded { .. }) => {}
+                    _ => return Err(Broke::Oracle("expected WireCapExceeded".into())),
+                }
+            }
+
+            let lan_enabled = tape.one_in(2, "lan_enabled");
+            let peer_corrupts = tape.one_in(3, "peer_corrupts");
+            let mut m = PackFetchMachine::new(PackFetchLimits::DEFAULT, alloc);
+            m.add_pack(p1, Some(wanted.as_slice()))
+                .map_err(|_| Broke::Oracle("add1 failed".into()))?;
+            m.add_pack(p2, Some(wanted.as_slice()))
+                .map_err(|_| Broke::Oracle("add2 failed".into()))?;
+            let plan = m
+                .plan(lan_enabled)
+                .map_err(|_| Broke::Oracle("plan failed".into()))?;
+            if plan.unique_segments != 3 {
+                return Err(Broke::Oracle("overlapping seg_b not deduped".into()));
+            }
+            if m.strategy_of(&seg_a.meta.segment) != Some(SegmentStrategy::RawRanges) {
+                return Err(Broke::Oracle("sparse 1-record segment should use RawRanges".into()));
+            }
+            if m.strategy_of(&seg_b.meta.segment) != Some(SegmentStrategy::WireWhole) {
+                return Err(Broke::Oracle("100%-dense segment should use WireWhole".into()));
+            }
+
+            let mut delivered: OwnVec<(ContentId, Tag, OwnVec<u8, Alloc<'_>>), Alloc<'_>> =
+                OwnVec::new_in(alloc);
+            let mut actions: OwnVec<PackAction, Alloc<'_>> = OwnVec::new_in(alloc);
+            let mut now = 1_000u64;
+            let mut origin_seg_fetches = [0u32; 3];
+
+            for _ in 0..64 {
+                actions.clear();
+                let poll = m
+                    .poll(now, &mut actions)
+                    .map_err(|_| Broke::Oracle("poll failed".into()))?;
+                if poll == PackPoll::Done {
+                    break;
+                }
+                if actions.is_empty() {
+                    return Err(Broke::Oracle("waiting with zero actions".into()));
+                }
+                for act in actions.as_slice().iter().copied() {
+                    now += 100;
+                    match act {
+                        PackAction::ProbePeers { wave_id, seg_count, .. } => {
+                            let mask = if tape.one_in(4, "no peer") {
+                                None
+                            } else {
+                                Some((1u32 << seg_count) - 1)
+                            };
+                            m.peer_probed(wave_id, mask)
+                                .map_err(|_| Broke::Oracle("probe failed".into()))?;
+                        }
+                        PackAction::FetchPeerWire { id, segment, .. } => {
+                            let seg = all_segs.iter().find(|s| s.meta.segment == segment).expect("seg");
+                            let mut bytes = OwnVec::with_capacity_in(seg.wire.len(), alloc);
+                            bytes.extend_from_slice(seg.wire.as_slice());
+                            if peer_corrupts && !bytes.is_empty() {
+                                let last = bytes.len() - 1;
+                                bytes.as_mut_slice()[last] ^= 0xff;
+                            }
+                            m.wire_received(id, Ok(bytes.as_slice()), now, |k, t, p| {
+                                let mut copy = OwnVec::with_capacity_in(p.len(), alloc);
+                                copy.extend_from_slice(p);
+                                delivered.push((k, t, copy));
+                            })
+                            .map_err(|_| Broke::Oracle("peer wire failed".into()))?;
+                        }
+                        PackAction::FetchOriginWire { id, segment, .. } => {
+                            let idx = all_segs.iter().position(|s| s.meta.segment == segment).expect("seg");
+                            origin_seg_fetches[idx] += 1;
+                            let bytes = all_segs[idx].wire.as_slice();
+                            m.wire_received(id, Ok(bytes), now, |k, t, p| {
+                                let mut copy = OwnVec::with_capacity_in(p.len(), alloc);
+                                copy.extend_from_slice(p);
+                                delivered.push((k, t, copy));
+                            })
+                            .map_err(|_| Broke::Oracle("origin wire failed".into()))?;
+                        }
+                        PackAction::FetchOriginRange { id, segment, at, len, .. } => {
+                            let idx = all_segs.iter().position(|s| s.meta.segment == segment).expect("seg");
+                            let slice = &all_segs[idx].raw.as_slice()[at as usize..at as usize + len as usize];
+                            m.range_received(id, Ok(slice), now, |k, t, p| {
+                                let mut copy = OwnVec::with_capacity_in(p.len(), alloc);
+                                copy.extend_from_slice(p);
+                                delivered.push((k, t, copy));
+                            })
+                            .map_err(|_| Broke::Oracle("origin range failed".into()))?;
+                        }
+                    }
+                }
+            }
+
+            if origin_seg_fetches.iter().any(|&c| c > 1) {
+                return Err(Broke::Oracle("duplicate origin wire fetch for same segment".into()));
+            }
+            if delivered.len() != wanted.len() {
+                return Err(Broke::Oracle("delivered count differs from wanted count".into()));
+            }
+            for want_key in wanted.as_slice() {
+                let Some((_, got_tag, got_bytes)) = delivered.as_slice().iter().find(|(k, _, _)| k == want_key) else {
+                    return Err(Broke::Oracle("missing wanted key in delivered set".into()));
+                };
+                let (exp_rec, exp_bytes) = all_segs
+                    .iter()
+                    .flat_map(|s| s.records.as_slice().iter())
+                    .find(|(r, _)| r.key == *want_key)
+                    .expect("ground truth");
+                if *got_tag != exp_rec.tag || got_bytes.as_slice() != exp_bytes.as_slice() {
+                    return Err(Broke::Oracle("delivered payload differs from ground truth".into()));
+                }
+            }
+            Ok(())
+        });
+    }
+}

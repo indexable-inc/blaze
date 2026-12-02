@@ -28,6 +28,7 @@
 //!
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_head_abi.rs).
 //! NOT RUN by the writer (a write-only lane).
+#![no_std]
 #![feature(allocator_api)]
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -105,8 +106,9 @@ pub extern "C" fn main() -> i32 {
 #[test]
 fn a_borrowed_call_of_a_fn_item_checks_and_reads_its_attributes() {
     let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let tc = Toolchain::none(blaze_own::Alloc::global());
+    let tc = Toolchain::none(alloc);
     let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
     let texts = ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap_or_else(|e| panic!("the program's texts: {e}"));
     let user = texts.user();
@@ -114,9 +116,9 @@ fn a_borrowed_call_of_a_fn_item_checks_and_reads_its_attributes() {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
-    let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
-    let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let run = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["run"] }, heap.alloc())
+    let mut front = Front2::new(&names, &frame, &files, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
+    let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
+    let run = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["run"] }, alloc)
         .ok()
         .and_then(|f| f.whole(1))
         .map(|d| d.key)
@@ -131,7 +133,5 @@ fn a_borrowed_call_of_a_fn_item_checks_and_reads_its_attributes() {
     let scope = body.scope(&spell);
     let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("run did not check: {e:?}"));
     assert!(checked.diags.is_empty(), "run checks with no diagnostic: {:?}", checked.diags);
-    let line = format!("fn attrs: run checked, promoted {}", checked.promoted.len());
-    println!("{line}");
-    assert_eq!(line, "fn attrs: run checked, promoted 2", "`&make` and `&seven()` promoted; `&eight()` and `&make()` not");
+    assert_eq!(checked.promoted.len(), 2, "`&make` and `&seven()` promoted; `&eight()` and `&make()` not");
 }

@@ -1353,6 +1353,10 @@ pub struct Buckets {
     /// Each trait question's answer, by the trait, the shape and whose impls it may hold
     /// ([`Seen`]).
     answers: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    /// Compact 16-byte SIMD prefilter fingerprints (`blaze_solve::prefilter::Fingerprint`),
+    /// aligned 1:1 with [`Buckets::answers`] so wide trait buckets carry precomputed
+    /// fingerprints without re-reading impl headers or predicates.
+    answer_fps: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<blaze_solve::prefilter::Fingerprint, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
     /// Per answered trait question, the least-keyed candidate whose header failed: the
     /// question's gap. Only a question that HAS such a candidate is a gap of the body asking it,
     /// so a body's outcome never depends on which other bodies or rounds lowered what first.
@@ -1382,6 +1386,54 @@ pub(super) struct CrateState {
     /// Cached `linked::links_unit(krate == 0, names.proc_macro(krate) == Some(true))` so
     /// repeated impl questions do not re-query `names.proc_macro(krate)` on every crate.
     pub(super) linked: Option<bool>,
+}
+
+/// Per-body read-replay deduplication state attached to a stretch-reused [`BucketIndex`] for
+/// the duration of one body check (`alloc` = `BODY_SCRATCH`).
+///
+/// Tracks which crate-graph and `NoImplsOf` reads have already been emitted into THIS body's
+/// `Recorder` so cache hits in `admit_tables` replay the exact same reads as a fresh `Buckets`
+/// without leaking any per-body allocation into `HEADS_STRETCH_FRAME` (rules 11, 21).
+pub(super) struct BodyReplay {
+    pub(super) alloc: blaze_own::Alloc<'static>,
+    pub(super) incoherent_recorded: bool,
+    pub(super) all_roots_recorded: bool,
+    pub(super) unread_recorded: bool,
+    pub(super) roots_mask: u64,
+    pub(super) roots_extra: HashSet<usize, blaze_own::Alloc<'static>>,
+    pub(super) any_traits_recorded: HashSet<ItemKey, blaze_own::Alloc<'static>>,
+}
+
+impl BodyReplay {
+    fn new(alloc: blaze_own::Alloc<'static>) -> Self {
+        Self {
+            alloc,
+            incoherent_recorded: false,
+            all_roots_recorded: false,
+            unread_recorded: false,
+            roots_mask: 0,
+            roots_extra: HashSet::new_in(alloc),
+            any_traits_recorded: HashSet::new_in(alloc),
+        }
+    }
+
+    /// Marks crate `krate`'s `NameCell::Root` (`proc_macro(krate)`) as recorded for this body.
+    /// Returns `true` iff this is the first time this body has observed `krate`.
+    pub(super) fn mark_root(&mut self, krate: usize) -> bool {
+        if self.all_roots_recorded {
+            return false;
+        }
+        if krate < 64 {
+            let bit = 1u64 << krate;
+            if self.roots_mask & bit != 0 {
+                return false;
+            }
+            self.roots_mask |= bit;
+            true
+        } else {
+            self.roots_extra.insert(krate)
+        }
+    }
 }
 
 /// What [`Buckets`] files impls in and counts: every field but the answers, mutated through
@@ -1458,10 +1510,14 @@ pub struct BucketIndex {
     /// Over a source with a bucket index: which buckets are filed and what each question read
     /// ([`Buckets::admit_asked`]).
     indexed: asked::Indexed,
-    /// The cells already offered to this body, allocated by its caller on the first lookup.
+    /// The cells already offered to this body, allocated in `work_alloc` on the first lookup
+    /// and cleared in `end_body_reuse`.
     table_reads: Option<BucketReadUnion<blaze_own::Alloc<'static>>>,
-    /// Cached `Home::Any` `NoImplsOf` precheck results per trait, allocated in the body's
-    /// scratch allocator on the first `Home::Any` trait lookup.
+    /// Per-body read-replay state when this index is reused across a `StretchStore` stretch,
+    /// bound to `work_alloc` in `begin_body_reuse` and cleared to `None` in `end_body_reuse`.
+    body_replay: Option<BodyReplay>,
+    /// Cached `Home::Any` `NoImplsOf` precheck results per trait, allocated in `self.alloc`
+    /// (`HEADS_STRETCH_FRAME` under stretch reuse) on the first `Home::Any` trait lookup.
     tables_cache: Option<records::TablesCache>,
     /// Resolved type-alias shapes reused across all crates filed in this index.
     alias_shapes: Option<AliasShapes>,
@@ -1471,22 +1527,31 @@ impl Buckets {
     /// No impl filed, no crate known, no question answered.
     fn of(index: BucketIndex) -> Buckets {
         let alloc = index.alloc;
+        Buckets::from_index_in(index, alloc)
+    }
+
+    /// Wraps an already-populated [`BucketIndex`] with fresh empty per-store answer tables
+    /// backed by `index.alloc`.
+    pub(crate) fn from_index(index: BucketIndex) -> Buckets {
+        Buckets::of(index)
+    }
+
+    /// Wraps a stretch-reused [`BucketIndex`] (whose persistent filing tables live in
+    /// `index.alloc` = `HEADS_STRETCH_FRAME`) with fresh per-body answer tables backed by
+    /// `body_alloc` (`BODY_SCRATCH`), leaving `index.alloc` untouched.
+    pub(crate) fn from_index_in(index: BucketIndex, body_alloc: blaze_own::Alloc<'static>) -> Buckets {
         Buckets {
-            alloc,
-            answers: Rows::new_in(alloc),
-            answer_failed: Rows::new_in(alloc),
+            alloc: body_alloc,
+            answers: Rows::new_in(body_alloc),
+            answer_fps: Rows::new_in(body_alloc),
+            answer_failed: Rows::new_in(body_alloc),
             provisional_answers: OnceCell::new(),
             sights: OnceCell::new(),
             whole_program_sight: false,
-            inherent: Rows::new_in(alloc),
-            inherent_done: Rows::new_in(alloc),
+            inherent: Rows::new_in(body_alloc),
+            inherent_done: Rows::new_in(body_alloc),
             index: RefCell::new(index),
         }
-    }
-
-    /// Wraps an already-populated [`BucketIndex`] with fresh empty per-store answer tables.
-    pub(crate) fn from_index(index: BucketIndex) -> Buckets {
-        Buckets::of(index)
     }
 
     /// Consumes these buckets and returns the underlying [`BucketIndex`] so its crate-level
@@ -1544,13 +1609,7 @@ impl Buckets {
     /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once. The bucket tables
     /// and answers are backed in `alloc`.
     pub fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> Buckets {
-        let mut b = BucketIndex::empty_in(alloc);
-        let crates = names.crate_count();
-        // Unknown until asked ([`Buckets::admit`]): the wide side, as `admits` reads a crate
-        // with no row.
-        b.crate_state.resize(crates, CrateState { incoherent: true, linked: None });
-        b.lazy_filed.resize(crates, false);
-        Buckets::of(b)
+        Buckets::of(BucketIndex::lazy_in(names, alloc))
     }
 
     /// The index, read: a shared borrow of the one cell, held by the caller only while it
@@ -1609,7 +1668,7 @@ impl Buckets {
         match names.impl_tables() {
             Some(tables) => ix.admit_tables(names, keys, home, ask, tables, alloc),
             None => {
-                ix.ensure_alias_cache(alloc);
+                ix.ensure_alias_cache();
                 let whole = ix.admit(names, home);
                 Ok(whole + ix.admit_asked(names, keys, home, ask)?)
             }
@@ -1763,15 +1822,59 @@ impl BucketIndex {
             row_misses: [0; 6],
             no_rows: false,
             table_reads: None,
+            body_replay: None,
             tables_cache: None,
             indexed: asked::Indexed::new(alloc),
             alias_shapes: None,
         }
     }
 
-    fn ensure_alias_cache(&mut self, alloc: blaze_own::Alloc<'static>) {
+    /// Creates an empty lazy [`BucketIndex`] backed by `alloc` (`HEADS_STRETCH_FRAME` under
+    /// stretch reuse).
+    pub(crate) fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> BucketIndex {
+        let mut b = BucketIndex::empty_in(alloc);
+        let crates = names.crate_count();
+        // Unknown until asked ([`Buckets::admit`]): the wide side, as `admits` reads a crate
+        // with no row.
+        b.crate_state.resize(crates, CrateState { incoherent: true, linked: None });
+        b.lazy_filed.resize(crates, false);
+        b
+    }
+
+    /// Binds per-body fields (`table_reads`, `failed`, `unread_why`, `body_replay`) to `work`
+    /// (`BODY_SCRATCH`) before checking a body over a stretch-reused [`BucketIndex`], leaving
+    /// persistent filing tables and `tables_cache` in `self.alloc` (`HEADS_STRETCH_FRAME`).
+    /// Mirrors [`Store::begin_body_reuse`].
+    pub(crate) fn begin_body_reuse(&mut self, work: blaze_own::Alloc<'static>) {
+        self.lowered = 0;
+        self.failed = blaze_own::Vec::new_in(work);
+        self.unread_why = blaze_own::Vec::new_in(work);
+        self.table_reads = None;
+        self.body_replay = Some(BodyReplay::new(work));
+    }
+
+    /// Detaches every `work`-backed per-body field back to an empty zero-capacity shell in
+    /// `heads_alloc` (`None` for options) BEFORE `BODY_SCRATCH` resets, guaranteeing zero
+    /// dangling pointers into `work` and zero per-body bytes leaked into `HEADS_STRETCH_FRAME`.
+    /// Mirrors [`Store::end_body_reuse`].
+    pub(crate) fn end_body_reuse(&mut self, heads_alloc: blaze_own::Alloc<'static>) {
+        self.lowered = 0;
+        self.failed = blaze_own::Vec::new_in(heads_alloc);
+        self.unread_why = blaze_own::Vec::new_in(heads_alloc);
+        self.table_reads = None;
+        self.body_replay = None;
+    }
+
+    /// Per-body scratch allocator for transient candidate lists: `BODY_SCRATCH` when reusing
+    /// across a stretch, else `self.alloc`.
+    #[inline]
+    fn work_alloc(&self) -> blaze_own::Alloc<'static> {
+        self.body_replay.as_ref().map_or(self.alloc, |r| r.alloc)
+    }
+
+    fn ensure_alias_cache(&mut self) {
         if self.alias_shapes.is_none() {
-            self.alias_shapes = Some(HashMap::new_in(alloc));
+            self.alias_shapes = Some(HashMap::new_in(self.alloc));
         }
     }
 
@@ -1781,6 +1884,7 @@ impl BucketIndex {
         self.failed.clear();
         self.lowered = 0;
         self.table_reads = None;
+        self.body_replay = None;
     }
 
     /// Number of crates whose unfiled impl list has already been filed in this index.
@@ -1970,7 +2074,7 @@ impl BucketIndex {
 
     /// The candidates for `trait_` at `shape`, each once.
     pub fn trait_candidates(&self, trait_: ItemKey, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
         out.extend_from_slice(self.by_shape.get(&(trait_, shape)).map_or(&[], |v| v.as_slice()));
         out.extend_from_slice(self.any.get(&trait_).map_or(&[], |v| v.as_slice()));
         out.extend_from_slice(self.unread_by_shape.get(&shape).map_or(&[], |v| v.as_slice()));
@@ -2004,10 +2108,18 @@ impl BucketIndex {
 
     /// Whether `krate` is linked for impl lookup (root or non-proc-macro), memoized once per
     /// crate on this [`BucketIndex`] so repeated impl questions do not re-query `names.proc_macro`
-    /// and re-offer `NameCell::Root` on every crate.
+    /// and re-offer `NameCell::Root` on every crate. When stretch-reused (`body_replay` is
+    /// `Some`), replays `names.proc_macro(krate)` once per body/crate so every body records the
+    /// exact `NameCell::Root` reads of a fresh index (rule 21).
     pub(super) fn crate_linked<'n, S: NamesSource<'n>>(&mut self, names: S, krate: usize) -> bool {
         if let Some(linked) = self.crate_state.get(krate).and_then(|s| s.linked) {
+            if self.body_replay.as_mut().is_some_and(|r| r.mark_root(krate)) {
+                let _ = names.proc_macro(krate);
+            }
             return linked;
+        }
+        if let Some(r) = self.body_replay.as_mut() {
+            r.mark_root(krate);
         }
         let linked = super::linked::links_unit(krate == 0, names.proc_macro(krate) == Some(true));
         if let Some(slot) = self.crate_state.get_mut(krate) {
@@ -2050,7 +2162,7 @@ impl BucketIndex {
     /// the trait's other negatives are filed only by other questions; read whole, the answer
     /// depended on what was asked before (rule 21; tests/front2_buckets_order.rs found it).
     pub fn negative_of(&self, trait_: ItemKey, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
         let filed = self.negative.get(&trait_).map_or(&[][..], |v| v.as_slice());
         out.extend(filed.iter().filter(|(_, at)| negative_fits(*at, shape)).map(|(k, _)| *k));
         self.keep_home(&mut out, home);
@@ -2060,7 +2172,7 @@ impl BucketIndex {
 
     /// The candidates for an inherent fn of `shape`, each once.
     pub fn inherent_candidates(&self, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
         out.extend_from_slice(self.inherent_by_shape.get(&shape).map_or(&[], |v| v.as_slice()));
         out.extend(self.inherent_any.iter().copied());
         // A trait impl (its trait written in its header's text, though unread, refused or
@@ -2088,7 +2200,7 @@ impl BucketIndex {
     /// Records an unread candidate whose header failed.
     pub fn fail(&mut self, k: LibKey, why: Box<str>) {
         if let Err(at) = self.failed.binary_search_by_key(&k, |f| f.0) {
-            self.failed.insert(at, (k, why));
+            self.failed.insert_shift(at, (k, why));
         }
     }
 
@@ -2150,7 +2262,8 @@ impl Buckets {
             return Ok(());
         }
         let view = store.tys.view();
-        let mut got = blaze_own::Vec::new_in(self.alloc);
+        let mut pairs: blaze_own::Vec<(ItemKey, blaze_solve::prefilter::Fingerprint), blaze_own::Alloc<'static>> =
+            blaze_own::Vec::new_in(self.alloc);
         // Candidates come sorted, so the first failed one is the least key.
         let mut first_failed = None;
         let mut used_provisional = false;
@@ -2176,18 +2289,27 @@ impl Buckets {
                     continue;
                 }
                 if h.trait_ == Some(trait_) && fits(shape_of(view, h.self_ty), shape) {
-                    got.push(checker_of(k));
+                    let fp = blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list());
+                    pairs.push((checker_of(k), fp));
                 }
             }
         }
-        got.sort_unstable();
-        // The gap first: a reader asks `trait_gap` before `impls_of`.
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        let mut got = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        let mut fps = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        for &(k, fp) in pairs.iter() {
+            got.push(k);
+            fps.push(fp);
+        }
+        // The gap and fingerprints first: a reader asks `trait_gap` / `impl_fingerprints`
+        // once `answers` is populated.
         if let Some(k) = first_failed {
             self.answer_failed.insert(asked, k);
         }
+        self.answer_fps.insert(asked, fps);
         self.answers.insert(asked, got);
         if used_provisional {
-            let list = self.provisional_answers.get_or_init(|| RefCell::new(blaze_own::Vec::new_in(store.tys.alloc())));
+            let list = self.provisional_answers.get_or_init(|| RefCell::new(blaze_own::Vec::new_in(self.alloc)));
             let mut list = list.borrow_mut();
             if !list.iter().any(|&a| a == asked) {
                 list.push(asked);
@@ -2203,6 +2325,7 @@ impl Buckets {
         let mut list = list.borrow_mut();
         for &asked in list.iter() {
             self.answers.remove(&asked);
+            self.answer_fps.remove(&asked);
             self.answer_failed.remove(&asked);
         }
         list.clear();
@@ -2318,6 +2441,16 @@ impl Buckets {
     /// The answer for `trait_` at `shape` from the impls `seen` names, once made.
     pub fn impls_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[ItemKey]> {
         self.answers.get(&(trait_, shape, seen)).map(|v| v.as_slice())
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_of`].
+    pub fn impl_fingerprints(&self, trait_: ItemKey, shape: Shape) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.impl_fingerprints_seen(trait_, shape, Seen::Program)
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_seen`].
+    pub fn impl_fingerprints_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.answer_fps.get(&(trait_, shape, seen)).map(|v| v.as_slice())
     }
 
     /// The failed candidate (the least key, with why) of the answered trait question, if any:

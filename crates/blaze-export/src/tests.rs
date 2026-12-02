@@ -69,7 +69,7 @@ fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
 }
 
 fn program<'r>(functions: &'r [Function<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> ProgramIn<'r> {
-    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[] }
+    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None }
 }
 
 fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
@@ -265,228 +265,6 @@ fn statics_and_vtables_are_placed_and_fixed() {
     println!("data: the static's load is adrp+add to its home; {} rebase for the vtable's word", facts.rebases);
 }
 
-#[test]
-fn wasm64_export_is_deterministic_and_valid_memory64() {
-    use crate::wasm64::{
-        ValType, Wasm64Data, Wasm64Error, Wasm64Func, Wasm64Opts, Wasm64Program, check_wasm64,
-        export_wasm64,
-    };
-
-    // `_start() -> i32 { 0 }` (i32.const 0 = 0x41 0x00)
-    let funcs = [Wasm64Func {
-        export_name: Some("_start"),
-        params: &[],
-        results: &[ValType::I32],
-        locals: &[],
-        body: &[0x41, 0x00],
-    }];
-    let data = [Wasm64Data { offset: 0x1000, bytes: b"hello wasm64" }];
-    let prog = Wasm64Program {
-        name: "hello-wasm64",
-        funcs: &funcs,
-        data: &data,
-        indirect_table: &[],
-        extra_types: &[],
-        omit_blaze_host_v1: false,
-        extra_imports: &[],
-        extra_globals: &[],
-        profile_digest: Some([0xAB; 32]),
-        opts: Wasm64Opts::DEFAULT,
-    };
-    let mut out1 = Vec::new_in(blaze_own::testing::heap().alloc());
-    let mut out2 = Vec::new_in(blaze_own::testing::heap().alloc());
-    let meta1 = export_wasm64(&prog, &mut out1, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
-    let meta2 = export_wasm64(&prog, &mut out2, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
-    assert_eq!(out1.as_slice(), out2.as_slice(), "wasm64 export must be byte-deterministic");
-    assert_eq!(meta1.identity, meta2.identity);
-
-    let checked = check_wasm64(&out1).expect("wasm64 spec validator accepts module");
-    assert!(checked.memory64);
-    assert_eq!(checked.min_pages, Wasm64Opts::DEFAULT.min_pages);
-    assert_eq!(checked.max_pages, Wasm64Opts::DEFAULT.max_pages);
-    assert_eq!(checked.host_imports, 3);
-    assert_eq!(checked.import_count, 3);
-    assert!(checked.has_blaze_host_v1);
-    assert_eq!(checked.func_count, 1);
-    assert_eq!(checked.global_count, 3);
-    assert_eq!(checked.data_segments, 1);
-    assert!(checked.has_memory_export);
-    assert!(checked.has_start_export);
-    assert!(checked.has_profile_section);
-
-    // Corrupted memory32 module (flag 0x01 instead of 0x05) is refused by check_wasm64.
-    let mut bad = out1.clone();
-    let mem_sec_pos = bad.windows(3).position(|w| w == [5, 8, 1]).or_else(|| {
-        bad.windows(2).position(|w| w[0] == 0x05 && (w[1] == 0x10))
-    });
-    if let Some(p) = mem_sec_pos {
-        bad[p] = 0x01; // clear memory64 bit 0x04
-        assert!(matches!(check_wasm64(&bad), Err(Wasm64Error::NotMemory64 { .. })));
-    }
-}
-
-#[test]
-fn wasm64_indirect_table_and_extra_types_validate() {
-    use crate::wasm64::{
-        HOST_IMPORT_COUNT, ValType, Wasm64Error, Wasm64Func, Wasm64Opts, Wasm64Program,
-        check_wasm64, export_wasm64,
-    };
-
-    let funcs = [
-        Wasm64Func {
-            export_name: Some("_start"),
-            params: &[],
-            results: &[ValType::I32],
-            locals: &[],
-            body: &[0x41, 0x00],
-        },
-        Wasm64Func {
-            export_name: None,
-            params: &[ValType::I64],
-            results: &[ValType::I64],
-            locals: &[],
-            body: &[0x20, 0x00],
-        },
-    ];
-    let extra_types: [(&[ValType], &[ValType]); 1] = [(&[ValType::I32, ValType::I32], &[ValType::I32])];
-    let indirect = [HOST_IMPORT_COUNT + 1];
-    let prog = Wasm64Program {
-        name: "indirect-wasm64",
-        funcs: &funcs,
-        data: &[],
-        indirect_table: &indirect,
-        extra_types: &extra_types,
-        omit_blaze_host_v1: false,
-        extra_imports: &[],
-        extra_globals: &[],
-        profile_digest: None,
-        opts: Wasm64Opts::DEFAULT,
-    };
-    assert_eq!(prog.import_count(), HOST_IMPORT_COUNT);
-    assert_eq!(prog.type_index_for(&[ValType::I64], &[ValType::I64]), Some(HOST_IMPORT_COUNT + 1));
-    assert_eq!(
-        prog.type_index_for(&[ValType::I32, ValType::I32], &[ValType::I32]),
-        Some(prog.extra_type_index(0))
-    );
-
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("exports with table + elem");
-    let checked = check_wasm64(&out).expect("check_wasm64 accepts table + elem sections");
-    assert!(checked.has_blaze_host_v1);
-    assert_eq!(checked.table_size, 2);
-    assert_eq!(checked.elem_count, 1);
-
-    // Out-of-bounds indirect_table func index is refused cleanly.
-    let bad_table = [HOST_IMPORT_COUNT + 99];
-    let bad_prog = Wasm64Program { indirect_table: &bad_table, ..prog };
-    assert!(matches!(
-        export_wasm64(&bad_prog, &mut out, blaze_own::testing::heap().alloc()),
-        Err(Wasm64Error::InvalidTableFunc { .. })
-    ));
-}
-
-#[test]
-fn wasm64_reactor_extra_imports_and_extra_globals_validate() {
-    use crate::wasm64::{
-        ValType, Wasm64Error, Wasm64ExportGlobal, Wasm64Func, Wasm64Import, Wasm64Opts,
-        Wasm64Program, check_wasm64, export_wasm64,
-    };
-
-    let imports = [
-        Wasm64Import {
-            module: "wasi_snapshot_preview1_64",
-            field: "fd_write",
-            params: &[ValType::I32, ValType::I64, ValType::I64, ValType::I64],
-            results: &[ValType::I32],
-        },
-        Wasm64Import {
-            module: "blaze_proc_macro_64",
-            field: "dispatch",
-            params: &[ValType::I64, ValType::I64],
-            results: &[ValType::I64],
-        },
-    ];
-    let funcs = [Wasm64Func {
-        export_name: Some("blaze_proc_macro_expand"),
-        params: &[ValType::I64],
-        results: &[ValType::I64],
-        locals: &[],
-        body: &[0x20, 0x00], // local.get 0
-    }];
-    let globals = [
-        Wasm64ExportGlobal {
-            name: "__blaze_proc_macro_decls",
-            val_type: ValType::I64,
-            mutable: false,
-            init_i64: 0x40000,
-        },
-        Wasm64ExportGlobal {
-            name: "__blaze_proc_macro_abi",
-            val_type: ValType::I32,
-            mutable: true,
-            init_i64: 2,
-        },
-    ];
-    let extra_types: [(&[ValType], &[ValType]); 1] = [(&[ValType::F64], &[ValType::F64])];
-    let indirect = [2u32]; // defined func 0 is at index `import_count() == 2`
-    let prog = Wasm64Program {
-        name: "reactor-wasm64",
-        funcs: &funcs,
-        data: &[],
-        indirect_table: &indirect,
-        extra_types: &extra_types,
-        omit_blaze_host_v1: true,
-        extra_imports: &imports,
-        extra_globals: &globals,
-        profile_digest: None,
-        opts: Wasm64Opts::DEFAULT,
-    };
-
-    assert_eq!(prog.import_count(), 2);
-    assert_eq!(
-        prog.type_index_for(
-            &[ValType::I32, ValType::I64, ValType::I64, ValType::I64],
-            &[ValType::I32]
-        ),
-        Some(0)
-    );
-    assert_eq!(prog.type_index_for(&[ValType::I64, ValType::I64], &[ValType::I64]), Some(1));
-    assert_eq!(prog.type_index_for(&[ValType::I64], &[ValType::I64]), Some(2));
-    assert_eq!(
-        prog.type_index_for(&[ValType::F64], &[ValType::F64]),
-        Some(prog.extra_type_index(0))
-    );
-    assert_eq!(prog.extra_type_index(0), 3);
-
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("reactor wasm64 exports");
-    let checked = check_wasm64(&out).expect("check_wasm64 accepts reactor module");
-    assert!(checked.memory64);
-    assert!(!checked.has_blaze_host_v1);
-    assert_eq!(checked.host_imports, 0);
-    assert_eq!(checked.import_count, 2);
-    assert_eq!(checked.func_count, 1);
-    assert_eq!(checked.global_count, 5);
-    assert_eq!(checked.export_count, 5);
-    assert!(checked.has_memory_export);
-    assert!(!checked.has_start_export);
-    assert_eq!(checked.table_size, 2);
-    assert_eq!(checked.elem_count, 1);
-
-    // Duplicate global export name is refused cleanly.
-    let dup_globals = [Wasm64ExportGlobal {
-        name: "blaze_proc_macro_expand",
-        val_type: ValType::I64,
-        mutable: false,
-        init_i64: 0,
-    }];
-    let dup_prog = Wasm64Program { extra_globals: &dup_globals, ..prog };
-    assert_eq!(
-        export_wasm64(&dup_prog, &mut out, blaze_own::testing::heap().alloc()),
-        Err(Wasm64Error::DuplicateExport)
-    );
-}
-
 /// Rust `Space::Tls` layout and format checks on both Mach-O arm64 and ELF arm64:
 /// initialized TLS (`ReadOnly`), zero-initialized TLS (`Zeroed`), TLS with a relocated pointer
 /// (`DataWord` to a regular static), and a relro `Word` naming a `Space::Tls` index plus addend.
@@ -607,6 +385,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let prog_b = ProgramIn { functions: &fs_rev, data: &data_rev, ..prog_a };
     let mut mac_a = Vec::new_in(alloc);
@@ -663,6 +442,7 @@ fn rust_tls_refusals_are_named() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     assert_eq!(export(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::NoTlsRuntime { target: tls_a }));
 
@@ -959,6 +739,7 @@ fn elf_native_merge_full_end_to_end() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let prog_rev = ProgramIn { functions: &fs_rev, ..prog };
 
@@ -1206,6 +987,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut elf1 = Vec::new_in(alloc);
     export(&prog1, Platform::LinuxArm64, &mut elf1, alloc).unwrap();
@@ -1801,14 +1583,19 @@ fn macho_refuses_out_of_range_chained_import_index() {
 
 /// Real multi-threaded [`crate::ExportRunner`] backed by `std::thread::scope` for verifying
 /// byte-for-byte determinism across worker counts and measuring multi-core scaling.
-struct ThreadExportRunner {
+pub(crate) struct ThreadExportRunner {
     workers: usize,
+    ignore_min_chunk: bool,
     began: std::time::Instant,
 }
 
 impl ThreadExportRunner {
-    fn new(workers: usize) -> Self {
-        Self { workers: workers.max(1), began: std::time::Instant::now() }
+    pub(crate) fn new(workers: usize) -> Self {
+        Self { workers: workers.max(1), ignore_min_chunk: false, began: std::time::Instant::now() }
+    }
+
+    pub(crate) fn new_forced(workers: usize) -> Self {
+        Self { ignore_min_chunk: true, ..Self::new(workers) }
     }
 }
 
@@ -1817,7 +1604,7 @@ impl crate::ExportRunner for ThreadExportRunner {
     where
         F: Fn(usize, &mut [T]) + Sync,
     {
-        let min_chunk = min_chunk.max(1);
+        let min_chunk = if self.ignore_min_chunk { 1 } else { min_chunk.max(1) };
         if self.workers <= 1 || out.len() <= min_chunk {
             if !out.is_empty() {
                 f(0, out);
@@ -1980,6 +1767,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &sym_names,
+        producer: None,
     };
 
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
@@ -1993,7 +1781,6 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             Platform::LinuxArm64 => {
                 check::elf(&seq_out).expect("sequential ELF must validate");
             }
-            Platform::Wasm64 => unreachable!(),
         }
         for workers in [2usize, 4, 8] {
             let runner = ThreadExportRunner::new(workers);
@@ -2054,6 +1841,7 @@ fn export_par_scaling_benchmark() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &sym_names,
+        producer: None,
     };
 
     let mut baseline_bytes: Option<AVec<'static, u8>> = None;
@@ -2205,6 +1993,7 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         inits: &inits_a,
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let prog_pure_b = ProgramIn { inits: &inits_b, ..prog_pure_a };
     let mut pure_a = Vec::new_in(alloc);
@@ -2289,6 +2078,7 @@ fn elf_without_native_image_needs_libc_and_libm() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut out = Vec::new_in(alloc);
     export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
@@ -2344,4 +2134,968 @@ fn elf_without_native_image_needs_libc_and_libm() {
         needed_names.push(&out[start..start + len]);
     }
     assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
+}
+
+/// Walks a Mach-O `LC_DYLD_EXPORTS_TRIE` blob to look up `name` -> `(flags, address)`.
+fn lookup_macho_export_trie(trie: &[u8], name: &[u8]) -> Option<(u64, u64)> {
+    fn read_uleb(buf: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = *buf.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift = shift.checked_add(7)?;
+        }
+    }
+    let mut node = 0usize;
+    let mut rest = name;
+    loop {
+        let mut p = node;
+        let terminal = usize::try_from(read_uleb(trie, &mut p)?).ok()?;
+        if rest.is_empty() {
+            if terminal == 0 {
+                return None;
+            }
+            let flags = read_uleb(trie, &mut p)?;
+            let addr = read_uleb(trie, &mut p)?;
+            return Some((flags, addr));
+        }
+        p = p.checked_add(terminal)?;
+        let count = *trie.get(p)?;
+        p += 1;
+        let mut next: Option<(usize, usize)> = None;
+        for _ in 0..count {
+            let tail = trie.get(p..)?;
+            let nul = tail.iter().position(|&b| b == 0)?;
+            let label = tail.get(..nul)?;
+            p = p.checked_add(nul + 1)?;
+            let offset = usize::try_from(read_uleb(trie, &mut p)?).ok()?;
+            if next.is_none() && rest.starts_with(label) {
+                next = Some((offset, label.len()));
+            }
+        }
+        let (offset, len) = next?;
+        node = offset;
+        rest = rest.get(len..)?;
+    }
+}
+
+/// Walks an ELF SysV `DT_HASH` table to look up `name` -> `(st_info, st_shndx, st_value)`.
+fn lookup_elf_sysv_hash(
+    file: &[u8],
+    hash_off: usize,
+    dynsym_off: usize,
+    dynstr_off: usize,
+    dynstr_len: usize,
+    name: &[u8],
+) -> Option<(u8, u16, u64)> {
+    use crate::bytes;
+    let mut h: u32 = 0;
+    for &b in name {
+        h = (h << 4).wrapping_add(u32::from(b));
+        let g = h & 0xF000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    let nbucket = bytes::get32(file, hash_off);
+    let nchain = bytes::get32(file, hash_off + 4);
+    if nbucket == 0 || nchain == 0 {
+        return None;
+    }
+    let bucket_idx = usize::try_from(h % nbucket).ok()?;
+    let buckets_off = hash_off + 8;
+    let chains_off = buckets_off + usize::try_from(nbucket).ok()? * 4;
+    let mut sym_idx = bytes::get32(file, buckets_off + bucket_idx * 4);
+    let mut steps = 0u32;
+    while sym_idx != 0 && sym_idx < nchain && steps < nchain {
+        steps += 1;
+        let sym_at = dynsym_off + usize::try_from(sym_idx).ok()? * 24;
+        let st_name = usize::try_from(bytes::get32(file, sym_at)).ok()?;
+        let st_info = *file.get(sym_at + 4)?;
+        let st_shndx = bytes::get16(file, sym_at + 6);
+        let st_value = bytes::get64(file, sym_at + 8);
+        if st_name < dynstr_len {
+            let tail = file.get(dynstr_off + st_name..dynstr_off + dynstr_len)?;
+            let nul = tail.iter().position(|&b| b == 0)?;
+            if tail.get(..nul) == Some(name) {
+                return Some((st_info, st_shndx, st_value));
+            }
+        }
+        sym_idx = bytes::get32(file, chains_off + usize::try_from(sym_idx).ok()? * 4);
+    }
+    None
+}
+
+/// `export_dylib` exports both a function (`blaze_proc_macro_expand`) and a static
+/// (`__rustc_proc_macro_decls_blaze__`) as a valid Mach-O `MH_DYLIB` on macOS arm64 (no
+/// `__PAGEZERO`, `__TEXT` at `vmaddr = 0`, `LC_ID_DYLIB`, `LC_DYLD_EXPORTS_TRIE` containing
+/// `_blaze_proc_macro_expand` and `___rustc_proc_macro_decls_blaze__`, valid ad-hoc
+/// `LC_CODE_SIGNATURE` with `execSegFlags == 0`) and as a valid ELF `ET_DYN` `.so` on Linux arm64.
+#[test]
+fn export_dylib_macos_and_linux_exports_func_and_static() {
+    use crate::{DEFAULT_PRODUCER, bytes, export_dylib, read_producer, sign};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let expand_sym = sym("blaze_proc_macro_expand");
+    let decls_sym = sym("__rustc_proc_macro_decls_blaze__");
+    let expand_rec = rec(&[MOV_W0_42, RET], &[], &[]);
+    let decls_target = Target { space: Space::Static, symbol: decls_sym };
+    let decls_words = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: expand_sym }), addend: 0 }];
+    let decls_bytes = [0u8; 16];
+    let funcs = [Function {
+        symbol: expand_sym,
+        record: CodeView::read(&expand_rec).expect("expand record"),
+        tier: Tier::Fast,
+    }];
+    let data = [Data {
+        target: decls_target,
+        bytes: &decls_bytes,
+        align: 8,
+        words: &decls_words,
+        outside: &[],
+        place: DataPlace::ReadOnly,
+    }];
+    let custom_producer = "blaze 0.0.0 (nightly-2026-10-27) tier=optimized";
+    // `Entry::Hosted` (with no `main` in `functions`) MUST be accepted by `export_dylib`.
+    let prog = ProgramIn {
+        name: "blaze_pm_test",
+        functions: &funcs,
+        data: &data,
+        entry: Entry::Hosted { start: sym("unused_hosted_entry") },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: Some(custom_producer),
+    };
+    let exported_syms = [
+        ("blaze_proc_macro_expand", expand_sym),
+        ("__rustc_proc_macro_decls_blaze__", decls_sym),
+    ];
+
+    // --- macOS arm64 MH_DYLIB ---
+    let install_name = "@rpath/blaze_pm.dylib";
+    let mut dylib_a = Vec::new_in(alloc);
+    let mut dylib_b = Vec::new_in(alloc);
+    let meta_a = export_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a, alloc)
+        .expect("macOS export_dylib must succeed");
+    let meta_b = export_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_b, alloc)
+        .expect("macOS export_dylib repeat must succeed");
+    assert_eq!(dylib_a.as_slice(), dylib_b.as_slice(), "macOS export_dylib must be byte-deterministic");
+    assert_eq!(meta_a, meta_b);
+    assert_eq!(read_producer(&dylib_a), Some(custom_producer), "Mach-O dylib carries exact __blaze_ver stamp");
+
+    // Mach-O header checks: MH_DYLIB (6), flags include MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL, no MH_PIE.
+    assert_eq!(bytes::get32(&dylib_a, 0), 0xFEED_FACF, "MH_MAGIC_64");
+    assert_eq!(bytes::get32(&dylib_a, 4), 0x0100_000C, "CPU_TYPE_ARM64");
+    assert_eq!(bytes::get32(&dylib_a, 12), 6, "filetype must be MH_DYLIB (6)");
+    let flags = bytes::get32(&dylib_a, 24);
+    assert_eq!(flags & (0x1 | 0x4 | 0x80), 0x1 | 0x4 | 0x80, "MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL");
+    assert_eq!(flags & 0x20_0000, 0, "MH_DYLIB must not set MH_PIE");
+
+    let ncmds = bytes::get32(&dylib_a, 16);
+    let mut at = 32usize;
+    let mut saw_pagezero = false;
+    let mut saw_main = false;
+    let mut saw_dylinker = false;
+    let mut text_vm: Option<(u64, u64)> = None;
+    let mut text_sect: Option<(u64, u64)> = None;
+    let mut const_sect: Option<(u64, u64)> = None;
+    let mut id_dylib: Option<&[u8]> = None;
+    let mut saw_libsystem = false;
+    let mut exports_trie: Option<(usize, usize)> = None;
+    let mut symtab: Option<(usize, u32, usize, usize)> = None;
+    let mut dysymtab_extdef: Option<(u32, u32)> = None;
+    let mut signature: Option<(usize, usize)> = None;
+    for _ in 0..ncmds {
+        let cmd = bytes::get32(&dylib_a, at);
+        let cmdsize = usize::try_from(bytes::get32(&dylib_a, at + 4)).expect("cmdsize");
+        match cmd {
+            0x19 => {
+                let seg_name = &dylib_a[at + 8..at + 24];
+                if seg_name.starts_with(b"__PAGEZERO\0") {
+                    saw_pagezero = true;
+                }
+                let vmaddr = bytes::get64(&dylib_a, at + 24);
+                let filesize = bytes::get64(&dylib_a, at + 48);
+                let nsects = usize::try_from(bytes::get32(&dylib_a, at + 64)).expect("nsects");
+                if seg_name.starts_with(b"__TEXT\0") {
+                    text_vm = Some((vmaddr, filesize));
+                }
+                for k in 0..nsects {
+                    let s = at + 72 + k * 80;
+                    let sect_name = &dylib_a[s..s + 16];
+                    let s_addr = bytes::get64(&dylib_a, s + 32);
+                    let s_size = bytes::get64(&dylib_a, s + 40);
+                    if sect_name.starts_with(b"__text\0") {
+                        text_sect = Some((s_addr, s_size));
+                    } else if sect_name.starts_with(b"__const\0") {
+                        const_sect = Some((s_addr, s_size));
+                    }
+                }
+            }
+            0x8000_0028 => saw_main = true,
+            0xE => saw_dylinker = true,
+            0xD => {
+                let name_off = usize::try_from(bytes::get32(&dylib_a, at + 8)).expect("LC_ID_DYLIB name off");
+                let tail = &dylib_a[at + name_off..at + cmdsize];
+                let nul = tail.iter().position(|&b| b == 0).expect("NUL in LC_ID_DYLIB");
+                id_dylib = Some(&tail[..nul]);
+            }
+            0xC => {
+                let name_off = usize::try_from(bytes::get32(&dylib_a, at + 8)).expect("LC_LOAD_DYLIB name off");
+                let tail = &dylib_a[at + name_off..at + cmdsize];
+                let nul = tail.iter().position(|&b| b == 0).expect("NUL in LC_LOAD_DYLIB");
+                if &tail[..nul] == b"/usr/lib/libSystem.B.dylib" {
+                    saw_libsystem = true;
+                }
+            }
+            0x8000_0033 => {
+                let off = usize::try_from(bytes::get32(&dylib_a, at + 8)).expect("trie off");
+                let size = usize::try_from(bytes::get32(&dylib_a, at + 12)).expect("trie size");
+                exports_trie = Some((off, size));
+            }
+            0x2 => {
+                let symoff = usize::try_from(bytes::get32(&dylib_a, at + 8)).expect("symoff");
+                let nsyms = bytes::get32(&dylib_a, at + 12);
+                let stroff = usize::try_from(bytes::get32(&dylib_a, at + 16)).expect("stroff");
+                let strsize = usize::try_from(bytes::get32(&dylib_a, at + 20)).expect("strsize");
+                symtab = Some((symoff, nsyms, stroff, strsize));
+            }
+            0xB => {
+                let iextdef = bytes::get32(&dylib_a, at + 16);
+                let nextdef = bytes::get32(&dylib_a, at + 20);
+                dysymtab_extdef = Some((iextdef, nextdef));
+            }
+            0x1D => {
+                let off = usize::try_from(bytes::get32(&dylib_a, at + 8)).expect("sig off");
+                let size = usize::try_from(bytes::get32(&dylib_a, at + 12)).expect("sig size");
+                signature = Some((off, size));
+            }
+            _ => {}
+        }
+        at += cmdsize;
+    }
+    assert!(!saw_pagezero, "MH_DYLIB must NOT have __PAGEZERO");
+    assert!(!saw_main, "MH_DYLIB must NOT have LC_MAIN");
+    assert!(!saw_dylinker, "MH_DYLIB must NOT have LC_LOAD_DYLINKER");
+    let (text_vmaddr, text_filesize) = text_vm.expect("__TEXT segment present");
+    assert_eq!(text_vmaddr, 0, "MH_DYLIB __TEXT must start at vmaddr 0");
+    assert_eq!(id_dylib, Some(install_name.as_bytes()), "LC_ID_DYLIB must match install_name");
+    assert!(saw_libsystem, "MH_DYLIB must load libSystem.B.dylib");
+
+    let (text_start, text_len) = text_sect.expect("__TEXT,__text present");
+    let (const_start, const_len) = const_sect.expect("__DATA_CONST,__const present");
+    let (trie_off, trie_len) = exports_trie.expect("LC_DYLD_EXPORTS_TRIE present");
+    let trie_bytes = &dylib_a[trie_off..trie_off + trie_len];
+    let (fn_flags, fn_addr) = lookup_macho_export_trie(trie_bytes, b"_blaze_proc_macro_expand")
+        .expect("export trie must contain _blaze_proc_macro_expand");
+    assert_eq!(fn_flags, 0);
+    assert!(fn_addr >= text_start && fn_addr < text_start + text_len, "exported fn must point inside __text");
+    let (st_flags, st_addr) = lookup_macho_export_trie(trie_bytes, b"___rustc_proc_macro_decls_blaze__")
+        .expect("export trie must contain ___rustc_proc_macro_decls_blaze__");
+    assert_eq!(st_flags, 0);
+    assert!(st_addr >= const_start && st_addr < const_start + const_len, "exported static must point inside __const");
+
+    // Verify LC_SYMTAB / LC_DYSYMTAB external defined symbols match the export trie.
+    assert_eq!(dysymtab_extdef, Some((0, 2)), "two external defined symbols in LC_DYSYMTAB");
+    let (symoff, nsyms, stroff, strsize) = symtab.expect("LC_SYMTAB present");
+    assert_eq!(nsyms, 2);
+    for k in 0..2usize {
+        let entry_at = symoff + k * 16;
+        let strx = usize::try_from(bytes::get32(&dylib_a, entry_at)).expect("n_strx");
+        let n_type = dylib_a[entry_at + 4];
+        let n_sect = dylib_a[entry_at + 5];
+        let n_value = bytes::get64(&dylib_a, entry_at + 8);
+        assert_eq!(n_type, 0x0F, "N_SECT | N_EXT");
+        assert!(n_sect >= 1, "valid 1-based n_sect");
+        let name_tail = &dylib_a[stroff + strx..stroff + strsize];
+        let nul = name_tail.iter().position(|&b| b == 0).expect("strtab NUL");
+        match &name_tail[..nul] {
+            b"_blaze_proc_macro_expand" => assert_eq!(n_value, fn_addr),
+            b"___rustc_proc_macro_decls_blaze__" => assert_eq!(n_value, st_addr),
+            other => panic!("unexpected external symbol in dylib symtab: {other:?}"),
+        }
+    }
+
+    // Verify ad-hoc LC_CODE_SIGNATURE (is_main = false, every 4 KiB page SHA-256 valid).
+    let (sig_off, sig_len) = signature.expect("LC_CODE_SIGNATURE present");
+    assert_eq!(sig_off % 16, 0);
+    assert_eq!(sig_off + sig_len, dylib_a.len());
+    let sig_blob = &dylib_a[sig_off..];
+    assert_eq!(bytes::get_be32(sig_blob, 0), sign::SUPER_BLOB);
+    let cd_off = usize::try_from(bytes::get_be32(sig_blob, 16)).expect("cd_off");
+    let cd = &sig_blob[cd_off..];
+    assert_eq!(bytes::get_be32(cd, 0), sign::CODE_DIRECTORY);
+    assert_eq!(bytes::get_be32(cd, 8), sign::VERSION);
+    let hash_off = usize::try_from(bytes::get_be32(cd, 16)).expect("hashOffset");
+    let n_slots = usize::try_from(bytes::get_be32(cd, 28)).expect("nCodeSlots");
+    let code_limit = usize::try_from(bytes::get_be32(cd, 32)).expect("codeLimit");
+    assert_eq!(code_limit, sig_off);
+    assert_eq!(bytes::get_be64(cd, 72), text_filesize, "execSegLimit equals __TEXT filesize");
+    assert_eq!(bytes::get_be64(cd, 80), 0, "MH_DYLIB execSegFlags must be 0 (not CS_EXECSEG_MAIN_BINARY)");
+    assert_eq!(n_slots, sig_off.div_ceil(sign::PAGE));
+    for page in 0..n_slots {
+        let from = page * sign::PAGE;
+        let to = (from + sign::PAGE).min(sig_off);
+        let want = blaze_sha256::digest(&dylib_a[from..to]);
+        let slot_at = hash_off + page * sign::HASH;
+        assert_eq!(&cd[slot_at..slot_at + sign::HASH], &want[..], "page {page} SHA-256 mismatch");
+    }
+
+    // --- Linux arm64 ELF ET_DYN `.so` ---
+    let soname = "libblaze_pm.so";
+    let mut so_a = Vec::new_in(alloc);
+    let mut so_b = Vec::new_in(alloc);
+    export_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_a, alloc)
+        .expect("Linux export_dylib must succeed");
+    export_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_b, alloc)
+        .expect("Linux export_dylib repeat must succeed");
+    assert_eq!(so_a.as_slice(), so_b.as_slice(), "Linux export_dylib must be byte-deterministic");
+    assert_eq!(read_producer(&so_a), Some(custom_producer), "ELF .so carries exact .comment stamp");
+
+    assert_eq!(&so_a[..4], b"\x7FELF");
+    assert_eq!(bytes::get16(&so_a, 16), 3, "e_type must be ET_DYN (3)");
+    assert_eq!(bytes::get16(&so_a, 18), 183, "e_machine must be EM_AARCH64");
+    assert_eq!(bytes::get64(&so_a, 24), 0, "ET_DYN shared library e_entry must be 0");
+    let phoff = usize::try_from(bytes::get64(&so_a, 32)).expect("e_phoff");
+    let phnum = usize::from(bytes::get16(&so_a, 56));
+    let mut saw_interp = false;
+    let mut dyn_off: Option<(usize, usize)> = None;
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    for k in 0..phnum {
+        let p = phoff + k * 56;
+        let p_type = bytes::get32(&so_a, p);
+        let p_offset = bytes::get64(&so_a, p + 8);
+        let p_vaddr = bytes::get64(&so_a, p + 16);
+        let p_filesz = bytes::get64(&so_a, p + 32);
+        match p_type {
+            1 => loads.push((p_offset, p_vaddr, p_filesz)),
+            2 => dyn_off = Some((usize::try_from(p_offset).expect("dyn off"), usize::try_from(p_filesz).expect("dyn sz"))),
+            3 => saw_interp = true,
+            _ => {}
+        }
+    }
+    assert!(!saw_interp, "ELF .so must NOT have PT_INTERP");
+    let vaddr_to_off = |va: u64| -> usize {
+        for &(off, lva, filesz) in loads.iter() {
+            if va >= lva && va < lva + filesz {
+                return usize::try_from(off + (va - lva)).expect("vaddr_to_off");
+            }
+        }
+        panic!("vaddr {va:#x} not inside any PT_LOAD");
+    };
+    let (dyn_at, dyn_sz) = dyn_off.expect("PT_DYNAMIC present");
+    let (mut dt_soname, mut dt_hash, mut dt_symtab, mut dt_strtab, mut dt_strsz, mut dt_flags_1) =
+        (None, None, None, None, None, None);
+    for k in 0..(dyn_sz / 16) {
+        let tag = bytes::get64(&so_a, dyn_at + k * 16);
+        let val = bytes::get64(&so_a, dyn_at + k * 16 + 8);
+        match tag {
+            0 => break,
+            4 => dt_hash = Some(val),
+            5 => dt_strtab = Some(val),
+            6 => dt_symtab = Some(val),
+            10 => dt_strsz = Some(val),
+            14 => dt_soname = Some(val),
+            0x6FFF_FFFB => dt_flags_1 = Some(val),
+            _ => {}
+        }
+    }
+    let flags_1 = dt_flags_1.expect("DT_FLAGS_1 present");
+    assert_eq!(flags_1 & 0x0800_0000, 0, "ELF .so must NOT set DF_1_PIE (glibc dlopen refuses DF_1_PIE)");
+    assert_eq!(flags_1 & 0x1, 0x1, "DF_1_NOW set");
+    let strtab_off = vaddr_to_off(dt_strtab.expect("DT_STRTAB"));
+    let strtab_len = usize::try_from(dt_strsz.expect("DT_STRSZ")).expect("DT_STRSZ");
+    let soname_off = usize::try_from(dt_soname.expect("DT_SONAME")).expect("DT_SONAME");
+    let soname_tail = &so_a[strtab_off + soname_off..strtab_off + strtab_len];
+    let soname_nul = soname_tail.iter().position(|&b| b == 0).expect("soname NUL");
+    assert_eq!(&soname_tail[..soname_nul], soname.as_bytes());
+    let hash_off = vaddr_to_off(dt_hash.expect("DT_HASH"));
+    let dynsym_off = vaddr_to_off(dt_symtab.expect("DT_SYMTAB"));
+
+    let (fn_info, fn_shndx, fn_val) =
+        lookup_elf_sysv_hash(&so_a, hash_off, dynsym_off, strtab_off, strtab_len, b"blaze_proc_macro_expand")
+            .expect("DT_HASH must resolve blaze_proc_macro_expand");
+    assert_eq!(fn_info, (1 << 4) | 2, "STB_GLOBAL | STT_FUNC");
+    assert_ne!(fn_shndx, 0, "defined symbol must have non-zero st_shndx");
+    assert!(fn_val > 0);
+    let (st_info, st_shndx, st_val) =
+        lookup_elf_sysv_hash(&so_a, hash_off, dynsym_off, strtab_off, strtab_len, b"__rustc_proc_macro_decls_blaze__")
+            .expect("DT_HASH must resolve __rustc_proc_macro_decls_blaze__");
+    assert_eq!(st_info, (1 << 4) | 1, "STB_GLOBAL | STT_OBJECT");
+    assert_ne!(st_shndx, 0, "defined static symbol must have non-zero st_shndx");
+    assert!(st_val > 0);
+
+    // --- Error cases ---
+    let mut err_out = Vec::new_in(alloc);
+    let missing_sym = sym("does_not_exist");
+    assert_eq!(
+        export_dylib(&prog, Platform::MacosArm64, &[("missing", missing_sym)], install_name, &mut err_out, alloc),
+        Err(ExportError::ExportNotPlaced { symbol: missing_sym })
+    );
+    assert_eq!(
+        export_dylib(&prog, Platform::MacosArm64, &[("dup", expand_sym), ("dup", decls_sym)], install_name, &mut err_out, alloc),
+        Err(ExportError::InvalidExportName { what: "duplicate dylib exported symbol name" })
+    );
+    assert_eq!(
+        export_dylib(&prog, Platform::MacosArm64, &exported_syms, "", &mut err_out, alloc),
+        Err(ExportError::InvalidExportName { what: "dylib install_name" })
+    );
+    assert_eq!(
+        export_dylib(
+            &ProgramIn { producer: Some("bad\0stamp"), ..prog },
+            Platform::MacosArm64,
+            &exported_syms,
+            install_name,
+            &mut err_out,
+            alloc
+        ),
+        Err(ExportError::InvalidExportName { what: "producer string" })
+    );
+
+    // Default producer when `producer: None` is `DEFAULT_PRODUCER`.
+    let default_prog = ProgramIn { producer: None, ..prog };
+    export_dylib(&default_prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a, alloc).expect("default producer dylib");
+    assert_eq!(read_producer(&dylib_a), Some(DEFAULT_PRODUCER));
+}
+
+/// Compiler provenance stamp round-trips cleanly through `read_producer` on both Mach-O and ELF
+/// executables (default and custom) and remains 100% byte-deterministic.
+#[test]
+fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
+    use crate::{DEFAULT_PRODUCER, read_producer};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[MOV_W0_42, RET], &[], &[]);
+    let second_rec = rec(&[RET], &[], &[]);
+    let fs = functions(&main_rec, &second_rec);
+    let custom = "blaze 0.0.0 (nightly-2026-10-27) tier=optimized";
+
+    for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
+        let mut def1 = Vec::new_in(alloc);
+        let mut def2 = Vec::new_in(alloc);
+        let prog_def = program(&fs, &[], None);
+        export(&prog_def, platform, &mut def1, alloc).expect("default producer export");
+        export(&prog_def, platform, &mut def2, alloc).expect("default producer export repeat");
+        assert_eq!(def1.as_slice(), def2.as_slice(), "default producer must be deterministic on {platform:?}");
+        assert_eq!(read_producer(&def1), Some(DEFAULT_PRODUCER));
+
+        let mut cust1 = Vec::new_in(alloc);
+        let mut cust2 = Vec::new_in(alloc);
+        let prog_cust = ProgramIn { producer: Some(custom), ..prog_def };
+        export(&prog_cust, platform, &mut cust1, alloc).expect("custom producer export");
+        export(&prog_cust, platform, &mut cust2, alloc).expect("custom producer export repeat");
+        assert_eq!(cust1.as_slice(), cust2.as_slice(), "custom producer must be deterministic on {platform:?}");
+        assert_eq!(read_producer(&cust1), Some(custom));
+        match platform {
+            Platform::MacosArm64 => {
+                check::macho(&def1).expect("Mach-O default producer passes check::macho");
+                check::macho(&cust1).expect("Mach-O custom producer passes check::macho");
+            }
+            Platform::LinuxArm64 => {
+                check::elf(&def1).expect("ELF default producer passes check::elf");
+                check::elf(&cust1).expect("ELF custom producer passes check::elf");
+            }
+        }
+    }
+    assert_eq!(read_producer(b"not a binary"), None);
+}
+
+#[test]
+fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
+    use crate::{SLOT_TABLE_MAGIC, SlotTable, SlotTableCodecError, export_with_slots};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let ro_sym = sym("slot_codec_ro");
+    let ro_bytes = [0x11u8; 32];
+    let data_items = [Data {
+        target: Target { space: Space::Static, symbol: ro_sym },
+        bytes: &ro_bytes,
+        align: 8,
+        words: &[],
+        outside: &[],
+        place: DataPlace::ReadOnly,
+    }];
+    let main_rec = rec(
+        &[STP, MOV_FP, ADRP_X0, LDR_X0, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
+        &[
+            (8, SiteKind::Load, Target { space: Space::Static, symbol: ro_sym }),
+            (16, SiteKind::Call, func("helper")),
+        ],
+        &[(28, "puts")],
+    );
+    let helper_rec = rec(&[MOV_W0_42, RET], &[], &[]);
+    let fns = [
+        Function { symbol: sym("main"), record: CodeView::read(&main_rec).unwrap(), tier: Tier::Fast },
+        Function { symbol: sym("helper"), record: CodeView::read(&helper_rec).unwrap(), tier: Tier::Optimized },
+    ];
+    let sym_names = [(sym("main"), "slot_codec::main"), (sym("helper"), "slot_codec::helper")];
+    let prog = ProgramIn {
+        name: "slot-codec",
+        functions: &fns,
+        data: &data_items,
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &sym_names,
+        producer: None,
+    };
+
+    let mut bin = Vec::new_in(alloc);
+    let (_, maybe_slots) = export_with_slots(&prog, Platform::MacosArm64, &mut bin, alloc).expect("Mach-O export_with_slots");
+    let slots = maybe_slots.expect("macOS export must return SlotTable");
+    assert!(slots.has_full_meta());
+
+    let encoded = slots.encode(alloc).expect("BLZSLT01 encode");
+    assert_eq!(encoded.get(..8), Some(SLOT_TABLE_MAGIC.as_slice()));
+
+    let decoded = SlotTable::decode(encoded.as_slice(), alloc).expect("BLZSLT01 decode");
+    assert_eq!(decoded, slots, "decoded SlotTable must equal original");
+    let reencoded = decoded.encode(alloc).expect("BLZSLT01 re-encode");
+    assert_eq!(reencoded.as_slice(), encoded.as_slice(), "BLZSLT01 encoding must be deterministic");
+
+    // 1. Empty / short buffer -> Truncated.
+    assert!(matches!(SlotTable::decode(&[], alloc), Err(SlotTableCodecError::Truncated { .. })));
+    assert!(matches!(SlotTable::decode(b"BLZ", alloc), Err(SlotTableCodecError::Truncated { .. })));
+    assert!(matches!(
+        SlotTable::decode(SLOT_TABLE_MAGIC.as_slice(), alloc),
+        Err(SlotTableCodecError::Truncated { .. })
+    ));
+
+    // 2. Bad magic -> BadMagic.
+    let mut bad_magic = Vec::with_capacity_in(encoded.len(), alloc);
+    bad_magic.extend_from_slice(encoded.as_slice());
+    bad_magic[0] = b'X';
+    assert_eq!(SlotTable::decode(bad_magic.as_slice(), alloc), Err(SlotTableCodecError::BadMagic));
+
+    // 3. Single flipped payload byte -> ChecksumMismatch.
+    let mut flipped = Vec::with_capacity_in(encoded.len(), alloc);
+    flipped.extend_from_slice(encoded.as_slice());
+    flipped[20] ^= 0x01;
+    assert_eq!(SlotTable::decode(flipped.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
+
+    // 4. Truncated payload -> ChecksumMismatch (or Truncated when below header+checksum).
+    let truncated_mid = &encoded[..encoded.len() - 1];
+    assert!(SlotTable::decode(truncated_mid, alloc).is_err());
+
+    // 5. Trailing byte appended without checksum update -> ChecksumMismatch.
+    let mut trailing_raw = Vec::with_capacity_in(encoded.len() + 1, alloc);
+    trailing_raw.extend_from_slice(encoded.as_slice());
+    trailing_raw.push(0xAA);
+    assert_eq!(SlotTable::decode(trailing_raw.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
+
+    // Helper to resign a mutated BLZSLT01 payload so structural checks (version, flags, trailing) are tested.
+    let resign = |payload: &[u8]| -> AVec<'static, u8> {
+        let mut buf = Vec::with_capacity_in(payload.len() + 32, alloc);
+        buf.extend_from_slice(payload);
+        let sum = blaze_ids::Hasher::new("blaze-export slot table blzslt01").update(payload).finish().0;
+        buf.extend_from_slice(&sum);
+        buf
+    };
+
+    let base_payload = &encoded[..encoded.len() - 32];
+
+    // 6. Trailing bytes with valid checksum -> TrailingBytes.
+    let mut payload_extra = Vec::with_capacity_in(base_payload.len() + 4, alloc);
+    payload_extra.extend_from_slice(base_payload);
+    payload_extra.extend_from_slice(&[1, 2, 3, 4]);
+    let resigned_extra = resign(payload_extra.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_extra.as_slice(), alloc),
+        Err(SlotTableCodecError::TrailingBytes { extra: 4 })
+    );
+
+    // 7. Unsupported version -> UnsupportedVersion.
+    let mut payload_ver = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_ver.extend_from_slice(base_payload);
+    payload_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    let resigned_ver = resign(payload_ver.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_ver.as_slice(), alloc),
+        Err(SlotTableCodecError::UnsupportedVersion { version: 99 })
+    );
+
+    // 8. Unknown header flag bits -> InvalidFlags.
+    let mut payload_flags = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_flags.extend_from_slice(base_payload);
+    payload_flags[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+    let resigned_flags = resign(payload_flags.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_flags.as_slice(), alloc),
+        Err(SlotTableCodecError::InvalidFlags { what: "header", value: 0x80 })
+    );
+
+    // 9. Truncated table bytes with valid checksum -> Truncated.
+    let mut payload_short = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_short.extend_from_slice(&base_payload[..base_payload.len() - 8]);
+    let resigned_short = resign(payload_short.as_slice());
+    assert!(matches!(
+        SlotTable::decode(resigned_short.as_slice(), alloc),
+        Err(SlotTableCodecError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_overflow() {
+    use core::fmt::Write as _;
+
+    use blaze_code::unwind::{self, Frame};
+    use blaze_own::AString;
+
+    use crate::{
+        DeltaRefusal, DeltaResult, SlotTable, export_macho_delta, export_par_macho_delta,
+        export_with_slots, summarize_macho_delta,
+    };
+
+    fn make_delta_fn<'a>(
+        imm: u16,
+        extra_nops: usize,
+        call_fn: Option<Symbol>,
+        load_data: Option<Target>,
+        outside_name: Option<&str>,
+        frame: Frame,
+        alloc: Alloc<'a>,
+    ) -> AVec<'a, u8> {
+        let mut r = CodeRecord::new_in(alloc);
+        r.code.extend_from_slice(&STP.to_le_bytes());
+        r.code.extend_from_slice(&MOV_FP.to_le_bytes());
+        let mov_imm = 0x5280_0000u32 | (u32::from(imm) << 5);
+        r.code.extend_from_slice(&mov_imm.to_le_bytes());
+        if let Some(target_sym) = call_fn {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+            r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+            let t = r.target(Target { space: Space::Func, symbol: target_sym });
+            r.sites.push(Site { at, kind: SiteKind::Call, target: t, addend: 0 });
+        }
+        if let Some(data_target) = load_data {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X0.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X0.to_le_bytes());
+            let t = r.target(data_target);
+            r.sites.push(Site { at, kind: SiteKind::Load, target: t, addend: 0 });
+        }
+        if let Some(c_name) = outside_name {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+            r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+            let t = r.outside(c_name);
+            r.sites.push(Site { at, kind: SiteKind::Call, target: t, addend: 0 });
+        }
+        for _ in 0..extra_nops {
+            r.code.extend_from_slice(&NOP.to_le_bytes());
+        }
+        r.code.extend_from_slice(&LDP.to_le_bytes());
+        r.code.extend_from_slice(&RET.to_le_bytes());
+        unwind::fill(&mut r, frame, &[]).unwrap();
+        let mut out = Vec::new_in(alloc);
+        r.seal().unwrap().encode(&mut out);
+        out
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_sym = sym("delta_live_main");
+    let callee_sym = sym("delta_live_callee");
+    let folded_a = sym("delta_folded_a");
+    let folded_b = sym("delta_folded_b");
+    let ro_sym = sym("delta_live_ro");
+    let ro_target = Target { space: Space::Static, symbol: ro_sym };
+
+    let num_fns = 160usize;
+    let target_idx = 80usize;
+    let mut syms: AVec<'_, Symbol> = Vec::with_capacity_in(num_fns + 2, alloc);
+    let mut base_recs: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(num_fns + 2, alloc);
+    let mut name_buf = AString::new_in(alloc);
+
+    for idx in 0..num_fns {
+        let s = if idx == 0 {
+            main_sym
+        } else if idx == 1 {
+            callee_sym
+        } else {
+            name_buf.clear();
+            let _ = write!(name_buf, "delta_live_fn_{idx}");
+            sym(name_buf.as_str())
+        };
+        syms.push(s);
+        let call = if idx == 0 || idx == target_idx { Some(callee_sym) } else { None };
+        let load = if idx == target_idx { Some(ro_target) } else { None };
+        let ext = if idx == 0 || idx == target_idx { Some("puts") } else { None };
+        base_recs.push(make_delta_fn(
+            u16::try_from(idx + 1).unwrap(),
+            36,
+            call,
+            load,
+            ext,
+            Frame::PLAIN,
+            alloc,
+        ));
+    }
+    // Add two identical functions so layout folds them onto a shared slot (`shared_slot == true`).
+    syms.push(folded_a);
+    base_recs.push(make_delta_fn(0x7777, 16, None, None, None, Frame::PLAIN, alloc));
+    syms.push(folded_b);
+    base_recs.push(make_delta_fn(0x7777, 16, None, None, None, Frame::PLAIN, alloc));
+
+    let ro_bytes = [0x42u8; 64];
+    let data_items = [Data {
+        target: ro_target,
+        bytes: &ro_bytes,
+        align: 8,
+        words: &[],
+        outside: &[],
+        place: DataPlace::ReadOnly,
+    }];
+
+    let build_funcs = |recs: &[AVec<'static, u8>]| -> AVec<'static, Function<'_>> {
+        let mut out: AVec<'static, Function<'_>> = Vec::with_capacity_in(recs.len(), alloc);
+        for (&s, b) in syms.iter().zip(recs.iter()) {
+            out.push(Function { symbol: s, record: CodeView::read(b.as_slice()).unwrap(), tier: Tier::Fast });
+        }
+        out
+    };
+
+    let base_fns = build_funcs(base_recs.as_slice());
+    let base_prog = ProgramIn {
+        name: "delta-live",
+        functions: base_fns.as_slice(),
+        data: &data_items,
+        entry: Entry::CMain { main: main_sym },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+
+    let mut base_bin = Vec::new_in(alloc);
+    let (_, maybe_slots) = export_with_slots(&base_prog, Platform::MacosArm64, &mut base_bin, alloc).expect("full Mach-O export");
+    let base_facts = check::macho(&base_bin).expect("baseline Mach-O passes full verification");
+    assert!(base_facts.pages >= 10, "expected >= 10 4 KiB pages, got {}", base_facts.pages);
+
+    // Round-trip SlotTable through canonical BLZSLT01 bytes before delta patching.
+    let encoded_slots = maybe_slots.expect("macOS SlotTable").encode(alloc).expect("encode BLZSLT01");
+    let decoded_slots = SlotTable::decode(encoded_slots.as_slice(), alloc).expect("decode BLZSLT01");
+    let target_sym = syms[target_idx];
+
+    // 1. Mutate 1 function body (same size, different immediate) and run `export_par_macho_delta`.
+    let edited_rec = make_delta_fn(0xBEEF, 36, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let edited_view = CodeView::read(edited_rec.as_slice()).unwrap();
+    let runner = ThreadExportRunner::new_forced(4);
+    let delta_res = export_par_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, edited_view)],
+        alloc,
+        &runner,
+    )
+    .expect("export_par_macho_delta should not error");
+
+    let (patched_bytes, updated_slots) = match delta_res {
+        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
+            assert!(
+                touched_pages >= 1 && touched_pages <= 3,
+                "expected only touched text page(s) + UUID page re-signed, got {touched_pages} of {}",
+                base_facts.pages
+            );
+            (bytes, updated_slots)
+        }
+        DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on same-size edit: {refusal}"),
+    };
+
+    check::macho(patched_bytes.as_slice()).expect("delta-patched Mach-O must pass full check::macho + SHA-256 verification");
+
+    // Verify BIT-FOR-BIT match with a fresh full `export` of the edited program.
+    let mut edited_recs: AVec<'static, AVec<'static, u8>> = Vec::with_capacity_in(base_recs.len(), alloc);
+    for (i, b) in base_recs.iter().enumerate() {
+        let mut copy = Vec::with_capacity_in(b.len(), alloc);
+        if i == target_idx {
+            copy.extend_from_slice(edited_rec.as_slice());
+        } else {
+            copy.extend_from_slice(b.as_slice());
+        }
+        edited_recs.push(copy);
+    }
+    let edited_fns = build_funcs(edited_recs.as_slice());
+    let edited_prog = ProgramIn { functions: edited_fns.as_slice(), ..base_prog };
+    let mut full_bin = Vec::new_in(alloc);
+    let full_exp = export(&edited_prog, Platform::MacosArm64, &mut full_bin, alloc).expect("full edited export");
+    assert_eq!(
+        patched_bytes.as_slice(),
+        full_bin.as_slice(),
+        "delta-patched Mach-O must be bit-for-bit identical to a fresh full export"
+    );
+    let delta_exp = summarize_macho_delta(&edited_prog, &updated_slots, patched_bytes.as_slice()).expect("summarize_macho_delta");
+    assert_eq!(delta_exp, full_exp, "summarize_macho_delta must match full Exported metadata");
+
+    // 2. Chained second delta patch: shrink the same function body and verify NOP padding + re-signing.
+    let shrunk_rec = make_delta_fn(0xCAFE, 20, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let shrunk_view = CodeView::read(shrunk_rec.as_slice()).unwrap();
+    let updated_enc = updated_slots.encode(alloc).expect("encode updated BLZSLT01");
+    let updated_dec = SlotTable::decode(updated_enc.as_slice(), alloc).expect("decode updated BLZSLT01");
+    let shrunk_res = export_macho_delta(
+        patched_bytes.as_slice(),
+        &updated_dec,
+        &[(target_sym, shrunk_view)],
+        alloc,
+    )
+    .expect("shrunk delta patch");
+    let (shrunk_bytes, shrunk_slots) = match shrunk_res {
+        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
+            assert!(touched_pages >= 1 && touched_pages <= 3);
+            (bytes, updated_slots)
+        }
+        DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on shrunk edit: {refusal}"),
+    };
+    check::macho(shrunk_bytes.as_slice()).expect("shrunk delta-patched Mach-O must pass check::macho");
+    let orig_slot = decoded_slots.slot_of(target_sym).unwrap();
+    let shrunk_slot = shrunk_slots.slot_of(target_sym).unwrap();
+    assert!(shrunk_slot.code_len < orig_slot.code_len);
+    let slot_off = usize::try_from(shrunk_slot.at).unwrap();
+    let new_len = usize::try_from(shrunk_slot.code_len).unwrap();
+    let old_len = usize::try_from(orig_slot.code_len).unwrap();
+    // Third instruction at offset 8 must be `mov w0, #0xCAFE`.
+    assert_eq!(read32(&shrunk_bytes, shrunk_slot.at + 8), 0x5280_0000u32 | (0xCAFEu32 << 5));
+    // Trailing bytes `[new_len..old_len)` must be padded with ARM64 `NOP`.
+    for chunk in shrunk_bytes[slot_off + new_len..slot_off + old_len].chunks_exact(4) {
+        assert_eq!(chunk, &NOP.to_le_bytes());
+    }
+
+    // 3. Explicit `DeltaResult::RequiresFullLink` refusal tests (Rule 3).
+    // 3a. Function outgrows its padded slot -> SlotOverflow.
+    let overflow_rec = make_delta_fn(0xDEAD, 90, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let overflow_view = CodeView::read(overflow_rec.as_slice()).unwrap();
+    let overflow_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, overflow_view)],
+        alloc,
+    )
+    .expect("overflow check");
+    assert!(matches!(
+        overflow_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow { symbol, need, have })
+            if symbol == target_sym && need > have
+    ));
+
+    // 3b. Unknown function symbol -> FunctionNotInSlots.
+    let brand_new = sym("delta_brand_new_fn");
+    let unknown_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(brand_new, shrunk_view)],
+        alloc,
+    )
+    .expect("unknown fn check");
+    assert!(matches!(
+        unknown_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }) if symbol == brand_new
+    ));
+
+    // 3c. New C import not in baseline GOT -> ImportsChanged.
+    let new_imp_rec = make_delta_fn(0x1111, 20, Some(callee_sym), Some(ro_target), Some("malloc"), Frame::PLAIN, alloc);
+    let new_imp_view = CodeView::read(new_imp_rec.as_slice()).unwrap();
+    let new_imp_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, new_imp_view)],
+        alloc,
+    )
+    .expect("new import check");
+    assert!(matches!(
+        new_imp_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::ImportsChanged { .. })
+    ));
+
+    // 3d. Unknown static datum target -> DataLayoutChanged.
+    let missing_ro = Target { space: Space::Static, symbol: sym("delta_missing_ro") };
+    let new_data_rec = make_delta_fn(0x2222, 20, Some(callee_sym), Some(missing_ro), Some("puts"), Frame::PLAIN, alloc);
+    let new_data_view = CodeView::read(new_data_rec.as_slice()).unwrap();
+    let new_data_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, new_data_view)],
+        alloc,
+    )
+    .expect("new data check");
+    assert!(matches!(
+        new_data_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::DataLayoutChanged { target }) if target == missing_ro
+    ));
+
+    // 3e. Unwind frame changed -> UnwindChanged.
+    let diff_unwind_rec = make_delta_fn(
+        0x3333,
+        20,
+        Some(callee_sym),
+        Some(ro_target),
+        Some("puts"),
+        Frame { x_pairs: 0b00001, d_pairs: 0 },
+        alloc,
+    );
+    let diff_unwind_view = CodeView::read(diff_unwind_rec.as_slice()).unwrap();
+    let diff_unwind_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, diff_unwind_view)],
+        alloc,
+    )
+    .expect("diff unwind check");
+    assert!(matches!(
+        diff_unwind_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }) if symbol == target_sym
+    ));
+
+    // 3f. Folded twin function edited -> FoldedSlotShared.
+    let folded_edit = make_delta_fn(0x8888, 16, None, None, None, Frame::PLAIN, alloc);
+    let folded_view = CodeView::read(folded_edit.as_slice()).unwrap();
+    let folded_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(folded_a, folded_view)],
+        alloc,
+    )
+    .expect("folded twin check");
+    assert!(matches!(
+        folded_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }) if symbol == folded_a
+    ));
+
+    // 3g. Mismatched Mach-O binary UUID (stale binary vs updated slots) -> MachoPatchRefused.
+    let stale_res = export_macho_delta(
+        base_bin.as_slice(),
+        &updated_dec,
+        &[(target_sym, shrunk_view)],
+        alloc,
+    )
+    .expect("stale binary check");
+    assert!(matches!(
+        stale_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(_))
+    ));
 }

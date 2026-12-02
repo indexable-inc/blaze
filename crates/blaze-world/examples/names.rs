@@ -3,7 +3,7 @@
 //!
 //! Reads the workspace's `Cargo.lock` and its members' manifests from the checkout, every other
 //! package's manifest and files from its record in blaze-fetch's store folder
-//! (`records/<key>`), the toolchain from the shelf (`$HOME/.blaze/v2/toolchain`, the pinned id);
+//! (`records/<key>`), the toolchain from the shelf (`$HOME/.blaze/toolchain`, the pinned id);
 //! makes the unit graph, then [`blaze_world::world`], then resolves every crate's names with
 //! `resolve_crates` once per thread count. `--roots` keeps only the named packages' libraries
 //! and what they depend on (a subset closed under dependencies).
@@ -1649,7 +1649,7 @@ fn main() {
     let mut packages = Fetched { store: sources, paths: &paths, lock, alloc: bump };
     // The crate list (blaze-scope's units list) and the toolchain crates it needs.
     let listed: &'static blaze_world::Listed<'static, &'static [u8]> = blaze_own::Box::leak_static(blaze_own::Box::new_in(
-        blaze_world::open_list(&mut DirShelf(format!("{home}/.blaze/v2/toolchain")), blaze_toolchain::PINNED, "aarch64-apple-darwin", graph, lock, &mut packages, bump)
+        blaze_world::open_list(&mut DirShelf(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)), blaze_toolchain::PINNED, "aarch64-apple-darwin", graph, lock, &mut packages, bump)
             .unwrap_or_else(|e| panic!("{e}")),
         g(),
     ));

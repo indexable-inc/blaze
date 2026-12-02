@@ -119,6 +119,7 @@ pub mod bucket;
 pub mod bundle;
 #[cfg(feature = "sign")]
 pub mod cmd;
+pub mod compute_driver;
 pub mod exec;
 pub mod expire;
 pub mod find;
@@ -128,6 +129,7 @@ pub mod http;
 pub mod http3;
 pub mod machine;
 pub mod name;
+pub mod pack;
 pub mod privacy;
 pub mod published;
 // The published set's simulation (published.md), outside the sans-IO module it drives.
@@ -190,6 +192,12 @@ pub enum Plant {
     SecondRangeUnverified,
     /// The published set: a record of a namespace other than the public one is admitted.
     PrivateAdmitted,
+    /// `BZPK` pack index: digest check skipped before trusting the pack index.
+    SkipPackDigest,
+    /// `BZPK` pack index: segment/record offset and length bounds checks skipped.
+    SkipPackBounds,
+    /// `BZPK` pack index: strict ascending sort order checks on segments and records skipped.
+    SkipPackSort,
 }
 
 // Test only, and still a thread-local switch: the move to the plant seam

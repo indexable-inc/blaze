@@ -2084,9 +2084,9 @@ impl Editor {
             }
             let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
             if !prefix.is_empty()
-                && blaze_cli_spec::app::find_command(app, prefix).is_some()
+                && blaze_cli_spec::blaze_app::find_subcommand(prefix).is_some()
                 && app
-                    .commands
+                    .subcommands
                     .iter()
                     .filter(|c| !c.hidden && c.name.starts_with(prefix))
                     .count()
@@ -2676,19 +2676,14 @@ impl Editor {
             if cmd_base == "blaze" {
                 let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
                 if let Some(sub) = subcmd
-                    && let Some(cmd) = blaze_cli_spec::app::find_command(app, sub)
+                    && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub)
                 {
-                    for fl in cmd.flags.iter().chain(app.common_flags.iter()) {
+                    let cmd = entry.spec;
+                    for fl in cmd.flags.iter().chain(app.flags.iter()) {
                         if fl.hidden {
                             continue;
                         }
-                        let Some(tok) = fl
-                            .long
-                            .map(|l| format!("--{l}"))
-                            .or_else(|| fl.short.map(|c| format!("-{c}")))
-                        else {
-                            continue;
-                        };
+                        let tok = format!("--{}", fl.long);
                         if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
                             && seen_flags.insert(tok.clone())
                         {
@@ -2699,7 +2694,33 @@ impl Editor {
                                     label: tok.clone(),
                                     insert: tok,
                                     detail,
-                                    doc: fl.about.to_owned(),
+                                    doc: fl.help.to_owned(),
+                                    kind: CompletionKind::Flag,
+                                    icon: None,
+                                    avatar_path: None,
+                                    fs_meta: None,
+                                    match_indices: idxs,
+                                    preview: None,
+                                },
+                            ));
+                        }
+                    }
+                    for opt in cmd.opts.iter().chain(app.opts.iter()) {
+                        if opt.hidden {
+                            continue;
+                        }
+                        let tok = format!("--{}", opt.long);
+                        if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
+                            && seen_flags.insert(tok.clone())
+                        {
+                            let detail = opt.short.map(|c| format!("-{c}")).unwrap_or_default();
+                            scored.push((
+                                score + 65,
+                                CompletionItem {
+                                    label: tok.clone(),
+                                    insert: tok,
+                                    detail,
+                                    doc: opt.help.to_owned(),
                                     kind: CompletionKind::Flag,
                                     icon: None,
                                     avatar_path: None,
@@ -3271,8 +3292,8 @@ impl Editor {
                     }
                 }
             } else if cmd_base == "blaze" && subcmd.is_none() {
-                let total_cmds = blaze_cli_spec::blaze_app::BLAZE_APP.commands.len();
-                for (idx, cmd) in blaze_cli_spec::blaze_app::BLAZE_APP.commands.iter().enumerate() {
+                let total_cmds = blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.len();
+                for (idx, cmd) in blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.iter().enumerate() {
                     if cmd.hidden {
                         continue;
                     }
@@ -3290,7 +3311,7 @@ impl Editor {
                                 avatar_path: None,
                                 fs_meta: None,
                                 match_indices: idxs,
-                                    preview: None,
+                                preview: None,
                             },
                         ));
                     }
@@ -4613,66 +4634,57 @@ impl Editor {
                 return None;
             }
             let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
-            let sub = done_words.iter().copied().find(|w| !w.starts_with('-'));
-            if let Some(sub_name) = sub
-                && let Some(cmd) = blaze_cli_spec::app::find_command(app, sub_name)
-            {
-                let sig = if cmd.usage_args.is_empty() {
-                    format!("blaze {}", cmd.name)
-                } else {
-                    format!("blaze {} {}", cmd.name, cmd.usage_args)
-                };
-                let flags = cmd
-                    .flags
+            let preview_flags = |spec: &blaze_cli_spec::blaze_app::CommandSpec<'_>| -> Vec<(String, String)> {
+                spec.flags
                     .iter()
                     .filter(|f| !f.hidden)
+                    .map(|f| (format!("--{}", f.long), compact_flag_label(f.help)))
+                    .chain(
+                        spec.opts
+                            .iter()
+                            .filter(|o| !o.hidden)
+                            .map(|o| (format!("--{}", o.long), compact_flag_label(o.help))),
+                    )
                     .take(4)
-                    .filter_map(|f| {
-                        let tok = f
-                            .long
-                            .map(|l| format!("--{l}"))
-                            .or_else(|| f.short.map(|c| format!("-{c}")))?;
-                        Some((tok, compact_flag_label(f.about)))
-                    })
-                    .collect();
+                    .collect()
+            };
+            let sub = done_words.iter().copied().find(|w| !w.starts_with('-'));
+            if let Some(sub_name) = sub
+                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub_name)
+            {
+                let cmd = entry.spec;
+                let sig = if cmd.usage_args.is_empty() {
+                    format!("blaze {}", entry.name)
+                } else {
+                    format!("blaze {} {}", entry.name, cmd.usage_args)
+                };
                 return Some(LiveHint::Signature {
                     anchor_byte: replace_start,
                     signature: sig,
-                    about: cmd.about.to_owned(),
-                    flags,
+                    about: entry.about.to_owned(),
+                    flags: preview_flags(cmd),
                 });
             }
             if !cur_prefix.is_empty()
-                && let Some(cmd) = blaze_cli_spec::app::find_command(app, cur_prefix)
+                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(cur_prefix)
             {
                 let n_match = app
-                    .commands
+                    .subcommands
                     .iter()
                     .filter(|c| !c.hidden && c.name.starts_with(cur_prefix))
                     .count();
                 if n_match <= 1 {
+                    let cmd = entry.spec;
                     let sig = if cmd.usage_args.is_empty() {
-                        format!("blaze {}", cmd.name)
+                        format!("blaze {}", entry.name)
                     } else {
-                        format!("blaze {} {}", cmd.name, cmd.usage_args)
+                        format!("blaze {} {}", entry.name, cmd.usage_args)
                     };
                     return Some(LiveHint::Signature {
                         anchor_byte: replace_start,
                         signature: sig,
-                        about: cmd.about.to_owned(),
-                        flags: cmd
-                            .flags
-                            .iter()
-                            .filter(|f| !f.hidden)
-                            .take(4)
-                            .filter_map(|f| {
-                                let tok = f
-                                    .long
-                                    .map(|l| format!("--{l}"))
-                                    .or_else(|| f.short.map(|c| format!("-{c}")))?;
-                                Some((tok, compact_flag_label(f.about)))
-                            })
-                            .collect(),
+                        about: entry.about.to_owned(),
+                        flags: preview_flags(cmd),
                     });
                 }
             }

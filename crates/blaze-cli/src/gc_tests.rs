@@ -110,12 +110,12 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
         lent.commit().expect("commit");
     }
 
-    // Seed CACHEDIR.TAG, an old-format folder `f5s2`, and legacy format-4 files in `v2/store/`.
+    // Seed CACHEDIR.TAG, an old-format folder `f5s2`, and legacy format-4 files in `store/`.
     let tag_path = Path::new(STORE_ROOT).expect("root").join(&Path::new(CACHEDIR_TAG).expect("tag"));
     home.dir().publish(&cx, &tag_path, Content::bytes(CACHEDIR_SIGNATURE), Durable::No).expect("tag");
-    let f5s2_head = Path::new("v2/store/f5s2/head").expect("f5s2 head");
+    let f5s2_head = Path::new("store/f5s2/head").expect("f5s2 head");
     home.dir().publish(&cx, &f5s2_head, Content::bytes(b"old-format-head"), Durable::No).expect("f5s2");
-    let legacy_seg = Path::new("v2/store/seg-0000000000000001").expect("legacy seg");
+    let legacy_seg = Path::new("store/seg-0000000000000001").expect("legacy seg");
     home.dir().publish(&cx, &legacy_seg, Content::bytes(b"legacy-v4-seg"), Durable::No).expect("legacy");
 
     // 1. Dry-run: reports evictions and old formats, mutates NOTHING!
@@ -306,41 +306,41 @@ fn gc_sweeps_dead_runs_keeps_live_and_viewer_protected_with_planted_control() {
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
-    put("v2/runs/live-1111.telem", &[1u8; 64]);
-    put("v2/runs/live-1111.meta", b"pid=1001\npackage=live\n");
-    put("v2/runs/dead-2222.telem", &[2u8; 128]);
-    put("v2/runs/dead-2222.meta", b"pid=2002\npackage=dead\n");
-    put("v2/runs/orphan-3333.telem", &[3u8; 32]);
-    put("v2/test/tmp/1001-100/0/a.txt", b"live");
-    put("v2/test/tmp/2002-100/0/b.txt", b"dead-test");
-    put("v2/run/records/oldrecord", &[9u8; 40]);
+    put("runs/live-1111.telem", &[1u8; 64]);
+    put("runs/live-1111.meta", b"pid=1001\npackage=live\n");
+    put("runs/dead-2222.telem", &[2u8; 128]);
+    put("runs/dead-2222.meta", b"pid=2002\npackage=dead\n");
+    put("runs/orphan-3333.telem", &[3u8; 32]);
+    put("test/tmp/1001-100/0/a.txt", b"live");
+    put("test/tmp/2002-100/0/b.txt", b"dead-test");
+    put("run/records/oldrecord", &[9u8; 40]);
 
     let probe = FixedPids(&[1001]);
 
     // 1. Dry-run reports dead run + dead test tmp without deleting anything.
     let dry = sweep_aux_with(&cx, home.dir(), now_ns, &probe, true, AuxSweepPlant::None);
     assert_eq!(dry.files, 3, "dead .telem + dead .meta + dead test tmp file");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/dead-2222.telem").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("runs/dead-2222.telem").expect("p")).expect("s").is_some());
 
     // 2. Real sweep removes dead run + dead test tmp, keeps live run, live test tmp, fresh orphan, fresh record.
     let gone = sweep_aux_with(&cx, home.dir(), now_ns, &probe, false, AuxSweepPlant::None);
     assert_eq!(gone.files, 3);
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/live-1111.telem").expect("p")).expect("s").is_some(), "live telem kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/live-1111.meta").expect("p")).expect("s").is_some(), "live meta kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/dead-2222.telem").expect("p")).expect("s").is_none(), "dead telem swept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/dead-2222.meta").expect("p")).expect("s").is_none(), "dead meta swept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/orphan-3333.telem").expect("p")).expect("s").is_some(), "fresh orphan kept within grace");
-    assert!(home.dir().stat(&cx, &Path::new("v2/test/tmp/1001-100/0/a.txt").expect("p")).expect("s").is_some(), "live test tmp kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/test/tmp/2002-100").expect("p")).expect("s").is_none(), "dead test tmp dir swept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/oldrecord").expect("p")).expect("s").is_some(), "fresh record kept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/live-1111.telem").expect("p")).expect("s").is_some(), "live telem kept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/live-1111.meta").expect("p")).expect("s").is_some(), "live meta kept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/dead-2222.telem").expect("p")).expect("s").is_none(), "dead telem swept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/dead-2222.meta").expect("p")).expect("s").is_none(), "dead meta swept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/orphan-3333.telem").expect("p")).expect("s").is_some(), "fresh orphan kept within grace");
+    assert!(home.dir().stat(&cx, &Path::new("test/tmp/1001-100/0/a.txt").expect("p")).expect("s").is_some(), "live test tmp kept");
+    assert!(home.dir().stat(&cx, &Path::new("test/tmp/2002-100").expect("p")).expect("s").is_none(), "dead test tmp dir swept");
+    assert!(home.dir().stat(&cx, &Path::new("run/records/oldrecord").expect("p")).expect("s").is_some(), "fresh record kept");
 
     // 3. Past orphan + expiry grace, orphan .telem and expired record are swept while live PID stays.
     let later = now_ns.saturating_add(AUX_EXPIRY_NS).saturating_add(ORPHAN_GRACE_NS);
     let gone_later = sweep_aux_with(&cx, home.dir(), later, &probe, false, AuxSweepPlant::None);
     assert_eq!(gone_later.files, 2, "expired orphan .telem + expired run record");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/orphan-3333.telem").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/oldrecord").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/live-1111.telem").expect("p")).expect("s").is_some(), "live telem still kept");
+    assert!(home.dir().stat(&cx, &Path::new("runs/orphan-3333.telem").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/oldrecord").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("runs/live-1111.telem").expect("p")).expect("s").is_some(), "live telem still kept");
 
     // 4. Viewer-active grace check (pure decision): dead PID kept within VIEWER_DEAD_GRACE_NS when viewer holds lock, swept after.
     assert!(!should_sweep_run(Some(PidState::Dead), true, now_ns, now_ns + VIEWER_DEAD_GRACE_NS - 1, AuxSweepPlant::None));
@@ -349,7 +349,7 @@ fn gc_sweeps_dead_runs_keeps_live_and_viewer_protected_with_planted_control() {
     // 5. Planted bug control (rule 43): ignoring PidState::Alive deletes the live run.
     let planted = sweep_aux_with(&cx, home.dir(), later, &probe, false, AuxSweepPlant::IgnorePidAlive);
     assert!(planted.files >= 2, "planted bug must delete live run to prove oracle");
-    assert!(home.dir().stat(&cx, &Path::new("v2/runs/live-1111.telem").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("runs/live-1111.telem").expect("p")).expect("s").is_none());
 }
 
 #[test]
@@ -366,19 +366,19 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     };
 
     // Native-work: expired work dir + live/dead jobserver FIFOs.
-    put("v2/native-work/build-script/out/oldkey/libfoo.a", &[7u8; 64]);
-    put("v2/native-work/build-script/jobs/1001", b"");
-    put("v2/native-work/build-script/jobs/2002", b"");
+    put("native-work/build-script/out/oldkey/libfoo.a", &[7u8; 64]);
+    put("native-work/build-script/jobs/1001", b"");
+    put("native-work/build-script/jobs/2002", b"");
 
     // Caches vs bootstrap `modules/` directories (layout.rs: modules/ must NEVER be swept).
-    put("v2/proc-macro/modules/keep.wasm", b"boot-pm");
-    put("v2/proc-macro/compiled/old.cwasm", &[1u8; 32]);
-    put("v2/proc-macro/expansions/old.exp", &[2u8; 32]);
-    put("v2/build-script/modules/keep.wasm", b"boot-bs");
-    put("v2/build-script/compiled/old.cwasm", &[3u8; 32]);
-    put("v2/build-script/records/old.rec", &[4u8; 32]);
-    put("v2/build-script/files/old.out", &[5u8; 32]);
-    put("v2/sdk-answers/old.ans", &[6u8; 16]);
+    put("proc-macro/modules/keep.wasm", b"boot-pm");
+    put("proc-macro/compiled/old.cwasm", &[1u8; 32]);
+    put("proc-macro/expansions/old.exp", &[2u8; 32]);
+    put("build-script/modules/keep.wasm", b"boot-bs");
+    put("build-script/compiled/old.cwasm", &[3u8; 32]);
+    put("build-script/records/old.rec", &[4u8; 32]);
+    put("build-script/files/old.out", &[5u8; 32]);
+    put("sdk-answers/old.ans", &[6u8; 16]);
 
     // Real verified toolchain manifest with 1 active pack + 1 superseded 64-hex pack + clang dir.
     let active_pack = [0xabu8; 32];
@@ -406,10 +406,10 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     let active_hex = hex_of(active_pack);
     let stale_hex = hex_of(stale_pack);
 
-    put(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", pinned_hex.as_str()).as_str(), manifest.as_slice());
-    put(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", active_hex.as_str()).as_str(), &[0x11u8; 16]);
-    put(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", stale_hex.as_str()).as_str(), &[0x22u8; 48]);
-    put("v2/toolchain/clang/bin/clang", b"elf");
+    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", pinned_hex.as_str()).as_str(), manifest.as_slice());
+    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", active_hex.as_str()).as_str(), &[0x11u8; 16]);
+    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", stale_hex.as_str()).as_str(), &[0x22u8; 48]);
+    put("toolchain/clang/bin/clang", b"elf");
 
     let after_puts_ns = clock.wall().as_ns();
     let probe = FixedPids(&[1001]);
@@ -417,15 +417,15 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     // 1. At after_puts_ns: only dead jobserver entry (2002) is swept; fresh work/caches/packs stay.
     let immediate = sweep_aux_with(&cx, home.dir(), after_puts_ns, &probe, false, AuxSweepPlant::None);
     assert_eq!(immediate.files, 1, "only dead jobserver FIFO 2002 swept immediately");
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/jobs/1001").expect("p")).expect("s").is_some());
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/jobs/2002").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/jobs/1001").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/jobs/2002").expect("p")).expect("s").is_none());
 
     // 2. Past 7d (AUX_EXPIRY_NS) but before 30d: native-work out dir swept, 30d caches/packs kept.
     let after_7d = after_puts_ns.saturating_add(AUX_EXPIRY_NS).saturating_add(1_000_000_000);
     let week = sweep_aux_with(&cx, home.dir(), after_7d, &probe, false, AuxSweepPlant::None);
     assert_eq!(week.files, 1, "expired native-work out/oldkey/libfoo.a swept at 7d");
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/out/oldkey").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/proc-macro/compiled/old.cwasm").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/out/oldkey").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("proc-macro/compiled/old.cwasm").expect("p")).expect("s").is_some());
     let tc_early = sweep_toolchain_packs(&cx, home.dir(), pinned, after_7d, false, AuxSweepPlant::None);
     assert_eq!(tc_early.files, 0, "superseded pack kept within 30d grace");
 
@@ -438,13 +438,13 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     assert_eq!(tc_swept.files, 1, "only superseded toolchain pack swept");
     assert_eq!(tc_swept.bytes, 48);
 
-    assert!(home.dir().stat(&cx, &Path::new("v2/proc-macro/modules/keep.wasm").expect("p")).expect("s").is_some(), "bootstrap proc-macro/modules kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/build-script/modules/keep.wasm").expect("p")).expect("s").is_some(), "bootstrap build-script/modules kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/jobs/1001").expect("p")).expect("s").is_some(), "live jobserver FIFO kept");
-    assert!(home.dir().stat(&cx, &Path::new("v2/toolchain/clang/bin/clang").expect("p")).expect("s").is_some(), "clang kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", pinned_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "pinned manifest kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", active_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "active pack kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", stale_hex.as_str()).as_str()).expect("p")).expect("s").is_none(), "stale pack swept");
+    assert!(home.dir().stat(&cx, &Path::new("proc-macro/modules/keep.wasm").expect("p")).expect("s").is_some(), "bootstrap proc-macro/modules kept");
+    assert!(home.dir().stat(&cx, &Path::new("build-script/modules/keep.wasm").expect("p")).expect("s").is_some(), "bootstrap build-script/modules kept");
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/jobs/1001").expect("p")).expect("s").is_some(), "live jobserver FIFO kept");
+    assert!(home.dir().stat(&cx, &Path::new("toolchain/clang/bin/clang").expect("p")).expect("s").is_some(), "clang kept");
+    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", pinned_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "pinned manifest kept");
+    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", active_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "active pack kept");
+    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", stale_hex.as_str()).as_str()).expect("p")).expect("s").is_none(), "stale pack swept");
 
     // 4. Planted bug control (rule 43): ignoring active toolchain pack set deletes active pack + manifest.
     let planted = sweep_toolchain_packs(&cx, home.dir(), pinned, after_30d, false, AuxSweepPlant::IgnoreActiveToolchain);
@@ -467,20 +467,20 @@ fn gc_aux_size_budget_lru_evicts_oldest_and_preserves_newest_and_live_jobs() {
 
     // Seed 3 age-ordered entries (100 bytes each = 300 bytes total) in each of the 3 capped aux
     // directories, all fresh (< 7 days old), plus a live jobserver FIFO under `native-work/.../jobs`.
-    put("v2/build-script/files/dir-old/a.bin", &[1u8; 100]);
-    put("v2/native-work/build-script/out/oldkey/a.o", &[2u8; 100]);
-    put("v2/run/records/rec-old", &[3u8; 100]);
+    put("build-script/files/dir-old/a.bin", &[1u8; 100]);
+    put("native-work/build-script/out/oldkey/a.o", &[2u8; 100]);
+    put("run/records/rec-old", &[3u8; 100]);
     clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 1");
 
-    put("v2/build-script/files/dir-mid/b.bin", &[4u8; 100]);
-    put("v2/native-work/build-script/out/midkey/b.o", &[5u8; 100]);
-    put("v2/run/records/rec-mid", &[6u8; 100]);
+    put("build-script/files/dir-mid/b.bin", &[4u8; 100]);
+    put("native-work/build-script/out/midkey/b.o", &[5u8; 100]);
+    put("run/records/rec-mid", &[6u8; 100]);
     clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 2");
 
-    put("v2/build-script/files/dir-new/c.bin", &[7u8; 100]);
-    put("v2/native-work/build-script/out/newkey/c.o", &[8u8; 100]);
-    put("v2/run/records/rec-new", &[9u8; 100]);
-    put("v2/native-work/build-script/jobs/1001", b"");
+    put("build-script/files/dir-new/c.bin", &[7u8; 100]);
+    put("native-work/build-script/out/newkey/c.o", &[8u8; 100]);
+    put("run/records/rec-new", &[9u8; 100]);
+    put("native-work/build-script/jobs/1001", b"");
 
     let now_ns = clock.wall().as_ns();
     let probe = FixedPids(&[1001]);
@@ -492,24 +492,24 @@ fn gc_aux_size_budget_lru_evicts_oldest_and_preserves_newest_and_live_jobs() {
     let dry = sweep_aux_with_caps(&cx, home.dir(), now_ns, caps, &probe, true, AuxSweepPlant::None);
     assert_eq!(dry.files, 6, "dry-run must plan 2 oldest entries from each of the 3 capped dirs");
     assert_eq!(dry.bytes, 600);
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/rec-old").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/rec-old").expect("p")).expect("s").is_some());
 
     // Live sweep evicts oldest + mid in all 3 directories and keeps newest + live jobserver FIFO.
     let swept = sweep_aux_with_caps(&cx, home.dir(), now_ns, caps, &probe, false, AuxSweepPlant::None);
     assert_eq!(swept.files, 6);
     assert_eq!(swept.bytes, 600);
-    assert!(home.dir().stat(&cx, &Path::new("v2/build-script/files/dir-old").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/build-script/files/dir-mid").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/build-script/files/dir-new/c.bin").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("build-script/files/dir-old").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("build-script/files/dir-mid").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("build-script/files/dir-new/c.bin").expect("p")).expect("s").is_some());
 
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/out/oldkey").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/out/midkey").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/out/newkey/c.o").expect("p")).expect("s").is_some());
-    assert!(home.dir().stat(&cx, &Path::new("v2/native-work/build-script/jobs/1001").expect("p")).expect("s").is_some(), "live jobserver FIFO must never be LRU-evicted");
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/out/oldkey").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/out/midkey").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/out/newkey/c.o").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/jobs/1001").expect("p")).expect("s").is_some(), "live jobserver FIFO must never be LRU-evicted");
 
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/rec-old").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/rec-mid").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("v2/run/records/rec-new").expect("p")).expect("s").is_some());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/rec-old").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/rec-mid").expect("p")).expect("s").is_none());
+    assert!(home.dir().stat(&cx, &Path::new("run/records/rec-new").expect("p")).expect("s").is_some());
 }
 
 #[test]
@@ -534,27 +534,27 @@ fn gc_native_work_pid_awareness_sweeps_dead_protects_live_and_fact_shim_with_pla
 
     // Live PID (1001) native-work run folders/locks + shared fact-shim binary.
     let live_paths = [
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/out/{hex64}-1001-1/liba.a"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/pkg/{hex64}-1001-1/build.rs"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/deps/{hex64}-1001-1/dep.h"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/facts/{hex64}-1001-1/pins"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/facts/{hex64}-1001-1.lock"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/1001-active/tmp.o"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-1001-1/liba.a"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/pkg/{hex64}-1001-1/build.rs"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/deps/{hex64}-1001-1/dep.h"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-1001-1/pins"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-1001-1.lock"),
+        bstd::mem::format_in!(cx.frame(), "native-work/1001-active/tmp.o"),
     ];
     for p in &live_paths {
         put(p.as_str(), &[1u8; 200]);
     }
-    let shim_path = bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/fact-shim/{hex64}/blaze-fact-shim");
+    let shim_path = bstd::mem::format_in!(cx.frame(), "native-work/blaze/fact-shim/{hex64}/blaze-fact-shim");
     put(shim_path.as_str(), &[3u8; 200]);
 
     // Dead PID (2002) crash debris across all buckets + top-level PID dir.
     let dead_paths = [
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/out/{hex64}-2002-1/libdead.a"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/pkg/{hex64}-2002-1/build.rs"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/deps/{hex64}-2002-1/dep.h"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/facts/{hex64}-2002-1/pins"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/facts/{hex64}-2002-1.lock"),
-        bstd::mem::format_in!(cx.frame(), "v2/native-work/2002-orphan/tmp.o"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-2002-1/libdead.a"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/pkg/{hex64}-2002-1/build.rs"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/deps/{hex64}-2002-1/dep.h"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-2002-1/pins"),
+        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-2002-1.lock"),
+        bstd::mem::format_in!(cx.frame(), "native-work/2002-orphan/tmp.o"),
     ];
     for p in &dead_paths {
         put(p.as_str(), &[2u8; 200]);
@@ -608,26 +608,26 @@ fn gc_aux_bounded_work_cap_limits_removals_and_converges_cleanly() {
 
     // Seed 30 stale files across build-script/files (12), native-work dead PIDs (8), run/records (10).
     for i in 0..12u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "v2/build-script/files/stale-{i:02}.bin");
+        let rel = bstd::mem::format_in!(cx.frame(), "build-script/files/stale-{i:02}.bin");
         put(rel.as_str(), &[1u8; 64]);
     }
     for i in 0..8u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/out/{hex64}-2002-{i}/obj.o");
+        let rel = bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-2002-{i}/obj.o");
         put(rel.as_str(), &[2u8; 64]);
     }
     for i in 0..10u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "v2/run/records/stale-{i:02}");
+        let rel = bstd::mem::format_in!(cx.frame(), "run/records/stale-{i:02}");
         put(rel.as_str(), &[3u8; 64]);
     }
 
     // Advance virtual clock so fresh/live files have strictly newer mtime than stale ones.
     clock.sleep(&cx, Duration::from_millis(50)).expect("sleep");
-    put("v2/build-script/files/fresh-0.bin", &[9u8; 64]);
-    put("v2/build-script/files/fresh-1.bin", &[9u8; 64]);
-    let live_work = bstd::mem::format_in!(cx.frame(), "v2/native-work/blaze/out/{hex64}-1001-0/live.o");
+    put("build-script/files/fresh-0.bin", &[9u8; 64]);
+    put("build-script/files/fresh-1.bin", &[9u8; 64]);
+    let live_work = bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-1001-0/live.o");
     put(live_work.as_str(), &[9u8; 64]);
-    put("v2/run/records/fresh-0", &[9u8; 64]);
-    put("v2/run/records/fresh-1", &[9u8; 64]);
+    put("run/records/fresh-0", &[9u8; 64]);
+    put("run/records/fresh-1", &[9u8; 64]);
 
     let now_ns = clock.wall().as_ns();
     let probe = FixedPids(&[1001]);
@@ -658,11 +658,11 @@ fn gc_aux_bounded_work_cap_limits_removals_and_converges_cleanly() {
 
     // All 5 fresh/live files must remain completely intact.
     for kept in [
-        "v2/build-script/files/fresh-0.bin",
-        "v2/build-script/files/fresh-1.bin",
+        "build-script/files/fresh-0.bin",
+        "build-script/files/fresh-1.bin",
         live_work.as_str(),
-        "v2/run/records/fresh-0",
-        "v2/run/records/fresh-1",
+        "run/records/fresh-0",
+        "run/records/fresh-1",
     ] {
         assert!(home.dir().stat(&cx, &Path::new(kept).expect("p")).expect("s").is_some(), "fresh/live entry must be preserved: {kept}");
     }
@@ -689,9 +689,9 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
-    put("v2/build-script/files/fresh-lib.a", &[7u8; 256]);
-    put("v2/sources/fresh-src.bin", &[8u8; 256]);
-    put("v2/proc-macro/compiled/fresh-pm.cwasm", &[9u8; 256]);
+    put("build-script/files/fresh-lib.a", &[7u8; 256]);
+    put("sources/fresh-src.bin", &[8u8; 256]);
+    put("proc-macro/compiled/fresh-pm.cwasm", &[9u8; 256]);
 
     let now_ns = clock.wall().as_ns();
     let probe = FixedPids(&[]);
@@ -699,9 +699,9 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
     let res = sweep_aux_for_budget(&cx, home.dir(), now_ns, u64::MAX, &probe, false, AuxSweepPlant::None);
     assert_eq!(res.files, 0, "unlimited budget must not evict unexpired aux cache files: {res:?}");
     for kept in [
-        "v2/build-script/files/fresh-lib.a",
-        "v2/sources/fresh-src.bin",
-        "v2/proc-macro/compiled/fresh-pm.cwasm",
+        "build-script/files/fresh-lib.a",
+        "sources/fresh-src.bin",
+        "proc-macro/compiled/fresh-pm.cwasm",
     ] {
         assert!(home.dir().stat(&cx, &Path::new(kept).expect("p")).expect("s").is_some(), "kept: {kept}");
     }

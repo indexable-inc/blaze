@@ -154,6 +154,13 @@ pub fn print<W: Write>(body: &BodyRef<'_>, w: &mut W) -> Result<(), PrintError> 
             ConstKind::Bytes { .. } => {
                 write!(w, "bytes \"{}\"", blaze_hex::Hex(b.bytes(Const(c))?))?;
             }
+            ConstKind::CStr { .. } => {
+                w.write_str("cstr \"")?;
+                for byte in b.bytes(Const(c))? {
+                    write!(w, "{byte:02x}")?;
+                }
+                w.write_str("\"")?;
+            }
             ConstKind::Item { key, args } => item(w, "item", key, args)?,
             ConstKind::Promoted(i) => write!(w, "promoted {i}")?,
             ConstKind::FnItem { key, args } => item(w, "fn", key, args)?,
@@ -496,6 +503,21 @@ fn value<W: Write>(b: &BodyRef<'_>, v: Value, w: &mut W) -> Result<(), PrintErro
         Value::SizeOf(t) => write!(w, "size t{}", t.0)?,
         Value::AlignOf(t) => write!(w, "align t{}", t.0)?,
         Value::ThreadLocalAddr(c) => write!(w, "tls {c}")?,
+        Value::OffsetOf { ty, fields_start, fields_len } => {
+            write!(w, "offset_of t{} (", ty.0)?;
+            for step in 0..fields_len {
+                if step != 0 {
+                    w.write_str(", ")?;
+                }
+                let name = b.offset_of_field(fields_start, fields_len, step)?;
+                write!(w, "n{:x}", name.0)?;
+            }
+            w.write_str(")")?;
+        }
+        Value::FormatArgs { template, args } => {
+            write!(w, "format_args {template}")?;
+            ops(b, args, w)?;
+        }
     }
     Ok(())
 }
@@ -535,6 +557,7 @@ fn stmt<W: Write>(b: &BodyRef<'_>, kind: StmtKind, w: &mut W) -> Result<(), Prin
             w.write_str("deinit ")?;
             place(b, p, w)?;
         }
+        StmtKind::Defer(target) => write!(w, "defer {target}")?,
         StmtKind::Goto(t) => write!(w, "goto {t}")?,
         StmtKind::Switch { on, cases, otherwise } => {
             w.write_str("switch ")?;
@@ -586,6 +609,13 @@ fn stmt<W: Write>(b: &BodyRef<'_>, kind: StmtKind, w: &mut W) -> Result<(), Prin
             unwind(u, w)?;
         }
         StmtKind::Suspend { resume, cancel } => write!(w, "suspend resume {resume} cancel {cancel}")?,
+        StmtKind::Do { operand: o, dest, resume, cancel } => {
+            w.write_str("do ")?;
+            operand(b, o, w)?;
+            w.write_str(" -> ")?;
+            place(b, dest, w)?;
+            write!(w, " resume {resume} cancel {cancel}")?;
+        }
         StmtKind::Cancelled => w.write_str("cancelled")?,
         StmtKind::Return => w.write_str("return")?,
         StmtKind::Unreachable => w.write_str("unreachable")?,
@@ -979,12 +1009,14 @@ impl<A: Allocator + Copy> Parser<A> {
                 let k = c.prefixed("c")?;
                 Self::next_id(c, Table::Consts, consts, k)?;
                 c.need("=")?;
+                let mut is_cstr = false;
                 let kind = match c.word() {
                     "scalar" => {
                         c.need("0x")?;
                         Some(ConstKind::Scalar { bits: c.digits(16)? })
                     }
-                    "bytes" => {
+                    "bytes" | "cstr" => {
+                        is_cstr = c.line.get(..c.at).is_some_and(|s| s.ends_with("cstr"));
                         c.need("\"")?;
                         self.bytes.clear();
                         while !c.tight("\"") {
@@ -1019,6 +1051,7 @@ impl<A: Allocator + Copy> Parser<A> {
                 // Appended as written: a text may repeat a constant, and each keeps its number.
                 match kind {
                     Some(kind) => self.b.push_const(ConstDecl { kind, ty }),
+                    None if is_cstr => self.b.push_c_str(&self.bytes, ty),
                     None => self.b.push_bytes(&self.bytes, ty),
                 };
             }
@@ -1245,6 +1278,34 @@ impl<A: Allocator + Copy> Parser<A> {
             "size" => Value::SizeOf(Self::ty(c)?),
             "align" => Value::AlignOf(Self::ty(c)?),
             "tls" => Value::ThreadLocalAddr(Const(c.prefixed("c")?)),
+            "offset_of" => {
+                let ty = Self::ty(c)?;
+                c.need("(")?;
+                let mut names: [Name; 16] = [Name(0); 16];
+                let mut count: usize = 0;
+                if !c.eat(")") {
+                    loop {
+                        let raw = u64::try_from(Self::hex(c, "n")?).map_err(|_| c.err(ParseWhat::Number))?;
+                        if let Some(slot) = names.get_mut(count) {
+                            *slot = Name(raw);
+                            count += 1;
+                        } else {
+                            return Err(c.err(ParseWhat::Number));
+                        }
+                        if c.eat(")") {
+                            break;
+                        }
+                        c.need(",")?;
+                    }
+                }
+                let (fields_start, fields_len) = self.b.new_offset_of_fields(names.get(..count).unwrap_or(&[]));
+                Value::OffsetOf { ty, fields_start, fields_len }
+            }
+            "format_args" => {
+                let template = c.num()?;
+                let args = self.ops(c)?;
+                Value::FormatArgs { template, args }
+            }
             _ => {
                 if let Some(op) = BinOp::from_name(w) {
                     let (lhs, rhs) = self.two(c)?;
@@ -1298,6 +1359,7 @@ impl<A: Allocator + Copy> Parser<A> {
                 StmtKind::SetDiscriminant { place, variant: c.num()? }
             }
             "deinit" => StmtKind::Deinit(self.place(c)?),
+            "defer" => StmtKind::Defer(Self::block(c)?),
             "goto" => StmtKind::Goto(Self::block(c)?),
             "switch" => {
                 let on = self.operand(c)?;
@@ -1367,6 +1429,19 @@ impl<A: Allocator + Copy> Parser<A> {
                     return Err(c.err(ParseWhat::Expected("cancel")));
                 }
                 StmtKind::Suspend { resume, cancel: Self::block(c)? }
+            }
+            "do" => {
+                let operand = self.operand(c)?;
+                c.need("->")?;
+                let dest = self.place(c)?;
+                if !c.keyword("resume") {
+                    return Err(c.err(ParseWhat::Expected("resume")));
+                }
+                let resume = Self::block(c)?;
+                if !c.keyword("cancel") {
+                    return Err(c.err(ParseWhat::Expected("cancel")));
+                }
+                StmtKind::Do { operand, dest, resume, cancel: Self::block(c)? }
             }
             "cancelled" => StmtKind::Cancelled,
             "return" => StmtKind::Return,

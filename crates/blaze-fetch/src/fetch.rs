@@ -1209,7 +1209,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             let state = self.states[unit as usize];
             match state.phase {
                 Phase::Asked { deadline, .. } if deadline <= now => {
-                    self.asked.swap_remove(at);
+                    self.asked.remove_swap(at);
                     self.in_flight -= state.most;
                     self.wan_fail_or_wait(unit, Why::Net { failure: NetFailure::Timeout });
                 }

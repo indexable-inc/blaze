@@ -155,6 +155,8 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 # `blaze_core::testing::os()`: a test's root of real-OS authority (`bstd::test::native`).
 blaze-core = { workspace = true, features = ["testing"] }
+# Tests: canonical `.blaze` home root (`blaze_paths::ROOT`).
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

@@ -74,7 +74,7 @@ impl MacroIdentity {
         f(&CrateId { name: &self.package, version: &self.version, source, deps: &self.deps, features: &features })
     }
 
-    /// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified features (bound to
+    /// Folds the resolved host-unit dependency closure's unified features (bound to
     /// each package's source pin) into this identity's `deps` digest so enabling, removing, or
     /// swapping features across dependencies (including same-name/same-version packages from
     /// different sources and dependency build-scripts) invalidates the proc-macro module key
@@ -96,9 +96,9 @@ impl MacroIdentity {
     }
 
     /// Folds the 64-hex digest of dependency build-script probe/pin inputs into `self.deps`
-    /// when this proc-macro's `wasm64-blaze-wasip1` closure runs dependency build scripts
+    /// when this proc-macro's dependency closure runs dependency build scripts
     /// (rule 21: changes to C-probe clang/SDK identity or derived-fact pins invalidate cached
-    /// wasm64 proc-macro modules).
+    /// proc-macro modules).
     pub fn with_dep_probes(mut self, probes_hex: &str) -> Self {
         self.deps.push_str("\ndep-probes ");
         self.deps.push_str(probes_hex);

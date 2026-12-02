@@ -1,13 +1,13 @@
 //! clang_answers: fills pins/answers/clang.json, what the pinned clang answers to the compiler
 //! probes a wasm build script makes (`DOC` below says what it does and takes).
 //!
-//!     blaze run -q -p scripts --bin clang_answers -- '{"shelf": "/Users/me/.blaze/v2/toolchain/clang/5d31…", "sdk": "/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", "table": "pins/answers/clang.json", "work": "/tmp/clang-answers", "deadline_secs": 60}'
+//!     blaze run -q -p scripts --bin clang_answers -- '{"shelf": "/Users/me/.blaze/toolchain/clang/5d31…", "sdk": "/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", "table": "pins/answers/clang.json", "work": "/tmp/clang-answers", "deadline_secs": 60}'
 
 const DOC: &str = r#"clang_answers: answers every PENDING row of pins/answers/clang.json with the shelf's clang.
 
     blaze run -q -p scripts --bin clang_answers -- '{"shelf": PATH, "sdk": PATH, "table": "pins/answers/clang.json", "work": PATH, "deadline_secs": 60}'
 
-`shelf` is the unpacked clang shelf (`<home>/.blaze/v2/toolchain/clang/<archive sha256>`): its
+`shelf` is the unpacked clang shelf (`<home>/.blaze/toolchain/clang/<archive sha256>`): its
 folder's name is the `clang` of the rows it answers, and a row of another clang is left as it is.
 `sdk` is the SDK folder `$SDKROOT` stands for. `work` is an empty folder (made when missing): row
 n runs in `work/n`, which is `$OUT_DIR`. `deadline_secs` bounds each run; a run past it fails

@@ -2479,12 +2479,10 @@ impl Sim {
             | Effect::WriteOut { .. }
             | Effect::Now { .. }
             | Effect::Random { .. }
-            | Effect::Roots { .. } => {
-                unreachable!(
-                    "watches, kills, sockets, unlocks and the host's effects are not pending \
-                     effects"
-                )
-            }
+            | Effect::Roots { .. } => Done::Failed(IoError(
+                "watches, kills, sockets, unlocks and the host's effects are not pending effects"
+                    .into(),
+            )),
         };
         // The names this effect changed: their kept descriptors close, as the real drivers'
         // do once the effect is done (`threads::run`).
@@ -2505,7 +2503,10 @@ impl Sim {
             self.spawns.remove_id(spawn);
         }
         if let Effect::Append { file, mut bytes, .. } = effect {
-            let torn = self.rng.below(bytes.len() as u64) as usize;
+            let torn = usize::try_from(
+                self.rng.below(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+            )
+            .unwrap_or(bytes.len());
             bytes.truncate(torn);
             // Opened, and so made, before the write failed.
             self.made(&file);
@@ -2581,7 +2582,6 @@ impl Sim {
                 let _ = like;
                 match self.files.contains_key(&file) {
                     true => Done::Prewarmed { bytes: 0 },
-                    // alloc: an error's message.
                     false => Done::Failed(IoError(format!("{file}: no such file"))),
                 }
             }
@@ -2592,10 +2592,12 @@ impl Sim {
                     // As a driver maps a range: inside the file, or refused naming it.
                     crate::Extent::Range { at, len } => at
                         .checked_add(len)
-                        .filter(|end| *end <= bytes.len() as u64)
-                        .map(|end| &bytes[at as usize..end as usize])
+                        .and_then(|end| {
+                            let start = usize::try_from(at).ok()?;
+                            let end = usize::try_from(end).ok()?;
+                            bytes.get(start..end)
+                        })
                         .ok_or_else(|| {
-                            // alloc: an error's message.
                             IoError(format!(
                                 "{file}: a mapping of {len} bytes at {at} runs past the file's \
                                  end at {}: a range is mapped only inside the file",
@@ -2605,14 +2607,13 @@ impl Sim {
                 };
                 match range {
                     Ok(range) => {
-                        self.bytes_read += range.len() as u64;
-                        // alloc: the mapping, which the completion carries.
+                        self.bytes_read += u64::try_from(range.len()).unwrap_or(u64::MAX);
                         Done::Mapped(crate::Mapping::copy(range))
                     }
                     Err(why) => Done::Failed(why),
                 }
             }
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_read".into())),
         }
     }
 
@@ -2718,7 +2719,7 @@ impl Sim {
                 // alloc: an error's message.
                 None => Done::Failed(IoError(format!("{file}: no such file"))),
             },
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_write".into())),
         }
     }
 
@@ -2769,7 +2770,6 @@ impl Sim {
                     sim.back = sim.back.max(covers.min(sim.ops.len()));
                     Done::WrittenBack
                 }
-                // alloc: an error's message.
                 None => Done::Failed(IoError(format!("{file}: no such file"))),
             },
             // The directory's names made durable (`fsync` of the directory; `F_FULLFSYNC` on
@@ -2779,7 +2779,7 @@ impl Sim {
                 self.flushed();
                 Done::Synced
             }
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_sync".into())),
         }
     }
 
@@ -2870,7 +2870,9 @@ impl Sim {
             }
             Effect::MakeDir { dir, .. } => self.make_dir(dir),
             Effect::RemoveDir { dir, .. } => self.remove_dir(&dir),
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError(
+                "unexpected effect in Sim::complete_fs_rename_and_attrs".into(),
+            )),
         }
     }
 
@@ -2949,7 +2951,7 @@ impl Sim {
                 self.changed(&to);
                 Done::Linked
             }
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_copy_and_link".into())),
         }
     }
 
@@ -2973,21 +2975,21 @@ impl Sim {
             // A name under a file: `ENOTDIR` from `stat(2)` and `statx`, a failure on every
             // native driver, never "not there" (the suite's `a_name_under_a_file`; until
             // 2026-11-20 the simulated disk answered `Stat(None)`, more than the real disk).
-            Effect::Stat { file, .. } | Effect::Lstat { file, .. }
-                if self.file_above(&file).is_some() =>
-            {
-                let above = self.file_above(&file).expect("looked up in the guard");
-                // alloc: an error's message.
-                Done::Failed(IoError(format!("{file}: {above} {}", host::NOT_A_DIRECTORY)))
-            }
             // A link is a file of its own length to an lstat: it follows none.
-            Effect::Stat { file, .. } | Effect::Lstat { file, .. } => Done::Stat({
-                match self.files.contains_key(&file) {
+            Effect::Stat { file, .. } | Effect::Lstat { file, .. } => {
+                if let Some(above) = self.file_above(&file) {
+                    // alloc: an error's message.
+                    return Done::Failed(IoError(format!(
+                        "{file}: {above} {}",
+                        host::NOT_A_DIRECTORY
+                    )));
+                }
+                Done::Stat(match self.files.contains_key(&file) {
                     true => Some(self.meta(&file, false)),
                     false if self.is_dir(&file) => Some(self.meta(&file, true)),
                     false => None,
-                }
-            }),
+                })
+            }
             Effect::List { dir, .. } => self.list(&dir),
             Effect::Private { dir, .. } => self.private(&dir),
             Effect::Stamp { files, .. } if files.len() > crate::STAMP_MOST => {
@@ -3022,9 +3024,11 @@ impl Sim {
             Effect::Spawn { .. } => match spawn.and_then(|id| self.spawns.remove_id(id)) {
                 // alloc: the exit, which the completion carries.
                 Some((_, spawning)) => Done::Exited(Box::new(spawning.exit)),
-                None => unreachable!("a spawn in flight has its run"),
+                None => Done::Failed(IoError("a spawn in flight had no run".into())),
             },
-            _ => unreachable!("dispatched by Sim::complete"),
+            _ => Done::Failed(IoError(
+                "unexpected effect in Sim::complete_fs_meta_and_misc".into(),
+            )),
         }
     }
 
@@ -3158,12 +3162,10 @@ impl Sim {
                 let batches = self.disk.history(&dir, &since, parts);
                 let id = self.watch(tag, dir, true);
                 for batch in batches {
-                    // alloc: the batch's payload.
                     self.tell(tag, Done::Journaled(Box::new(batch)), Of::Change(id));
                 }
             }
             Effect::Pressure { tag } => match self.pressures.contains(&tag) {
-                // alloc: an error's message.
                 true => self.tell(
                     tag,
                     Done::Failed(IoError(format!(
@@ -3171,7 +3173,6 @@ impl Sim {
                     ))),
                     Of::Op,
                 ),
-                // alloc: none past the most watched at once.
                 false => self.pressures.push(tag),
             },
             // A watch of memory pressure ends after every pressure told it.
@@ -3192,7 +3193,6 @@ impl Sim {
                         self.ending += 1;
                         (Done::Unwatched, Of::End(id))
                     }
-                    // alloc: an error's message.
                     _ => (
                         Done::Failed(IoError(format!("nothing is watched as {tag:?}"))),
                         Of::Op,
@@ -3203,7 +3203,6 @@ impl Sim {
             }
             Effect::Flush { watch, tag } => {
                 let done = match self.watches.get(watch).is_some_and(|it| !it.ending) {
-                    // alloc: an error path.
                     false => Done::Failed(IoError(format!("nothing is watched as {watch:?}"))),
                     true if self.rng.one_in(u64::from(self.faults.fail_one_in)) => {
                         self.fail(tag).done
@@ -3217,7 +3216,6 @@ impl Sim {
             Effect::Unlock { lock, tag } => {
                 let done = match self.unlock(lock) {
                     true => Done::Unlocked,
-                    // alloc: an error's message.
                     false => Done::Failed(IoError(format!(
                         "unlock of lock {}: it holds no lock",
                         lock.0
@@ -3225,7 +3223,7 @@ impl Sim {
                 };
                 self.tell(tag, done, Of::Op);
             }
-            _ => unreachable!("dispatched by Sim::submit_one"),
+            _ => {}
         }
     }
 
@@ -3241,8 +3239,9 @@ impl Sim {
                     spawning.exit.code = None;
                     spawning.exit.signal = Some(KILLED);
                     let sooner = wheel::ticks(self.now).saturating_add(wheel::ticks(delay));
-                    if sooner < ready {
-                        let pending = self.pending.cancel(handle).expect("in the wheel");
+                    if sooner < ready
+                        && let Some(pending) = self.pending.cancel(handle)
+                    {
                         spawning.pending = Some(self.pending.insert(sooner, pending));
                     }
                 }
@@ -3264,7 +3263,7 @@ impl Sim {
                     self.tell(tag, Done::Failed(why), Of::Op);
                 }
             },
-            _ => unreachable!("dispatched by Sim::submit_one"),
+            _ => {}
         }
     }
 
@@ -3276,7 +3275,6 @@ impl Sim {
                 if let Err(refused) =
                     crate::sockopt::check_tcp(options.get(), side, crate::sockopt::Platform::Simulated)
                 {
-                    // alloc: an error's message.
                     self.tell(tag, Done::Failed(IoError(format!("listening at {at:?}: {refused}"))), Of::Op);
                     return;
                 }
@@ -3287,7 +3285,6 @@ impl Sim {
                 match self.listening_at(&at) {
                     Some(_) => self.tell(
                         tag,
-                        // alloc: an error's message.
                         Done::Failed(IoError(format!("{at:?}: another listen has it"))),
                         Of::Op,
                     ),
@@ -3301,7 +3298,6 @@ impl Sim {
             Effect::Unlisten { tag } => {
                 let done = match self.listens.remove(tag) {
                     Some(_) => Done::Unlistened,
-                    // alloc: an error's message.
                     None => Done::Failed(IoError(format!("nothing is listened on as {tag:?}"))),
                 };
                 self.tell(tag, done, Of::Op);
@@ -3311,7 +3307,6 @@ impl Sim {
                 if let Err(refused) =
                     crate::sockopt::check_tcp(options.get(), side, crate::sockopt::Platform::Simulated)
                 {
-                    // alloc: an error's message.
                     self.tell(tag, Done::Failed(IoError(format!("connecting to {at:?}: {refused}"))), Of::Op);
                     return;
                 }
@@ -3319,15 +3314,15 @@ impl Sim {
                     _ if self.rng.one_in(u64::from(self.faults.fail_one_in)) => {
                         self.fail(tag).done
                     }
-                    // alloc: an error's message.
                     None => Done::Failed(IoError(format!(
                         "{at:?}: nothing listens there: connection refused"
                     ))),
                     Some(listen) => {
                         let mine = self.new_end(None);
                         let theirs = self.new_end(Some(end_of(mine)));
-                        self.ends.get_mut(end_of(mine)).expect("just made").peer =
-                            Some(end_of(theirs));
+                        if let Some(end) = self.ends.get_mut(end_of(mine)) {
+                            end.peer = Some(end_of(theirs));
+                        }
                         self.tell(listen, Done::Accepted { conn: theirs }, Of::Op);
                         Done::Connected { conn: mine }
                     }
@@ -3368,8 +3363,9 @@ impl Sim {
                             format_args!("{conn:?}: the connection is hung up: broken pipe"),
                         ),
                         Some((_, _, None)) => {
-                            let it = self.ends.get_mut(end).expect("looked up");
-                            it.outbox.extend_from_slice(&bytes);
+                            if let Some(it) = self.ends.get_mut(end) {
+                                it.outbox.extend_from_slice(&bytes);
+                            }
                             bytes.clear();
                             Done::Sent(bytes)
                         }
@@ -3407,13 +3403,12 @@ impl Sim {
                         }
                         Done::HungUp
                     }
-                    // alloc: an error's message.
                     None => Done::Failed(IoError(format!("no connection {conn:?}"))),
                 };
                 self.wake();
                 self.tell(tag, done, Of::Op);
             }
-            _ => unreachable!("dispatched by Sim::submit_one"),
+            _ => {}
         }
     }
 
@@ -3474,7 +3469,6 @@ impl Sim {
             && *left > 0
         {
             *left -= 1;
-            // alloc: an error's message.
             let done = Done::Failed(IoError(format!("{dir}: Permission denied (os error 13)")));
             let tag = *tag;
             self.tell(tag, done, Of::Op);
@@ -3488,7 +3482,6 @@ impl Sim {
         ) = (&effect, &self.fail_syncs)
             && file.is_under(dir)
         {
-            // alloc: an error's message.
             let done =
                 Done::Failed(IoError(format!("{file}: Input/output error (os error 5)")));
             let tag = *tag;
@@ -3517,14 +3510,20 @@ impl Sim {
     ) -> Result<(), crate::request::FsError> {
         if self.is_dir(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path} {}", host::IS_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path} {}",
+                    host::IS_A_DIRECTORY
+                )),
             });
         }
         if let Some(above) = self.file_above(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {above} {}", host::NOT_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: {above} {}",
+                    host::NOT_A_DIRECTORY
+                )),
             });
         }
         if !self.files.contains_key(path)
@@ -3532,8 +3531,11 @@ impl Sim {
             && rename_from != Some(other)
         {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {other} {}", host::ONE_NAME_FOLDED),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: {other} {}",
+                    host::ONE_NAME_FOLDED
+                )),
             });
         }
         Ok(())
@@ -3545,8 +3547,8 @@ impl Sim {
             && sim.mode & OWNER_WRITES == 0
         {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {PERMISSION_DENIED}"),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!("{path}: {PERMISSION_DENIED}")),
             });
         }
         Ok(())
@@ -3559,7 +3561,7 @@ impl Sim {
         if self.rng.one_in(u64::from(self.faults.fail_one_in)) {
             seeds::injected(self);
             return Err(crate::request::FsError::Io {
-                path: path.cloned(),
+                path: path.map(Share::share),
                 message: FAULT.into(),
             });
         }
@@ -3577,32 +3579,43 @@ impl Sim {
         self.direct_check_writable(path)?;
         if self.is_dir(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path} {}", host::IS_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path} {}",
+                    host::IS_A_DIRECTORY
+                )),
             });
         }
         if let Some(above) = self.file_above(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {above} {}", host::NOT_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: {above} {}",
+                    host::NOT_A_DIRECTORY
+                )),
             });
         }
         let exists = self.files.contains_key(path);
         if !exists {
             if !create {
-                return Err(crate::request::FsError::NotFound { path: path.clone() });
+                return Err(crate::request::FsError::NotFound { path: path.share() });
             }
             if let Some(other) = self.folds_onto(path) {
                 return Err(crate::request::FsError::Io {
-                    path: Some(path.clone()),
-                    message: format!("{path}: {other} {}", host::ONE_NAME_FOLDED),
+                    path: Some(path.share()),
+                    message: crate::request::fmt_into(format_args!(
+                        "{path}: {other} {}",
+                        host::ONE_NAME_FOLDED
+                    )),
                 });
             }
         }
         self.direct_check_fault(Some(path))?;
         if exists {
             if truncate {
-                self.files.get_mut(path).expect("checked above").push_op(Op::Cut(0));
+                if let Some(sim) = self.files.get_mut(path) {
+                    sim.push_op(Op::Cut(0));
+                }
                 self.changed(path);
                 self.descriptors.forget(path);
             }
@@ -3623,24 +3636,30 @@ impl Sim {
         self.fold_drawn();
         if let Some(above) = self.file_above(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {above} {}", host::NOT_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: {above} {}",
+                    host::NOT_A_DIRECTORY
+                )),
             });
         }
         let followed = self
             .followed(path)
-            .map_err(|e| crate::request::FsError::Io { path: Some(path.clone()), message: e.0 })?;
+            .map_err(|e| crate::request::FsError::Io { path: Some(path.share()), message: e.0 })?;
         self.direct_check_fault(Some(path))?;
         let target = followed.as_ref().unwrap_or(path);
         if self.files.contains_key(target) {
             Ok(())
         } else if self.is_dir(target) {
             Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path} {}", host::IS_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path} {}",
+                    host::IS_A_DIRECTORY
+                )),
             })
         } else {
-            Err(crate::request::FsError::NotFound { path: path.clone() })
+            Err(crate::request::FsError::NotFound { path: path.share() })
         }
     }
 
@@ -3654,19 +3673,23 @@ impl Sim {
         self.fold_drawn();
         let followed = self
             .followed(path)
-            .map_err(|e| crate::request::FsError::Io { path: Some(path.clone()), message: e.0 })?;
+            .map_err(|e| crate::request::FsError::Io { path: Some(path.share()), message: e.0 })?;
         self.direct_check_fault(Some(path))?;
         let target = followed.as_ref().unwrap_or(path);
         if !self.files.contains_key(target) {
-            return Err(crate::request::FsError::NotFound { path: path.clone() });
+            return Err(crate::request::FsError::NotFound { path: path.share() });
         }
         if Sim::drawn(&mut self.rng, &self.fail_reads, target) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{target}: Input/output error (os error 5)"),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{target}: Input/output error (os error 5)"
+                )),
             });
         }
-        let sim = self.files.get(target).expect("checked above");
+        let Some(sim) = self.files.get(target) else {
+            return Err(crate::request::FsError::NotFound { path: path.share() });
+        };
         let bytes: &[u8] = match sim.ops.is_empty() {
             true => &sim.durable,
             false => {
@@ -3685,8 +3708,10 @@ impl Sim {
             let span = u64::try_from(n - 1).unwrap_or(1);
             n = usize::try_from(self.rng.below(span)).unwrap_or(0) + 1;
         }
-        dst[..n].copy_from_slice(&bytes[start..start + n]);
-        self.bytes_read += n as u64;
+        if let (Some(dst_slice), Some(src_slice)) = (dst.get_mut(..n), bytes.get(start..start + n)) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+        self.bytes_read += u64::try_from(n).unwrap_or(u64::MAX);
         Ok(n)
     }
 
@@ -3700,25 +3725,26 @@ impl Sim {
         self.fold_drawn();
         self.direct_check_writable(path)?;
         if !self.files.contains_key(path) {
-            return Err(crate::request::FsError::NotFound { path: path.clone() });
+            return Err(crate::request::FsError::NotFound { path: path.share() });
         }
         if self.rng.one_in(u64::from(self.faults.fail_one_in)) {
             let landed = some_sectors(at, src, &mut self.rng);
             if !landed.is_empty() {
-                let sim = self.files.get_mut(path).expect("checked above");
-                for op in landed {
-                    let op = match op {
-                        Op::At(off, sector) => Op::Sectors(off, sector),
-                        op => op,
-                    };
-                    sim.push_op(op);
+                if let Some(sim) = self.files.get_mut(path) {
+                    for op in landed {
+                        let op = match op {
+                            Op::At(off, sector) => Op::Sectors(off, sector),
+                            op => op,
+                        };
+                        sim.push_op(op);
+                    }
                 }
                 self.changed(path);
                 self.descriptors.forget(path);
             }
             seeds::injected(self);
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
+                path: Some(path.share()),
                 message: FAULT.into(),
             });
         }
@@ -3726,27 +3752,32 @@ impl Sim {
         if let Some((dir, room)) = &mut self.room
             && path.is_under(dir)
         {
-            let len = src.len() as u64;
+            let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
             if len <= *room {
                 *room -= len;
             } else {
-                out_of_space_fits = Some(*room as usize);
+                out_of_space_fits = Some(usize::try_from(*room).unwrap_or(usize::MAX));
                 *room = 0;
             }
         }
         if let Some(fits) = out_of_space_fits {
             if fits >= SECTOR {
                 let landed_len = (fits / SECTOR) * SECTOR;
-                let sim = self.files.get_mut(path).expect("checked above");
-                sim.push_op(Op::Sectors(at, src[..landed_len].to_vec()));
+                if let (Some(sim), Some(prefix)) =
+                    (self.files.get_mut(path), src.get(..landed_len))
+                {
+                    sim.push_op(Op::Sectors(at, prefix.iter().copied().collect()));
+                }
                 self.changed(path);
                 self.descriptors.forget(path);
             }
-            return Err(crate::request::FsError::NoSpace { path: path.clone() });
+            return Err(crate::request::FsError::NoSpace { path: path.share() });
         }
-        let sim = self.files.get_mut(path).expect("checked above");
-        self.bytes_written += src.len() as u64;
-        sim.push_op(Op::Sectors(at, src.to_vec()));
+        let Some(sim) = self.files.get_mut(path) else {
+            return Err(crate::request::FsError::NotFound { path: path.share() });
+        };
+        self.bytes_written += u64::try_from(src.len()).unwrap_or(u64::MAX);
+        sim.push_op(Op::Sectors(at, src.iter().copied().collect()));
         self.changed(path);
         self.descriptors.forget(path);
         Ok(())
@@ -3761,8 +3792,10 @@ impl Sim {
         self.direct_cannot_make(path, None)?;
         if self.fail_syncs.as_ref().is_some_and(|dir| path.is_under(dir)) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: Input/output error (os error 5)"),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: Input/output error (os error 5)"
+                )),
             });
         }
         self.direct_check_fault(Some(path))?;
@@ -3771,7 +3804,7 @@ impl Sim {
             self.names.retain(|change| !change.named.touches(path));
         }
         let Some(sim) = self.files.get_mut(path) else {
-            return Err(crate::request::FsError::NotFound { path: path.clone() });
+            return Err(crate::request::FsError::NotFound { path: path.share() });
         };
         let all = sim.ops.len();
         let covers = match less && all > 0 {
@@ -3794,14 +3827,14 @@ impl Sim {
         self.direct_check_fault(Some(to))?;
         if from == to {
             if !self.files.contains_key(from) {
-                return Err(crate::request::FsError::NotFound { path: from.clone() });
+                return Err(crate::request::FsError::NotFound { path: from.share() });
             }
             self.changed(from);
             self.descriptors.forget(from);
             return Ok(());
         }
         let Some(sim) = self.files.remove(from) else {
-            return Err(crate::request::FsError::NotFound { path: from.clone() });
+            return Err(crate::request::FsError::NotFound { path: from.share() });
         };
         self.make_parents(to, host::Maker::Effect);
         let was = self.files.remove(to);
@@ -3841,15 +3874,18 @@ impl Sim {
                 Ok(Some(at)) if self.is_dir(&at) => Ok(Some(self.meta(&at, true))),
                 Ok(_) => Ok(None),
                 Err(error) => Err(crate::request::FsError::Io {
-                    path: Some(path.clone()),
+                    path: Some(path.share()),
                     message: error.0,
                 }),
             };
         }
         if let Some(above) = self.file_above(path) {
             return Err(crate::request::FsError::Io {
-                path: Some(path.clone()),
-                message: format!("{path}: {above} {}", host::NOT_A_DIRECTORY),
+                path: Some(path.share()),
+                message: crate::request::fmt_into(format_args!(
+                    "{path}: {above} {}",
+                    host::NOT_A_DIRECTORY
+                )),
             });
         }
         Ok(match self.files.contains_key(path) {

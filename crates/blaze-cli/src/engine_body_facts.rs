@@ -18,18 +18,22 @@
 //! (engine_body_record.rs, THE KEY); this record, keyed by its own bytes too (engine_check.rs,
 //! the Bodies put), moves with it.
 //!
+//! Form 4 adds THE UNIFIED `BZIR01` BODY IR KEY (`body_ir: Option<blaze_cas::Key>`), persisted
+//! beside the body's run facts (Pillar #1).
+//!
 //! ```text
-//! payload  "BRF2" | form u16 = 3 | tag u8 | 0 u8 | errors u32 | rule u16 | 0 u16 | count u32 | count * key [16] | typed
+//! payload  "BRF2" | form u16 = 4 | tag u8 | 0 u8 | errors u32 | rule u16 | 0 u16 | count u32 | count * key [16] | typed | body_ir
 //! tag      0 clean (errors 0, rule 0) | 1 errors (errors >= 1, rule: the first error's rule)
 //!          | 2 untyped (errors 0, rule: the not-typed rule) | 3 typed (errors 0, rule: the
 //!          borrow-not-checked rule)
 //! key      a covered item's checker key, `blaze_typeck::ItemKey` as 16 big-endian bytes, as
 //!          `work::body_payload` holds them; sorted, strictly ascending (one each)
 //! typed    0 u8 (no typed record) | 1 u8, then the typed record's store key [32]
+//! body_ir  0 u8 (no BZIR01 record) | 1 u8, then the BZIR01 record's CAS key [32]
 //! ```
 //!
 //! Little-endian numbers, every unused byte zero: the bytes are a function of (class, covered
-//! set, typed key) alone (rule 25), so two builders of one answer write equal bytes.
+//! set, typed key, body_ir key) alone (rule 25), so two builders of one answer write equal bytes.
 
 use core::alloc::Allocator;
 
@@ -38,12 +42,18 @@ use blaze_own::Vec;
 /// The payload's first four bytes: another form's are refused.
 const MAGIC: [u8; 4] = *b"BRF2";
 
-/// The form number after the magic. Form 3: the typed record's key after the covered keys.
-const FORM: u16 = 3;
+/// The form number after the magic.
+/// Form 3: the typed record's key after the covered keys.
+/// Form 4: the unified `BZIR01` body IR CAS key after the typed record key.
+const FORM: u16 = 4;
 
 /// The mark after the covered keys: no typed record, or its 32-byte store key after it.
 const NO_TYPED: u8 = 0;
 const TYPED_AT: u8 = 1;
+
+/// The mark after the typed slot: no `BZIR01` record, or its 32-byte CAS key after it.
+const NO_BODY_IR: u8 = 0;
+const BODY_IR_AT: u8 = 1;
 
 /// A store key's bytes.
 const STORE_KEY: usize = 32;
@@ -76,7 +86,8 @@ pub(crate) enum Class {
     Untyped { rule: u16 },
 }
 
-/// A body's run facts as [`read`] gives them: the class and the covered items' keys in place.
+/// A body's run facts as [`read`] gives them: the class, covered items' keys, typed record key,
+/// and unified `BZIR01` body IR CAS key in place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct BodyFacts<'a> {
     pub(crate) class: Class,
@@ -86,9 +97,33 @@ pub(crate) struct BodyFacts<'a> {
     /// The store key of the body's typed record (engine_body_record.rs `typed_key`): `None`
     /// when its check kept none (findings, stalled goals, not checked whole).
     pub(crate) typed: Option<blaze_drive::Key>,
+    /// The CAS key of the body's unified `BZIR01` record (Form 4, Pillar #1): `None` when no
+    /// unified IR record was persisted for this body.
+    pub(crate) body_ir: Option<blaze_cas::Key>,
 }
 
-impl BodyFacts<'_> {
+impl<'a> BodyFacts<'a> {
+    /// Constructs a [`BodyFacts`] value explicitly naming all four fields.
+    #[allow(dead_code, reason = "constructor helper for Form 4 BodyFacts callers")]
+    pub(crate) const fn new(
+        class: Class,
+        covers: &'a [[u8; KEY]],
+        typed: Option<blaze_drive::Key>,
+        body_ir: Option<blaze_cas::Key>,
+    ) -> BodyFacts<'a> {
+        BodyFacts { class, covers, typed, body_ir }
+    }
+
+    /// Constructs a [`BodyFacts`] with `body_ir: None`.
+    #[allow(dead_code, reason = "constructor helper for callers without a BZIR01 key")]
+    pub(crate) const fn without_body_ir(
+        class: Class,
+        covers: &'a [[u8; KEY]],
+        typed: Option<blaze_drive::Key>,
+    ) -> BodyFacts<'a> {
+        BodyFacts { class, covers, typed, body_ir: None }
+    }
+
     /// The covered checker keys as the old request's payload gives them (`BodyPayload::covered`).
     pub(crate) fn covered(&self) -> impl ExactSizeIterator<Item = blaze_typeck::ItemKey> + '_ {
         self.covers.iter().map(|key| blaze_typeck::ItemKey(u128::from_be_bytes(*key)))
@@ -120,6 +155,8 @@ pub(crate) enum BodyFactsError {
     TooMany { count: usize },
     /// The mark after the covered keys is neither "no typed record" nor "its key follows".
     TypedMark { mark: u8 },
+    /// The mark after the typed slot is neither "no BZIR01 record" nor "its key follows".
+    BodyIrMark { mark: u8 },
 }
 
 impl core::fmt::Display for BodyFactsError {
@@ -136,6 +173,7 @@ impl core::fmt::Display for BodyFactsError {
             BodyFactsError::Unsorted { at } => write!(f, "a body's run facts whose covered keys are not sorted one each at key {at} (engine_body_facts.rs)"),
             BodyFactsError::TooMany { count } => write!(f, "a body covering {count} items, more than a record's 32-bit count holds (engine_body_facts.rs `write`)"),
             BodyFactsError::TypedMark { mark } => write!(f, "a body's run facts whose typed-record mark is {mark}, neither {NO_TYPED} (none) nor {TYPED_AT} (its key follows) (engine_body_facts.rs `read`)"),
+            BodyFactsError::BodyIrMark { mark } => write!(f, "a body's run facts whose BZIR01 body-ir mark is {mark}, neither {NO_BODY_IR} (none) nor {BODY_IR_AT} (its key follows) (engine_body_facts.rs `read`)"),
         }
     }
 }
@@ -199,9 +237,22 @@ pub(crate) fn class_of(rules: impl IntoIterator<Item = u16>) -> Class {
     }
 }
 
-/// The facts record's payload for (`class`, `covers`, `typed`) onto `into`: `covers` sorted, one
-/// each (checked here: a refusal writes nothing). The bytes are a function of the three (rule 25).
+/// The facts record's payload for (`class`, `covers`, `typed`) onto `into` with `body_ir: None`:
+/// `covers` sorted, one each (checked here: a refusal writes nothing). Preserves existing callers.
 pub(crate) fn write<A: Allocator>(class: Class, covers: &[[u8; KEY]], typed: Option<blaze_drive::Key>, into: &mut Vec<u8, A>) -> Result<(), BodyFactsError> {
+    write_with_body_ir(class, covers, typed, None, into)
+}
+
+/// The Form 4 facts record's payload for (`class`, `covers`, `typed`, `body_ir`) onto `into`:
+/// `covers` sorted, one each (checked here: a refusal writes nothing). The bytes are a function
+/// of the four inputs alone (rule 25).
+pub(crate) fn write_with_body_ir<A: Allocator>(
+    class: Class,
+    covers: &[[u8; KEY]],
+    typed: Option<blaze_drive::Key>,
+    body_ir: Option<blaze_cas::Key>,
+    into: &mut Vec<u8, A>,
+) -> Result<(), BodyFactsError> {
     let count = u32::try_from(covers.len()).map_err(|_| BodyFactsError::TooMany { count: covers.len() })?;
     if let Some(at) = (1..covers.len()).find(|&at| covers[at - 1] >= covers[at]) {
         return Err(BodyFactsError::Unsorted { at });
@@ -212,7 +263,7 @@ pub(crate) fn write<A: Allocator>(class: Class, covers: &[[u8; KEY]], typed: Opt
         Class::Untyped { rule } => (UNTYPED, 0, rule),
         Class::Typed { rule } => (TYPED, 0, rule),
     };
-    into.reserve(HEAD + covers.len() * KEY + 1 + STORE_KEY);
+    into.reserve(HEAD + covers.len() * KEY + 1 + STORE_KEY + 1 + STORE_KEY);
     into.extend_from_slice(&MAGIC);
     into.extend_from_slice(&FORM.to_le_bytes());
     into.push(tag);
@@ -230,6 +281,13 @@ pub(crate) fn write<A: Allocator>(class: Class, covers: &[[u8; KEY]], typed: Opt
             into.extend_from_slice(&key.0.0);
         }
         None => into.push(NO_TYPED),
+    }
+    match body_ir {
+        Some(key) => {
+            into.push(BODY_IR_AT);
+            into.extend_from_slice(&key.0.0);
+        }
+        None => into.push(NO_BODY_IR),
     }
     Ok(())
 }
@@ -264,20 +322,70 @@ pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
         _ => return Err(BodyFactsError::Tag { tag }),
     };
     let size = BodyFactsError::Size { count, len: bytes.len() };
-    let Some((keys, after)) = (count as usize).checked_mul(KEY).and_then(|keys| tail.split_at_checked(keys)) else { return Err(size) };
-    let typed = match after {
-        [NO_TYPED] => None,
-        [TYPED_AT, key @ ..] if key.len() == STORE_KEY => {
+    let Some((keys, after_keys)) = (count as usize).checked_mul(KEY).and_then(|keys| tail.split_at_checked(keys)) else { return Err(size) };
+    let (typed, after_typed) = match after_keys.split_first() {
+        Some((&NO_TYPED, rest)) => (None, rest),
+        Some((&TYPED_AT, rest)) => {
+            let Some((key, tail)) = rest.split_at_checked(STORE_KEY) else { return Err(size) };
             let mut id = [0u8; STORE_KEY];
             id.copy_from_slice(key);
-            Some(blaze_drive::Key(blaze_ids::ContentId(id)))
+            (Some(blaze_drive::Key(blaze_ids::ContentId(id))), tail)
         }
-        [] | [NO_TYPED | TYPED_AT, ..] => return Err(size),
-        [mark, ..] => return Err(BodyFactsError::TypedMark { mark: *mark }),
+        None => return Err(size),
+        Some((&mark, _)) => return Err(BodyFactsError::TypedMark { mark }),
+    };
+    let body_ir = match after_typed {
+        [NO_BODY_IR] => None,
+        [BODY_IR_AT, key @ ..] if key.len() == STORE_KEY => {
+            let mut id = [0u8; STORE_KEY];
+            id.copy_from_slice(key);
+            Some(blaze_cas::Key(blaze_ids::ContentId(id)))
+        }
+        [] | [NO_BODY_IR | BODY_IR_AT, ..] => return Err(size),
+        [mark, ..] => return Err(BodyFactsError::BodyIrMark { mark: *mark }),
     };
     let (covers, _) = keys.as_chunks::<KEY>();
     if let Some(at) = (1..covers.len()).find(|&at| covers[at - 1] >= covers[at]) {
         return Err(BodyFactsError::Unsorted { at });
     }
-    Ok(BodyFacts { class, covers, typed })
+    Ok(BodyFacts { class, covers, typed, body_ir })
+}
+
+#[cfg(test)]
+mod form4_tests {
+    use super::{BodyFacts, BodyFactsError, Class, read, write, write_with_body_ir};
+
+    #[test]
+    fn form4_body_ir_round_trip_and_corruption_checks() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let covers = [[1u8; 16], [2u8; 16]];
+        let typed = blaze_drive::Key(blaze_ids::ContentId([7u8; 32]));
+        let body_ir = blaze_cas::Key(blaze_ids::ContentId([9u8; 32]));
+
+        let mut raw_none = blaze_own::Vec::new_in(alloc);
+        assert_eq!(write(Class::Clean, &covers, Some(typed), &mut raw_none), Ok(()));
+        assert_eq!(
+            read(raw_none.as_slice()),
+            Ok(BodyFacts::new(Class::Clean, &covers, Some(typed), None))
+        );
+
+        let mut raw_some = blaze_own::Vec::new_in(alloc);
+        assert_eq!(write_with_body_ir(Class::Clean, &covers, Some(typed), Some(body_ir), &mut raw_some), Ok(()));
+        assert_eq!(
+            read(raw_some.as_slice()),
+            Ok(BodyFacts::new(Class::Clean, &covers, Some(typed), Some(body_ir)))
+        );
+        assert_ne!(raw_none.as_slice(), raw_some.as_slice());
+
+        // Planted bug: bad body_ir mark byte.
+        let mut bad_mark = raw_none.to_vec();
+        let last = bad_mark.len() - 1;
+        bad_mark[last] = 2;
+        assert_eq!(read(bad_mark.as_slice()), Err(BodyFactsError::BodyIrMark { mark: 2 }));
+
+        // Planted bug: old Form 3 rejected.
+        let mut old_form = raw_none.to_vec();
+        old_form[4..6].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(read(old_form.as_slice()), Err(BodyFactsError::Form { found: 3 }));
+    }
 }

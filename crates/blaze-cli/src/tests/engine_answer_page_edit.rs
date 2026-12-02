@@ -209,10 +209,10 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         (other, old_payload, old_source, first, Cause::New),
     ] {
         let page = answer.page(name).expect("valid backing page").expect("stored page");
-        let row = page.row(name).expect("stored task").facts;
+        let row = answer.row_on(page, name).expect("row read").expect("stored task").facts;
         assert_eq!((row.key, row.source, row.out, row.serial), (tools.key(name, &source), source, payload.0, entered));
-        assert_eq!(page.cause(name), Ok(Some((entered, cause))));
-        assert_eq!(page.record(name), Some(payload));
+        assert_eq!(answer.cause_on(page, name).expect("cause read"), Some((entered, cause)));
+        assert_eq!(answer.record_on(page, name).expect("record read"), Some(payload));
         let key = next_pages[page_of(name, next.bits) as usize];
         let beside = blaze_cas::plain::beside_key(blaze_cas::Key(key.0));
         assert!(carried.iter().any(|bytes| bytes == &beside.0.0), "the new root keeps this page's reach index");
@@ -232,8 +232,10 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     assert_eq!((line.task, line.header, line.hashed), (2, 1, 0), "on the store's proof no page byte is hashed: {line}");
     assert!(line.bytes > 0, "the pages read are counted in bytes: {line}");
     for name in [plan.name, task(1), other] {
-        let proved = answer.page(name).expect("store proof").expect("page").row(name).expect("row").facts;
-        let hashed = verified.page(name).expect("hashed and walked").expect("page").row(name).expect("row").facts;
+        let proved_page = answer.page(name).expect("store proof").expect("page");
+        let proved = answer.row_on(proved_page, name).expect("store row").expect("row").facts;
+        let hashed_page = verified.page(name).expect("hashed and walked").expect("page");
+        let hashed = verified.row_on(hashed_page, name).expect("hashed row").expect("row").facts;
         assert_eq!((proved.key, proved.source, proved.out, proved.serial), (hashed.key, hashed.source, hashed.out, hashed.serial));
     }
     let checked = verified.pages_read_line();

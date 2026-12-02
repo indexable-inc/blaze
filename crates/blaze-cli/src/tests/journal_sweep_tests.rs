@@ -56,7 +56,7 @@ const FILES: [&str; 12] = [
     "c/Cargo.toml",
     "c/build.rs",
     "top.rs",
-    ".blaze/v2/store",
+    blaze_paths::home::STORE,
     "target/debug/o",
     "d/e/deep.rs",
 ];
@@ -345,8 +345,8 @@ fn a_quiet_journal_of_the_root_looks_at_no_row_of_the_checkout() {
     let rows = [
         (LeafKind::ScriptFile, 0, "/blaze/facts/pins"),
         (LeafKind::ScriptFile, 0, "/blaze/facts/reply/a"),
-        (LeafKind::Manifest, 0, ".blaze/v2/m"),
-        (LeafKind::HomeListing, 0, "v2/sources"),
+        (LeafKind::Manifest, 0, ".blaze/m"),
+        (LeafKind::HomeListing, 0, blaze_paths::home::names::SOURCES),
         (LeafKind::Slot, 0, "crates/a/src/lib.rs"),
         (LeafKind::Slot, 0, "crates/b/src/lib.rs"),
         (LeafKind::Manifest, 0, "crates/a/Cargo.toml"),

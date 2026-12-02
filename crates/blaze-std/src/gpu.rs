@@ -912,7 +912,7 @@ impl Grid {
                 threads: [threads_x, 1, 1],
             });
         }
-        let groups_x = count.div_ceil(threads_x);
+        let groups_x = count.saturating_sub(1).checked_div(threads_x).unwrap_or(0).saturating_add(1);
         Grid::new([groups_x, 1, 1], [threads_x, 1, 1])
     }
 
@@ -934,8 +934,8 @@ impl Grid {
                 threads: [threads_x, threads_y, 1],
             });
         }
-        let groups_x = width.div_ceil(threads_x);
-        let groups_y = height.div_ceil(threads_y);
+        let groups_x = width.saturating_sub(1).checked_div(threads_x).unwrap_or(0).saturating_add(1);
+        let groups_y = height.saturating_sub(1).checked_div(threads_y).unwrap_or(0).saturating_add(1);
         Grid::new([groups_x, groups_y, 1], [threads_x, threads_y, 1])
     }
 
@@ -950,11 +950,10 @@ impl Grid {
             groups: self.groups,
             threads: self.threads,
         };
+        let [gx, gy, gz] = self.groups;
+        let [tx, ty, tz] = self.threads;
         let mut total: u64 = 1;
-        let mut axis = 0;
-        while axis < 3 {
-            let g = self.groups[axis];
-            let t = self.threads[axis];
+        for (g, t) in [(gx, tx), (gy, ty), (gz, tz)] {
             if g == 0 || t == 0 {
                 return Err(err());
             }
@@ -965,7 +964,6 @@ impl Grid {
                 return Err(err());
             };
             total = next;
-            axis += 1;
         }
         Ok(())
     }
@@ -976,9 +974,8 @@ impl Grid {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn total_groups(&self) -> u64 {
-        u64::from(self.groups[0])
-            .saturating_mul(u64::from(self.groups[1]))
-            .saturating_mul(u64::from(self.groups[2]))
+        let [gx, gy, gz] = self.groups;
+        u64::from(gx).saturating_mul(u64::from(gy)).saturating_mul(u64::from(gz))
     }
 
     /// Number of local threads per workgroup.
@@ -987,9 +984,8 @@ impl Grid {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn threads_per_group(&self) -> u64 {
-        u64::from(self.threads[0])
-            .saturating_mul(u64::from(self.threads[1]))
-            .saturating_mul(u64::from(self.threads[2]))
+        let [tx, ty, tz] = self.threads;
+        u64::from(tx).saturating_mul(u64::from(ty)).saturating_mul(u64::from(tz))
     }
 
     /// Total number of thread invocations across all workgroups.
@@ -1203,8 +1199,15 @@ impl<A: Allocator> RenderTarget<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn clear(&mut self, rgba: [u8; 4]) {
-        for px in self.pixels.as_mut_slice().chunks_exact_mut(4) {
-            px.copy_from_slice(&rgba);
+        let [r, g, b, a] = rgba;
+        let pixels = self.pixels.as_mut_slice();
+        let mut i = 0usize;
+        while let Some([pr, pg, pb, pa]) = pixels.get_mut(i..i.wrapping_add(4)) {
+            *pr = r;
+            *pg = g;
+            *pb = b;
+            *pa = a;
+            i = i.wrapping_add(4);
         }
     }
 
@@ -1216,9 +1219,25 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return false;
         }
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        self.pixels.as_mut_slice()[idx..idx + 4].copy_from_slice(&rgba);
-        true
+        let Some(idx) = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        let Some(end) = idx.checked_add(4) else {
+            return false;
+        };
+        let Some(dst) = self.pixels.as_mut_slice().get_mut(idx..end) else {
+            return false;
+        };
+        let [r, g, b, a] = rgba;
+        if let Some(chunk) = dst.first_chunk_mut::<4>() {
+            *chunk = [r, g, b, a];
+            return true;
+        }
+        false
     }
 
     /// Reads the RGBA8 pixel at `(x, y)`, or `None` if out of bounds.
@@ -1229,9 +1248,12 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        let slice = self.pixels.as_slice();
-        Some([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]])
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let end = idx.checked_add(4)?;
+        self.pixels.as_slice().get(idx..end)?.first_chunk::<4>().copied()
     }
 
     /// Evaluates `shader(x, y)` deterministically over every pixel in row-major order, checking

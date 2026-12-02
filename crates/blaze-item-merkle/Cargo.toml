@@ -1,0 +1,26 @@
+[package]
+name = "blaze-item-merkle"
+description = "Unified `#![no_std]`, zero-unsafe, sans-IO item-keyed mmap Merkle store (`BZMN01` item nodes, `BZMT01` module trees, O(N)/O(1) diff engine, and iterative transitive invalidation) with zero stored allocators (`BrandedAlloc` / `UnmanagedVec` / `DropWith`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-id.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

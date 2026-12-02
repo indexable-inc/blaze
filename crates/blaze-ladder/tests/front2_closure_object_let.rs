@@ -47,7 +47,7 @@
 //!   `shared`, `boxed`, `for_bound`, `output` get a false E0521 (the bug before), or, with
 //!   `object_sig_unread` noting it, a refusal; either fails.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. NOT RUN by the writer (a
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. NOT RUN by the writer (a
 //! write-only lane).
 
 #![feature(allocator_api)]
@@ -167,7 +167,7 @@ struct Row {
 fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/olet/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

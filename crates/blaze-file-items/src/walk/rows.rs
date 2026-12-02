@@ -131,6 +131,26 @@ impl core::error::Error for TokensRefused {}
 /// trivia there (whitespace, a comment that is no doc comment) and the bytes of each token what
 /// it takes for that one token: `outline_tokens(text, tokens)` is then `outline(text)` in every
 /// row, attribute, flag and digest (examples/oracle.rs `--tokens`, over both corpora).
+/// A delimiter token kind for [`TokenColumns::push_delim`], without exposing `parser::SyntaxKind`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DelimToken {
+    Paren,
+    Brace,
+    Bracket,
+}
+
+/// A literal token kind for [`TokenColumns::push_lit`], without exposing `parser::SyntaxKind`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LitToken {
+    Byte,
+    Char,
+    Integer,
+    Float,
+    Str,
+    ByteStr,
+    CStr,
+}
+
 pub struct TokenColumns<'a> {
     words: AVec<'a, u32>,
     starts: AVec<'a, u32>,
@@ -141,6 +161,15 @@ impl<'a> TokenColumns<'a> {
     /// No token: nothing is allocated until the first.
     pub fn new_in(alloc: Alloc<'a>) -> TokenColumns<'a> {
         TokenColumns { words: Vec::new_in(alloc), starts: Vec::new_in(alloc), ends: Vec::new_in(alloc) }
+    }
+
+    /// No token yet, with room reserved for `cap` tokens in `alloc`.
+    pub fn with_capacity_in(cap: usize, alloc: Alloc<'a>) -> TokenColumns<'a> {
+        TokenColumns {
+            words: AVec::with_capacity_in(cap, alloc),
+            starts: AVec::with_capacity_in(cap, alloc),
+            ends: AVec::with_capacity_in(cap, alloc),
+        }
     }
 
     /// No token again, for the next text: what was allocated is kept.
@@ -190,6 +219,132 @@ impl<'a> TokenColumns<'a> {
         self.starts.push(start);
         self.ends.push(end);
         Ok(())
+    }
+
+    /// Pushes an identifier, keyword, or `_` token at `start..end` in `edition`, matching
+    /// `LexedStr::each_input_token`'s exact word encoding without exposing `parser` types.
+    /// For `raw == true` (`r#name`), the word is always `(IDENT, IDENT)` because raw identifiers
+    /// are never strict or contextual keywords.
+    #[inline]
+    pub fn push_ident(
+        &mut self,
+        text: &str,
+        raw: bool,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<(), TokensRefused> {
+        let ed = crate::parser_edition(edition);
+        let word = if raw {
+            parser::word(IDENT, IDENT, ed)
+        } else if text == "_" {
+            parser::word(UNDERSCORE, EOF, ed)
+        } else if let Some(kw) = SyntaxKind::from_keyword(text, ed) {
+            parser::word(kw, EOF, ed)
+        } else {
+            let contextual = SyntaxKind::from_contextual_keyword(text, ed).unwrap_or(IDENT);
+            parser::word(IDENT, contextual, ed)
+        };
+        self.push(word, start, end)
+    }
+
+    /// Pushes a lifetime token (`'a`, `'static`, `'_`, `'r#async`) at `start..end` in `edition`.
+    #[inline]
+    pub fn push_lifetime(
+        &mut self,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<(), TokensRefused> {
+        let ed = crate::parser_edition(edition);
+        self.push(parser::word(LIFETIME_IDENT, EOF, ed), start, end)
+    }
+
+    /// Pushes a single-character punctuation token at `start..end` in `edition`.
+    /// Returns `Ok(false)` (pushing nothing) if `ch` is not a single-char Rust punctuation token.
+    #[inline]
+    pub fn push_punct(
+        &mut self,
+        ch: char,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<bool, TokensRefused> {
+        let Some(kind) = SyntaxKind::from_char(ch) else {
+            return Ok(false);
+        };
+        let ed = crate::parser_edition(edition);
+        self.push(parser::word(kind, EOF, ed), start, end)?;
+        Ok(true)
+    }
+
+    /// Pushes a delimiter token (`(`, `)`, `{`, `}`, `[`, `]`) at `start..end` in `edition`.
+    #[inline]
+    pub fn push_delim(
+        &mut self,
+        delim: DelimToken,
+        open: bool,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<(), TokensRefused> {
+        let kind = match (delim, open) {
+            (DelimToken::Paren, true) => L_PAREN,
+            (DelimToken::Paren, false) => R_PAREN,
+            (DelimToken::Brace, true) => L_CURLY,
+            (DelimToken::Brace, false) => R_CURLY,
+            (DelimToken::Bracket, true) => L_BRACK,
+            (DelimToken::Bracket, false) => R_BRACK,
+        };
+        let ed = crate::parser_edition(edition);
+        self.push(parser::word(kind, EOF, ed), start, end)
+    }
+
+    /// Pushes a literal token at `start..end` in `edition`.
+    #[inline]
+    pub fn push_lit(
+        &mut self,
+        kind: LitToken,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<(), TokensRefused> {
+        let syntax = match kind {
+            LitToken::Byte => BYTE,
+            LitToken::Char => CHAR,
+            LitToken::Integer => INT_NUMBER,
+            LitToken::Float => FLOAT_NUMBER,
+            LitToken::Str => STRING,
+            LitToken::ByteStr => BYTE_STRING,
+            LitToken::CStr => C_STRING,
+        };
+        let ed = crate::parser_edition(edition);
+        self.push(parser::word(syntax, EOF, ed), start, end)
+    }
+
+    /// Pushes a `$crate` expansion token at `start..end` in `edition`:
+    /// `in_def == true` pushes `DOLLAR` (`start..start+1`) then `CRATE_KW` (`start+1..end`);
+    /// `in_def == false` pushes `CRATE_KW` (`start..end`).
+    #[inline]
+    pub fn push_dollar_crate(
+        &mut self,
+        in_def: bool,
+        edition: blaze_surface::Edition,
+        start: u32,
+        end: u32,
+    ) -> Result<(), TokensRefused> {
+        let ed = crate::parser_edition(edition);
+        if in_def {
+            let dollar_end = start.saturating_add(1);
+            if end <= dollar_end {
+                let token = narrow(self.words.len());
+                return Err(TokensRefused::Empty { token, start, end });
+            }
+            self.push(parser::word(DOLLAR, EOF, ed), start, dollar_end)?;
+            self.push(parser::word(CRATE_KW, EOF, ed), dollar_end, end)
+        } else {
+            self.push(parser::word(CRATE_KW, EOF, ed), start, end)
+        }
     }
 }
 

@@ -1769,12 +1769,12 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
 }
 
 /// Blocker C4 regression: `Resolution::for_host_units` resolves a `BuildScript` against
-/// `wasm64-blaze-wasip1` rather than host Linux, activating `[target.'cfg(target_os = "wasi")'.dependencies]`
+/// `wasm32-wasip1` rather than host Linux, activating `[target.'cfg(target_os = "wasi")'.dependencies]`
 /// (including renamed deps `libc_errno = { package = "errno" }`, weak dep features `libc?/std` and
 /// `libc_errno?/std`, and newly-included dep build scripts like `libc/build.rs`), while excluding
 /// Linux-only deps (`linux-raw-sys`) and normal `[dependencies]` of the root package.
 #[test]
-fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep_build_scripts() {
+fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_scripts() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -1787,8 +1787,8 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
         cfg.push(CfgAtom::pair("target_family", "wasm", a()));
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
         cfg.push(CfgAtom::pair("target_env", "p1", a()));
-        cfg.push(CfgAtom::pair("target_arch", "wasm64", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        cfg.push(CfgAtom::pair("target_arch", "wasm32", a()));
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -1798,7 +1798,7 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
             .build()
             .dep(dep("normal_only"))
             .dep(dep("rustix_like").build()),
-        // 1: normal_only (must NEVER be pulled into app's BuildScript wasm64 resolution)
+        // 1: normal_only (must NEVER be pulled into app's BuildScript host-unit resolution)
         pkg("normal_only"),
         // 2: rustix_like (on Linux: bitflags + linux_raw_sys, optional libc/libc_errno;
         //    on WASI: bitflags + non-optional libc + renamed libc_errno -> errno; weak std features)
@@ -1850,20 +1850,20 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
     assert_eq!(host_dep_names.as_slice(), ["bitflags", "linux_raw_sys"]);
     assert!(!host_graph.units.iter().any(|u| u.name.as_str() == "errno" || u.name.as_str() == "libc"));
 
-    // 2. Host-unit resolution for `wasm64-blaze-wasip1` resolves rustix_like -> (bitflags, libc, libc_errno -> errno),
+    // 2. Host-unit resolution for `wasm32-wasip1` resolves rustix_like -> (bitflags, libc, libc_errno -> errno),
     //    propagates `std` via `libc?/std` and `libc_errno?/std`, includes `libc`'s BuildScript,
     //    and omits `linux_raw_sys` and `normal_only`.
     let mut wasm_roots = Vec::new_in(a());
     wasm_roots.push(HostUnitAsk { package: LockId(0), kind: HostUnitKind::BuildScript, side: HostFeatureSide::Target, features: Vec::new_in(a()) });
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not pull in normal deps");
-    assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_raw_sys"), "wasm64 must not pull in Linux-only deps");
+    assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_raw_sys"), "wasi must not pull in Linux-only deps");
 
     let wasm_rustix = wasm_graph
         .units
@@ -1906,7 +1906,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -1957,9 +1957,9 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
 
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let mut shared_bs_feats = Vec::new_in(a());
@@ -1983,7 +1983,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2017,7 +2017,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     for i in 1..ps.len() {
         wasm_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
     }
-    let wasm_graph = match wasm_res.pass().expect("wasm64 resolver 1 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
         Pass::Done(g) => g,
         _ => panic!("expected Done"),
     };
@@ -2035,15 +2035,15 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     assert_eq!(feats.as_slice(), ["feat_a", "feat_b"], "resolver 1 must unify inactive Linux `feat_a` with active WASI `feat_b`");
 }
 
-/// Regression for Wave 14 PR 3 (`libc 0.2.191` wasm64 failure): a package (`libc`) reached on the
+/// Regression for Wave 14 PR 3 (`libc 0.2.191` cross-platform failure): a package (`libc`) reached on the
 /// host graph ONLY through a `cfg(unix)` proc-macro dependency has a `Host`-side `BuildScript`
-/// (`features = ["default", "std"]`). Under `wasm64-blaze-wasip1` (`cfg(unix)` is false), no
+/// (`features = ["default", "std"]`). Under `wasm32-wasip1` (`cfg(unix)` is false), no
 /// server unit points `server.build_script = Some(libc_bs)` (`saw_server == false`).
 /// Storing `feature_side: HostFeatureSide` explicitly on `Unit` (and persisting it in `BUG5`
 /// records) must keep `host_unit_side` returning `HostFeatureSide::Host` both before and after
 /// `record::encode`/`record::decode`.
 #[test]
-fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_and_across_record() {
+fn host_only_build_script_preserves_host_feature_side_without_server_and_across_record() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -2053,7 +2053,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2090,7 +2090,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     assert_eq!(host_graph.host_unit_side(UnitId(host_libc_idx as u32)), HostFeatureSide::Host);
     assert!(host_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
-    // Seed wasm64 host-unit resolution from all BuildScript/ProcMacro units of host_graph.
+    // Seed cross-platform host-unit resolution from all BuildScript/ProcMacro units of host_graph.
     let mut wasm_roots = Vec::new_in(a());
     for (idx, unit) in host_graph.units.iter().enumerate() {
         let kind = match unit.kind {
@@ -2111,9 +2111,9 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     // On WASI (`cfg(unix)` false), `libc` has NO Lib server unit (`saw_server == false`).
@@ -2126,7 +2126,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
         .iter()
         .enumerate()
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
-        .expect("wasm64 libc build script");
+        .expect("wasi libc build script");
     assert_eq!(wasm_libc_bs.feature_side, HostFeatureSide::Host);
     assert_eq!(wasm_graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
     assert!(wasm_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
@@ -2144,10 +2144,10 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
 }
 
 /// Dual-side build script with identical features on BOTH `Target` and `Host` sides, where NEITHER
-/// side has a server unit in the `wasm64-blaze-wasip1` graph: both units must remain distinct,
+/// side has a server unit in the secondary graph: both units must remain distinct,
 /// keep their exact `HostFeatureSide`, and survive `record::encode`/`record::decode`.
 #[test]
-fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers() {
+fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -2157,7 +2157,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2204,9 +2204,9 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
@@ -2228,7 +2228,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
 
 /// Under resolver 1, `ProcMacro` units must still report `HostFeatureSide::Host` from
 /// `host_unit_side` (so `Resolution::for_host_units` walks their normal dependencies), while
-/// unified `BuildScript` units consistently carry `HostFeatureSide::Target` across host and wasm64.
+/// unified `BuildScript` units consistently carry `HostFeatureSide::Target` across host and cross graphs.
 #[test]
 fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let linux_desc = {
@@ -2240,7 +2240,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2290,9 +2290,9 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let pm_wasm = wasm_graph

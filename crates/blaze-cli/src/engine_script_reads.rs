@@ -294,7 +294,7 @@ pub(crate) fn parse(subject: &str, digest: Option<ContentId>) -> Result<Checkout
 }
 
 /// Whether `path` is checkout-relative: `/`-separated, no empty, `.` or `..` part ("" the root).
-fn relative(path: &str) -> bool {
+pub(crate) fn relative(path: &str) -> bool {
     !path.contains('\0') && !path.starts_with('/') && (path.is_empty() || path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
 }
 
@@ -1134,7 +1134,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             // A discovery row (no newline) asks no status.
             let Some((folder, command)) = path.split_once('\n') else { continue };
             let mut words = [""; MOST_GIT_WORDS];
-            let count = git_words(command, &mut words).ok_or(CliError::Text { what: "a kept git row's command is malformed or exceeds MOST_GIT_WORDS" })?;
+            let count = git_words(command, &mut words).ok_or_else(|| CliError::Text { what: "a kept git row's command is malformed or exceeds MOST_GIT_WORDS" })?;
             let (untracked, all) = match git::question(&words[..count]) {
                 git::Question::Status { untracked, all } => (untracked, all),
                 git::Question::Describe { dirty: true, .. } => (false, false),

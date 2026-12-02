@@ -128,6 +128,13 @@ impl<'a> Dep<'a> {
         }
     }
 
+    pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+        match self {
+            Dep::InPlace(r) => r.macro_effect(key),
+            Dep::Whole(_) | Dep::Record(_) | Dep::Lazy(_) => None,
+        }
+    }
+
     pub(crate) fn reaches(self) -> Reaches<'a> {
         match self {
             Dep::Whole(_) | Dep::Lazy(_) => Reaches::Keys(&[]),
@@ -257,6 +264,20 @@ pub struct CrateScope<'a> {
     pub(crate) asked: AVec<'a, Question<'a>>,
 }
 
+impl CrateScope<'_> {
+    /// Summarizes every question this solve asked of dependency records into per-`(crate_prefix,
+    /// module)` [`crate::asked::DepModuleRead`] entries with 128-bit Bloom masks.
+    pub fn dep_module_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepModuleRead> {
+        crate::asked::summarize_dep_reads(&self.asked, alloc)
+    }
+
+    /// Summarizes every question this solve asked of dependency records into exact per-symbol,
+    /// per-module, per-macro, and crate-facts [`crate::asked::DepExportRead`] entries.
+    pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepExportRead> {
+        crate::asked::summarize_export_reads(&self.asked, alloc)
+    }
+}
+
 /// The crates `deps`' records reach that none of `deps` is, sorted and without repeats: what
 /// [`resolve_crate`] would answer [`CrateScopeError::Need`] for, read from the records' heads
 /// in place before any record is checked, so a caller asks for them all before its first call
@@ -340,7 +361,7 @@ pub fn error_record<'b>(key: CrateItemKey, name: &str, edition: Edition, alloc: 
     let scope = ScopeBuilder::<'_, &str>::new_in(root, alloc).write(alloc)?;
     let modules = [Module { key: root, scope: &scope, chain: None }];
     crate::scope_record::write(
-        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[] },
+        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[], macro_effects: None },
         alloc,
     )
 }
@@ -578,7 +599,8 @@ pub(crate) fn write_records_opt<'a, 'b>(
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             }
         }
-        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
+        let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
         return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
     }
     let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
@@ -630,8 +652,9 @@ pub(crate) fn write_records_opt<'a, 'b>(
             }
         }
     }
-    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
-    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), alloc)?;
+    let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
+    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), &macro_effects, alloc)?;
     Ok(Records { exports, inner })
 }
 
@@ -671,6 +694,7 @@ fn write_part<'b>(
     scopes: &[Option<RecordBytes<'b>>],
     reaches: &[CrateItemKey],
     keeps: &dyn Fn(&ItemKey) -> bool,
+    macro_effects: &[(ItemKey, blaze_file_items::nested::MacroEffect)],
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
@@ -691,6 +715,7 @@ fn write_part<'b>(
         modules: &rows,
         enums: &enums,
         macros: &macros,
+        macro_effects: Some(macro_effects),
     };
     crate::scope_record::write(&parts, alloc)
 }
@@ -1041,7 +1066,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     woken.notify_all();
                     return;
                 };
-                let at = q.ready.swap_remove(i);
+                let at = q.ready.remove_swap(i);
                 q.in_flight += 1;
                 at
             };

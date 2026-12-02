@@ -219,7 +219,11 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// byte after `sans_io` (docs/v2/plan/design/linear.md).
 /// 49: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after
 /// `capability` (main's form 46, renumbered past the branch's 47 and 48 in the merge).
-pub const VERSION: u32 = 49;
+/// 50: `FnHead` carries `linear_type_params` (`u64`), `consumes_params` (`u64`), and
+/// `effect_type_params` (`Vec<(u32, ItemRow)>`) after `effects`; `FnQualifiers` bits 9–10 carry
+/// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
+/// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
+pub const VERSION: u32 = 50;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1348,6 +1352,13 @@ fn encode_into_scratch<'b>(
             o.body.extend_from_slice(&head.qualifiers.bits().to_le_bytes());
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
             o.body.extend_from_slice(&head.effects.to_bytes());
+            o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
+            o.body.extend_from_slice(&head.consumes_params.to_le_bytes());
+            o.count(head.effect_type_params.len(), "a fn's type-parameter effect bounds")?;
+            for &(idx, row) in &head.effect_type_params {
+                o.u32(idx);
+                o.body.extend_from_slice(&row.to_bytes());
+            }
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
@@ -1418,6 +1429,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.capability);
             o.flag(row.handle);
             o.flag(row.sans_io);
+            o.flag(row.coarse_key);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.u32(row.lifetimes);
@@ -1478,6 +1490,12 @@ fn encode_into_scratch<'b>(
             }
             o.named_keys(&head.fns, "a trait's fns")?;
             o.u32(head.flags.0);
+            o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
+            o.count(head.effect_type_params.len(), "a trait's type-parameter effect bounds")?;
+            for &(idx, row) in &head.effect_type_params {
+                o.u32(idx);
+                o.body.extend_from_slice(&row.to_bytes());
+            }
             o.coherence_marks(head.marks);
             o.flag(head.all_self_defaults);
             o.count(head.members.len(), "a trait's member facts")?;
@@ -1604,6 +1622,12 @@ fn encode_into_scratch<'b>(
                 o.lib(f.module);
                 o.u32(f.generics);
                 o.flag(f.is_const);
+                o.body.extend_from_slice(&f.linear_type_params.to_le_bytes());
+                o.count(f.effect_type_params.len(), "a frame's type-parameter effect bounds")?;
+                for &(idx, row) in &f.effect_type_params {
+                    o.u32(idx);
+                    o.body.extend_from_slice(&row.to_bytes());
+                }
                 o.scope(&f.params, &f.consts, &f.bounds, f.self_)
             })?;
             o.container_life(life, slot)?;
@@ -3587,6 +3611,14 @@ impl<'r> In<'r, '_, '_, '_> {
         let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
         let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
             .ok_or(E::Shape { what: "a fn's declared effect row" })?;
+        let linear_type_params = u64::from_le_bytes(self.array("a fn's linear type parameters")?);
+        let consumes_params = u64::from_le_bytes(self.array("a fn's consumed parameters")?);
+        let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
+            let idx = r.u32("an effect-bounded type parameter's index")?;
+            let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+            Ok((idx, row))
+        })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
@@ -3608,6 +3640,9 @@ impl<'r> In<'r, '_, '_, '_> {
                 qualifiers,
                 cost,
                 effects,
+                linear_type_params,
+                consumes_params,
+                effect_type_params,
                 legacy_const_generics,
                 inputs,
                 output,
@@ -3679,6 +3714,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let capability = self.flag("an ADT's `#[blaze::capability]` mark")?;
         let handle = self.flag("an ADT's `#[blaze::handle]` mark")?;
         let sans_io = self.flag("an ADT's `#![blaze::sans_io]` scope mark")?;
+        let coarse_key = self.flag("an ADT's `#[blaze::coarse_key]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
@@ -3720,7 +3756,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, linear, marks, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -3834,11 +3870,18 @@ impl<'r> In<'r, '_, '_, '_> {
         let assoc = self.own("a trait's associated types", |r| r.name("an associated type's name"))?;
         let fns = self.named_keys_own("a trait's fns")?;
         let flags = tc::TraitFlags(self.u32("a trait's flags")?);
+        let linear_type_params = u64::from_le_bytes(self.array("a trait's linear type parameters")?);
+        let effect_type_params = self.own("a trait's type-parameter effect bounds", |r| {
+            let idx = r.u32("an effect-bounded type parameter's index")?;
+            let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+            Ok((idx, row))
+        })?;
         let marks = self.coherence_marks()?;
         let all_self_defaults = self.flag("a trait's parameters all default to Self")?;
         let members = self.own("a trait's member facts", |r| r.member())?;
         let self_outlives_params = self.own("a trait's `Self` outlives lifetime parameters", |r| r.u32("a trait's `Self` outlives lifetime parameter"))?;
-        let head = TraitHead { generics, defaults, assoc, fns, flags, members, marks, all_self_defaults, self_outlives_params };
+        let head = TraitHead { generics, defaults, assoc, fns, flags, linear_type_params, effect_type_params, members, marks, all_self_defaults, self_outlives_params };
         if head.all_self_defaults != super::heads::all_self_defaults(&head.defaults, self.tys.view()) {
             return Err(E::Shape { what: "a trait's Self-default flag disagrees with its parameter defaults" });
         }
@@ -3953,8 +3996,15 @@ impl<'r> In<'r, '_, '_, '_> {
             let module = r.lib("a frame's module")?;
             let generics = r.u32("a frame's generics")?;
             let is_const = r.flag("a frame's const")?;
+            let linear_type_params = u64::from_le_bytes(r.array("a frame's linear type parameters")?);
+            let effect_type_params = r.own("a frame's type-parameter effect bounds", |r| {
+                let idx = r.u32("an effect-bounded type parameter's index")?;
+                let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                    .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+                Ok((idx, row))
+            })?;
             let (params, consts, bounds, self_) = r.scope_own()?;
-            Ok(MemberFrame { module, generics, is_const, params, consts, bounds, self_ })
+            Ok(MemberFrame { module, generics, is_const, linear_type_params, effect_type_params, params, consts, bounds, self_ })
         })?;
         let head = ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity };
         if head.fn_self.len() != head.fns.len() {
@@ -4065,6 +4115,9 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
             need!(h1.cost == h2.cost, "a fn's cost contract");
             need!(h1.effects == h2.effects, "a fn's declared effect row");
+            need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
+            need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
+            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
@@ -4097,6 +4150,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark");
             need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
             need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
+            need!(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark");
             need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
@@ -4149,6 +4203,8 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.assoc[..] == h2.assoc[..], "a trait's associated types");
             need!(h1.fns[..] == h2.fns[..], "a trait's fns");
             need!(h1.flags == h2.flags, "a trait's flags");
+            need!(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters");
+            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds");
             need!(h1.marks == h2.marks, "a trait's coherence marks");
             need!(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self");
             need!(h1.members[..] == h2.members[..], "a trait's member facts");
@@ -4179,6 +4235,9 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     (Some(x), Some(y)) => {
                         x.module == y.module
                             && x.generics == y.generics
+                            && x.is_const == y.is_const
+                            && x.linear_type_params == y.linear_type_params
+                            && x.effect_type_params[..] == y.effect_type_params[..]
                             && x.params[..] == y.params[..]
                             && x.consts[..] == y.consts[..]
                             && x.bounds.len() == y.bounds.len()
@@ -4841,6 +4900,1085 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
     }
 }
 
+// ---- Pillar #1 (`BZFZ` / `BZHV`): Self-describing `DefOrigin`, 32 B `FnRowFacts`, `ObjectTrait`, zero-copy `HeadView<'m>` ----
+
+/// Magic tag identifying a Pillar #1 zero-copy extended head record (`BZHV`).
+pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
+
+/// Current version of the `BZHV` extended head envelope.
+pub const EXTENDED_HEAD_VERSION: u32 = 1;
+
+/// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
+pub const FN_ROW_NONE: u32 = u32::MAX;
+
+/// Self-describing item origin carried in `BZFZ` / `HeadView` so codegen never inverts 128-bit
+/// `ItemKey` hashes via crate-wide scans (`NoAdt` / `BodyError::NoHead` elimination).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DefOrigin<'m> {
+    /// A module-level library item keyed directly by its 32-byte [`LibKey`].
+    Item(LibKey),
+    /// A member of a trait or impl container, with its exact member kind, UTF-8 name slice, and
+    /// source member key.
+    Member {
+        container: LibKey,
+        kind: super::keys::MemberKind,
+        name: &'m [u8],
+        source_member: LibKey,
+    },
+    /// An `impl Trait` opaque type anchored to its defining owner item, ordinal, and flags.
+    Opaque {
+        definer: ItemKey,
+        index: u32,
+        flags: u8,
+    },
+}
+
+impl<'m> DefOrigin<'m> {
+    /// Encodes this origin deterministically in little-endian bytes into `out`.
+    pub fn encode_into(&self, out: &mut RecordBytes<'_>) -> Result<(), HeadRecordError> {
+        match *self {
+            DefOrigin::Item(lib) => {
+                out.push(0);
+                out.extend_from_slice(&lib.0.0);
+                Ok(())
+            }
+            DefOrigin::Member { container, kind, name, source_member } => {
+                let len = u32::try_from(name.len()).map_err(|_| E::TooBig { what: "a DefOrigin member name" })?;
+                out.push(1);
+                out.extend_from_slice(&container.0.0);
+                out.push(member_kind_byte(kind));
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(name);
+                out.extend_from_slice(&source_member.0.0);
+                Ok(())
+            }
+            DefOrigin::Opaque { definer, index, flags } => {
+                out.push(2);
+                out.extend_from_slice(&definer.0.to_le_bytes());
+                out.extend_from_slice(&index.to_le_bytes());
+                out.push(flags);
+                Ok(())
+            }
+        }
+    }
+
+    /// Decodes a [`DefOrigin<'m>`] zero-copy from the front of `bytes`, returning `(origin, rest)`.
+    pub fn decode(bytes: &'m [u8]) -> Result<(DefOrigin<'m>, &'m [u8]), HeadRecordError> {
+        let (&tag, rest) = bytes.split_first().ok_or(E::Short { what: "DefOrigin tag", at: 0 })?;
+        match tag {
+            0 => {
+                let (lib_b, tail) = rest.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Item key", at: 1 })?;
+                let mut id = [0u8; 32];
+                id.copy_from_slice(lib_b);
+                Ok((DefOrigin::Item(LibKey(ContentId(id))), tail))
+            }
+            1 => {
+                let (cont_b, r1) = rest.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Member container", at: 1 })?;
+                let (&kind_b, r2) = r1.split_first().ok_or(E::Short { what: "DefOrigin::Member kind", at: 33 })?;
+                let kind = member_kind_of_byte(kind_b)?;
+                let (len_b, r3) = r2.split_at_checked(4).ok_or(E::Short { what: "DefOrigin::Member name len", at: 34 })?;
+                let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+                    .map_err(|_| E::TooBig { what: "DefOrigin::Member name len" })?;
+                let (name, r4) = r3.split_at_checked(len).ok_or(E::Short { what: "DefOrigin::Member name", at: 38 })?;
+                let (src_b, tail) = r4.split_at_checked(32).ok_or(E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
+                let mut cont = [0u8; 32];
+                cont.copy_from_slice(cont_b);
+                let mut src = [0u8; 32];
+                src.copy_from_slice(src_b);
+                Ok((
+                    DefOrigin::Member {
+                        container: LibKey(ContentId(cont)),
+                        kind,
+                        name,
+                        source_member: LibKey(ContentId(src)),
+                    },
+                    tail,
+                ))
+            }
+            2 => {
+                let (def_b, r1) = rest.split_at_checked(16).ok_or(E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
+                let (idx_b, r2) = r1.split_at_checked(4).ok_or(E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
+                let (&flags, tail) = r2.split_first().ok_or(E::Short { what: "DefOrigin::Opaque flags", at: 21 })?;
+                let mut def = [0u8; 16];
+                def.copy_from_slice(def_b);
+                let index = u32::from_le_bytes([idx_b[0], idx_b[1], idx_b[2], idx_b[3]]);
+                Ok((DefOrigin::Opaque { definer: ItemKey(u128::from_le_bytes(def)), index, flags }, tail))
+            }
+            byte => Err(E::Byte { what: "DefOrigin tag", byte }),
+        }
+    }
+}
+
+fn member_kind_byte(kind: super::keys::MemberKind) -> u8 {
+    use super::keys::MemberKind;
+    match kind {
+        MemberKind::Fn => 0,
+        MemberKind::Const => 1,
+        MemberKind::Type => 2,
+        MemberKind::Ctor => 3,
+        MemberKind::Anon => 4,
+    }
+}
+
+fn member_kind_of_byte(byte: u8) -> Result<super::keys::MemberKind, HeadRecordError> {
+    use super::keys::MemberKind;
+    match byte {
+        0 => Ok(MemberKind::Fn),
+        1 => Ok(MemberKind::Const),
+        2 => Ok(MemberKind::Type),
+        3 => Ok(MemberKind::Ctor),
+        4 => Ok(MemberKind::Anon),
+        _ => Err(E::Byte { what: "DefOrigin::Member kind", byte }),
+    }
+}
+
+/// Function kind tag stored in [`FnRowFacts::kind`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum FnRowKind {
+    Free = 0,
+    Trait = 1,
+    Impl = 2,
+    Foreign = 3,
+    Ctor = 4,
+    Const = 5,
+    Static = 6,
+}
+
+impl FnRowKind {
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            FnRowKind::Free => 0,
+            FnRowKind::Trait => 1,
+            FnRowKind::Impl => 2,
+            FnRowKind::Foreign => 3,
+            FnRowKind::Ctor => 4,
+            FnRowKind::Const => 5,
+            FnRowKind::Static => 6,
+        }
+    }
+
+    pub const fn from_byte(byte: u8) -> Option<FnRowKind> {
+        match byte {
+            0 => Some(FnRowKind::Free),
+            1 => Some(FnRowKind::Trait),
+            2 => Some(FnRowKind::Impl),
+            3 => Some(FnRowKind::Foreign),
+            4 => Some(FnRowKind::Ctor),
+            5 => Some(FnRowKind::Const),
+            6 => Some(FnRowKind::Static),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed-width 32-byte POD function facts for zero-copy codegen (`HeadView` / `UnifiedAdts`),
+/// eliminating `LazyProgram::row` (`symbols_of` / `head_abi` / `placed_fn` / `intrinsic_rule`).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FnRowFacts {
+    /// [`FnRowKind`] discriminant (`0..=6`).
+    pub kind: u8,
+    /// `blaze_build::Abi` discriminant (`0=Rust`, `1=C`, `2=RustCall`).
+    pub abi: u8,
+    /// Non-unwinding state (`0=may unwind`, `1=nounwind`, `2=unsaid`).
+    pub nounwind: u8,
+    /// `#[track_caller]` (`0=false`, `1=true`).
+    pub track_caller: u8,
+    /// `#[rustc_std_internal_symbol]` / std internal (`0=false`, `1=true`).
+    pub is_std_internal: u8,
+    /// Allocator shim tag (`0=none`, `1..` allocator shim id).
+    pub alloc_shim: u8,
+    /// Intrinsic category (`0=none`, `1=Table`, `2=Target`).
+    pub intrinsic_kind: u8,
+    /// Reserved padding byte (must be 0).
+    pub _pad0: u8,
+    /// Raw `blaze_lir::func::FnAttrs` bitmask.
+    pub fn_attrs: u32,
+    /// Declared parameter count for C-variadic foreign fns ([`FN_ROW_NONE`] when not variadic).
+    pub c_variadic: u32,
+    /// Intrinsic ordinal ([`FN_ROW_NONE`] when `intrinsic_kind == 0`).
+    pub intrinsic: u32,
+    /// Trait/impl owner ordinal for `Trait` / `Impl` kinds (`0` otherwise).
+    pub owner_index: u32,
+    /// Reserved words (must be `[0, 0]` in v1; keeps exact 32-byte POD size).
+    pub reserved: [u32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<FnRowFacts>() == 32);
+
+impl FnRowFacts {
+    /// Default Rust-ABI function facts for `kind` (may unwind, not track_caller, no intrinsic).
+    pub const fn new_rust(kind: FnRowKind) -> FnRowFacts {
+        FnRowFacts {
+            kind: kind.to_byte(),
+            abi: 0,
+            nounwind: 0,
+            track_caller: 0,
+            is_std_internal: 0,
+            alloc_shim: 0,
+            intrinsic_kind: 0,
+            _pad0: 0,
+            fn_attrs: 0,
+            c_variadic: FN_ROW_NONE,
+            intrinsic: FN_ROW_NONE,
+            owner_index: 0,
+            reserved: [0, 0],
+        }
+    }
+
+    /// Derives [`FnRowFacts`] from a lowered [`FnHead`].
+    pub fn from_fn_head(head: &FnHead<'_>, is_static: bool, is_const: bool) -> FnRowFacts {
+        let kind = if is_static {
+            FnRowKind::Static
+        } else if is_const {
+            FnRowKind::Const
+        } else if !head.has_body && head.container.is_none() {
+            FnRowKind::Foreign
+        } else {
+            FnRowKind::Free
+        };
+        let (abi, nounwind) = match head.header.abi {
+            tc::Abi::Rust => (0u8, 0u8),
+            tc::Abi::RustCall => (2u8, 0u8),
+            tc::Abi::CUnwind | tc::Abi::SystemUnwind | tc::Abi::AapcsUnwind => (1u8, 0u8),
+            tc::Abi::C | tc::Abi::System | tc::Abi::Aapcs | tc::Abi::Swift | tc::Abi::LlvmIntrinsic => (1u8, 1u8),
+            _ => (1u8, 2u8),
+        };
+        let c_variadic = if head.c_variadic {
+            u32::try_from(head.inputs.len()).unwrap_or(FN_ROW_NONE)
+        } else {
+            FN_ROW_NONE
+        };
+        let fn_attrs = if nounwind == 1 { blaze_lir::func::FnAttrs::NOUNWIND } else { 0 };
+        FnRowFacts {
+            kind: kind.to_byte(),
+            abi,
+            nounwind,
+            track_caller: 0,
+            is_std_internal: u8::from(head.qualifiers.internal_symbol()),
+            alloc_shim: 0,
+            intrinsic_kind: 0,
+            _pad0: 0,
+            fn_attrs,
+            c_variadic,
+            intrinsic: FN_ROW_NONE,
+            owner_index: 0,
+            reserved: [0, 0],
+        }
+    }
+
+    #[inline]
+    pub const fn row_kind(self) -> Option<FnRowKind> {
+        FnRowKind::from_byte(self.kind)
+    }
+
+    #[inline]
+    pub const fn abi_enum(self) -> Option<blaze_build::Abi> {
+        match self.abi {
+            0 => Some(blaze_build::Abi::Rust),
+            1 => Some(blaze_build::Abi::C),
+            2 => Some(blaze_build::Abi::RustCall),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn nounwind_opt(self) -> Option<bool> {
+        match self.nounwind {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_track_caller(self) -> bool {
+        self.track_caller != 0
+    }
+
+    #[inline]
+    pub const fn lir_attrs(self) -> blaze_lir::func::FnAttrs {
+        blaze_lir::func::FnAttrs(self.fn_attrs)
+    }
+
+    #[inline]
+    pub const fn c_variadic_count(self) -> Option<u32> {
+        if self.c_variadic == FN_ROW_NONE { None } else { Some(self.c_variadic) }
+    }
+
+    #[inline]
+    pub const fn is_std_internal_fn(self) -> bool {
+        self.is_std_internal != 0
+    }
+
+    /// Canonical 32-byte little-endian encoding (zero uninitialized padding).
+    pub const fn to_le_bytes(self) -> [u8; 32] {
+        let fa = self.fn_attrs.to_le_bytes();
+        let cv = self.c_variadic.to_le_bytes();
+        let iv = self.intrinsic.to_le_bytes();
+        let oi = self.owner_index.to_le_bytes();
+        let r0 = self.reserved[0].to_le_bytes();
+        let r1 = self.reserved[1].to_le_bytes();
+        [
+            self.kind,
+            self.abi,
+            self.nounwind,
+            self.track_caller,
+            self.is_std_internal,
+            self.alloc_shim,
+            self.intrinsic_kind,
+            0,
+            fa[0], fa[1], fa[2], fa[3],
+            cv[0], cv[1], cv[2], cv[3],
+            iv[0], iv[1], iv[2], iv[3],
+            oi[0], oi[1], oi[2], oi[3],
+            r0[0], r0[1], r0[2], r0[3],
+            r1[0], r1[1], r1[2], r1[3],
+        ]
+    }
+
+    /// Strictly verifies and decodes a 32-byte little-endian [`FnRowFacts`].
+    pub fn from_le_bytes(b: [u8; 32]) -> Result<FnRowFacts, HeadRecordError> {
+        if FnRowKind::from_byte(b[0]).is_none() {
+            return Err(E::Byte { what: "FnRowFacts::kind", byte: b[0] });
+        }
+        if b[1] > 2 {
+            return Err(E::Byte { what: "FnRowFacts::abi", byte: b[1] });
+        }
+        if b[2] > 2 {
+            return Err(E::Byte { what: "FnRowFacts::nounwind", byte: b[2] });
+        }
+        if b[3] > 1 {
+            return Err(E::Byte { what: "FnRowFacts::track_caller", byte: b[3] });
+        }
+        if b[4] > 1 {
+            return Err(E::Byte { what: "FnRowFacts::is_std_internal", byte: b[4] });
+        }
+        if b[6] > 2 {
+            return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: b[6] });
+        }
+        if b[7] != 0 {
+            return Err(E::Byte { what: "FnRowFacts::_pad0", byte: b[7] });
+        }
+        let r0 = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        let r1 = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+        if r0 != 0 || r1 != 0 {
+            return Err(E::Shape { what: "FnRowFacts reserved words must be zero" });
+        }
+        Ok(FnRowFacts {
+            kind: b[0],
+            abi: b[1],
+            nounwind: b[2],
+            track_caller: b[3],
+            is_std_internal: b[4],
+            alloc_shim: b[5],
+            intrinsic_kind: b[6],
+            _pad0: 0,
+            fn_attrs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            c_variadic: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            intrinsic: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            owner_index: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+            reserved: [0, 0],
+        })
+    }
+}
+
+/// Zero-copy view of a trait's vtable slot table encoded inside a [`HeadView<'m>`] (`BZHV`).
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectTraitView<'m> {
+    pub shape: ContentId,
+    supers_raw: &'m [u8],
+    methods_raw: &'m [u8],
+}
+
+impl<'m> ObjectTraitView<'m> {
+    /// Number of direct supertraits in declaration order.
+    #[inline]
+    pub fn super_count(&self) -> usize {
+        self.supers_raw.len() / 24
+    }
+
+    /// Reads direct supertrait `index` (`0..super_count()`).
+    pub fn super_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectSuper> {
+        let off = index.checked_mul(24)?;
+        let row = self.supers_raw.get(off..off + 24)?;
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&row[..16]);
+        let start = u32::from_le_bytes([row[16], row[17], row[18], row[19]]);
+        let len = u32::from_le_bytes([row[20], row[21], row[22], row[23]]);
+        Some(blaze_build::vtable::ObjectSuper {
+            trait_: ItemKey(u128::from_le_bytes(k)),
+            args: List { start, len },
+        })
+    }
+
+    /// Number of methods in declaration order.
+    #[inline]
+    pub fn method_count(&self) -> usize {
+        self.methods_raw.len() / 20
+    }
+
+    /// Reads method `index` (`0..method_count()`).
+    pub fn method_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectMethod> {
+        use blaze_build::vtable::{MethodDispatch, ObjectMethod};
+        let off = index.checked_mul(20)?;
+        let row = self.methods_raw.get(off..off + 20)?;
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&row[..16]);
+        let dispatch = match row[16] {
+            0 => MethodDispatch::None,
+            1 => MethodDispatch::Direct,
+            2 => MethodDispatch::ByValueShim,
+            _ => return None,
+        };
+        Some(ObjectMethod { item: ItemKey(u128::from_le_bytes(k)), dispatch })
+    }
+}
+
+/// Zero-copy view of an ADT's layout summary encoded inside a [`HeadView<'m>`] (`BZHV`).
+#[derive(Clone, Copy, Debug)]
+pub struct AdtHeadView<'m> {
+    pub kind: tc::AdtKind,
+    pub generics: u32,
+    pub repr: ReprAttrs,
+    pub valid: blaze_build::layout::ValidRange,
+    variants_raw: &'m [u8],
+    fields_raw: &'m [u8],
+    discrs_raw: &'m [u8],
+    ty_nodes_raw: &'m [u8],
+    ty_lists_raw: &'m [u8],
+}
+
+impl<'m> AdtHeadView<'m> {
+    #[inline]
+    pub fn variant_count(&self) -> usize {
+        self.variants_raw.len() / 36
+    }
+
+    pub fn variant_at(&self, index: usize) -> Option<tc::Variant> {
+        let off = index.checked_mul(36)?;
+        let row = self.variants_raw.get(off..off + 36)?;
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&row[..16]);
+        let name = u64::from_le_bytes([row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+        let ctor = match row[24] {
+            0 => tc::CtorKind::Braces,
+            1 => tc::CtorKind::Tuple,
+            2 => tc::CtorKind::Unit,
+            _ => return None,
+        };
+        let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
+        let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
+        Some(tc::Variant {
+            key: ItemKey(u128::from_le_bytes(k)),
+            name: Name(name),
+            ctor,
+            fields: List { start, len },
+        })
+    }
+
+    #[inline]
+    pub fn field_count(&self) -> usize {
+        self.fields_raw.len() / 12
+    }
+
+    pub fn field_at(&self, index: usize) -> Option<tc::Field> {
+        let off = index.checked_mul(12)?;
+        let row = self.fields_raw.get(off..off + 12)?;
+        let name = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+        let ty = u32::from_le_bytes([row[8], row[9], row[10], row[11]]);
+        Some(tc::Field { name: Name(name), ty: PTy(ty) })
+    }
+
+    #[inline]
+    pub fn discriminant(&self, variant: u32) -> Option<i128> {
+        let idx = usize::try_from(variant).ok()?;
+        let off = idx.checked_mul(16)?;
+        let row = self.discrs_raw.get(off..off + 16)?;
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(row);
+        Some(i128::from_le_bytes(arr))
+    }
+
+    /// Number of embedded `TyWords` nodes in this ADT's local portable type table.
+    #[inline]
+    pub fn ty_node_count(&self) -> usize {
+        self.ty_nodes_raw.len() / 40
+    }
+
+    /// Decodes local type node `index` (`0..ty_node_count()`).
+    pub fn ty_node_at(&self, index: usize) -> Option<PNode> {
+        let off = index.checked_mul(40)?;
+        let row = self.ty_nodes_raw.get(off..off + 40)?;
+        let tag = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        let mut w = [0u32; 9];
+        for (i, slot) in w.iter_mut().enumerate() {
+            let base = 4 + i * 4;
+            *slot = u32::from_le_bytes([row[base], row[base + 1], row[base + 2], row[base + 3]]);
+        }
+        blaze_body::code::decode_ty(blaze_body::code::TyWords { tag, w })
+    }
+
+    /// Number of embedded `u32` list words in this ADT's local portable type table.
+    #[inline]
+    pub fn ty_list_count(&self) -> usize {
+        self.ty_lists_raw.len() / 4
+    }
+
+    /// Reads local type list entry `index` (`0..ty_list_count()`).
+    pub fn ty_list_at(&self, index: usize) -> Option<PTy> {
+        let off = index.checked_mul(4)?;
+        let row = self.ty_lists_raw.get(off..off + 4)?;
+        Some(PTy(u32::from_le_bytes([row[0], row[1], row[2], row[3]])))
+    }
+}
+
+/// Kind of head held by a zero-copy [`HeadView<'m>`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeadViewKind {
+    Fn,
+    Adt,
+    Ctor,
+    Trait,
+    Impl,
+    Alias,
+    TraitAlias,
+    Opaque,
+    AliasRefused,
+    FnRefused,
+}
+
+/// Input bundle for [`encode_extended_head`] (`BZHV` v1 zero-copy envelope).
+#[derive(Clone, Copy)]
+pub struct ExtendedHeadInput<'a> {
+    pub key: ItemKey,
+    pub kind: HeadViewKind,
+    pub origin: DefOrigin<'a>,
+    pub fn_facts: Option<FnRowFacts>,
+    pub export_symbol: Option<&'a str>,
+    pub link_symbol: Option<&'a str>,
+    pub object_trait: Option<ObjectTraitInput<'a>>,
+    pub adt: Option<AdtHeadInput<'a>>,
+    pub raw_bzhd: &'a [u8],
+}
+
+/// Trait-object vtable shape input for [`ExtendedHeadInput`].
+#[derive(Clone, Copy)]
+pub struct ObjectTraitInput<'a> {
+    pub shape: ContentId,
+    pub supers: &'a [blaze_build::vtable::ObjectSuper],
+    pub methods: &'a [blaze_build::vtable::ObjectMethod],
+}
+
+/// ADT layout summary input for [`ExtendedHeadInput`].
+#[derive(Clone, Copy)]
+pub struct AdtHeadInput<'a> {
+    pub kind: tc::AdtKind,
+    pub generics: u32,
+    pub repr: ReprAttrs,
+    pub valid: blaze_build::layout::ValidRange,
+    pub variants: &'a [tc::Variant],
+    pub fields: &'a [tc::Field],
+    pub discrs: &'a [i128],
+    pub tys: PTys<'a>,
+}
+
+/// Zero-copy verified view over an mmap'd head record (`BZHD` or extended `BZHV` with
+/// [`DefOrigin`], 32-byte [`FnRowFacts`], [`ObjectTraitView`], and [`AdtHeadView`]).
+///
+/// `Copy`, `Send + Sync`, zero heap allocations on open.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadView<'m> {
+    bytes: &'m [u8],
+    key: ItemKey,
+    kind: HeadViewKind,
+    origin: Option<DefOrigin<'m>>,
+    fn_facts: Option<FnRowFacts>,
+    export_symbol: Option<&'m str>,
+    link_symbol: Option<&'m str>,
+    object_trait: Option<ObjectTraitView<'m>>,
+    adt: Option<AdtHeadView<'m>>,
+    raw_bzhd: &'m [u8],
+}
+
+impl<'m> HeadView<'m> {
+    /// Opens either an extended `BZHV` record or a plain `BZHD` record in place with zero heap
+    /// allocations.
+    pub fn open(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
+        let head = bytes.get(..4).ok_or(E::Short { what: "head view magic", at: 0 })?;
+        if head == EXTENDED_HEAD_MAGIC.as_slice() {
+            HeadView::open_extended(bytes)
+        } else if head == MAGIC.as_slice() {
+            HeadView::open_bzhd(bytes)
+        } else {
+            Err(E::NotThisRecord)
+        }
+    }
+
+    /// Opens a plain `BZHD` record header zero-copy (verifies magic, version, kind tag).
+    pub fn open_bzhd(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
+        let hdr = bytes.get(..13).ok_or(E::Short { what: "BZHD header", at: 0 })?;
+        if &hdr[..4] != MAGIC.as_slice() {
+            return Err(E::NotThisRecord);
+        }
+        let found = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if found != VERSION {
+            return Err(E::Version { found });
+        }
+        let kind = head_view_kind_of_bzhd(hdr[8])?;
+        Ok(HeadView {
+            bytes,
+            key: ItemKey(0),
+            kind,
+            origin: None,
+            fn_facts: None,
+            export_symbol: None,
+            link_symbol: None,
+            object_trait: None,
+            adt: None,
+            raw_bzhd: bytes,
+        })
+    }
+
+    /// Opens and strictly verifies an extended `BZHV` v1 record in place with zero heap
+    /// allocations.
+    pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
+        let (hdr, mut rest) = bytes.split_at_checked(28).ok_or(E::Short { what: "BZHV header", at: 0 })?;
+        if &hdr[..4] != EXTENDED_HEAD_MAGIC.as_slice() {
+            return Err(E::NotThisRecord);
+        }
+        let found = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if found != EXTENDED_HEAD_VERSION {
+            return Err(E::Version { found });
+        }
+        let mut key_b = [0u8; 16];
+        key_b.copy_from_slice(&hdr[8..24]);
+        let key = ItemKey(u128::from_le_bytes(key_b));
+        let kind = head_view_kind_of_bzhd(hdr[24])?;
+        let flags = hdr[25];
+        if hdr[26] != 0 || hdr[27] != 0 {
+            return Err(E::Shape { what: "BZHV header reserved bytes must be zero" });
+        }
+        let (origin, after_origin) = DefOrigin::decode(rest)?;
+        rest = after_origin;
+
+        let fn_facts = if flags & 0x01 != 0 {
+            let (fb, tail) = rest.split_at_checked(32).ok_or(E::Short { what: "BZHV FnRowFacts", at: bytes.len() - rest.len() })?;
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(fb);
+            rest = tail;
+            Some(FnRowFacts::from_le_bytes(arr)?)
+        } else {
+            None
+        };
+
+        let export_symbol = if flags & 0x02 != 0 {
+            let (s, tail) = read_utf8_slice(rest, "BZHV export_symbol")?;
+            rest = tail;
+            Some(s)
+        } else {
+            None
+        };
+
+        let link_symbol = if flags & 0x04 != 0 {
+            let (s, tail) = read_utf8_slice(rest, "BZHV link_symbol")?;
+            rest = tail;
+            Some(s)
+        } else {
+            None
+        };
+
+        let object_trait = if flags & 0x08 != 0 {
+            let (ot, tail) = decode_object_trait_view(rest)?;
+            rest = tail;
+            Some(ot)
+        } else {
+            None
+        };
+
+        let adt = if flags & 0x10 != 0 {
+            let (a, tail) = decode_adt_head_view(rest)?;
+            rest = tail;
+            Some(a)
+        } else {
+            None
+        };
+
+        let (bzhd_len_b, after_len) = rest.split_at_checked(4).ok_or(E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
+        let bzhd_len = usize::try_from(u32::from_le_bytes([bzhd_len_b[0], bzhd_len_b[1], bzhd_len_b[2], bzhd_len_b[3]]))
+            .map_err(|_| E::TooBig { what: "BZHV raw_bzhd len" })?;
+        let (raw_bzhd, trailing) = after_len.split_at_checked(bzhd_len).ok_or(E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
+        if !trailing.is_empty() {
+            return Err(E::Trailing { at: bytes.len() - trailing.len() });
+        }
+        if flags & !0x1f != 0 {
+            return Err(E::Byte { what: "BZHV flags", byte: flags });
+        }
+        Ok(HeadView {
+            bytes,
+            key,
+            kind,
+            origin: Some(origin),
+            fn_facts,
+            export_symbol,
+            link_symbol,
+            object_trait,
+            adt,
+            raw_bzhd,
+        })
+    }
+
+    #[inline]
+    pub const fn bytes(&self) -> &'m [u8] {
+        self.bytes
+    }
+
+    #[inline]
+    pub const fn key(&self) -> ItemKey {
+        self.key
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> HeadViewKind {
+        self.kind
+    }
+
+    #[inline]
+    pub const fn origin(&self) -> Option<DefOrigin<'m>> {
+        self.origin
+    }
+
+    #[inline]
+    pub const fn fn_facts(&self) -> Option<FnRowFacts> {
+        self.fn_facts
+    }
+
+    #[inline]
+    pub const fn export_symbol(&self) -> Option<&'m str> {
+        self.export_symbol
+    }
+
+    #[inline]
+    pub const fn link_symbol(&self) -> Option<&'m str> {
+        self.link_symbol
+    }
+
+    #[inline]
+    pub const fn object_trait(&self) -> Option<ObjectTraitView<'m>> {
+        self.object_trait
+    }
+
+    #[inline]
+    pub const fn adt(&self) -> Option<AdtHeadView<'m>> {
+        self.adt
+    }
+
+    #[inline]
+    pub const fn raw_bzhd(&self) -> &'m [u8] {
+        self.raw_bzhd
+    }
+}
+
+/// Encodes one extended zero-copy `BZHV` v1 head record into `alloc`.
+pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>) -> Result<RecordBytes<'a>, HeadRecordError> {
+    let mut out = RecordBytes::new_in(alloc);
+    let mut flags: u8 = 0;
+    if input.fn_facts.is_some() {
+        flags |= 0x01;
+    }
+    if input.export_symbol.is_some() {
+        flags |= 0x02;
+    }
+    if input.link_symbol.is_some() {
+        flags |= 0x04;
+    }
+    if input.object_trait.is_some() {
+        flags |= 0x08;
+    }
+    if input.adt.is_some() {
+        flags |= 0x10;
+    }
+    out.extend_from_slice(&EXTENDED_HEAD_MAGIC);
+    out.extend_from_slice(&EXTENDED_HEAD_VERSION.to_le_bytes());
+    out.extend_from_slice(&input.key.0.to_le_bytes());
+    out.push(bzhd_kind_of_view(input.kind));
+    out.push(flags);
+    out.extend_from_slice(&[0u8; 2]);
+    input.origin.encode_into(&mut out)?;
+
+    if let Some(ff) = input.fn_facts {
+        out.extend_from_slice(&ff.to_le_bytes());
+    }
+    if let Some(s) = input.export_symbol {
+        write_utf8_slice(&mut out, s, "BZHV export_symbol")?;
+    }
+    if let Some(s) = input.link_symbol {
+        write_utf8_slice(&mut out, s, "BZHV link_symbol")?;
+    }
+    if let Some(ot) = input.object_trait {
+        out.extend_from_slice(&ot.shape.0);
+        let sc = u32::try_from(ot.supers.len()).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
+        let mc = u32::try_from(ot.methods.len()).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
+        out.extend_from_slice(&sc.to_le_bytes());
+        out.extend_from_slice(&mc.to_le_bytes());
+        for s in ot.supers {
+            out.extend_from_slice(&s.trait_.0.to_le_bytes());
+            out.extend_from_slice(&s.args.start.to_le_bytes());
+            out.extend_from_slice(&s.args.len.to_le_bytes());
+        }
+        for m in ot.methods {
+            out.extend_from_slice(&m.item.0.to_le_bytes());
+            let d = match m.dispatch {
+                blaze_build::vtable::MethodDispatch::None => 0u8,
+                blaze_build::vtable::MethodDispatch::Direct => 1u8,
+                blaze_build::vtable::MethodDispatch::ByValueShim => 2u8,
+            };
+            out.extend_from_slice(&[d, 0, 0, 0]);
+        }
+    }
+    if let Some(adt) = input.adt {
+        encode_adt_head_input(&mut out, &adt)?;
+    }
+    let bzhd_len = u32::try_from(input.raw_bzhd.len()).map_err(|_| E::TooBig { what: "BZHV raw_bzhd" })?;
+    out.extend_from_slice(&bzhd_len.to_le_bytes());
+    out.extend_from_slice(input.raw_bzhd);
+    Ok(out)
+}
+
+fn head_view_kind_of_bzhd(byte: u8) -> Result<HeadViewKind, HeadRecordError> {
+    match byte {
+        K_FN => Ok(HeadViewKind::Fn),
+        K_ADT => Ok(HeadViewKind::Adt),
+        K_CTOR => Ok(HeadViewKind::Ctor),
+        K_TRAIT => Ok(HeadViewKind::Trait),
+        K_IMPL => Ok(HeadViewKind::Impl),
+        K_ALIAS => Ok(HeadViewKind::Alias),
+        K_TRAIT_ALIAS => Ok(HeadViewKind::TraitAlias),
+        K_OPAQUE => Ok(HeadViewKind::Opaque),
+        K_ALIAS_REFUSED => Ok(HeadViewKind::AliasRefused),
+        K_FN_REFUSED => Ok(HeadViewKind::FnRefused),
+        _ => Err(E::Byte { what: "head view kind", byte }),
+    }
+}
+
+fn bzhd_kind_of_view(kind: HeadViewKind) -> u8 {
+    match kind {
+        HeadViewKind::Fn => K_FN,
+        HeadViewKind::Adt => K_ADT,
+        HeadViewKind::Ctor => K_CTOR,
+        HeadViewKind::Trait => K_TRAIT,
+        HeadViewKind::Impl => K_IMPL,
+        HeadViewKind::Alias => K_ALIAS,
+        HeadViewKind::TraitAlias => K_TRAIT_ALIAS,
+        HeadViewKind::Opaque => K_OPAQUE,
+        HeadViewKind::AliasRefused => K_ALIAS_REFUSED,
+        HeadViewKind::FnRefused => K_FN_REFUSED,
+    }
+}
+
+fn write_utf8_slice(out: &mut RecordBytes<'_>, s: &str, what: &'static str) -> Result<(), HeadRecordError> {
+    let len = u32::try_from(s.len()).map_err(|_| E::TooBig { what })?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn read_utf8_slice<'m>(bytes: &'m [u8], what: &'static str) -> Result<(&'m str, &'m [u8]), HeadRecordError> {
+    let (len_b, rest) = bytes.split_at_checked(4).ok_or(E::Short { what, at: 0 })?;
+    let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+        .map_err(|_| E::TooBig { what })?;
+    let (slice, tail) = rest.split_at_checked(len).ok_or(E::Short { what, at: 4 })?;
+    let s = core::str::from_utf8(slice).map_err(|_| E::Shape { what })?;
+    Ok((s, tail))
+}
+
+fn decode_object_trait_view<'m>(bytes: &'m [u8]) -> Result<(ObjectTraitView<'m>, &'m [u8]), HeadRecordError> {
+    let (hdr, rest) = bytes.split_at_checked(40).ok_or(E::Short { what: "ObjectTraitView header", at: 0 })?;
+    let mut shape = [0u8; 32];
+    shape.copy_from_slice(&hdr[..32]);
+    let sc = usize::try_from(u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]])).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
+    let mc = usize::try_from(u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]])).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
+    let sbytes = sc.checked_mul(24).ok_or(E::TooBig { what: "ObjectTrait supers bytes" })?;
+    let mbytes = mc.checked_mul(20).ok_or(E::TooBig { what: "ObjectTrait methods bytes" })?;
+    let (supers_raw, r1) = rest.split_at_checked(sbytes).ok_or(E::Short { what: "ObjectTrait supers", at: 40 })?;
+    let (methods_raw, tail) = r1.split_at_checked(mbytes).ok_or(E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
+    for i in 0..mc {
+        let row = &methods_raw[i * 20..(i + 1) * 20];
+        if row[16] > 2 || row[17] != 0 || row[18] != 0 || row[19] != 0 {
+            return Err(E::Byte { what: "ObjectMethod dispatch/padding", byte: row[16] });
+        }
+    }
+    Ok((ObjectTraitView { shape: ContentId(shape), supers_raw, methods_raw }, tail))
+}
+
+fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> Result<(), HeadRecordError> {
+    out.push(match adt.kind {
+        tc::AdtKind::Struct => 0,
+        tc::AdtKind::Enum => 1,
+        tc::AdtKind::Union => 2,
+    });
+    let repr_bits = u8::from(adt.repr.c)
+        | (u8::from(adt.repr.transparent) << 1)
+        | (u8::from(adt.repr.simd) << 2)
+        | (u8::from(adt.repr.hide_niche) << 3);
+    out.push(repr_bits);
+    match adt.repr.int {
+        None => {
+            out.push(0);
+            out.push(0);
+        }
+        Some(IntRepr::Signed(i)) => {
+            out.push(1);
+            out.push(int_tag(i));
+        }
+        Some(IntRepr::Unsigned(u)) => {
+            out.push(2);
+            out.push(uint_tag(u));
+        }
+    }
+    match adt.repr.packed {
+        None => out.extend_from_slice(&[0, 0]),
+        Some(n) => out.extend_from_slice(&[1, n]),
+    }
+    match adt.repr.align {
+        None => out.extend_from_slice(&[0, 0]),
+        Some(n) => out.extend_from_slice(&[1, n]),
+    }
+    out.extend_from_slice(&adt.generics.to_le_bytes());
+    let vflags = u8::from(adt.valid.start.is_some()) | (u8::from(adt.valid.end.is_some()) << 1);
+    out.extend_from_slice(&[vflags, 0, 0, 0]);
+    out.extend_from_slice(&adt.valid.start.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&adt.valid.end.unwrap_or(0).to_le_bytes());
+    let vc = u32::try_from(adt.variants.len()).map_err(|_| E::TooBig { what: "AdtHeadInput variants" })?;
+    let fc = u32::try_from(adt.fields.len()).map_err(|_| E::TooBig { what: "AdtHeadInput fields" })?;
+    let dc = u32::try_from(adt.discrs.len()).map_err(|_| E::TooBig { what: "AdtHeadInput discrs" })?;
+    let nc = u32::try_from(adt.tys.len()).map_err(|_| E::TooBig { what: "AdtHeadInput ty nodes" })?;
+    let lc = u32::try_from(adt.tys.lists_len()).map_err(|_| E::TooBig { what: "AdtHeadInput ty lists" })?;
+    out.extend_from_slice(&vc.to_le_bytes());
+    out.extend_from_slice(&fc.to_le_bytes());
+    out.extend_from_slice(&dc.to_le_bytes());
+    out.extend_from_slice(&nc.to_le_bytes());
+    out.extend_from_slice(&lc.to_le_bytes());
+    for v in adt.variants {
+        out.extend_from_slice(&v.key.0.to_le_bytes());
+        out.extend_from_slice(&v.name.0.to_le_bytes());
+        let c = match v.ctor {
+            tc::CtorKind::Braces => 0u8,
+            tc::CtorKind::Tuple => 1u8,
+            tc::CtorKind::Unit => 2u8,
+        };
+        out.extend_from_slice(&[c, 0, 0, 0]);
+        out.extend_from_slice(&v.fields.start.to_le_bytes());
+        out.extend_from_slice(&v.fields.len.to_le_bytes());
+    }
+    for f in adt.fields {
+        out.extend_from_slice(&f.name.0.to_le_bytes());
+        out.extend_from_slice(&f.ty.0.to_le_bytes());
+    }
+    for &d in adt.discrs {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    for &node in adt.tys.nodes() {
+        let tw = blaze_body::code::encode_ty(node);
+        out.extend_from_slice(&tw.tag.to_le_bytes());
+        for word in tw.w {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    for &entry in adt.tys.lists() {
+        out.extend_from_slice(&entry.0.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
+    let (hdr, rest) = bytes.split_at_checked(68).ok_or(E::Short { what: "AdtHeadView header", at: 0 })?;
+    let kind = match hdr[0] {
+        0 => tc::AdtKind::Struct,
+        1 => tc::AdtKind::Enum,
+        2 => tc::AdtKind::Union,
+        byte => return Err(E::Byte { what: "AdtHeadView kind", byte }),
+    };
+    let repr_bits = hdr[1];
+    if repr_bits & !0x0f != 0 {
+        return Err(E::Byte { what: "AdtHeadView repr_bits", byte: repr_bits });
+    }
+    let int = match hdr[2] {
+        0 => None,
+        1 => Some(IntRepr::Signed(int_of(hdr[3])?)),
+        2 => Some(IntRepr::Unsigned(uint_of(hdr[3])?)),
+        byte => return Err(E::Byte { what: "AdtHeadView repr int tag", byte }),
+    };
+    let packed = match hdr[4] {
+        0 => None,
+        1 => Some(hdr[5]),
+        byte => return Err(E::Byte { what: "AdtHeadView repr packed tag", byte }),
+    };
+    let align = match hdr[6] {
+        0 => None,
+        1 => Some(hdr[7]),
+        byte => return Err(E::Byte { what: "AdtHeadView repr align tag", byte }),
+    };
+    let repr = ReprAttrs {
+        c: repr_bits & 1 != 0,
+        int,
+        transparent: repr_bits & 2 != 0,
+        packed,
+        align,
+        simd: repr_bits & 4 != 0,
+        hide_niche: repr_bits & 8 != 0,
+    };
+    let generics = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let vflags = hdr[12];
+    if vflags & !0x03 != 0 || hdr[13] != 0 || hdr[14] != 0 || hdr[15] != 0 {
+        return Err(E::Byte { what: "AdtHeadView valid flags", byte: vflags });
+    }
+    let mut vs = [0u8; 16];
+    vs.copy_from_slice(&hdr[16..32]);
+    let mut ve = [0u8; 16];
+    ve.copy_from_slice(&hdr[32..48]);
+    let valid = blaze_build::layout::ValidRange {
+        start: (vflags & 1 != 0).then_some(u128::from_le_bytes(vs)),
+        end: (vflags & 2 != 0).then_some(u128::from_le_bytes(ve)),
+    };
+    let vc = usize::try_from(u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]])).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
+    let fc = usize::try_from(u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]])).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
+    let dc = usize::try_from(u32::from_le_bytes([hdr[56], hdr[57], hdr[58], hdr[59]])).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
+    let nc = usize::try_from(u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]])).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
+    let lc = usize::try_from(u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]])).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
+    let vbytes = vc.checked_mul(36).ok_or(E::TooBig { what: "AdtHeadView variants bytes" })?;
+    let fbytes = fc.checked_mul(12).ok_or(E::TooBig { what: "AdtHeadView fields bytes" })?;
+    let dbytes = dc.checked_mul(16).ok_or(E::TooBig { what: "AdtHeadView discrs bytes" })?;
+    let nbytes = nc.checked_mul(40).ok_or(E::TooBig { what: "AdtHeadView ty nodes bytes" })?;
+    let lbytes = lc.checked_mul(4).ok_or(E::TooBig { what: "AdtHeadView ty lists bytes" })?;
+    let (variants_raw, r1) = rest.split_at_checked(vbytes).ok_or(E::Short { what: "AdtHeadView variants", at: 68 })?;
+    let (fields_raw, r2) = r1.split_at_checked(fbytes).ok_or(E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;
+    let (discrs_raw, r3) = r2.split_at_checked(dbytes).ok_or(E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
+    let (ty_nodes_raw, r4) = r3.split_at_checked(nbytes).ok_or(E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
+    let (ty_lists_raw, tail) = r4.split_at_checked(lbytes).ok_or(E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
+    for i in 0..vc {
+        let row = &variants_raw[i * 36..(i + 1) * 36];
+        if row[24] > 2 || row[25] != 0 || row[26] != 0 || row[27] != 0 {
+            return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: row[24] });
+        }
+    }
+    Ok((
+        AdtHeadView {
+            kind,
+            generics,
+            repr,
+            valid,
+            variants_raw,
+            fields_raw,
+            discrs_raw,
+            ty_nodes_raw,
+            ty_lists_raw,
+        },
+        tail,
+    ))
+}
+
 #[cfg(test)]
 mod region_tests {
     //! Form 22: a head's regions in its record. Restore equals fresh in bytes (rule 26); every
@@ -5212,16 +6350,87 @@ mod region_tests {
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// A head record written with the previous layout version (`34`) is rejected cleanly.
+    /// A head record written with the previous layout version (`49`, as well as legacy `34`) is
+    /// rejected cleanly.
     #[test]
-    fn previous_version_34_is_rejected() {
+    fn previous_version_49_is_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
+        old[4..8].copy_from_slice(&49u32.to_le_bytes());
+        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 49 must be rejected");
+        assert_eq!(form_of(&err), Some(49));
         old[4..8].copy_from_slice(&34u32.to_le_bytes());
-        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
-        assert_eq!(form_of(&err), Some(34));
+        let err34 = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
+        assert_eq!(form_of(&err34), Some(34));
+    }
+
+    /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,
+    /// effect_type_params}` through their embedded `BZHD` v50 payload with exact round-trip fidelity.
+    #[test]
+    fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
+        let t = tys();
+        let mut effect_type_params = Vec::new_in(a());
+        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
+        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
+        let fn_key = ItemKey(0xfeed_face);
+        let lib_key = LibKey(ContentId([0x33; 32]));
+        let head = FnHead {
+            lib: lib_key,
+            text,
+            text_prefix: None,
+            text_inline: true,
+            container: None,
+            parent: 0,
+            own: 2,
+            declared: 2,
+            self_param: false,
+            header: RUST,
+            c_variadic: false,
+            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            cost: tc::CostContract::NONE,
+            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
+            linear_type_params: 0b01,
+            consumes_params: 0b01,
+            effect_type_params,
+            legacy_const_generics: Vec::new_in(a()),
+            inputs: Vec::new_in(a()),
+            output: t.s,
+            has_body: true,
+            module: lib_key,
+            params: Vec::new_in(a()),
+            consts: Vec::new_in(a()),
+            bounds: Vec::new_in(a()),
+            self_: SelfTy::None,
+            self_assoc: Vec::new_in(a()),
+        };
+        let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+        let bzhd = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode fn head: {e}"));
+        let ext = encode_extended_head(
+            &ExtendedHeadInput {
+                key: fn_key,
+                kind: HeadViewKind::Fn,
+                origin: DefOrigin::Item(lib_key),
+                fn_facts: Some(FnRowFacts::from_fn_head(&head, false, false)),
+                export_symbol: None,
+                link_symbol: None,
+                object_trait: None,
+                adt: None,
+                raw_bzhd: bzhd.as_slice(),
+            },
+            a(),
+        )
+        .unwrap_or_else(|e| panic!("encode BZHV: {e}"));
+        let view = HeadView::open_extended(ext.as_slice()).unwrap_or_else(|e| panic!("open BZHV: {e}"));
+        let decoded = decode(view.raw_bzhd(), Some(text), &tys_empty(), a()).unwrap_or_else(|e| panic!("decode raw_bzhd: {e}"));
+        let Head::Fn { head: back, .. } = &decoded else {
+            panic!("expected Head::Fn");
+        };
+        assert_eq!(back.effects, head.effects);
+        assert_eq!(back.linear_type_params, 0b01);
+        assert_eq!(back.consumes_params, 0b01);
+        assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
     }
 
     /// Single-pass [`encode_with_digests_into`] reusing one [`EncodeScratch`] produces bytes,
@@ -5270,6 +6479,8 @@ mod region_tests {
                 assoc: Vec::new_in(a()),
                 fns: Vec::new_in(a()),
                 flags: tc::TraitFlags(tc::TraitFlags::LIFETIME_PARAMS),
+                linear_type_params: 0,
+                effect_type_params: Vec::new_in(a()),
                 members: Vec::new_in(a()),
                 self_outlives_params,
             }

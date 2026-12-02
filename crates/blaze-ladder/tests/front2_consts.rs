@@ -1,6 +1,6 @@
 //! Constants through front2 (front2/consts.rs): each constant's body lowered and checked by
 //! the same loop as a fn's, then evaluated by blaze-consteval over front2's records. Needs the
-//! installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -38,7 +38,7 @@ fn note(s: &str) {
 #[test]
 fn constants_evaluate_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/consts/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

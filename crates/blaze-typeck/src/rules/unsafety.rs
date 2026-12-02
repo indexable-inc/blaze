@@ -42,8 +42,9 @@
 //! first.
 
 use blaze_own::{Alloc, Vec};
+use blaze_ty::unsafe_cap::UnsafeCapSet;
 
-use crate::body::{Expr, Pat, Stmt, UnOp};
+use crate::body::{BodyView, Expr, Pat, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode, UnsafeOp};
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{Edition, ExprId, ItemKey, Mutbl, PatId, Range, Safety};
@@ -52,6 +53,138 @@ use crate::rules::args_inline::TypedFinding;
 use crate::rules::target_feature::Gate;
 use crate::ty::{Ty, TyView, TypeCtx};
 use crate::world::{AdtKind, Def, World};
+
+/// Policy governing `unsafe` code and inline assembly in non-blessed crates.
+///
+/// Folded into body check options/keys (Rule 21) so toggling `--allow-unsafe` never reuses a
+/// cached body verdict built under the opposite policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnsafePolicy {
+    /// Standard Rust semantics: every crate may write `unsafe` blocks, `unsafe fn`, `unsafe impl`,
+    /// `unsafe trait`, and `asm!`.
+    #[default]
+    Allow,
+    /// Default for remote GitHub repositories unless `--allow-unsafe` (or `"allow_unsafe": true`
+    /// in a grant spec) is passed: non-blessed crates are forbidden from writing `unsafe` blocks,
+    /// `unsafe fn`, `unsafe impl`, `unsafe trait`, or `asm!`.
+    ForbidNonBlessed,
+}
+
+impl UnsafePolicy {
+    /// Returns `true` when non-blessed crates are forbidden from using `unsafe` constructs.
+    #[inline]
+    pub const fn forbids_non_blessed(self) -> bool {
+        matches!(self, UnsafePolicy::ForbidNonBlessed)
+    }
+
+    /// Single-byte tag folded into body check keys (Rule 21).
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            UnsafePolicy::Allow => 0,
+            UnsafePolicy::ForbidNonBlessed => 1,
+        }
+    }
+}
+
+/// Platform crates blessed to contain `unsafe` under [`UnsafePolicy::ForbidNonBlessed`], ONLY
+/// when verified by trusted toolchain/sysroot origin (never trusting an arbitrary crates.io or
+/// remote crate merely named `"core"` or `"std"`).
+pub const BLESSED_PLATFORM_CRATES: &[&str] = &[
+    "core",
+    "alloc",
+    "std",
+    "proc_macro",
+    "bstd",
+    "blaze_own",
+    "blaze_sys",
+    "blaze_std",
+];
+
+/// Anti-spoofing check: returns `true` iff `crate_name` is a blessed platform crate AND
+/// `is_trusted_origin` proves it came from the verified toolchain/sysroot.
+#[inline]
+pub fn is_blessed_platform_crate(crate_name: &str, is_trusted_origin: bool) -> bool {
+    is_trusted_origin && BLESSED_PLATFORM_CRATES.contains(&crate_name)
+}
+
+/// Which disallowed `unsafe` construct was found in a non-blessed crate under
+/// [`UnsafePolicy::ForbidNonBlessed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnsafeDisallowedKind {
+    UnsafeBlock,
+    UnsafeFn,
+    UnsafeImpl,
+    UnsafeTrait,
+    InlineAsm,
+}
+
+impl UnsafeDisallowedKind {
+    /// Human-readable construct name used in diagnostics.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            UnsafeDisallowedKind::UnsafeBlock => "`unsafe` block",
+            UnsafeDisallowedKind::UnsafeFn => "`unsafe fn`",
+            UnsafeDisallowedKind::UnsafeImpl => "`unsafe impl`",
+            UnsafeDisallowedKind::UnsafeTrait => "`unsafe trait`",
+            UnsafeDisallowedKind::InlineAsm => "inline assembly (`asm!`)",
+        }
+    }
+}
+
+/// Stage-2 policy diagnostic for a disallowed `unsafe` construct in a non-blessed crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UnsafeDisallowedDiag {
+    pub kind: UnsafeDisallowedKind,
+    pub at: Range,
+}
+
+impl core::fmt::Display for UnsafeDisallowedDiag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} is disallowed in non-blessed crates without `--allow-unsafe`",
+            self.kind.label()
+        )
+    }
+}
+
+/// Scans a lowered [`BodyView`] for Stage-2 disallowed constructs (`unsafe fn`, `unsafe`
+/// blocks, and inline `asm!`) when `policy` forbids `unsafe` in non-blessed crates.
+pub fn check_body_unsafe_policy<'a>(
+    body: &BodyView<'_>,
+    owner_is_unsafe_fn: bool,
+    policy: UnsafePolicy,
+    is_blessed: bool,
+    out: &mut Vec<UnsafeDisallowedDiag, Alloc<'a>>,
+) {
+    if !policy.forbids_non_blessed() || is_blessed {
+        return;
+    }
+    if owner_is_unsafe_fn {
+        out.push(UnsafeDisallowedDiag {
+            kind: UnsafeDisallowedKind::UnsafeFn,
+            at: Range::default(),
+        });
+    }
+    for (idx, expr) in body.exprs.iter().enumerate() {
+        let Ok(raw) = u32::try_from(idx) else { break };
+        let e = ExprId(raw);
+        if body.is_unsafe_block(e) {
+            out.push(UnsafeDisallowedDiag {
+                kind: UnsafeDisallowedKind::UnsafeBlock,
+                at: body.expr_range(e),
+            });
+        }
+        if matches!(expr, Expr::Asm { .. }) {
+            out.push(UnsafeDisallowedDiag {
+                kind: UnsafeDisallowedKind::InlineAsm,
+                at: body.expr_range(e),
+            });
+        }
+    }
+}
 
 /// What the unsafety pass could not decide in a body: no error and no pass, filed as "not
 /// checked" by the command that prints the body's verdict (rule 3: never quietly a pass).
@@ -87,6 +220,41 @@ impl Undecided {
     }
 }
 
+impl UnsafeOp {
+    /// Least-privilege [`UnsafeCapSet`] required to perform this unsafe operation inside a scoped
+    /// `unsafe(caps) { ... }` block (`blaze_ty::unsafe_cap`).
+    ///
+    /// Legacy unconstrained `unsafe { ... }` blocks grant [`UnsafeCapSet::ALL`], while scoped
+    /// blocks grant only the listed capabilities and reject privilege escalation.
+    #[inline]
+    pub const fn required_cap(&self) -> UnsafeCapSet {
+        match *self {
+            // Unannotated `unsafe fn` calls / `unsafe fn` pointers require `FFI` by default;
+            // callees carrying explicit capability-split contracts override this via
+            // `ScopedUnsafeOp::explicit_caps`.
+            UnsafeOp::Call(_) => UnsafeCapSet::FFI,
+            // Calling a `#[target_feature]` fn requires machine ISA assumptions (`ASM`).
+            UnsafeOp::TargetFeatureCall(_) => UnsafeCapSet::ASM,
+            // Dereferencing a raw pointer `*p` requires `RAW_PTR`.
+            UnsafeOp::RawDeref => UnsafeCapSet::RAW_PTR,
+            // Reading or writing a `static mut` requires `STATIC_MUT`.
+            UnsafeOp::MutStatic(_) => UnsafeCapSet::STATIC_MUT,
+            // Accessing an `extern` static requires both `FFI` and `STATIC_MUT`.
+            UnsafeOp::ExternStatic(_) => UnsafeCapSet::FFI.union(UnsafeCapSet::STATIC_MUT),
+            // Reading a union field reinterprets raw bytes (`TRANSMUTE`).
+            UnsafeOp::UnionField => UnsafeCapSet::TRANSMUTE,
+            // Inline assembly `asm!` requires `ASM`.
+            UnsafeOp::InlineAsm => UnsafeCapSet::ASM,
+        }
+    }
+
+    /// Returns `true` iff `granted` covers every capability required by `self`.
+    #[inline]
+    pub const fn is_allowed_by(&self, granted: UnsafeCapSet) -> bool {
+        granted.contains(self.required_cap())
+    }
+}
+
 /// The most parentheses looked through under one `&raw` (rule 18).
 const MOST_PEELS: u32 = 256;
 
@@ -100,8 +268,9 @@ enum Ctx {
     /// "unsafe_op_in_unsafe_fn warning": "the body of an unsafe function is no longer treated
     /// as an unsafe block"); before 2024 that lint is allowed by default and nothing is filed.
     UnsafeFn,
-    /// An `unsafe` block.
-    Block,
+    /// An `unsafe` block carrying its granted least-privilege [`UnsafeCapSet`]
+    /// (`UnsafeCapSet::ALL` for legacy unconstrained `unsafe { ... }`).
+    Block(UnsafeCapSet),
 }
 
 /// One expression to visit: what covers it, and whether it is the place the left side of `=`
@@ -116,15 +285,32 @@ struct Visit {
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The unsafety pass (the module doc), after the end sequence.
     pub(crate) fn unsafety(&mut self) -> Result<(), Stop> {
+        self.unsafety_with_policy(UnsafePolicy::Allow, false)
+    }
+
+    /// The unsafety pass under an explicit [`UnsafePolicy`] and anti-spoofing `is_blessed` flag.
+    ///
+    /// When `policy.forbids_non_blessed() && !is_blessed`, `unsafe fn`, `unsafe { ... }` blocks,
+    /// and `asm!` (including `naked_asm!`) are refused immediately and `unsafe` blocks do not
+    /// excuse unsafe operations inside them.
+    pub(crate) fn unsafety_with_policy(&mut self, policy: UnsafePolicy, is_blessed: bool) -> Result<(), Stop> {
         if self.errors > 0 {
             return Ok(());
         }
+        let forbid_unsafe = policy.forbids_non_blessed() && !is_blessed;
         let body = self.body;
         let alloc = self.alloc;
         // The owner's context: an `unsafe fn`'s body ("Unsafe functions"). A const, a static,
         // or a fn with no signature in the world is a safe context.
         let owner = match self.reads.fn_sig(body.owner)? {
-            Some(sig) if sig.header.safety == Safety::Unsafe => Ctx::UnsafeFn,
+            Some(sig) if sig.header.safety == Safety::Unsafe => {
+                if forbid_unsafe {
+                    self.diag(DiagCode::RequiresUnsafe, At::Body, About::Unsafe(UnsafeOp::Call(Some(body.owner))));
+                    Ctx::Safe
+                } else {
+                    Ctx::UnsafeFn
+                }
+            }
             _ => Ctx::Safe,
         };
         // The settled facts, each sorted by expression for a binary search.
@@ -168,31 +354,52 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let x = body.expr(e)?;
-            let ctx = if body.is_unsafe_block(e) { Ctx::Block } else { ctx };
-            let open = ctx != Ctx::Block;
+            let ctx = if body.is_unsafe_block(e) {
+                if forbid_unsafe {
+                    self.diag(DiagCode::RequiresUnsafe, At::Expr(e), About::Unsafe(UnsafeOp::Call(None)));
+                    Ctx::Safe
+                } else {
+                    Ctx::Block(UnsafeCapSet::ALL)
+                }
+            } else {
+                ctx
+            };
+            let open = ctx != Ctx::Block(UnsafeCapSet::ALL);
             let raw = raw_places.binary_search(&e).is_ok();
             match x {
                 Expr::Call { callee, .. } => match callees.binary_search_by_key(&e, |c| c.0) {
-                    Ok(i) => self.unsafe_call(e, callees[i].1, ctx)?,
+                    Ok(i) => {
+                        if let Some((_, k)) = callees.get(i).copied() {
+                            self.unsafe_call(e, k, ctx)?;
+                        }
+                    }
                     Err(_) => {
-                        if open && self.unsafe_fn_ptr(self.expr_ty[callee.ix()])? {
+                        if open
+                            && let Some(ty) = self.expr_ty.get(callee.ix()).copied()
+                            && self.unsafe_fn_ptr(ty)?
+                        {
                             self.refuse(ctx, At::Expr(e), UnsafeOp::Call(None));
                         }
                     }
                 },
                 Expr::MethodCall { .. } => {
-                    if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
-                        self.unsafe_call(e, callees[i].1, ctx)?;
+                    if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
+                        && let Some((_, k)) = callees.get(i).copied()
+                    {
+                        self.unsafe_call(e, k, ctx)?;
                     }
                 }
                 Expr::Unary { op: UnOp::Deref, operand } if open && !raw => {
-                    if let TyView::Ptr(..) = self.view(self.expr_ty[operand.ix()]) {
+                    if let Some(ty) = self.expr_ty.get(operand.ix()).copied()
+                        && let TyView::Ptr(..) = self.view(ty)
+                    {
                         self.refuse(ctx, At::Expr(e), UnsafeOp::RawDeref);
                     }
                 }
                 Expr::Path(_) if open && !raw => {
-                    if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0) {
-                        let (_, k, m) = statics[i];
+                    if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0)
+                        && let Some((_, k, m)) = statics.get(i).copied()
+                    {
                         let op = if m == Mutbl::Mut {
                             Some(UnsafeOp::MutStatic(k))
                         } else if self.reads.fn_sig(k)?.is_some_and(|s| s.header.safety == Safety::Unsafe) {
@@ -213,8 +420,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.refuse(ctx, At::Expr(e), UnsafeOp::UnionField);
                 }
                 // `naked_asm!` inside a `#[unsafe(naked)]` fn is safe to write without an
-                // enclosing `unsafe` block (RFC 2972: `#[unsafe(naked)]` is the unsafe boundary).
-                Expr::Asm { options, .. } if open && (options & crate::asm::ASM_NAKED) == 0 => {
+                // enclosing `unsafe` block (RFC 2972: `#[unsafe(naked)]` is the unsafe boundary),
+                // except under `UnsafePolicy::ForbidNonBlessed` where all inline assembly is refused.
+                Expr::Asm { options, .. } if forbid_unsafe || (open && (options & crate::asm::ASM_NAKED) == 0) => {
                     self.refuse(ctx, At::Expr(e), UnsafeOp::InlineAsm);
                 }
                 _ => {}
@@ -258,9 +466,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// The operation `op` at `at`, met in `ctx` (never [`Ctx::Block`]): E0133 in a safe
-    /// context; in an `unsafe fn`'s body from edition 2024 the `unsafe-op-in-unsafe-fn` lint's
-    /// finding (no level: rule 81), before 2024 nothing ([`Ctx::UnsafeFn`]).
+    /// The operation `op` at `at`, met in `ctx`: E0133 in a safe context or in a scoped
+    /// `unsafe(caps)` block that lacks `op.required_cap()`; in an `unsafe fn`'s body from edition
+    /// 2024 the `unsafe-op-in-unsafe-fn` lint's finding (no level: rule 81), before 2024 nothing
+    /// ([`Ctx::UnsafeFn`]).
     fn refuse(&mut self, ctx: Ctx, at: At, op: UnsafeOp) {
         match ctx {
             Ctx::Safe => self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op)),
@@ -268,7 +477,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let at = self.range_of(at);
                 self.typed_findings.push(TypedFinding::UnsafeOpInUnsafeFn { op, at });
             }
-            Ctx::UnsafeFn | Ctx::Block => {}
+            Ctx::UnsafeFn => {}
+            Ctx::Block(granted) => {
+                if !op.is_allowed_by(granted) {
+                    self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op));
+                }
+            }
         }
     }
 
@@ -280,7 +494,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let files = match ctx {
             Ctx::Safe => true,
             Ctx::UnsafeFn => self.body.edition >= Edition::E2024,
-            Ctx::Block => false,
+            Ctx::Block(granted) => !granted.contains(UnsafeCapSet::ALL),
         };
         if !files {
             return Ok(());
@@ -343,7 +557,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// pattern of a union struct pattern that is not `_` ("Unions", "Pattern matching on
     /// unions").
     fn union_pats(&mut self, p: PatId, ctx: Ctx, stack: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
-        if ctx == Ctx::Block || (ctx == Ctx::UnsafeFn && self.body.edition < Edition::E2024) {
+        if matches!(ctx, Ctx::Block(granted) if UnsafeOp::UnionField.is_allowed_by(granted))
+            || (ctx == Ctx::UnsafeFn && self.body.edition < Edition::E2024)
+        {
             return Ok(());
         }
         let body = self.body;
@@ -364,7 +580,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Pat::Struct { fields, .. } => {
                     let fields = body.field_pat_list(fields)?;
-                    if self.is_union(self.pat_ty[p.ix()])? {
+                    if let Some(ty) = self.pat_ty.get(p.ix()).copied()
+                        && self.is_union(ty)?
+                    {
                         if fields.iter().any(|f| !matches!(body.pat(f.pat), Ok(Pat::Wild))) {
                             self.refuse(ctx, At::Pat(p), UnsafeOp::UnionField);
                         }
@@ -392,5 +610,88 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Err(CheckError::Limit(Limit::Table).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_ty::unsafe_cap::UnsafeCapSet;
+
+    use crate::diag::UnsafeOp;
+    use crate::ids::ItemKey;
+
+    #[test]
+    fn unsafe_op_maps_to_least_privilege_capabilities() {
+        let item = ItemKey(0xDEAD_BEEF);
+
+        assert_eq!(UnsafeOp::Call(Some(item)).required_cap(), UnsafeCapSet::FFI);
+        assert_eq!(UnsafeOp::Call(None).required_cap(), UnsafeCapSet::FFI);
+        assert_eq!(UnsafeOp::TargetFeatureCall(item).required_cap(), UnsafeCapSet::ASM);
+        assert_eq!(UnsafeOp::RawDeref.required_cap(), UnsafeCapSet::RAW_PTR);
+        assert_eq!(UnsafeOp::MutStatic(item).required_cap(), UnsafeCapSet::STATIC_MUT);
+        assert_eq!(
+            UnsafeOp::ExternStatic(item).required_cap(),
+            UnsafeCapSet::FFI.union(UnsafeCapSet::STATIC_MUT)
+        );
+        assert_eq!(UnsafeOp::UnionField.required_cap(), UnsafeCapSet::TRANSMUTE);
+        assert_eq!(UnsafeOp::InlineAsm.required_cap(), UnsafeCapSet::ASM);
+
+        // Legacy `unsafe { ... }` (`UnsafeCapSet::ALL`) permits every UnsafeOp.
+        let all_ops = [
+            UnsafeOp::Call(Some(item)),
+            UnsafeOp::Call(None),
+            UnsafeOp::TargetFeatureCall(item),
+            UnsafeOp::RawDeref,
+            UnsafeOp::MutStatic(item),
+            UnsafeOp::ExternStatic(item),
+            UnsafeOp::UnionField,
+            UnsafeOp::InlineAsm,
+        ];
+        for op in all_ops {
+            assert!(op.is_allowed_by(UnsafeCapSet::ALL));
+            assert!(!op.is_allowed_by(UnsafeCapSet::NONE));
+            assert!(!op.is_allowed_by(UnsafeCapSet::BOUNDS));
+        }
+
+        // Scoped `unsafe(raw_ptr)` allows RawDeref only, denying UnionField/InlineAsm/FFI.
+        assert!(UnsafeOp::RawDeref.is_allowed_by(UnsafeCapSet::RAW_PTR));
+        assert!(!UnsafeOp::UnionField.is_allowed_by(UnsafeCapSet::RAW_PTR));
+        assert!(!UnsafeOp::InlineAsm.is_allowed_by(UnsafeCapSet::RAW_PTR));
+        assert!(!UnsafeOp::Call(Some(item)).is_allowed_by(UnsafeCapSet::RAW_PTR));
+        assert!(!UnsafeOp::ExternStatic(item).is_allowed_by(UnsafeCapSet::FFI));
+        assert!(
+            UnsafeOp::ExternStatic(item)
+                .is_allowed_by(UnsafeCapSet::FFI.union(UnsafeCapSet::STATIC_MUT))
+        );
+    }
+
+    #[test]
+    fn blessed_platform_crates_require_trusted_origin() {
+        use super::{UnsafeDisallowedDiag, UnsafeDisallowedKind, UnsafePolicy, is_blessed_platform_crate};
+        use crate::ids::Range;
+
+        assert!(is_blessed_platform_crate("core", true));
+        assert!(is_blessed_platform_crate("std", true));
+        assert!(is_blessed_platform_crate("bstd", true));
+        assert!(is_blessed_platform_crate("blaze_own", true));
+        assert!(is_blessed_platform_crate("blaze_sys", true));
+        assert!(is_blessed_platform_crate("blaze_std", true));
+        // Anti-spoofing: a crates.io or remote crate merely named `core` is NEVER blessed.
+        assert!(!is_blessed_platform_crate("core", false));
+        assert!(!is_blessed_platform_crate("std", false));
+        assert!(!is_blessed_platform_crate("bstd", false));
+        assert!(!is_blessed_platform_crate("evil_crate", true));
+
+        assert!(!UnsafePolicy::Allow.forbids_non_blessed());
+        assert!(UnsafePolicy::ForbidNonBlessed.forbids_non_blessed());
+        assert_ne!(UnsafePolicy::Allow.tag(), UnsafePolicy::ForbidNonBlessed.tag());
+
+        let diag = UnsafeDisallowedDiag {
+            kind: UnsafeDisallowedKind::UnsafeBlock,
+            at: Range { start: 0, end: 10 },
+        };
+        let alloc = blaze_own::testing::heap().alloc();
+        let rendered = blaze_own::format_in!(alloc, "{diag}");
+        assert!(rendered.as_str().contains("--allow-unsafe"));
     }
 }

@@ -1488,20 +1488,24 @@ mod tree_spelling_tests {
 
         // Simulated `configure` output (`Makefile` / `config.status`) recording effective `CFLAGS`
         // and `LDFLAGS` must pass step 6's host-path check with zero `TreeRan::HostPath` matches.
-        let generated_makefile = std::format!(
-            "CFLAGS = {}\nCXXFLAGS = {}\nCPPFLAGS = {}\nASFLAGS = {}\nLDFLAGS = {}\n",
-            lookup(&mixed_vars, "CFLAGS").unwrap_or(""),
-            lookup(&mixed_vars, "CXXFLAGS").unwrap_or(""),
-            lookup(&mixed_vars, "CPPFLAGS").unwrap_or(""),
-            lookup(&mixed_vars, "ASFLAGS").unwrap_or(""),
-            lookup(&mixed_vars, "LDFLAGS").unwrap_or(""),
+        let mut generated_makefile = String::new_in(alloc);
+        let _ = core::fmt::Write::write_fmt(
+            &mut generated_makefile,
+            format_args!(
+                "CFLAGS = {}\nCXXFLAGS = {}\nCPPFLAGS = {}\nASFLAGS = {}\nLDFLAGS = {}\n",
+                lookup(&mixed_vars, "CFLAGS").unwrap_or(""),
+                lookup(&mixed_vars, "CXXFLAGS").unwrap_or(""),
+                lookup(&mixed_vars, "CPPFLAGS").unwrap_or(""),
+                lookup(&mixed_vars, "ASFLAGS").unwrap_or(""),
+                lookup(&mixed_vars, "LDFLAGS").unwrap_or(""),
+            ),
         );
         let leaked_host = shown
             .iter()
             .map(|(_, host)| *host)
             .find(|host| holds(generated_makefile.as_bytes(), host.as_bytes()))
             .or_else(|| holds(generated_makefile.as_bytes(), folder.as_bytes()).then_some(folder));
-        assert_eq!(leaked_host, None, "generated Makefile must not contain any host folder: {generated_makefile}");
+        assert_eq!(leaked_host, None, "generated Makefile must not contain any host folder: {}", generated_makefile.as_str());
 
         // Existing `CCC_OVERRIDE_OPTIONS` is preserved after our per-invocation config/rewrites.
         let mut preset_override: AVec<'_, (AString<'_>, AString<'_>)> = Vec::new_in(alloc);
@@ -1555,10 +1559,11 @@ mod tree_spelling_tests {
             demand: &[],
         };
         let read_roots = tree.read_roots(alloc);
-        let hosts: std::vec::Vec<&str> = read_roots.iter().map(|(h, _)| *h).collect();
+        let mut hosts: AVec<'_, &str> = Vec::with_capacity_in(read_roots.len(), alloc);
+        hosts.extend(read_roots.iter().map(|(h, _)| *h));
         assert_eq!(
-            hosts,
-            std::vec![pkg.host, sdk.host, sdk_extra.host, sdk_lib.host, extra_unique.host, shelf.host],
+            hosts.as_slice(),
+            &[pkg.host, sdk.host, sdk_extra.host, sdk_lib.host, extra_unique.host, shelf.host][..],
             "duplicate SDK/rpath roots must be deduplicated cleanly"
         );
 

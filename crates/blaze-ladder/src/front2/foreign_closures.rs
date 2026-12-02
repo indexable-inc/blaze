@@ -143,6 +143,11 @@ impl<A: Allocator + Copy> ClosureRows<A> {
         row.got.map_err(Missing::Refused)
     }
 
+    /// Whether `owner`'s checked closures have been filed in this table.
+    pub fn has_owner(&self, owner: ItemKey) -> bool {
+        self.owners.binary_search_by_key(&owner, |o| o.0).is_ok()
+    }
+
     /// How many owners filed rows.
     pub fn owners(&self) -> usize {
         self.owners.len()

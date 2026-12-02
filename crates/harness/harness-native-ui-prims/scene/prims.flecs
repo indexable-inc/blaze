@@ -1,4 +1,4 @@
-// The primitives (docs/ui-model.md section 2): every view is a tree of instances of these prefabs. Each is made of small
+// The primitives (den:docs/ui-model.md section 2): every view is a tree of instances of these prefabs. Each is made of small
 // components and says only what it adds to its base; an instance says only what differs from its prefab.
 //
 // They live in the `ui` scope (`ui.Row`, `ui.Words`), declared inside a `ui { }` block (flecs 4.2 refuses dotted names

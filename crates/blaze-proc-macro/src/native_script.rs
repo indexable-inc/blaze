@@ -752,17 +752,69 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         _ => blaze_build_script::Jobs::One,
     };
     let run_env = script.env.for_run(jobs, alloc);
+    // Stage the deterministic, zero-rustc `pinned-rustc-<sha256>.sh` shim beside the file area
+    // (`<store>/build-script/`) so confined native build scripts can invoke `$RUSTC` (e.g.
+    // `libc`'s `$RUSTC --version`) without ever touching host `rustc` (Rule 1 + Rule 9).
+    let shim_dir = Path::new(script.files).parent().ok_or_else(|| NativeScriptError::Files {
+        folder: script.files.to_owned(),
+        why: "the native file area has no parent directory to stage the pinned-rustc shim".to_owned(),
+    })?;
+    let host = run_env
+        .vars
+        .iter()
+        .find(|(k, _)| k.as_str() == "HOST")
+        .map_or("", |(_, v)| v.as_str());
+    let target = run_env
+        .vars
+        .iter()
+        .find(|(k, _)| k.as_str() == "TARGET")
+        .map_or(host, |(_, v)| v.as_str());
+    let pinned_rustc = crate::script::stage_pinned_rustc_shim_in(
+        shim_dir,
+        host,
+        target,
+        run_env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|err| match err {
+        crate::script::PinnedRustcStageError::OpenStore { dir, mode } => NativeScriptError::Files {
+            folder: dir.display().to_string(),
+            why: format!("mode {mode:o} lets group or others write it, so no pinned-rustc shim is staged there"),
+        },
+        crate::script::PinnedRustcStageError::Io { path, why } => NativeScriptError::Files {
+            folder: path.display().to_string(),
+            why,
+        },
+    })?;
+    let pinned_rustc_str = pinned_rustc
+        .to_str()
+        .ok_or_else(|| NativeScriptError::Files {
+            folder: pinned_rustc.display().to_string(),
+            why: "staged pinned-rustc shim path is not UTF-8".to_owned(),
+        })?
+        .to_owned();
+    let mut sh_helpers: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    let mut sh_reads: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    crate::script::append_posix_sh_confinement(&mut sh_helpers, &mut sh_reads);
+
     let mut vars: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
+    let mut saw_rustc = false;
     for (name, value) in run_env.vars.iter() {
-        // `RUSTC` is the keyed environment's (`rustc`, found by no search: `PATH` names no
-        // folder holding it): no rustc is granted to a native script (rule 1).
+        // `RUSTC` points to the staged zero-rustc pinned toolchain shim (`pinned-rustc-<sha256>.sh`),
+        // never host `rustc` (Rule 1 + Rule 9).
         let value = match name.as_str() {
             "OUT_DIR" => c.out_dir,
             "CARGO_MANIFEST_DIR" => c.package,
             "CARGO_MANIFEST_PATH" => manifest.as_str(),
+            "RUSTC" => {
+                saw_rustc = true;
+                pinned_rustc_str.as_str()
+            }
             _ => value.as_str(),
         };
         vars.push((name.as_str(), value));
+    }
+    if !saw_rustc {
+        vars.push(("RUSTC", pinned_rustc_str.as_str()));
     }
     let toolchain = c_env(c, alloc);
     let mut cleaned_flags: AVec<'a, AString<'a>> = Vec::new_in(alloc);
@@ -856,25 +908,36 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         }
     }
     let exec: AVec<'a, &str> = {
-        let mut out = Vec::new_in(alloc);
+        fn push_exec<'a, 's>(out: &mut AVec<'a, &'s str>, path: &'s str) {
+            if !out.iter().any(|existing| *existing == path) {
+                out.push(path);
+            }
+        }
+        let mut out: AVec<'a, &str> = Vec::new_in(alloc);
         for path in exec.iter() {
-            out.push(path.as_str());
+            push_exec(&mut out, path.as_str());
         }
         if let Some((_, dsym_bin)) = dsymutil {
-            out.push(dsym_bin.as_str());
+            push_exec(&mut out, dsym_bin.as_str());
         }
         if xcode_dev_dir.is_some() {
-            out.push("/Applications/Xcode.app/Contents/Developer/usr/bin/gnumake");
+            push_exec(&mut out, "/Applications/Xcode.app/Contents/Developer/usr/bin/gnumake");
         }
         if runs_out_dir && Path::new("/usr/bin/cmp").is_file() {
-            out.push("/usr/bin/cmp");
+            push_exec(&mut out, "/usr/bin/cmp");
         }
         // The fact shim (N7), started through its links.
         if let Some(facts) = script.facts {
-            out.push(facts.shim.as_str());
+            push_exec(&mut out, facts.shim.as_str());
             for link in facts.links.iter() {
-                out.push(link.as_str());
+                push_exec(&mut out, link.as_str());
             }
+        }
+        // The staged zero-rustc pinned toolchain shim and its POSIX `/bin/sh` interpreter
+        // (Rule 1 + Rule 9): granted literal execute + read, never exposing the parent store dir.
+        push_exec(&mut out, pinned_rustc_str.as_str());
+        for helper in sh_helpers.iter() {
+            push_exec(&mut out, helper.as_str());
         }
         out
     };
@@ -894,6 +957,9 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         for folder in tool.read_folders() {
             reads.push(folder);
         }
+    }
+    for folder in sh_reads.iter() {
+        reads.push(folder.as_str());
     }
     let out_only = [c.out_dir];
     let exec_under: &[&str] = if runs_out_dir { &out_only } else { &[] };

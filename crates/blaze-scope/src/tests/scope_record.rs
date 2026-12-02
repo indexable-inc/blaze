@@ -172,7 +172,7 @@ fn record_of(parts: &Parts<'_>, g: blaze_own::Bump<'static>) -> &'static [u8] {
 }
 
 fn base<'p>(name: &'p str, root: ItemKey) -> Parts<'p> {
-    Parts { key: crate_key(7), root, edition: Edition::E2021, proc_key: None, errored: false, name, reaches: &[], modules: &[], enums: &[], macros: &[] }
+    Parts { key: crate_key(7), root, edition: Edition::E2021, proc_key: None, errored: false, name, reaches: &[], modules: &[], enums: &[], macros: &[], macro_effects: None }
 }
 
 /// The generated records: (what each is, its bytes, 16-aligned).
@@ -589,5 +589,48 @@ fn previous_scope_version_9_is_rejected() {
     assert!(
         matches!(Verified::check(aligned_bytes), Err(RecordRead::NotThisRecord)),
         "version-9 CrateScope record must be rejected as NotThisRecord"
+    );
+}
+
+#[test]
+fn previous_scope_version_10_is_rejected_and_macro_effects_round_trip_v11() {
+    use blaze_file_items::nested::MacroEffect;
+
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let root = key("root_v11", 0);
+    let m_none = key("mac_none", 1);
+    let m_surface = key("mac_surface", 2);
+    let m_binds = key("mac_binds", 3);
+    let m_any = key("mac_any", 4);
+    let macros = [
+        (m_none, MacroSrc { name: "m_none", body: MacroBody::Rules("() => { 0 }"), module: root, export: true, local_inner: false, dollar_crate: None }),
+        (m_surface, MacroSrc { name: "m_surface", body: MacroBody::Rules("() => { impl A for B {} }"), module: root, export: true, local_inner: false, dollar_crate: None }),
+        (m_binds, MacroSrc { name: "m_binds", body: MacroBody::Rules("() => { macro_rules! x { () => {} } }"), module: root, export: true, local_inner: false, dollar_crate: None }),
+        (m_any, MacroSrc { name: "m_any", body: MacroBody::Proc { kind: ProcKind::FnLike, helpers: "" }, module: root, export: true, local_inner: false, dollar_crate: None }),
+    ];
+    let mut effects = [
+        (m_none, MacroEffect::NONE),
+        (m_surface, MacroEffect { emits_surface: true, binds_at_top: false }),
+        (m_binds, MacroEffect { emits_surface: false, binds_at_top: true }),
+        (m_any, MacroEffect::ANY),
+    ];
+    effects.sort_unstable_by_key(|e| e.0);
+    let parts = Parts { macros: &macros, macro_effects: Some(&effects), ..base("v11_effects", root) };
+    let bytes = write(&parts, g).unwrap_or_else(|e| panic!("write v11: {e}"));
+    let aligned_bytes = aligned(&bytes, bump);
+    let rec = DepRecord::open(Verified::check(aligned_bytes).expect("check v11"));
+    for &(def, want) in &effects {
+        assert_eq!(rec.macro_effect(def), Some(want), "persisted MacroEffect mismatch for {def:?}");
+    }
+    assert_eq!(rec.macro_effect(key("absent", 99)), None);
+
+    // Reject version 10.
+    let mut old_ver = bytes.to_vec();
+    old_ver[4..8].copy_from_slice(&10u32.to_le_bytes());
+    let old_aligned = aligned(&old_ver, bump);
+    assert!(
+        matches!(Verified::check(old_aligned), Err(RecordRead::NotThisRecord)),
+        "version-10 CrateScope record must be rejected as NotThisRecord"
     );
 }

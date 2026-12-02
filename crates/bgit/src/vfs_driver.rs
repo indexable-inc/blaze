@@ -116,8 +116,16 @@ fn write_mount_info(info: &MountInfo) -> io::Result<()> {
         info.port
     );
     let tmp = info.state_dir.join("mount.info.tmp");
+    let mut committed = false;
+    defer {
+        if !committed {
+            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+        }
+    }
     fs::write(&tmp, body)?;
-    fs::rename(tmp, info.state_dir.join("mount.info"))
+    fs::rename(&tmp, info.state_dir.join("mount.info"))?;
+    committed = true;
+    Ok(())
 }
 
 fn list_active_mounts() -> io::Result<Vec<MountInfo>> {
@@ -281,6 +289,12 @@ pub(crate) fn spawn_background_mount(
     fs::create_dir_all(&state_dir)?;
     let ready_file = state_dir.join("ready");
     remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
+    let mut ready_cleaned = false;
+    defer {
+        if !ready_cleaned {
+            _ = remove_file_if_present(&ready_file, FsOp::RemoveFile);
+        }
+    }
     remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile)?;
 
     let exe = resolve_bgit_binary();
@@ -311,6 +325,7 @@ pub(crate) fn spawn_background_mount(
             && !text.is_empty()
         {
             remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
+            ready_cleaned = true;
             if let Some(rest) = text.strip_prefix("ok\t") {
                 let parts: Vec<&str> = rest.trim().split('\t').collect();
                 let port = parts.first().copied().unwrap_or("?");
@@ -452,9 +467,16 @@ impl<'a> SharedVfsState<'a> {
             &mut buf,
         );
         let tmp = self.state_dir.join("overlay.bgov.tmp");
+        let mut committed = false;
+        defer {
+            if !committed {
+                _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+            }
+        }
         fs::write(&tmp, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &tmp))?;
         let dst = self.state_dir.join("overlay.bgov");
         fs::rename(&tmp, &dst).map_err(fs_err(FsOp::RenameStateFile, &dst))?;
+        committed = true;
         self.last_published_gen = generation;
         Ok(())
     }
@@ -566,6 +588,14 @@ fn serve_vfs_mount<'a>(
         port,
     };
     write_mount_info(&info)?;
+    let mut registry_cleaned = false;
+    defer {
+        if !registry_cleaned {
+            _ = remove_file_if_present(&state_dir.join("mount.info"), FsOp::RemoveFile);
+            _ = remove_file_if_present(&state_dir.join("overlay.bgov"), FsOp::RemoveFile);
+            _ = remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile);
+        }
+    }
 
     // Write initial clean `overlay.bgov` (gen = 0).
     let mut init_buf = OwnVec::new_in(alloc);
@@ -624,9 +654,19 @@ fn serve_vfs_mount<'a>(
                     mounted_ref.store(true, Ordering::Release);
                     if let Some(rf) = ready_file {
                         let tmp = rf.with_extension("tmp");
-                        fs::write(&tmp, format!("ok\t{port}\t{pid}\t{head_desc_ref}\n"))
+                        let mut committed = false;
+                        defer {
+                            if !committed {
+                                _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+                            }
+                        }
+                        let res = fs::write(&tmp, format!("ok\t{port}\t{pid}\t{head_desc_ref}\n"))
                             .map_err(fs_err(FsOp::WriteStateFile, &tmp))
-                            .and_then(|()| fs::rename(&tmp, rf).map_err(fs_err(FsOp::RenameStateFile, rf)))
+                            .and_then(|()| fs::rename(&tmp, rf).map_err(fs_err(FsOp::RenameStateFile, rf)));
+                        if res.is_ok() {
+                            committed = true;
+                        }
+                        res
                     } else {
                         eprintln!(
                             "bgit VFS mounted at {} ({head_desc_ref}, 127.0.0.1:{port}, 0 files materialized). Run `bgit unmount {}` to stop.",
@@ -779,6 +819,7 @@ fn serve_vfs_mount<'a>(
     });
 
     // Registry cleanup runs whether serving failed or not, then the first error is returned.
+    registry_cleaned = true;
     let cleaned = remove_file_if_present(&state_dir.join("mount.info"), FsOp::RemoveFile)
         .and_then(|()| remove_file_if_present(&state_dir.join("overlay.bgov"), FsOp::RemoveFile))
         .and_then(|()| remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile));

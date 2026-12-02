@@ -19,15 +19,14 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec, soa};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled, for_each_operand_use, for_each_use},
+    dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_operand_use, for_each_use},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
-    op::{Field, Layout},
     verify,
 };
 
@@ -179,8 +178,35 @@ fn at_head(s: &[usize], i: usize) -> usize {
 }
 
 #[inline]
-fn at_bool(s: &[bool], i: usize) -> bool {
-    s.get(i).copied().unwrap_or(false)
+fn has_flag8(s: &[u8], i: usize, bit: u8) -> bool {
+    (at_u8(s, i) & bit) != 0
+}
+
+#[inline]
+fn set_flag8(s: &mut [u8], i: usize, bit: u8, val: bool) {
+    if let Some(slot) = s.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+}
+
+#[inline]
+fn has_flag16(s: &[u16], i: usize, bit: u16) -> bool {
+    (at_u16(s, i) & bit) != 0
+}
+
+#[inline]
+fn set_flag16(s: &mut [u16], i: usize, bit: u16, val: bool) {
+    if let Some(slot) = s.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
 }
 
 #[inline]
@@ -263,8 +289,8 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
 
     let total_words = blocks * words;
-    let mut upward_use = filled(total_words, 0u64, &alloc);
-    let mut live_in = filled(total_words, 0u64, &alloc);
+    let mut sets: Soa<(u64, u64), A> = Soa::from_elem_in((0u64, 0u64), total_words, alloc);
+    let (upward_use, live_in) = sets.columns_mut();
     let mut live_out = filled(total_words, 0u64, &alloc);
     let mut succ_starts: Vec<usize, A> = Vec::with_capacity_in(blocks + 1, alloc);
     let mut succ_blocks: Vec<usize, A> = Vec::with_capacity_in(blocks * 2, alloc);
@@ -281,7 +307,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                         && (vi < range.start || vi >= range.end)
                         && is_gpr_live_pressure(view, vi)
                     {
-                        bit_set(&mut upward_use, base, vi);
+                        bit_set(upward_use, base, vi);
                     }
                 }
                 Item::Edge(edge) => {
@@ -296,7 +322,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                                 && (vi < range.start || vi >= range.end)
                                 && is_gpr_live_pressure(view, vi)
                             {
-                                bit_set(&mut upward_use, base, vi);
+                                bit_set(upward_use, base, vi);
                             }
                         }
                     }
@@ -306,8 +332,8 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
     succ_starts.push(succ_blocks.len());
 
-    for i in 0..total_words {
-        set_at(&mut live_in, i, at_u64(&upward_use, i));
+    for (dst, &src) in live_in.iter_mut().zip(upward_use.iter()) {
+        *dst = src;
     }
 
     for _ in 0..MAX_LIVENESS_ITERS {
@@ -321,7 +347,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                 let s = at_usize(&succ_blocks, idx);
                 let s_base = s * words;
                 for w in 0..words {
-                    let incoming = at_u64(&live_in, s_base + w);
+                    let incoming = at_u64(live_in, s_base + w);
                     if incoming != 0 {
                         let prev = at_u64(&live_out, b_base + w);
                         let next = prev | incoming;
@@ -359,10 +385,10 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                     };
                     out_w &= !def_mask;
                 }
-                let prev = at_u64(&live_in, b_base + w);
-                let next = at_u64(&upward_use, b_base + w) | out_w;
+                let prev = at_u64(live_in, b_base + w);
+                let next = at_u64(upward_use, b_base + w) | out_w;
                 if next != prev {
-                    set_at(&mut live_in, b_base + w, next);
+                    set_at(live_in, b_base + w, next);
                     changed = true;
                 }
             }
@@ -421,30 +447,86 @@ fn is_folded_ptr_add_offset(view: &View<'_>, off: usize) -> bool {
     view.op(inner) == Op::Iconst || is_folded_shl_shift(view, inner)
 }
 
+/// Packed replacement-parameter linked-list node (collapses parallel `param`/`next` Vecs).
+#[derive(Clone, Copy, Debug)]
+struct RepEdge {
+    param: usize,
+    next: usize,
+}
+
+const FUNC_SEG_LIVE_OUT: u8 = 1 << 0;
+const FUNC_LOOP_REPLACED_PARAM: u8 = 1 << 1;
+
+soa! {
+    /// Per-function SSA-value scheduling & liveness state packed into one single-slab SoA.
+    #[derive(Clone, Copy, Debug)]
+    struct FuncInstRow, FuncInstSoa, FuncInstRef {
+        use_block: u32 => use_blocks / use_blocks_mut,
+        last_use_inst: u32 => last_use_insts / last_use_insts_mut,
+        same_block_val_uses: u32 => same_block_val_uses / same_block_val_uses_mut,
+        seg_rem_uses: u32 => seg_rem_uses / seg_rem_uses_mut,
+        seg_stamp: u32 => seg_stamps / seg_stamps_mut,
+        rep_param_stamp: u32 => rep_param_stamps / rep_param_stamps_mut,
+        global_rep_head: usize => global_rep_heads / global_rep_heads_mut,
+        val_map: u32 => val_maps / val_maps_mut,
+        blk_last_use: u32 => blk_last_uses / blk_last_uses_mut,
+        blk_stamp: u32 => blk_stamps / blk_stamps_mut,
+        rem_non_exit_uses: u16 => rem_non_exit_uses / rem_non_exit_uses_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
+const SEG_IS_LOAD: u16 = 1 << 0;
+const SEG_DEFINES_LIVE: u16 = 1 << 1;
+const SEG_FOLDED_ADDR: u16 = 1 << 2;
+const SEG_ONLY_FEEDS_EXIT: u16 = 1 << 3;
+const SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP: u16 = 1 << 4;
+const SEG_EXIT_LEAF: u16 = 1 << 5;
+const SEG_IV_TERM_UPDATE: u16 = 1 << 6;
+const SEG_IS_LOAD_ADDR: u16 = 1 << 7;
+const SEG_SELECT_ZERO_EQ: u16 = 1 << 8;
+
+soa! {
+    /// Per-segment instruction DAG & heuristic metadata packed into one single-slab SoA.
+    #[derive(Clone, Copy, Debug)]
+    struct SegInstRow, SegInstSoa, SegInstRef {
+        pred_rem: u32 => pred_rems / pred_rems_mut,
+        lat: u32 => lats / lats_mut,
+        intra_val_uses: u32 => intra_val_uses / intra_val_uses_mut,
+        height: u32 => heights / heights_mut,
+        ready_at: u32 => ready_ats / ready_ats_mut,
+        rep_head: usize => rep_heads / rep_heads_mut,
+        select_fam: Option<(u32, u32)> => select_fams / select_fams_mut,
+        flags: u16 => flags / flags_mut,
+    }
+}
+
 #[inline]
 fn is_folded_addr_inst(
     vi: usize,
     seg_start: usize,
     seg_end: usize,
-    is_folded_addr: &[bool],
+    seg_flags: &[u16],
 ) -> bool {
-    vi >= seg_start && vi < seg_end && at_bool(is_folded_addr, vi - seg_start)
+    vi >= seg_start && vi < seg_end && has_flag16(seg_flags, vi - seg_start, SEG_FOLDED_ADDR)
 }
 
 #[inline]
-fn calc_live_delta(
+fn calc_live_delta<A: Allocator>(
     view: &View<'_>,
     cand: usize,
     seg_start: usize,
     seg_end: usize,
-    inst_defines_live: &[bool],
-    is_folded_addr: &[bool],
+    seg: &SegInstSoa<A>,
+    func: &FuncInstSoa<A>,
     op_starts: &[usize],
     inst_ops: &[usize],
-    seg_rem_uses: &[u32],
-    seg_live_out: &[bool],
 ) -> i32 {
-    let mut delta: i32 = if at_bool(inst_defines_live, cand) && !at_bool(is_folded_addr, cand) {
+    let seg_flags = seg.flags();
+    let func_flags = func.flags();
+    let seg_rem_uses = func.seg_rem_uses();
+    let cand_flags = at_u16(seg_flags, cand);
+    let mut delta: i32 = if (cand_flags & SEG_DEFINES_LIVE) != 0 && (cand_flags & SEG_FOLDED_ADDR) == 0 {
         1
     } else {
         0
@@ -454,8 +536,8 @@ fn calc_live_delta(
     for idx in start..end {
         let vi = at_usize(inst_ops, idx);
         if at_u32(seg_rem_uses, vi) == 1
-            && !at_bool(seg_live_out, vi)
-            && !is_folded_addr_inst(vi, seg_start, seg_end, is_folded_addr)
+            && !has_flag8(func_flags, vi, FUNC_SEG_LIVE_OUT)
+            && !is_folded_addr_inst(vi, seg_start, seg_end, seg_flags)
             && counts_for_live_pressure(Ty(at_u16(view.tys, vi)), view.op(vi))
         {
             delta -= 1;
@@ -546,50 +628,34 @@ fn block_of_inst(view: &View<'_>, inst: usize) -> usize {
         .saturating_sub(1)
 }
 
-/// Whole-function loop-carried block-parameter replacement edges computed once per function.
-struct GlobalLoopReps<A: Allocator> {
-    is_loop_replaced_param: Vec<bool, A>,
-    head: Vec<usize, A>,
-    param: Vec<usize, A>,
-    next: Vec<usize, A>,
-}
-
-struct KillCtx<'a> {
+struct KillCtx<'a, A: Allocator> {
     seg_start: usize,
-    only_feeds_exit: &'a [bool],
-    is_iv_term_update: &'a [bool],
-    is_exit_leaf: &'a [bool],
-    is_load: &'a [bool],
+    cur_stamp: u32,
+    seg: &'a SegInstSoa<A>,
+    func: &'a FuncInstSoa<A>,
     op_starts: &'a [usize],
     inst_ops: &'a [usize],
-    rem_non_exit_uses: &'a [u16],
-    seg_rem_uses: &'a [u32],
-    seg_stamp: &'a [u32],
-    seg_live_out: &'a [bool],
-    rep_param_stamp: &'a [u32],
-    is_loop_replaced_param: &'a [bool],
-    cur_stamp: u32,
-    rep_head: &'a [usize],
-    rep_param: &'a [usize],
-    rep_next: &'a [usize],
-    global_rep_head: &'a [usize],
-    global_rep_param: &'a [usize],
-    global_rep_next: &'a [usize],
+    rep_edges: &'a [RepEdge],
+    global_rep_edges: &'a [RepEdge],
 }
 
-impl KillCtx<'_> {
+impl<A: Allocator> KillCtx<'_, A> {
     #[inline]
     fn replaces_live_param(
         &self,
         start: usize,
         end: usize,
         mut cur: usize,
-        rep_param: &[usize],
-        rep_next: &[usize],
+        edges: &[RepEdge],
     ) -> bool {
+        let seg_stamp = self.func.seg_stamps();
+        let seg_rem_uses = self.func.seg_rem_uses();
         while cur != usize::MAX {
-            let p = at_usize(rep_param, cur);
-            if at_u32(self.seg_stamp, p) == self.cur_stamp {
+            let Some(&edge) = edges.get(cur) else {
+                break;
+            };
+            let p = edge.param;
+            if at_u32(seg_stamp, p) == self.cur_stamp {
                 let mut self_reads = 0u32;
                 for idx in start..end {
                     if at_usize(self.inst_ops, idx) == p {
@@ -597,11 +663,11 @@ impl KillCtx<'_> {
                         break;
                     }
                 }
-                if at_u32(self.seg_rem_uses, p) > self_reads {
+                if at_u32(seg_rem_uses, p) > self_reads {
                     return true;
                 }
             }
-            cur = at_head(rep_next, cur);
+            cur = edge.next;
         }
         false
     }
@@ -613,46 +679,49 @@ impl KillCtx<'_> {
         if self.replaces_live_param(
             start,
             end,
-            at_head(self.rep_head, cand),
-            self.rep_param,
-            self.rep_next,
+            at_head(self.seg.rep_heads(), cand),
+            self.rep_edges,
         ) {
             return true;
         }
-        if at_bool(self.is_iv_term_update, cand) {
+        let cflags = at_u16(self.seg.flags(), cand);
+        if (cflags & SEG_IV_TERM_UPDATE) != 0 {
             return self.replaces_live_param(
                 start,
                 end,
-                at_head(self.global_rep_head, self.seg_start + cand),
-                self.global_rep_param,
-                self.global_rep_next,
+                at_head(self.func.global_rep_heads(), self.seg_start + cand),
+                self.global_rep_edges,
             );
         }
-        if !at_bool(self.only_feeds_exit, cand) {
+        if (cflags & SEG_ONLY_FEEDS_EXIT) == 0 {
             return false;
         }
-        let leaf = at_bool(self.is_exit_leaf, cand);
+        let leaf = (cflags & SEG_EXIT_LEAF) != 0;
         // Defer non-`Load` exit-only intermediates (e.g. bitfield extractions from a loaded
         // packed word) as well as exit leaves until non-exit readers of a non-live-out operand
         // finish, so the operand and its extracted children do not stay live together.
         // Non-leaf `Op::Load` ops keep full ILP unless reading/replacing a live loop param.
-        let defer_non_liveout = leaf || !at_bool(self.is_load, cand);
+        let defer_non_liveout = leaf || (cflags & SEG_IS_LOAD) == 0;
+        let rem_non_exit_uses = self.func.rem_non_exit_uses();
+        let func_flags = self.func.flags();
+        let rep_param_stamp = self.func.rep_param_stamps();
         for idx in start..end {
             let vi = at_usize(self.inst_ops, idx);
-            if at_u16(self.rem_non_exit_uses, vi) > 0
-                && (at_bool(self.is_loop_replaced_param, vi)
-                    || at_u32(self.rep_param_stamp, vi) == self.cur_stamp
-                    || (defer_non_liveout && !at_bool(self.seg_live_out, vi)))
-            {
-                return true;
+            if at_u16(rem_non_exit_uses, vi) > 0 {
+                let vf = at_u8(func_flags, vi);
+                if (vf & FUNC_LOOP_REPLACED_PARAM) != 0
+                    || at_u32(rep_param_stamp, vi) == self.cur_stamp
+                    || (defer_non_liveout && (vf & FUNC_SEG_LIVE_OUT) == 0)
+                {
+                    return true;
+                }
             }
         }
         self.replaces_live_param(
             start,
             end,
-            at_head(self.global_rep_head, self.seg_start + cand),
-            self.global_rep_param,
-            self.global_rep_next,
+            at_head(self.func.global_rep_heads(), self.seg_start + cand),
+            self.global_rep_edges,
         )
     }
 }
@@ -662,19 +731,20 @@ fn record_replaced_param<A: Allocator>(
     node: usize,
     param_vi: usize,
     rep_head: &mut [usize],
-    rep_param: &mut Vec<usize, A>,
-    rep_next: &mut Vec<usize, A>,
+    rep_edges: &mut Vec<RepEdge, A>,
 ) {
     let mut cur = at_head(rep_head, node);
     while cur != usize::MAX {
-        if at_usize(rep_param, cur) == param_vi {
+        let Some(&edge) = rep_edges.get(cur) else {
+            break;
+        };
+        if edge.param == param_vi {
             return;
         }
-        cur = at_head(rep_next, cur);
+        cur = edge.next;
     }
-    let entry = rep_param.len();
-    rep_param.push(param_vi);
-    rep_next.push(at_head(rep_head, node));
+    let entry = rep_edges.len();
+    rep_edges.push(RepEdge { param: param_vi, next: at_head(rep_head, node) });
     set_at(rep_head, node, entry);
 }
 
@@ -683,12 +753,11 @@ fn record_rep_with_converts<A: Allocator>(
     arg_vi: usize,
     param_vi: usize,
     head: &mut [usize],
-    param: &mut Vec<usize, A>,
-    next: &mut Vec<usize, A>,
+    edges: &mut Vec<RepEdge, A>,
 ) -> usize {
     let len = view.len();
     let mut cur_vi = arg_vi;
-    record_replaced_param(cur_vi, param_vi, head, param, next);
+    record_replaced_param(cur_vi, param_vi, head, edges);
     for _ in 0..MAX_CONVERT_CHAIN {
         if !matches!(
             view.op(cur_vi),
@@ -704,31 +773,30 @@ fn record_rep_with_converts<A: Allocator>(
             break;
         }
         cur_vi = src_vi;
-        record_replaced_param(cur_vi, param_vi, head, param, next);
+        record_replaced_param(cur_vi, param_vi, head, edges);
     }
     cur_vi
 }
 
 fn collect_global_loop_reps<A: Allocator + Copy>(
     view: &View<'_>,
+    func_inst: &mut FuncInstSoa<A>,
     alloc: A,
-) -> GlobalLoopReps<A> {
+) -> Vec<RepEdge, A> {
+    const BLK_VISITED: u8 = 1 << 0;
+    const BLK_ACTIVE_DST: u8 = 1 << 1;
+
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 {
-        return GlobalLoopReps {
-            is_loop_replaced_param: Vec::new_in(alloc),
-            head: Vec::new_in(alloc),
-            param: Vec::new_in(alloc),
-            next: Vec::new_in(alloc),
-        };
+        return Vec::new_in(alloc);
     }
 
     // Iterative DFS from entry block 0 to compute reverse-postorder indices (`rpo_pos`).
     // In any CFG, a reachable edge `bb -> target` is a DFS back-edge iff
     // `rpo_pos[target] <= rpo_pos[bb]`.
-    let mut rpo_pos = filled(blocks, NONE, &alloc);
-    let mut visited = filled(blocks, false, &alloc);
+    let mut blk_meta: Soa<(u32, u8), A> = Soa::from_elem_in((NONE, 0u8), blocks, alloc);
+    let (rpo_pos, blk_flags) = blk_meta.columns_mut();
     let mut postorder: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
     let mut stack: Vec<(usize, bool), A> = Vec::with_capacity_in(blocks * 2, alloc);
     stack.push((0, false));
@@ -737,10 +805,10 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
             postorder.push(bb);
             continue;
         }
-        if at_bool(&visited, bb) {
+        if has_flag8(blk_flags, bb, BLK_VISITED) {
             continue;
         }
-        set_at(&mut visited, bb, true);
+        set_flag8(blk_flags, bb, BLK_VISITED, true);
         stack.push((bb, true));
         let range = view.block(Block(to_u32(bb)));
         if range.end > range.start {
@@ -749,7 +817,7 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
             each(view, term, |item| {
                 if let Item::Edge(edge) = item {
                     let succ = to_idx(edge.block);
-                    if succ < blocks && !at_bool(&visited, succ) {
+                    if succ < blocks && !has_flag8(blk_flags, succ, BLK_VISITED) {
                         stack.push((succ, false));
                     }
                 }
@@ -761,19 +829,17 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
     }
     let po_len = postorder.len();
     for (idx, &bb) in postorder.iter().enumerate() {
-        set_at(&mut rpo_pos, bb, to_u32(po_len - 1 - idx));
+        set_at(rpo_pos, bb, to_u32(po_len - 1 - idx));
     }
 
     // Scan all reachable terminators once for CFG back-edges replacing loop-header parameters.
-    let mut is_loop_replaced_param = Vec::new_in(alloc);
-    let mut head = Vec::new_in(alloc);
-    let mut param: Vec<usize, A> = Vec::new_in(alloc);
-    let mut next: Vec<usize, A> = Vec::new_in(alloc);
+    let (_, _, _, _, _, _, head, _, _, _, _, func_flags) = func_inst.columns_mut();
+    let mut edges: Vec<RepEdge, A> = Vec::new_in(alloc);
     let mut pending: Vec<(usize, usize, u32), A> = Vec::new_in(alloc);
     let mut seen_pairs: Vec<(usize, usize), A> = Vec::new_in(alloc);
 
     for bb in 0..blocks {
-        let bb_rpo = at_u32(&rpo_pos, bb);
+        let bb_rpo = at_u32(rpo_pos, bb);
         if bb_rpo == NONE {
             continue;
         }
@@ -787,7 +853,7 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
                 return;
             };
             let target = to_idx(edge.block);
-            let target_rpo = at_u32(&rpo_pos, target);
+            let target_rpo = at_u32(rpo_pos, target);
             if target_rpo == NONE || target_rpo > bb_rpo {
                 return;
             }
@@ -804,25 +870,14 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
                 if arg_vi >= len || arg_vi == param_vi {
                     continue;
                 }
-                if head.is_empty() {
-                    is_loop_replaced_param = filled(len, false, &alloc);
-                    head = filled(len, usize::MAX, &alloc);
-                }
-                set_at(&mut is_loop_replaced_param, param_vi, true);
-                let root_vi = record_rep_with_converts(
-                    view,
-                    arg_vi,
-                    param_vi,
-                    &mut head,
-                    &mut param,
-                    &mut next,
-                );
+                set_flag8(func_flags, param_vi, FUNC_LOOP_REPLACED_PARAM, true);
+                let root_vi = record_rep_with_converts(view, arg_vi, param_vi, head, &mut edges);
                 if view.op(root_vi) == Op::Param
                     && (root_vi < target_params.start || root_vi >= target_params.end)
                     && seen_pairs.len() < MAX_PARAM_PAIRS
                 {
                     let root_blk = block_of_inst(view, root_vi);
-                    let root_rpo = at_u32(&rpo_pos, root_blk);
+                    let root_rpo = at_u32(rpo_pos, root_blk);
                     if root_rpo != NONE && root_rpo > target_rpo {
                         let pair = (root_vi, param_vi);
                         if !seen_pairs.iter().any(|&p| p == pair) {
@@ -838,19 +893,20 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
     // Transitively propagate loop-parameter replacements backwards through intermediate in-loop
     // merge/latch `Op::Param`s (e.g., `arm -> latch(l_r2 = next_r2) -> hdr(r2 = l_r2)`).
     if !pending.is_empty() {
-        let mut active_dst = filled(blocks, false, &alloc);
         let mut next_pending: Vec<(usize, usize, u32), A> = Vec::new_in(alloc);
         for _ in 0..MAX_PARAM_HOPS {
             if pending.is_empty() {
                 break;
             }
-            active_dst.fill(false);
+            for f in blk_flags.iter_mut() {
+                *f &= !BLK_ACTIVE_DST;
+            }
             for &(merge_param_vi, _, _) in &pending {
-                set_at(&mut active_dst, block_of_inst(view, merge_param_vi), true);
+                set_flag8(blk_flags, block_of_inst(view, merge_param_vi), BLK_ACTIVE_DST, true);
             }
             next_pending.clear();
             for src in 0..blocks {
-                let src_rpo = at_u32(&rpo_pos, src);
+                let src_rpo = at_u32(rpo_pos, src);
                 if src_rpo == NONE {
                     continue;
                 }
@@ -864,7 +920,7 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
                         return;
                     };
                     let dst = to_idx(edge.block);
-                    if !at_bool(&active_dst, dst) {
+                    if !has_flag8(blk_flags, dst, BLK_ACTIVE_DST) {
                         return;
                     }
                     let Some((start, count)) = edge.args else {
@@ -886,17 +942,11 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
                         if arg_vi >= len || arg_vi == loop_param_vi || arg_vi == merge_param_vi {
                             continue;
                         }
-                        let root_vi = record_rep_with_converts(
-                            view,
-                            arg_vi,
-                            loop_param_vi,
-                            &mut head,
-                            &mut param,
-                            &mut next,
-                        );
+                        let root_vi =
+                            record_rep_with_converts(view, arg_vi, loop_param_vi, head, &mut edges);
                         if view.op(root_vi) == Op::Param && seen_pairs.len() < MAX_PARAM_PAIRS {
                             let root_blk = block_of_inst(view, root_vi);
-                            let root_rpo = at_u32(&rpo_pos, root_blk);
+                            let root_rpo = at_u32(rpo_pos, root_blk);
                             if root_rpo != NONE && root_rpo > hdr_rpo {
                                 let pair = (root_vi, loop_param_vi);
                                 if !seen_pairs.iter().any(|&p| p == pair) {
@@ -912,109 +962,7 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
         }
     }
 
-    GlobalLoopReps { is_loop_replaced_param, head, param, next }
-}
-
-fn copy_remapped<A: Allocator>(view: &View<'_>, inst: usize, val_map: &[u32], func: &mut Func<A>) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at_u32(val_map, to_idx(inst_data)),
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n_u32 = at_u32(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at_u32(view.extra, p));
-                            let an_u32 = at_u32(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
+    edges
 }
 
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
@@ -1026,56 +974,74 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         return Ok(SchedOutput { func: view.to_func_in(alloc), stats: SchedStats::default() });
     }
 
-    // O(N) whole-function use summary: per SSA value, which block uses it (or `MULTI_BLOCK`),
-    // its last using instruction index in that block, its same-block non-edge `Item::Value` use
-    // count (excluding terminator block-parameter edge args and uses in other blocks), and whether
-    // the CFG has any backedge. The walk keeps `each`'s two arms on purpose: `use_block`/
+    // O(N) whole-function state packed into one single-slab SoA: use summary, global loop
+    // parameter replacement heads, per-block liveness stamps, per-segment pressure tables,
+    // and output value remapping. The walk below keeps `each`'s two arms on purpose: `use_block`/
     // `last_use_inst` take every use (edge args included), `same_block_val_uses` takes operand
     // uses only (it defines "feeds only the exit edges" below), and the Edge arm needs the target
     // block for `has_loop`. Heuristic only: no instruction moves past the terminator.
-    let mut use_block = filled(len, NONE, &alloc);
-    let mut last_use_inst = filled(len, 0u32, &alloc);
-    let mut same_block_val_uses = filled(len, 0u32, &alloc);
+    let mut func_inst = FuncInstSoa::from_elem_in(
+        FuncInstRow {
+            use_block: NONE,
+            last_use_inst: 0,
+            same_block_val_uses: 0,
+            seg_rem_uses: 0,
+            seg_stamp: 0,
+            rep_param_stamp: 0,
+            global_rep_head: usize::MAX,
+            val_map: NONE,
+            blk_last_use: 0,
+            blk_stamp: 0,
+            rem_non_exit_uses: 0,
+            flags: 0,
+        },
+        len,
+        alloc,
+    );
     let mut has_loop = false;
-    for b in 0..blocks {
-        let b32 = to_u32(b);
-        let range = view.block(Block(b32));
-        for inst in range.start..range.end {
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if vi >= range.start && vi < range.end {
-                        if let Some(slot) = same_block_val_uses.get_mut(vi) {
-                            *slot = slot.saturating_add(1);
+    {
+        let (use_block, last_use_inst, same_block_val_uses, _, _, _, _, _, _, _, _, _) =
+            func_inst.columns_mut();
+        for b in 0..blocks {
+            let b32 = to_u32(b);
+            let range = view.block(Block(b32));
+            for inst in range.start..range.end {
+                each(&view, inst, |item| match item {
+                    Item::Value(v) => {
+                        let vi = to_idx(v);
+                        if vi >= range.start && vi < range.end {
+                            if let Some(slot) = same_block_val_uses.get_mut(vi) {
+                                *slot = slot.saturating_add(1);
+                            }
+                        }
+                        record_use(v, b32, inst, use_block, last_use_inst);
+                    }
+                    Item::Edge(edge) => {
+                        if edge.block <= b32 {
+                            has_loop = true;
+                        }
+                        if let Some((start, count)) = edge.args {
+                            for k in 0..count {
+                                record_use(
+                                    at_u32(view.extra, start + k),
+                                    b32,
+                                    inst,
+                                    use_block,
+                                    last_use_inst,
+                                );
+                            }
                         }
                     }
-                    record_use(v, b32, inst, &mut use_block, &mut last_use_inst);
-                }
-                Item::Edge(edge) => {
-                    if edge.block <= b32 {
-                        has_loop = true;
-                    }
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            record_use(
-                                at_u32(view.extra, start + k),
-                                b32,
-                                inst,
-                                &mut use_block,
-                                &mut last_use_inst,
-                            );
-                        }
-                    }
-                }
-            });
+                });
+            }
         }
     }
 
     // Whole-function loop-carried block-parameter replacement edges (computed once per function,
     // O(V + E)) so multi-block loop bodies defer exit-only replacements even when the back-edge
     // lives in a later latch block and an earlier exit block also reads the replaced parameter.
-    let global_reps = collect_global_loop_reps(&view, alloc);
-    if !global_reps.head.is_empty() {
+    let global_rep_edges = collect_global_loop_reps(&view, &mut func_inst, alloc);
+    if !global_rep_edges.is_empty() {
         has_loop = true;
     }
 
@@ -1083,17 +1049,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // so each segment's pressure threshold accounts for unread live-through GPRs entering the
     // segment without double-counting operands already tracked in `region_live`.
     let liveness = compute_cfg_liveness(&view, alloc);
-    let mut blk_last_use = if liveness.is_some() { filled(len, 0u32, &alloc) } else { Vec::new_in(alloc) };
-    let mut blk_stamp = if liveness.is_some() { filled(len, 0u32, &alloc) } else { Vec::new_in(alloc) };
     let mut blk_used: Vec<usize, A> = Vec::new_in(alloc);
     let mut cur_blk_stamp = 0u32;
-
-    // Reusable per-segment pressure tables indexed by SSA value id (O(1) lookup, stamped reset).
-    let mut seg_rem_uses = filled(len, 0u32, &alloc);
-    let mut rem_non_exit_uses = filled(len, 0u16, &alloc);
-    let mut seg_live_out = filled(len, false, &alloc);
-    let mut seg_stamp = filled(len, 0u32, &alloc);
-    let mut rep_param_stamp = filled(len, 0u32, &alloc);
     let mut cur_stamp = 0u32;
 
     let mut func = view.to_func_in(alloc);
@@ -1107,8 +1064,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
     let mut stats = SchedStats::default();
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1120,8 +1077,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut blk_uses_ready = false;
 
         for inst in range.start..params_end {
-            let mapped = copy_remapped(&view, inst, &val_map, &mut func);
-            set_at(&mut val_map, inst, mapped);
+            let mapped = copy_remapped_with_fixups(&view, inst, func_inst.val_maps(), None, &mut func, &mut fixups);
+            set_at(func_inst.val_maps_mut(), inst, mapped);
         }
 
         // Partition `params_end..term` into maximal schedulable pure segments separated by barriers.
@@ -1129,8 +1086,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut block_reordered = false;
         while cur < term {
             if !is_schedulable_pure(view.op(cur), Flags(at_u8(view.flags, cur))) {
-                let mapped = copy_remapped(&view, cur, &val_map, &mut func);
-                set_at(&mut val_map, cur, mapped);
+                let mapped = copy_remapped_with_fixups(&view, cur, func_inst.val_maps(), None, &mut func, &mut fixups);
+                set_at(func_inst.val_maps_mut(), cur, mapped);
                 cur += 1;
                 continue;
             }
@@ -1144,45 +1101,75 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // blocks; 512 covers large unrolled/SWAR hot bodies like `decode_exec_leaf_single`).
             if seg_len < 4 || seg_len > 512 {
                 for inst in seg_start..seg_end {
-                    let mapped = copy_remapped(&view, inst, &val_map, &mut func);
-                    set_at(&mut val_map, inst, mapped);
+                    let mapped = copy_remapped_with_fixups(&view, inst, func_inst.val_maps(), None, &mut func, &mut fixups);
+                    set_at(func_inst.val_maps_mut(), inst, mapped);
                 }
                 continue;
             }
 
-            // Build intra-segment SSA dependency DAG (`pred_rem[i]`, `succs[i]`, `height[i]`)
+            // Build intra-segment SSA dependency DAG (`pred_rem`, `succs`, `height`)
             // and register-pressure state (`region_live`, `seg_rem_uses`, `seg_live_out`).
             cur_stamp += 1;
-            let mut pred_rem = filled(seg_len, 0u32, &alloc);
+            let mut seg = SegInstSoa::from_elem_in(
+                SegInstRow {
+                    pred_rem: 0,
+                    lat: 0,
+                    intra_val_uses: 0,
+                    height: 0,
+                    ready_at: 0,
+                    rep_head: usize::MAX,
+                    select_fam: None,
+                    flags: 0,
+                },
+                seg_len,
+                alloc,
+            );
             let mut succs: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(seg_len, alloc);
-            let mut lats: Vec<u32, A> = Vec::with_capacity_in(seg_len, alloc);
-            let mut is_load: Vec<bool, A> = Vec::with_capacity_in(seg_len, alloc);
-            let mut intra_val_uses = filled(seg_len, 0u32, &alloc);
-            let mut inst_defines_live = filled(seg_len, false, &alloc);
             let mut op_starts: Vec<usize, A> = Vec::with_capacity_in(seg_len + 1, alloc);
             let mut inst_ops: Vec<usize, A> = Vec::with_capacity_in(seg_len * 2, alloc);
             let mut region_live = 0usize;
 
-            for i in 0..seg_len {
-                let orig = seg_start + i;
-                let op = view.op(orig);
-                succs.push(Vec::new_in(alloc));
-                lats.push(op_latency(op));
-                is_load.push(op == Op::Load);
-                if counts_for_live_pressure(Ty(at_u16(view.tys, orig)), op)
-                    && at_u32(&use_block, orig) != NONE
-                {
-                    set_at(&mut inst_defines_live, i, true);
+            {
+                let (pred_rem, lats, intra_val_uses, _, _, _, _, seg_flags) = seg.columns_mut();
+                let (
+                    use_block,
+                    last_use_inst,
+                    _,
+                    seg_rem_uses,
+                    seg_stamp,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    rem_non_exit_uses,
+                    func_flags,
+                ) = func_inst.columns_mut();
+
+                for i in 0..seg_len {
+                    let orig = seg_start + i;
+                    let op = view.op(orig);
+                    succs.push(Vec::new_in(alloc));
+                    set_at(lats, i, op_latency(op));
+                    let mut fl = 0u16;
+                    if op == Op::Load {
+                        fl |= SEG_IS_LOAD;
+                    }
+                    if counts_for_live_pressure(Ty(at_u16(view.tys, orig)), op)
+                        && at_u32(use_block, orig) != NONE
+                    {
+                        fl |= SEG_DEFINES_LIVE;
+                    }
+                    set_at(seg_flags, i, fl);
                 }
-            }
-            for i in 0..seg_len {
-                let inst = seg_start + i;
-                let ops_begin = inst_ops.len();
-                op_starts.push(ops_begin);
-                // Operand-only: `inst` is a schedulable pure op (never a terminator), so it has
-                // no targets; the terminator's edge args are counted in `use_block`/
-                // `last_use_inst` above and the terminator never moves.
-                for_each_operand_use(&view, inst, |v| {
+                for i in 0..seg_len {
+                    let inst = seg_start + i;
+                    let ops_begin = inst_ops.len();
+                    op_starts.push(ops_begin);
+                    // Operand-only: `inst` is a schedulable pure op (never a terminator), so it has
+                    // no targets; the terminator's edge args are counted in `use_block`/
+                    // `last_use_inst` above and the terminator never moves.
+                    for_each_operand_use(&view, inst, |v| {
                         let vi = to_idx(v);
                         if vi >= seg_start && vi < seg_end {
                             let p = vi - seg_start;
@@ -1208,18 +1195,18 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                             }
                             if !dup {
                                 inst_ops.push(vi);
-                                if at_u32(&seg_stamp, vi) != cur_stamp {
-                                    set_at(&mut seg_stamp, vi, cur_stamp);
-                                    set_at(&mut seg_rem_uses, vi, 1);
-                                    set_at(&mut rem_non_exit_uses, vi, 0);
-                                    let ub = at_u32(&use_block, vi);
+                                if at_u32(seg_stamp, vi) != cur_stamp {
+                                    set_at(seg_stamp, vi, cur_stamp);
+                                    set_at(seg_rem_uses, vi, 1);
+                                    set_at(rem_non_exit_uses, vi, 0);
+                                    let ub = at_u32(use_block, vi);
                                     let defined_outside_block =
                                         vi < range.start || vi >= range.end;
                                     let is_lo = (has_loop && defined_outside_block)
                                         || (ub != NONE
                                             && (ub != b32
-                                                || to_idx(at_u32(&last_use_inst, vi)) >= seg_end));
-                                    set_at(&mut seg_live_out, vi, is_lo);
+                                                || to_idx(at_u32(last_use_inst, vi)) >= seg_end));
+                                    set_flag8(func_flags, vi, FUNC_SEG_LIVE_OUT, is_lo);
                                     if vi < seg_start || vi >= seg_end {
                                         region_live += 1;
                                     }
@@ -1228,7 +1215,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                 }
                             }
                         }
-                });
+                    });
+                }
             }
             op_starts.push(inst_ops.len());
 
@@ -1241,7 +1229,6 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // address inside block `b` (never live-out of `b`), treating it as zero register
             // pressure (`+0` on def, `-0` on any kill inside the segment) keeps `region_live`
             // balanced while preventing phantom `+1/+2` spikes from blocking load hoisting.
-            let mut is_folded_addr = filled(seg_len, false, &alloc);
             let is_addr_only_consumer = |cons_orig: usize, ptr_orig: usize| -> bool {
                 match view.op(cons_orig) {
                     Op::Load => {
@@ -1262,84 +1249,92 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     None => true,
                 }
             };
-            for p in 0..seg_len {
-                let orig_p = seg_start + p;
-                if view.op(orig_p) != Op::PtrAdd
-                    || at_u32(&seg_stamp, orig_p) != cur_stamp
-                    || is_live_out_of_block(orig_p)
-                {
-                    continue;
-                }
-                let pat = to_idx(at_u32(view.data, orig_p));
-                let off = to_idx(at_u32(view.extra, pat + 1));
-                if !is_folded_ptr_add_offset(&view, off) {
-                    continue;
-                }
-                let mut saw_use = false;
-                let mut all_addr_uses = true;
-                if let Some(sp) = succs.get(p) {
-                    for &cons in sp {
-                        saw_use = true;
-                        if !is_addr_only_consumer(seg_start + cons, orig_p) {
-                            all_addr_uses = false;
-                            break;
-                        }
+            {
+                let (_, _, intra_val_uses, _, _, _, _, seg_flags) = seg.columns_mut();
+                let seg_stamp = func_inst.seg_stamps();
+                let seg_rem_uses = func_inst.seg_rem_uses();
+                let func_flags = func_inst.flags();
+                for p in 0..seg_len {
+                    let orig_p = seg_start + p;
+                    if view.op(orig_p) != Op::PtrAdd
+                        || at_u32(seg_stamp, orig_p) != cur_stamp
+                        || is_live_out_of_block(orig_p)
+                    {
+                        continue;
                     }
-                }
-                if all_addr_uses && at_bool(&seg_live_out, orig_p) {
-                    let orig_p32 = to_u32(orig_p);
-                    for post in seg_end..range.end {
-                        let mut uses_p = false;
-                        for_each_use(&view, post, |v| {
-                            if v == orig_p32 {
-                                uses_p = true;
-                            }
-                        });
-                        if uses_p {
+                    let pat = to_idx(at_u32(view.data, orig_p));
+                    let off = to_idx(at_u32(view.extra, pat + 1));
+                    if !is_folded_ptr_add_offset(&view, off) {
+                        continue;
+                    }
+                    let mut saw_use = false;
+                    let mut all_addr_uses = true;
+                    if let Some(sp) = succs.get(p) {
+                        for &cons in sp {
                             saw_use = true;
-                            if !is_addr_only_consumer(post, orig_p) {
+                            if !is_addr_only_consumer(seg_start + cons, orig_p) {
                                 all_addr_uses = false;
                                 break;
                             }
                         }
                     }
-                }
-                if saw_use && all_addr_uses {
-                    set_at(&mut is_folded_addr, p, true);
-                }
-            }
-            for s in 0..seg_len {
-                let orig_s = seg_start + s;
-                let rem_u = at_u32(&seg_rem_uses, orig_s);
-                if !is_folded_shl_shift(&view, orig_s)
-                    || at_u32(&seg_stamp, orig_s) != cur_stamp
-                    || rem_u == 0
-                    || rem_u != at_u32(&intra_val_uses, s)
-                    || at_bool(&seg_live_out, orig_s)
-                {
-                    continue;
-                }
-                let Some(ss) = succs.get(s) else {
-                    continue;
-                };
-                if ss.is_empty() {
-                    continue;
-                }
-                let mut all_folded_ptr = true;
-                for &cons in ss {
-                    let cons_orig = seg_start + cons;
-                    if view.op(cons_orig) != Op::PtrAdd || !at_bool(&is_folded_addr, cons) {
-                        all_folded_ptr = false;
-                        break;
+                    if all_addr_uses && has_flag8(func_flags, orig_p, FUNC_SEG_LIVE_OUT) {
+                        let orig_p32 = to_u32(orig_p);
+                        for post in seg_end..range.end {
+                            let mut uses_p = false;
+                            for_each_use(&view, post, |v| {
+                                if v == orig_p32 {
+                                    uses_p = true;
+                                }
+                            });
+                            if uses_p {
+                                saw_use = true;
+                                if !is_addr_only_consumer(post, orig_p) {
+                                    all_addr_uses = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    let pat = to_idx(at_u32(view.data, cons_orig));
-                    if to_idx(at_u32(view.extra, pat + 1)) != orig_s {
-                        all_folded_ptr = false;
-                        break;
+                    if saw_use && all_addr_uses {
+                        set_flag16(seg_flags, p, SEG_FOLDED_ADDR, true);
                     }
                 }
-                if all_folded_ptr {
-                    set_at(&mut is_folded_addr, s, true);
+                for s in 0..seg_len {
+                    let orig_s = seg_start + s;
+                    let rem_u = at_u32(seg_rem_uses, orig_s);
+                    if !is_folded_shl_shift(&view, orig_s)
+                        || at_u32(seg_stamp, orig_s) != cur_stamp
+                        || rem_u == 0
+                        || rem_u != at_u32(intra_val_uses, s)
+                        || has_flag8(func_flags, orig_s, FUNC_SEG_LIVE_OUT)
+                    {
+                        continue;
+                    }
+                    let Some(ss) = succs.get(s) else {
+                        continue;
+                    };
+                    if ss.is_empty() {
+                        continue;
+                    }
+                    let mut all_folded_ptr = true;
+                    for &cons in ss {
+                        let cons_orig = seg_start + cons;
+                        if view.op(cons_orig) != Op::PtrAdd
+                            || !has_flag16(seg_flags, cons, SEG_FOLDED_ADDR)
+                        {
+                            all_folded_ptr = false;
+                            break;
+                        }
+                        let pat = to_idx(at_u32(view.data, cons_orig));
+                        if to_idx(at_u32(view.extra, pat + 1)) != orig_s {
+                            all_folded_ptr = false;
+                            break;
+                        }
+                    }
+                    if all_folded_ptr {
+                        set_flag16(seg_flags, s, SEG_FOLDED_ADDR, true);
+                    }
                 }
             }
 
@@ -1348,6 +1343,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // already counted in `region_live` via `seg_stamp == cur_stamp`).
             let mut seg_live_through = 0usize;
             if let Some(ref liv) = liveness {
+                let (_, _, _, _, seg_stamp, _, _, _, blk_last_use, blk_stamp, _, _) =
+                    func_inst.columns_mut();
                 if !blk_uses_ready {
                     blk_uses_ready = true;
                     cur_blk_stamp += 1;
@@ -1357,11 +1354,11 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         for_each_use(&view, inst, |v| {
                             let vi = to_idx(v);
                             if vi < len && is_gpr_live_pressure(&view, vi) {
-                                if at_u32(&blk_stamp, vi) != cur_blk_stamp {
-                                    set_at(&mut blk_stamp, vi, cur_blk_stamp);
+                                if at_u32(blk_stamp, vi) != cur_blk_stamp {
+                                    set_at(blk_stamp, vi, cur_blk_stamp);
                                     blk_used.push(vi);
                                 }
-                                set_at(&mut blk_last_use, vi, inst32);
+                                set_at(blk_last_use, vi, inst32);
                             }
                         });
                     }
@@ -1373,7 +1370,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         let tz = to_idx(word.trailing_zeros());
                         let vi = (w << 6) + tz;
                         if !(vi >= seg_start && vi < range.end)
-                            && at_u32(&seg_stamp, vi) != cur_stamp
+                            && at_u32(seg_stamp, vi) != cur_stamp
                         {
                             seg_live_through += 1;
                         }
@@ -1383,8 +1380,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 let seg_end32 = to_u32(seg_end);
                 for &vi in &blk_used {
                     if !(vi >= seg_start && vi < range.end)
-                        && at_u32(&blk_last_use, vi) >= seg_end32
-                        && at_u32(&seg_stamp, vi) != cur_stamp
+                        && at_u32(blk_last_use, vi) >= seg_end32
+                        && at_u32(seg_stamp, vi) != cur_stamp
                         && !bit_get(&liv.live_out, out_base, vi)
                     {
                         seg_live_through += 1;
@@ -1396,14 +1393,14 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 .min(REG_PRESSURE_HIGH);
 
             // Bottom-up critical-path heights and block-exit-only classification.
-            // An instruction has `only_feeds_exit[i] == true` iff it has no non-edge `Item::Value`
+            // An instruction has `SEG_ONLY_FEEDS_EXIT` iff it has no non-edge `Item::Value`
             // consumers in the remainder of this block (`seg_end..=term`) AND every intra-segment
-            // consumer also has `only_feeds_exit == true` (uses in other blocks, such as cold
-            // bail-out stores, do NOT disqualify it!). `only_feeds_exit_or_term_icmp[i]` relaxes
+            // consumer also has `SEG_ONLY_FEEDS_EXIT` (uses in other blocks, such as cold
+            // bail-out stores, do NOT disqualify it!). `SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP` relaxes
             // this only for a terminator-only `Op::Icmp` feeding `Op::Br`, so loop-carried IV
             // updates (`PtrAdd`/`Add`/`Sub` feeding both `Icmp -> Br` and the back-edge) still
             // register in `rep_head` and defer until all earlier readers of the IV parameter run.
-            // `is_exit_leaf[i]` marks segment-exit-only leaves (`only_feeds_exit && succs[i].is_empty()`).
+            // `SEG_EXIT_LEAF` marks segment-exit-only leaves (`only_feeds_exit && succs[i].is_empty()`).
             // All ops keep their true `op_latency` height so post-kill loads (`ldrh`) fire
             // immediately with full priority once the dying state is killed!
             let mut term_cond_vi = usize::MAX;
@@ -1412,43 +1409,49 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 // targets are passed.
                 for_each_operand_use(&view, term, |v| term_cond_vi = to_idx(v));
             }
-            let mut only_feeds_exit = filled(seg_len, false, &alloc);
-            let mut only_feeds_exit_or_term_icmp = filled(seg_len, false, &alloc);
-            let mut is_exit_leaf = filled(seg_len, false, &alloc);
-            let mut height = filled(seg_len, 0u32, &alloc);
-            for i in (0..seg_len).rev() {
-                let orig = seg_start + i;
-                let mut max_s = 0u32;
-                let has_post_seg_val_use =
-                    at_u32(&same_block_val_uses, orig) > at_u32(&intra_val_uses, i);
-                let mut feeds_block_val = has_post_seg_val_use;
-                let is_term_only_icmp = orig == term_cond_vi
-                    && view.op(orig) == Op::Icmp
-                    && at_u32(&intra_val_uses, i) == 0
-                    && at_u32(&same_block_val_uses, orig) == 1;
-                let mut feeds_non_term_icmp = !is_term_only_icmp && has_post_seg_val_use;
-                let mut has_succ = false;
-                if let Some(si) = succs.get(i) {
-                    has_succ = !si.is_empty();
-                    for &s in si {
-                        if !at_bool(&only_feeds_exit, s) {
-                            feeds_block_val = true;
-                        }
-                        if !at_bool(&only_feeds_exit_or_term_icmp, s) {
-                            feeds_non_term_icmp = true;
-                        }
-                        let hs = at_u32(&height, s);
-                        if hs > max_s {
-                            max_s = hs;
+            {
+                let (_, lats, intra_val_uses, height, _, _, _, seg_flags) = seg.columns_mut();
+                let same_block_val_uses = func_inst.same_block_val_uses();
+                for i in (0..seg_len).rev() {
+                    let orig = seg_start + i;
+                    let mut max_s = 0u32;
+                    let has_post_seg_val_use =
+                        at_u32(same_block_val_uses, orig) > at_u32(intra_val_uses, i);
+                    let mut feeds_block_val = has_post_seg_val_use;
+                    let is_term_only_icmp = orig == term_cond_vi
+                        && view.op(orig) == Op::Icmp
+                        && at_u32(intra_val_uses, i) == 0
+                        && at_u32(same_block_val_uses, orig) == 1;
+                    let mut feeds_non_term_icmp = !is_term_only_icmp && has_post_seg_val_use;
+                    let mut has_succ = false;
+                    if let Some(si) = succs.get(i) {
+                        has_succ = !si.is_empty();
+                        for &s in si {
+                            let sf = at_u16(seg_flags, s);
+                            if (sf & SEG_ONLY_FEEDS_EXIT) == 0 {
+                                feeds_block_val = true;
+                            }
+                            if (sf & SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP) == 0 {
+                                feeds_non_term_icmp = true;
+                            }
+                            let hs = at_u32(height, s);
+                            if hs > max_s {
+                                max_s = hs;
+                            }
                         }
                     }
+                    set_flag16(seg_flags, i, SEG_ONLY_FEEDS_EXIT, !feeds_block_val);
+                    set_flag16(
+                        seg_flags,
+                        i,
+                        SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP,
+                        !feeds_non_term_icmp,
+                    );
+                    if !feeds_block_val && !has_succ {
+                        set_flag16(seg_flags, i, SEG_EXIT_LEAF, true);
+                    }
+                    set_at(height, i, at_u32(lats, i) + max_s);
                 }
-                set_at(&mut only_feeds_exit, i, !feeds_block_val);
-                set_at(&mut only_feeds_exit_or_term_icmp, i, !feeds_non_term_icmp);
-                if !feeds_block_val && !has_succ {
-                    set_at(&mut is_exit_leaf, i, true);
-                }
-                set_at(&mut height, i, at_u32(&lats, i) + max_s);
             }
 
             // Collect block parameters replaced by `only_feeds_exit` values (or terminator-only
@@ -1457,88 +1460,91 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // `Load -> Zext`) so replacements wait until the replaced parameter has no other
             // remaining segment readers, then schedule immediately at full priority.
             let is_iv_update_op = |op: Op| matches!(op, Op::Add | Op::Sub | Op::PtrAdd);
-            let mut is_iv_term_update = filled(seg_len, false, &alloc);
-            let mut rep_head = filled(seg_len, usize::MAX, &alloc);
-            let mut rep_param: Vec<usize, A> = Vec::new_in(alloc);
-            let mut rep_next: Vec<usize, A> = Vec::new_in(alloc);
-            each(&view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    if let Some((start, count)) = edge.args {
-                        let target_params = view.params(Block(edge.block));
-                        for k in 0..count {
-                            let param_vi = target_params.start + k;
-                            if param_vi >= target_params.end
-                                || at_u32(&seg_stamp, param_vi) != cur_stamp
-                            {
-                                continue;
-                            }
-                            let arg_vi = to_idx(at_u32(view.extra, start + k));
-                            if arg_vi < seg_start || arg_vi >= seg_end {
-                                continue;
-                            }
-                            let mut node = arg_vi - seg_start;
-                            let is_exit = at_bool(&only_feeds_exit, node);
-                            let is_iv_term = !is_exit
-                                && at_bool(&only_feeds_exit_or_term_icmp, node)
-                                && is_iv_update_op(view.op(seg_start + node));
-                            if !is_exit && !is_iv_term {
-                                continue;
-                            }
-                            if is_iv_term {
-                                set_at(&mut is_iv_term_update, node, true);
-                            }
-                            set_at(&mut rep_param_stamp, param_vi, cur_stamp);
-                            record_replaced_param(
-                                node,
-                                param_vi,
-                                &mut rep_head,
-                                &mut rep_param,
-                                &mut rep_next,
-                            );
-                            while matches!(
-                                view.op(seg_start + node),
-                                Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
-                            ) {
-                                let mut src_vi = usize::MAX;
-                                // Operand-only: a convert has no targets; this wants its source.
-                                for_each_operand_use(&view, seg_start + node, |v| {
-                                    src_vi = to_idx(v);
-                                });
-                                if src_vi >= seg_start && src_vi < seg_start + node {
-                                    let prev = src_vi - seg_start;
-                                    let prev_exit = at_bool(&only_feeds_exit, prev);
-                                    let prev_iv_term = !prev_exit
-                                        && at_bool(&only_feeds_exit_or_term_icmp, prev)
-                                        && is_iv_update_op(view.op(seg_start + prev));
-                                    if prev_exit || prev_iv_term {
-                                        if prev_iv_term {
-                                            set_at(&mut is_iv_term_update, prev, true);
-                                        }
-                                        node = prev;
-                                        record_replaced_param(
-                                            node,
-                                            param_vi,
-                                            &mut rep_head,
-                                            &mut rep_param,
-                                            &mut rep_next,
-                                        );
-                                        continue;
-                                    }
+            let mut rep_edges: Vec<RepEdge, A> = Vec::new_in(alloc);
+            {
+                let (_, _, _, _, _, rep_head, _, seg_flags) = seg.columns_mut();
+                let (_, _, _, _, seg_stamp, rep_param_stamp, global_rep_head, _, _, _, _, _) =
+                    func_inst.columns_mut();
+                each(&view, term, |item| {
+                    if let Item::Edge(edge) = item {
+                        if let Some((start, count)) = edge.args {
+                            let target_params = view.params(Block(edge.block));
+                            for k in 0..count {
+                                let param_vi = target_params.start + k;
+                                if param_vi >= target_params.end
+                                    || at_u32(seg_stamp, param_vi) != cur_stamp
+                                {
+                                    continue;
                                 }
-                                break;
+                                let arg_vi = to_idx(at_u32(view.extra, start + k));
+                                if arg_vi < seg_start || arg_vi >= seg_end {
+                                    continue;
+                                }
+                                let mut node = arg_vi - seg_start;
+                                let nf = at_u16(seg_flags, node);
+                                let is_exit = (nf & SEG_ONLY_FEEDS_EXIT) != 0;
+                                let is_iv_term = !is_exit
+                                    && (nf & SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP) != 0
+                                    && is_iv_update_op(view.op(seg_start + node));
+                                if !is_exit && !is_iv_term {
+                                    continue;
+                                }
+                                if is_iv_term {
+                                    set_flag16(seg_flags, node, SEG_IV_TERM_UPDATE, true);
+                                }
+                                set_at(rep_param_stamp, param_vi, cur_stamp);
+                                record_replaced_param(node, param_vi, rep_head, &mut rep_edges);
+                                while matches!(
+                                    view.op(seg_start + node),
+                                    Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
+                                ) {
+                                    let mut src_vi = usize::MAX;
+                                    // Operand-only: a convert has no targets; this wants its source.
+                                    for_each_operand_use(&view, seg_start + node, |v| {
+                                        src_vi = to_idx(v);
+                                    });
+                                    if src_vi >= seg_start && src_vi < seg_start + node {
+                                        let prev = src_vi - seg_start;
+                                        let pf = at_u16(seg_flags, prev);
+                                        let prev_exit = (pf & SEG_ONLY_FEEDS_EXIT) != 0;
+                                        let prev_iv_term = !prev_exit
+                                            && (pf & SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP) != 0
+                                            && is_iv_update_op(view.op(seg_start + prev));
+                                        if prev_exit || prev_iv_term {
+                                            if prev_iv_term {
+                                                set_flag16(
+                                                    seg_flags,
+                                                    prev,
+                                                    SEG_IV_TERM_UPDATE,
+                                                    true,
+                                                );
+                                            }
+                                            node = prev;
+                                            record_replaced_param(
+                                                node,
+                                                param_vi,
+                                                rep_head,
+                                                &mut rep_edges,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-            });
-            if !global_reps.head.is_empty() {
-                for i in 0..seg_len {
-                    if !at_bool(&only_feeds_exit, i)
-                        && at_bool(&only_feeds_exit_or_term_icmp, i)
-                        && is_iv_update_op(view.op(seg_start + i))
-                        && at_head(&global_reps.head, seg_start + i) != usize::MAX
-                    {
-                        set_at(&mut is_iv_term_update, i, true);
+                });
+                if !global_rep_edges.is_empty() {
+                    for i in 0..seg_len {
+                        let fl = at_u16(seg_flags, i);
+                        if (fl & SEG_ONLY_FEEDS_EXIT) == 0
+                            && (fl & SEG_ONLY_FEEDS_EXIT_OR_TERM_ICMP) != 0
+                            && is_iv_update_op(view.op(seg_start + i))
+                            && at_head(global_rep_head, seg_start + i) != usize::MAX
+                        {
+                            set_flag16(seg_flags, i, SEG_IV_TERM_UPDATE, true);
+                        }
                     }
                 }
             }
@@ -1548,28 +1554,31 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // load hoisting unlocks address chains (e.g. `shl -> ptr_add -> load`) ahead of
             // `delta == 0` bitwise ALU ops—including loads consumed at the entry of the fallthrough
             // successor block (such as `lz77_scan_default_leaf`'s second hash-table probe).
-            let mut is_load_addr = filled(seg_len, false, &alloc);
-            for u in (0..seg_len).rev() {
-                if at_bool(&is_iv_term_update, u) {
-                    continue;
-                }
-                let op = view.op(seg_start + u);
-                let direct_load_op = matches!(op, Op::PtrAdd | Op::Add);
-                let pre_ptr_add_op = matches!(op, Op::PtrAdd | Op::Shl | Op::Zext);
-                if !direct_load_op && !pre_ptr_add_op {
-                    continue;
-                }
-                if let Some(su) = succs.get(u) {
-                    for &v in su {
-                        let feeds_load = direct_load_op
-                            && at_bool(&is_load, v)
-                            && !at_bool(&is_iv_term_update, v);
-                        let feeds_load_ptr_add = pre_ptr_add_op
-                            && view.op(seg_start + v) == Op::PtrAdd
-                            && at_bool(&is_load_addr, v);
-                        if feeds_load || feeds_load_ptr_add {
-                            set_at(&mut is_load_addr, u, true);
-                            break;
+            {
+                let seg_flags = seg.flags_mut();
+                for u in (0..seg_len).rev() {
+                    if has_flag16(seg_flags, u, SEG_IV_TERM_UPDATE) {
+                        continue;
+                    }
+                    let op = view.op(seg_start + u);
+                    let direct_load_op = matches!(op, Op::PtrAdd | Op::Add);
+                    let pre_ptr_add_op = matches!(op, Op::PtrAdd | Op::Shl | Op::Zext);
+                    if !direct_load_op && !pre_ptr_add_op {
+                        continue;
+                    }
+                    if let Some(su) = succs.get(u) {
+                        for &v in su {
+                            let vf = at_u16(seg_flags, v);
+                            let feeds_load = direct_load_op
+                                && (vf & SEG_IS_LOAD) != 0
+                                && (vf & SEG_IV_TERM_UPDATE) == 0;
+                            let feeds_load_ptr_add = pre_ptr_add_op
+                                && view.op(seg_start + v) == Op::PtrAdd
+                                && (vf & SEG_IS_LOAD_ADDR) != 0;
+                            if feeds_load || feeds_load_ptr_add {
+                                set_flag16(seg_flags, u, SEG_IS_LOAD_ADDR, true);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1579,14 +1588,15 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // sharing the same comparison (`(lhs, rhs)`) schedule contiguously for zero-`cset`
             // shared-NZCV fusion in `isel`, and `x == 0`/`x != 0` selects fire before non-zero
             // `(x, k)` select families so they reuse `subs`/`adds` flags without splitting `(x, k)`.
-            let mut select_fam = filled(seg_len, None::<(u32, u32)>, &alloc);
-            let mut select_is_zero_eq = filled(seg_len, false, &alloc);
-            for i in 0..seg_len {
-                if let Some((a, b, is_zero_eq)) = select_cmp_info(&view, seg_start + i) {
-                    set_at(&mut select_fam, i, Some((a, b)));
-                    set_at(&mut select_is_zero_eq, i, is_zero_eq);
-                } else if is_zero_eq_icmp(&view, seg_start + i) {
-                    set_at(&mut select_is_zero_eq, i, true);
+            {
+                let (_, _, _, _, _, _, select_fam, seg_flags) = seg.columns_mut();
+                for i in 0..seg_len {
+                    if let Some((a, b, is_zero_eq)) = select_cmp_info(&view, seg_start + i) {
+                        set_at(select_fam, i, Some((a, b)));
+                        set_flag16(seg_flags, i, SEG_SELECT_ZERO_EQ, is_zero_eq);
+                    } else if is_zero_eq_icmp(&view, seg_start + i) {
+                        set_flag16(seg_flags, i, SEG_SELECT_ZERO_EQ, true);
+                    }
                 }
             }
             let mut active_cmp_family: Option<(u32, u32)> = None;
@@ -1594,24 +1604,30 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // Count unscheduled `!only_feeds_exit` segment readers per SSA value, excluding
             // terminator-only IV updates (which replace a live parameter and defer until all
             // other readers of that parameter finish, so they must not block those readers).
-            for i in 0..seg_len {
-                if !at_bool(&only_feeds_exit, i) && !at_bool(&is_iv_term_update, i) {
-                    let op_s = at_usize(&op_starts, i);
-                    let op_e = at_usize(&op_starts, i + 1);
-                    for idx in op_s..op_e {
-                        let vi = at_usize(&inst_ops, idx);
-                        if let Some(slot) = rem_non_exit_uses.get_mut(vi) {
-                            *slot = slot.saturating_add(1);
+            {
+                let seg_flags = seg.flags();
+                let rem_non_exit_uses = func_inst.rem_non_exit_uses_mut();
+                for i in 0..seg_len {
+                    if (at_u16(seg_flags, i) & (SEG_ONLY_FEEDS_EXIT | SEG_IV_TERM_UPDATE)) == 0 {
+                        let op_s = at_usize(&op_starts, i);
+                        let op_e = at_usize(&op_starts, i + 1);
+                        for idx in op_s..op_e {
+                            let vi = at_usize(&inst_ops, idx);
+                            if let Some(slot) = rem_non_exit_uses.get_mut(vi) {
+                                *slot = slot.saturating_add(1);
+                            }
                         }
                     }
                 }
             }
 
-            let mut ready_at = filled(seg_len, 0u32, &alloc);
             let mut ready: Vec<usize, A> = Vec::with_capacity_in(seg_len, alloc);
-            for i in 0..seg_len {
-                if at_u32(&pred_rem, i) == 0 {
-                    ready.push(i);
+            {
+                let pred_rem = seg.pred_rems();
+                for i in 0..seg_len {
+                    if at_u32(pred_rem, i) == 0 {
+                        ready.push(i);
+                    }
                 }
             }
 
@@ -1622,166 +1638,159 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 let total_live = region_live.saturating_add(seg_live_through);
                 let defer_exit_alu_active = total_live >= EXIT_ALU_DEFER_PRESSURE;
                 let allow_load_hoist = total_live < LOAD_HOIST_PRESSURE_LIMIT;
-                let is_deferred_exit_alu = |n: usize, delta: i32| -> bool {
-                    defer_exit_alu_active
-                        && delta > 0
-                        && at_bool(&only_feeds_exit, n)
-                        && !at_bool(&is_load, n)
-                        && !(allow_load_hoist && at_bool(&is_load_addr, n))
-                };
-                let load_urgency = |n: usize| -> u8 {
-                    if !allow_load_hoist {
-                        return 0;
-                    }
-                    if at_bool(&is_load, n) && !at_bool(&is_iv_term_update, n) {
-                        2
-                    } else if at_bool(&is_load_addr, n) {
-                        1
-                    } else {
-                        0
-                    }
-                };
-                let kill_ctx = KillCtx {
-                    seg_start,
-                    only_feeds_exit: &only_feeds_exit,
-                    is_iv_term_update: &is_iv_term_update,
-                    is_exit_leaf: &is_exit_leaf,
-                    is_load: &is_load,
-                    op_starts: &op_starts,
-                    inst_ops: &inst_ops,
-                    rem_non_exit_uses: &rem_non_exit_uses,
-                    seg_rem_uses: &seg_rem_uses,
-                    seg_stamp: &seg_stamp,
-                    seg_live_out: &seg_live_out,
-                    rep_param_stamp: &rep_param_stamp,
-                    is_loop_replaced_param: &global_reps.is_loop_replaced_param,
-                    cur_stamp,
-                    rep_head: &rep_head,
-                    rep_param: &rep_param,
-                    rep_next: &rep_next,
-                    global_rep_head: &global_reps.head,
-                    global_rep_param: &global_reps.param,
-                    global_rep_next: &global_reps.next,
-                };
-                let fam_match = |n: usize| -> bool {
-                    active_cmp_family.is_some()
-                        && select_fam.get(n).copied().flatten() == active_cmp_family
-                };
-                let mut best_idx = 0usize;
-                let first_node = at_usize(&ready, 0);
-                let mut best_delta = calc_live_delta(
-                    &view,
-                    first_node,
-                    seg_start,
-                    seg_end,
-                    &inst_defines_live,
-                    &is_folded_addr,
-                    &op_starts,
-                    &inst_ops,
-                    &seg_rem_uses,
-                    &seg_live_out,
-                );
-                let mut best_blocks_kill = kill_ctx.blocks_operand_kill(first_node);
-                let mut best_defer_exit_alu = is_deferred_exit_alu(first_node, best_delta);
-                let mut best_load_urgency = load_urgency(first_node);
-                let mut best_fam_match = fam_match(first_node);
-                let mut best_zero_eq = at_bool(&select_is_zero_eq, first_node);
-                for k in 1..ready.len() {
-                    let a = at_usize(&ready, k);
-                    let b_node = at_usize(&ready, best_idx);
-                    let da = calc_live_delta(
-                        &view,
-                        a,
-                        seg_start,
-                        seg_end,
-                        &inst_defines_live,
-                        &is_folded_addr,
-                        &op_starts,
-                        &inst_ops,
-                        &seg_rem_uses,
-                        &seg_live_out,
-                    );
-                    let db = best_delta;
-                    let ka = kill_ctx.blocks_operand_kill(a);
-                    let kb = best_blocks_kill;
-                    let ea = is_deferred_exit_alu(a, da);
-                    let eb = best_defer_exit_alu;
-                    let la = load_urgency(a);
-                    let lb = best_load_urgency;
-                    let fa = fam_match(a);
-                    let fb = best_fam_match;
-                    let za = at_bool(&select_is_zero_eq, a);
-                    let zb = best_zero_eq;
-                    let ha = at_u32(&height, a);
-                    let hb = at_u32(&height, b_node);
-                    let better = if high_pressure {
-                        // High register pressure: keep sibling `Op::Select`s on the active `Icmp`
-                        // family strictly contiguous (avoiding `cset` + duplicate `cmp`!), then
-                        // defer exit-only ops blocking an operand/replaced-param kill, then defer
-                        // pressure-increasing (`delta > 0`) non-`Load` exit-only ALU ops when
-                        // total live pressure >= `EXIT_ALU_DEFER_PRESSURE`, then rank strictly
-                        // draining ops (`delta < 0`) first, then urgent non-exit `Op::Load` /
-                        // load-addr precursors, then zero-eq `Op::Select`s, then remaining
-                        // `delta >= 0` ops by smallest `live_delta`, breaking ties by highest
-                        // `height`, then original index.
-                        let ra = high_pressure_rank(da, la, za);
-                        let rb = high_pressure_rank(db, lb, zb);
-                        if fa != fb {
-                            fa
-                        } else if ka != kb {
-                            !ka
-                        } else if ea != eb {
-                            !ea
-                        } else if ra != rb {
-                            ra < rb
-                        } else if da != db {
-                            da < db
-                        } else if ha != hb {
-                            ha > hb
-                        } else {
-                            a < b_node
+                let best_idx = {
+                    let seg_flags = seg.flags();
+                    let heights = seg.heights();
+                    let ready_ats = seg.ready_ats();
+                    let select_fams = seg.select_fams();
+                    let is_deferred_exit_alu = |n: usize, delta: i32| -> bool {
+                        let nf = at_u16(seg_flags, n);
+                        defer_exit_alu_active
+                            && delta > 0
+                            && (nf & SEG_ONLY_FEEDS_EXIT) != 0
+                            && (nf & SEG_IS_LOAD) == 0
+                            && !(allow_load_hoist && (nf & SEG_IS_LOAD_ADDR) != 0)
+                    };
+                    let load_urgency = |n: usize| -> u8 {
+                        if !allow_load_hoist {
+                            return 0;
                         }
-                    } else {
-                        // Low register pressure: keep sibling `Op::Select`s on the active `Icmp`
-                        // family contiguous, then defer exit-only ops blocking an operand/param
-                        // kill, then defer pressure-increasing (`delta > 0`) non-`Load` exit-only
-                        // ALU ops, then prefer ready-now (`ready_at <= cycle`), highest
-                        // critical-path `height`, zero-eq `Select`, smallest `live_delta`,
-                        // earliest `ready_at`, then original index.
-                        let ra = at_u32(&ready_at, a);
-                        let rb = at_u32(&ready_at, b_node);
-                        let a_now = ra <= cycle;
-                        let b_now = rb <= cycle;
-                        if fa != fb {
-                            fa
-                        } else if ka != kb {
-                            !ka
-                        } else if ea != eb {
-                            !ea
-                        } else if a_now != b_now {
-                            a_now
-                        } else if ha != hb {
-                            ha > hb
-                        } else if za != zb {
-                            za
-                        } else if da != db {
-                            da < db
-                        } else if ra != rb {
-                            ra < rb
+                        let nf = at_u16(seg_flags, n);
+                        if (nf & SEG_IS_LOAD) != 0 && (nf & SEG_IV_TERM_UPDATE) == 0 {
+                            2
+                        } else if (nf & SEG_IS_LOAD_ADDR) != 0 {
+                            1
                         } else {
-                            a < b_node
+                            0
                         }
                     };
-                    if better {
-                        best_idx = k;
-                        best_delta = da;
-                        best_blocks_kill = ka;
-                        best_defer_exit_alu = ea;
-                        best_load_urgency = la;
-                        best_fam_match = fa;
-                        best_zero_eq = za;
+                    let kill_ctx = KillCtx {
+                        seg_start,
+                        cur_stamp,
+                        seg: &seg,
+                        func: &func_inst,
+                        op_starts: &op_starts,
+                        inst_ops: &inst_ops,
+                        rep_edges: &rep_edges,
+                        global_rep_edges: &global_rep_edges,
+                    };
+                    let fam_match = |n: usize| -> bool {
+                        active_cmp_family.is_some()
+                            && select_fams.get(n).copied().flatten() == active_cmp_family
+                    };
+                    let mut best_idx = 0usize;
+                    let first_node = at_usize(&ready, 0);
+                    let mut best_delta = calc_live_delta(
+                        &view,
+                        first_node,
+                        seg_start,
+                        seg_end,
+                        &seg,
+                        &func_inst,
+                        &op_starts,
+                        &inst_ops,
+                    );
+                    let mut best_blocks_kill = kill_ctx.blocks_operand_kill(first_node);
+                    let mut best_defer_exit_alu = is_deferred_exit_alu(first_node, best_delta);
+                    let mut best_load_urgency = load_urgency(first_node);
+                    let mut best_fam_match = fam_match(first_node);
+                    let mut best_zero_eq = has_flag16(seg_flags, first_node, SEG_SELECT_ZERO_EQ);
+                    for k in 1..ready.len() {
+                        let a = at_usize(&ready, k);
+                        let b_node = at_usize(&ready, best_idx);
+                        let da = calc_live_delta(
+                            &view,
+                            a,
+                            seg_start,
+                            seg_end,
+                            &seg,
+                            &func_inst,
+                            &op_starts,
+                            &inst_ops,
+                        );
+                        let db = best_delta;
+                        let ka = kill_ctx.blocks_operand_kill(a);
+                        let kb = best_blocks_kill;
+                        let ea = is_deferred_exit_alu(a, da);
+                        let eb = best_defer_exit_alu;
+                        let la = load_urgency(a);
+                        let lb = best_load_urgency;
+                        let fa = fam_match(a);
+                        let fb = best_fam_match;
+                        let za = has_flag16(seg_flags, a, SEG_SELECT_ZERO_EQ);
+                        let zb = best_zero_eq;
+                        let ha = at_u32(heights, a);
+                        let hb = at_u32(heights, b_node);
+                        let better = if high_pressure {
+                            // High register pressure: keep sibling `Op::Select`s on the active `Icmp`
+                            // family strictly contiguous (avoiding `cset` + duplicate `cmp`!), then
+                            // defer exit-only ops blocking an operand/replaced-param kill, then defer
+                            // pressure-increasing (`delta > 0`) non-`Load` exit-only ALU ops when
+                            // total live pressure >= `EXIT_ALU_DEFER_PRESSURE`, then rank strictly
+                            // draining ops (`delta < 0`) first, then urgent non-exit `Op::Load` /
+                            // load-addr precursors, then zero-eq `Op::Select`s, then remaining
+                            // `delta >= 0` ops by smallest `live_delta`, breaking ties by highest
+                            // `height`, then original index.
+                            let ra = high_pressure_rank(da, la, za);
+                            let rb = high_pressure_rank(db, lb, zb);
+                            if fa != fb {
+                                fa
+                            } else if ka != kb {
+                                !ka
+                            } else if ea != eb {
+                                !ea
+                            } else if ra != rb {
+                                ra < rb
+                            } else if da != db {
+                                da < db
+                            } else if ha != hb {
+                                ha > hb
+                            } else {
+                                a < b_node
+                            }
+                        } else {
+                            // Low register pressure: keep sibling `Op::Select`s on the active `Icmp`
+                            // family contiguous, then defer exit-only ops blocking an operand/param
+                            // kill, then defer pressure-increasing (`delta > 0`) non-`Load` exit-only
+                            // ALU ops, then prefer ready-now (`ready_at <= cycle`), highest
+                            // critical-path `height`, zero-eq `Select`, smallest `live_delta`,
+                            // earliest `ready_at`, then original index.
+                            let ra = at_u32(ready_ats, a);
+                            let rb = at_u32(ready_ats, b_node);
+                            let a_now = ra <= cycle;
+                            let b_now = rb <= cycle;
+                            if fa != fb {
+                                fa
+                            } else if ka != kb {
+                                !ka
+                            } else if ea != eb {
+                                !ea
+                            } else if a_now != b_now {
+                                a_now
+                            } else if ha != hb {
+                                ha > hb
+                            } else if za != zb {
+                                za
+                            } else if da != db {
+                                da < db
+                            } else if ra != rb {
+                                ra < rb
+                            } else {
+                                a < b_node
+                            }
+                        };
+                        if better {
+                            best_idx = k;
+                            best_delta = da;
+                            best_blocks_kill = ka;
+                            best_defer_exit_alu = ea;
+                            best_load_urgency = la;
+                            best_fam_match = fa;
+                            best_zero_eq = za;
+                        }
                     }
-                }
+                    best_idx
+                };
                 let pick = ready.remove_swap(best_idx);
                 if pick != emitted_pos {
                     block_reordered = true;
@@ -1789,56 +1798,67 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 }
                 emitted_pos += 1;
                 let orig = seg_start + pick;
-                if let Some(fam) = select_fam.get(pick).copied().flatten() {
+                if let Some(fam) = seg.select_fams().get(pick).copied().flatten() {
                     active_cmp_family = Some(fam);
                 } else if matches!(view.op(orig), Op::Select | Op::Icmp | Op::Fcmp) {
                     active_cmp_family = None;
                 }
-                let mapped = copy_remapped(&view, orig, &val_map, &mut func);
-                set_at(&mut val_map, orig, mapped);
+                let mapped = copy_remapped_with_fixups(&view, orig, func_inst.val_maps(), None, &mut func, &mut fixups);
+                set_at(func_inst.val_maps_mut(), orig, mapped);
 
                 // Update `region_live`, `rem_non_exit_uses`, and `seg_rem_uses` for the scheduled
                 // instruction.
-                if at_bool(&inst_defines_live, pick) && !at_bool(&is_folded_addr, pick) {
-                    region_live += 1;
-                }
-                let pick_non_exit =
-                    !at_bool(&only_feeds_exit, pick) && !at_bool(&is_iv_term_update, pick);
-                let op_s = at_usize(&op_starts, pick);
-                let op_e = at_usize(&op_starts, pick + 1);
-                for idx in op_s..op_e {
-                    let vi = at_usize(&inst_ops, idx);
-                    if pick_non_exit {
-                        if let Some(rem_ne) = rem_non_exit_uses.get_mut(vi) {
-                            *rem_ne = rem_ne.saturating_sub(1);
-                        }
+                {
+                    let seg_flags = seg.flags();
+                    let pf = at_u16(seg_flags, pick);
+                    if (pf & SEG_DEFINES_LIVE) != 0 && (pf & SEG_FOLDED_ADDR) == 0 {
+                        region_live += 1;
                     }
-                    if let Some(rem) = seg_rem_uses.get_mut(vi) {
-                        if *rem > 0 {
-                            *rem -= 1;
-                            if *rem == 0
-                                && !at_bool(&seg_live_out, vi)
-                                && !is_folded_addr_inst(vi, seg_start, seg_end, &is_folded_addr)
-                                && counts_for_live_pressure(Ty(at_u16(view.tys, vi)), view.op(vi))
-                            {
-                                region_live = region_live.saturating_sub(1);
+                    let pick_non_exit = (pf & (SEG_ONLY_FEEDS_EXIT | SEG_IV_TERM_UPDATE)) == 0;
+                    let (_, _, _, seg_rem_uses, _, _, _, _, _, _, rem_non_exit_uses, func_flags) =
+                        func_inst.columns_mut();
+                    let op_s = at_usize(&op_starts, pick);
+                    let op_e = at_usize(&op_starts, pick + 1);
+                    for idx in op_s..op_e {
+                        let vi = at_usize(&inst_ops, idx);
+                        if pick_non_exit {
+                            if let Some(rem_ne) = rem_non_exit_uses.get_mut(vi) {
+                                *rem_ne = rem_ne.saturating_sub(1);
+                            }
+                        }
+                        if let Some(rem) = seg_rem_uses.get_mut(vi) {
+                            if *rem > 0 {
+                                *rem -= 1;
+                                if *rem == 0
+                                    && !has_flag8(func_flags, vi, FUNC_SEG_LIVE_OUT)
+                                    && !is_folded_addr_inst(vi, seg_start, seg_end, seg_flags)
+                                    && counts_for_live_pressure(
+                                        Ty(at_u16(view.tys, vi)),
+                                        view.op(vi),
+                                    )
+                                {
+                                    region_live = region_live.saturating_sub(1);
+                                }
                             }
                         }
                     }
                 }
 
-                let finish = cycle.max(at_u32(&ready_at, pick)) + at_u32(&lats, pick);
-                if let Some(sp) = succs.get(pick) {
-                    for &s in sp {
-                        if let Some(rs) = ready_at.get_mut(s) {
-                            if finish > *rs {
-                                *rs = finish;
+                {
+                    let (pred_rem, lats, _, _, ready_at, _, _, _) = seg.columns_mut();
+                    let finish = cycle.max(at_u32(ready_at, pick)) + at_u32(lats, pick);
+                    if let Some(sp) = succs.get(pick) {
+                        for &s in sp {
+                            if let Some(rs) = ready_at.get_mut(s) {
+                                if finish > *rs {
+                                    *rs = finish;
+                                }
                             }
-                        }
-                        if let Some(pr) = pred_rem.get_mut(s) {
-                            *pr -= 1;
-                            if *pr == 0 {
-                                ready.push(s);
+                            if let Some(pr) = pred_rem.get_mut(s) {
+                                *pr -= 1;
+                                if *pr == 0 {
+                                    ready.push(s);
+                                }
                             }
                         }
                     }
@@ -1849,10 +1869,11 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         if block_reordered {
             stats.blocks_scheduled += 1;
         }
-        let mapped = copy_remapped(&view, term, &val_map, &mut func);
-        set_at(&mut val_map, term, mapped);
+        let mapped = copy_remapped_with_fixups(&view, term, func_inst.val_maps(), None, &mut func, &mut fixups);
+        set_at(func_inst.val_maps_mut(), term, mapped);
     }
 
+    apply_val_fixups(&mut func, func_inst.val_maps(), &fixups, "unmapped operand in schedule_dag")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SchedOutput { func, stats })
 }

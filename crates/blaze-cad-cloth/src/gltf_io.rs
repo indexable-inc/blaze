@@ -34,11 +34,7 @@ pub enum GltfIoError {
     OutOfBounds,
 }
 
-impl From<AllocFailure> for GltfIoError {
-    fn from(e: AllocFailure) -> Self {
-        Self::Alloc(e)
-    }
-}
+crate::enum_from!(GltfIoError { Alloc(AllocFailure) });
 
 /// One joint in a glTF skeleton hierarchy.
 pub struct JointDef<'a> {

@@ -239,9 +239,9 @@ const VIM_FLAGS: &[FlagRow] = &[
 pub fn manual_spec_in<'a>(cmd: &str, subcmd: Option<&str>, alloc: Alloc<'a>) -> Option<CliSpec<'a>> {
     if cmd == "blaze" {
         if let Some(sub) = subcmd {
-            crate::app::find_command(&crate::blaze_app::BLAZE_APP, sub)?;
+            crate::blaze_app::find_subcommand(sub)?;
         }
-        return Some(crate::app::to_cli_spec(&crate::blaze_app::BLAZE_APP, subcmd, alloc));
+        return Some(crate::blaze_app::to_cli_spec_in(subcmd, alloc));
     }
 
     let (flag_rows, sub_rows): (&[FlagRow], &[SubRow]) = match (cmd, subcmd) {

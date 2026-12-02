@@ -53,6 +53,7 @@
 
 use core::array;
 
+use blaze_lir::cfg::CfgAnalysis;
 use blaze_lir::op::{WalkError, Word, walk};
 use blaze_lir::ty::Form;
 use blaze_lir::{Block, Field, Layout, Op, Scalar, Ty, Value, View};
@@ -147,21 +148,29 @@ pub(crate) fn analyse_planted<'a>(
         return Err(refused(None, "a function with no blocks"));
     }
     let graph = graph(view, alloc)?;
-    let walked = walk_blocks(view.blocks(), &graph, alloc);
-    let preds = preds(view.blocks(), &graph, &walked, alloc);
-    let idom = dominators(&walked, &preds, alloc)?;
-    let irreducible = walked
-        .retreating
-        .iter()
-        .any(|&(from, to)| !dominates(&idom, walked.rpo[to as usize], walked.rpo[from as usize]));
-    let headers = headers(view.blocks(), &walked, alloc);
-    let positions = positions(view, &walked, alloc);
+    let cfg = CfgAnalysis::build(&view, alloc);
+    if !cfg.dom_settled {
+        return Err(refused(None, "dominators that do not settle"));
+    }
+    let mut retreating = Vec::new_in(alloc);
+    for &from in cfg.rpo.iter() {
+        let from_rpo = cfg.rpo_num(from);
+        for &to in cfg.succs(from) {
+            if cfg.rpo_num(to) <= from_rpo {
+                retreating.push((from, to));
+            }
+        }
+    }
+    retreating.sort_unstable_by_key(|&(from, to)| (cfg.rpo_num(to), cfg.rpo_num(from)));
+    let irreducible = retreating.iter().any(|&(from, to)| !cfg.dominates(to, from));
+    let headers = headers(view.blocks(), &retreating, alloc);
+    let positions = positions(view, &cfg.rpo, alloc);
     let bodies = match irreducible {
         true => None,
-        false => Some(loop_bodies(view, &walked, &preds, &headers, &positions, alloc)),
+        false => Some(loop_bodies(view, &retreating, &cfg, &headers, &positions, alloc)),
     };
-    let uses = uses(view, &walked, alloc)?;
-    let mut lives = liveness(view, &graph, &preds, &headers, &positions, &uses, alloc)?;
+    let uses = uses(view, &cfg.rpo, alloc)?;
+    let mut lives = liveness(view, &graph, &cfg, &headers, &positions, &uses, alloc)?;
     if let (Some(bodies), Plant::None) = (&bodies, plant) {
         for &(header, value) in lives.header_live.iter() {
             let end = &mut lives.end[value as usize];
@@ -175,13 +184,13 @@ pub(crate) fn analyse_planted<'a>(
             last_use[value] = positions.inst_at[lives.end[value] as usize];
         }
     }
-    let (loops, live) = loop_rows(view, &graph, &walked, &headers, &home, &lives.header_live, alloc)?;
-    let mut back_edges = Vec::with_capacity_in(walked.retreating.len(), alloc);
-    for &(from, to) in walked.retreating.iter() {
+    let (loops, live) = loop_rows(view, &graph, &cfg.rpo, &headers, &home, &lives.header_live, alloc)?;
+    let mut back_edges = Vec::with_capacity_in(retreating.len(), alloc);
+    for &(from, to) in retreating.iter() {
         back_edges.push((Block(from), Block(to)));
     }
-    let mut order = Vec::with_capacity_in(walked.order.len(), alloc);
-    for &block in walked.order.iter() {
+    let mut order = Vec::with_capacity_in(cfg.rpo.len(), alloc);
+    for &block in cfg.rpo.iter() {
         order.push(Block(block));
     }
     Ok(Analysis {
@@ -271,147 +280,6 @@ fn graph<'a>(view: View<'_>, alloc: Alloc<'a>) -> Result<Graph<'a>, TierError> {
     Ok(Graph { block_of, succ_first, succ })
 }
 
-/// The depth-first walk from the entry: the reverse postorder, each block's place in it
-/// ([`NONE`] for an unreached block), and the retreating edges `(from, to)` sorted by the
-/// header's place, then the source's, without repeats.
-struct Walked<'a> {
-    order: AVec<'a, u32>,
-    rpo: AVec<'a, u32>,
-    retreating: AVec<'a, (u32, u32)>,
-}
-
-fn walk_blocks<'a>(blocks: usize, graph: &Graph<'_>, alloc: Alloc<'a>) -> Walked<'a> {
-    const UNSEEN: u8 = 0;
-    const ON_STACK: u8 = 1;
-    let mut state = Vec::from_elem_in(UNSEEN, blocks, alloc);
-    let mut post = Vec::with_capacity_in(blocks, alloc);
-    let mut retreating = Vec::new_in(alloc);
-    // (block, the next of its successors' places in `succ`).
-    let mut stack: AVec<'_, (u32, u32)> = Vec::new_in(alloc);
-    state[0] = ON_STACK;
-    stack.push((0, graph.succ_first[0]));
-    while let Some(&(block, next)) = stack.last() {
-        if next < graph.succ_first[block as usize + 1] {
-            if let Some(top) = stack.last_mut() {
-                top.1 = next + 1;
-            }
-            let to = graph.succ[next as usize];
-            match state[to as usize] {
-                UNSEEN => {
-                    state[to as usize] = ON_STACK;
-                    stack.push((to, graph.succ_first[to as usize]));
-                }
-                ON_STACK => retreating.push((block, to)),
-                _ => {}
-            }
-        } else {
-            state[block as usize] = ON_STACK + 1;
-            post.push(block);
-            stack.pop();
-        }
-    }
-    let mut order = Vec::with_capacity_in(post.len(), alloc);
-    let mut rpo = Vec::from_elem_in(NONE, blocks, alloc);
-    for &block in post.iter().rev() {
-        rpo[block as usize] = order.len() as u32;
-        order.push(block);
-    }
-    retreating.sort_unstable_by_key(|&(from, to)| (rpo[to as usize], rpo[from as usize]));
-    retreating.dedup();
-    Walked { order, rpo, retreating }
-}
-
-/// Per reached block its reached predecessors: `pred[pred_first[b]..pred_first[b + 1]]`.
-struct Preds<'a> {
-    pred_first: AVec<'a, u32>,
-    pred: AVec<'a, u32>,
-}
-
-impl Preds<'_> {
-    fn of(&self, block: u32) -> &[u32] {
-        &self.pred[self.pred_first[block as usize] as usize..self.pred_first[block as usize + 1] as usize]
-    }
-}
-
-fn preds<'a>(blocks: usize, graph: &Graph<'_>, walked: &Walked<'_>, alloc: Alloc<'a>) -> Preds<'a> {
-    let mut pred_first = Vec::from_elem_in(0u32, blocks + 1, alloc);
-    for &block in walked.order.iter() {
-        for &to in graph.succs(block) {
-            pred_first[to as usize + 1] += 1;
-        }
-    }
-    for block in 0..blocks {
-        pred_first[block + 1] += pred_first[block];
-    }
-    let mut fill = Vec::from_slice_in(&pred_first[..blocks], alloc);
-    let mut pred = Vec::from_elem_in(0u32, pred_first[blocks] as usize, alloc);
-    for &block in walked.order.iter() {
-        for &to in graph.succs(block) {
-            pred[fill[to as usize] as usize] = block;
-            fill[to as usize] += 1;
-        }
-    }
-    Preds { pred_first, pred }
-}
-
-/// Immediate dominators by place in the reverse postorder (Cooper, Harvey and Kennedy's
-/// iteration); the entry is its own.
-fn dominators<'a>(walked: &Walked<'_>, preds: &Preds<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, u32>, TierError> {
-    let reached = walked.order.len();
-    let mut idom = Vec::from_elem_in(NONE, reached, alloc);
-    idom[0] = 0;
-    // Each round settles at least one more place; a reducible graph needs two or three.
-    for _round in 0..reached + 2 {
-        let mut changed = false;
-        for place in 1..reached {
-            let mut new = NONE;
-            for &pred in preds.of(walked.order[place]) {
-                let at = walked.rpo[pred as usize];
-                if idom[at as usize] == NONE {
-                    continue;
-                }
-                new = match new {
-                    NONE => at,
-                    _ => intersect(&idom, at, new),
-                };
-            }
-            if idom[place] != new {
-                idom[place] = new;
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(idom);
-        }
-    }
-    Err(refused(None, "dominators that do not settle"))
-}
-
-fn intersect(idom: &[u32], mut a: u32, mut b: u32) -> u32 {
-    while a != b {
-        while a > b {
-            a = idom[a as usize];
-        }
-        while b > a {
-            b = idom[b as usize];
-        }
-    }
-    a
-}
-
-/// Whether the block at place `a` dominates the block at place `b`.
-fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
-    loop {
-        if a == b {
-            return true;
-        }
-        if b == 0 {
-            return false;
-        }
-        b = idom[b as usize];
-    }
-}
-
 /// The loop headers: the distinct targets of retreating edges in the walk's order, and per
 /// block its loop's index ([`NONE`] for a block no back edge enters).
 struct Headers<'a> {
@@ -419,10 +287,10 @@ struct Headers<'a> {
     loop_of: AVec<'a, u32>,
 }
 
-fn headers<'a>(blocks: usize, walked: &Walked<'_>, alloc: Alloc<'a>) -> Headers<'a> {
+fn headers<'a>(blocks: usize, retreating: &[(u32, u32)], alloc: Alloc<'a>) -> Headers<'a> {
     let mut list = Vec::new_in(alloc);
     let mut loop_of = Vec::from_elem_in(NONE, blocks, alloc);
-    for &(_, to) in walked.retreating.iter() {
+    for &(_, to) in retreating.iter() {
         if loop_of[to as usize] == NONE {
             loop_of[to as usize] = list.len() as u32;
             list.push(to);
@@ -438,10 +306,10 @@ struct Positions<'a> {
     inst_at: AVec<'a, u32>,
 }
 
-fn positions<'a>(view: View<'_>, walked: &Walked<'_>, alloc: Alloc<'a>) -> Positions<'a> {
+fn positions<'a>(view: View<'_>, order: &[u32], alloc: Alloc<'a>) -> Positions<'a> {
     let mut pos = Vec::from_elem_in(NONE, view.len(), alloc);
     let mut inst_at = Vec::with_capacity_in(view.len(), alloc);
-    for &block in walked.order.iter() {
+    for &block in order.iter() {
         for inst in view.block(Block(block)) {
             pos[inst] = inst_at.len() as u32;
             inst_at.push(inst as u32);
@@ -459,8 +327,8 @@ struct Bodies<'a> {
 
 fn loop_bodies<'a>(
     view: View<'_>,
-    walked: &Walked<'_>,
-    preds: &Preds<'_>,
+    retreating: &[(u32, u32)],
+    cfg: &CfgAnalysis<Alloc<'a>>,
     headers: &Headers<'_>,
     positions: &Positions<'_>,
     alloc: Alloc<'a>,
@@ -476,7 +344,7 @@ fn loop_bodies<'a>(
         mark[header as usize] = id;
         end[index] = last(header);
         depth[index] += 1;
-        for &(from, to) in walked.retreating.iter() {
+        for &(from, to) in retreating.iter() {
             if to == header && mark[from as usize] != id {
                 mark[from as usize] = id;
                 work.push(from);
@@ -490,7 +358,7 @@ fn loop_bodies<'a>(
             if inner != NONE {
                 depth[inner as usize] += 1;
             }
-            for &pred in preds.of(block) {
+            for &pred in cfg.preds(block) {
                 if mark[pred as usize] != id {
                     mark[pred as usize] = id;
                     work.push(pred);
@@ -513,10 +381,10 @@ impl Uses<'_> {
     }
 }
 
-fn uses<'a>(view: View<'_>, walked: &Walked<'_>, alloc: Alloc<'a>) -> Result<Uses<'a>, TierError> {
+fn uses<'a>(view: View<'_>, order: &[u32], alloc: Alloc<'a>) -> Result<Uses<'a>, TierError> {
     let n = view.len();
     let mut first = Vec::from_elem_in(0u32, n + 1, alloc);
-    for &block in walked.order.iter() {
+    for &block in order.iter() {
         for inst in view.block(Block(block)) {
             operands(view, inst, &mut |word| {
                 if let Word::Value(value) = word {
@@ -537,7 +405,7 @@ fn uses<'a>(view: View<'_>, walked: &Walked<'_>, alloc: Alloc<'a>) -> Result<Use
     }
     let mut fill = Vec::from_slice_in(&first[..n], alloc);
     let mut uses = Vec::from_elem_in(0u32, first[n] as usize, alloc);
-    for &block in walked.order.iter() {
+    for &block in order.iter() {
         for inst in view.block(Block(block)) {
             operands(view, inst, &mut |word| {
                 if let Word::Value(value) = word {
@@ -568,7 +436,7 @@ struct Lives<'a> {
 fn liveness<'a>(
     view: View<'_>,
     graph: &Graph<'_>,
-    preds: &Preds<'_>,
+    cfg: &CfgAnalysis<Alloc<'a>>,
     headers: &Headers<'_>,
     positions: &Positions<'_>,
     uses: &Uses<'_>,
@@ -623,7 +491,7 @@ fn liveness<'a>(
             if inner != NONE {
                 header_live.push((inner, tag));
             }
-            for &pred in preds.of(block) {
+            for &pred in cfg.preds(block) {
                 if pred != def_block && stamp[pred as usize] != tag {
                     stamp[pred as usize] = tag;
                     work.push(pred);
@@ -632,10 +500,10 @@ fn liveness<'a>(
         }
         let (mut from, mut to) = (def_pos, last_pos);
         // A parameter is written by each edge into its block: at the predecessor's terminator.
-        let edge_written = view.op(value) == Op::Param && !preds.of(def_block).is_empty();
+        let edge_written = view.op(value) == Op::Param && !cfg.preds(def_block).is_empty();
         if edge_written && !uses.of(value).is_empty() {
             cross[value] = true;
-            for &pred in preds.of(def_block) {
+            for &pred in cfg.preds(def_block) {
                 let at = positions.pos[view.terminator(Block(pred))];
                 from = from.min(at);
                 to = to.max(at);
@@ -734,7 +602,7 @@ fn homes<'a>(
 fn loop_rows<'a>(
     view: View<'_>,
     graph: &Graph<'_>,
-    walked: &Walked<'_>,
+    order: &[u32],
     headers: &Headers<'_>,
     home: &[Home],
     header_live: &[(u32, u32)],
@@ -751,7 +619,7 @@ fn loop_rows<'a>(
     }
     // Slots whose address is taken: live into every header reached from a block taking it.
     let mut taken: AVec<'_, (u32, u32)> = Vec::new_in(alloc);
-    for &block in walked.order.iter() {
+    for &block in order.iter() {
         for inst in view.block(Block(block)) {
             if view.op(inst) != Op::SlotAddr {
                 continue;

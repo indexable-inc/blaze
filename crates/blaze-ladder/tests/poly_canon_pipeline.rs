@@ -143,7 +143,7 @@ fn reader(f: &Fixture) -> NamesRecords<'static> {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
-    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
 struct TextIds {
@@ -905,4 +905,386 @@ pub extern "C-unwind" fn main() -> i32 {
         2,
         "wrapper must stay concrete after speculative callee error and still compile cleanly"
     );
+}
+
+/// Proves both `variant == 0` (JIT) and `variant != 0` (AOT / LIR-capture `EmitMode::Full` &
+/// `EmitMode::LirOnly`, both standalone and with `SharedLazyFront`) cleanly deduplicate:
+/// - `Unused` (`tag::<T>`) and `OpaquePtr` (`ptr_addr::<T>`) via witness-free interprocedural
+///   rewriting (zero `NeedPoly` retries, zero speculative `try_ensure`),
+/// - LIR-signature-invariant `LayoutOnly` (`A`/`B` 16B structs -> `[u64; 2]`, `&A`/`&B` -> `&()`,
+///   `u64`/`i64` -> `u64`) via `poly_entries` in `variant != 0`,
+/// while keeping LIR-signature-mismatching `LayoutOnly` (`*const A` & `Opt<&A>` whose `LirTy::PTR`
+/// differs from `u64`'s `LirTy::I64`) and `Drop` types strictly sound with ZERO LIR verifier or
+/// caller/callee `LirTy` signature mismatch errors.
+#[test]
+fn jit_and_aot_deduplicate_unused_opaque_ptr_and_lir_invariant_layout_with_verified_lir() {
+    use blaze_code::record::Symbol;
+    use blaze_ladder::body_ids::{Fixture as GrantFixture, Make};
+    use blaze_ladder::code_records::reads::Verdict;
+    use blaze_ladder::code_records::CodeKey;
+    use blaze_ladder::front2::program::lazy::SharedLazyFront;
+    use blaze_ladder::run::RunError;
+    use blaze_ladder::run::make_one::export_lto::decode_built_lir;
+    use blaze_ladder::run::make_one::BuiltCallee;
+    use blaze_lir::func::{RefKind, SigId};
+    use blaze_lir::{Block, Op, Ty};
+    use blaze_own::AVec;
+    use blaze_tier::{Arch, Machine, Os as TierOs};
+
+    const SRC: &str = r#"#![feature(no_core, lang_items, rustc_attrs)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "drop"]
+pub trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_in_place"]
+unsafe fn drop_in_place<T: ?Sized>(_to_drop: *mut T) {}
+
+#[rustc_intrinsic]
+pub const fn type_name<T: ?Sized>() -> &'static str;
+
+struct A(u64, u64);
+struct B(u64, u64);
+
+struct HasDropA(u64);
+impl Drop for HasDropA {
+    fn drop(&mut self) {
+        self.0 = 0;
+    }
+}
+
+struct HasDropB(u64);
+impl Drop for HasDropB {
+    fn drop(&mut self) {
+        self.0 = 1;
+    }
+}
+
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+#[inline(never)]
+fn tag<T>(x: u64) -> u64 {
+    x + 1
+}
+
+#[inline(never)]
+fn ptr_addr<T>(p: &T) -> usize {
+    p as *const T as usize
+}
+
+#[inline(never)]
+fn id<T>(x: T) -> T {
+    x
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> u64 {
+    let a = A(1, 2);
+    let b = B(3, 4);
+    let da = HasDropA(5);
+    let db = HasDropB(6);
+    let v_u64: u64 = 10;
+    let v_i64: i64 = 20;
+
+    // 1. Unused: 3 distinct types (including Drop) -> 1 canonical `tag::<()>` in JIT & AOT.
+    let t1 = tag::<A>(1);
+    let t2 = tag::<B>(2);
+    let t3 = tag::<HasDropA>(3);
+
+    // 2. OpaquePtr: 3 distinct pointees (including Drop) -> 1 canonical `ptr_addr::<poly::OpaqueThin>` in JIT & AOT.
+    let p1 = ptr_addr(&a);
+    let p2 = ptr_addr(&b);
+    let p3 = ptr_addr(&da);
+
+    // 3. LIR-signature-invariant LayoutOnly:
+    let a2 = id(a);
+    let b2 = id(b);
+    let r1 = id(&a2);
+    let r2 = id(&b2);
+    let n1 = id(v_u64);
+    let n2 = id(v_i64);
+
+    // 4. LIR-signature-mismatching LayoutOnly (`LirTy::PTR` vs rep `u64` `LirTy::I64`):
+    let raw_p = id(&a2 as *const A);
+    let opt_r = id(Opt::Some(&a2));
+
+    // 5. Soundness guard: Drop structs stay strictly distinct in JIT & AOT.
+    let d1 = id(da);
+    let d2 = id(db);
+
+    let _ = (r1, r2, raw_p, opt_r, d1, d2);
+    t1 + t2 + t3 + (p1 + p2 + p3) as u64 + a2.0 + b2.0 + n1 + (n2 as u64)
+}
+"#;
+
+    struct CapturingMaker<'n> {
+        inner: Maker<'n>,
+        captured: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl Make for CapturingMaker<'_> {
+        type Error = RunError;
+        type Grant = GrantFixture;
+
+        fn make(
+            &mut self,
+            grant: &Self::Grant,
+            tabled: ItemKey,
+            name: &[u8],
+            entry: &mut AVec<'_, u8>,
+        ) -> Result<(), Self::Error> {
+            self.inner.make(grant, tabled, name, entry)?;
+            if let Some(lir) = self.inner.take_captured_lir() {
+                self.captured.insert(name.to_vec(), lir.as_slice().to_vec());
+            }
+            Ok(())
+        }
+
+        fn make_static(
+            &mut self,
+            grant: &Self::Grant,
+            item: ItemKey,
+            entry: &mut AVec<'_, u8>,
+        ) -> Result<(), Self::Error> {
+            self.inner.make_static(grant, item, entry)
+        }
+
+        fn make_thread_local(
+            &mut self,
+            grant: &Self::Grant,
+            item: ItemKey,
+            entry: &mut AVec<'_, u8>,
+        ) -> Result<(), Self::Error> {
+            self.inner.make_thread_local(grant, item, entry)
+        }
+
+        fn verify(
+            &mut self,
+            tabled: ItemKey,
+            name: &[u8],
+            entry: &[u8],
+        ) -> Result<Option<Verdict>, Self::Error> {
+            self.inner.verify(tabled, name, entry)
+        }
+
+        fn verify_keyed(
+            &mut self,
+            key: CodeKey,
+            under: CodeKey,
+            tabled: ItemKey,
+            name: &[u8],
+            entry: &[u8],
+        ) -> Result<Option<Verdict>, Self::Error> {
+            self.inner.verify_keyed(key, under, tabled, name, entry)
+        }
+    }
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let tag_key = fn_named(&f, "tag");
+    let ptr_addr_key = fn_named(&f, "ptr_addr");
+    let id_key = fn_named(&f, "id");
+
+    // 1. JIT (`variant == 0`, single-worker): Full interprocedural canonicalization.
+    let mut jit_store = MemoryStore::new_in(alloc());
+    let jit = run_walk(&f, &ids, &mut jit_store);
+    assert_eq!(instances_of(&jit, tag_key), vec![Some("[()]".to_string())]);
+    assert_eq!(instances_of(&jit, ptr_addr_key), vec![Some("[poly::OpaqueThin]".to_string())]);
+    assert_eq!(
+        instances_of(&jit, id_key).len(),
+        5,
+        "JIT id should collapse to 5 canonical records ([u64; 2], &(), u64, HasDropA, HasDropB), got {:?}",
+        instances_of(&jit, id_key)
+    );
+
+    // Helper verifying every captured BLZLIR02 passes `blaze_lir::verify::verify` AND every
+    // direct call site in `main` matches its callee's exact LIR `Ty` signature (zero PTR vs I64).
+    let shared_alloc = blaze_own::testing::heap().shared();
+    let machine = Machine { arch: Arch::Arm64, os: TierOs::MacOs, features: Machine::LSE };
+    let verify_aot_run = |lir_only: bool, with_shared_front: bool| {
+        let names = reader(&f);
+        let b = builder();
+        let mut maker = Maker::new(names, Some(ids.entry), &b, alloc());
+        let shared = if with_shared_front {
+            let sf = std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+            maker.share_front(std::sync::Arc::clone(&sf));
+            Some(sf)
+        } else {
+            None
+        };
+        if lir_only {
+            maker.enable_lto_lir_only(machine, shared_alloc);
+        } else {
+            maker.enable_lto_lir_capture(machine, shared_alloc);
+        }
+        let mut cap = CapturingMaker { inner: maker, captured: HashMap::new() };
+        let mut store = MemoryStore::new_in(alloc());
+        let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut cap, alloc())
+            .unwrap_or_else(|e| panic!("AOT walk_records (lir_only={lir_only}, shared={with_shared_front}) failed: {e}"));
+
+        let mut tag_insts = Vec::new();
+        let mut ptr_insts = Vec::new();
+        let mut id_insts = Vec::new();
+        let mut by_sym: HashMap<Symbol, blaze_ladder::run::make_one::BuiltLir<blaze_own::SharedAlloc<'static>>> =
+            HashMap::new();
+        for row in 0..walk.len() {
+            let tabled = walk.tabled(row);
+            let args = cap
+                .inner
+                .instance_shown(tabled, walk.name(row))
+                .and_then(|s| s.args.map(|a| a.into_string()));
+            if tabled == tag_key {
+                tag_insts.push(args);
+            } else if tabled == ptr_addr_key {
+                ptr_insts.push(args);
+            } else if tabled == id_key {
+                id_insts.push(args);
+            }
+            let lir_bytes = cap
+                .captured
+                .get(walk.name(row))
+                .unwrap_or_else(|| panic!("missing captured BLZLIR02 for row {row}"));
+            let (built, _) = decode_built_lir(lir_bytes.as_slice(), shared_alloc)
+                .unwrap_or_else(|e| panic!("decode_built_lir row {row}: {e:?}"));
+            blaze_lir::verify::verify(built.func.view())
+                .unwrap_or_else(|e| panic!("LIR verify failed on row {row} (lir_only={lir_only}): {e}"));
+            by_sym.insert(walk.symbol(row), built);
+        }
+
+        // Witness-free interproc collapses `tag` (Unused) and `ptr_addr` (OpaquePtr) to 1 each!
+        assert_eq!(
+            tag_insts,
+            vec![Some("[()]".to_string())],
+            "AOT (lir_only={lir_only}, shared={with_shared_front}) must collapse tag::<T> to 1 canonical instance"
+        );
+        assert_eq!(
+            ptr_insts,
+            vec![Some("[poly::OpaqueThin]".to_string())],
+            "AOT (lir_only={lir_only}, shared={with_shared_front}) must collapse ptr_addr::<T> to 1 canonical instance"
+        );
+
+        // Instance-side LIR-signature-invariant LayoutOnly hits `poly_entries` for A/B, &A/&B, u64/i64!
+        let stats = cap.inner.poly_stats();
+        assert_eq!(
+            stats.shared_hits, 3,
+            "AOT (lir_only={lir_only}, shared={with_shared_front}) must deduplicate A/B, &A/&B, and u64/i64 via poly_entries (got {stats:?}, id_insts={id_insts:?})"
+        );
+        assert!(
+            stats.canonicalized_calls >= 6,
+            "expected >= 6 witness-free canonicalized calls (3 tag + 3 ptr_addr), got {stats:?}"
+        );
+        if let Some(ref sf) = shared {
+            let s = sf.stats();
+            assert!(s.poly_witness_puts >= 2, "SharedLazyFront must cache tag & ptr_addr witness-free summaries: {s:?}");
+            assert!(s.poly_usage_puts >= 1, "SharedLazyFront must cache id checked local summary: {s:?}");
+            assert!(s.poly_canonicalized_calls >= 6, "SharedLazyFront must count witness-free canonicalized calls: {s:?}");
+        }
+
+        // Cross-check EVERY direct `Op::Call` / `Op::Invoke` in `main` against its callee's LIR signature!
+        let main_built = by_sym.get(&walk.symbol(0)).expect("main captured LIR");
+        let main_v = main_built.func.view();
+        let mut checked_calls = 0usize;
+        for at in 0..main_v.len() {
+            let op = main_v.op(at);
+            if op != Op::Call && op != Op::Invoke {
+                continue;
+            }
+            let start = main_v.data[at] as usize;
+            let words = &main_v.extra[start..];
+            let ref_id = words[0] as usize;
+            let (count_idx, args_start) = if op == Op::Call { (2, 3) } else { (4, 5) };
+            let arg_count = words[count_idx] as usize;
+            let call_args = &words[args_start..args_start + arg_count];
+            let r = main_v.refs[ref_id];
+            if r.kind != RefKind::Func as u32 {
+                continue;
+            }
+            let BuiltCallee::Symbol(callee_sym) = main_built.funcs[r.place as usize] else {
+                continue;
+            };
+            let Some(callee_built) = by_sym.get(&callee_sym) else {
+                continue;
+            };
+            let callee_v = callee_built.func.view();
+            let callee_params = callee_v.params(Block(0));
+            assert_eq!(
+                callee_params.len(),
+                call_args.len(),
+                "param count mismatch at main inst v{at} (lir_only={lir_only})"
+            );
+            for (k, param_inst) in callee_params.enumerate() {
+                let want = Ty(callee_v.tys[param_inst]);
+                let has = Ty(main_v.tys[call_args[k] as usize]);
+                assert_eq!(
+                    want, has,
+                    "LIR param {k} Ty mismatch at main inst v{at} (lir_only={lir_only}): callee expects {want:?}, caller passed {has:?}"
+                );
+            }
+            let callee_sig = callee_v.sig(SigId(callee_v.head.sig));
+            let call_ret = Ty(main_v.tys[at]);
+            match callee_sig.rets {
+                [] => assert!(call_ret.is_none(), "expected void return at v{at}"),
+                [one] => assert_eq!(
+                    Ty(one.ty),
+                    call_ret,
+                    "LIR return Ty mismatch at main inst v{at} (lir_only={lir_only})"
+                ),
+                _ => {}
+            }
+            checked_calls += 1;
+        }
+        assert!(checked_calls >= 14, "expected >= 14 verified direct LIR call sites in main, got {checked_calls}");
+
+        // Warm incremental verification with `SharedLazyFront` + AOT: 0 body checks, and semantic
+        // edit in `ptr_addr` invalidates `main` via `ReadKind::PolyBodyText`!
+        if with_shared_front && lir_only {
+            let names_warm = reader(&f);
+            let mut maker_warm = Maker::new(names_warm, Some(ids.entry), &b, alloc());
+            if let Some(ref sf) = shared {
+                maker_warm.share_front(std::sync::Arc::clone(sf));
+            }
+            maker_warm.enable_lto_lir_only(machine, shared_alloc);
+            let (_w2, c2) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_warm, alloc())
+                .unwrap_or_else(|e| panic!("warm AOT walk_records failed: {e}"));
+            assert_eq!(c2.made, 0, "warm AOT run must hit 100% cache: {c2}");
+            assert_eq!(maker_warm.checks().check_one, 0, "warm AOT run must check 0 bodies");
+
+            let v_reflect = SRC.replace(
+                "fn ptr_addr<T>(p: &T) -> usize {\n    p as *const T as usize\n}",
+                "fn ptr_addr<T>(p: &T) -> usize {\n    let _ = const { type_name::<T>() };\n    p as *const T as usize\n}",
+            );
+            let f_ref = fixture(&v_reflect);
+            let ids_ref = ids_of(&f_ref);
+            let names_ref = reader(&f_ref);
+            let sf_ref = std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+            let mut maker_ref = Maker::new(names_ref, Some(ids_ref.entry), &b, alloc());
+            maker_ref.share_front(sf_ref);
+            maker_ref.enable_lto_lir_only(machine, shared_alloc);
+            let (w_ref, _c_ref) = walk_records(ids_ref.entry, &ids_ref, &mut store, &b, &producer(), &mut maker_ref, alloc())
+                .unwrap_or_else(|e| panic!("post-edit AOT walk_records failed: {e}"));
+            let ptr_ref_key = fn_named(&f_ref, "ptr_addr");
+            let ptr_ref_count = (0..w_ref.len()).filter(|&r| w_ref.tabled(r) == ptr_ref_key).count();
+            assert_eq!(
+                ptr_ref_count, 3,
+                "semantic edit adding type_name::<T>() must invalidate main via ReadKind::PolyBodyText and expand ptr_addr back to 3 concrete instances"
+            );
+        }
+    };
+
+    verify_aot_run(false, false); // variant == 1 (EmitMode::Full + LIR capture), single-worker
+    verify_aot_run(true, false);  // variant == 2 (EmitMode::LirOnly), single-worker
+    verify_aot_run(false, true);  // variant == 1 (EmitMode::Full + LIR capture), SharedLazyFront
+    verify_aot_run(true, true);   // variant == 2 (EmitMode::LirOnly), SharedLazyFront + warm/invalidation check
 }

@@ -51,6 +51,7 @@ blaze-sysmon.workspace = true
 blaze-term-api.workspace = true
 blaze-tiling.workspace = true
 blaze-data.workspace = true
+blaze-paths.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true

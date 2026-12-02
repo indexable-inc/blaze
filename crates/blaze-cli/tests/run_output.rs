@@ -22,7 +22,7 @@ use support::fresh_home;
 /// same moment would change them too: the assertion names what changed.
 fn real_shared_listing() -> Vec<(String, u64)> {
     let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(Path::new(&home).join(".blaze/v2/store")) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(Path::new(&home).join(blaze_paths::home::STORE)) else { return Vec::new() };
     let mut listed: Vec<(String, u64)> = entries
         .filter_map(Result::ok)
         .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.metadata().map(|meta| meta.len()).unwrap_or(0)))
@@ -152,8 +152,8 @@ fn a_clean_run_prints_only_its_program() {
         assert_eq!(utf8(&quiet_out.stdout), utf8(stdout), "{rung} -q: standard output");
         assert_eq!(utf8(&quiet_out.stderr), "", "{rung} -q: a quiet run says nothing on stderr");
     }
-    assert_eq!(real_shared_listing(), before, "the owner's ~/.blaze/v2/store changed while the test ran (another blaze of the owner's, or this test writing there)");
-    assert!(home.join(".blaze/v2/store").is_dir(), "the temporary home's shared store: the run kept its records there");
+    assert_eq!(real_shared_listing(), before, "the owner's ~/{} changed while the test ran (another blaze of the owner's, or this test writing there)", blaze_paths::home::STORE);
+    assert!(home.join(blaze_paths::home::STORE).is_dir(), "the temporary home's shared store: the run kept its records there");
     cleanup(&base);
 }
 
@@ -194,18 +194,18 @@ fn export_no_core_c_main_runs_standalone() {
     copy_file(&ladder.join("src/main.rs"), &dir.join("src/main.rs"));
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--release", "-o", "out/hello-standalone"]);
-    let built = run_with_deadline(cmd, "blaze build --release 3-hello", secs(120));
+    cmd.args(["build", "--aot", "-o", "out/hello-standalone"]);
+    let built = run_with_deadline(cmd, "blaze build --aot 3-hello", secs(120));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
     assert!(utf8(&built.stdout).contains("built out/hello-standalone"), "unexpected summary: {}", utf8(&built.stdout));
 
-    // Also test `--standalone` alias and prove both run after the CAS store is removed.
+    // Also test `--aot --release` and prove both run after the CAS store is removed.
     let mut cmd2 = blaze_cmd(&dir, &home);
-    cmd2.args(["build", "--standalone", "-o", "out/hello-standalone-flag"]);
-    let built2 = run_with_deadline(cmd2, "blaze build --standalone 3-hello", secs(120));
+    cmd2.args(["build", "--aot", "--release", "-o", "out/hello-standalone-flag"]);
+    let built2 = run_with_deadline(cmd2, "blaze build --aot --release 3-hello", secs(120));
     assert_eq!(built2.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built2.stdout), utf8(&built2.stderr));
 
-    let _ = std::fs::remove_dir_all(home.join(".blaze/v2/store"));
+    let _ = std::fs::remove_dir_all(home.join(blaze_paths::home::STORE));
     let ran = run_standalone(&dir.join("out/hello-standalone"), "run hello-standalone");
     assert_eq!(ran.status.code(), Some(0), "stderr: {}", utf8(&ran.stderr));
     assert_eq!(utf8(&ran.stdout), "hello\n");
@@ -228,8 +228,8 @@ fn export_std_rust_binary_runs_standalone() {
     );
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--release"]);
-    let built = run_with_deadline(cmd, "blaze build --release hello-std", secs(240));
+    cmd.args(["build", "--aot"]);
+    let built = run_with_deadline(cmd, "blaze build --aot hello-std", secs(240));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
 
     let ran = run_standalone(&dir.join("hello-std"), "run hello-std");
@@ -332,8 +332,8 @@ fn main() -> ExitCode {
 
     let out_bin = base.join("tls-standalone");
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--standalone", "-o"]).arg(&out_bin);
-    let built = run_with_deadline(cmd, "blaze build --standalone tls-app", secs(240));
+    cmd.args(["build", "--aot", "-o"]).arg(&out_bin);
+    let built = run_with_deadline(cmd, "blaze build --aot tls-app", secs(240));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
     assert!(utf8(&built.stdout).contains("tls"), "expected TLS count in summary: {}", utf8(&built.stdout));
 

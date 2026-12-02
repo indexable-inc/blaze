@@ -55,6 +55,20 @@ pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 #[macro_use]
 mod utils;
 
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+pub(crate) use enum_from;
+
 pub mod ast;
 mod ast_pretty;
 mod attr;
@@ -209,21 +223,14 @@ const _: fn() = || {
     send_sync::<workspace::WorkspaceError>();
 };
 
-impl From<ModuleResolutionErrors> for ErrorKind {
-    fn from(e: ModuleResolutionErrors) -> ErrorKind {
-        ErrorKind::ModuleResolutionError(e)
-    }
-}
+enum_from!(ErrorKind {
+    ModuleResolutionError(ModuleResolutionErrors),
+    IoError(io::Error),
+});
 
 impl ErrorKind {
     fn is_comment(&self) -> bool {
         matches!(self, ErrorKind::LostComment)
-    }
-}
-
-impl From<io::Error> for ErrorKind {
-    fn from(e: io::Error) -> ErrorKind {
-        ErrorKind::IoError(e)
     }
 }
 

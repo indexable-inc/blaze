@@ -10,8 +10,6 @@
 //! No test here invokes a compiler; each expectation follows the Rust Reference ("Closure
 //! expressions", "Supertraits", "Unsized coercions").
 
-use std::vec::Vec;
-
 use super::check_body;
 use crate::body::IntSuffix;
 use crate::columns::{Checked, SigFrom, SupertraitOrigin};
@@ -41,32 +39,32 @@ struct World {
 fn world() -> (Fx, World) {
     let mut world = Fx::new();
     let fx = &mut world;
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let unsize = fx.tr("Unsize", 2, Vec::new(), &[]);
+    let unsize = fx.tr("Unsize", 2, [].into(), &[]);
     fx.lang(LangItem::Unsize, unsize);
-    let coerce = fx.tr("CoerceUnsized", 2, Vec::new(), &[]);
+    let coerce = fx.tr("CoerceUnsized", 2, [].into(), &[]);
     fx.lang(LangItem::CoerceUnsized, coerce);
-    let send = fx.tr("Send", 1, Vec::new(), &[]);
+    let send = fx.tr("Send", 1, [].into(), &[]);
     fx.auto(send);
-    let sync = fx.tr("Sync", 1, Vec::new(), &[]);
+    let sync = fx.tr("Sync", 1, [].into(), &[]);
     fx.auto(sync);
     let (p0, p1, p2) = (fx.param(0), fx.param(1), fx.param(2));
     let rust_call = FnPtrHeader { abi: Abi::RustCall, safety: Safety::Safe, c_variadic: false };
 
-    let fn_once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    let fn_once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
     fx.lang(LangItem::FnOnce, fn_once);
     let out = fx.alias(fn_once, "Output", &[p0, p1]);
     let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], out);
     fx.set_header(call_once, rust_call);
     let sup = fx.bound(fn_once, &[p0, p1]);
-    let fn_mut = fx.tr("FnMut", 2, std::vec![sup], &[]);
+    let fn_mut = fx.tr("FnMut", 2, [sup].into(), &[]);
     fx.lang(LangItem::FnMut, fn_mut);
     let m_self = fx.r(Mutbl::Mut, p0);
     let call_mut = fx.trait_fn(fn_mut, "call_mut", true, &[m_self, p1], out);
     fx.set_header(call_mut, rust_call);
     let sup = fx.bound(fn_mut, &[p0, p1]);
-    let fn_ = fx.tr("Fn", 2, std::vec![sup], &[]);
+    let fn_ = fx.tr("Fn", 2, [sup].into(), &[]);
     fx.lang(LangItem::Fn, fn_);
     let r_self = fx.r(Mutbl::Not, p0);
     let call = fx.trait_fn(fn_, "call", true, &[r_self, p1], out);
@@ -83,17 +81,17 @@ fn world() -> (Fx, World) {
     let box_k = fx.strukt("Box", 1, &[]);
     let (box_t, box_u) = (fx.adt(box_k, &[p0]), fx.adt(box_k, &[p1]));
     let t_unsize_u = fx.bound(unsize, &[p0, p1]);
-    let cu = fx.imp("impl CoerceUnsized<Box<U>> for Box<T>", 2, box_t, Some((coerce, &[box_u])), &[], std::vec![t_unsize_u]);
+    let cu = fx.imp("impl CoerceUnsized<Box<U>> for Box<T>", 2, box_t, Some((coerce, &[box_u])), &[], [t_unsize_u].into());
     fx.unsized_param(cu, 0);
     fx.unsized_param(cu, 1);
-    fx.func("box_new", 1, &[p0], box_t, Vec::new());
+    fx.func("box_new", 1, &[p0], box_t, [].into());
 
     // `trait DynVal {}  struct Concrete(u32);  impl DynVal for Concrete {}`
-    let dyn_val = fx.tr("DynVal", 1, Vec::new(), &[]);
+    let dyn_val = fx.tr("DynVal", 1, [].into(), &[]);
     let concrete = fx.strukt("Concrete", 0, &[("0", u32_)]);
     let concrete_ty = fx.adt(concrete, &[]);
-    fx.imp("impl DynVal for Concrete", 0, concrete_ty, Some((dyn_val, &[])), &[], Vec::new());
-    fx.func("make_concrete", 0, &[u32_], concrete_ty, Vec::new());
+    fx.imp("impl DynVal for Concrete", 0, concrete_ty, Some((dyn_val, &[])), &[], [].into());
+    fx.func("make_concrete", 0, &[u32_], concrete_ty, [].into());
 
     let empty_l = fx.t.intern_list(&[]).expect("list");
     let ex_dyn_val = fx.ty(PNode::ExTrait(dyn_val, empty_l));
@@ -107,23 +105,23 @@ fn world() -> (Fx, World) {
     let rc_out = fx.proj(fn_once, &[p0, empty_tup], "Output", box_dyn_val);
     let rc_send = fx.bound(send, &[p0]);
     let rc_sync = fx.bound(sync, &[p0]);
-    let readiness = fx.tr("ReadinessCheck", 1, std::vec![rc_fn, rc_out, rc_send, rc_sync], &[]);
+    let readiness = fx.tr("ReadinessCheck", 1, [rc_fn, rc_out, rc_send, rc_sync].into(), &[]);
     fx.imp(
         "impl<F> ReadinessCheck for F",
         1,
         p0,
         Some((readiness, &[])),
         &[],
-        std::vec![rc_fn, rc_out, rc_send, rc_sync],
+        [rc_fn, rc_out, rc_send, rc_sync].into(),
     );
     let b_rc = fx.bound(readiness, &[p0]);
-    fx.func("spawn_ready", 1, &[p0], unit, std::vec![b_rc]);
+    fx.func("spawn_ready", 1, &[p0], unit, [b_rc].into());
 
     // `struct Text; impl Text { fn len(&self) -> usize; }`
     let text_k = fx.strukt("Text", 0, &[]);
     let text_ty = fx.adt(text_k, &[]);
     let r_text = fx.r(Mutbl::Not, text_ty);
-    let text_imp = fx.imp("impl Text", 0, text_ty, None, &[], Vec::new());
+    let text_imp = fx.imp("impl Text", 0, text_ty, None, &[], [].into());
     fx.impl_fn(text_imp, "len", true, &[r_text], usize_);
 
     // Multi-hop generic supertraits:
@@ -132,63 +130,63 @@ fn world() -> (Fx, World) {
     let p1_tup = fx.tuple(&[p1]);
     let inner_fn = fx.bound(fn_, &[p0, p1_tup]);
     let inner_out = fx.proj(fn_once, &[p0, p1_tup], "Output", usize_);
-    let inner = fx.tr("Inner", 2, std::vec![inner_fn, inner_out], &[]);
-    fx.imp("impl<F, T> Inner<T> for F", 2, p0, Some((inner, &[p1])), &[], std::vec![inner_fn, inner_out]);
+    let inner = fx.tr("Inner", 2, [inner_fn, inner_out].into(), &[]);
+    fx.imp("impl<F, T> Inner<T> for F", 2, p0, Some((inner, &[p1])), &[], [inner_fn, inner_out].into());
     let outer_sup = fx.bound(inner, &[p0, p1]);
-    let outer = fx.tr("Outer", 2, std::vec![outer_sup], &[]);
-    fx.imp("impl<F, T> Outer<T> for F", 2, p0, Some((outer, &[p1])), &[], std::vec![outer_sup]);
+    let outer = fx.tr("Outer", 2, [outer_sup].into(), &[]);
+    fx.imp("impl<F, T> Outer<T> for F", 2, p0, Some((outer, &[p1])), &[], [outer_sup].into());
     let b_outer_text = fx.bound(outer, &[p0, text_ty]);
-    fx.func("take_outer_text", 1, &[p0], unit, std::vec![b_outer_text]);
+    fx.func("take_outer_text", 1, &[p0], unit, [b_outer_text].into());
 
     // Generic mapper with both arg and return substituted:
     // `trait Mapper<A, B>: Fn(A) -> B {}`
     let map_fn = fx.bound(fn_, &[p0, p1_tup]);
     let map_out = fx.proj(fn_once, &[p0, p1_tup], "Output", p2);
-    let mapper = fx.tr("Mapper", 3, std::vec![map_fn, map_out], &[]);
-    fx.imp("impl<F, A, B> Mapper<A, B> for F", 3, p0, Some((mapper, &[p1, p2])), &[], std::vec![map_fn, map_out]);
+    let mapper = fx.tr("Mapper", 3, [map_fn, map_out].into(), &[]);
+    fx.imp("impl<F, A, B> Mapper<A, B> for F", 3, p0, Some((mapper, &[p1, p2])), &[], [map_fn, map_out].into());
     let b_mapper = fx.bound(mapper, &[p0, u32_, box_dyn_val]);
-    fx.func("take_mapper", 1, &[p0], unit, std::vec![b_mapper]);
+    fx.func("take_mapper", 1, &[p0], unit, [b_mapper].into());
 
     // `trait SubTrait: Fn(u32) -> Box<dyn DynVal> {}` + `fn take_dyn_sub(f: Box<dyn SubTrait>)`
     let u32_tup = fx.tuple(&[u32_]);
     let sub_fn = fx.bound(fn_, &[p0, u32_tup]);
     let sub_out = fx.proj(fn_once, &[p0, u32_tup], "Output", box_dyn_val);
-    let sub_trait = fx.tr("SubTrait", 1, std::vec![sub_fn, sub_out], &[]);
-    fx.imp("impl<F> SubTrait for F", 1, p0, Some((sub_trait, &[])), &[], std::vec![sub_fn, sub_out]);
+    let sub_trait = fx.tr("SubTrait", 1, [sub_fn, sub_out].into(), &[]);
+    fx.imp("impl<F> SubTrait for F", 1, p0, Some((sub_trait, &[])), &[], [sub_fn, sub_out].into());
     let ex_sub = fx.ty(PNode::ExTrait(sub_trait, empty_l));
     let dyn_sub = fx.t.dynamic(&[ex_sub]).expect("dyn");
     let box_dyn_sub = fx.adt(box_k, &[dyn_sub]);
-    fx.func("take_dyn_sub", 0, &[box_dyn_sub], unit, Vec::new());
+    fx.func("take_dyn_sub", 0, &[box_dyn_sub], unit, [].into());
 
     // Cyclic supertraits must terminate without looping:
     // `trait CycA: CycB {}  trait CycB: CycA {}`
-    let cyc_a = fx.tr("CycA", 1, Vec::new(), &[]);
+    let cyc_a = fx.tr("CycA", 1, [].into(), &[]);
     let b_cyc_a = fx.bound(cyc_a, &[p0]);
-    let cyc_b = fx.tr("CycB", 1, std::vec![b_cyc_a], &[]);
+    let cyc_b = fx.tr("CycB", 1, [b_cyc_a].into(), &[]);
     let b_cyc_b = fx.bound(cyc_b, &[p0]);
-    fx.set_supers(cyc_a, std::vec![b_cyc_b]);
-    fx.imp("impl<F> CycA for F", 1, p0, Some((cyc_a, &[])), &[], Vec::new());
-    fx.imp("impl<F> CycB for F", 1, p0, Some((cyc_b, &[])), &[], Vec::new());
+    fx.set_supers(cyc_a, [b_cyc_b].into());
+    fx.imp("impl<F> CycA for F", 1, p0, Some((cyc_a, &[])), &[], [].into());
+    fx.imp("impl<F> CycB for F", 1, p0, Some((cyc_b, &[])), &[], [].into());
     let u8_tup = fx.tuple(&[u8_]);
     let b_fn_u8 = fx.bound(fn_, &[p0, u8_tup]);
     let b_fn_u8_out = fx.proj(fn_once, &[p0, u8_tup], "Output", u8_);
-    fx.func("take_cyclic_and_fn", 1, &[p0], unit, std::vec![b_cyc_a, b_fn_u8, b_fn_u8_out]);
-    fx.func("take_cyclic_only", 1, &[p0], unit, std::vec![b_cyc_a]);
+    fx.func("take_cyclic_and_fn", 1, &[p0], unit, [b_cyc_a, b_fn_u8, b_fn_u8_out].into());
+    fx.func("take_cyclic_only", 1, &[p0], unit, [b_cyc_a].into());
 
-    let readiness_ok = fx.func("readiness_ok", 0, &[], unit, Vec::new());
-    let readiness_bad_ret = fx.func("readiness_bad_ret", 0, &[], unit, Vec::new());
-    let readiness_bad_arity = fx.func("readiness_bad_arity", 0, &[], unit, Vec::new());
-    let multihop_param = fx.func("multihop_param", 0, &[], unit, Vec::new());
-    let generic_mapper = fx.func("generic_mapper", 0, &[], unit, Vec::new());
-    let dyn_subtrait = fx.func("dyn_subtrait", 0, &[], unit, Vec::new());
-    let cyclic_ok = fx.func("cyclic_ok", 0, &[], unit, Vec::new());
+    let readiness_ok = fx.func("readiness_ok", 0, &[], unit, [].into());
+    let readiness_bad_ret = fx.func("readiness_bad_ret", 0, &[], unit, [].into());
+    let readiness_bad_arity = fx.func("readiness_bad_arity", 0, &[], unit, [].into());
+    let multihop_param = fx.func("multihop_param", 0, &[], unit, [].into());
+    let generic_mapper = fx.func("generic_mapper", 0, &[], unit, [].into());
+    let dyn_subtrait = fx.func("dyn_subtrait", 0, &[], unit, [].into());
+    let cyclic_ok = fx.func("cyclic_ok", 0, &[], unit, [].into());
 
     // Mixed direct `Fn<()>` input bound + separate supertrait `HasOut` supplying `Output = Box<dyn DynVal>`:
-    let has_out_trait = fx.tr("HasOut", 1, std::vec![rc_out], &[]);
-    fx.imp("impl<F> HasOut for F", 1, p0, Some((has_out_trait, &[])), &[], std::vec![rc_out]);
+    let has_out_trait = fx.tr("HasOut", 1, [rc_out].into(), &[]);
+    fx.imp("impl<F> HasOut for F", 1, p0, Some((has_out_trait, &[])), &[], [rc_out].into());
     let b_has_out = fx.bound(has_out_trait, &[p0]);
-    fx.func("take_mixed_out", 1, &[p0], unit, std::vec![rc_fn, b_has_out]);
-    let mixed_direct_and_super_out = fx.func("mixed_direct_and_super_out", 0, &[], unit, Vec::new());
+    fx.func("take_mixed_out", 1, &[p0], unit, [rc_fn, b_has_out].into());
+    let mixed_direct_and_super_out = fx.func("mixed_direct_and_super_out", 0, &[], unit, [].into());
 
     fx.finish();
     (
@@ -208,8 +206,10 @@ fn world() -> (Fx, World) {
     )
 }
 
-fn codes(c: &Checked<'_>) -> Vec<DiagCode> {
-    c.diags.iter().map(|d| d.code).collect()
+fn codes(c: &Checked<'_>) -> blaze_own::Vec<DiagCode, blaze_own::Alloc<'static>> {
+    let mut out = blaze_own::Vec::with_capacity_in(c.diags.len(), blaze_own::testing::heap().alloc());
+    out.extend(c.diags.iter().map(|d| d.code));
+    out
 }
 
 /// `spawn_ready(|| box_new(make_concrete(1)))`: supertrait `Fn() -> Box<dyn DynVal>` gives the
@@ -393,21 +393,21 @@ fn cyclic_supertraits_terminate_cleanly() {
 fn supertrait_overflow_returns_limit_supertraits() {
     let mut world = Fx::new();
     let fx = &mut world;
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
     fx.lang(LangItem::Sized, sized);
     let (p0, p1) = (fx.param(0), fx.param(1));
     let rust_call = FnPtrHeader { abi: Abi::RustCall, safety: Safety::Safe, c_variadic: false };
 
-    let fn_once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    let fn_once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
     fx.lang(LangItem::FnOnce, fn_once);
     let out = fx.alias(fn_once, "Output", &[p0, p1]);
     let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], out);
     fx.set_header(call_once, rust_call);
     let sup = fx.bound(fn_once, &[p0, p1]);
-    let fn_mut = fx.tr("FnMut", 2, std::vec![sup], &[]);
+    let fn_mut = fx.tr("FnMut", 2, [sup].into(), &[]);
     fx.lang(LangItem::FnMut, fn_mut);
     let sup = fx.bound(fn_mut, &[p0, p1]);
-    let fn_ = fx.tr("Fn", 2, std::vec![sup], &[]);
+    let fn_ = fx.tr("Fn", 2, [sup].into(), &[]);
     fx.lang(LangItem::Fn, fn_);
 
     let (u32_, unit) = (fx.ty(PNode::Uint(UintTy::U32)), fx.unit());
@@ -415,15 +415,18 @@ fn supertrait_overflow_returns_limit_supertraits() {
     let fn_bound = fx.bound(fn_, &[p0, empty_tup]);
     let fn_out = fx.proj(fn_once, &[p0, empty_tup], "Output", u32_);
     // Build a chain of 66 traits: T65 -> T64 -> ... -> T0 -> Fn() -> u32.
-    let mut prev = fx.tr("Chain0", 1, std::vec![fn_bound, fn_out], &[]);
+    let mut prev = fx.tr("Chain0", 1, [fn_bound, fn_out].into(), &[]);
     for i in 1..66u32 {
-        let name = std::format!("Chain{i}");
+        let mut buf = *b"Chain00";
+        buf[5] = b'0' + (i / 10) as u8;
+        buf[6] = b'0' + (i % 10) as u8;
+        let name = core::str::from_utf8(&buf).expect("ascii");
         let b = fx.bound(prev, &[p0]);
-        prev = fx.tr(&name, 1, std::vec![b], &[]);
+        prev = fx.tr(name, 1, [b].into(), &[]);
     }
     let top_bound = fx.bound(prev, &[p0]);
-    fx.func("take_deep", 1, &[p0], unit, std::vec![top_bound]);
-    let caller = fx.func("caller", 0, &[], unit, Vec::new());
+    fx.func("take_deep", 1, &[p0], unit, [top_bound].into());
+    let caller = fx.func("caller", 0, &[], unit, [].into());
     fx.finish();
 
     let mut b = Bb::new();
@@ -433,14 +436,15 @@ fn supertrait_overflow_returns_limit_supertraits() {
     let call = b.call(take, &[cl]);
     let root = b.block(&[], Some(call));
 
-    let mut ty = InferCtx::new_in(blaze_own::Alloc::global());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ty = InferCtx::new_in(alloc);
     let res = check_with(
         &b.view(caller, root),
         &world,
         &mut ty,
-        &Needs::new_in(blaze_own::Alloc::global()),
+        &Needs::new_in(alloc),
         Plant::None,
-        blaze_own::Alloc::global(),
+        alloc,
     );
     match res {
         Err(CheckError::Limit(Limit::Supertraits)) => {}
@@ -456,21 +460,21 @@ fn supertrait_overflow_returns_limit_supertraits() {
 fn supertrait_alias_walk_overflow_returns_limit_supertraits() {
     let mut world = Fx::new();
     let fx = &mut world;
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
     fx.lang(LangItem::Sized, sized);
     let (p0, p1) = (fx.param(0), fx.param(1));
     let rust_call = FnPtrHeader { abi: Abi::RustCall, safety: Safety::Safe, c_variadic: false };
 
-    let fn_once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    let fn_once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
     fx.lang(LangItem::FnOnce, fn_once);
     let out = fx.alias(fn_once, "Output", &[p0, p1]);
     let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], out);
     fx.set_header(call_once, rust_call);
     let sup = fx.bound(fn_once, &[p0, p1]);
-    let fn_mut = fx.tr("FnMut", 2, std::vec![sup], &[]);
+    let fn_mut = fx.tr("FnMut", 2, [sup].into(), &[]);
     fx.lang(LangItem::FnMut, fn_mut);
     let sup = fx.bound(fn_mut, &[p0, p1]);
-    let fn_ = fx.tr("Fn", 2, std::vec![sup], &[]);
+    let fn_ = fx.tr("Fn", 2, [sup].into(), &[]);
     fx.lang(LangItem::Fn, fn_);
 
     let (u32_, unit) = (fx.ty(PNode::Uint(UintTy::U32)), fx.unit());
@@ -481,10 +485,10 @@ fn supertrait_alias_walk_overflow_returns_limit_supertraits() {
     }
     let fn_bound = fx.bound(fn_, &[p0, deep]);
     let fn_out = fx.proj(fn_once, &[p0, deep], "Output", u32_);
-    let deep_trait = fx.tr("DeepSig", 1, std::vec![fn_bound, fn_out], &[]);
+    let deep_trait = fx.tr("DeepSig", 1, [fn_bound, fn_out].into(), &[]);
     let top_bound = fx.bound(deep_trait, &[p0]);
-    fx.func("take_deep_sig", 1, &[p0], unit, std::vec![top_bound]);
-    let caller = fx.func("caller", 0, &[], unit, Vec::new());
+    fx.func("take_deep_sig", 1, &[p0], unit, [top_bound].into());
+    let caller = fx.func("caller", 0, &[], unit, [].into());
     fx.finish();
 
     let mut b = Bb::new();
@@ -495,14 +499,15 @@ fn supertrait_alias_walk_overflow_returns_limit_supertraits() {
     let call = b.call(take, &[cl]);
     let root = b.block(&[], Some(call));
 
-    let mut ty = InferCtx::new_in(blaze_own::Alloc::global());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ty = InferCtx::new_in(alloc);
     let res = check_with(
         &b.view(caller, root),
         &world,
         &mut ty,
-        &Needs::new_in(blaze_own::Alloc::global()),
+        &Needs::new_in(alloc),
         Plant::None,
-        blaze_own::Alloc::global(),
+        alloc,
     );
     match res {
         Err(CheckError::Limit(Limit::Supertraits)) => {}

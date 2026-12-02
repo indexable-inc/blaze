@@ -345,9 +345,13 @@ enum ValueRoot<'w, 'a> {
 
 /// `name` in `ns` of a dependency's `module`, its answer noted.
 fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'a>) -> Option<Binding> {
-    let found = built.lookup(module, ns, name, alloc);
-    built.ask(|| Question::lookup(module, ns, name, found, alloc));
-    found
+    let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
+    let tracked = built.lookup_tracked_in(module, ns, name, &mut scratch);
+    match tracked {
+        crate::resolve::DepLookup::Direct(b) => built.ask(|| Question::direct_name(module, ns, name, b)),
+        crate::resolve::DepLookup::Walked(found) => built.ask(|| Question::lookup(module, ns, name, found, alloc)),
+    }
+    tracked.binding()
 }
 
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
@@ -1046,13 +1050,24 @@ mod tests {
     /// attribute; the same definition written above it gives the value.
     ///
     /// Prints `attr_values: below the item: #[link_name = ..] on item ..: cannot find macro `prefix` in this scope ..`.
+    fn leak_str(parts: &[&str]) -> &'static str {
+        let alloc = crate::tests::SyncFrame::leaked().alloc();
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let mut buf = AVec::with_capacity_in(total, alloc);
+        for p in parts {
+            buf.extend_from_slice(p.as_bytes());
+        }
+        let bytes: &'static [u8] = buf.leak_static();
+        core::str::from_utf8(bytes).expect("utf8")
+    }
+
     #[test]
     fn a_macro_written_after_the_item_is_not_in_its_scope() {
         fn text(above: bool) -> &'static str {
             let def = "macro_rules! prefix { () => { \"p_\" } }\n";
             let item = "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n";
             let (first, second) = if above { (def, item) } else { (item, def) };
-            std::boxed::Box::leak(std::format!("{BUILTINS}{first}{second}").into_boxed_str())
+            leak_str(&[BUILTINS, first, second])
         }
         let below = solved(text(false), "0.17.14");
         let row = link_name(below, "x");
@@ -1134,14 +1149,15 @@ mod tests {
         assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").ok(), Some(None), "no row of another item");
 
         // A refused row reads back as the solve's words.
-        let text = std::boxed::Box::leak(
-            std::format!("{BUILTINS}extern \"C\" {{\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}}\nmacro_rules! prefix {{ () => {{ \"p_\" }} }}\n").into_boxed_str(),
-        );
+        let text = leak_str(&[
+            BUILTINS,
+            "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\nmacro_rules! prefix { () => { \"p_\" } }\n",
+        ]);
         let below = solved(text, "0.17.14");
         let refused = link_name(below, "x").value.expect_err("a macro written after the item is not in its scope");
         let words = std::format!("{refused}");
         let (_, record) = items_record_of(below);
-        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(words.as_str()))), "the refusal's words");
+        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(RowRefusal::Recorded(words.as_str())))), "the refusal's words");
         std::println!("attr_values: the record reads back {} and a refusal's words", solved_value.unwrap_or(""));
     }
 
@@ -1161,7 +1177,7 @@ mod tests {
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))
         }
-        let text: &'static str = std::boxed::Box::leak(std::format!("{RING}pub fn plain() {{}}\n").into_boxed_str());
+        let text: &'static str = leak_str(&[RING, "pub fn plain() {}\n"]);
         let (zero, one) = (solved(text, "0.17.14"), solved(text, "1.17.14"));
         let (f, f_one) = (key_named(zero, "LIMBS_are_zero"), key_named(one, "LIMBS_are_zero"));
         let (p, p_one) = (key_named(zero, "plain"), key_named(one, "plain"));

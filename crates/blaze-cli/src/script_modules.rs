@@ -1,20 +1,20 @@
-//! A build script's compiled `wasm64` (`memory64`) module, resolved and self-compiled on miss by
-//! a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in `macros.rs`,
-//! rule 30).
+//! A build script's compiled native host binary (`script.bin`), resolved and self-compiled on
+//! miss by a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in
+//! `macros.rs`, rule 30).
 //!
-//! - **Hit**: returns a record whose `out` is the module's `wasm-sha256` (or `bin-sha256` for
-//!   Tier-2 native host scripts) and whose payload is empty.
-//! - **Miss (`RanAs::Wasm`)**: self-compiles the pure-Rust `build.rs` crate and its build-dep
-//!   closure via `blaze-lir -> wasm64-blaze-wasip1` (`wasm64_compile::compile_build_script`, zero
-//!   `rustc`), atomically publishes the content-addressed record to
-//!   `<home>/.blaze/v2/build-script/modules/<key>`, and returns `Did::Done` immediately so wave 1
-//!   `Script` tasks execute it in the same command.
-//! - **Tier-2 (`RanAs::Native`) or unsupported native FFI**: fails with a clear, typed error
-//!   naming the crate, version, features, and unsupported native requirement (rules 1 & 3: no
-//!   fallback to `rustc`).
+//! - **Hit**: returns a record whose `out` is the module's `bin-sha256` and whose payload is empty.
+//! - **Miss**: self-compiles the `build.rs` crate and its build-dep closure directly to a signed
+//!   native host executable (`script.bin`) via `blaze-ladder -> blaze-emit -> blaze-export`
+//!   (`native_module_compile::compile_build_script`, zero `rustc`), atomically publishes the
+//!   content-addressed record to `<home>/.blaze/v2/build-script/modules/<key>`, and returns
+//!   `Did::Done` immediately so wave 1 `Script` tasks execute it in the same command.
+//! - **Unsupported native requirement**: fails with a clear, typed error naming the crate,
+//!   version, features, and cause (rules 1 & 3: no fallback to `rustc`).
 
 use blaze_drive::{Kind, Name, Task, TaskFailure, Why};
 use blaze_ids::ContentId;
+use blaze_keyed::proof::{Snapshot, scope};
+use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use bstd::cx::Cx;
 
 use crate::CliError;
@@ -30,23 +30,12 @@ use crate::scripts::RanAs;
 // them put that content into the crate list sealed under the graph's key (two values under one
 // key, rule 21). The content keys the lookup's SOURCE instead ([`part_source`]).
 const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 5";
-// "2": wasm build-script module lookups require `script_unit::MODULE_HEADER` (v4), invalidating
-// cached `MacroModule` task records that pointed at pre-v4 modules.
-// "3": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v5) after
-// `blaze-build` `bind_let_place` peeled-reference deref fix, invalidating cached `MacroModule`
-// task records that pointed at stale v4 wasm build-script modules.
-// "4": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v6:
-// wasm64-blaze-wasip1 target-specific dependency resolution + lock-closure deps digest),
-// invalidating cached `MacroModule` task records that pointed at pre-v6 modules.
-// "5": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v7) after
-// `blaze-build` `ScopeEnd`/`TempScopeEnd` adjusted-repr fix, invalidating cached `MacroModule`
-// task records that pointed at pre-v7 wasm64 build-script modules.
-// "6": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v8) after
-// adding target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1` (Rule 21),
-// invalidating cached `MacroModule` task records that pointed at pre-v8 wasm64 modules.
 // "7": the source holds the lock closure's files digest beside the graph's source and the
 // subject (the content the subject held before subject 5).
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 7";
+// "8": combines v7's lock-closure files digest with direct native host binaries (`script.bin`,
+// `blaze build-script module native 1`), invalidating pre-native and pre-v7 cached `MacroModule`
+// task records (Rule 21).
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 8";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
@@ -73,20 +62,60 @@ pub(crate) fn name(subject: ContentId) -> Name {
     Name::new(Kind::MacroModule, subject)
 }
 
+/// Tracked read tags for build-script module source keys under [`MacroGrain`].
+const GRAPH_SOURCE_FACT_TAG: u16 = 1;
+const CLOSURE_FACT_TAG: u16 = 2;
+const DEP_PROBES_FACT_TAG: u16 = 3;
+
+/// Seals a build-script module lookup's key proof under [`MacroGrain`] in snapshot `'s`, folding
+/// the explicit [`CoarseDigest`] graph source and checkout `closure` digest through [`Tracked`]
+/// (rule 21).
+pub(crate) fn seal_part_source<'s>(
+    snap: Snapshot<'s>,
+    graph_source: CoarseDigest,
+    subject: ContentId,
+    closure: ContentId,
+) -> KeyProof<'s, MacroGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
+    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
+    let _ = tracked.read(CLOSURE_FACT_TAG, subject, |_| ((), closure));
+    tracked.seal(domain_subject)
+}
+
 /// The lookup's part source: the graph's source (which holds the module store's listing and the
 /// script's own files, units.rs `lay`), the subject, and `closure`, the files digest of the
 /// checkout path packages the script's package reaches in `Cargo.lock` (units.rs
 /// `script_closure_digests`): every input the module is compiled from (rule 21). Made by names.rs
 /// `Names::script_module_source` alone, which holds the digests.
 pub(crate) fn part_source(graph_source: ContentId, subject: ContentId, closure: ContentId) -> ContentId {
-    let mut source = [0u8; 96];
-    source[..32].copy_from_slice(&graph_source.0);
-    source[32..64].copy_from_slice(&subject.0);
-    source[64..].copy_from_slice(&closure.0);
-    ContentId::of(SOURCE_DOMAIN, &source)
+    let coarse_graph = CoarseDigest::new(graph_source);
+    scope(|snap| {
+        let proof = seal_part_source(snap, coarse_graph, subject, closure);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
-/// The lookup's part source when the build script's `wasm64-blaze-wasip1` closure executes
+/// Seals a build-script module lookup's key proof under [`MacroGrain`] when its host-unit closure
+/// executes dependency build scripts, folding both the explicit [`CoarseDigest`] graph/closure
+/// source and the dependency-probe identity digest through [`Tracked`] (rules 21 and 60).
+pub(crate) fn seal_part_source_with_dep_probes<'s>(
+    snap: Snapshot<'s>,
+    graph_source: CoarseDigest,
+    subject: ContentId,
+    probes_hex: &str,
+) -> KeyProof<'s, MacroGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
+    let probes_digest = ContentId::of(SOURCE_DOMAIN, probes_hex.as_bytes());
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
+    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
+    let _ = tracked.read(DEP_PROBES_FACT_TAG, subject, |_| ((), probes_digest));
+    tracked.seal(domain_subject)
+}
+
+/// The lookup's part source when the build script's host-unit closure executes
 /// dependency build scripts: mixes `probes_hex` into `part_source` so derived-fact pin or live
 /// C-probe answerer changes invalidate the `MacroModule` task itself (rules 21 and 60).
 pub(crate) fn part_source_with_dep_probes(
@@ -94,19 +123,13 @@ pub(crate) fn part_source_with_dep_probes(
     subject: ContentId,
     probes_hex: &str,
 ) -> ContentId {
-    let mut buf = [0u8; 128];
-    if let Some(dst) = buf.get_mut(..32) {
-        dst.copy_from_slice(&graph_source.0);
-    }
-    if let Some(dst) = buf.get_mut(32..64) {
-        dst.copy_from_slice(&subject.0);
-    }
-    let bytes = probes_hex.as_bytes();
-    let take = bytes.len().min(64);
-    if let (Some(dst), Some(src)) = (buf.get_mut(64..64 + take), bytes.get(..take)) {
-        dst.copy_from_slice(src);
-    }
-    ContentId::of(SOURCE_DOMAIN, &buf)
+    let coarse_graph = CoarseDigest::new(graph_source);
+    scope(|snap| {
+        let proof = seal_part_source_with_dep_probes(snap, coarse_graph, subject, probes_hex);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
 /// A module lookup a crate's script reads: its subject, the world index of the crate reading
@@ -136,19 +159,22 @@ pub(crate) struct Wanted<'w> {
     pub files: Option<&'w str>,
     pub deps: Option<&'w str>,
     /// Planned dependency-probe identity frozen during planning (when this build script's
-    /// `wasm64-blaze-wasip1` closure executes dependency build scripts), verified again before
-    /// publishing on a cache miss (Rule 21).
-    pub expected_probes: Option<crate::wasm64_compile::Hex64>,
+    /// host-unit closure executes dependency build scripts), verified again before publishing
+    /// on a cache miss (Rule 21).
+    pub expected_probes: Option<crate::native_module_compile::Hex64>,
 }
 
-/// One build-script module lookup & on-miss `wasm64` self-compile: looks up
-/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a `RanAs::Wasm` miss
-/// self-compiles the build script directly via `blaze-lir -> wasm64-blaze-wasip1` (zero `rustc`).
+/// One build-script module lookup & on-miss native self-compile: looks up
+/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a cache miss
+/// self-compiles the build script directly to a signed native host executable (`script.bin`)
+/// via `blaze-ladder -> blaze-emit -> blaze-export` (zero `rustc`).
+#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
     home: Option<&str>,
     wanted: Wanted<'_>,
-    compile: Option<crate::wasm64_compile::CompileInputs<'_>>,
+    compile: Option<crate::native_module_compile::CompileInputs<'_>>,
+    slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     held: &'b bstd::mem::Frame,
 ) -> Result<Did<'b>, CliError> {
@@ -158,13 +184,11 @@ pub(crate) fn run<'b>(
     let Some(home) = home else {
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
     };
-    let store = std::path::Path::new(home).join(".blaze/v2");
+    let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
-    let (found, digest_file) = match ran_as {
-        RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps), "wasm-sha256"),
-        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files), "bin-sha256"),
-    };
+    let found = blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files);
+    let digest_file = "bin-sha256";
     let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
         Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held))
@@ -174,31 +198,29 @@ pub(crate) fn run<'b>(
         Err(error) => return Ok(unread(&error)),
     };
     let Some(record) = found else {
-        if ran_as == RanAs::Wasm
-            && let Some(inputs) = compile
-        {
-            let _compile_cx = cx.span("script module: self-compile build.rs to wasm64");
-            match crate::wasm64_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, deps, expected_probes) {
-                Ok(wasm_sha256) => {
+        if let Some(inputs) = compile {
+            let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
+            match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
+                Ok(bin_sha256) => {
                     let mut made = Made::new_in(name, held);
-                    made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.trim().as_bytes());
+                    made.out = ContentId::of(OUT_DOMAIN, bin_sha256.trim().as_bytes());
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
                     let words = bstd::mem::format_in!(
                         held,
-                        "the build script of {package} {version}: wasm64 self-compilation failed: {why}"
+                        "the build script of {package} {version}: native self-compilation failed: {why}"
                     );
                     if why.is_hole() {
                         return Ok(Did::Hole(
-                            refused("the wasm64 sysroot/module store could not be read"),
+                            refused("the host sysroot/module store could not be read"),
                             held_str(words.as_str(), held),
                         ));
                     }
                     let what = if why.is_tier2() {
-                        "build-script requires Tier-2 native/host features unsupported in wasm64"
+                        "build-script requires unsupported native/host build features"
                     } else {
-                        "build-script wasm64 self-compilation failed"
+                        "build-script native self-compilation failed"
                     };
                     return Ok(Did::FailedSaying(
                         refused(what),
@@ -224,16 +246,10 @@ pub(crate) fn run<'b>(
                 beside.push(';');
             }
         }
-        let (what, how) = match ran_as {
-            RanAs::Wasm => (
-                "a build-script module could not be self-compiled (no on-disk checkout)",
-                "wasm64 self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
-            ),
-            RanAs::Native => (
-                "Tier-2 native build script requires host C/native toolchain (unsupported in wasm64)",
-                "this build script is classified Tier-2 native (requires C compilation / host native tools for target host and cannot be self-compiled to wasm64; no rustc fallback, rules 1 & 3)",
-            ),
-        };
+        let (what, how) = (
+            "a build-script binary could not be self-compiled (no on-disk checkout)",
+            "native build-script self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
+        );
         let words = bstd::mem::format_in!(
             held,
             "the build script of {package} {version}: no build-script module of {package} {version} with features [{}] in {}: asked for the identity lines {};{beside} {how}",
@@ -363,14 +379,27 @@ mod tests {
     /// (so the lookup runs again). And two closures under one graph source never share a source.
     #[test]
     fn a_closure_edit_moves_the_lookup_s_source_and_not_its_subject() {
-        use super::part_source;
+        use super::{part_source, part_source_with_dep_probes, seal_part_source};
         use blaze_ids::ContentId;
-        let one = subject(RanAs::Wasm, "app", "0.1.0", &["default"]);
-        assert_eq!(one, subject(RanAs::Wasm, "app", "0.1.0", &["default"]), "the subject is a function of the graph's facts");
+        use blaze_keyed::proof::scope;
+        use blaze_keyed::tracked::CoarseDigest;
+        let one = subject(RanAs::Native, "app", "0.1.0", &["default"]);
+        assert_eq!(one, subject(RanAs::Native, "app", "0.1.0", &["default"]), "the subject is a function of the graph's facts");
         let graph = ContentId::of("test graph source", b"g");
         let (before, after) = (ContentId::of("test closure", b"dep v1"), ContentId::of("test closure", b"dep v2"));
         assert_ne!(part_source(graph, one, before), part_source(graph, one, after), "an edit under the closure moves the lookup's source");
         assert_ne!(part_source(graph, one, before), part_source(ContentId::of("test graph source", b"h"), one, before), "the graph's source is in it");
-        assert_ne!(subject(RanAs::Wasm, "app", "0.1.0", &[]), one, "features are in the subject");
+        assert_ne!(subject(RanAs::Native, "app", "0.1.0", &[]), one, "features are in the subject");
+        assert_ne!(
+            part_source_with_dep_probes(graph, one, "aaaa"),
+            part_source_with_dep_probes(graph, one, "bbbb"),
+            "distinct probe digests move the lookup's source"
+        );
+        scope(|snap| {
+            let proof = seal_part_source(snap, CoarseDigest::new(graph), one, before);
+            assert_eq!(proof.read_count(), 2);
+            assert_eq!(proof.key(), part_source(graph, one, before));
+            proof.discard();
+        });
     }
 }

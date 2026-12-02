@@ -24,6 +24,8 @@ blaze-text.workspace = true
 blaze-hex.workspace = true
 # The sysroot's units as the edition rule takes them (`Sysroot`); the tool's resolution.
 blaze-unit-graph.workspace = true
+# Home shelf path (`blaze_paths::home::TOOLCHAIN`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }

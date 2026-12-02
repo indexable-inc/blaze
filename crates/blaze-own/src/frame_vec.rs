@@ -18,6 +18,7 @@ use core::{
     alloc::{Allocator, Layout},
     any::type_name,
     borrow::{Borrow, BorrowMut},
+    cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
     iter::FusedIterator,
@@ -354,9 +355,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
     }
 
     #[inline]
-    fn swap_remove(&mut self, index: usize) -> T {
+    fn remove_swap(&mut self, index: usize) -> T {
         let len = self.len();
-        assert!(index < len, "swap_remove index (is {index}) should be < len (is {len})");
+        assert!(index < len, "remove_swap index (is {index}) should be < len (is {len})");
         let last = len - 1;
         let ptr = self.as_mut_ptr();
         // SAFETY: `index < len`, so `ptr.add(index)` holds an initialized `T`.
@@ -369,6 +370,36 @@ impl<T, I: LenIdx> RawParts<T, I> {
         // SAFETY: `last < len <= I::MAX_USIZE`, so `last` fits in `I`.
         self.len = unsafe { I::from_usize(last).unwrap_unchecked() };
         value
+    }
+
+    /// Drops all initialized elements and frees the backing block in `alloc`, even if an element's
+    /// destructor unwinds.
+    ///
+    /// # Safety
+    ///
+    /// If `self.current_layout()` is `Some(layout)`, `self.ptr` must be a live block allocated by
+    /// `alloc` with `layout`, freed at most once.
+    unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
+        let ptr = self.ptr_non_null();
+        let len = self.len();
+        let layout = self.current_layout();
+        self.len = I::ZERO;
+        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
+        self.ptr = I::Ptr::<T>::DANGLING;
+
+        // Free the backing block via DropGuard so a panic in an element's `Drop` never leaks it.
+        let _dealloc = DropGuard::new(layout, |layout| {
+            if let Some(layout) = layout {
+                // SAFETY: caller guarantees `ptr` was allocated by `alloc` with `layout`, and
+                // `self` is consumed so this block is freed at most once.
+                unsafe { alloc.deallocate(ptr.cast(), layout) };
+            }
+        });
+
+        if len > 0 && core::mem::needs_drop::<T>() {
+            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
+        }
     }
 
     /// Appends clones of `other`, assuming `other.len() <= self.capacity() - self.len()`.
@@ -398,17 +429,18 @@ impl<T, I: LenIdx> RawParts<T, I> {
         unsafe { T::clone_to(other, dst, &mut guard) };
     }
 
-    /// Appends `n` copies of `value` (`n - 1` clones, then `value` itself), committing the
-    /// length of what landed even if a clone panics. `n == 0` drops `value`.
+    /// Appends `more` copies of `value` (`more - 1` clones, then `value` itself), committing the
+    /// length of what landed even if a clone panics. `more == 0` drops `value`.
     ///
     /// # Safety
     ///
-    /// `self.capacity() - self.len() >= n`.
-    unsafe fn fill_elem_unchecked(&mut self, value: T, n: usize)
+    /// `self.capacity() - self.len() >= more`, so slots `self.len()..self.len() + more` are
+    /// within the allocated block (or `T` is zero-sized) and `self.len() + more <= I::MAX_USIZE`.
+    unsafe fn extend_elem_unchecked(&mut self, value: T, more: usize)
     where
         T: Clone,
     {
-        if n == 0 {
+        if more == 0 {
             return;
         }
         let start = self.len();
@@ -416,18 +448,18 @@ impl<T, I: LenIdx> RawParts<T, I> {
         let dst = self.as_mut_ptr();
         let len_slot = &mut self.len;
         let mut guard = DropGuard::new(&mut written, |w| {
-            // SAFETY: `*w <= start + n <= capacity <= I::MAX_USIZE`.
+            // SAFETY: `*w <= start + more <= capacity <= I::MAX_USIZE`.
             *len_slot = unsafe { I::from_usize(*w).unwrap_unchecked() };
         });
-        for _ in 0..(n - 1) {
+        for _ in 0..(more - 1) {
             let cloned = value.clone();
-            // SAFETY: `*guard < start + n - 1 < capacity`, so slot `*guard` is within the
+            // SAFETY: `*guard < start + more - 1 < capacity`, so slot `*guard` is within the
             // allocation and holds no value.
             unsafe { dst.add(**guard).write(cloned) };
             **guard += 1;
         }
         // Move the original `value` into the final slot without an extra clone.
-        // SAFETY: `*guard == start + n - 1 < capacity`.
+        // SAFETY: `*guard == start + more - 1 < capacity`.
         unsafe { dst.add(**guard).write(value) };
         **guard += 1;
     }
@@ -450,7 +482,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
 /// the constructors stay one generic impl.
 pub struct FrameVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
 }
 
 /// 16-byte bump-arena vector (`u32` len/cap, up to `u32::MAX` elements): the default width.
@@ -474,7 +506,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Creates an empty `FrameVec` with zero allocations (needs no arena handle).
     #[inline]
     pub const fn new() -> Self {
-        Self { raw: RawParts::new(), _brand: Brand::PHANTOM }
+        Self { raw: RawParts::new(), _brand: PhantomData }
     }
 
     /// Creates an empty `FrameVec` with room for at least `capacity` elements in `arena`.
@@ -510,7 +542,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     {
         let mut vec = Self::try_with_capacity_in(arena, n)?;
         // SAFETY: `vec` is empty and has capacity >= `n`.
-        unsafe { vec.raw.fill_elem_unchecked(value, n) };
+        unsafe { vec.raw.extend_elem_unchecked(value, n) };
         Ok(vec)
     }
 
@@ -756,8 +788,8 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Removes the element at `index` in O(1) by swapping in the last element.
     #[inline]
     #[track_caller]
-    pub fn swap_remove(&mut self, index: usize) -> T {
-        self.raw.swap_remove(index)
+    pub fn remove_swap(&mut self, index: usize) -> T {
+        self.raw.remove_swap(index)
     }
 }
 
@@ -907,6 +939,20 @@ impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]> for FrameV
 
 impl<T: Eq, I: LenIdx> Eq for FrameVecIdx<'_, T, I> {}
 
+impl<T: PartialOrd, I: LenIdx> PartialOrd for FrameVecIdx<'_, T, I> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T: Ord, I: LenIdx> Ord for FrameVecIdx<'_, T, I> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        Ord::cmp(self.as_slice(), other.as_slice())
+    }
+}
+
 impl<T: Hash, I: LenIdx> Hash for FrameVecIdx<'_, T, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -927,7 +973,7 @@ impl<T: Hash, I: LenIdx> Hash for FrameVecIdx<'_, T, I> {
 #[blaze::linear]
 pub struct UnmanagedVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
 }
 
 /// 16-byte linear unmanaged vector (`u32` len/cap): the default width.
@@ -952,7 +998,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Creates an empty `UnmanagedVec` with zero allocations (needs no allocator handle).
     #[inline]
     pub const fn new() -> Self {
-        Self { raw: RawParts::new(), _brand: Brand::PHANTOM }
+        Self { raw: RawParts::new(), _brand: PhantomData }
     }
 
     /// Creates an empty `UnmanagedVec` with room for at least `capacity` elements in `alloc`.
@@ -982,6 +1028,109 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
             Ok(vec) => vec,
             Err(failure) => fail_in(failure, alloc.alloc()),
         }
+    }
+
+    /// Unwraps the non-linear backing `RawParts` so internal constructors can guard partial writes
+    /// with `core::mem::DropGuard` without passing a `#[blaze::linear]` value to a generic
+    /// function lacking `#[blaze::linear]`.
+    #[inline]
+    #[blaze::consumes]
+    fn into_raw(self) -> RawParts<T, I> {
+        self.raw
+    }
+
+    /// Creates an `UnmanagedVec` containing `n` clones of `value` in `alloc`.
+    pub fn try_from_elem_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        value: T,
+        n: usize,
+    ) -> Result<Self, AllocFailure>
+    where
+        T: Clone,
+    {
+        let raw = Self::try_with_capacity_in(alloc, n)?.into_raw();
+        // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
+        // the linear `UnmanagedVec` through generic `core::mem::DropGuard`.
+        let mut guard = DropGuard::new(raw, |raw| {
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            unsafe { raw.free_in(alloc.alloc()) };
+        });
+        // SAFETY: `guard` is empty and has capacity >= `n`.
+        unsafe { guard.extend_elem_unchecked(value, n) };
+        Ok(Self { raw: DropGuard::dismiss(guard), _brand: PhantomData })
+    }
+
+    /// Creates an `UnmanagedVec` containing `n` clones of `value` in `alloc`; panics with
+    /// [`AllocFailure`], naming the allocator, on overflow or OOM.
+    #[track_caller]
+    pub fn from_elem_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        value: T,
+        n: usize,
+    ) -> Self
+    where
+        T: Clone,
+    {
+        match Self::try_from_elem_in(alloc, value, n) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    /// Creates an `UnmanagedVec` containing clones of `slice` in `alloc`.
+    pub fn try_from_slice_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        slice: &[T],
+    ) -> Result<Self, AllocFailure>
+    where
+        T: Clone,
+    {
+        let raw = Self::try_with_capacity_in(alloc, slice.len())?.into_raw();
+        // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
+        // the linear `UnmanagedVec` through generic `core::mem::DropGuard`.
+        let mut guard = DropGuard::new(raw, |raw| {
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            unsafe { raw.free_in(alloc.alloc()) };
+        });
+        // SAFETY: `try_with_capacity_in` ensured room for at least `slice.len()` elements.
+        unsafe { guard.extend_from_slice_unchecked(slice) };
+        Ok(Self { raw: DropGuard::dismiss(guard), _brand: PhantomData })
+    }
+
+    /// Creates an `UnmanagedVec` containing clones of `slice` in `alloc`; panics with
+    /// [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn from_slice_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, slice: &[T]) -> Self
+    where
+        T: Clone,
+    {
+        match Self::try_from_slice_in(alloc, slice) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    /// Clones `self` into a fresh `UnmanagedVec` backed by `alloc`.
+    #[inline]
+    pub fn try_clone_in<A: Allocator>(
+        &self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, AllocFailure>
+    where
+        T: Clone,
+    {
+        Self::try_from_slice_in(alloc, self.as_slice())
+    }
+
+    /// Clones `self` into a fresh `UnmanagedVec` backed by `alloc`; panics with
+    /// [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self
+    where
+        T: Clone,
+    {
+        Self::from_slice_in(alloc, self.as_slice())
     }
 
     #[inline]
@@ -1018,7 +1167,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut T {
+    pub fn as_mut_ptr(#[blaze::consumes] &mut self) -> *mut T {
         self.raw.as_mut_ptr()
     }
 
@@ -1028,14 +1177,41 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     }
 
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
         self.raw.as_mut_slice()
+    }
+
+    /// Mutable reference to the first element, or `None` if empty (preserves linear elements).
+    #[inline]
+    pub fn first_mut(#[blaze::consumes] &mut self) -> Option<&mut T> {
+        self.raw.as_mut_slice().first_mut()
+    }
+
+    /// Mutable reference to the last element, or `None` if empty (preserves linear elements).
+    #[inline]
+    pub fn last_mut(#[blaze::consumes] &mut self) -> Option<&mut T> {
+        self.raw.as_mut_slice().last_mut()
+    }
+
+    /// Mutable reference to an element or subslice (preserves linear elements).
+    #[inline]
+    pub fn get_mut<S: SliceIndex<[T]>>(
+        #[blaze::consumes] &mut self,
+        index: S,
+    ) -> Option<&mut S::Output> {
+        self.raw.as_mut_slice().get_mut(index)
+    }
+
+    /// Reverses the order of elements in place without dropping any element.
+    #[inline]
+    pub fn reverse(#[blaze::consumes] &mut self) {
+        self.raw.as_mut_slice().reverse();
     }
 
     /// Reserves room for at least `additional` more elements in `alloc` (amortized doubling).
     #[inline]
     pub fn try_reserve<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
         additional: usize,
     ) -> Result<(), AllocFailure> {
@@ -1049,7 +1225,11 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// overflow or OOM.
     #[inline]
     #[track_caller]
-    pub fn reserve<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
+    pub fn reserve<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        additional: usize,
+    ) {
         if let Err(failure) = self.try_reserve(alloc, additional) {
             fail_in(failure, alloc.alloc());
         }
@@ -1058,7 +1238,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Reserves room for at least `additional` more elements without exponential over-allocation.
     #[inline]
     pub fn try_reserve_exact<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
         additional: usize,
     ) -> Result<(), AllocFailure> {
@@ -1073,7 +1253,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     #[inline]
     #[track_caller]
     pub fn reserve_exact<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
         additional: usize,
     ) {
@@ -1109,7 +1289,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
 
     /// Shrinks capacity down to `max(min_capacity, self.len())`; frees the block if `0`.
     pub fn try_shrink_to<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
         min_capacity: usize,
     ) -> Result<(), AllocFailure> {
@@ -1143,7 +1323,11 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// [`UnmanagedVec::try_shrink_to`], panicking with [`AllocFailure`], naming the allocator, on
     /// refusal.
     #[track_caller]
-    pub fn shrink_to<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, min_capacity: usize) {
+    pub fn shrink_to<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        min_capacity: usize,
+    ) {
         if let Err(failure) = self.try_shrink_to(alloc, min_capacity) {
             fail_in(failure, alloc.alloc());
         }
@@ -1152,7 +1336,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Shrinks capacity as close to `self.len()` as possible.
     #[inline]
     pub fn try_shrink_to_fit<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), AllocFailure> {
         self.try_shrink_to(alloc, 0)
@@ -1161,7 +1345,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// [`UnmanagedVec::try_shrink_to_fit`], panicking with [`AllocFailure`] on refusal.
     #[inline]
     #[track_caller]
-    pub fn shrink_to_fit<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn shrink_to_fit<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>) {
         self.shrink_to(alloc, 0);
     }
 
@@ -1169,9 +1353,9 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     #[blaze::cost(amortized O(1))]
     #[inline]
     pub fn try_push<A: Allocator>(
-        &mut self,
+        #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
-        value: T,
+        #[blaze::consumes] value: T,
     ) -> Result<(), Refused<T>> {
         if self.raw.len == self.raw.cap {
             if let Err(why) = self.try_grow_cold(alloc, 1, false) {
@@ -1187,7 +1371,11 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     #[blaze::cost(amortized O(1))]
     #[inline]
     #[track_caller]
-    pub fn push<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, value: T) {
+    pub fn push<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        #[blaze::consumes] value: T,
+    ) {
         if self.raw.len == self.raw.cap {
             if let Err(failure) = self.try_grow_cold(alloc, 1, false) {
                 fail_in(failure, alloc.alloc());
@@ -1227,10 +1415,81 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         }
     }
 
+    /// Resizes the vector in-place so that `len` equals `new_len`.
+    ///
+    /// If `new_len` is greater than `self.len()`, clones of `value` are appended; otherwise
+    /// excess elements are truncated and dropped. On allocation failure, `self` is unchanged.
+    pub fn try_resize<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        new_len: usize,
+        value: T,
+    ) -> Result<(), AllocFailure>
+    where
+        T: Clone,
+    {
+        let cur = self.raw.len();
+        if new_len <= cur {
+            self.raw.truncate(new_len);
+            return Ok(());
+        }
+        let more = new_len - cur;
+        self.try_reserve(alloc, more)?;
+        // SAFETY: `try_reserve(alloc, more)` ensured `capacity - len >= more`.
+        unsafe { self.raw.extend_elem_unchecked(value, more) };
+        Ok(())
+    }
+
+    /// [`UnmanagedVec::try_resize`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn resize<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, new_len: usize, value: T)
+    where
+        T: Clone,
+    {
+        if let Err(failure) = self.try_resize(alloc, new_len, value) {
+            fail_in(failure, alloc.alloc());
+        }
+    }
+
+    /// Extends the vector with all elements yielded by `iter`.
+    ///
+    /// Reserves `iter.size_hint().0` elements upfront. If an allocation fails mid-iteration,
+    /// elements pushed before the failure remain validly stored in `self` and the error is
+    /// returned.
+    pub fn try_extend_from_iter<A: Allocator, It: IntoIterator<Item = T>>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        iter: It,
+    ) -> Result<(), AllocFailure> {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.try_reserve(alloc, lower)?;
+        }
+        for item in iter {
+            if let Err(refused) = self.try_push(alloc, item) {
+                return Err(refused.why);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`UnmanagedVec::try_extend_from_iter`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn extend_from_iter<A: Allocator, It: IntoIterator<Item = T>>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        iter: It,
+    ) {
+        if let Err(failure) = self.try_extend_from_iter(alloc, iter) {
+            fail_in(failure, alloc.alloc());
+        }
+    }
+
     /// Removes and returns the last element, or `None` if empty.
     #[blaze::cost(O(1))]
     #[inline]
-    pub fn pop(&mut self) -> Option<T> {
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<T> {
         self.raw.pop()
     }
 
@@ -1249,14 +1508,31 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Removes the element at `index` in O(1) by swapping in the last element.
     #[inline]
     #[track_caller]
-    pub fn swap_remove(&mut self, index: usize) -> T {
-        self.raw.swap_remove(index)
+    pub fn remove_swap(#[blaze::consumes] &mut self, index: usize) -> T {
+        self.raw.remove_swap(index)
     }
 
     /// Consumes the vector, dropping all initialized elements and freeing its backing block in
     /// `alloc` (even if an element's destructor unwinds).
     #[blaze::consumes]
-    pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        // SAFETY: `self.raw`'s block, if any, was allocated by `alloc.alloc()` (guaranteed by
+        // `'id` invariance and `RawParts` invariant), and `self` is consumed so it is freed once.
+        unsafe { self.raw.free_in(alloc.alloc()) };
+    }
+
+    /// Consumes the vector, tearing down every nested linear/unmanaged element `T` via
+    /// [`DropWith::drop_with`] in reverse order and then freeing the outer backing block in
+    /// `alloc`.
+    ///
+    /// Panic-safe: if an element's `drop_with` unwinds, all remaining unconsumed elements are
+    /// still torn down via `drop_with` and the outer backing block is still deallocated in
+    /// `alloc`.
+    #[blaze::consumes]
+    pub fn free_elements_with<'a, A: Allocator>(mut self, alloc: &'a BrandedAlloc<'id, A>)
+    where
+        T: DropWith<&'a BrandedAlloc<'id, A>>,
+    {
         let ptr = self.raw.ptr_non_null();
         let len = self.raw.len();
         let layout = self.raw.current_layout();
@@ -1264,7 +1540,8 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         self.raw.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
         self.raw.ptr = I::Ptr::<T>::DANGLING;
 
-        // Free the backing block via DropGuard so a panic in an element's `Drop` never leaks it.
+        // Outer guard: always deallocate the backing block after element teardown finishes or
+        // unwinds.
         let _dealloc = DropGuard::new(layout, |layout| {
             if let Some(layout) = layout {
                 // SAFETY: `ptr` was allocated by `alloc.alloc()` with `layout` (guaranteed by
@@ -1274,10 +1551,26 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
             }
         });
 
-        if len > 0 && core::mem::needs_drop::<T>() {
-            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
+        // Inner guard: tracks the remaining unconsumed prefix `0..*rem`. If one element's
+        // `drop_with` unwinds, the guard tears down all earlier elements before `_dealloc` runs.
+        let mut rem = DropGuard::new(len, |mut remaining| {
+            while remaining > 0 {
+                remaining -= 1;
+                // SAFETY: slots `0..remaining` have not been consumed yet; decrementing first
+                // guarantees each element is read out and dropped at most once.
+                let elem = unsafe { ptr.as_ptr().add(remaining).read() };
+                elem.drop_with(alloc);
+            }
+        });
+
+        while *rem > 0 {
+            *rem -= 1;
+            // SAFETY: `*rem` was decremented from an initialized index `< len`, so slot `*rem`
+            // holds an owned `T` and will never be read again (here or in the unwind guard).
+            let elem = unsafe { ptr.as_ptr().add(*rem).read() };
+            elem.drop_with(alloc);
         }
+        DropGuard::dismiss(rem);
     }
 }
 
@@ -1411,6 +1704,20 @@ impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]>
 
 impl<T: Eq, I: LenIdx> Eq for UnmanagedVecIdx<'_, T, I> {}
 
+impl<T: PartialOrd, I: LenIdx> PartialOrd for UnmanagedVecIdx<'_, T, I> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T: Ord, I: LenIdx> Ord for UnmanagedVecIdx<'_, T, I> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        Ord::cmp(self.as_slice(), other.as_slice())
+    }
+}
+
 impl<T: Hash, I: LenIdx> Hash for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -1420,9 +1727,9 @@ impl<T: Hash, I: LenIdx> Hash for UnmanagedVecIdx<'_, T, I> {
 
 /// The rest of `Vec`'s surface, arena-lived (`UNMANAGED-RULES.md` section 2): what moving the
 /// tree's `AVec`s over needs. A method that may grow takes the arena first after `self`
-/// (`v.insert(&arena, i, x)`, `v.extend(&arena, iter)`); its `try_` twin returns the refusal
+/// (`v.insert_shift(&arena, i, x)`, `v.extend(&arena, iter)`); its `try_` twin returns the refusal
 /// and leaves the vector as it was (with every element pushed before the refusal, for
-/// `try_extend`). The methods that only move, drop or read (`remove`, `retain`, `dedup`,
+/// `try_extend`). The methods that only move, drop or read (`remove_shift`, `retain`, `dedup`,
 /// `drain`, `into_slice`) take no arena. A panic out of a caller's closure or an element's
 /// drop leaves the vector whole: every slot is counted once, never dropped twice (the guards
 /// below, `DropGuard`s as in `RawParts`).
@@ -1434,7 +1741,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     ///
     /// When `index > len`.
     #[track_caller]
-    pub fn try_insert<A: Allocator>(
+    pub fn try_insert_shift<A: Allocator>(
         &mut self,
         arena: &BrandedBump<'id, A>,
         index: usize,
@@ -1460,10 +1767,10 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         Ok(())
     }
 
-    /// [`FrameVec::try_insert`], panicking with the refusal, naming the arena.
+    /// [`FrameVec::try_insert_shift`], panicking with the refusal, naming the arena.
     #[track_caller]
-    pub fn insert<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, index: usize, value: T) {
-        if let Err(refused) = self.try_insert(arena, index, value) {
+    pub fn insert_shift<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, index: usize, value: T) {
+        if let Err(refused) = self.try_insert_shift(arena, index, value) {
             fail_in(refused.why, arena.inner());
         }
     }
@@ -1474,12 +1781,12 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     ///
     /// When `index >= len`.
     #[track_caller]
-    pub fn remove(&mut self, index: usize) -> T {
+    pub fn remove_shift(&mut self, index: usize) -> T {
         let len = self.len();
         assert!(index < len, "removal index (is {index}) should be < len (is {len})");
         #[cfg(test)]
         if crate::plant::on(crate::plant::Plant::FrameRemoveSwaps) {
-            return self.raw.swap_remove(index);
+            return self.raw.remove_swap(index);
         }
         let base = self.raw.as_mut_ptr();
         // SAFETY: `index < len`, so the slot holds a value, read once; the slots after it move
@@ -1696,13 +2003,13 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Inserts `value` where the vector stays sorted by `Ord`, after the elements equal to it,
     /// and returns its index: the vector must be sorted already. A refused growth gives the
     /// value back with why, the vector unchanged. (A map's insert-or-replace looks first:
-    /// `binary_search_by_key`, then `v[i] = ..` or `insert(&arena, i, ..)`.)
+    /// `binary_search_by_key`, then `v[i] = ..` or `insert_shift(&arena, i, ..)`.)
     pub fn try_sorted_insert<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, value: T) -> Result<usize, Refused<T>>
     where
         T: Ord,
     {
         let at = self.as_slice().partition_point(|held| *held <= value);
-        self.try_insert(arena, at, value)?;
+        self.try_insert_shift(arena, at, value)?;
         Ok(at)
     }
 
@@ -1728,7 +2035,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     ) -> Result<usize, Refused<T>> {
         let wanted = key(&value);
         let at = self.as_slice().partition_point(|held| key(held) <= wanted);
-        self.try_insert(arena, at, value)?;
+        self.try_insert_shift(arena, at, value)?;
         Ok(at)
     }
 
@@ -1766,7 +2073,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         let more = new_len - len;
         self.try_reserve(arena, more)?;
         // SAFETY: `try_reserve` made room for `more` past `len`.
-        unsafe { self.raw.fill_elem_unchecked(value, more) };
+        unsafe { self.raw.extend_elem_unchecked(value, more) };
         Ok(())
     }
 
@@ -2366,8 +2673,8 @@ mod tests {
             let sum: u64 = (&v).into_iter().copied().sum();
             assert_eq!(sum, (0..64u64).map(|i| i * 10 + 1).sum::<u64>());
 
-            // swap_remove, pop, truncate, clear.
-            assert_eq!(v.swap_remove(0), 1);
+            // remove_swap, pop, truncate, clear.
+            assert_eq!(v.remove_swap(0), 1);
             assert_eq!(v[0], 631);
             assert_eq!(v.len(), 63);
             assert_eq!(v.pop(), Some(621));
@@ -2410,8 +2717,8 @@ mod tests {
             drop(popped);
             assert_eq!(drops.get(), 1);
 
-            // swap_remove moves out one element.
-            let swapped = v.swap_remove(3);
+            // remove_swap moves out one element.
+            let swapped = v.remove_swap(3);
             assert_eq!(swapped.id, 3);
             assert_eq!(drops.get(), 1);
             drop(swapped);
@@ -2501,7 +2808,7 @@ mod tests {
             }
             v.extend_from_slice(&alloc, &[100, 101, 102]);
             assert_eq!(v.len(), 53);
-            assert_eq!(v.swap_remove(0), 0);
+            assert_eq!(v.remove_swap(0), 0);
             assert_eq!(v[0], 102);
             v.truncate(10);
             v.shrink_to_fit(&alloc);
@@ -2616,5 +2923,166 @@ mod tests {
         }));
         assert!(result.is_err());
         counting.assert_empty();
+    }
+
+    #[test]
+    fn unmanaged_and_frame_vec_clone_slice_resize_iter_and_ord() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+
+            let mut v = UnmanagedVec::<u32>::from_slice_in(&alloc, &[3, 1, 4, 1]);
+            assert_eq!(v.as_slice(), &[3, 1, 4, 1]);
+
+            let cloned = v.clone_in(&alloc);
+            assert_eq!(v, cloned);
+            assert_eq!(v.cmp(&cloned), Ordering::Equal);
+            assert_eq!(v.partial_cmp(&cloned), Some(Ordering::Equal));
+
+            let res_grow = v.try_resize(&alloc, 7, 9);
+            assert_eq!(res_grow, Ok(()));
+            assert_eq!(v.as_slice(), &[3, 1, 4, 1, 9, 9, 9]);
+            assert!(PartialOrd::gt(&v, &cloned));
+            assert!(PartialOrd::lt(&cloned, &v));
+
+            // Shrink via resize drops tail without failing.
+            let res_shrink = v.try_resize(&alloc, 2, 0);
+            assert_eq!(res_shrink, Ok(()));
+            assert_eq!(v.as_slice(), &[3, 1]);
+            assert!(PartialOrd::lt(&v, &cloned));
+
+            // Extend from exact-size iterator and filtered iterator (size_hint lower == 0).
+            let res_ext = v.try_extend_from_iter(&alloc, 10u32..14);
+            assert_eq!(res_ext, Ok(()));
+            let res_filter = v.try_extend_from_iter(&alloc, (20u32..26).filter(|x| x % 2 == 0));
+            assert_eq!(res_filter, Ok(()));
+            assert_eq!(v.as_slice(), &[3, 1, 10, 11, 12, 13, 20, 22, 24]);
+
+            // Empty slice & from_elem_in.
+            let empty = UnmanagedVec::<u32>::from_slice_in(&alloc, &[]);
+            assert!(empty.is_empty());
+            assert_eq!(empty.capacity(), 0);
+            let repeated = UnmanagedVec::<u32>::from_elem_in(&alloc, 7, 4);
+            assert_eq!(repeated.as_slice(), &[7, 7, 7, 7]);
+
+            empty.drop_with(&alloc);
+            repeated.drop_with(&alloc);
+            cloned.drop_with(&alloc);
+            v.drop_with(&alloc);
+        });
+        counting.assert_empty();
+
+        // Mirror checks on FrameVec (zero deallocations).
+        let inline = Inline::<4096>::new();
+        {
+            let erased = Erased::new(NoDeallocBump(&inline));
+            let arena = Arena::of_frame(&erased);
+            let mut fv = FrameVec::<u32>::from_slice_in(&arena, &[2, 7, 1]);
+            let fv_clone = fv.clone_in(&arena);
+            assert_eq!(fv, fv_clone);
+            assert_eq!(fv.cmp(&fv_clone), Ordering::Equal);
+
+            fv.resize(&arena, 5, 8);
+            assert_eq!(fv.as_slice(), &[2, 7, 1, 8, 8]);
+            assert!(fv > fv_clone);
+
+            fv.resize(&arena, 2, 0);
+            fv.extend(&arena, (0u32..6).filter(|n| n % 2 == 1));
+            assert_eq!(fv.as_slice(), &[2, 7, 1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn unmanaged_vec_free_elements_with_reverse_order_and_zero_leaks() {
+        #[blaze::linear]
+        struct NestedRecord<'id, 'log> {
+            id: u32,
+            items: UnmanagedVec<'id, u64>,
+            order: &'log Cell<[u32; 4]>,
+            pos: &'log Cell<usize>,
+        }
+
+        impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for NestedRecord<'id, '_> {
+            #[blaze::consumes]
+            fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+                let mut arr = self.order.get();
+                let idx = self.pos.get();
+                if idx < arr.len() {
+                    arr[idx] = self.id;
+                    self.order.set(arr);
+                    self.pos.set(idx + 1);
+                }
+                self.items.free(cx);
+            }
+        }
+
+        let counting = Counting::new(TestHeap);
+        let order = Cell::new([0u32; 4]);
+        let pos = Cell::new(0usize);
+
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let mut outer: UnmanagedVec<'_, NestedRecord<'_, '_>> = UnmanagedVec::new();
+            for id in 1u32..=4 {
+                let mut items = UnmanagedVec::<u64>::new();
+                for j in 0..u64::from(id) * 3 {
+                    items.push(&alloc, j);
+                }
+                outer.push(&alloc, NestedRecord { id, items, order: &order, pos: &pos });
+            }
+            // Outer vector + 4 inner vectors = 5 live blocks.
+            assert_eq!(counting.live(), 5);
+            outer.free_elements_with(&alloc);
+            assert_eq!(pos.get(), 4);
+            assert_eq!(order.get(), [4, 3, 2, 1]);
+            assert_eq!(counting.live(), 0);
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn unmanaged_vec_ergonomics_every_failure_zero_leaks() {
+        let res = every_failure(&TestHeap, |alloc| -> Result<(), AllocFailure> {
+            with_brand(|brand| {
+                let branded = BrandedAlloc::new(alloc, brand);
+                let mut outer: UnmanagedVec<'_, UnmanagedVec<'_, u32>> = UnmanagedVec::new();
+                let run = (|| -> Result<(), AllocFailure> {
+                    let base = UnmanagedVec::<u32>::try_from_slice_in(&branded, &[1, 2, 3, 4])?;
+                    let mut copy = match base.try_clone_in(&branded) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            base.free(&branded);
+                            return Err(err);
+                        }
+                    };
+                    let inner_res = (|| -> Result<(), AllocFailure> {
+                        copy.try_resize(&branded, 10, 42)?;
+                        copy.try_extend_from_iter(&branded, (100u32..112).filter(|n| n % 2 == 0))?;
+                        Ok(())
+                    })();
+                    if let Err(err) = inner_res {
+                        copy.free(&branded);
+                        base.free(&branded);
+                        return Err(err);
+                    }
+                    if let Err(refused) = outer.try_push(&branded, base) {
+                        refused.value.free(&branded);
+                        copy.free(&branded);
+                        return Err(refused.why);
+                    }
+                    if let Err(refused) = outer.try_push(&branded, copy) {
+                        refused.value.free(&branded);
+                        return Err(refused.why);
+                    }
+                    Ok(())
+                })();
+                outer.free_elements_with(&branded);
+                run
+            })
+        });
+        assert!(res.is_ok(), "every allocation refusal must fail cleanly with zero leaks: {res:?}");
+        if let Ok(events) = res {
+            assert!(events >= 4, "expected multiple allocations/growths, saw {events}");
+        }
     }
 }

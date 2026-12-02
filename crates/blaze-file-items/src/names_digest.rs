@@ -16,7 +16,7 @@
 //! | `visibility` | every declaration's `WrittenVis`, `pub(in path)`'s path | its form and the path's text |
 //! | `attrs` (all but `Doc`) | `cfg`, `cfg_attr`, `derive`, `path`, `macro_use`, `macro_export`, `lang`, `proc_macro*`, `rustc_builtin_macro`, attribute macros | each one's text and whether inner |
 //! | `body`'s first byte (struct, variant) | unit or tuple struct also a value; a braced variant is no value | the form byte |
-//! | `Fn`/`Const`/`Static`'s `body_holds_items` | `BodySrc::of`: the body's blocks are scanned for items | the flag, and the whole digest when set |
+//! | `Fn`/`Const`/`Static`'s `body_holds_items` | `BodySrc::of`: the body's blocks are scanned for items | the flag, and the body-elided structural digest (`nested::digest_body_blocks`) when set |
 //! | the whole text under an attribute macro or a derive | the call's input (`CallSrc::input`) | the whole digest ([`Item::hash`]) |
 //! | `Impl`'s header (`impl_header`: the signature without its outer attributes) | the impl's trait path, self type and parameters | [`Item::signature_hash`] |
 //! | `Use`'s `tree` | `use_leaves` | its text |
@@ -189,11 +189,12 @@ fn message(sink: &mut impl Sink, text: &str, edition: u8, item: &Item, attrs: &[
             sink.part(&[u8::from(body_holds_items)]);
             // `BodySrc::of`: a body that holds items, or a signature whose const generic
             // arguments / `where` clause write a block with items or macros, is scanned for the
-            // modules its blocks make. When the only block-writing constructs are bare,
-            // unqualified std expression macros (`nested::STD_EXPR_MACROS`), digest only the
-            // written-block and call shape so edits inside `#[test]` / library bodies keep
-            // `Outline::surface()` stable; shadowed macro definitions are guarded in
-            // `engine_names.rs` (`has_shadowed_expr_macro`).
+            // modules its blocks make. `nested::digest_body_blocks` hashes only the body's
+            // written-block tree, gating `#[cfg]`/`#[cfg_attr]` attributes, inner items, and
+            // macro invocations (eliding ordinary expression/statement tokens, non-written
+            // blocks, and pure bare `STD_EXPR_MACROS` arguments; shadowed std macros are guarded
+            // in `engine_names.rs` via `shadowed_in_names`). Unbalanced delimiters return
+            // `whole = true`.
             let sig = item.text(text, item.signature);
             let sig_writes = crate::nested::has_writing_block(sig);
             if sig_writes {
@@ -556,6 +557,143 @@ mod tests {
                 crate::outline(before, Edition::E2024, alloc).surface(),
                 crate::outline(after, Edition::E2024, alloc).surface(),
                 "changing shadowed `line!(A)` -> `line!(B)` in {what} must move Outline::surface()"
+            );
+        }
+    }
+
+    #[test]
+    fn body_elided_surface_digest_ignores_ordinary_stmts_around_inner_items_and_macros() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. Plain fn body edit (including byte-length shift before downstream items) keeps
+        //    `Outline::surface()` equal and preserves live item body span lookup in `FileItemsView`.
+        let plain_before = "use crate::{Flags, Op, flags::FlagKind};\n\
+            pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {\n\
+                if flags == Flags::NONE { return None; }\n\
+                match op { _ => Some(\"x\") }\n\
+            }\n\
+            pub(super) fn inbounds_step(offset: i128) -> i128 { offset }\n";
+        let plain_after = "use crate::{Flags, Op, flags::FlagKind};\n\
+            pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {\n\
+                // Pure optimization hints never alter execution semantics.\n\
+                let flags = flags.without(op.info().flags.of_kind(FlagKind::Hint));\n\
+                if flags == Flags::NONE { return None; }\n\
+                match op { _ => Some(\"y\") }\n\
+            }\n\
+            pub(super) fn inbounds_step(offset: i128) -> i128 { offset }\n";
+        let o_plain_before = outline(plain_before, alloc);
+        let o_plain_after = outline(plain_after, alloc);
+        assert_eq!(o_plain_before.surface(), o_plain_after.surface(), "plain fn body edit must not move Outline::surface()");
+        // Downstream item's live range in the edited outline accurately slices `inbounds_step`.
+        let down_before = o_plain_before.items().last().expect("inbounds_step before");
+        let down_after = o_plain_after.items().last().expect("inbounds_step after");
+        assert_eq!(down_before.range.of(plain_before), down_after.range.of(plain_after));
+        assert!(down_after.range.start > down_before.range.start, "downstream byte offset shifted while surface stayed equal");
+
+        // 2. Ordinary statement/expression edits (including `*const`, `fn(u8)`, `#[allow]`,
+        //    non-written blocks, and > 128 blocks) around inner items and custom/qualified
+        //    macros MUST keep `Outline::surface()` equal.
+        let rich_before = "\
+            pub fn work(p: *const u8) -> usize {\n\
+                use crate::helper::Thing;\n\
+                const LIMIT: usize = 16;\n\
+                static COUNT: usize = 1;\n\
+                fn inner(x: u8) -> u8 { x + 1 }\n\
+                struct Local { v: u8 }\n\
+                impl Copy for Local {}\n\
+                macro_rules! mk { ($e:expr) => { $e }; }\n\
+                #[allow(clippy::too_many_lines)]\n\
+                let a = 1usize;\n\
+                let f: fn(u8) -> u8 = inner;\n\
+                let _s = blaze_own::format_in!(buf, \"a={}\", a);\n\
+                let _m = mk!(42);\n\
+                let _d = include_str!(\"data.txt\");\n\
+                if a > 0 { let b = a + 1; }\n\
+                assert_eq!(a, 1);\n\
+                a + LIMIT + COUNT + (f(0) as usize) + (p as usize)\n\
+            }\n";
+        let rich_after = "\
+            pub fn work(p: *const u8) -> usize {\n\
+                use crate::helper::Thing;\n\
+                const LIMIT: usize = 16;\n\
+                static COUNT: usize = 1;\n\
+                fn inner(x: u8) -> u8 { x + 1 }\n\
+                struct Local { v: u8 }\n\
+                impl Copy for Local {}\n\
+                macro_rules! mk { ($e:expr) => { $e }; }\n\
+                #[allow(clippy::too_many_lines)]\n\
+                let a = 999usize;\n\
+                let extra_hint = a.wrapping_mul(3);\n\
+                let f: fn(u8) -> u8 = inner;\n\
+                let _s = blaze_own::format_in!(buf, \"a={}\", a);\n\
+                let _m = mk!(42);\n\
+                let _d = include_str!(\"data.txt\");\n\
+                if extra_hint > 10 { let b = extra_hint + 2; if b > 0 { let c = b; } }\n\
+                assert_eq!(extra_hint, 999);\n\
+                extra_hint + LIMIT + COUNT + (f(1) as usize) + (p as usize)\n\
+            }\n";
+        assert_eq!(
+            outline(rich_before, alloc).surface(),
+            outline(rich_after, alloc).surface(),
+            "editing ordinary statements around inner items, custom macros, and #[allow] must not move Outline::surface()"
+        );
+
+        // 3. Large function with > 128 non-written blocks + a custom macro call still elides
+        //    ordinary statements without hitting any fixed block cap.
+        let make_many_blocks = |val: &str| {
+            let mut s = String::from_str_in("pub fn big() {\n", alloc);
+            for _ in 0..140 {
+                s.push_str("    if true { let _ = ");
+                s.push_str(val);
+                s.push_str("; }\n");
+            }
+            s.push_str("    my_macro!(keep);\n}\n");
+            s
+        };
+        let big_before = make_many_blocks("1");
+        let big_after = make_many_blocks("2");
+        assert_eq!(
+            outline(big_before.as_str(), alloc).surface(),
+            outline(big_after.as_str(), alloc).surface(),
+            "editing ordinary statements across > 128 non-written blocks must not move Outline::surface()"
+        );
+    }
+
+    #[test]
+    fn body_elided_surface_digest_invalidates_on_every_name_affecting_edit() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        for (what, before, after) in [
+            ("visibility pub", "fn f() { let x = 1; }\n", "pub fn f() { let x = 1; }\n"),
+            ("item name", "fn f() { let x = 1; }\n", "fn g() { let x = 1; }\n"),
+            ("top-level use", "use crate::A;\nfn f() { let x = 1; }\n", "use crate::B;\nfn f() { let x = 1; }\n"),
+            ("top-level #[cfg]", "#[cfg(unix)]\nfn f() { let x = 1; }\n", "#[cfg(windows)]\nfn f() { let x = 1; }\n"),
+            ("inner use", "fn f() { use crate::A; let x = 1; }\n", "fn f() { use crate::B; let x = 1; }\n"),
+            ("inner fn", "fn f() { fn h() { let a = 1; } let x = 1; }\n", "fn f() { fn h() { let a = 2; } let x = 1; }\n"),
+            ("inner const", "fn f() { const K: u8 = 1; let x = 1; }\n", "fn f() { const K: u8 = 2; let x = 1; }\n"),
+            ("inner static mut", "fn f() { static S: u8 = 1; let x = 1; }\n", "fn f() { static mut S: u8 = 1; let x = 1; }\n"),
+            ("inner struct", "fn f() { struct S; let x = 1; }\n", "fn f() { struct T; let x = 1; }\n"),
+            ("inner enum", "fn f() { enum E { A } let x = 1; }\n", "fn f() { enum E { B } let x = 1; }\n"),
+            ("inner trait", "fn f() { trait Tr {} let x = 1; }\n", "fn f() { trait Tr2 {} let x = 1; }\n"),
+            ("inner impl", "fn f() { impl Tr for A {} let x = 1; }\n", "fn f() { impl Tr for B {} let x = 1; }\n"),
+            ("inner type", "fn f() { type T = u8; let x = 1; }\n", "fn f() { type T = u16; let x = 1; }\n"),
+            ("inner mod", "fn f() { mod m {} let x = 1; }\n", "fn f() { mod n {} let x = 1; }\n"),
+            ("inner extern", "fn f() { extern \"C\" { fn c(); } let x = 1; }\n", "fn f() { extern \"C\" { fn d(); } let x = 1; }\n"),
+            ("inner macro_rules!", "fn f() { macro_rules! m { () => { 1 }; } let x = 1; }\n", "fn f() { macro_rules! m { () => { 2 }; } let x = 1; }\n"),
+            ("custom macro call", "fn f() { let x = 1; blaze_own::format_in!(b, \"a\"); }\n", "fn f() { let x = 1; blaze_own::format_in!(b, \"b\"); }\n"),
+            ("include!", "fn f() { let x = 1; include!(\"a.rs\"); }\n", "fn f() { let x = 1; include!(\"b.rs\"); }\n"),
+            ("include_str!", "fn f() { let x = 1; let _ = include_str!(\"a.txt\"); }\n", "fn f() { let x = 1; let _ = include_str!(\"b.txt\"); }\n"),
+            ("include_bytes!", "fn f() { let x = 1; let _ = include_bytes!(\"a.bin\"); }\n", "fn f() { let x = 1; let _ = include_bytes!(\"b.bin\"); }\n"),
+            ("block #[cfg] around macro", "fn f() { #[cfg(unix)] { my_macro!(); } }\n", "fn f() { #[cfg(windows)] { my_macro!(); } }\n"),
+            ("block #[cfg] around inner fn", "fn f() { #[cfg(unix)] { fn h() {} } }\n", "fn f() { #[cfg(windows)] { fn h() {} } }\n"),
+            ("const unbraced macro", "const C: usize = 1 + my_macro!(a);\n", "const C: usize = 1 + my_macro!(b);\n"),
+            ("reorder macro_rules and call", "fn f() { macro_rules! m { () => {}; } m!(); }\n", "fn f() { m!(); macro_rules! m { () => {}; } }\n"),
+            ("move call into nested block", "fn f() { my_macro!(); if true {} }\n", "fn f() { if true { my_macro!(); } }\n"),
+        ] {
+            assert_ne!(
+                outline(before, alloc).surface(),
+                outline(after, alloc).surface(),
+                "editing {what} MUST move Outline::surface()"
             );
         }
     }

@@ -1014,6 +1014,8 @@ impl<'a, 'h> BinServer<'a, 'h> {
         typed: crate::engine_body_record::TypedFrom<'h>,
         tables: Alloc<'static>,
         make_watch: MakeWatch<'static>,
+        backing_heads: Option<&blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+        shared_alloc: blaze_own::SharedAlloc<'static>,
         _frame: &Frame,
         alloc: Alloc<'a>,
     ) -> Result<BinServer<'a, 'h>, BinStubError> {
@@ -1051,7 +1053,14 @@ impl<'a, 'h> BinServer<'a, 'h> {
             })?;
             let head = roots.head();
             let cache_id = crate::test_cache::bin_cache_id(bin.package, bin.bin_name, bin.key, &bin.builder);
-            let mut sc = SuiteCache::new(bin.names, bin.builder, typed, tables, make_watch);
+            let bin_front = backing_heads.map(|backing| {
+                std::sync::Arc::new_in(
+                    blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared_alloc)
+                        .with_backing_heads(Some(std::sync::Arc::clone(backing))),
+                    shared_alloc,
+                )
+            });
+            let mut sc = SuiteCache::new(bin.names, bin.builder, typed, tables, make_watch, bin_front);
             let (closed_set, ws_set) = sc.verified_sets_mut();
             crate::test_cache::load_verified_by_id(lent, cache_id, certificate, closed_set, ws_set)
                 .map_err(|why| BinStubError::Cache(blaze_own::Box::new_in(why, tables)))?;

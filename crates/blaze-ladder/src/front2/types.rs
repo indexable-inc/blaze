@@ -897,15 +897,25 @@ fn int_literal(text: &str) -> Option<(u128, &str)> {
     Some((value, &text[end..]))
 }
 
-/// Expansion provenance for a type lowered by `type_expand::expand_type_text` (`pattern_ty.rs`
-/// `macro_ty` and `heads.rs` `fn_head` return-type expansion): lets [`Builder::head_owner_of`]
-/// connect item-declaring const blocks inside the expansion back to the enclosing item's
-/// `blaze-scope` expansion block modules (`__blaze_block_x<tag(call)>_<ord>`).
+/// Enclosing head-item text coordinates for an [`ExpandedOwner`] when `Builder::owner` holds the
+/// unexpanded head text containing the macro call.
 #[derive(Clone, Copy)]
-pub(super) struct ExpandedOwner<'b> {
+pub(super) struct ExpandedHead<'b> {
     pub(super) item: LibKey,
     pub(super) owner_text: &'b str,
     pub(super) base_offset: u32,
+}
+
+/// Expansion provenance for a type lowered by `type_expand::expand_type_text` (`pattern_ty.rs`
+/// `macro_ty` and `heads.rs` `fn_head` return-type expansion): carries `marks` (`x.expansion_marks()`,
+/// whose text is `x.view().expanded_text()`) for [`Builder::marks_for`] without overwriting
+/// `Builder::marks` (which must remain the enclosing unexpanded item's marks for `!range.in_expansion()`
+/// paths), and optionally carries [`ExpandedHead`] so [`Builder::head_owner_of`] connects
+/// item-declaring const blocks inside the expansion back to the enclosing item's `blaze-scope`
+/// expansion block modules (`__blaze_block_x<tag(call)>_<ord>`).
+#[derive(Clone, Copy)]
+pub(super) struct ExpandedOwner<'b> {
+    pub(super) head: Option<ExpandedHead<'b>>,
     pub(super) view: View<'b>,
 }
 
@@ -943,7 +953,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// Selects the token-mark column whose text holds `slice` (`self.marks` for the view's
     /// non-expansion text or `self.expanded_marks` for its expansion buffer), returning `None`
     /// when neither column covers `slice`.
-    pub(super) fn marks_for(&self, slice: &str) -> Option<blaze_scope::crate_roots::TextMarks<'b>> {
+    pub(super) fn marks_for_slice(&self, slice: &str) -> Option<blaze_scope::crate_roots::TextMarks<'b>> {
         if let Some(m) = self.marks
             && blaze_scope::expansion_origins::offset_in(m.text, slice).is_some()
         {
@@ -959,36 +969,36 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// Resolves the `blaze-scope` `MacroCall` key and outermost owner-text call offset for
     /// expansion `target_exp` inside `exp.view`.
-    fn resolve_expansion_call(&self, exp: ExpandedOwner<'_>, target_exp: u32) -> Option<super::anon::HeadExpansion> {
+    fn resolve_expansion_call(&self, head: ExpandedHead<'_>, view: View<'_>, target_exp: u32) -> Option<super::anon::HeadExpansion> {
         let names = self.resolver.names;
         let krate = names
-            .crate_of(exp.item)
-            .or_else(|| names.member_owner(exp.item).and_then(|(c, _)| names.crate_of(c)))?;
+            .crate_of(head.item)
+            .or_else(|| names.member_owner(head.item).and_then(|(c, _)| names.crate_of(c)))?;
         let crate_key = names.crate_key(krate)?;
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
             let scratch = blaze_own::Erased::new(frame);
             let alloc = scratch.handle();
-            let total = exp.view.expansion_keys.len();
+            let total = view.expansion_keys.len();
             let mut chain: blaze_own::AVec<'_, u32> = blaze_own::AVec::new_in(alloc);
             let mut cur = target_exp;
             for _ in 0..=total {
                 chain.push(cur);
-                match exp.view.expansion_call_at(cur).ok()? {
+                match view.expansion_call_at(cur).ok()? {
                     blaze_lower::scope_origin::CallAt::Item { .. } => break,
                     blaze_lower::scope_origin::CallAt::Expansion { expansion: writer, .. } => cur = writer,
                 }
             }
             chain.reverse();
             let root_exp = *chain.first()?;
-            let blaze_lower::scope_origin::CallAt::Item { start: root_start } = exp.view.expansion_call_at(root_exp).ok()? else {
+            let blaze_lower::scope_origin::CallAt::Item { start: root_start } = view.expansion_call_at(root_exp).ok()? else {
                 return None;
             };
-            let root_call_offset = exp.base_offset.checked_add(root_start)?;
-            let owner_nested = blaze_file_items::nested::scan(exp.owner_text, alloc);
+            let root_call_offset = head.base_offset.checked_add(root_start)?;
+            let owner_nested = blaze_file_items::nested::scan(head.owner_text, alloc);
             if owner_nested.end != blaze_file_items::nested::NestedEnd::Whole {
                 return None;
             }
-            let owner_modules = blaze_scope::blocks::block_modules(crate_key, exp.item, &owner_nested, alloc);
+            let owner_modules = blaze_scope::blocks::block_modules(crate_key, head.item, &owner_nested, alloc);
             let mut call_key = if let Some((block, n)) = super::scope_table::statement_call(&owner_nested, root_call_offset) {
                 let owner_mod = usize::try_from(block).ok().and_then(|idx| owner_modules.get(idx)).copied().flatten()?;
                 blaze_scope::task::key_of(crate_key, owner_mod, "MacroCall", "", n)
@@ -996,15 +1006,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 if owner_nested.head_calls.is_empty() {
                     return None;
                 }
-                let head_mod = blaze_scope::blocks::head_call_module(crate_key, exp.item);
+                let head_mod = blaze_scope::blocks::head_call_module(crate_key, head.item);
                 let n = super::scope_table::head_call(&owner_nested, root_call_offset)?;
                 blaze_scope::task::key_of(crate_key, head_mod, "MacroCall", "", n)
             };
             for &next_exp in chain.get(1..).unwrap_or(&[]) {
-                let blaze_lower::scope_origin::CallAt::Expansion { expansion: writer, start } = exp.view.expansion_call_at(next_exp).ok()? else {
+                let blaze_lower::scope_origin::CallAt::Expansion { expansion: writer, start } = view.expansion_call_at(next_exp).ok()? else {
                     return None;
                 };
-                let writer_text = exp.view.expansion_text(writer).ok()?;
+                let writer_text = view.expansion_text(writer).ok()?;
                 let writer_blocks = blaze_scope::expanded_blocks::expansion_blocks(writer_text, alloc).ok()?;
                 let block_count = writer_blocks.nested.blocks.len();
                 let mut writer_modules: blaze_own::AVec<'_, Option<LibKey>> = blaze_own::AVec::with_capacity_in(block_count, alloc);
@@ -1051,14 +1061,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             return Some((super::anon::HeadOwner { item, offset, len, expansion: None }, None, site));
         }
         let exp = self.expanded?;
+        let head = exp.head?;
         for j in 0..exp.view.expansion_keys.len() {
             let Ok(j_u32) = u32::try_from(j) else { break };
             let Ok(exp_text) = exp.view.expansion_text(j_u32) else { continue };
             if let Some(offset) = blaze_scope::expansion_origins::offset_in(exp_text, text) {
-                let head_exp = self.resolve_expansion_call(exp, j_u32)?;
-                let site = super::anon::head_site_of(self.resolver.names, exp.item, head_exp.root_call_offset, text);
+                let head_exp = self.resolve_expansion_call(head, exp.view, j_u32)?;
+                let site = super::anon::head_site_of(self.resolver.names, head.item, head_exp.root_call_offset, text);
                 return Some((
-                    super::anon::HeadOwner { item: exp.item, offset, len, expansion: Some(head_exp) },
+                    super::anon::HeadOwner { item: head.item, offset, len, expansion: Some(head_exp) },
                     Some(exp_text),
                     site,
                 ));
@@ -1211,7 +1222,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // refused there refuses this head, naming the leaf and the reason.
         let resolve_ty = |abs: bool, segs: &[&str]| self.resolver.path(env.module, abs, segs, Ns::Type);
         let owner_site = carried_owner.or_else(|| self.head_owner_of(orig_source));
-        let active_marks = self.marks_for(orig_source);
+        let active_marks = self.marks_for_slice(orig_source);
         let need_edits = owner_site.is_some() || active_marks.is_some();
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
         let scratch = blaze_own::Erased::new(frame);
@@ -1350,7 +1361,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let self_adt = super::const_inherent::ground_self_adt(tys.view(), env);
         let orig_text = text;
         let orig_owner = self.head_owner_of(orig_text);
-        let active_marks = self.marks_for(orig_text);
+        let active_marks = self.marks_for_slice(orig_text);
         let need_edits = orig_owner.is_some() || active_marks.is_some();
         let mut inherent_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
         // The substituted text is kept in the allocator of the type table this call holds.

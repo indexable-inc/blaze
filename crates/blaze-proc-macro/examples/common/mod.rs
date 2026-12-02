@@ -15,16 +15,35 @@ pub fn expansion_records(store: &Path) -> DirStore {
     DirStore::expansions(io.spawner(), io.boot().ok(), &root)
 }
 
+/// Typed error returned from example entry points so failures exit non-zero cleanly without
+/// ambient `eprintln!` or `process::exit`.
+pub struct RunError(pub blaze_own::String<blaze_own::Alloc<'static>>);
+
+impl RunError {
+    pub fn new(alloc: blaze_own::Alloc<'static>, args: core::fmt::Arguments<'_>) -> Self {
+        let mut out = blaze_own::String::new_in(alloc);
+        let _ = core::fmt::Write::write_fmt(&mut out, args);
+        Self(out)
+    }
+}
+
+impl core::fmt::Debug for RunError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
 /// The modules in the store, read through their identities: a key the crate computes
 /// differently from the builder's reads as missing.
-pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
+pub fn modules(
+    store: &Path,
+    checkout: &Path,
+    locked: &LockedPackages<'_>,
+    alloc: blaze_own::Alloc<'static>,
+) -> Result<Vec<ModuleRecord>, RunError> {
     let mut out = Vec::new();
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(store.join("proc-macro/modules")).expect("the module store").flatten().map(|it| it.path()).collect();
     dirs.sort();
-    let alloc = blaze_own::testing::heap().alloc();
-    let lock_text = std::fs::read(checkout.join("Cargo.lock")).expect("the checkout's lock");
-    let lock = blaze_manifest::lock::Lock::read(&lock_text, alloc).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));
-    let locked = LockedPackages::of(&lock);
     for dir in dirs {
         let identity = std::fs::read_to_string(dir.join("identity")).expect("a module's identity");
         let field = |name: &str| identity.lines().find_map(|line| line.strip_prefix(name).and_then(|it| it.strip_prefix(' '))).unwrap_or("").to_owned();
@@ -37,7 +56,8 @@ pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
             blaze_own::String::new_in(alloc)
         } else {
             let dir = package_dir(checkout, &name).expect("the path package in the checkout");
-            package_files_digest_in(&dir, alloc).expect("the path package's files")
+            package_files_digest_in(&dir, alloc)
+                .map_err(|e| RunError::new(alloc, format_args!("the path package's files: {e}")))?
         };
         let (commit, path) = git.split_once(' ').unwrap_or(("", ""));
         let source = if !files.is_empty() {
@@ -59,7 +79,7 @@ pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
             Err(error) => println!("module {}: {error}", dir.display()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// The folder of the package named `name` in the checkout: the one whose `Cargo.toml` says

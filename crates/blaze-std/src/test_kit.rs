@@ -305,16 +305,16 @@ impl<T> List<T> {
 
     /// `value` at `at`, the later ones moved up (linear).
     pub fn insert(&mut self, at: usize, value: T) {
-        self.0.insert(&arena(), at, value);
+        self.0.insert_shift(&arena(), at, value);
     }
 
     /// The value at `at`, the later ones moved down (linear).
     pub fn remove(&mut self, at: usize) -> T {
-        self.0.remove(at)
+        self.0.remove_shift(at)
     }
 
     pub fn swap_remove(&mut self, at: usize) -> T {
-        self.0.swap_remove(at)
+        self.0.remove_swap(at)
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -800,7 +800,7 @@ impl<K: Ord, V> Map<K, V> {
         match self.find(&key) {
             Ok(at) => Some(core::mem::replace(&mut self.0.as_mut_slice()[at].1, value)),
             Err(at) => {
-                self.0.insert(&arena(), at, (key, value));
+                self.0.insert_shift(&arena(), at, (key, value));
                 None
             }
         }
@@ -832,7 +832,7 @@ impl<K: Ord, V> Map<K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(self.0.remove(at).1)
+        Some(self.0.remove_shift(at).1)
     }
 
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
@@ -878,7 +878,7 @@ impl<'m, K: Ord, V> Entry<'m, K, V> {
         let at = match self.map.find(&self.key) {
             Ok(at) => at,
             Err(at) => {
-                self.map.0.insert(&arena(), at, (self.key, make()));
+                self.map.0.insert_shift(&arena(), at, (self.key, make()));
                 at
             }
         };
@@ -1002,7 +1002,7 @@ impl<T: Ord> Set<T> {
         match self.find(&value) {
             Ok(_) => false,
             Err(at) => {
-                self.0.insert(&arena(), at, value);
+                self.0.insert_shift(&arena(), at, value);
                 true
             }
         }
@@ -1022,7 +1022,7 @@ impl<T: Ord> Set<T> {
     {
         match self.find(value) {
             Ok(at) => {
-                drop(self.0.remove(at));
+                drop(self.0.remove_shift(at));
                 true
             }
             Err(_) => false,

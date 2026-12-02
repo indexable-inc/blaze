@@ -259,8 +259,8 @@ impl<'a> Times<'a> {
         // The slowest first, ties by name: the same rows on every run of the same times.
         self.rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut slowest = [None; SLOWEST];
-        for (at, row) in self.rows.iter().take(SLOWEST).enumerate() {
-            slowest[at] = Some(*row);
+        for (slot, row) in slowest.iter_mut().zip(self.rows.iter()) {
+            *slot = Some(*row);
         }
         self.rows.clear();
         PhaseTime { phase, bounds, wall: bounds.map_or(0, Interval::duration), cpu, merge, put, timed, slowest, beside_scripts: None, queued, queued_most, account: None }
@@ -273,17 +273,17 @@ impl<'a> Times<'a> {
         let scripts = self.account_stage(Stage::Scripts, &self.scripts, &self.names, phases);
         let path = self.names_path();
         let mut jobs = [None; Stage::ALL.len()];
-        for (index, stage) in Stage::ALL.into_iter().enumerate() {
-            jobs[index] = self.stage_jobs(stage, workers);
+        for (slot, stage) in jobs.iter_mut().zip(Stage::ALL) {
+            *slot = self.stage_jobs(stage, workers);
         }
         let mut most = [0u32; Stage::ALL.len()];
-        for (index, stage) in Stage::ALL.into_iter().enumerate() {
+        for (slot, stage) in most.iter_mut().zip(Stage::ALL) {
             let own = match stage {
                 Stage::Names => &self.names[..],
                 Stage::Scripts => &self.scripts[..],
                 _ => continue,
             };
-            most[index] = most_at_once(own.iter().map(|one| one.1), self.alloc);
+            *slot = most_at_once(own.iter().map(|one| one.1), self.alloc);
         }
         if let Some(row) = phases.iter_mut().find(|one| one.phase.stage == Stage::Names) {
             let mut names: SVec<'_, Interval> = SVec::with_capacity_in(self.names.len(), self.alloc);
@@ -312,11 +312,8 @@ impl<'a> Times<'a> {
         }
         mine.sort_unstable_by_key(|one| (one.0, one.1, one.2.start, one.2.end));
         let mut out = StageJobs { jobs: 0, steps: 0, work: 0, largest: 0, most: 0, floor: 0, floor_at_workers: 0, by_step: [(0, 0, 0); STEPS] };
-        let mut from = 0;
-        while from < mine.len() {
-            let (row, step) = (mine[from].0, mine[from].1);
-            let to = from + mine[from..].iter().take_while(|one| one.0 == row && one.1 == step).count();
-            let group = &mine[from..to];
+        for group in mine.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            let Some(&(_, step, _)) = group.first() else { continue };
             let work = group.iter().fold(0u64, |sum, one| sum.saturating_add(one.2.duration()));
             let largest = group.iter().map(|one| one.2.duration()).max().unwrap_or(0);
             let most = most_at_once(group.iter().map(|one| one.2), self.alloc).max(1);
@@ -331,9 +328,9 @@ impl<'a> Times<'a> {
             out.most = out.most.max(most);
             out.floor = out.floor.saturating_add(floor);
             out.floor_at_workers = out.floor_at_workers.saturating_add(largest.max(work / u64::from(workers.get())));
-            let slot = &mut out.by_step[step as usize];
-            *slot = (slot.0.saturating_add(floor), slot.1.max(most), slot.2.saturating_add(1));
-            from = to;
+            if let Some(slot) = out.by_step.get_mut(step as usize) {
+                *slot = (slot.0.saturating_add(floor), slot.1.max(most), slot.2.saturating_add(1));
+            }
         }
         Some(out)
     }
@@ -351,7 +348,7 @@ impl<'a> Times<'a> {
         // a chain that exists, so never longer than the longest).
         let mut nodes: SVec<'_, Node> = SVec::with_capacity_in(self.names.len() + self.scripts.len(), alloc);
         for &(name, run, _) in self.names.iter() {
-            let at = admitted.binary_search_by_key(&name, |one| one.0).map_or(run.start, |i| admitted[i].1.min(run.start));
+            let at = admitted.binary_search_by_key(&name, |one| one.0).ok().and_then(|i| admitted.get(i)).map_or(run.start, |one| one.1.min(run.start));
             nodes.push(Node { name, run, names: true, admitted: at });
         }
         for &(name, run, _) in self.scripts.iter() {
@@ -362,7 +359,7 @@ impl<'a> Times<'a> {
         let mut by_name: SVec<'_, (Name, u32)> = SVec::with_capacity_in(count, alloc);
         by_name.extend(nodes.iter().enumerate().map(|(at, one)| (one.name, u32::try_from(at).unwrap_or(u32::MAX))));
         by_name.sort_unstable();
-        let find = |name: Name| by_name.binary_search_by_key(&name, |one| one.0).ok().map(|i| by_name[i].1);
+        let find = |name: Name| by_name.binary_search_by_key(&name, |one| one.0).ok().and_then(|i| by_name.get(i)).map(|one| one.1);
         let mut edges: SVec<'_, (u32, u32)> = SVec::with_capacity_in(self.edges.len(), alloc);
         let mut unmatched = 0u32;
         for &(task, producer) in self.edges.iter() {
@@ -375,7 +372,7 @@ impl<'a> Times<'a> {
         edges.dedup();
         let mut order: SVec<'_, u32> = SVec::with_capacity_in(count, alloc);
         order.extend(0..u32::try_from(count).unwrap_or(u32::MAX));
-        order.sort_unstable_by_key(|at| (nodes[*at as usize].run.start, nodes[*at as usize].name));
+        order.sort_unstable_by_key(|at| usize::try_from(*at).ok().and_then(|i| nodes.get(i)).map(|n| (n.run.start, n.name)));
         // Per node: the longest chain of task time ending at it and the producer it came
         // through; its latest-ending producer and that producer's end (when it was ready).
         let mut cp: SVec<'_, u64> = SVec::with_capacity_in(count, alloc);
@@ -387,27 +384,42 @@ impl<'a> Times<'a> {
         last.resize(count, u32::MAX);
         ready.resize(count, 0);
         for &at in order.iter() {
-            let i = at as usize;
+            let Ok(i) = usize::try_from(at) else { continue };
+            let Some(node_i) = nodes.get(i) else { continue };
             let from = edges.partition_point(|one| one.0 < at);
             let to = edges.partition_point(|one| one.0 <= at);
             let (mut best, mut ends) = (0u64, None::<u64>);
-            for &(_, producer) in edges[from..to].iter() {
-                let p = producer as usize;
-                if cp[p] > best || (cp[p] == best && via[i] == u32::MAX) {
-                    best = cp[p];
-                    via[i] = producer;
+            let mut best_via = via.get(i).copied().unwrap_or(u32::MAX);
+            let mut best_last = last.get(i).copied().unwrap_or(u32::MAX);
+            for &(_, producer) in edges.get(from..to).unwrap_or(&[]) {
+                let Ok(p) = usize::try_from(producer) else { continue };
+                let cp_p = cp.get(p).copied().unwrap_or(0);
+                if cp_p > best || (cp_p == best && best_via == u32::MAX) {
+                    best = cp_p;
+                    best_via = producer;
                 }
-                if ends.is_none_or(|end| nodes[p].run.end > end) {
-                    ends = Some(nodes[p].run.end);
-                    last[i] = producer;
+                if let Some(node_p) = nodes.get(p)
+                    && ends.is_none_or(|end| node_p.run.end > end)
+                {
+                    ends = Some(node_p.run.end);
+                    best_last = producer;
                 }
             }
-            cp[i] = nodes[i].run.duration().saturating_add(best);
+            if let Some(slot) = via.get_mut(i) { *slot = best_via; }
+            if let Some(slot) = last.get_mut(i) { *slot = best_last; }
+            if let Some(slot) = cp.get_mut(i) { *slot = node_i.run.duration().saturating_add(best); }
             // No producer: ready when admitted. A producer that ended after the admission (none
             // should: a task is admitted once its producers are filed) is read as ready then.
-            ready[i] = ends.unwrap_or(nodes[i].admitted).clamp(window.start, nodes[i].admitted.max(window.start));
+            if let Some(slot) = ready.get_mut(i) {
+                *slot = ends.unwrap_or(node_i.admitted).clamp(window.start, node_i.admitted.max(window.start));
+            }
         }
-        let end_at = (0..count).filter(|i| nodes[*i].names).max_by_key(|i| (cp[*i], core::cmp::Reverse(nodes[*i].name)))?;
+        let end_at = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.names)
+            .max_by_key(|(i, n)| (cp.get(*i).copied().unwrap_or(0), core::cmp::Reverse(n.name)))
+            .map(|(i, _)| i)?;
         let mut path = NamesPath {
             wall: window.duration(),
             work: self.names.iter().fold(0u64, |sum, one| sum.saturating_add(one.1.duration())),
@@ -423,17 +435,22 @@ impl<'a> Times<'a> {
             bucket: window.duration().div_ceil(BUCKETS as u64).max(1),
         };
         path.critical = chain(&nodes, &via, &ready, end_at, window, alloc);
-        path.critical.length = cp[end_at];
-        let last_end = (0..count).filter(|i| nodes[*i].names).max_by_key(|i| (nodes[*i].run.end, core::cmp::Reverse(nodes[*i].name)))?;
+        path.critical.length = cp.get(end_at).copied().unwrap_or(0);
+        let last_end = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.names)
+            .max_by_key(|(_, n)| (n.run.end, core::cmp::Reverse(n.name)))
+            .map(|(i, _)| i)?;
         path.realized = chain(&nodes, &last, &ready, last_end, window, alloc);
         // The timeline: each Names task blocked (a producer not yet ended) from the window's
         // start to `ready`, ready and not admitted to its admission, queued for a slot to its
         // start, running to its end; each Scripts task running.
         let mut events: SVec<'_, (u64, u8)> = SVec::with_capacity_in(4 * count, alloc);
-        for (i, one) in nodes.iter().enumerate() {
+        for (one, &ready_at) in nodes.iter().zip(ready.iter()) {
             let clip = |at: u64| at.clamp(window.start, window.end);
             if one.names {
-                events.push((clip(ready[i]), EV_READY));
+                events.push((clip(ready_at), EV_READY));
                 events.push((clip(one.admitted), EV_ADMITTED));
                 events.push((clip(one.run.start), EV_STARTED));
                 events.push((clip(one.run.end), EV_ENDED));
@@ -444,7 +461,10 @@ impl<'a> Times<'a> {
         }
         events.sort_unstable();
         let mut on = [0i64; LANES];
-        on[LANE_BLOCKED] = i64::from(path.tasks);
+        let bump = |on: &mut [i64; LANES], lane: usize, delta: i64| {
+            if let Some(slot) = on.get_mut(lane) { *slot += delta; }
+        };
+        bump(&mut on, LANE_BLOCKED, i64::from(path.tasks));
         let mut prev = window.start;
         let width = i64::from(path.width.max(1));
         for &(time, event) in events.iter() {
@@ -453,12 +473,12 @@ impl<'a> Times<'a> {
                 prev = time;
             }
             match event {
-                EV_READY => { on[LANE_BLOCKED] -= 1; on[LANE_READY] += 1; }
-                EV_ADMITTED => { on[LANE_READY] -= 1; on[LANE_QUEUED] += 1; }
-                EV_STARTED => { on[LANE_QUEUED] -= 1; on[LANE_RUNNING] += 1; }
-                EV_ENDED => on[LANE_RUNNING] -= 1,
-                EV_SCRIPT_STARTED => on[LANE_SCRIPTS] += 1,
-                _ => on[LANE_SCRIPTS] -= 1,
+                EV_READY => { bump(&mut on, LANE_BLOCKED, -1); bump(&mut on, LANE_READY, 1); }
+                EV_ADMITTED => { bump(&mut on, LANE_READY, -1); bump(&mut on, LANE_QUEUED, 1); }
+                EV_STARTED => { bump(&mut on, LANE_QUEUED, -1); bump(&mut on, LANE_RUNNING, 1); }
+                EV_ENDED => bump(&mut on, LANE_RUNNING, -1),
+                EV_SCRIPT_STARTED => bump(&mut on, LANE_SCRIPTS, 1),
+                _ => bump(&mut on, LANE_SCRIPTS, -1),
             }
         }
         if window.end > prev {
@@ -490,13 +510,22 @@ impl<'a> Times<'a> {
 /// Replace the worker intervals with disjoint busy periods in time order.
 fn union(intervals: &mut SVec<'_, Interval>) {
     intervals.sort_unstable_by_key(|one| one.start);
-    let mut kept = 0;
+    let mut kept: usize = 0;
     for at in 0..intervals.len() {
-        let one = intervals[at];
-        if kept > 0 && one.start <= intervals[kept - 1].end {
-            intervals[kept - 1] = intervals[kept - 1].cover(one);
+        let Some(&one) = intervals.get(at) else { continue };
+        let merged = if let Some(prev) = kept.checked_sub(1)
+            && let Some(last) = intervals.get_mut(prev)
+            && one.start <= last.end
+        {
+            *last = last.cover(one);
+            true
         } else {
-            intervals[kept] = one;
+            false
+        };
+        if !merged {
+            if let Some(slot) = intervals.get_mut(kept) {
+                *slot = one;
+            }
             kept += 1;
         }
     }
@@ -769,7 +798,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
         if starts {
             on.push(at);
         } else if let Some(found) = on.iter().position(|one| *one == at) {
-            on.swap_remove(found);
+            on.remove_swap(found);
         }
     }
     if window.end > prev {

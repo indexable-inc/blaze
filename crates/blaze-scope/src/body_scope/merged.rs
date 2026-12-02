@@ -51,6 +51,24 @@ pub fn body_rows<'o>(c: &CrateNames<'_>, body: &BodyScope<'_>, alloc: Alloc<'o>)
     Ok(rows)
 }
 
+/// Record-backed analogue of [`body_rows`]: files each impl the body's blocks write through
+/// [`super::RecordBodyWorld`] backed by persisted records (D189 Step 2).
+pub fn body_rows_from_records<'a, 'o>(
+    host: &crate::resolve::RecordHost<'a>,
+    body: &BodyScope<'a>,
+    alloc: Alloc<'o>,
+) -> Result<AVec<'o, ImplRow>, ItemsRecordError> {
+    let world = super::RecordBodyWorld { host, body };
+    let krate = host.names.key();
+    let edition = host.items.edition();
+    let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(body.solved.tables.impls.len(), alloc);
+    for i in body.solved.tables.impls.iter() {
+        rows.push(ImplRow { key: i.key, module: i.module, filing: impl_filing(&world, krate, edition, i, alloc)? });
+    }
+    rows.sort_unstable_by_key(|r| r.key);
+    Ok(rows)
+}
+
 /// The digest of what a dependent can read of a body's impls: each impl's key, module, filing
 /// (its bucket key's bytes, or why it is not filed), header, whole text and each member's key and
 /// text (an expansion's members too), in key order; then each local type an impl may name ([`LocalHead`]: a superset, rule 3) with its

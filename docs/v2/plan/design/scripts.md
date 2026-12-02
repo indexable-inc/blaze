@@ -72,7 +72,8 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
   are the `[package.metadata.blaze]` keys a `Cargo.toml` already takes. What the tree has: the
   lexer and parser accept the shebang and the front matter (`crates/parser/src/frontmatter.rs`,
   cargo's parser copied; the `frontmatter` feature gate is diagnosed), and
-  `crates/blaze-manifest/src/manifest.rs` refuses an embedded manifest ("requires `-Zscript`"):
+  `crates/blaze-manifest/src/layout/raw.rs` reads TOML manifests while
+  `crates/blaze-cli/src/single_file.rs` handles single-file shebang/frontmatter scripts:
   there is no manifest synthesis and no `blaze run file.rs`. To build: the manifest from the
   front matter with cargo's defaults (name from the file, one `bin` at the file, no build
   script, no auto targets, a workspace of its own), on by default with no flag; the script's
@@ -170,11 +171,11 @@ meaning and every message its words, so a harness ports line by line.
 
 Nothing is ported one for one that can be deleted instead. Sizes are from 2026-11-11.
 
-1. **Checkers** (13 files, 4,841 lines): `tools/docs.py`, harness/v2's `ledger` (deleted since), `invariants`,
-   `guards`, `changed`, `diff_rules`, `lean_gate`, then `tools/v2/domains.py`,
+1. **Checkers** (13 files, 4,841 lines): tools/docs.py (ported to `scripts/src/bin/docs.rs`), harness/v2's `ledger` (deleted since), `invariants`,
+   `guards`, `changed`, `diff_rules`, `lean_gate`, then tools/v2/domains.py (ported to `scripts/src/bin/domains.rs`),
    `harness/rustcsites.py`, `harness/failures.py`, `harness/imports.py`,
    `.github/scripts/gate_changes.py`, with `typed_input` itself. Pure functions over files; they
-   need `blaze-script`'s input, JSON, TOML, regex and `git` runs. `tools/agents/rules.ts` goes
+   need `blaze-script`'s input, JSON, TOML, regex and `git` runs. tools/agents/rules.ts (ported to `scripts/src/bin/rules.rs`) goes
    with them.
 2. **harness/v2's harnesses** (26 files, 19,177 lines): they need the engine handle
    (`engine.py`), the report (`report.py`) and process running with deadlines.

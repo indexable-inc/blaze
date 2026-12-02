@@ -9,30 +9,33 @@ description: "How code inside blaze is written: no fallbacks, the one standard d
 
 ## no-fallback (rule 3)
 
-No fallback, ever. When blaze can't do something it stops with an error naming what and where, never
+No fallback, no legacy module, ever — across the entire codebase, libraries, tools, and scripts
+alike. Keep strictly one best path; breaking changes are explicitly welcome whenever they delete a
+worse path. When blaze can't do something it stops with an error naming what and where, never
 quietly takes another path (rustc, a full link or rebuild instead of a patch, a slower backend, an
-older cached result, a default guessed for a missing value). A fallback that only logs its reason is
-still a fallback. A change that touches an existing fallback turns it into an error, and a bench or
-test that hits one fails instead of timing the slow path. The same holds for the quieter forms, in
-blaze, its tools and its scripts alike: a setting that is accepted and then does nothing (a
-profile's `strip` the linker never honours) is refused or said, by name, every build; a command that
-cannot answer says why instead of printing an empty table (a view that defaults to a build with no
-rows, a failed build with no error row); a step that failed stops the script instead of letting the
-next step run on stale output; a check that could not run is reported as not run, never as passed; a
-retry or a default is written down where it happens with what it replaced. A loud error is the good
-outcome: it names the one broken step, costs minutes and gets fixed; the quiet path costs days and
-is found by accident. When you meet a quiet failure, make it loud in the same change
-(`guard-the-cause`). The same goes for trying again: a step that failed is not run a second time in
-the hope it passes, a missing cache entry that was promised a moment ago is an error naming the key
-rather than a silent recompute, a second slower route to the same result is not taken when the first
-cannot be (make the first work, or stop and name the case), and a check that disagreed is not rerun
-until it agrees. What is not a fallback or a retry: a choice made once, up front, from stated facts
-and reported (which way outputs are placed on this file system, decided when the store opens); a
-bounded protocol that is the design itself and says so (a fetch that asks another source for a range
-after one sent bytes that failed their hash, with the failure counted and shown); a deliberate
-second run that IS the check (running a macro again from a fresh state to learn whether it is
-deterministic), whose negative result is said to the user by name. When in doubt, fail: the person
-can act on an error; they cannot act on a build that was silently slow or silently different.
+older cached result, a legacy shim, a default guessed for a missing value). A fallback that only
+logs its reason is still a fallback. A change that touches an existing fallback or legacy module
+deletes it or turns it into an error, and a bench or test that hits one fails instead of timing the
+slow path. The same holds for the quieter forms, in blaze, its tools and its scripts alike: a
+setting that is accepted and then does nothing (a profile's `strip` the linker never honours) is
+refused or said, by name, every build; a command that cannot answer says why instead of printing an
+empty table (a view that defaults to a build with no rows, a failed build with no error row); a step
+that failed stops the script instead of letting the next step run on stale output; a check that
+could not run is reported as not run, never as passed; a retry or a default is written down where it
+happens with what it replaced. A loud error is the good outcome: it names the one broken step, costs
+minutes and gets fixed; the quiet path costs days and is found by accident. When you meet a quiet
+failure, make it loud in the same change (`guard-the-cause`). The same goes for trying again: a step
+that failed is not run a second time in the hope it passes, a missing cache entry that was promised
+a moment ago is an error naming the key rather than a silent recompute, a second slower route to the
+same result is not taken when the first cannot be (make the first work, or stop and name the case),
+and a check that disagreed is not rerun until it agrees. What is not a fallback or a retry: a choice
+made once, up front, from stated facts and reported (which way outputs are placed on this file
+system, decided when the store opens); a bounded protocol that is the design itself and says so (a
+fetch that asks another source for a range after one sent bytes that failed their hash, with the
+failure counted and shown); a deliberate second run that IS the check (running a macro again from a
+fresh state to learn whether it is deterministic), whose negative result is said to the user by
+name. When in doubt, fail: the person can act on an error; they cannot act on a build that was
+silently slow or silently different.
 
 ## standard-structures (rule 12)
 
@@ -311,5 +314,15 @@ unambiguous name that makes the real behavior obvious at the call site (e.g. `un
 `drain_by_variant`, `insert_shift`, `remove_swap`, `write_unsynced`) and port all callers in one
 batch (`whole-ports`). Never leave a misleading name behind with a doc comment hoping the next
 reader checks the body.
+
+## no-manual-enum-from (rule 93)
+
+Never hand-write repetitive `impl From<Inner> for Enum` boilerplate (or manual tag/variant dispatch
+tables) for enum variants. Use `bstd::define_union!` for concrete error/value union enums (which
+generates `From<Member>`, `Display`, `Error`, `narrow`, and `widen_into` in one declaration),
+`bstd::enum_from!` (`bstd::comptime`) for generic/lifetime/mixed enums, `bstd::enum_tags!` for dense
+variant tags/names, or Blaze's `#[comptime]` reflection (`inline for` over variants). For
+`#![no_std]` leaf crates below `bstd`, define a tiny local declarative `macro_rules!` helper rather
+than repeating `impl From<T> for E` blocks by hand.
 
 <!-- End of the generated rules. Hand-written notes follow. -->

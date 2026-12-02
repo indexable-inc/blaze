@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: blaze builds, checks and tests blaze (never cargo or rustc), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the coordinator builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree. How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -9,17 +9,20 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 
 ## blaze-builds-blaze (rule 2)
 
-Use `blaze` (`blaze check`, `blaze test crates/<crate>`, `blaze run`, `blaze build`) for blaze's own
-crates and for every Blaze app, demo, example, proof and Blaze-edition (`edition = "blaze-2026.11"`)
-program: never `cargo` or `rustc` to build, check or test any of them. Never write Rust-side bridge
-macros (e.g. `reflect_struct!`) or manual `#[derive]` workarounds just so code compiles under
-`rustc`: use Blaze's real language features (auto-`Copy` all-`pub` structs, `inline for` comptime
-reflection, structural records/unions), and when `blaze` hits a bug or missing piece on its own
-crates or on a demo, fix it in `blaze` immediately (`own-the-language`). Scope `blaze test` by crate
-directory (`blaze test crates/<crate> -- <filter>`), never `-p <pkg>`. Every claim about what blaze
-compiles or runs is measured with a release `blaze`. Where the tree's own tooling still runs cargo
-(the smoke and its release build, `just lint`'s build of `scripts`, the site's wasm renderer), that
-command is a gap to close, never a route to copy. Never sccache.
+**Two-layer bootstrap split:** (1) **Core compiler (`Stage 0`)**: our pinned nightly `rustc` (`cargo
++$(cat pins/toolchain)` using `pins/toolchain`, where small pinned-fork edits are permitted) ALWAYS
+compiles, checks, and unit/DST-tests the core compiler (`blaze-cli`, `blaze-launcher`, `scripts`,
+and core crates) in seconds. Keep the core compiler cleanly buildable on pinned nightly `rustc` at
+all times so compiler iteration obeys `ms > seconds > minutes` (`sharpen-your-tools`) and is never
+paralyzed by self-hosting rebuild loops. (2) **Everything else**: `blaze` (`blaze check`, `blaze
+test`, `blaze run`, `blaze build --jit` for fast iteration, `--aot` for standalone export) compiles,
+checks, and tests all user projects, demos, examples, Blaze-edition (`edition = "blaze-2026.11"`) /
+`bstd` extension crates, and Stage-1 self-host verification. Never shell out to `rustc` or `cargo`
+from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify core compiler fixes first
+with targeted `cargo +$(cat pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then
+verify end-to-end with a release `blaze` (`blaze-smoke 2`, `--jit`, and real-project suites).
+Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via `bin_shelf`). Never
+sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
@@ -66,43 +69,20 @@ See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wor
 
 ## fan-out-write-only (rule 35)
 
-A lane is a writer. It edits only the paths its brief gives it, in the one directory
-(`one-directory-for-lanes`), with the edit tools or `ast-grep` only (`edit-rust-by-syntax`), commits
-its own piece, and does nothing else: it runs no build, check or test, no cargo, rustc, miri, blaze
-or built binary, starts no helper process, and does not poll or wait on anything. It says plainly
-that its code has not been compiled, lists the tests it wrote and what each should show, and stops
-or goes on writing the next piece. A shared signature changes with all its callers in one pass
-(`whole-ports`), and a base crate is never left half-edited between commits. The coordinator owns
-the build: it builds, checks and tests once, with blaze, owns the green head and every measurement,
-and sends each error to the lane whose file it names; the lane fixes by writing. Bias: writing does
-not wait for compiling. When pieces are independent, start them all now; a lane writes its next
-piece without waiting for the last to compile. A tree that does not compile for a while is normal
-while lanes are mid-piece and stops no one. Do not ask whether to start work that follows from what
-was decided: start it and say so. The head is always green: one head has been built, checked and
-tested whole by blaze, and a lane's piece joins it alone. To admit a piece without stopping the
-other lanes, the coordinator reads the green head's tree into a scratch index, adds only the
-reporting lane's paths as they are on disk, and builds that one commit (`git read-tree <green>`,
-`git add -A -- <the lane's paths>`, `git write-tree`, `git commit-tree`); it becomes the head only
-if it passes, and otherwise its errors are that lane's and go back to it. A cut never takes several
-lanes' uncompiled files at once, and no lane is told to build on another lane's piece until that
-piece is in the green head. The day's measurement table (the test table against main and the
-edit-loop table) is taken on the green head on a quiet machine BEFORE the first piece of the day is
-admitted, so every later number has a baseline. Code a redesign supersedes is reverted from the
-head, not left for nobody to build on. An uncompiled tree stops new work: while the head does not
-compile, or a reported piece has neither joined it nor gone back to its lane, no new lane starts and
-no lane is told to write on top; the coordinator builds, sends the errors back or reverts, and only
-then starts the next wave. Waiting is the waste this rule removes: thirty-eight lanes each waiting
-on its own build is thirty-eight agents not writing, and their separate results had to be redone on
-the combined tree anyway. On the green head the coordinator runs rounds: it builds the whole tree
-once and runs everything at once (the edit-loop table beside the reference, the stale-answer run,
-new project, restart, memory, disk, the revision tests, the unit tests of the crates touched, each
-test a lane named), and every failure goes to the lane whose file it names, with the tree's commit,
-the command and the output. A lane writes so that its piece can join alone: new code beside the old
-until it is switched over, nothing half-applied across files it does not own, each piece with its
-test. What a lane needs to see at run time (a profile's rows, what a command prints, whether a guess
-is right) it asks for as a line in its report: the coordinator runs it in the next round and sends
-the answer. A green head is not yet main: main takes it, or a part of it, when a round is clean on
-that exact commit and the smoke run has passed on it (`proof-before-merge`).
+A lane is strictly write-only. It edits only the disjoint paths its brief gives it, in the one
+directory (`one-directory-for-lanes`), with the edit tools or `ast-grep` only
+(`edit-rust-by-syntax`), and does nothing else: it runs no build, check, test, or profile, no cargo,
+rustc, miri, blaze or built binary, starts no helper process, and does not poll or wait on anything.
+It says plainly that its code has not been compiled, lists the tests it wrote and any cross-lane
+touchpoints, and stops. A shared signature changes with all its callers in one pass (`whole-ports`).
+The coordinator owns verification: fan out all disjoint write-only lanes in parallel to write the
+full ideal end-state in one sweep (`sota-first`, `agents-are-a-cost`), wire any remaining cross-lane
+glue, and then build, check, test, and smoke the entire tree all at once at the end. Send any
+compile or test errors back to the owning lane by file name; never waste cycles building or
+profiling intermediate piecemeal waves while the end-state is still being written. Waiting on
+per-lane or per-wave builds is the waste this rule removes: every separate build has to be redone on
+the combined tree anyway. A clean combined tree joins main only after the full test suite, merge
+gate, and Rule-68 release smoke (`proof-before-merge`) pass on that exact commit.
 
 ## one-directory-for-lanes (rule 36)
 
@@ -149,22 +129,18 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 Spawn tasks as subagents by default so the coordinator stays free for incoming tasks. An agent costs
 its whole context, and its report loses detail both ways, so the coordinator does tiny
-reads/deletions itself and never starts a fleet just to summarise. But work that splits into
-independent, large pieces is done in parallel (`sota-first`): one lane per piece, with a brief that
-states its outcome, its check and its paths (`one-directory-for-lanes` says how lanes share one
-directory; `fan-out-write-only` how their pieces are built and admitted). There is no cap on the
-number of lanes: what limits them is disjoint files and a tree that compiles. A lane that finds
-itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
-list becomes one declaration. A rewrite of a part is not split across lanes editing the old code in
-place (`interfaces-first`). Do not give one lane a numbered list of pieces that do not depend on
-each other: it will do the first and the rest wait unstarted for hours. When you write such a list,
-ask of each item whether it needs another item's result; each one that does not is its own lane,
-started in the same message or in the next free slot, with its own files and its own check. The same
-holds for you: when you say a piece is "queued", "next" or "when a lane frees up", and nothing it
-needs is missing and a slot is free, start it instead; when you hold something back, say which limit
-holds it (a file that would collide, a tree that does not compile). Review the lanes' lists when
-they report: a "not started" item that could have run beside the others is moved to a lane of its
-own.
+reads/deletions itself and never starts a fleet just to summarise. Sketch the blueprint, then
+immediately fan out independent large pieces in parallel as write-only subagents (`sota-first`,
+`fan-out-write-only`): one lane per piece on strictly disjoint files in one directory
+(`one-directory-for-lanes`, no worktrees, no stopping between plan and code), writing the entire
+ideal end-state in one sweep with zero intermediate per-lane builds, checks, tests, or profiles —
+then the coordinator builds and tests everything all at once at the end and cleans up. There is no
+cap on the number of lanes: what limits them is disjoint files. A lane that finds itself appending
+to a list every other lane appends to has found a duplicated fact: say so, and the list becomes one
+declaration. Do not give one lane a numbered list of pieces that do not depend on each other, and do
+not stage intermediate piecemeal waves when the full ideal end-state can be written in one parallel
+sweep. When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is
+missing, start it instead.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -218,13 +194,19 @@ every crate of std, check every item), then fix what it lists.
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target:
+**ms > seconds > minutes**. If verifying a single change takes minutes (e.g. a full AOT
+self-rebuild, cache-busting recompiles, or an end-to-end suite that fails only at the very end),
+STOP immediately and build a faster loop first — an isolated unit/DST repro (ms), targeted crate
+test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
+cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
+up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
+verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
 
 ## alarm-on-any-compile-failure (rule 90)
 
@@ -251,12 +233,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
   in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
   (`sample <pid>`) before the kill and quote it.
-- The main agent checks each piece as it is reported, with blaze (rule 2): `blaze check` in the
-  checkout's root, then `blaze test crates/<crate>`, with the piece applied alone onto the last
-  green head; the head moves only if that passes. Errors go back to the lane at once.
-- Rounds on the green head: the Mac checks the whole tree once and runs everything
-  (`blaze test`), keep-going, every failure handed back with the tree, command and
-  error.
+- The main agent checks each core compiler piece in seconds with our pinned nightly `rustc`
+  (`cargo +$(cat pins/toolchain) check --offline` and targeted `cargo +$(cat pins/toolchain) test --offline -p <crate>`)
+  and checks/tests user projects, demos, Blaze-edition crates, and end-to-end smokes with the
+  release `blaze` binary (rule 2). Errors go back to the lane at once.
+- Rounds on the green head: verify core unit tests & DSTs in seconds via pinned nightly `rustc`,
+  then verify `blaze check` / `blaze test` on real projects and extension crates with the built
+  release `blaze`.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
 - Checking a change fast, per commit

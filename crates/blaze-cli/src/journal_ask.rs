@@ -683,7 +683,7 @@ pub(crate) struct Differ<'a, 'f> {
 /// (blaze-core fsevents.rs `COOKIE_AREA`). The helper's socket is under the home since
 /// 2026-11-21 (blaze-watch helper.rs `SOCKET_FOLDER`), no name of the checkout's.
 #[cfg_attr(not(test), allow(dead_code))]
-const OWN_TRAFFIC: [&str; 1] = [".blaze/v2/fsevents"];
+const OWN_TRAFFIC: [&str; 1] = [blaze_paths::checkout::FSEVENTS];
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn compared(name: &str) -> bool {

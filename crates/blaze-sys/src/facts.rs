@@ -313,14 +313,21 @@ impl Aux {
         if *version != VERSION {
             return Err(AuxError::Version { found: *version });
         }
-        let (words, _) = words.as_chunks::<8>();
-        let [page_size, clock_ticks, hwcap, hwcap2] = words else { return Err(AuxError::Length { found: bytes.len() }) };
-        let (page_size, clock_ticks) = checked(u64::from_le_bytes(*page_size), u64::from_le_bytes(*clock_ticks))?;
+        let [
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+            d0, d1, d2, d3, d4, d5, d6, d7,
+        ] = *words;
+        let (page_size, clock_ticks) = checked(
+            u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+            u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        )?;
         Ok(Aux {
             page_size,
             clock_ticks,
-            hwcap: u64::from_le_bytes(*hwcap),
-            hwcap2: u64::from_le_bytes(*hwcap2),
+            hwcap: u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+            hwcap2: u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]),
             vdso: None,
             phdr: None,
             random: None,
@@ -333,13 +340,17 @@ impl Aux {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn to_bytes(&self, out: &mut [u8; ENCODED]) {
-        let words = [self.page_size as u64, self.clock_ticks, self.hwcap, self.hwcap2];
-        let [version, rest @ ..] = out;
-        *version = VERSION;
-        let (slots, _) = rest.as_chunks_mut::<8>();
-        for (slot, word) in slots.iter_mut().zip(words) {
-            *slot = word.to_le_bytes();
-        }
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = (self.page_size as u64).to_le_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = self.clock_ticks.to_le_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.hwcap.to_le_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = self.hwcap2.to_le_bytes();
+        *out = [
+            VERSION,
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+            d0, d1, d2, d3, d4, d5, d6, d7,
+        ];
     }
 
     /// The size of a page in bytes, a power of two.

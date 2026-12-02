@@ -24,7 +24,7 @@
 //! `CHECKED <n> bodies (<c> clean) in <t> ms; <q> questions asked`
 //! `PROBES tables: <total> bucket reads, <max> at most for one question, <mean> per question; index: ..`
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_start_rule.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 #![feature(allocator_api)]
 
@@ -212,7 +212,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         }};
     }
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/tables/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

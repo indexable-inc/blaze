@@ -35,6 +35,7 @@ use super::{
 use crate::{
     Block, BlockKind, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     func::{ParamKind, SigId},
     op::{Field, Layout},
     verify,
@@ -125,11 +126,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn block_kind_byte(kind: BlockKind) -> u8 {
     BlockKind::ALL.iter().position(|&k| k == kind).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
@@ -203,148 +199,6 @@ fn eval_semantic_icmp(
         }
     }
     None
-}
-
-/// Immediate dominators and CFG adjacency for deterministic dominance & loop queries.
-struct DomTree<A: Allocator> {
-    preds: Vec<Vec<u32, A>, A>,
-    succs: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
-}
-
-impl<A: Allocator + Copy> DomTree<A> {
-    fn build(view: &View<'_>, alloc: &A) -> Self {
-        let blocks = view.blocks();
-        let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        for _ in 0..blocks {
-            preds.push(Vec::new_in(*alloc));
-            succs.push(Vec::new_in(*alloc));
-        }
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            let term = view.terminator(Block(b32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if let Some(sb) = succs.get_mut(b) {
-                        if !sb.iter().any(|&s| s == edge.block) {
-                            sb.push(edge.block);
-                        }
-                    }
-                    if let Some(pt) = preds.get_mut(tb) {
-                        if !pt.iter().any(|&p| p == b32) {
-                            pt.push(b32);
-                        }
-                    }
-                }
-            });
-        }
-
-        // Iterative DFS postorder from entry block 0.
-        let mut seen = filled(blocks, false, alloc);
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, 0));
-        }
-        while let Some(top) = stack.last_mut() {
-            let b_u32 = top.0;
-            let b = to_idx(b_u32);
-            let idx = top.1;
-            if let Some(&s) = succs.get(b).and_then(|v| v.get(idx)) {
-                top.1 += 1;
-                let si = to_idx(s);
-                if !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b_u32);
-                stack.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), *alloc);
-        for &b in post.iter().rev() {
-            rpo.push(b);
-        }
-        let mut order = filled(blocks, NONE, alloc);
-        for (i, &b) in rpo.iter().enumerate() {
-            set_at(&mut order, to_idx(b), to_u32(i));
-        }
-
-        let mut idom = filled(blocks, NONE, alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        for _ in 0..2 * blocks + 2 {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let bi = to_idx(b);
-                let mut new_idom = NONE;
-                if let Some(bp) = preds.get(bi) {
-                    for &p in bp {
-                        if at_u32(&idom, to_idx(p)) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &order, p, cur),
-                        };
-                    }
-                }
-                if new_idom != at_u32(&idom, bi) {
-                    set_at(&mut idom, bi, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        Self { preds, succs, idom }
-    }
-
-    #[inline]
-    fn reachable(&self, b: u32) -> bool {
-        at_u32(&self.idom, to_idx(b)) != NONE
-    }
-
-    #[inline]
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if !self.reachable(a) || !self.reachable(b) {
-            return false;
-        }
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = at_u32(&self.idom, to_idx(b));
-        }
-        false
-    }
-}
-
-#[inline]
-fn intersect_dom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    for _ in 0..2 * idom.len() + 2 {
-        if a == b {
-            return a;
-        }
-        while at_u32(order, to_idx(a)) > at_u32(order, to_idx(b)) {
-            a = at_u32(idom, to_idx(a));
-        }
-        while at_u32(order, to_idx(b)) > at_u32(order, to_idx(a)) {
-            b = at_u32(idom, to_idx(b));
-        }
-    }
-    a
 }
 
 /// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call`.
@@ -502,7 +356,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Build exact dominator tree + predecessor/successor lists.
-    let dom = DomTree::build(&view, &alloc);
+    let dom = CfgAnalysis::build(&view, alloc);
 
     // -------------------------------------------------------------------------
     // Phase 1: Seed entry parameter proofs & propagate through `Zext`/`Freeze`.
@@ -574,7 +428,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
     for b in 0..blocks {
         let b32 = to_u32(b);
-        if !dom.reachable(b32) {
+        if !dom.is_reachable(b32) {
             continue;
         }
         for inst in view.block(Block(b32)) {
@@ -645,27 +499,13 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Build dominator-tree preorder so every dominator is processed before its dominated blocks.
-    let mut dom_children: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        dom_children.push(Vec::new_in(alloc));
-    }
-    for b in 1..blocks {
-        let p = at_u32(&dom.idom, b);
-        if p != NONE {
-            if let Some(dc) = dom_children.get_mut(to_idx(p)) {
-                dc.push(to_u32(b));
-            }
-        }
-    }
     let mut dom_order: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
     let mut dstack: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
     dstack.push(0);
     while let Some(b) = dstack.pop() {
         dom_order.push(b);
-        if let Some(dc) = dom_children.get(to_idx(b)) {
-            for &child in dc.iter().rev() {
-                dstack.push(child);
-            }
+        for &child in dom.dom_children(b).iter().rev() {
+            dstack.push(child);
         }
     }
 
@@ -719,26 +559,24 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
     for h in 1..blocks {
         let h_u32 = to_u32(h);
-        if !dom.reachable(h_u32) {
+        if !dom.is_reachable(h_u32) {
             continue;
         }
         // Identify back-edges (preds dominated by `h`) and outside entry edges.
         let mut back_preds: Vec<u32, A> = Vec::new_in(alloc);
         let mut outside_pre = NONE;
         let mut multiple_outside = false;
-        if let Some(hp) = dom.preds.get(h) {
-            for &p in hp {
-                if !dom.reachable(p) {
-                    continue;
-                }
-                if dom.dominates(h_u32, p) {
-                    back_preds.push(p);
-                } else if outside_pre == NONE {
-                    outside_pre = p;
-                } else {
-                    multiple_outside = true;
-                    break;
-                }
+        for &p in dom.preds(h_u32) {
+            if !dom.is_reachable(p) {
+                continue;
+            }
+            if dom.dominates(h_u32, p) {
+                back_preds.push(p);
+            } else if outside_pre == NONE {
+                outside_pre = p;
+            } else {
+                multiple_outside = true;
+                break;
             }
         }
         if back_preds.is_empty() || outside_pre == NONE || multiple_outside {
@@ -767,16 +605,14 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 reducible = false;
                 break;
             }
-            if let Some(cp) = dom.preds.get(to_idx(cur)) {
-                for &p in cp {
-                    if !dom.reachable(p) {
-                        continue;
-                    }
-                    let pi = to_idx(p);
-                    if !at_bool(&in_loop, pi) {
-                        set_at(&mut in_loop, pi, true);
-                        lwork.push(p);
-                    }
+            for &p in dom.preds(cur) {
+                if !dom.is_reachable(p) {
+                    continue;
+                }
+                let pi = to_idx(p);
+                if !at_bool(&in_loop, pi) {
+                    set_at(&mut in_loop, pi, true);
+                    lwork.push(p);
                 }
             }
         }
@@ -790,12 +626,10 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         hoist_blocks.push(h_u32);
         let mut unique_body = NONE;
         let mut body_count = 0u32;
-        if let Some(hs) = dom.succs.get(h) {
-            for &s in hs {
-                if at_bool(&in_loop, to_idx(s)) && s != h_u32 {
-                    unique_body = s;
-                    body_count += 1;
-                }
+        for &s in dom.succs(h_u32) {
+            if at_bool(&in_loop, to_idx(s)) && s != h_u32 {
+                unique_body = s;
+                body_count += 1;
             }
         }
         if body_count == 1 && dom.dominates(h_u32, unique_body) {
@@ -934,7 +768,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
             if let Some(res) = folded_icmp.get(inst).copied().flatten() {
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(Op::Iconst));
+                func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(0);
                 func.tys.push(Ty::I1.0);
                 func.data.push(u32::from(res));
@@ -966,7 +800,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     if need_cold_unreach {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(block_kind_byte(BlockKind::Cold));
-        func.ops.push(op_byte(Op::Unreachable));
+        func.ops.push(Op::Unreachable.to_byte());
         func.flags.push(0);
         func.tys.push(Ty::NONE.0);
         func.data.push(0);
@@ -1218,7 +1052,7 @@ fn emit_switch_with_unreachable_default<A: Allocator>(
     }
 
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(Op::Switch));
+    func.ops.push(Op::Switch.to_byte());
     func.flags.push(at_u8(view.flags, inst));
     func.tys.push(at_u16(view.tys, inst));
     func.data.push(dst);

@@ -33,10 +33,10 @@ fn a_native_home_outside_the_start_folder_is_written() {
     let cx = root(&io);
     let fs = io.need_fs().expect("fs");
     let home_text = home.to_str().expect("a UTF-8 temporary path");
-    let dir = fs.home(&cx, home_text, &path(".blaze")).expect("the home's folder");
-    write_synced(&cx, &dir, &path("v2/shared/x"), b"made").expect("a file in the home's folder");
-    assert_eq!(std::fs::read(home.join(".blaze/v2/shared/x")).expect("the file is on the disk"), b"made");
-    assert!(!start.join(".blaze").exists(), "nothing was written under the start folder");
+    let dir = fs.home(&cx, home_text, &path(blaze_paths::ROOT)).expect("the home's folder");
+    write_synced(&cx, &dir, &path("shared/x"), b"made").expect("a file in the home's folder");
+    assert_eq!(std::fs::read(home.join(blaze_paths::ROOT).join("shared/x")).expect("the file is on the disk"), b"made");
+    assert!(!start.join(blaze_paths::ROOT).exists(), "nothing was written under the start folder");
 
     // A file where the folder should be: refused, naming the home.
     std::fs::write(home.join("plain"), b"").expect("a plain file");
@@ -60,11 +60,13 @@ fn a_simulated_home_is_a_folder_beneath_the_root() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     let cx = root(&io);
     let fs = io.need_fs().expect("fs");
-    let dir = fs.home(&cx, "/home/sim", &path(".blaze")).expect("the home's folder");
-    write_synced(&cx, &dir, &path("v2/x"), b"made").expect("a file in the home's folder");
-    let seen = fs.root().stat(&cx, &path("home/sim/.blaze/v2/x")).expect("a stat");
-    assert!(seen.is_some_and(|meta| meta.len == 4), "the file is at home/sim/.blaze/v2/x: {seen:?}");
-    write_synced(&cx, &fs.root(), &path("home/other/.blaze"), b"in the way").expect("a file in the way");
-    let refused = fs.home(&cx, "/home/other", &path(".blaze")).expect_err("a file is not a folder");
+    let dir = fs.home(&cx, "/home/sim", &path(blaze_paths::ROOT)).expect("the home's folder");
+    write_synced(&cx, &dir, &path("x"), b"made").expect("a file in the home's folder");
+    let sim_x = std::format!("home/sim/{}/x", blaze_paths::ROOT);
+    let seen = fs.root().stat(&cx, &path(&sim_x)).expect("a stat");
+    assert!(seen.is_some_and(|meta| meta.len == 4), "the file is at {sim_x}: {seen:?}");
+    let other_root = std::format!("home/other/{}", blaze_paths::ROOT);
+    write_synced(&cx, &fs.root(), &path(&other_root), b"in the way").expect("a file in the way");
+    let refused = fs.home(&cx, "/home/other", &path(blaze_paths::ROOT)).expect_err("a file is not a folder");
     assert!(matches!(refused.why, HomeWhy::Fs(ref error) if error.kind == FsKind::NotADirectory), "{refused}");
 }

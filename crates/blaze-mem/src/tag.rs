@@ -232,6 +232,16 @@ static RESERVED: Committed = Committed { now: AtomicU64::new(0), high_water: Ato
 /// `MADV_NOHUGEPAGE`, opted out of transparent huge pages whatever the host setting.
 static BASE_PAGES: Committed = Committed { now: AtomicU64::new(0), high_water: AtomicU64::new(0) };
 
+/// Committed bytes purged outside [`crate::chunks`] and [`crate::blocks`] (for example,
+/// [`crate::Root`]'s purged large extents), tracked via [`purged_add`] and [`purged_sub`].
+/// Signed so cross-thread reuse/purge ordering never wraps below zero; [`snapshot`] clamps at 0.
+#[repr(align(128))]
+struct Purged {
+    now: AtomicI64,
+}
+
+static PURGED: Purged = Purged { now: AtomicI64::new(0) };
+
 /// What the global heap holds of blocks allocated outside any task, now and at most: a [`Line`]'s
 /// `heap` and `heap_high_water` for the one holder that is no tag.
 #[repr(align(128))]
@@ -584,6 +594,22 @@ pub(crate) fn decommitted(bytes: usize) {
     COMMITTED.now.fetch_sub(as_u64(bytes), Ordering::Relaxed);
 }
 
+/// Records `bytes` of committed memory whose pages were given back to the kernel outside
+/// [`crate::chunks`] and [`crate::blocks`] (such as [`crate::Root`]'s purged large extents),
+/// so [`Snapshot::purged`] excludes them from the resident footprint.
+pub(crate) fn purged_add(bytes: usize) {
+    if bytes != 0 {
+        PURGED.now.fetch_add(bytes as i64, Ordering::Relaxed);
+    }
+}
+
+/// Reverses [`purged_add`] when `bytes` of purged memory are reused, decommitted, or released.
+pub(crate) fn purged_sub(bytes: usize) {
+    if bytes != 0 {
+        PURGED.now.fetch_sub(bytes as i64, Ordering::Relaxed);
+    }
+}
+
 /// A region of `tag` reserved `bytes` of address space.
 pub(crate) fn reserved(tag: Tag, bytes: usize) {
     let line = line(tag);
@@ -695,9 +721,11 @@ pub struct Snapshot {
     /// what it holds ([`heap_by_tag`]).
     pub heap_by_tag: bool,
     /// Of `committed`, what is purged: free chunks whose pages were given to the kernel
-    /// (`chunks::Cached::cold`). Committed and counted to [`Tag::Chunks`], but not resident, so
-    /// not in the process's footprint; taken again, a chunk is the process's at once. coord-108
-    /// (B5): 10 GiB of a 12.47 GiB burst of frames sat here, and a release counted it as held.
+    /// (`chunks::Cached::cold`), cold free blocks (`blocks::cold_bytes`), and explicitly purged
+    /// extents (`purged_add` / `purged_sub`, e.g. `Root`'s purged large extents). Committed and
+    /// counted to [`Tag::Chunks`] or their owner's region, but not resident, so not in the
+    /// process's footprint; taken again, their pages are the process's at once. coord-108 (B5):
+    /// 10 GiB of a 12.47 GiB burst of frames sat here, and a release counted it as held.
     pub purged: u64,
     /// What the global allocator has committed, its live blocks and the free pages it keeps, where
     /// it says ([`heap_committed_by`]); `None` for an allocator that does not (std's). An upper
@@ -753,10 +781,19 @@ impl Snapshot {
     }
 }
 
+/// Sums every source of purged committed bytes: cached cold chunks, cold free blocks, and
+/// explicitly tracked purged extents (clamped at 0).
+fn total_purged(chunks_cold: u64, blocks_cold: usize, explicit_purged: i64) -> u64 {
+    chunks_cold
+        .saturating_add(blocks_cold as u64)
+        .saturating_add(u64::try_from(explicit_purged).unwrap_or(0))
+}
+
 /// The counters now. Another thread's tasks' bytes reach `allocated` up to [`FOLD_AT`] per tag
 /// late; the calling thread's are folded in first.
 pub fn snapshot() -> Snapshot {
     let _ = gathered(Gathered::fold_tags);
+    let blocks_cold = crate::blocks::cold_bytes();
     let mut tags = [Counters::default(); Tag::COUNT];
     for (counters, line) in tags.iter_mut().zip(&LINES) {
         *counters = Counters {
@@ -789,7 +826,11 @@ pub fn snapshot() -> Snapshot {
         heap_outside_allocated: HEAP_OUTSIDE.allocated.load(Ordering::Relaxed),
         heap_outside_freed: HEAP_OUTSIDE.freed.load(Ordering::Relaxed),
         heap_by_tag: HEAP_BY_TAG.load(Ordering::Relaxed),
-        purged: crate::chunks::cached().cold,
+        purged: total_purged(
+            crate::chunks::cached().cold,
+            blocks_cold,
+            PURGED.now.load(Ordering::Relaxed),
+        ),
         heap_committed: HEAP_COMMITTED.get().map(|committed| committed()),
     }
 }
@@ -842,9 +883,10 @@ impl Rate {
 
 #[cfg(test)]
 mod footprint_tests {
-    use super::{Counters, Snapshot, Tag};
+    use super::{Counters, Snapshot, Tag, total_purged};
 
     const GIB: u64 = 1 << 30;
+    const MIB: usize = 1 << 20;
 
     fn snapshot(committed: u64, purged: u64, heap_committed: Option<u64>) -> Snapshot {
         Snapshot {
@@ -879,5 +921,55 @@ mod footprint_tests {
         assert_eq!(snapshot(33 * GIB, 10 * GIB, None).footprint(21 * GIB), 44 * GIB);
         // What it says is never below what is live (its stats lag a thread's last frees).
         assert_eq!(snapshot(0, 0, Some(GIB)).footprint(2 * GIB), 2 * GIB);
+    }
+
+    /// `total_purged` sums chunks cold bytes, blocks cold bytes, and explicit purged bytes
+    /// (clamping negative cross-thread skew to 0 and saturating without overflow).
+    #[test]
+    fn total_purged_sums_chunks_blocks_and_explicit_extents_and_clamps_negative() {
+        assert_eq!(total_purged(0, 0, 0), 0);
+        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, (8 * MIB) as i64), 22 * MIB as u64);
+        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, -4096), 14 * MIB as u64);
+        assert_eq!(total_purged(u64::MAX, 4 * MIB, (8 * MIB) as i64), u64::MAX);
+    }
+
+    /// `purged_add` / `purged_sub` and `blocks::cold_bytes` flow into live `Snapshot::purged` and
+    /// reduce `Snapshot::resident_committed` accurately.
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn snapshot_purged_includes_explicit_extents_and_blocks_cold_bytes() {
+        use super::{PURGED, held, purged_add, purged_sub, snapshot as live_snapshot};
+        const DELTA: usize = 64 * MIB;
+        // Zero-byte updates are no-ops.
+        purged_add(0);
+        purged_sub(0);
+
+        purged_add(DELTA);
+        assert!(held(&PURGED.now) >= DELTA as u64);
+
+        let block = crate::blocks::take(
+            crate::blocks::AT_ONCE,
+            crate::blocks::MAX_ALIGN,
+            crate::blocks::Fill::Any,
+            Tag::Other,
+        )
+        .expect("4 MiB block");
+        let block_len = block.len();
+        drop(block);
+
+        assert!(
+            crate::blocks::cold_bytes() >= block_len,
+            "blocks::cold_bytes {} should include dropped {block_len}-byte AT_ONCE block",
+            crate::blocks::cold_bytes()
+        );
+        let snap = live_snapshot();
+        assert!(
+            snap.purged >= (DELTA + block_len) as u64,
+            "Snapshot::purged {} should include explicit {DELTA} + blocks {block_len}",
+            snap.purged
+        );
+        assert_eq!(snap.resident_committed(), snap.committed.saturating_sub(snap.purged));
+
+        purged_sub(DELTA);
     }
 }

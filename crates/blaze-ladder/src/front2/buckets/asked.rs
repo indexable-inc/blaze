@@ -60,14 +60,53 @@ pub struct BucketRead {
     pub answer: u64,
 }
 
+/// Exact per-question side-effect replay log for stretch-reused [`BucketIndex`]
+/// (`admit_tables` cache hit): replays every `NamesSource` / `Recorder` read that a fresh
+/// `Buckets` would emit for this question in O(K) without touching `TableSet`, decoding views,
+/// or re-filing impls (rule 21).
+pub(super) struct ImplsCellReplay {
+    /// `(crate_index, krate_bytes, cell_bytes)` emitted via `names.impls_read(TableRead::Impls { .. })`
+    /// during `candidates_in` / `inherent_candidates_in`, sorted and deduplicated.
+    pub(super) cells: blaze_own::AVec<'static, (usize, [u8; 16], [u8; 16])>,
+    /// Crate indices whose `names.proc_macro(k)` (`NameCell::Root`) was checked on non-`uses_any_filter`
+    /// paths, sorted and deduplicated.
+    pub(super) root_crates: blaze_own::AVec<'static, usize>,
+    /// Crate indices whose `names.may_write_incoherent(k)` was checked when filing an inherent
+    /// `SELF_NO_TYPE` impl row, sorted and deduplicated.
+    pub(super) incoherent_checked_crates: blaze_own::AVec<'static, usize>,
+    /// Whether `Home::Incoherent` was among `[all, bare, blanket]`, requiring a per-body
+    /// `names.incoherent_crates()` replay.
+    pub(super) used_incoherent: bool,
+}
+
+impl ImplsCellReplay {
+    pub(super) fn empty_in(alloc: blaze_own::Alloc<'static>) -> Self {
+        Self {
+            cells: blaze_own::AVec::new_in(alloc),
+            root_crates: blaze_own::AVec::new_in(alloc),
+            incoherent_checked_crates: blaze_own::AVec::new_in(alloc),
+            used_incoherent: false,
+        }
+    }
+}
+
 /// What one answered trait question read over buckets or impl tables.
 pub(super) struct TraitReads {
     /// Question-specific reads (all reads for `admit_asked` and non-`Home::Any` `admit_tables`;
     /// shape-specific reads only when `uses_any_filter` is true).
     pub(super) own: blaze_own::AVec<'static, BucketRead>,
-    /// When true, this question also read the per-body `TablesCache` (`all_unread_reads` and
+    /// When true, this question also read the stretch `TablesCache` (`all_unread_reads` and
     /// `trait_any_filter[&trait_]`).
     pub(super) uses_any_filter: bool,
+    /// Exact `NamesSource` / `Recorder` reads to replay on a stretch-reused `admit_tables` hit.
+    pub(super) replay: ImplsCellReplay,
+}
+
+/// What one answered inherent question read over buckets or impl tables.
+pub(super) struct InherentReads {
+    pub(super) own: blaze_own::AVec<'static, BucketRead>,
+    /// Exact `NamesSource` / `Recorder` reads to replay on a stretch-reused `admit_tables` hit.
+    pub(super) replay: ImplsCellReplay,
 }
 
 /// What [`Buckets::admit_asked`] keeps: which buckets are filed, and what each question read.
@@ -80,7 +119,7 @@ pub(super) struct Indexed {
     /// The incoherent fact's digest, once `BucketIndex::crate_state` holds it.
     pub(super) incoherent: Option<u64>,
     pub(super) trait_reads: HashMap<(ItemKey, Shape), TraitReads, blaze_own::Alloc<'static>>,
-    pub(super) inherent_reads: HashMap<Shape, blaze_own::AVec<'static, BucketRead>, blaze_own::Alloc<'static>>,
+    pub(super) inherent_reads: HashMap<Shape, InherentReads, blaze_own::Alloc<'static>>,
     /// How many impls were filed from a bucket: no impl row decoded, no text opened.
     pub(super) from_index: u32,
     /// How many (crate, bucket) were looked up in a crate's record ([`Buckets::bucket_lookups`]).
@@ -294,10 +333,16 @@ impl BucketIndex {
         reads.dedup();
         match ask {
             Ask::Trait(t, shape) => {
-                self.indexed.trait_reads.insert((t, shape), TraitReads { own: reads, uses_any_filter: false });
+                self.indexed.trait_reads.insert(
+                    (t, shape),
+                    TraitReads { own: reads, uses_any_filter: false, replay: ImplsCellReplay::empty_in(alloc) },
+                );
             }
             Ask::Inherent(shape) => {
-                self.indexed.inherent_reads.insert(shape, reads);
+                self.indexed.inherent_reads.insert(
+                    shape,
+                    InherentReads { own: reads, replay: ImplsCellReplay::empty_in(alloc) },
+                );
             }
         }
         Ok(filed)
@@ -353,7 +398,7 @@ impl BucketIndex {
 
     /// What the answered inherent question at `shape` read, sorted.
     pub fn inherent_reads(&self, shape: Shape) -> &[BucketRead] {
-        self.indexed.inherent_reads.get(&shape).map_or(&[], |v| v.as_slice())
+        self.indexed.inherent_reads.get(&shape).map_or(&[], |entry| entry.own.as_slice())
     }
 
     /// Every question answered by bucket, sorted: what a real check asked, to be asked again

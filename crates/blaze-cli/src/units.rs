@@ -220,7 +220,7 @@ pub fn lay<'f, 'l>(
                     // other file is the walk's.
                     StdLook::Root { root: lib_root, below } => {
                         let mut text = Bytes::new_in(frame, "the library root of a crate that meets the std gate by its root marks");
-                        match sweep::read_manifest(&cx, root, stamps, lib_root, rows, &mut text)? {
+                        match sweep::read_root_marks(&cx, root, stamps, lib_root, rows, &mut text)? {
                             false => StdGate::RootUnread(RootUnread::Absent),
                             true => match core::str::from_utf8(text.as_slice()) {
                                 Ok(text) => root_marks_gate(text, below),
@@ -977,6 +977,25 @@ fn root_marks_gate(root: &str, below: bool) -> StdGate {
     }
 }
 
+const ROOT_MARKS_GATE_DOMAIN: &str = "blaze-cli root marks gate 1";
+
+/// Content digest of the sole fact [`lay`] reads from a Rust-edition library root (`src/lib.rs`):
+/// whether the file is UTF-8 and meets [`root_marks_gate`] (independent of `below`, which is a
+/// manifest-graph fact). Used by `sweep.rs` so normal function-body edits inside `src/lib.rs`
+/// leave this digest unchanged (preserving `Stood` / `Ready`), while any change that flips
+/// `#![no_std]`, `#![deny(blaze::std_use)]`, or a shipped `blaze::std_use` hatch changes the
+/// digest and triggers a sound Rule-21 re-lay.
+pub(crate) fn root_marks_gate_id(bytes: &[u8]) -> ContentId {
+    let tag: u8 = match core::str::from_utf8(bytes) {
+        Err(_) => 0,
+        Ok(text) => match root_marks_gate(text, false) {
+            StdGate::Met(_) => 2,
+            StdGate::NotMet | StdGate::RootUnread(_) => 1,
+        },
+    };
+    ContentId::of(ROOT_MARKS_GATE_DOMAIN, &[tag])
+}
+
 /// Whether the root holds an `allow` or `expect` of `blaze::std_use` that is not test-only: a
 /// named hatch for a shipped std bridge (blaze-own's and blaze-data's `std` feature). A line
 /// behind an opt-in feature is shipped when the workspace turns the feature on, so such a crate
@@ -1654,7 +1673,7 @@ version = \"0.1.0\"
                 triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
                 cfg: blaze_own::Vec::new_in(heap.alloc()),
             };
-            let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), None, false, heap, frame);
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), false, heap, frame);
             let mut dirs = blaze_own::Vec::new_in(heap.alloc());
             dirs.extend(graph.member_dirs().iter().map(|d| (blaze_own::String::from_str_in(d.dir.as_str(), heap.alloc()), d.kind)));
             struct NoRecords;
@@ -1952,6 +1971,15 @@ version = \"0.1.0\"
         assert_eq!(root_marks_gate(not_test, false), StdGate::NotMet, "`all(not(test), ..)` is shipped");
         let apart = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nmod tests;\n\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
         assert_eq!(root_marks_gate(apart, false), StdGate::NotMet, "a `cfg(test)` on another item does not reach the hatch");
+
+        // `root_marks_gate_id` is invariant to ordinary body edits while flipping on gate changes (Rule 21).
+        let body_v1 = "#![no_std]\n#![deny(blaze::std_use)]\npub fn f() -> u32 { 1 }\n";
+        let body_v2 = "#![no_std]\n#![deny(blaze::std_use)]\npub fn f() -> u32 { 2 + 2 }\n";
+        let no_nostd = "#![deny(blaze::std_use)]\npub fn f() -> u32 { 1 }\n";
+        assert_eq!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(body_v2.as_bytes()));
+        assert_ne!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(no_nostd.as_bytes()));
+        assert_ne!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(&[0xff, 0xfe]));
+        assert_ne!(root_marks_gate_id(no_nostd.as_bytes()), root_marks_gate_id(&[0xff, 0xfe]));
     }
 
     #[test]
@@ -2480,8 +2508,8 @@ unibind-test-support = { path = \"../unibind-test-support\" }
     /// that build-dep (`dev_dep`).
     ///
     /// - Editing `normal_dep` or `dev_dep` leaves `units_source` (`UnitGraph`'s key) unchanged
-    ///   (rule 60) AND MUST leave `script_deps_digest` / `script_modules::subject` unchanged (both
-    ///   with and without `wasm_graph`) so two `UnitGraph` discoveries never produce `TwoValues`.
+    ///   (rule 60) AND MUST leave `script_deps_digest` / `script_modules::subject` unchanged
+    ///   so two `UnitGraph` discoveries never produce `TwoValues`.
     /// - Editing `build_dep` or `app/build.rs` moves `units_source` AND changes the module subject.
     #[test]
     fn build_script_unit_graph_key_matches_deps_digest_rule21() {
@@ -2544,7 +2572,7 @@ dev-dep = { path = \"../dev-dep\" }
             let app_id = lock.named("app").next().expect("app in lock");
             let bdep_id = lock.named("build-dep").next().expect("build-dep in lock");
 
-            // Construct host + wasm64 UnitGraphs containing `app`'s BuildScript -> `build-dep` Lib.
+            // Construct host UnitGraph containing `app`'s BuildScript -> `build-dep` Lib.
             let mk_graph = || {
                 let mut bs_deps = blaze_own::Vec::new_in(heap.alloc());
                 bs_deps.push(blaze_unit_graph::UnitDep {
@@ -2592,24 +2620,9 @@ dev-dep = { path = \"../dev-dep\" }
                 }
             };
             let graph = mk_graph();
-            let wasm_graph = mk_graph();
             let ro = root.read_only();
             let files = crate::macro_files::script_files_digest_in_dir(&cx, &ro, "crates/app", "build.rs", frame, frame);
-            let deps_wg = blaze_proc_macro::script_unit::script_deps_digest_with(
-                &graph,
-                Some(&wasm_graph),
-                lock,
-                blaze_unit_graph::UnitId(0),
-                |dep_pkg| {
-                    members
-                        .iter()
-                        .find(|p| p.id == dep_pkg)
-                        .and_then(|p| crate::macro_files::package_files_digest_in_dir(&cx, &ro, p.dir.as_str(), frame, frame))
-                },
-                frame,
-            )
-            .expect("deps with wg");
-            let deps_no_wg = blaze_proc_macro::script_unit::script_deps_digest_with(
+            let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 &graph,
                 None,
                 lock,
@@ -2622,45 +2635,37 @@ dev-dep = { path = \"../dev-dep\" }
                 },
                 frame,
             )
-            .expect("deps without wg");
+            .expect("deps");
             // The branch's `subject` names the script by package, version and features only; its
             // files and dependencies reach the key through the closure digest. So this test keys
             // the module by the subject together with the files and deps digests it was about.
-            let key = |deps: Option<&str>| {
-                let subject = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[]);
-                let mut hasher = blaze_ids::Hasher::new("units test: script module subject + files + deps");
-                hasher.update(&subject.0);
-                for part in [files, deps] {
-                    let part = part.unwrap_or("");
-                    hasher.update(&(part.len() as u64).to_le_bytes());
-                    hasher.update(part.as_bytes());
-                }
-                hasher.finish()
-            };
-            let sub_wg = key(deps_wg.as_deref());
-            let sub_no_wg = key(deps_no_wg.as_deref());
-            (source, sub_wg, sub_no_wg)
+            let subject = crate::script_modules::subject(crate::scripts::RanAs::Native, "app", "0.1.0", &[]);
+            let mut hasher = blaze_ids::Hasher::new("units test: script module subject + files + deps");
+            hasher.update(&subject.0);
+            for part in [files, deps.as_deref()] {
+                let part = part.unwrap_or("");
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+            let sub = hasher.finish();
+            (source, sub)
         };
 
-        let (src0, sub_wg0, sub_no_wg0) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
-        let (src_normal, sub_wg_normal, sub_no_wg_normal) = run_once("pub fn n2() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
+        let (src0, sub0) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
+        let (src_normal, sub_normal) = run_once("pub fn n2() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
         assert_eq!(src0, src_normal, "editing normal dep must leave units_source unchanged (rule 60)");
-        assert_eq!(sub_wg0, sub_wg_normal, "editing normal dep must leave script module subject unchanged under wasm_graph (rule 21: no TwoValues)");
-        assert_eq!(sub_no_wg0, sub_no_wg_normal, "editing normal dep must leave script module subject unchanged without wasm_graph (rule 21: no TwoValues)");
+        assert_eq!(sub0, sub_normal, "editing normal dep must leave script module subject unchanged (rule 21: no TwoValues)");
 
-        let (src_dev, sub_wg_dev, sub_no_wg_dev) = run_once("pub fn n1() {}", "pub fn d2() {}", "pub fn b1() {}", "fn main() {}");
+        let (src_dev, sub_dev) = run_once("pub fn n1() {}", "pub fn d2() {}", "pub fn b1() {}", "fn main() {}");
         assert_eq!(src0, src_dev, "editing build-dep dev-dep must leave units_source unchanged (rule 60)");
-        assert_eq!(sub_wg0, sub_wg_dev, "editing build-dep dev-dep must leave script module subject unchanged under wasm_graph (rule 21: no TwoValues)");
-        assert_eq!(sub_no_wg0, sub_no_wg_dev, "editing build-dep dev-dep must leave script module subject unchanged without wasm_graph (rule 21: no TwoValues)");
+        assert_eq!(sub0, sub_dev, "editing build-dep dev-dep must leave script module subject unchanged (rule 21: no TwoValues)");
 
-        let (src_bdep, sub_wg_bdep, sub_no_wg_bdep) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b2() {}", "fn main() {}");
+        let (src_bdep, sub_bdep) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b2() {}", "fn main() {}");
         assert_ne!(src0, src_bdep, "editing build-dep must move units_source (rule 21)");
-        assert_ne!(sub_wg0, sub_wg_bdep, "editing build-dep must move script module subject under wasm_graph (rule 21)");
-        assert_ne!(sub_no_wg0, sub_no_wg_bdep, "editing build-dep must move script module subject without wasm_graph (rule 21)");
+        assert_ne!(sub0, sub_bdep, "editing build-dep must move script module subject (rule 21)");
 
-        let (src_brs, sub_wg_brs, sub_no_wg_brs) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() { /* v2 */ }");
+        let (src_brs, sub_brs) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() { /* v2 */ }");
         assert_ne!(src0, src_brs, "editing build.rs must move units_source (rule 21)");
-        assert_ne!(sub_wg0, sub_wg_brs, "editing build.rs must move script module subject under wasm_graph (rule 21)");
-        assert_ne!(sub_no_wg0, sub_no_wg_brs, "editing build.rs must move script module subject without wasm_graph (rule 21)");
+        assert_ne!(sub0, sub_brs, "editing build.rs must move script module subject (rule 21)");
     }
 }

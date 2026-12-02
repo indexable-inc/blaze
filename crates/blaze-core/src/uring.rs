@@ -290,7 +290,7 @@ pub(crate) fn apply_planned_sqe(plan: &crate::request::PlannedSqe, sqe: &mut Sqe
     sqe.flags = flags;
 
     if let Some(slot) = plan.fd_slot {
-        sqe.fd = slot.0 as i32;
+        sqe.fd = slot.0.cast_signed();
     }
     if let Some(idx) = plan.buf_index {
         sqe.buf_index = idx.0;

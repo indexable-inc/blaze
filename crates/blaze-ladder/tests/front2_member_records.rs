@@ -9,7 +9,7 @@
 //! `impl_to_primitive_uint_to_uint!` calls. Such a member's text is a slice of the INNER call's
 //! expansion, not of its container's.
 //!
-//! Rows, over the installed toolchain under `$HOME/.blaze/v2/toolchain` (real core), one
+//! Rows, over the installed toolchain under `$HOME/.blaze/toolchain` (real core), one
 //! program:
 //! - (a) `nested`: `outer_impl!(W)` writes `impl Tr for W { inner_m!(); }`, `inner_m!` writes
 //!   `fn m(&self) -> u16 { self.0 }`. `m`'s body lowers and checks clean; its head's text is a
@@ -139,7 +139,7 @@ fn checked<'n, S: NamesSource<'n>>(records: &mut Records<'_, 'n, S>, body: &Body
 #[test]
 fn members_lower_by_their_own_heads() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/members/src/main.rs".to_string(), TEXT.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

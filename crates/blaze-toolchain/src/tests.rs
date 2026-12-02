@@ -168,7 +168,8 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     assert_eq!(error.what, What::pack(&bstd));
     assert_eq!(error.shelf, shelf::ShelfAt::Home);
     let said = blaze_own::format_in!(heap(), "{error}");
-    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("`blaze-std`") && said.contains("~/.blaze/v2/toolchain"), "{said}");
+    let want_shelf = blaze_own::format_in!(heap(), "~/{}", blaze_paths::home::TOOLCHAIN);
+    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("`blaze-std`") && said.contains(want_shelf.as_str()), "{said}");
 
     // Another toolchain is not opened in its place (rule 3).
     let other = ToolchainId([9; 32]);
@@ -197,69 +198,19 @@ fn a_shelf_refuses_a_changed_pack_before_and_after_reading() {
 }
 
 #[test]
-fn wasm64_target_cfg_and_desc_append_getrandom_custom_without_duplicates() {
+fn target_cfg_and_desc_preserve_recorded_atoms() {
     let alloc = heap();
 
-    // 1. Target record lacking `getrandom_backend="custom"` receives it once via `target_cfg` and `target_desc`.
-    let base_wasm_cfg = [("panic", Some("abort")), ("target_arch", Some("wasm64")), ("target_os", Some("wasi"))];
     let host_cfg = [("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
-    let targets = [
-        TargetIn { triple: crate::WASM64_TARGET, units: &[], cfg: &base_wasm_cfg },
-        TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &host_cfg },
-    ];
+    let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &host_cfg }];
     let bytes = record::write(&[], &targets, alloc).expect("record");
     let view = ToolchainView::open(bytes.as_slice(), ToolchainView::id_of_bytes(bytes.as_slice())).expect("view");
 
-    let wasm_atoms = crate::target_cfg(&view, crate::WASM64_TARGET).expect("wasm64 cfg").collect_in(alloc);
-    assert_eq!(
-        wasm_atoms.iter().filter(|&&a| a == ("getrandom_backend", Some("custom"))).count(),
-        1,
-        "wasm64 target_cfg must include getrandom_backend=\"custom\" once: {wasm_atoms:?}"
-    );
-    let wasm_desc = crate::target_desc(&view, crate::WASM64_TARGET, alloc).expect("wasm64 TargetDesc");
-    assert_eq!(
-        wasm_desc
-            .cfg
-            .iter()
-            .filter(|a| a.name.as_str() == "getrandom_backend" && a.value.as_deref() == Some("custom"))
-            .count(),
-        1,
-        "wasm64 TargetDesc must include getrandom_backend=\"custom\" once"
-    );
-
-    // Negative control: non-wasm64 targets must NOT receive wasm64 extra cfgs.
     let host_atoms = crate::target_cfg(&view, "aarch64-apple-darwin").expect("host cfg").collect_in(alloc);
-    assert!(
-        !host_atoms.iter().any(|&(k, _)| k == "getrandom_backend"),
-        "non-wasm64 target must not get getrandom_backend: {host_atoms:?}"
-    );
-    let host_desc = crate::target_desc(&view, "aarch64-apple-darwin", alloc).expect("host TargetDesc");
-    assert!(!host_desc.cfg.iter().any(|a| a.name.as_str() == "getrandom_backend"));
+    assert_eq!(host_atoms.as_slice(), &host_cfg);
 
-    // 2. Future toolchain cut that already records `getrandom_backend="custom"` must NOT duplicate it.
-    let already_cfg = [
-        ("getrandom_backend", Some("custom")),
-        ("panic", Some("abort")),
-        ("target_arch", Some("wasm64")),
-        ("target_os", Some("wasi")),
-    ];
-    let targets_dedup = [TargetIn { triple: crate::WASM64_TARGET, units: &[], cfg: &already_cfg }];
-    let bytes_dedup = record::write(&[], &targets_dedup, alloc).expect("record dedup");
-    let view_dedup = ToolchainView::open(bytes_dedup.as_slice(), ToolchainView::id_of_bytes(bytes_dedup.as_slice())).expect("view dedup");
-    let dedup_atoms = crate::target_cfg(&view_dedup, crate::WASM64_TARGET).expect("dedup cfg").collect_in(alloc);
-    assert_eq!(
-        dedup_atoms.iter().filter(|&&a| a == ("getrandom_backend", Some("custom"))).count(),
-        1,
-        "pre-existing getrandom_backend=\"custom\" must not be duplicated: {dedup_atoms:?}"
-    );
-    let dedup_desc = crate::target_desc(&view_dedup, crate::WASM64_TARGET, alloc).expect("dedup TargetDesc");
-    assert_eq!(
-        dedup_desc
-            .cfg
-            .iter()
-            .filter(|a| a.name.as_str() == "getrandom_backend" && a.value.as_deref() == Some("custom"))
-            .count(),
-        1,
-        "dedup TargetDesc must not duplicate getrandom_backend=\"custom\""
-    );
+    let host_desc = crate::target_desc(&view, "aarch64-apple-darwin", alloc).expect("host TargetDesc");
+    assert_eq!(host_desc.triple.as_str(), "aarch64-apple-darwin");
+    assert!(host_desc.cfg.iter().any(|a| a.name.as_str() == "target_os" && a.value.as_deref() == Some("macos")));
+    assert!(crate::target_cfg(&view, "x86_64-unknown-linux-gnu").is_none());
 }

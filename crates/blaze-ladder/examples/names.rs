@@ -54,7 +54,7 @@ fn main() {
     let user = UserCrate { name: &name, dir: &shown_from, root: &root, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let home = std::env::var("HOME").expect("HOME");
     let t0 = Instant::now();
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).unwrap_or_else(|e| {
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).unwrap_or_else(|e| {
         println!("Names refused: {e}");
         std::process::exit(1);
     });

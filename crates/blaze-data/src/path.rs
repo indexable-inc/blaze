@@ -291,42 +291,6 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         Ok(map.get(key).map(|value| Cursor { value, at: self.at.key(key), alloc: self.alloc.clone() }))
     }
 
-    /// The field `key` read as a `T`, which must be there.
-    #[deprecated(note = "read a struct with `Cursor::fields`, which refuses the keys it did not take")]
-    pub fn req<T: FromValue<A>>(&self, key: &str) -> Result<T, ShapeError<A>> {
-        self.field(key)?.get()
-    }
-
-    /// The field `key` read as a `T`; `None` when it is missing or null.
-    #[deprecated(note = "read a struct with `Cursor::fields`, which refuses the keys it did not take")]
-    pub fn opt<T: FromValue<A>>(&self, key: &str) -> Result<Option<T>, ShapeError<A>> {
-        match self.field_opt(key)? {
-            Some(field) if !field.is_null() => field.get().map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    /// Refuses a map with keys outside `known`, naming them all as
-    /// [`fields`](Self::fields) does.
-    #[deprecated(note = "read a struct with `Cursor::fields`, whose check cannot be left out")]
-    pub fn deny_unknown(&self, known: &[&str]) -> Result<(), ShapeError<A>> {
-        let map = self.map()?;
-        let mut extra = blaze_own::Vec::new_in(self.alloc.clone());
-        for (key, _) in map.iter() {
-            if !known.contains(&key) {
-                extra.push(key);
-            }
-        }
-        match extra.is_empty() {
-            true => Ok(()),
-            false => {
-                let mut error = self.error(Shape::UnknownFields { count: extra.len() });
-                note_unknown(&mut error.note, "field", extra.as_slice(), known.iter().copied());
-                Err(error)
-            }
-        }
-    }
-
     /// The element `index` of this list.
     pub fn index<'q>(&'q self, index: usize) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
         let list = self.list()?;

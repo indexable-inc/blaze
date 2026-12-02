@@ -15,7 +15,7 @@
 //! whole, one line>", then for every 32-hex-digit key and every decimal `ItemKey(..)` in a
 //! refusal, "  key 0x..: crate <name>" (the crate whose key prefix, its first 8 bytes, the key
 //! begins with; "no crate of this program" when none). One run names the asker. Needs
-//! `$HOME/.blaze/v2/toolchain`. NEVER RUN by its writer.
+//! `$HOME/.blaze/toolchain`. NEVER RUN by its writer.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain};
 use blaze_ladder::program_texts::ProgramTexts;
@@ -89,7 +89,7 @@ fn local_static_bisect() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::{env, sync::Mutex, thread};
     let home = env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let next = AtomicUsize::new(0);
     let results = Mutex::new([const { None }; CASES.len()]);

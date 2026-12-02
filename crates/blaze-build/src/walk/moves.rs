@@ -480,7 +480,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn take_alt_moved(&mut self, first: PatId) -> bool {
         match self.moves.alt_owned.iter().position(|&q| q == first) {
             Some(i) => {
-                self.moves.alt_owned.swap_remove(i);
+                self.moves.alt_owned.remove_swap(i);
                 true
             }
             None => false,
@@ -816,7 +816,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let adj_kinds = self.checked.adjusts.column::<1>();
                     let mut borrowed = self.adjust_rows(eid).any(|r| matches!(adj_kinds[r], blaze_typeck::AdjustKind::Borrow { .. }));
                     if !borrowed
-                        && let Some(&(up, _)) = self.expr_parent.get(i)
+                        && let Some((up, _)) = self.expr_parent_of(i)
                         && up != NO_EXPR
                     {
                         borrowed = match self.expr(ExprId(up))? {
@@ -968,7 +968,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// innermost loop in which the local was declared, if any, by `scan_flags`'s parents).
     fn in_one_loop(&self, a: ExprId, b: ExprId, stop: Option<ExprId>) -> Result<bool, BuildError> {
         let mut x = a.0;
-        while let Some(&(up, _)) = self.expr_parent.get(x as usize)
+        while let Some((up, _)) = self.expr_parent_of(x as usize)
             && up != NO_EXPR
         {
             x = up;
@@ -979,7 +979,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 continue;
             }
             let mut y = b.0;
-            while let Some(&(up_b, _)) = self.expr_parent.get(y as usize)
+            while let Some((up_b, _)) = self.expr_parent_of(y as usize)
                 && up_b != NO_EXPR
             {
                 y = up_b;
@@ -1705,10 +1705,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         let Some(x) = self.local_of(scrutinee)? else { return Ok(()) };
         if self.binds_whole_by_value(pat)? {
-            *self.needs_flag.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+            self.set_pat_flag(x.ix(), super::PAT_NEEDS_FLAG, true).ok_or(malformed("a local past `pats`"))?;
         }
         if self.moves_deep(pat)? {
-            *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+            self.set_pat_flag(x.ix(), super::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
         }
         Ok(())
     }

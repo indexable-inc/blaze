@@ -8,8 +8,6 @@
 //! 4. Owned values moved or used across `.do` (and dereferenced scalar copies `let y = *r;`) pass
 //!    cleanly with 0 findings.
 
-use std::vec::Vec;
-
 use super::{Want, check_body, expect};
 use crate::body::{Expr, IntSuffix, UnOp};
 use crate::diag::DiagCode;
@@ -38,16 +36,16 @@ struct Items {
 fn world() -> (Fx, Items) {
     let mut world = Fx::new();
     let fx = &mut world;
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let copy = fx.tr("Copy", 1, Vec::new(), &[]);
+    let copy = fx.tr("Copy", 1, Default::default(), &[]);
     fx.lang(LangItem::Copy, copy);
 
     let u8_ = fx.u8();
-    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], Vec::new());
+    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], Default::default());
 
     // `trait Request { type Answer; }` registered as `LangItem::Request`.
-    let request = fx.tr("Request", 1, Vec::new(), &["Answer"]);
+    let request = fx.tr("Request", 1, Default::default(), &["Answer"]);
     fx.lang(LangItem::Request, request);
 
     let read_byte = fx.strukt("ReadByte", 0, &[]);
@@ -58,7 +56,7 @@ fn world() -> (Fx, Items) {
         read_byte_t,
         Some((request, &[])),
         &[("Answer", u8_)],
-        Vec::new(),
+        Default::default(),
     );
 
     let owned = fx.strukt("Owned", 0, &[("v", u8_)]);
@@ -66,17 +64,17 @@ fn world() -> (Fx, Items) {
     let ref_u8 = fx.r(Mutbl::Not, u8_);
     let mut_ref_u8 = fx.r(Mutbl::Mut, u8_);
 
-    let perform = fx.func("perform", 0, &[read_byte_t], u8_, Vec::new());
-    let bad_perform = fx.func("bad_perform", 0, &[u8_], u8_, Vec::new());
-    let use_ref = fx.func("use_ref", 0, &[ref_u8], u8_, Vec::new());
-    let use_mut_ref = fx.func("use_mut_ref", 0, &[mut_ref_u8], u8_, Vec::new());
-    let take_two = fx.func("take_two", 0, &[ref_u8, u8_], u8_, Vec::new());
-    let use_owned = fx.func("use_owned", 0, &[owned_t], u8_, Vec::new());
-    let with_local = fx.func("with_local", 0, &[u8_, read_byte_t], u8_, Vec::new());
-    let with_owned = fx.func("with_owned", 0, &[owned_t, read_byte_t], u8_, Vec::new());
+    let perform = fx.func("perform", 0, &[read_byte_t], u8_, Default::default());
+    let bad_perform = fx.func("bad_perform", 0, &[u8_], u8_, Default::default());
+    let use_ref = fx.func("use_ref", 0, &[ref_u8], u8_, Default::default());
+    let use_mut_ref = fx.func("use_mut_ref", 0, &[mut_ref_u8], u8_, Default::default());
+    let take_two = fx.func("take_two", 0, &[ref_u8, u8_], u8_, Default::default());
+    let use_owned = fx.func("use_owned", 0, &[owned_t], u8_, Default::default());
+    let with_local = fx.func("with_local", 0, &[u8_, read_byte_t], u8_, Default::default());
+    let with_owned = fx.func("with_owned", 0, &[owned_t, read_byte_t], u8_, Default::default());
     let unit = fx.unit();
-    let with_defer = fx.func("with_defer", 0, &[read_byte_t], unit, Vec::new());
-    let no_do = fx.func("no_do", 0, &[u8_], unit, Vec::new());
+    let with_defer = fx.func("with_defer", 0, &[read_byte_t], unit, Default::default());
+    let no_do = fx.func("no_do", 0, &[u8_], unit, Default::default());
 
     fx.use_path("use_ref", Def::Fn(use_ref));
     fx.use_path("use_mut_ref", Def::Fn(use_mut_ref));

@@ -71,6 +71,7 @@
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
+use blaze_ladder::front2::keys::MemberKind;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
@@ -334,7 +335,7 @@ fn in_async_block() {
     };
 }
 
-fn drive<T>(_future: T) {}
+fn drive<#[blaze::linear] T>(#[blaze::consumes] _future: T) {}
 
 fn async_block_consumes_capture() {
     let t = Txn::open();
@@ -700,9 +701,31 @@ fn truncated_marked_elements(p: &mut Pile<E>) {
     p.truncate(1);
 }
 
-fn finish_open(open: &mut Option<Txn>) {
-    open.take().map_or((), |t| t.commit())
+fn finish_open(open: Option<Txn>) {
+    let _ = open.map(|t| t.commit());
 }
+
+fn option_and_then_linear(open: Option<Txn>) -> Option<u8> {
+    open.and_then(|t| {
+        t.commit();
+        Some(1u8)
+    })
+}
+
+fn result_map_err_linear(r: Result<Txn, E>) -> Result<Txn, u8> {
+    r.map_err(|e| match e {
+        E::NotFound => 0,
+        E::Other(n) => n,
+    })
+}
+
+fn result_unwrap_or_else_linear(r: Result<Txn, E>) -> Txn {
+    r.unwrap_or_else(|e| match e {
+        E::NotFound | E::Other(_) => Txn::open(),
+    })
+}
+
+fn bad_linear_param<#[blaze::linear] T>(_t: T) {}
 
 fn map_or_default_marked(o: Option<u8>) -> Txn {
     o.map_or(Txn::open(), |_| Txn::open())
@@ -1022,7 +1045,7 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
@@ -1072,7 +1095,7 @@ fn shown_for(name: &str) -> String {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/linear/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -1387,12 +1410,12 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
         "stored_through_mut_dropped",
         "stored_through_mut_returned",
     ]);
-    for n in ["swallowed_by_get_or_insert", "ok_or_eager", "inserted_over"] {
+    for n in ["swallowed_by_get_or_insert", "ok_or_eager", "inserted_over", "replaced_over"] {
         found_saying(&rows, n, "may drop it without returning it");
         refused_by(&rows, n, "must_handle");
     }
     refused_by(&rows, "stored_through_mut_dropped", "must_handle");
-    for n in ["kept_in_option", "ok_or_lazy", "replaced_over", "stored_through_mut_returned"] {
+    for n in ["kept_in_option", "ok_or_lazy", "stored_through_mut_returned"] {
         accepted(&rows, n);
     }
 }
@@ -1554,7 +1577,286 @@ fn a_copy_out_from_behind_a_reference_is_gathered() {
 
 #[test]
 fn generic_instantiation_needs_marked_params() {
-    let rows = verdicts(&["unmarked_generic", "marked_generic"]);
+    let rows = verdicts(&["unmarked_generic", "marked_generic", "bad_linear_param"]);
     accepted(&rows, "marked_generic");
+    found_saying(&rows, "unmarked_generic", "may drop it without returning it");
     refused_by(&rows, "unmarked_generic", "linear");
+    refused_by(&rows, "bad_linear_param", "linear");
+}
+
+/// Data-driven `#[blaze::linear]` on `Option` and `Result` type parameters with zero hand-kept
+/// allow-tables: methods in `impl<#[blaze::linear] T>` / `impl<#[blaze::linear] T, #[blaze::linear] E>`
+/// accept linear payloads, while unmarked generic parameters are refused as `GenericSink`.
+#[test]
+fn option_and_result_linear_type_params_with_zero_allow_tables() {
+    let rows = verdicts(&[
+        "finish_open",
+        "option_and_then_linear",
+        "ok_payload_kept",
+        "result_map_err_linear",
+        "result_unwrap_or_else_linear",
+        "ok_or_eager",
+        "inserted_over",
+        "err_payload_dropped",
+    ]);
+    for n in ["finish_open", "option_and_then_linear", "ok_payload_kept", "result_map_err_linear", "result_unwrap_or_else_linear"] {
+        accepted(&rows, n);
+    }
+    for n in ["ok_or_eager", "inserted_over"] {
+        found_saying(&rows, n, "may drop it without returning it");
+        refused_by(&rows, n, "must_handle");
+    }
+    found_saying(&rows, "err_payload_dropped", "may drop it without returning it");
+    refused_by(&rows, "err_payload_dropped", "linear");
+}
+
+const CONSUMES_SELF_SOURCE: &str = r#"
+#[blaze::linear]
+pub struct Handle {
+    fd: u32,
+}
+
+impl Handle {
+    pub fn open() -> Handle {
+        Handle { fd: 1 }
+    }
+
+    pub fn close(#[blaze::consumes] self) {}
+
+    pub fn close_drops_other(#[blaze::consumes] self, _other: Handle) {}
+}
+
+fn close_caller() {
+    let h = Handle::open();
+    h.close();
+}
+
+fn sink_param(#[blaze::consumes] _h: Handle) {}
+
+fn sink_param_drops_other(#[blaze::consumes] _a: Handle, _b: Handle) {}
+
+fn main() {}
+"#;
+
+/// Parameter-level `#[blaze::consumes]` on `self` (and ordinary parameters): only the marked
+/// parameter is exempted from being consumed in the body, while any other linear parameter is
+/// still required to be consumed.
+#[test]
+fn consumes_attribute_on_self_and_value_params() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let home = std::env::var("HOME").expect("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let root = "/linear/src/main.rs";
+    let files = [(root.to_owned(), CONSUMES_SELF_SOURCE.to_owned())];
+    let user = UserCrate {
+        name: "linear",
+        dir: "/linear/",
+        root,
+        files: &files,
+        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let sources = [SourceFile { path: "src/main.rs", text: CONSUMES_SELF_SOURCE }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+
+    let impl_key = names
+        .items(0)
+        .find_map(|(key, _, _)| {
+            let item = names.item_text(key)?;
+            (item.name.is_none() && item.text.contains("impl Handle")).then_some(key)
+        })
+        .expect("impl Handle");
+
+    let (close_types, close_borrows) = world.check_borrows(
+        BodyRef::Member { container: impl_key, is_trait: false, kind: MemberKind::Fn, name: "close" },
+        alloc,
+    );
+    assert!(close_types.is_clean(), "Handle::close types: {close_types:?}");
+    assert!(close_borrows.findings.is_empty() && close_borrows.refused.is_none(), "Handle::close should be clean: {close_borrows:?}");
+
+    let (other_types, other_borrows) = world.check_borrows(
+        BodyRef::Member { container: impl_key, is_trait: false, kind: MemberKind::Fn, name: "close_drops_other" },
+        alloc,
+    );
+    assert!(other_types.is_clean(), "Handle::close_drops_other types: {other_types:?}");
+    assert!(
+        other_borrows.findings.iter().any(|d| d.code == "linear"),
+        "Handle::close_drops_other must refuse dropping `_other`: {other_borrows:?}"
+    );
+
+    let rows = verdicts_in(CONSUMES_SELF_SOURCE, &["close_caller", "sink_param", "sink_param_drops_other"], true);
+    let rows: Vec<(String, Verdict)> = rows.into_iter().map(|(n, v, _)| (n, v)).collect();
+    accepted(&rows, "close_caller");
+    accepted(&rows, "sink_param");
+    refused_by(&rows, "sink_param_drops_other", "linear");
+}
+
+/// Match-arm partial destructuring `{ .. }` reports the exact `{ .. }` pattern span instead of
+/// the enclosing function body `{`.
+#[test]
+fn match_arm_rest_pattern_reports_exact_span() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let home = std::env::var("HOME").expect("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let root = "/linear/src/main.rs";
+    let files = [(root.to_owned(), SOURCE.to_owned())];
+    let user = UserCrate {
+        name: "linear",
+        dir: "/linear/",
+        root,
+        files: &files,
+        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+
+    for fn_name in ["or_moves_one_left", "or_moves_alt_left"] {
+        let key = names
+            .items(0)
+            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(fn_name)).then_some(k))
+            .expect("fixture body");
+        let item_text = names.item_text(key).expect("item text").text;
+        let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
+        assert!(types.is_clean(), "{fn_name} types: {types:?}");
+        let finding = borrows
+            .findings
+            .iter()
+            .find(|d| d.code == "linear")
+            .unwrap_or_else(|| panic!("{fn_name}: expected linear finding, got {borrows:?}"));
+        let slice = item_text
+            .get(finding.start as usize..finding.end as usize)
+            .unwrap_or_else(|| panic!("{fn_name}: span {}..{} out of bounds for `{item_text}`", finding.start, finding.end));
+        assert!(
+            slice.contains("Slots::B") && slice.contains(".."),
+            "{fn_name}: expected finding span to point at `Slots::B {{ .. }}`, got `{slice}` ({}..{})",
+            finding.start,
+            finding.end
+        );
+    }
+}
+
+const EFFECTS_AND_COARSE_KEY_SOURCE: &str = r#"
+static mut COUNTER: u32 = 0;
+
+#[blaze::pure]
+fn pure_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+#[blaze::pure]
+fn pure_mut_ref(x: &mut u32) {
+    *x = 1;
+}
+
+#[blaze::pure]
+fn pure_touches_static_mut() {
+    unsafe {
+        *(&raw mut COUNTER) = 1;
+    }
+}
+
+fn bump_counter() {
+    unsafe {
+        *(&raw mut COUNTER) = 2;
+    }
+}
+
+#[blaze::pure]
+fn pure_calls_impure() {
+    bump_counter();
+}
+
+#[blaze::coarse_key]
+pub struct WholeCrate {
+    pub id: u32,
+}
+
+pub struct ItemId(pub u32);
+
+#[blaze::item_query]
+fn query_with_coarse_key(c: &WholeCrate) -> u32 {
+    c.id
+}
+
+#[blaze::item_query]
+fn query_with_item_key(id: ItemId) -> u32 {
+    id.0
+}
+
+fn main() {}
+"#;
+
+/// End-to-end verification of `#[blaze::pure]` (`effects_driver::check_body_effects` wired in
+/// `project.rs`) and `#[blaze::coarse_key]` + `#[blaze::item_query]` (`coarse-key-in-item-query`).
+#[test]
+fn pure_effects_and_coarse_key_item_query_end_to_end() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let home = std::env::var("HOME").expect("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let root = "/linear/src/main.rs";
+    let files = [(root.to_owned(), EFFECTS_AND_COARSE_KEY_SOURCE.to_owned())];
+    let user = UserCrate {
+        name: "linear",
+        dir: "/linear/",
+        root,
+        files: &files,
+        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let sources = [SourceFile { path: "src/main.rs", text: EFFECTS_AND_COARSE_KEY_SOURCE }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+
+    let check = |world: &mut ProjectWorld<'_>, name: &str| {
+        let key = names
+            .items(0)
+            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(name)).then_some(k))
+            .unwrap_or_else(|| panic!("missing fixture fn `{name}`"));
+        world.check(BodyRef::Free(key), alloc)
+    };
+
+    let v_add = check(&mut world, "pure_add");
+    assert!(v_add.is_clean(), "pure_add should be clean: {v_add:?}");
+
+    let v_mut = check(&mut world, "pure_mut_ref");
+    assert!(v_mut.is_clean(), "pure_mut_ref should be clean: {v_mut:?}");
+
+    let v_static = check(&mut world, "pure_touches_static_mut");
+    assert!(
+        v_static.diagnostics.iter().any(|d| d.code == "effect" && d.text.contains("state")),
+        "pure_touches_static_mut must emit an `effect` diagnostic naming `state`: {v_static:?}"
+    );
+
+    let v_trans = check(&mut world, "pure_calls_impure");
+    assert!(
+        v_trans.diagnostics.iter().any(|d| d.code == "effect" && d.text.contains("state")),
+        "pure_calls_impure must emit a transitive `effect` diagnostic naming `state`: {v_trans:?}"
+    );
+
+    let v_coarse = check(&mut world, "query_with_coarse_key");
+    assert!(
+        v_coarse.findings.iter().any(|f| f.lint == "coarse-key-in-item-query" && f.text.contains("WholeCrate")),
+        "query_with_coarse_key must emit `coarse-key-in-item-query`: {v_coarse:?}"
+    );
+
+    let v_item = check(&mut world, "query_with_item_key");
+    assert!(
+        v_item.is_clean() && v_item.findings.is_empty(),
+        "query_with_item_key should have no diagnostics or lint findings: {v_item:?}"
+    );
 }

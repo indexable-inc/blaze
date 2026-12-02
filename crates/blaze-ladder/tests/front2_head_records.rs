@@ -1,7 +1,7 @@
 //! Head records (front2/head_record.rs; docs/v2/plan/design/end-state.md, D157):
 //! every head the store makes for a small crate, and for every rung's crate, is encoded,
 //! decoded and compared equal to the one lowered, then encoded again byte for byte. Needs the
-//! installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_region_rules.rs does.
+//! installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_region_rules.rs does.
 //!
 //! How equality is taken: the head is decoded into the store's own type table, which is
 //! hash-consed (equal structure is an equal `PTy`), and `head_record::same` compares it with
@@ -107,7 +107,7 @@ fn kind(at: HeadAt) -> &'static str {
 /// The toolchain on its shelf.
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

@@ -23,7 +23,7 @@
 //! `user closure_2018: .. findings []`, `user call_2018: .. findings []` (clean), and the TWIN
 //! `user closure_2024` / `user call_2024` with at least one finding each.
 //! NOT YET RUN: written by a write-only lane (2026-11-21). Every verdict is printed first.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
@@ -124,7 +124,7 @@ impl<'t> SourceTexts<'t> for WithLibs<'t> {
 fn verdicts() -> Vec<(&'static str, Option<usize>)> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let root = "/user/src/main.rs";
     let user_files = [(root.to_owned(), USER.to_owned())];

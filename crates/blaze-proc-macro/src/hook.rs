@@ -140,7 +140,7 @@ struct MacroCrate {
     /// `name version`.
     label: String,
     module: Result<ModuleRecord, ModuleError>,
-    /// Module store root (`<home>/.blaze/v2`) for late-published modules compiled on demand by a
+    /// Module store root (`<home>/.blaze`) for late-published modules compiled on demand by a
     /// `MacroModule` task after `ProcRunner` was initialized.
     module_store: Option<std::path::PathBuf>,
     /// Populated once when an initially-`Missing` module is published to `module_store` later in
@@ -710,6 +710,8 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
 mod exports_tests {
     #[test]
     fn exports_distinguishes_loaded_empty_from_missing_or_unregistered() {
+        use std::{env, path::PathBuf};
+
         use blaze_expand::ProcKind;
         use blaze_id::{ContentId, CrateItemKey};
 
@@ -719,7 +721,7 @@ mod exports_tests {
 
         let heap = blaze_own::testing::heap();
         let runtime = Runtime::new(heap).expect("runtime");
-        let tmp = std::env::temp_dir();
+        let tmp = env::temp_dir();
         let store = DirStore::new(tmp.as_path());
         let mut procs = super::ProcMacros::new(super::ProcMacrosOpts { runtime: &runtime, store: &store, limits: Limits::STANDARD, comptime_patch: super::ComptimePatch::Off });
 
@@ -728,19 +730,19 @@ mod exports_tests {
         let key_missing = CrateItemKey(ContentId([3; 32]));
         let key_unknown = CrateItemKey(ContentId([4; 32]));
 
-        let mk = |name: &str, macros: Vec<Exported>| ModuleRecord {
-            key: String::from("k"),
-            name: String::from(name),
-            version: String::from("0.1.0"),
-            wasm_sha256: String::from("00"),
+        let mk = |name: &str, macros| ModuleRecord {
+            key: "k".into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+            wasm_sha256: "00".into(),
             macros,
-            decls: String::from("_DECLS"),
-            dir: std::path::PathBuf::new(),
-            compiled: std::path::PathBuf::new(),
+            decls: "_DECLS".into(),
+            dir: PathBuf::new(),
+            compiled: PathBuf::new(),
         };
         let exported = vec![Exported { index: 0, kind: ProcKind::Derive, name: "Template".into(), helpers: vec!["template".into()] }];
         procs.add_crate(key_with, "askama_macros", "0.15.6", Ok(mk("askama_macros", exported.clone())));
-        procs.add_crate(key_empty, "empty_macros", "0.1.0", Ok(mk("empty_macros", Vec::new())));
+        procs.add_crate(key_empty, "empty_macros", "0.1.0", Ok(mk("empty_macros", [].into())));
         procs.add_crate(
             key_missing,
             "missing_macros",

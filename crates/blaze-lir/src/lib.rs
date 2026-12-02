@@ -67,6 +67,9 @@ mod arith;
 /// Bodies by identity and what a direct call reaches: the evaluator's and the inliner's seam.
 pub mod body;
 pub mod builder;
+/// Canonical flat deduplicated CSR CFG, Cooper-Harvey-Kennedy dominator tree, post-dominators,
+/// and loop analysis.
+pub mod cfg;
 /// The coroutine pass (decision D73): a body with `suspend`s to its `poll`, its state's drop
 /// glue and the state's layout.
 pub mod coroutine;

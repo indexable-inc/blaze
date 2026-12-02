@@ -592,10 +592,10 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     }
 }
 
-/// Previous persisted root layouts (`BER4`, `BER5`) are rejected cleanly by magic (rule 26 / `layouts.txt`).
+/// Previous persisted root layouts (`BER4`, `BER5`, `BER6`) are rejected cleanly by magic (rule 26 / `layouts.txt`).
 #[test]
 fn previous_root_magic_ber4_is_rejected() {
-    for old_magic in [b"BER4", b"BER5"] {
+    for old_magic in [b"BER4", b"BER5", b"BER6"] {
         let mut old = StdVec::from(&old_magic[..]);
         old.extend_from_slice(&[0u8; 64]);
         let key = content_key(&old);
@@ -606,37 +606,39 @@ fn previous_root_magic_ber4_is_rejected() {
     }
 }
 
-/// Previous persisted page layout (`BEP5`) is rejected cleanly by magic (rule 3 & rule 26 / `layouts.txt`).
+/// Previous persisted page layouts (`BEP5`, `BEP6`) are rejected cleanly by magic (rule 3 & rule 26 / `layouts.txt`).
 #[test]
 fn previous_page_magic_bep5_is_rejected() {
-    let mut bep5 = StdVec::from(&b"BEP5"[..]);
-    bep5.push(0); // bits
-    bep5.extend_from_slice(&0u32.to_le_bytes()); // index
-    bep5.extend_from_slice(&[0u8; 4 * 8]); // 8 zero section counts
-    bep5.extend_from_slice(&[0u8; 4]); // start[0]
-    let sealed = Sealed::hashed(content_key(&bep5), &bep5).expect("hashed");
-    assert_eq!(
-        crate::pages::VerifiedPage::open(sealed, 0, 0).err(),
-        Some(PagesError::Magic { page: 0 }),
-        "previous BEP5 page magic must be rejected by VerifiedPage::open"
-    );
-    assert_eq!(
-        crate::pages::VerifiedPage::open_whole(sealed, 0, 0).err(),
-        Some(PagesError::Magic { page: 0 }),
-        "previous BEP5 page magic must be rejected by VerifiedPage::open_whole"
-    );
+    for old_magic in [b"BEP5", b"BEP6"] {
+        let mut old_page = StdVec::from(&old_magic[..]);
+        old_page.push(1); // bits
+        old_page.extend_from_slice(&0u32.to_le_bytes()); // index
+        old_page.extend_from_slice(&[0u8; 4 * 12]); // header counts + start[0]
+        let sealed = Sealed::hashed(content_key(&old_page), &old_page).expect("hashed");
+        assert_eq!(
+            crate::pages::VerifiedPage::open(sealed, 0, 1).err(),
+            Some(PagesError::Magic { page: 0 }),
+            "previous page magic must be rejected by VerifiedPage::open"
+        );
+        assert_eq!(
+            crate::pages::VerifiedPage::open_whole(sealed, 0, 1).err(),
+            Some(PagesError::Magic { page: 0 }),
+            "previous page magic must be rejected by VerifiedPage::open_whole"
+        );
+    }
 }
 
-/// `BEP6` per-page dictionary + sparse `CAUSES` shrinks a representative answer significantly
-/// while preserving exact round-trip and incremental merge determinism (Rule 25 & Rule 26).
+/// `BEP7` compact SoA + global chunked `TaskTable` (`BEXT`) eliminates 100% of per-page
+/// `names_dict` duplication, compresses `ROWS.reads` to 4 B/read, stores 16-byte `CELLS` prefixes,
+/// and round-trips deterministically (Rule 25 & Rule 26).
 #[test]
-fn bep6_compact_page_density_and_sparse_causes() {
+fn bep7_compact_soa_page_density_and_task_table() {
     let kept = answer(&(0..600).map(|i| (i, i)).collect(), 11, 1);
     let encoded = crate::pages::encode(&kept, None, alloc());
     let task_puts = encoded.task_puts as usize;
     assert!(task_puts > 0);
     for (_, bytes) in encoded.puts.iter().take(task_puts) {
-        assert!(bytes.starts_with(b"BEP6"), "page must use BEP6 magic");
+        assert!(bytes.starts_with(b"BEP7"), "page must use BEP7 magic");
     }
     let a = alloc();
     let mut store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
@@ -645,7 +647,7 @@ fn bep6_compact_page_density_and_sparse_causes() {
         copy.extend_from_slice(b);
         store.insert(*k, copy);
     }
-    let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode BEP6");
+    let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode BEP7");
     assert_eq!(crate::pages::encode(&back, None, a).root, encoded.root);
 
     // Realistic workspace fixture: 400 body tasks in 4 files sharing 16 common cells and `Cause::New`.
@@ -654,6 +656,9 @@ fn bep6_compact_page_density_and_sparse_causes() {
     let shared_cells: StdVec<(CellId, ContentId)> = (0..16u64)
         .map(|k| (CellId { of: name(Kind::CrateScope, 7, k / 4), cell: Cell([k as u8; 16]) }, id(7, k, 1)))
         .collect();
+    for &(cid, dig) in shared_cells.iter() {
+        ws.answer.cells.insert(cid, (dig, Gen(1)));
+    }
     let mut ws_reader_pairs = Vec::with_capacity_in(400 * shared_cells.len(), a);
     for i in 0..400u64 {
         let me = name(Kind::BodyCheck, 7, i);
@@ -691,31 +696,80 @@ fn bep6_compact_page_density_and_sparse_causes() {
         members.sort_unstable();
     }
     let ws_enc = crate::pages::encode(&ws, None, a);
-    // Uncompressed BEP5 lower bound:
-    //   400 rows * (186 + 16*81 = 1482) = 592,800 B
-    // + 400 causes * 155               =  62,000 B
-    // + 400 records * 65               =  26,000 B
-    // + 400 file members * 101         =  40,400 B
-    // + 16 * 400 readers * 33          = 211,200 B
-    // Total BEP5 >= 932,400 bytes!
-    // BER6 partitions READERS onto dedicated upper-half pages so incremental edits never rewrite
-    // lower-half CELLS/ROWS/RECORDS pages (30-65x smaller edit writes). That adds one small names
-    // dictionary per readers page (~16 KB on this 400-row workload), keeping >= 2.75x compression.
     let bep5_lower_bound = 932_400u64;
     assert!(
         ws_enc.bytes * 11 <= bep5_lower_bound * 4,
-        "BEP6/BER6 must achieve >= 2.75x compression on shared-cell/sparse-cause workload: got {} bytes vs BEP5 >= {} bytes ({:.2}x)",
+        "self-contained BEP7/BER7 must achieve >= 2.75x compression: got {} bytes vs BEP5 >= {} bytes",
         ws_enc.bytes,
         bep5_lower_bound,
-        bep5_lower_bound as f64 / ws_enc.bytes.max(1) as f64,
     );
+
+    // Compact TaskTable SoA BEP7/BER7 mode: ZERO per-page names_dict, 4 B/read, 4 B/edge READERS!
+    let mut tasks = crate::TaskTable::new_in(a);
+    let compact_enc = crate::pages::encode_compact(&ws, &mut tasks, None, a).expect("encode_compact");
+    assert!(!compact_enc.task_chunks.is_empty(), "compact BER7 must emit BEXT TaskTable chunks");
+    let mut compact_store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
+    for (k, b) in compact_enc.puts.iter() {
+        let mut copy = blaze_own::Vec::with_capacity_in(b.len(), a);
+        copy.extend_from_slice(b);
+        compact_store.insert(*k, copy);
+    }
+    let compact_root = crate::pages::decode_root_with(
+        Sealed::hashed(compact_enc.root, &compact_store[&compact_enc.root]).expect("compact root"),
+        |k| compact_store.get(&k).map(|b| Sealed::hashed(k, b)),
+        a,
+    )
+    .expect("decode compact root");
+    assert!(compact_root.is_compact());
+    let mut checked_pages = 0usize;
+    for (idx, &pk) in compact_root.pages.iter().enumerate() {
+        if pk == Key::default() {
+            continue;
+        }
+        let vp = crate::pages::VerifiedPage::open_whole_compact(
+            Sealed::hashed(pk, &compact_store[&pk]).expect("compact page"),
+            u32::try_from(idx).unwrap_or(u32::MAX),
+            compact_root.bits,
+            &tasks,
+        )
+        .expect("open_whole_compact");
+        assert!(vp.is_compact(), "page {idx} must set PAGE_FLAG_COMPACT");
+        assert_eq!(vp.names_dict_len(), 0, "compact page {idx} must have ZERO names_dict entries (100% dedup)");
+        checked_pages += 1;
+    }
+    assert!(checked_pages > 0);
+    assert!(
+        compact_enc.bytes * 4 <= bep5_lower_bound,
+        "compact BEP7/BER7 must achieve >= 4.0x compression over BEP5: got {} bytes vs {} bytes ({:.2}x)",
+        compact_enc.bytes,
+        bep5_lower_bound,
+        bep5_lower_bound as f64 / compact_enc.bytes.max(1) as f64,
+    );
+    assert!(
+        compact_enc.bytes < ws_enc.bytes,
+        "compact TaskTable BEP7 ({}) must be strictly smaller than self-contained BEP7 ({})",
+        compact_enc.bytes,
+        ws_enc.bytes,
+    );
+    let (decoded_ws, decoded_tasks) =
+        crate::pages::decode_compact(compact_enc.root, |k| compact_store.get(&k).map(|b| Sealed::hashed(k, b)), a)
+            .expect("decode_compact");
+    assert_eq!(decoded_ws.answer.rows.len(), ws.answer.rows.len());
+    assert_eq!(decoded_ws.answer.readers.edges(), ws.answer.readers.edges());
+    assert_eq!(decoded_tasks.live_count(), tasks.live_count());
+    for (&cid, &(full_dig, gen_at)) in ws.answer.cells.iter() {
+        let (got_dig, got_gen) = decoded_ws.answer.cells.get(&cid).copied().expect("decoded cell");
+        assert_eq!(&got_dig.0[..16], &crate::pages::digest_prefix16(&full_dig)[..]);
+        assert_eq!(got_gen, gen_at);
+    }
+
     let mut ws_store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
     for (k, b) in ws_enc.puts.iter() {
         let mut copy = blaze_own::Vec::with_capacity_in(b.len(), a);
         copy.extend_from_slice(b);
         ws_store.insert(*k, copy);
     }
-    let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode ws BEP6");
+    let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode ws BEP7");
     assert_eq!(crate::pages::encode(&ws_back, None, a).root, ws_enc.root);
 }
 
@@ -944,5 +998,359 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         crate::pages::encode_at_bits(&restored, 16, alloc()).root,
         edited.root,
         "incremental radix edit produces the exact same root key as a cold encode"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompactBug {
+    None,
+    DropBloomBit,
+    StaleTaskIdReuse,
+    SkipGenerationBump,
+}
+
+/// Rule-43 `blaze-sim` DST verifying `BEP7`/`BER7` compact SoA pages + global chunked `BEXT`
+/// `TaskTable` (append-only tombstones, dirty-only chunk rewrites) + generation-checked
+/// `ROWS.reads` (`cell.moved_at <= row.serial`) + 16-byte `CELLS` prefixes + `ModBloom` forward
+/// wake + store crash/compaction against an unpruned in-memory `Answer` oracle.
+fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
+    let a = alloc();
+    let seed = tape.index(1 << 16, "compact dst seed") as u64;
+    let sym_count = 32usize;
+    let sym_hashes: StdVec<u64> = (0..sym_count)
+        .map(|s| {
+            let dig = ContentId::of("compact dst sym", &[seed.to_le_bytes().as_slice(), &(s as u64).to_le_bytes()].concat());
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&dig.0[..8]);
+            u64::from_le_bytes(w)
+        })
+        .collect();
+
+    let table_plant = match bug {
+        CompactBug::StaleTaskIdReuse => crate::TaskTablePlant::StaleTaskIdReuse,
+        _ => crate::TaskTablePlant::None,
+    };
+    let engine_plant = match bug {
+        CompactBug::DropBloomBit => crate::Plant::DropBloomBit,
+        CompactBug::SkipGenerationBump => crate::Plant::SkipGenerationBump,
+        _ => crate::Plant::None,
+    };
+
+    let mut tasks = crate::TaskTable::with_plant_in(table_plant, a);
+    let mut store: BTreeMap<Key, StdVec<u8>> = BTreeMap::new();
+    let mut last_root: Option<crate::pages::Root<'static>> = None;
+    let mut last_root_key: Option<Key> = None;
+
+    // Unpruned in-memory oracle state across requests.
+    let mod_owner = name(Kind::ModuleScope, seed, 0);
+    let mod_cell = CellId { of: mod_owner, cell: Cell([0xAA; 16]) };
+    let mut mod_digest = id(seed, 0, 1);
+    let mut mod_moved_at = Gen(1);
+    let mut next_id = 10u64;
+    // Live reader tasks: task_num -> (row_serial, seen_digest, queried_symbols)
+    let mut live_readers: BTreeMap<u64, (Gen, ContentId, StdVec<usize>)> = BTreeMap::new();
+    // Historical retired TaskId -> original Name (to verify append-only tombstone immutability).
+    let mut retired_ids: BTreeMap<crate::TaskId, Name> = BTreeMap::new();
+
+    let initial_readers = 12 + tape.index(20, "initial readers");
+    for _ in 0..initial_readers {
+        let tid_num = next_id;
+        next_id += 1;
+        let k = 2 + tape.index(3, "reader sym count");
+        let mut syms = StdVec::with_capacity(k);
+        for _ in 0..k {
+            syms.push(tape.index(sym_count, "initial sym"));
+        }
+        live_readers.insert(tid_num, (Gen(1), mod_digest, syms));
+    }
+
+    let requests = 3 + tape.index(4, "compact requests") as u64;
+    for serial in 1..=requests {
+        // 1. Mutate a module symbol on requests > 1.
+        let mutated_sym = tape.index(sym_count, "mutated sym");
+        let mut cell_changed = false;
+        if serial > 1 && tape.one_in(2, "mutate module cell") {
+            let next_dig = id(seed ^ serial, mutated_sym as u64, 77);
+            if next_dig != mod_digest {
+                mod_digest = next_dig;
+                cell_changed = true;
+                if bug != CompactBug::SkipGenerationBump {
+                    mod_moved_at = Gen(serial);
+                }
+            }
+        }
+
+        // 2. Retire 1..=2 readers (tombstoning their TaskIds) and add 1..=2 new readers.
+        if serial > 1 && live_readers.len() > 4 {
+            let retire_count = 1 + tape.index(2, "retire count");
+            for _ in 0..retire_count {
+                let keys: StdVec<u64> = live_readers.keys().copied().collect();
+                if keys.len() <= 2 {
+                    break;
+                }
+                let victim_num = keys[tape.index(keys.len(), "retire victim")];
+                live_readers.remove(&victim_num);
+                let victim_name = name(Kind::BodyCheck, seed, victim_num);
+                if let Some(old_tid) = tasks.id_of(victim_name) {
+                    let _ = tasks.tombstone(victim_name);
+                    retired_ids.insert(old_tid, victim_name);
+                }
+            }
+            let add_count = 1 + tape.index(2, "add count");
+            for _ in 0..add_count {
+                let tid_num = next_id;
+                next_id += 1;
+                let k = 2 + tape.index(3, "new reader syms");
+                let mut syms = StdVec::with_capacity(k);
+                for _ in 0..k {
+                    syms.push(tape.index(sym_count, "new sym"));
+                }
+                live_readers.insert(tid_num, (Gen(serial), mod_digest, syms));
+            }
+        }
+
+        // 3. Build unpruned oracle `Kept` for this request.
+        let mut kept = Kept::new_in(a);
+        kept.answer.serial = Gen(serial);
+        kept.answer.cells.insert(mod_cell, (mod_digest, mod_moved_at));
+        let mod_file = name(Kind::FileItems, seed, 0);
+        let mut mod_defines = Vec::new_in(a);
+        mod_defines.push((mod_cell.cell, mod_digest));
+        kept.answer.rows.insert(
+            mod_owner,
+            Row {
+                key: Key(id(seed, serial, 10)),
+                phase: Phase::new(Stage::Names, 0),
+                file: mod_file,
+                source: id(seed, serial, 11),
+                out: mod_digest,
+                serial: Gen(serial),
+                defines: mod_defines,
+                reads: Vec::new_in(a),
+                by_cell: Vec::new_in(a),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        kept.causes.insert(mod_owner, (Gen(serial), Cause::New));
+        kept.records.insert(mod_owner, Key(id(seed, serial, 12)));
+        kept.answer.by_file.entry(mod_file).or_insert_with(|| Vec::new_in(a)).push(mod_owner);
+        kept.places.insert(mod_file, crate::pages::FilePlace { unit: mod_file, edition: 3, flags: 0 });
+
+        let mut reader_pairs = Vec::new_in(a);
+        for (&rnum, &(row_serial, seen_dig, ref syms)) in live_readers.iter() {
+            let rname = name(Kind::BodyCheck, seed, rnum);
+            let rfile = name(Kind::FileItems, seed, 1 + (rnum % 3));
+            let mut bloom = crate::ModBloom::EMPTY;
+            for &s in syms.iter() {
+                bloom.insert_hash(sym_hashes[s]);
+            }
+            let mut reads = Vec::new_in(a);
+            reads.push((mod_cell, seen_dig));
+            let by_cell = crate::engine::by_cell(rname, &reads, a).expect("single read");
+            kept.answer.rows.insert(
+                rname,
+                Row {
+                    key: Key(id(seed, rnum, 20)),
+                    phase: Phase::new(Stage::Bodies, 0),
+                    file: rfile,
+                    source: id(seed, rnum, 21),
+                    out: id(seed, rnum, 22),
+                    serial: row_serial,
+                    defines: Vec::new_in(a),
+                    reads,
+                    by_cell,
+                    findings: 0,
+                    inline: false,
+                    failed: false,
+                },
+            );
+            kept.causes.insert(rname, (row_serial, Cause::New));
+            kept.records.insert(rname, Key(id(seed, rnum, 23)));
+            kept.answer.by_file.entry(rfile).or_insert_with(|| Vec::new_in(a)).push(rname);
+            kept.places.insert(rfile, crate::pages::FilePlace { unit: mod_file, edition: 3, flags: 1 });
+            reader_pairs.push((mod_cell, rname));
+            kept.answer.reader_blooms.insert((mod_cell, rname), bloom);
+        }
+        kept.answer.readers = crate::engine::Readers::from_pairs(reader_pairs, a);
+        for members in kept.answer.by_file.values_mut() {
+            members.sort_unstable();
+        }
+
+        // 4. Encode compact BER7/BEP7 + dirty BEXT chunks.
+        let encoded = crate::pages::encode_compact(&kept, &mut tasks, last_root.as_ref(), a)
+            .map_err(|e| Broke::Oracle(format!("request {serial}: encode_compact failed: {e}")))?;
+
+        // Check append-only tombstone immutability (catches StaleTaskIdReuse immediately!).
+        for (&old_tid, &old_name) in retired_ids.iter() {
+            if tasks.raw_name_of(old_tid) != Some(old_name) || tasks.is_live(old_tid) {
+                return Err(Broke::Oracle(format!(
+                    "request {serial}: stale TaskId reuse detected: {old_tid:?} was retired from {old_name:?} but now resolves to {:?} (live={})",
+                    tasks.raw_name_of(old_tid),
+                    tasks.is_live(old_tid),
+                )));
+            }
+        }
+
+        // Simulate durable puts with optional mid-write crash (before root flip).
+        let crashed = serial > 1 && last_root_key.is_some() && tape.one_in(4, "crash before compact root flip");
+        if crashed {
+            // Crash before commit: write only a prefix of puts, do NOT flip root; last_root_key must still decode cleanly!
+            let cut = tape.index(encoded.puts.len().max(1), "compact crash cut");
+            for (k, bytes) in encoded.puts.iter().take(cut) {
+                store.insert(*k, bytes.iter().copied().collect());
+            }
+            let prev_key = last_root_key.expect("checked Some");
+            let (_prev_kept, _prev_tasks) = crate::pages::decode_compact(
+                prev_key,
+                |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
+                a,
+            )
+            .map_err(|e| Broke::Oracle(format!("request {serial}: crash broke previous committed compact root: {e}")))?;
+            continue;
+        }
+
+        for (k, bytes) in encoded.puts.iter() {
+            store.insert(*k, bytes.iter().copied().collect());
+        }
+        // Compaction: keep ONLY keys pinned by `encoded.pins(a)`.
+        let pinned: BTreeSet<Key> = encoded.pins(a).iter().copied().collect();
+        store.retain(|k, _| pinned.contains(k));
+        last_root_key = Some(encoded.root);
+
+        // 5. Decode compact root + TaskTable + pages and verify every invariant against the oracle!
+        let root_decoded = crate::pages::decode_root_with(
+            Sealed::hashed(encoded.root, &store[&encoded.root]).expect("sealed compact root"),
+            |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
+            a,
+        )
+        .map_err(|e| Broke::Oracle(format!("request {serial}: decode_root_with failed: {e}")))?;
+        if !root_decoded.is_compact() {
+            return Err(Broke::Oracle(format!("request {serial}: compact root missing compact flag")));
+        }
+
+        let (decoded, decoded_tasks) = crate::pages::decode_compact(
+            encoded.root,
+            |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
+            a,
+        )
+        .map_err(|e| Broke::Oracle(format!("request {serial}: decode_compact failed: {e}")))?;
+
+        if decoded.answer.rows.len() != kept.answer.rows.len() {
+            return Err(Broke::Oracle(format!(
+                "request {serial}: decoded row count {} != oracle {}",
+                decoded.answer.rows.len(),
+                kept.answer.rows.len()
+            )));
+        }
+        if decoded.answer.readers.edges() != kept.answer.readers.edges() {
+            return Err(Broke::Oracle(format!(
+                "request {serial}: decoded reader edges {} != oracle {}",
+                decoded.answer.readers.edges(),
+                kept.answer.readers.edges()
+            )));
+        }
+        if decoded.answer.reader_blooms != kept.answer.reader_blooms {
+            return Err(Broke::Oracle(format!("request {serial}: decoded reader_blooms differ from oracle")));
+        }
+
+        // Verify compact cell prefix & generation-checked staleness rule (`cell.moved_at <= row.serial`)!
+        let cell_page_idx = crate::pages::content_page_of(mod_cell.of, root_decoded.bits);
+        let cell_page_key = root_decoded.pages[cell_page_idx as usize];
+        let cell_vp = crate::pages::VerifiedPage::open_whole_compact(
+            Sealed::hashed(cell_page_key, &store[&cell_page_key]).expect("cell page"),
+            cell_page_idx,
+            root_decoded.bits,
+            &decoded_tasks,
+        )
+        .map_err(|e| Broke::Oracle(format!("request {serial}: open_whole_compact cell page failed: {e}")))?;
+        if cell_vp.names_dict_len() != 0 {
+            return Err(Broke::Oracle(format!("request {serial}: compact cell page had non-empty names_dict")));
+        }
+        let (got_prefix, got_moved_at) = cell_vp
+            .cell_prefix(&mod_cell, Some(&decoded_tasks))
+            .ok_or_else(|| Broke::Oracle(format!("request {serial}: mod_cell missing from compact page")))?;
+        if got_prefix != crate::pages::digest_prefix16(&mod_digest) {
+            return Err(Broke::Oracle(format!("request {serial}: cell 16-byte prefix mismatch")));
+        }
+        // Generation-checked rule check (catches SkipGenerationBump immediately!):
+        if cell_changed {
+            for (&rnum, &(row_serial, seen_dig, _)) in live_readers.iter() {
+                if seen_dig != mod_digest && got_moved_at <= row_serial {
+                    return Err(Broke::Oracle(format!(
+                        "request {serial}: generation check stale row! reader {rnum} saw old digest at {row_serial:?} but cell moved_at={got_moved_at:?} <= row.serial"
+                    )));
+                }
+            }
+        }
+
+        // Verify SoA READERS Bloom-filtered wake directly from the compact BEP7 page (catches DropBloomBit)!
+        let rpage_idx = crate::pages::readers_page_of(&mod_cell, root_decoded.bits);
+        let rpage_key = root_decoded.pages[rpage_idx as usize];
+        let rpage = crate::pages::VerifiedPage::open_whole_compact(
+            Sealed::hashed(rpage_key, &store[&rpage_key]).expect("readers page"),
+            rpage_idx,
+            root_decoded.bits,
+            &decoded_tasks,
+        )
+        .map_err(|e| Broke::Oracle(format!("request {serial}: open_whole_compact readers page failed: {e}")))?;
+        if rpage.names_dict_len() != 0 {
+            return Err(Broke::Oracle(format!("request {serial}: compact readers page had non-empty names_dict")));
+        }
+        let delta = crate::CellDelta::masked(mod_cell, crate::ModBloom::bit_for_hash(sym_hashes[mutated_sym]).0)
+            .with_plant(engine_plant);
+        let mut woken = Vec::new_in(a);
+        rpage.wake_with_mask(delta, Some(&decoded_tasks), &mut woken);
+        let woken_set: BTreeSet<Name> = woken.iter().copied().collect();
+        for (&rnum, &(_, _, ref syms)) in live_readers.iter() {
+            let rname = name(Kind::BodyCheck, seed, rnum);
+            if syms.contains(&mutated_sym) && !woken_set.contains(&rname) {
+                return Err(Broke::Oracle(format!(
+                    "request {serial}: compact BEP7 wake_with_mask false negative for reader {rname:?} on sym {mutated_sym}"
+                )));
+            }
+        }
+
+        last_root = Some(root_decoded);
+    }
+    Ok(())
+}
+
+#[test]
+fn bep7_compact_task_table_and_bloom_wake_dst() {
+    check(SimConfig::cases(200), |tape| compact_bep7_dst(tape, CompactBug::None));
+}
+
+#[test]
+fn control_drop_bloom_bit_is_caught() {
+    control(
+        SimConfig::cases(200),
+        CompactBug::None,
+        CompactBug::DropBloomBit,
+        "false negative",
+        compact_bep7_dst,
+    );
+}
+
+#[test]
+fn control_stale_task_id_reuse_is_caught() {
+    control(
+        SimConfig::cases(200),
+        CompactBug::None,
+        CompactBug::StaleTaskIdReuse,
+        "stale TaskId reuse",
+        compact_bep7_dst,
+    );
+}
+
+#[test]
+fn control_skip_generation_bump_is_caught() {
+    control(
+        SimConfig::cases(200),
+        CompactBug::None,
+        CompactBug::SkipGenerationBump,
+        "generation check stale row",
+        compact_bep7_dst,
     );
 }

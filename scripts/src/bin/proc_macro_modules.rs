@@ -1,9 +1,8 @@
 //! proc_macro_modules: the bootstrap builder of proc-macro modules (decision D52, the named
 //! interim exception to rule 1 in docs/v2/plan/design/bottom.md). `DOC` below is its usage.
 //!
-//! The `blaze` binary runs a proc macro as a `wasm32-wasip1` module in Wasmtime
-//! (crates/blaze-proc-macro, rule 10), but cannot compile syn yet. Until it can, this tool, run by
-//! a person or CI and never by `blaze`, builds each proc-macro crate a checkout's lock names,
+//! Legacy bootstrap builder for `wasm32-wasip1` proc-macro modules (superseded by
+//! `blaze-native-macro` in-process native ARM64 execution). Kept as an offline tool only; never run by `blaze`.
 //! unchanged, with the pinned nightly's rustc and `-Zwasm-proc-macros`, and writes the module
 //! records `blaze` reads. A call whose module is absent is a finding in `blaze`, never a build.
 //!
@@ -1817,9 +1816,8 @@ impl Plan<'_> {
         features.sort();
         features.dedup();
         let identity = format!(
-            // Distinct target-bearing header for `wasm32-wasip1` bootstrap records so they never
-            // share a write-once key with on-demand `wasm64-blaze-wasip1` self-compiled modules
-            // (`blaze proc-macro module wasm64 9` in `crates/blaze-proc-macro/src/module.rs`).
+            // Distinct target-bearing header for legacy `wasm32-wasip1` bootstrap records so they
+            // never share a write-once key with native proc-macro modules.
             "blaze proc-macro module wasm32 7\nname {}\nversion {}\n{}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder bootstrap\n",
             wanted.name,
             wanted.version,

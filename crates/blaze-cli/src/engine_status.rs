@@ -164,6 +164,9 @@ struct Slot {
     from_ns: u64,
     /// Its frame's bytes used when it began (a worker's frame is not read from another thread).
     frame: u64,
+    /// Unique claim ticket from `Board::cursor` so a stale [`SlotHandle`] cannot overwrite a
+    /// reused slot.
+    ticket: usize,
 }
 
 /// Default [`blaze_screen::WorkKind`] for an engine [`Stage`].
@@ -205,6 +208,13 @@ pub(crate) enum Claim {
     Watcher = 2,
 }
 
+/// Stage-end memory and phase-arena recordings kept under one lock on [`Board`].
+#[derive(Clone, Copy)]
+struct StageStats {
+    at_end: [AtEnd; STAGES],
+    phase_mem: [crate::engine_phase_mem::StageMem; STAGES],
+}
+
 /// What the workers and the driver say as they go (the module's doc). Times are ns since the
 /// command's start, as [`Board::now`] reads them.
 pub(crate) struct Board<'r> {
@@ -214,10 +224,9 @@ pub(crate) struct Board<'r> {
     plant: Plant,
     began: Duration,
     counts: [Counts; STAGES],
-    at_end: Lock<[AtEnd; STAGES]>,
-    /// Each stage's phases' arenas and the heap kept past them, as of its last phase's end
-    /// (engine_phase_mem.rs).
-    phase_mem: Lock<[crate::engine_phase_mem::StageMem; STAGES]>,
+    /// Each stage's end-of-stage memory (`at_end`) and ended phases' arenas (`phase_mem`,
+    /// engine_phase_mem.rs).
+    stage_stats: Lock<StageStats>,
     /// What each checked body left past its task and what it took in its scratch, summed and
     /// at its most (engine_bodies.rs `BodyMemLive`, lane BD3): the `bodies memory:` line.
     pub(crate) bodies_mem: crate::engine_bodies::BodyMemLive,
@@ -235,20 +244,81 @@ pub(crate) struct Board<'r> {
     over: AtomicBool,
 }
 
+/// Cheap `Copy + Send + Sync` handle for updating an active [`Board`] slot's label in place
+/// without altering its `from_ns` start time. Zero-alloc and zero-lock when unwatched
+/// (`SlotHandle::NONE` or a task started while `slots_active` is false).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotHandle<'b> {
+    board: Option<&'b Board<'b>>,
+    slot: Option<usize>,
+    ticket: usize,
+}
+
+impl<'b> SlotHandle<'b> {
+    /// Inert handle: `is_watched()` is `false` and `set_label` is a zero-cost no-op.
+    pub(crate) const NONE: SlotHandle<'static> = SlotHandle { board: None, slot: None, ticket: 0 };
+
+    /// Whether this handle points to a live watched slot.
+    #[inline]
+    pub(crate) fn is_watched(self) -> bool {
+        self.slot.is_some()
+    }
+
+    /// Zero-alloc, zero-lock no-op when unwatched (`self.slot.is_none()`).
+    /// Formats into a stack [`Label`] before locking the 128B-padded slot for a 96-byte copy.
+    #[inline]
+    pub(crate) fn set_label(self, make: impl FnOnce(&mut Label)) {
+        let (Some(board), Some(at)) = (self.board, self.slot) else {
+            return;
+        };
+        let Some(slot) = board.slots.get(at) else {
+            return;
+        };
+        let mut label = Label::EMPTY;
+        make(&mut label);
+        let mut held = slot.lock();
+        if let Some(entry) = held.as_mut()
+            && entry.ticket == self.ticket
+        {
+            entry.label = label;
+        }
+    }
+}
+
 /// A task started on the board: [`Running::end`] when it ends; dropped without it (a panic),
 /// it only frees its slot.
 pub(crate) struct Running<'b> {
     board: &'b Board<'b>,
     stage: Stage,
     slot: Option<usize>,
+    ticket: usize,
     from_ns: u64,
 }
 
-/// A live sub-activity on the board (such as a Wasmtime proc-macro expansion running inside a
+/// A live sub-activity on the board (such as a proc-macro expansion running inside a
 /// `Names` or `Bodies` task): frees its slot on drop without altering stage task counts.
 pub(crate) struct ActivityGuard<'b> {
     board: &'b Board<'b>,
     slot: Option<usize>,
+    ticket: usize,
+}
+
+impl<'b> ActivityGuard<'b> {
+    /// Handle for updating this live sub-activity's label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this live sub-activity's label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
 }
 
 impl Drop for ActivityGuard<'_> {
@@ -277,8 +347,13 @@ impl<'r> Board<'r> {
             plant: asking.plant,
             began,
             counts: core::array::from_fn(|_| Counts::default()),
-            at_end: Lock::new("engine.status.at_end", [AtEnd::default(); STAGES]),
-            phase_mem: Lock::new("engine.status.phase_mem", [crate::engine_phase_mem::StageMem::default(); STAGES]),
+            stage_stats: Lock::new(
+                "engine.status.stage_stats",
+                StageStats {
+                    at_end: [AtEnd::default(); STAGES],
+                    phase_mem: [crate::engine_phase_mem::StageMem::default(); STAGES],
+                },
+            ),
             bodies_mem: crate::engine_bodies::BodyMemLive::new(),
             slots_active: CachePadded::new(AtomicBool::new(true)),
             slots: [const { Lock::new("engine.status.slot", None) }; SLOTS],
@@ -352,13 +427,13 @@ impl<'r> Board<'r> {
 
     /// A stage's memory at its end (engine_memory.rs `Memory::merged`'s row), for the status.
     pub(crate) fn merged(&self, stage: Stage, at: AtEnd) {
-        self.at_end.lock()[stage.index()] = at;
+        self.stage_stats.lock().at_end[stage.index()] = at;
     }
 
     /// A stage's phases' memory after one of its phases ended (engine_phase_mem.rs
     /// `PhaseLedger::add`), for the status.
     pub(crate) fn phase_mem(&self, stage: Stage, at: crate::engine_phase_mem::StageMem) {
-        self.phase_mem.lock()[stage.index()] = at;
+        self.stage_stats.lock().phase_mem[stage.index()] = at;
     }
 
     /// A task of `stage` starts now, its frame at `frame` bytes: the workers' scheduling
@@ -385,7 +460,7 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        Running { board: self, stage, slot: None, from_ns: now }
+        Running { board: self, stage, slot: None, ticket: 0, from_ns: now }
     }
 
     /// A task of `stage` starts now, deferring `label` construction so unwatched runs skip both
@@ -418,14 +493,18 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        let slot = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame });
-        if slot.is_none() {
-            self.unslotted.fetch_add(1, Ordering::AcqRel);
-        }
-        Running { board: self, stage, slot, from_ns: now }
+        let claimed = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame, ticket: 0 });
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => {
+                self.unslotted.fetch_add(1, Ordering::AcqRel);
+                (None, 0)
+            }
+        };
+        Running { board: self, stage, slot, ticket, from_ns: now }
     }
 
-    /// A live sub-activity (e.g. Wasmtime proc-macro expansion) starts now: shown in the live TUI
+    /// A live sub-activity (e.g. proc-macro expansion) starts now: shown in the live TUI
     /// and status dumps without modifying stage task counters.
     pub(crate) fn show_activity(
         &self,
@@ -433,23 +512,28 @@ impl<'r> Board<'r> {
         label: Label,
         now: u64,
     ) -> ActivityGuard<'_> {
-        let slot = if self.slots_active.load(Ordering::Relaxed) {
-            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0 })
+        let claimed = if self.slots_active.load(Ordering::Relaxed) {
+            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0, ticket: 0 })
         } else {
             None
         };
-        ActivityGuard { board: self, slot }
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => (None, 0),
+        };
+        ActivityGuard { board: self, slot, ticket }
     }
 
-    fn claim_slot(&self, entry: Slot) -> Option<usize> {
+    fn claim_slot(&self, mut entry: Slot) -> Option<(usize, usize)> {
         let first = self.cursor.fetch_add(1, Ordering::Relaxed);
+        entry.ticket = first;
         for step in 0..SLOTS {
             let at = (first + step) % SLOTS;
             let Some(slot) = self.slots.get(at) else { continue };
             let mut held = slot.lock();
             if held.is_none() {
                 *held = Some(entry);
-                return Some(at);
+                return Some((at, first));
             }
         }
         None
@@ -511,7 +595,23 @@ impl<'r> Board<'r> {
     }
 }
 
-impl Running<'_> {
+impl<'b> Running<'b> {
+    /// Handle for updating this task's live status label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this task's live status label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
+
     /// The task ended now.
     pub(crate) fn end(self, now: u64) {
         let board = self.board;
@@ -573,7 +673,8 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
             Secs(c.cpu_ns.load(Ordering::Acquire))
         )?;
     }
-    let at_end = *board.at_end.lock();
+    let stage_stats = *board.stage_stats.lock();
+    let at_end = stage_stats.at_end;
     for stage in Stage::ALL {
         if at_end[stage.index()].seen {
             crate::engine_memory::at_end_row(stage, &at_end[stage.index()], into)?;
@@ -582,7 +683,7 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
     }
     // A stage's phases' arenas and what the heap kept past them: one line a stage that ran a
     // phase (engine_phase_mem.rs `row`).
-    let phase_mem = *board.phase_mem.lock();
+    let phase_mem = stage_stats.phase_mem;
     for stage in Stage::ALL {
         if phase_mem[stage.index()].phases > 0 {
             crate::engine_phase_mem::row(stage, &phase_mem[stage.index()], into)?;
@@ -646,7 +747,7 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
-    let phase_mem = *board.phase_mem.lock();
+    let phase_mem = board.stage_stats.lock().phase_mem;
     let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
     if let Some(stage) = most {
         let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);
@@ -771,6 +872,33 @@ pub(crate) fn put(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Res
     Ok(())
 }
 
+/// Computes the phase-aware upper bound (`0..=10` bar segments) for `blaze check` so the live
+/// progress bar never prematurely hits `[██████████]` (100%) before `Bodies` and `Lints` are
+/// planned.
+fn check_progress_cap(board: &Board<'_>) -> u8 {
+    let bodies_known = board.counts.get(Stage::Bodies.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    let lints_known = board.counts.get(Stage::Lints.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    if bodies_known == 0 {
+        let mut highest = board.stage().map_or(0, Stage::index);
+        for stage in Stage::ALL {
+            if board.counts.get(stage.index()).is_some_and(|c| c.known.load(Ordering::Acquire) > 0) {
+                highest = highest.max(stage.index());
+            }
+        }
+        return match highest {
+            0 => 1, // Units
+            1 => 3, // Scripts
+            2 => 5, // Outlines
+            3 => 6, // Names
+            _ => 7, // Heads (before Bodies is planned)
+        };
+    }
+    if lints_known == 0 {
+        return 9; // Bodies planned/running; Lints not yet planned
+    }
+    10
+}
+
 /// Publish the board's live grouped activity (`build.rs`, `fetch`, `proc-macro`, Blaze checking)
 /// and aggregate progress counts to `live`.
 pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
@@ -786,13 +914,15 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
     if known_sum == 0 && grouped.active == 0 && board.stage().is_none() {
         return;
     }
+    let progress_cap = check_progress_cap(board);
     let progress = (known_sum > 0).then(|| {
         let done = u32::try_from(done_sum).unwrap_or(u32::MAX);
         let total = u32::try_from(known_sum).unwrap_or(u32::MAX);
         (done, total)
     });
 
-    // Build concise Blaze sub-stage hint (e.g. `names / bodies`).
+    // Build concise Blaze sub-stage hint (e.g. `names / bodies`), falling back to the latest
+    // phase's stage name between phases so transitions before `Bodies`/`Lints` stay informative.
     let mut hint_buf = FixedString::<{ blaze_screen::HINT_BYTES }>::new();
     let mut hint_parts = 0u8;
     for stage in Stage::ALL {
@@ -804,6 +934,9 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
             let _ = hint_buf.write_str(stage_hint_name(stage));
             hint_parts += 1;
         }
+    }
+    if hint_parts == 0 && let Some(stage) = board.stage() {
+        let _ = hint_buf.write_str(stage_hint_name(stage));
     }
     let hint = (!hint_buf.as_str().is_empty()).then_some(hint_buf.as_str());
 
@@ -853,6 +986,7 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
     }
 
     let groups = groups_buf.get(..group_count).unwrap_or(&[]);
+    live.see(blaze_screen::Step::ProgressCap(progress_cap));
     live.see(blaze_screen::Step::Activity(blaze_screen::Activity {
         verb: "checking",
         progress,
@@ -1162,5 +1296,142 @@ mod board_fast_path_tests {
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_some());
         active.end(2100);
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "Drop frees claimed slot");
+    }
+
+    #[test]
+    fn slot_handle_updates_live_label_preserving_from_ns_and_is_noop_when_unwatched_or_stale() {
+        fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
+        assert_copy_send_sync::<SlotHandle<'_>>();
+
+        // 1. SlotHandle::NONE is unwatched and never invokes the formatting closure.
+        let mut called = false;
+        assert!(!SlotHandle::NONE.is_watched());
+        SlotHandle::NONE.set_label(|label| {
+            called = true;
+            let _ = label.write_str("never");
+        });
+        assert!(!called, "SlotHandle::NONE must skip label formatting");
+
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // 2. Unwatched Running and ActivityGuard produce unwatched handles that skip both
+        //    formatting and slot locks.
+        {
+            let _unwatched = SlotsActiveGuard::new(&board, false);
+            let run = board.show(Stage::Scripts, Label::of("serde_derive"), 0, 1_000);
+            let act = board.show_activity(blaze_screen::WorkKind::ProcMacro, Label::of("quote"), 2_000);
+            assert!(!run.handle().is_watched());
+            assert!(!act.handle().is_watched());
+            let mut ran_closure = false;
+            run.set_label(|_| ran_closure = true);
+            act.set_label(|_| ran_closure = true);
+            assert!(!ran_closure, "unwatched guards must skip label formatting");
+            run.end(1_500);
+            drop(act);
+        }
+
+        // 3. Watched Running updates label in place while preserving from_ns, stage, kind, frame.
+        let run = board.show_kind(
+            Stage::Scripts,
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("serde_derive"),
+            4096,
+            5_000_000_000,
+        );
+        let handle = run.handle();
+        assert!(handle.is_watched());
+        let slot_idx = run.slot.expect("watched Running claims a slot");
+        handle.set_label(|label| {
+            let _ = write!(label, "serde_derive · compiling 42/318 · deserialize_struct");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "serde_derive · compiling 42/318 · deserialize_struct");
+            assert_eq!(entry.from_ns, 5_000_000_000, "set_label must preserve from_ns");
+            assert_eq!(entry.stage, Some(Stage::Scripts));
+            assert_eq!(entry.kind, blaze_screen::WorkKind::ProcMacro);
+            assert_eq!(entry.frame, 4096);
+        }
+
+        // Direct `Running::set_label` also updates the same live slot.
+        run.set_label(|label| {
+            let _ = label.write_str("serde_derive · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "serde_derive · linking"
+        );
+
+        // 4. Stale SlotHandle after guard drop is a no-op (both when empty and if slot is reused).
+        run.end(6_000_000_000);
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_after_drop");
+        });
+        assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "stale handle must not re-populate empty slot");
+
+        // Force slot reuse at the same index after wrap-around (`SLOTS`), giving a distinct ticket.
+        board.cursor.store(slot_idx + SLOTS, Ordering::Relaxed);
+        let reused = board.show_activity(
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("tokio_macros"),
+            7_000_000_000,
+        );
+        assert_eq!(reused.slot, Some(slot_idx));
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_clobber");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros",
+            "stale SlotHandle must not clobber a reused slot"
+        );
+
+        // 5. Watched ActivityGuard::handle() and ActivityGuard::set_label() update cleanly.
+        let act_handle = reused.handle();
+        assert!(act_handle.is_watched());
+        act_handle.set_label(|label| {
+            let _ = write!(label, "tokio_macros · compiling 7/19 · expand_main");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "tokio_macros · compiling 7/19 · expand_main");
+            assert_eq!(entry.from_ns, 7_000_000_000);
+            assert_eq!(entry.stage, None);
+        }
+        reused.set_label(|label| {
+            let _ = label.write_str("tokio_macros · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros · linking"
+        );
+        drop(reused);
+    }
+
+    #[test]
+    fn check_progress_cap_stays_below_full_until_bodies_and_lints_are_planned() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // Units + Scripts + Outlines + Names + Heads all finish (`174332/174332`),
+        // while `Bodies` and `Lints` are still unplanned (`known == 0`).
+        let heads_mark = board.phase_began(Stage::Heads, 174_332, 1_000_000_000);
+        board.phase_ended(heads_mark, 174_332, 2_000_000_000);
+        assert!(
+            check_progress_cap(&board) < 10,
+            "bar cap must stay below 100% before Bodies/Lints are planned, got {}",
+            check_progress_cap(&board)
+        );
+        assert_eq!(check_progress_cap(&board), 7);
+
+        // Once Bodies is planned (even if all bodies finish), Lints is still unplanned -> cap at 9.
+        let bodies_mark = board.phase_began(Stage::Bodies, 500, 3_000_000_000);
+        board.phase_ended(bodies_mark, 500, 4_000_000_000);
+        assert_eq!(check_progress_cap(&board), 9);
+
+        // Once Lints is planned too, cap lifts to 10 (100% allowed when finished).
+        let lints_mark = board.phase_began(Stage::Lints, 100, 5_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
+        board.phase_ended(lints_mark, 100, 6_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
     }
 }

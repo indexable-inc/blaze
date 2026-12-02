@@ -23,7 +23,7 @@
 //! Each prints `<what>: clean` or every diagnostic (the about names its node now: rule 19,
 //! blaze-typeck diag/node.rs). Clean both ways points at the walk's larger state (h3), and the
 //! file then prints what the store holds.
-//! It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -222,7 +222,7 @@ fn core_from_prim_the_walks_way() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
@@ -383,7 +383,7 @@ fn core_from_prim_in_the_walks_program() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let new = NewFront { package: "entry", edition: "blaze-2026.11", shelf: Some(&shelf), overflow: OverflowChecks::On };
     let panic = blaze_build::Panic::Unwind;

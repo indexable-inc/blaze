@@ -173,10 +173,10 @@ pub(crate) fn module_text_with_blocks<'a>(
 mod tests {
     use super::module_text;
     use blaze_file_items::nested::scan;
-    use blaze_own::Alloc;
 
     fn made(text: &str) -> std::string::String {
-        let alloc = Alloc::global();
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
         module_text(text, &scan(text, alloc), &mut |_| {}, alloc).as_str().into()
     }
 
@@ -230,7 +230,8 @@ mod tests {
             made(text),
             "mod __blaze_block_0 {\nuse super::*;\nmod __blaze_block_1 {\nuse super::*;\n#[derive(Clone)] enum F { A, B }\n}\nstruct V<'de> { m: P<&'de ()> }\ntype Al = u8;\n}\n"
         );
-        let alloc = Alloc::global();
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
         let krate = blaze_id::CrateItemKey(blaze_id::ContentId::of("a test crate", b"a_block_with_a_type_is_a_module"));
         let body = crate::task::root_key(krate);
         let keys = super::block_modules(krate, body, &scan(text, alloc), alloc);

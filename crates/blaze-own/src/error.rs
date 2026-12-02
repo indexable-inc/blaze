@@ -48,6 +48,7 @@ impl core::error::Error for AllocFailure {}
 #[cold]
 #[inline(never)]
 #[track_caller]
+#[blaze::pure(trusted = "formatting AllocFailure in panic! never blocks, suspends, or mutates ambient state")]
 pub(crate) fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_own: {failure}")
 }
@@ -58,6 +59,7 @@ pub(crate) fn fail(failure: AllocFailure) -> ! {
 #[cold]
 #[inline(never)]
 #[track_caller]
+#[blaze::pure(trusted = "Describe::refusal only reads allocator refusal metadata before panicking; never blocks, suspends, or mutates ambient state")]
 pub(crate) fn fail_in<A: core::alloc::Allocator + ?Sized>(failure: AllocFailure, alloc: &A) -> ! {
     match Describe::refusal(alloc) {
         Some(full) => panic!("blaze_own: {failure}: {full}"),

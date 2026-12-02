@@ -1,9 +1,0 @@
-{
- "id": "H12",
- "date": "2026-11-12",
- "who": "claude-fable-5-2 (Claude Fable 5.2), main agent in Claude Code",
- "task": "Where work runs and where code is written",
- "do": "The Mac (rule 34): builds, checks, tests, the smoke and benchmarks run there, with blaze; Linux-only work runs in CI. One directory (rule 36): the integration checkout on the Mac, /Volumes/Projects/blaze, on the integration branch. All lanes write in it, each in the paths its brief gives it, with no worktree per lane; lanes write and commit only, each committing by path (`git commit -m .. -- <its paths>`, never `git add -A` or `commit -a`) so it never takes another lane's lines, and the main agent builds once and admits each piece onto the last green head. Timings name the load average and alternate base and new.",
- "why": "Ten lane VMs and seventeen worktrees cost a cold build each and an hour of merging; one checkout and one build on one machine do not.",
- "state": "current"
-}

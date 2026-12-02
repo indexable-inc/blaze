@@ -36,7 +36,7 @@
 //! pointer's positions and mapping its bound lifetimes (`Region::Late`); without them (b)'s `s.f = g` and `t.f = g`
 //! are refused (the field's place has no row for the pointer's position).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. The heap is one root of
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. The heap is one root of
 //! the test's own, kept for the process because the world takes `Alloc<'static>` (as
 //! front2_borrows_b14.rs does).
 
@@ -108,7 +108,7 @@ fn root() -> &'static Root {
 fn b15_fn_pointer_binders() {
     let root = root();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/b15/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

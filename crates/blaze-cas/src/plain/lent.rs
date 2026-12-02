@@ -30,7 +30,7 @@ use blaze_mem::Kept;
 use blaze_own::Arc;
 
 use super::arena::{Arena, ArenaView, RunEntry, Visibility};
-use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, Renewed, Report, Sliced};
+use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
 use super::driven::{Driven, HeadIdentity};
 use super::format::record_crc;
 use super::par::{Par, Serial};
@@ -781,17 +781,152 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         Ok(Put::Written)
     }
 
+    /// Batched pre-CRC'd twin of [`Lent::put_parts`] for one `namespace`: takes worker-computed
+    /// `(Key, Tag, &[u8], crc)` items (verified against [`record_crc`] in debug builds), skips
+    /// committed-segment probing completely when the store has zero committed segments, or probes
+    /// mapped segments in parallel through `par` when committed segments exist, preserving exact
+    /// `TwoValues` conflict detection (Rule 21) and durable insertion order (Rule 43).
+    ///
+    /// Returns `Ok(items.len())` on success, or `Err((fail_idx, err))` naming the exact failing
+    /// index.
+    pub fn put_batch_with_crc<P: Par>(
+        &self,
+        namespace: Namespace,
+        items: &[(Key, Tag, &[u8], u32)],
+        par: &P,
+    ) -> Result<usize, (usize, LentError)> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
+        if let Some(why) = inner.store.core().broken() {
+            return Err((0, stopped("checking a put batch against the store")(why.clone())));
+        }
+        if !inner.store.core().writes().contains(&namespace) {
+            return Err((0, LentError::NotWritable { namespace }));
+        }
+        for (idx, &(key, tag, _, _)) in items.iter().enumerate() {
+            if tag == ReservedTag::Pointer.tag() {
+                return Err((idx, LentError::PointerTag { key }));
+            }
+        }
+        let empty_store = inner.store.core().is_empty_for_reads();
+        let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
+            let mut keys: Vec<Key, A> = Vec::with_capacity_in(items.len(), self.alloc.clone());
+            for &(key, _, _, _) in items {
+                keys.push(key);
+            }
+            let hits = inner
+                .store
+                .core()
+                .probe_reads_batch_par(&keys, par)
+                .map_err(|why| (0, stopped("probing committed segments for a put batch")(why)))?;
+            Some(hits)
+        } else {
+            None
+        };
+        let _ = inner.puts.try_reserve(items.len());
+        let _ = inner.order.try_reserve(items.len());
+        for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
+            inner.counts.puts += 1;
+            if let Some(at) = inner.puts.get(&key.0.0).copied() {
+                let kept = inner.kept(&at);
+                if kept == bytes && at.namespace == namespace && at.tag == tag {
+                    inner.counts.puts_same += 1;
+                    continue;
+                }
+                let held = Held { namespace: at.namespace, tag: at.tag, bytes: kept, own: true };
+                return Err((idx, held.against(&key, namespace, tag, bytes)));
+            }
+            if !empty_store {
+                if let Some(ref hits) = par_hits {
+                    match hits.get(idx).copied().flatten() {
+                        None => {}
+                        Some(ReadProbeHit::Held(ns)) => {
+                            if let Some(got) = inner.store.core().held_get_record(ns, &key) {
+                                if got.bytes == bytes && got.tag == tag {
+                                    inner.counts.puts_same += 1;
+                                    continue;
+                                }
+                                let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                                return Err((idx, held.against(&key, namespace, tag, bytes)));
+                            }
+                        }
+                        Some(ReadProbeHit::Mapped(map_idx, entry)) => {
+                            let mapped = inner.store.core().mapped_at(map_idx);
+                            if entry.tag == tag && entry.len as usize == bytes.len() && entry.crc == crc {
+                                let kept = mapped.payload(&entry);
+                                if kept == bytes {
+                                    inner.counts.puts_same += 1;
+                                    continue;
+                                }
+                                let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
+                                return Err((idx, held.against(&key, namespace, tag, bytes)));
+                            }
+                            let kept = mapped.payload(&entry);
+                            let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
+                            return Err((idx, held.against(&key, namespace, tag, bytes)));
+                        }
+                    }
+                } else if let Some(found) = inner
+                    .store
+                    .get(&key)
+                    .map_err(|why| (idx, stopped("checking a put against the store")(why)))?
+                {
+                    let got = inner.store.got(found);
+                    if got.bytes == bytes && got.tag == tag {
+                        inner.counts.puts_same += 1;
+                        continue;
+                    }
+                    let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                    return Err((idx, held.against(&key, namespace, tag, bytes)));
+                }
+            }
+            let (place, block, len) = self
+                .copy_in_with_crc(inner, &key, tag, &[bytes], Some(crc))
+                .map_err(|err| (idx, err))?;
+            let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };
+            inner.puts.insert(key.0.0, at);
+            inner.order.push(key.0.0);
+            inner.uncommitted_bytes += bytes.len() as u64;
+        }
+        Ok(items.len())
+    }
+
     /// The concatenation of `parts` copied into the arena, within a chunk's capacity (`lend`'s
     /// contract), with room reserved for one more put and its place in the order:
     /// `(place, block, len)`. Under `Visibility::InArena`, into the shared arena (made at the
     /// first put after a commit), whole, with one publish (arena.rs `Arena::append`).
     fn copy_in(&self, inner: &mut Inner<D, A>, key: &Key, tag: Tag, parts: &[&[u8]]) -> Result<(Place, u32, u32), LentError> {
+        self.copy_in_with_crc(inner, key, tag, parts, None)
+    }
+
+    fn copy_in_with_crc(
+        &self,
+        inner: &mut Inner<D, A>,
+        key: &Key,
+        tag: Tag,
+        parts: &[&[u8]],
+        pre_crc: Option<u32>,
+    ) -> Result<(Place, u32, u32), LentError> {
         let total: usize = parts.iter().map(|part| part.len()).sum();
         let need = total.div_ceil(16).max(1);
         if let Visibility::InArena { shared } = self.visibility {
-            // The CRC at the put (rule 77): over the parts as they are copied in, so the commit
-            // reads the record once (its layout's copy) and never computes it again.
-            let crc = parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part));
+            // The CRC at the put (rule 77): taken from the worker when precomputed while bytes
+            // were hot in L1/L2 cache, else computed over the parts as they are copied in, so the
+            // commit reads the record once (its layout's copy) and never computes it again.
+            let crc = match pre_crc {
+                Some(crc) => {
+                    debug_assert_eq!(
+                        crc,
+                        parts.iter().fold(record_crc(&key.0, tag, &[]), |c, part| crc32c::extend(c, part)),
+                        "pre-computed CRC must match format::record_crc"
+                    );
+                    crc
+                }
+                None => parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part)),
+            };
             let len = u32::try_from(total).map_err(|_| LentError::Arena { bytes: total })?;
             inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
             inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
@@ -1232,6 +1367,24 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// An index of `keys` filed beside the record `owner` (`Plain::index_beside`).
     pub fn index_beside(&self, owner: Key, keys: &[Key]) -> Result<Key, LentError> {
         self.inner.borrow_mut().store.index_beside(owner, keys).map_err(stopped("putting an index beside a record"))
+    }
+
+    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`Lent::index_beside`] (`Plain::index_beside_presorted`).
+    pub fn index_beside_presorted(&self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, LentError> {
+        self.inner
+            .borrow_mut()
+            .store
+            .index_beside_presorted(owner_beside, bytes, crc)
+            .map_err(stopped("putting a pre-sorted index beside a record"))
+    }
+
+    /// Batched twin of [`Lent::index_beside_presorted`] (`Plain::index_beside_presorted_batch_par`).
+    pub fn index_beside_presorted_batch_par<P: Par>(&self, items: &[(Key, &[u8], u32)], par: &P) -> Result<(), LentError> {
+        self.inner
+            .borrow_mut()
+            .store
+            .index_beside_presorted_batch_par(items, par)
+            .map_err(stopped("putting a batch of pre-sorted indexes beside records"))
     }
 
     /// Every root the generation this store holds names, with its expiry (wall ns): the

@@ -24,7 +24,7 @@
 //! Prints "stalled held_across: E0277 at \"spawn(..)\"" (the covered text, whole),
 //! "stalled dropped_before: clean", "stalled stored Packet: clean; stored Rc<Packet>: E0277 at packet",
 //! "stalled dropped_before (plain check): clean; held_across (plain check): E0277".
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -86,7 +86,7 @@ fn dropped_before() {
 fn an_rc_across_an_await_is_not_send() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -184,7 +184,7 @@ fn main() {}
 "#;
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("open the installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("open the installed toolchain");
     let files = [("/nested/src/main.rs".to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
         name: "nested", dir: "/nested/", root: "/nested/src/main.rs", files: &files,

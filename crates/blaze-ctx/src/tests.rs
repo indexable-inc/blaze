@@ -1,7 +1,9 @@
 //! Comprehensive unit tests for `blaze-ctx`:
 //! - Identifier-aware tokenization (`snake_case`, `CamelCase`, `HTTPServer`, `kebab-case`, `::`)
-//! - BM25 + character 3-gram scoring (morphological variants, status freshness)
-//! - 1-hop typed concept graph expansion (`crate` <-> `design doc` <-> `annoyance`)
+//! - BM25 + character 3-gram scoring (morphological variants, status freshness, `plan:<phase>`)
+//! - 1-hop typed concept graph expansion (`crate` <-> `design doc` <-> fresh KB `applies_to`)
+//! - Native KB JSONL ingestion (`facts.jsonl`, `dead_ends.jsonl`, `baselines.jsonl`), SHA-256 anchor
+//!   freshness, planted-stale exclusion + `--include-stale`, and budgeted KB surfacing
 //! - Dense `EmbeddingStore` cosine similarity, hybrid fusion, and strict error refusal
 //! - Token-budget truncation & lossless `blaze-tab` round-trip/formatting
 //! - Incremental BLAKE3 cache reuse & deterministic `blaze-cbor` round-trip + schema version refusal
@@ -9,11 +11,15 @@
 use blaze_own::{AString, Alloc};
 
 use crate::{
-    CacheError, CrateSnapshot, CrateStatus, CtxIndex, DocStatus, EdgeKind, EmbedError, EmbeddingStore, FileSnapshot,
-    HybridWeights, NodeKind, OutputFormat, QueryOpts, RepoSnapshot, SCHEMA_VERSION, SearchError, area_report,
-    area_to_value, cosine_similarity, doc_outline, domain_map_to_value, estimate_tokens, extract_trigrams,
-    outline_to_value, render_value, search, search_result_to_value, tokenize,
+    AREA_KB_BUDGET_TOKENS, AREA_KB_MAX_ENTRIES, AreaOpts, CacheError, CrateSnapshot, CrateStatus, CtxIndex,
+    DocStatus, EdgeKind, EmbedError, EmbeddingStore, FileSnapshot, HybridWeights, NodeKind, NoteKind, OutputFormat,
+    QueryOpts, RepoSnapshot, SCHEMA_VERSION, SearchError, area_report, area_to_value, collect_kb_anchor_paths,
+    cosine_similarity, doc_outline, domain_map_to_value, estimate_tokens, extract_trigrams, outline_to_value,
+    render_value, search, search_result_to_value, tokenize,
 };
+
+const ANCHOR_TY_LIB_HASH: [u8; 32] = [0xab; 32];
+const ANCHOR_REFINED_DOC_HASH: [u8; 32] = [0x12; 32];
 
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -92,6 +98,8 @@ description = "Old parked legacy crate kept out of workspace."
             path: "docs/v2/plan/design/refined-values.md",
             bytes: br#"---
 status: plan
+phase: partial
+unbuilt: [crates/blaze-ty/src/narrow.rs, crates/blaze-ty/src/proof.rs]
 summary: "Refinement types, terminal persistence proofs, and deterministic serialization of refined values."
 date: 2026-11-25
 ---
@@ -139,44 +147,48 @@ Superseded refinement serialization notes.
         },
     ];
 
-    let howtos = [FileSnapshot {
-        path: "agents/howto/H-ty-check.json",
-        bytes: br#"{
-  "id": "H-ty-check",
-  "date": "2026-11-22",
-  "task": "Run targeted blaze-ty refinement tests fast",
-  "do": "Use blaze test crates/blaze-ty to check refinement predicates.",
-  "why": "Avoids cold cargo rebuilds.",
-  "state": "current"
-}"#,
-    }];
+    let kb_facts = FileSnapshot {
+        path: "agents/kb/facts.jsonl",
+        bytes: br#"{"id":"ty-serial-gotcha","kind":"gotcha","summary":"Forgetting deterministic key ordering in blaze-ty broke CBOR round-trip.","detail":"Always route through blaze-data and blaze-cbor when persisting RefinedType.","crates":["blaze-ty"],"symbols":["RefinedType"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"},"verified_date":"2026-11-24"}
+{"id":"ty-test-howto","kind":"howto","summary":"Run targeted blaze-ty refinement tests fast with blaze test -p blaze-ty.","detail":"Avoids cold rebuilds when checking PredicateKind.","crates":["blaze-ty"],"symbols":["PredicateKind"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"},"verified_date":"2026-11-25"}
+{"id":"ty-stale-gotcha","kind":"gotcha","summary":"Planted stale quantum-flux warning for blaze-ty that must stay hidden by default.","detail":"Stale anchor hash mismatch should suppress quantum-flux note unless --include-stale.","crates":["blaze-ty"],"symbols":["QuantumFluxStale"],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"},"verified_date":"2026-11-10"}
+{"id":"host-arm64-invariant","kind":"invariant","scope":"host","summary":"Apple Silicon host invariant: run all agent builds and tests on the Mac.","detail":"Host-scoped facts stay fresh without file path_hashes.","crates":["blaze-data"],"symbols":[],"paths":[],"path_hashes":{},"verified_date":"2026-11-26"}
+"#,
+    };
 
-    let annoyances = [FileSnapshot {
-        path: "agents/annoyances/A-ty-serial.json",
-        bytes: br#"{
-  "id": "A-ty-serial",
-  "date": "2026-11-24",
-  "area": "crates/blaze-ty refinement serialization",
-  "annoyance": "Forgetting deterministic key ordering in blaze-ty broke CBOR round-trip.",
-  "workaround": "Always route through blaze-data and blaze-cbor.",
-  "state": "open"
-}"#,
-    }];
+    let kb_dead_ends = FileSnapshot {
+        path: "agents/kb/dead_ends.jsonl",
+        bytes: br#"{"id":"ty-hashmap-dead-end","crates":["blaze-ty"],"paths":["crates/blaze-ty/src/lib.rs"],"symbols":["RefinedType"],"tried":"Using randomized hash ordering for serialized refinement predicates.","root_cause":"Non-deterministic CBOR output breaks BLAKE3 content identity.","measured_effect":"Cache misses on every run.","date":"2026-11-25"}
+"#,
+    };
+
+    let kb_baselines = FileSnapshot {
+        path: "agents/kb/baselines.jsonl",
+        bytes: br#"{"id":"m5max-noop-check","workload":"noop_startup_check","wall_ms":4.69,"rss_mb":7.9,"machine":"Apple M5 Max","cores":18,"floor_note":"Within 2.9 ms of /usr/bin/true OS spawn floor","date":"2026-11-26"}
+"#,
+    };
+
+    let anchors = [
+        ("crates/blaze-ty/src/lib.rs", ANCHOR_TY_LIB_HASH),
+        ("docs/v2/plan/design/refined-values.md", ANCHOR_REFINED_DOC_HASH),
+    ];
 
     let excluded = ["crates/blaze-hvbox", "crates/blaze-parked-old"];
     let snap = RepoSnapshot {
         excluded_paths: &excluded,
         crates: &crates,
         docs: &docs,
-        howtos: &howtos,
-        annoyances: &annoyances,
+        kb_facts: Some(kb_facts),
+        kb_dead_ends: Some(kb_dead_ends),
+        kb_baselines: Some(kb_baselines),
+        anchor_sha256: &anchors,
     };
 
     let (index, stats) = CtxIndex::build_incremental(None, &snap, alloc);
     assert_eq!(stats.total_crates, 4);
     assert_eq!(stats.total_docs, 3);
-    assert_eq!(stats.total_notes, 2);
-    assert_eq!(stats.reindexed, 9);
+    assert_eq!(stats.total_notes, 6);
+    assert_eq!(stats.reindexed, 13);
     assert_eq!(stats.reused, 0);
     index
 }
@@ -217,7 +229,7 @@ fn markdown_outline_skips_code_fences_and_computes_exact_line_ranges() {
     let a = heap();
     let index = fixture_index(a);
     let outline = doc_outline(&index, "refined-values.md", a).expect("outline should find refined-values.md");
-    assert_eq!(outline.status.as_str(), "plan");
+    assert_eq!(outline.status.as_str(), "plan:partial");
     assert_eq!(outline.headings.len(), 3);
     assert_eq!(outline.headings[0].heading.as_str(), "Refined Values");
     assert_eq!(outline.headings[0].level, 1);
@@ -229,6 +241,17 @@ fn markdown_outline_skips_code_fences_and_computes_exact_line_ranges() {
     assert!(outline.headings.as_slice().iter().all(|h| !h.heading.as_str().contains("comment")));
     // Verify `ptr` format `path#Lstart-Lend`.
     assert!(outline.headings[1].ptr.as_str().starts_with("docs/v2/plan/design/refined-values.md#L"));
+
+    // Verify DocNode phase and unbuilt_count front-matter parsing.
+    let plan_doc = index
+        .docs
+        .as_slice()
+        .iter()
+        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .unwrap();
+    assert_eq!(plan_doc.status, DocStatus::Plan);
+    assert_eq!(plan_doc.phase.as_deref(), Some("partial"));
+    assert_eq!(plan_doc.unbuilt_count, 2);
 
     // Verify crate statuses were classified accurately.
     let ty = index.crates.as_slice().iter().find(|c| c.name.as_str() == "blaze-ty").unwrap();
@@ -247,26 +270,49 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
     let a = heap();
     let index = fixture_index(a);
 
-    // Confirm typed graph edges exist between crate, design doc, and annoyance.
+    // Confirm typed graph edges exist between crate, design doc, and fresh KB notes (`applies_to`),
+    // and that stale KB notes do NOT emit graph edges.
     assert!(index.edges.as_slice().iter().any(|e| {
         e.from.as_str() == "crate:blaze-ty"
             && e.to.as_str() == "doc:docs/v2/plan/design/refined-values.md"
             && e.kind == EdgeKind::DesignedBy
     }));
     assert!(index.edges.as_slice().iter().any(|e| {
-        e.from.as_str() == "note:annoyance:A-ty-serial"
+        e.from.as_str() == "note:gotcha:ty-serial-gotcha"
             && e.to.as_str() == "crate:blaze-ty"
-            && e.kind == EdgeKind::AnnoyancesFor
+            && e.kind == EdgeKind::AppliesTo
     }));
+    assert!(index.edges.as_slice().iter().any(|e| {
+        e.from.as_str() == "note:dead_end:ty-hashmap-dead-end"
+            && e.to.as_str() == "crate:blaze-ty"
+            && e.kind == EdgeKind::AppliesTo
+    }));
+    assert!(
+        index
+            .edges
+            .as_slice()
+            .iter()
+            .all(|e| e.from.as_str() != "note:gotcha:ty-stale-gotcha"),
+        "stale KB notes must not emit graph edges"
+    );
 
     // Query with morphological variant ("persisted" vs "persistence") should rank refined-values.md high,
     // ahead of superseded old-types.md, and pinpoint exact heading slices.
     let opts = QueryOpts::new("terminal persisted refinement serialization", 2000);
     let res = search(&index, &opts, a).expect("search should succeed");
     assert!(!res.hits.is_empty());
-    let top_ids: alloc::vec::Vec<&str> =res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
+    let top_ids: alloc::vec::Vec<&str> = res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
     assert!(top_ids.contains(&"doc:docs/v2/plan/design/refined-values.md"));
     assert!(top_ids.contains(&"crate:blaze-ty"));
+
+    // Plan doc with `phase: partial` renders `plan:partial` in hits and sections.
+    let plan_hit = res
+        .hits
+        .as_slice()
+        .iter()
+        .find(|h| h.id.as_str() == "doc:docs/v2/plan/design/refined-values.md")
+        .unwrap();
+    assert_eq!(plan_hit.status.as_str(), "plan:partial");
 
     // Current/plan refined-values.md must outrank superseded old-types.md.
     let pos_plan = top_ids
@@ -358,10 +404,13 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
         index.docs.len(),
         index.notes.len(),
         index.edges.len(),
+        index.kb_summary(),
         a,
     );
     let map_tab = render_value(&map_val, OutputFormat::Tab, a).unwrap();
     let map_json = render_value(&map_val, OutputFormat::Json, a).unwrap();
+    assert!(map_tab.as_str().contains("agents/LIVE_REALITY.md"));
+    assert!(map_tab.as_str().contains("kb_fresh"));
     // `blaze-tab` must be strictly more compact than JSON!
     assert!(
         map_tab.len() < map_json.len(),
@@ -377,10 +426,10 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
     let outline_tab = render_value(&outline_val, OutputFormat::Tab, a).unwrap();
     assert_eq!(blaze_tab::read(outline_tab.as_bytes(), blaze_tab::Limits::SHIPPED, a).unwrap(), outline_val);
 
-    let area = area_report(&index, "blaze-ty", a);
+    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a);
     assert!(area.found_crate);
     assert!(!area.design_docs.is_empty());
-    assert!(!area.notes.is_empty());
+    assert!(!area.kb.is_empty());
     let area_val = area_to_value(&area, a);
     let area_tab = render_value(&area_val, OutputFormat::Tab, a).unwrap();
     assert_eq!(blaze_tab::read(area_tab.as_bytes(), blaze_tab::Limits::SHIPPED, a).unwrap(), area_val);
@@ -401,6 +450,24 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
     assert_eq!(loaded.notes.len(), index.notes.len());
     assert_eq!(loaded.edges.len(), index.edges.len());
     assert_eq!(loaded.embeddings.get("crate:blaze-ty"), Some(&[0.25f32, 0.75][..]));
+    // Verify v2 fields survived CBOR round-trip intact.
+    let loaded_plan = loaded
+        .docs
+        .as_slice()
+        .iter()
+        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .unwrap();
+    assert_eq!(loaded_plan.phase.as_deref(), Some("partial"));
+    assert_eq!(loaded_plan.unbuilt_count, 2);
+    let loaded_stale = loaded
+        .notes
+        .as_slice()
+        .iter()
+        .find(|n| n.note_id.as_str() == "ty-stale-gotcha")
+        .unwrap();
+    assert!(!loaded_stale.fresh);
+    assert_eq!(loaded_stale.line, 3);
+    assert_eq!(loaded_stale.ptr(a).as_str(), "agents/kb/facts.jsonl#L3-L3");
     let cbor2 = loaded.to_cbor();
     assert_eq!(cbor1.as_slice(), cbor2.as_slice(), "CBOR encoding must be bit-for-bit deterministic");
 
@@ -426,13 +493,15 @@ Everything kept is a record keyed by BLAKE3.
         excluded_paths: &[],
         crates: &[],
         docs: &updated_docs,
-        howtos: &[],
-        annoyances: &[],
+        kb_facts: None,
+        kb_dead_ends: None,
+        kb_baselines: None,
+        anchor_sha256: &[],
     };
     let (index2, stats2) = CtxIndex::build_incremental(Some(&loaded), &snap2, a);
     assert_eq!(stats2.reused, 1, "unchanged bottom.md should be reused via BLAKE3 hash");
     assert_eq!(stats2.reindexed, 1, "changed refined-values.md should be reindexed");
-    assert_eq!(stats2.removed, 7, "4 crates + 1 doc + 2 notes removed");
+    assert_eq!(stats2.removed, 11, "4 crates + 1 doc + 6 KB notes removed");
     assert_eq!(index2.docs.len(), 2);
 
     // Schema version mismatch is refused with typed CacheError::SchemaVersionMismatch.
@@ -446,6 +515,230 @@ Everything kept is a record keyed by BLAKE3.
         Err(CacheError::SchemaVersionMismatch { found: 999, expected: SCHEMA_VERSION }) => {}
         other => panic!("expected SchemaVersionMismatch, got {:?}", other.err()),
     }
+}
+
+#[test]
+fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
+    let a = heap();
+    let index = fixture_index(a);
+
+    // Verify top-level KB summary counters (5 fresh: 2 anchored facts + 1 host-scoped fact +
+    // 1 dead_end + 1 baseline; 1 stale: planted hash mismatch).
+    let kb_sum = index.kb_summary();
+    assert_eq!(kb_sum.fresh, 5);
+    assert_eq!(kb_sum.stale, 1);
+    assert_eq!(kb_sum.dead_ends, 1);
+    assert_eq!(kb_sum.baselines, 1);
+
+    // `area blaze-ty` surfaces fresh KB entries in priority order: DeadEnd > Gotcha > Invariant > Howto,
+    // with exact Level-2 `agents/kb/<file>.jsonl#L<line>-L<line>` pointers and within budget.
+    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a);
+    assert_eq!(area.kb_stale_omitted, 1, "planted stale fact must increment kb_stale_omitted");
+    assert_eq!(area.kb.len(), 3);
+    assert_eq!(area.kb[0].kind.as_str(), "dead_end");
+    assert_eq!(area.kb[0].note_id.as_str(), "ty-hashmap-dead-end");
+    assert_eq!(area.kb[0].ptr.as_str(), "agents/kb/dead_ends.jsonl#L1-L1");
+    assert_eq!(area.kb[1].kind.as_str(), "gotcha");
+    assert_eq!(area.kb[1].note_id.as_str(), "ty-serial-gotcha");
+    assert_eq!(area.kb[1].ptr.as_str(), "agents/kb/facts.jsonl#L1-L1");
+    assert_eq!(area.kb[2].kind.as_str(), "howto");
+    assert_eq!(area.kb[2].note_id.as_str(), "ty-test-howto");
+    assert_eq!(area.kb[2].ptr.as_str(), "agents/kb/facts.jsonl#L2-L2");
+    assert!(area.kb.len() <= AREA_KB_MAX_ENTRIES);
+
+    // Verify `area` design_docs render `plan:partial` for refined-values.md.
+    let plan_area_doc = area
+        .design_docs
+        .as_slice()
+        .iter()
+        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .unwrap();
+    assert_eq!(plan_area_doc.status.as_str(), "plan:partial");
+
+    // Verify `area` KB section stays strictly <= 350 tokens even when > 5 fresh KB entries match.
+    let area_val = area_to_value(&area, a);
+    if let blaze_data::Value::Map(m) = &area_val
+        && let Some(kb_val) = m.get("kb")
+    {
+        let kb_tab = render_value(kb_val, OutputFormat::Tab, a).unwrap();
+        assert!(
+            estimate_tokens(kb_tab.as_str()) <= AREA_KB_BUDGET_TOKENS,
+            "area kb section exceeded 350 tokens"
+        );
+    }
+
+    // `query` auto-surfaces fresh KB entries matching directly or via 1-hop `applies_to` within budget.
+    let res = search(&index, &QueryOpts::new("blaze-ty CBOR refinement", 2000), a).unwrap();
+    assert!(res.used_tokens <= res.budget_tokens);
+    let kb_hits: alloc::vec::Vec<_> = res.hits.as_slice().iter().filter(|h| h.kind.is_kb()).collect();
+    assert!(!kb_hits.is_empty(), "expected fresh KB entries to auto-surface in query");
+    assert!(kb_hits.len() <= 5);
+    assert!(kb_hits.iter().any(|h| h.id.as_str() == "note:gotcha:ty-serial-gotcha"));
+    assert!(kb_hits.iter().any(|h| h.id.as_str() == "note:dead_end:ty-hashmap-dead-end"));
+    assert!(kb_hits.iter().all(|h| h.status.as_str() == "fresh"));
+    assert!(kb_hits.iter().all(|h| h.ptr.as_str().contains(".jsonl#L")));
+
+    // Host-scoped invariant with empty `path_hashes` is fresh and surfaced in `area blaze-data`.
+    let data_area = area_report(&index, "blaze-data", AreaOpts::default(), a);
+    assert!(data_area.kb.as_slice().iter().any(|n| {
+        n.note_id.as_str() == "host-arm64-invariant" && n.kind.as_str() == "invariant" && n.state.as_str() == "fresh"
+    }));
+}
+
+#[test]
+fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
+    let a = heap();
+    let index = fixture_index(a);
+
+    // Verify anchor path scanner finds the anchored path from facts.jsonl.
+    let sample_facts = br#"{"id":"x","path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"}}"#;
+    let scanned = collect_kb_anchor_paths(&[sample_facts], a);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].as_str(), "crates/blaze-ty/src/lib.rs");
+
+    // 1. Default `area` excludes the planted stale fact and increments `kb_stale_omitted`.
+    let area_default = area_report(&index, "blaze-ty", AreaOpts::default(), a);
+    assert_eq!(area_default.kb_stale_omitted, 1);
+    assert!(
+        area_default.kb.as_slice().iter().all(|n| n.note_id.as_str() != "ty-stale-gotcha"),
+        "planted stale fact must be excluded from area by default"
+    );
+
+    // 2. `area` with `include_stale: true` surfaces the planted stale fact marked `"stale"`.
+    let area_stale = area_report(&index, "blaze-ty", AreaOpts { include_stale: true }, a);
+    assert_eq!(area_stale.kb_stale_omitted, 0);
+    assert!(
+        area_stale
+            .kb
+            .as_slice()
+            .iter()
+            .any(|n| n.note_id.as_str() == "ty-stale-gotcha" && n.state.as_str() == "stale"),
+        "planted stale fact must surface in area when include_stale=true"
+    );
+
+    // 3. Default `query` directly naming the planted stale fact's unique token excludes it
+    //    and increments `kb_stale_omitted`.
+    let q_default = QueryOpts::new("QuantumFluxStale quantum-flux", 2000);
+    let res_default = search(&index, &q_default, a).unwrap();
+    assert_eq!(res_default.kb_stale_omitted, 1);
+    assert!(
+        res_default.hits.as_slice().iter().all(|h| h.id.as_str() != "note:gotcha:ty-stale-gotcha"),
+        "planted stale fact must be excluded from query by default"
+    );
+
+    // 4. `query` with `include_stale: true` surfaces the planted stale fact.
+    let mut q_stale = QueryOpts::new("QuantumFluxStale quantum-flux", 2000);
+    q_stale.include_stale = true;
+    let res_stale = search(&index, &q_stale, a).unwrap();
+    assert_eq!(res_stale.kb_stale_omitted, 0);
+    let stale_hit = res_stale
+        .hits
+        .as_slice()
+        .iter()
+        .find(|h| h.id.as_str() == "note:gotcha:ty-stale-gotcha")
+        .expect("planted stale fact must surface in query when include_stale=true");
+    assert_eq!(stale_hit.kind, NodeKind::Gotcha);
+    assert_eq!(stale_hit.status.as_str(), "stale");
+    assert_eq!(stale_hit.ptr.as_str(), "agents/kb/facts.jsonl#L3-L3");
+
+    // 5. Changing an anchor SHA-256 while `facts.jsonl` bytes stay unchanged invalidates KB reuse
+    //    and flips freshness cleanly (Rule 21).
+    let facts_only = FileSnapshot {
+        path: "agents/kb/facts.jsonl",
+        bytes: br#"{"id":"flip-check","kind":"invariant","summary":"Anchored invariant.","detail":"Detail.","crates":["blaze-ty"],"symbols":[],"paths":["crates/blaze-ty/src/lib.rs"],"path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"}}"#,
+    };
+    let snap_fresh = RepoSnapshot {
+        excluded_paths: &[],
+        crates: &[],
+        docs: &[],
+        kb_facts: Some(facts_only),
+        kb_dead_ends: None,
+        kb_baselines: None,
+        anchor_sha256: &[("crates/blaze-ty/src/lib.rs", ANCHOR_TY_LIB_HASH)],
+    };
+    let (idx_fresh, _) = CtxIndex::build_incremental(None, &snap_fresh, a);
+    assert_eq!(idx_fresh.notes.len(), 1);
+    assert_eq!(idx_fresh.notes[0].kind, NoteKind::Invariant);
+    assert!(idx_fresh.notes[0].fresh);
+
+    let snap_drifted = RepoSnapshot {
+        excluded_paths: &[],
+        crates: &[],
+        docs: &[],
+        kb_facts: Some(FileSnapshot { path: "agents/kb/facts.jsonl", bytes: snap_fresh.kb_facts.as_ref().unwrap().bytes }),
+        kb_dead_ends: None,
+        kb_baselines: None,
+        anchor_sha256: &[("crates/blaze-ty/src/lib.rs", [0xee; 32])],
+    };
+    let (idx_drifted, drift_stats) = CtxIndex::build_incremental(Some(&idx_fresh), &snap_drifted, a);
+    assert_eq!(drift_stats.reused, 0, "anchor hash drift must invalidate cached KB note");
+    assert_eq!(drift_stats.reindexed, 1);
+    assert!(!idx_drifted.notes[0].fresh, "fact must flip to stale after anchor file hash drifts");
+}
+
+#[test]
+fn doc_node_plan_phase_renders_plan_colon_phase() {
+    const PARTIAL_DOC: &str = concat!("docs/", "v2/plan/design/partial-feature.md");
+    const PLAIN_DOC: &str = concat!("docs/", "v2/plan/design/plain-plan.md");
+    let a = heap();
+    let docs = [
+        FileSnapshot {
+            path: PARTIAL_DOC,
+            bytes: br#"---
+status: plan
+phase: partial
+unbuilt: [crates/foo, crates/bar, crates/baz]
+summary: "Partial feature plan with phase metadata."
+---
+# Partial Feature
+Details about partial phase rendering.
+"#,
+        },
+        FileSnapshot {
+            path: PLAIN_DOC,
+            bytes: br#"---
+status: plan
+summary: "Plan without explicit phase."
+---
+# Plain Plan
+Details without phase.
+"#,
+        },
+    ];
+    let snap = RepoSnapshot {
+        excluded_paths: &[],
+        crates: &[],
+        docs: &docs,
+        kb_facts: None,
+        kb_dead_ends: None,
+        kb_baselines: None,
+        anchor_sha256: &[],
+    };
+    let (index, _) = CtxIndex::build_incremental(None, &snap, a);
+
+    let partial_outline = doc_outline(&index, "partial-feature.md", a).unwrap();
+    assert_eq!(partial_outline.status.as_str(), "plan:partial");
+
+    let plain_outline = doc_outline(&index, "plain-plan.md", a).unwrap();
+    assert_eq!(plain_outline.status.as_str(), "plan");
+
+    let res = search(&index, &QueryOpts::new("partial feature phase metadata", 2000), a).unwrap();
+    let hit = res
+        .hits
+        .as_slice()
+        .iter()
+        .find(|h| h.id.as_str() == concat!("doc:docs/", "v2/plan/design/partial-feature.md"))
+        .unwrap();
+    assert_eq!(hit.status.as_str(), "plan:partial");
+
+    let area = area_report(&index, "partial-feature", AreaOpts::default(), a);
+    let doc_row = area
+        .design_docs
+        .as_slice()
+        .iter()
+        .find(|d| d.path.as_str() == PARTIAL_DOC)
+        .unwrap();
+    assert_eq!(doc_row.status.as_str(), "plan:partial");
 }
 
 #[test]

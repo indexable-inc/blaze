@@ -9,7 +9,7 @@
 //! | work on parts of one slice or table at once | [`crate::par`] |
 //! | build a table, then share it read-only | [`Building`] then [`Frozen`] |
 //! | readers that never block a writer who replaces the whole value | [`Swap`] |
-//! | compute a key once while others asking for it wait | [`Flight`] |
+//! | compute a key once while others asking for it wait | [`Flight`], [`ShardedFlight`] |
 //! | make one value once while others asking for it wait | [`Once`] |
 //! | cache a pure function's value per key, shared by threads, never waiting | [`Memo`] (its compute [`Immutable`]) |
 //! | hand values from one task to another | [`Chan`] (bounded only) |
@@ -57,6 +57,7 @@ pub mod flight;
 pub mod freeze;
 pub mod home;
 pub mod ranks;
+pub mod sharded_flight;
 #[expect(unsafe_code, reason = "`Swap`'s published pointer and its reclamation, with their SAFETY")]
 pub mod swap;
 // A value made once by its first asker while the others wait through their `Cx`.
@@ -81,6 +82,7 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
+pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 
 pub use crate::own::{LocalShared, Released, Shared};

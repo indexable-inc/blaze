@@ -106,7 +106,10 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// carrying `#[link(wasm_import_module = ...)]` so same-program `export_shim` binding never binds
 /// WebAssembly host imports (e.g. `blaze_seed::unlink`) to same-program POSIX `#[no_mangle]`
 /// definitions; a version-19 record is refused the same way.
-const VERSION: u32 = 20;
+/// 21: D189 persists each macro row's `MacroEffect` (`0..=3`: bit 0 = `emits_surface`, bit 1 =
+/// `binds_at_top`) in byte 67 of `MACRO_ROW` (zero row growth); a version-20 record is refused
+/// the same way.
+const VERSION: u32 = 21;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -561,7 +564,7 @@ pub fn foreign_abi<'t>(names: &CrateNames<'t>, at: At, idx: ItemIndex, item: Ite
 /// The ABI of the `extern` block enclosing macro call `call` in `names`, if any (walking out
 /// through enclosing macro calls via `CallSrc::place`). Used by `blaze-ladder`'s native-link
 /// collector (`front2/links.rs`) when walking attribute-macro expansions whose input item was
-/// skipped inside an `extern` block (e.g. `wasmtime`'s `#[versioned_link]`).
+/// skipped inside an `extern` block (e.g. a `#[versioned_link]` attribute macro).
 pub fn call_foreign_abi<'t>(names: &CrateNames<'t>, call: ItemKey) -> Result<Option<&'t str>, ItemsRecordError> {
     let Some(place) = names.tables.calls.get(&call).and_then(|src| src.place) else {
         return Ok(None);
@@ -1066,6 +1069,19 @@ pub fn encode_with<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>, hea
 }
 
 pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>, heads: &H, include_grain: bool, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    encode_with_effects(names, heads, include_grain, None, alloc)
+}
+
+/// [`encode_with_opts`], optionally supplying precomputed sorted `(def, MacroEffect)` pairs (D189,
+/// e.g. resolved against dependency `DepRecord`s). When `None`, effects are computed from `names`
+/// alone (conservative `ANY` for cross-crate `$crate` calls).
+pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
+    names: &'n CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+    alloc: Alloc<'b>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> {
     let tables = &names.tables;
     if names.files.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's files" });
@@ -1089,7 +1105,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
     impls.sort_by(|a, b| (a.trait_path.as_bytes(), a.module, a.key).cmp(&(b.trait_path.as_bytes(), b.module, b.key)));
     #[cfg(test)]
     if plant::is(plant::Plant::DropImpl) && !impls.is_empty() {
-        impls.remove(0);
+        impls.remove_shift(0);
     }
 
     // The modules: those `Names::modules` lists (walked, then made), and any other key a row
@@ -1593,7 +1609,17 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
         put32(&mut lang_rows, name.1);
     }
 
-    // Macro definitions by key: where the body is, never its bytes.
+    // Macro definitions by key: where the body is, never its bytes, plus persisted `MacroEffect`.
+    let computed_effects = if effects.is_none() && !macros.is_empty() {
+        Some(crate::macro_effect::compute_crate_effects(names, None, alloc))
+    } else {
+        None
+    };
+    let effects_slice: &[(ItemKey, blaze_file_items::nested::MacroEffect)] = match (effects, computed_effects.as_ref()) {
+        (Some(e), _) => e,
+        (None, Some(c)) => c.as_slice(),
+        (None, None) => &[],
+    };
     let mut macro_rows = RecordBytes::with_capacity_in(macros.len().saturating_mul(MACRO_ROW).next_multiple_of(ALIGN), alloc);
     for key in macros.iter() {
         let m = &tables.macros[key];
@@ -1628,11 +1654,16 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             MacroBody::Proc { kind, helpers } => ((NONE, 0, 0), strings.put(helpers)?, BODY_PROC, kind.byte()),
             MacroBody::BuiltinDerive { helpers } => ((NONE, 0, 0), strings.put(helpers)?, BODY_BUILTIN_DERIVE, 0),
         };
+        let effect = effects_slice
+            .binary_search_by_key(key, |e| e.0)
+            .ok()
+            .map_or(blaze_file_items::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
+        let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&key.0.0);
         for n in [module_at(m.module)?, name.0, name.1, body.0, body.1, body.2, second.0, second.1] {
             put32(&mut macro_rows, n);
         }
-        macro_rows.extend_from_slice(&[kind, flags, sub, 0]);
+        macro_rows.extend_from_slice(&[kind, flags, sub, effect_byte]);
         let outline = match at {
             Some(At::File(_)) => tables.texts[key].0.item.0,
             _ => 0,
@@ -2155,7 +2186,7 @@ pub enum MacroBodyAt<'a> {
     BuiltinDerive { helpers: &'a str },
 }
 
-/// A macro definition: [`MacroSrc`] with its body's place for its text.
+/// A macro definition: [`MacroSrc`] with its body's place for its text and persisted [`MacroEffect`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacroRow<'a> {
     pub key: ItemKey,
@@ -2164,6 +2195,7 @@ pub struct MacroRow<'a> {
     pub export: bool,
     pub local_inner: bool,
     pub dollar_crate: Option<CrateItemKey>,
+    pub effect: blaze_file_items::nested::MacroEffect,
     pub body: MacroBodyAt<'a>,
 }
 
@@ -3238,12 +3270,23 @@ impl<'a> ItemsRecord<'a> {
         self.macro_row(key_at(self.bytes, self.row(T_MACROS, i)))
     }
 
+    /// The persisted [`blaze_file_items::nested::MacroEffect`] of macro `def` (D189, `ItemsRecord`
+    /// v21), read in O(log M) without opening any source file or re-lexing macro text.
+    pub fn macro_effect(&self, def: ItemKey) -> Result<Option<blaze_file_items::nested::MacroEffect>, ItemsRecordError> {
+        let Some(i) = self.find(T_MACROS, def) else { return Ok(None) };
+        let (b, r) = (self.bytes, self.row(T_MACROS, i));
+        let byte = b[r + 67];
+        let effect = crate::macro_effect::decode_effect(byte).ok_or(ItemsRecordError::Byte { what: "a macro effect", byte })?;
+        Ok(Some(effect))
+    }
+
     /// The macro definition `def` (question 21): its name, module, export marks and where its
     /// body is.
     pub fn macro_row(&self, def: ItemKey) -> Result<Option<MacroRow<'a>>, ItemsRecordError> {
         let Some(i) = self.find(T_MACROS, def) else { return Ok(None) };
         let (b, r) = (self.bytes, self.row(T_MACROS, i));
-        let (kind, flags, sub) = (b[r + 64], b[r + 65], b[r + 66]);
+        let (kind, flags, sub, effect_byte) = (b[r + 64], b[r + 65], b[r + 66], b[r + 67]);
+        let effect = crate::macro_effect::decode_effect(effect_byte).ok_or(ItemsRecordError::Byte { what: "a macro effect", byte: effect_byte })?;
         let code = le32(b, r + 44);
         let (second_at, second_len) = (le32(b, r + 56), le32(b, r + 60));
         let (first, params) = match self.at_of(code)? {
@@ -3287,6 +3330,7 @@ impl<'a> ItemsRecord<'a> {
             export: flags & EXPORT != 0,
             local_inner: flags & LOCAL_INNER != 0,
             dollar_crate: if flags & HAS_DOLLAR_CRATE != 0 { Some(CrateItemKey(id_at(b, r + 72))) } else { None },
+            effect,
             body,
         }))
     }
@@ -3886,7 +3930,7 @@ mod twins {
             for row in krate.values.iter() {
                 match record.attr_value(row.item, row.attr).expect("read attr value").expect("present") {
                     Ok(s) if s.len() > 240 => ok_long += 1,
-                    Err(w) if w.len() > 240 => err_long += 1,
+                    Err(crate::attr_values::RowRefusal::Recorded(w)) if w.len() > 240 => err_long += 1,
                     other => panic!("unexpected attr value round-trip: {other:?}"),
                 }
             }

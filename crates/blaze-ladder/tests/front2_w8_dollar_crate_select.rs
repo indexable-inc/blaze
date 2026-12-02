@@ -3,7 +3,7 @@
 //! whose entry arm expands to `$crate::select!(@{ .. })`, which normalises one branch per step
 //! the same way, until the last step writes `{ #[doc(hidden)] mod __tokio_select_util { .. }
 //! let mut disabled: __tokio_select_util::Mask = ..; .. }`. Through the real front end with the
-//! installed toolchain (`$HOME/.blaze/v2/toolchain`, as tests/front2_macro_block_mods.rs).
+//! installed toolchain (`$HOME/.blaze/toolchain`, as tests/front2_macro_block_mods.rs).
 //!
 //! The Reference, "Statements", "Item declarations" [statement.item.scope]: "Declaring an item
 //! within a statement block restricts its scope to the block containing the statement."
@@ -100,7 +100,7 @@ enum Outcome {
 /// Lowers and checks each named body through front2, with the scope table's planted bug.
 fn run(planted: Planted, cases: &[&'static str]) -> Vec<(&'static str, Outcome)> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/w8sel/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

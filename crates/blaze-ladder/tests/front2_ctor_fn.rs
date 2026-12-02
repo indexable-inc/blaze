@@ -399,7 +399,7 @@ fn a_ctor_with_a_drop_field_is_made_over_records() {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, a)));
-    let reader = NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None };
+    let reader = NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None };
     let builder = Builder {
         isa: blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs },
         tier: TierName::Reference,

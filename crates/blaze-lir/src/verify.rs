@@ -26,6 +26,7 @@ use blaze_own::Vec;
 use core::fmt;
 
 use crate::{
+    cfg::CfgAnalysis,
     flags::Ordering,
     func::{
         AsmOperandKind, AsmPieceRec, Block, BlockKind, Conv, Ext, MemAttrsRec, NONE, ParamKind,
@@ -719,163 +720,6 @@ fn block_of<'a, A: Allocator>(view: &View<'_>, alloc: &'a A) -> Vec<u32, &'a A> 
     of
 }
 
-/// What [`semantics`] works from: each block's successors and predecessors, and dominators.
-struct Cfg<'a, A: Allocator> {
-    /// Per block, its immediate dominator; [`NONE`] for an unreachable block, itself for the
-    /// entry.
-    idom: Vec<u32, &'a A>,
-    /// Per block, how many edges lead to it.
-    preds: Vec<u32, &'a A>,
-}
-
-impl<'a, A: Allocator> Cfg<'a, A> {
-    fn of(view: &View<'_>, alloc: &'a A) -> Cfg<'a, A> {
-        let blocks = view.blocks();
-        let mut succ_counts = Vec::with_capacity_in(blocks, alloc);
-        succ_counts.resize(blocks, 0u32);
-        let mut preds = Vec::with_capacity_in(blocks, alloc);
-        preds.resize(blocks, 0u32);
-        let mut total_edges = 0usize;
-        for b in 0..blocks {
-            edges(view, view.terminator(Block(b as u32)), |edge| {
-                succ_counts[b] += 1;
-                preds[edge.to.index()] += 1;
-                total_edges += 1;
-            });
-        }
-        // Flat CSR arrays: zero per-block heap allocations.
-        let mut succ_off = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut pred_off = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut s_acc = 0u32;
-        let mut p_acc = 0u32;
-        for b in 0..blocks {
-            succ_off.push(s_acc);
-            pred_off.push(p_acc);
-            s_acc += succ_counts[b];
-            p_acc += preds[b];
-        }
-        succ_off.push(s_acc);
-        pred_off.push(p_acc);
-
-        let mut succ_cur = Vec::with_capacity_in(blocks, alloc);
-        succ_cur.extend_from_slice(&succ_off[..blocks]);
-        let mut pred_cur = Vec::with_capacity_in(blocks, alloc);
-        pred_cur.extend_from_slice(&pred_off[..blocks]);
-
-        let mut succ_edges = Vec::with_capacity_in(total_edges, alloc);
-        succ_edges.resize(total_edges, 0u32);
-        let mut pred_edges = Vec::with_capacity_in(total_edges, alloc);
-        pred_edges.resize(total_edges, 0u32);
-        for b in 0..blocks {
-            edges(view, view.terminator(Block(b as u32)), |edge| {
-                let si = succ_cur[b] as usize;
-                succ_cur[b] += 1;
-                succ_edges[si] = edge.to.0;
-
-                let to = edge.to.index();
-                let pi = pred_cur[to] as usize;
-                pred_cur[to] += 1;
-                pred_edges[pi] = b as u32;
-            });
-        }
-
-        // Reverse postorder from the entry, by an explicit stack.
-        let mut post = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = Vec::with_capacity_in(blocks, alloc);
-        seen.resize(blocks, false);
-        let mut stack = Vec::with_capacity_in(blocks.max(1), alloc);
-        stack.push((0u32, 0usize));
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, next) = *top;
-            let start = succ_off[b as usize] as usize;
-            let end = succ_off[b as usize + 1] as usize;
-            if let Some(&s) = succ_edges[start..end].get(next) {
-                top.1 += 1;
-                if !seen[s as usize] {
-                    seen[s as usize] = true;
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b);
-                stack.pop();
-            }
-        }
-        let mut order = Vec::with_capacity_in(blocks, alloc);
-        order.resize(blocks, NONE);
-        for (i, &b) in post.iter().rev().enumerate() {
-            order[b as usize] = i as u32;
-        }
-        // Cooper, Harvey and Kennedy's iteration, bounded: it settles in at most as many
-        // rounds as the graph is deep, so twice the blocks is a bound it never reaches.
-        let mut idom = Vec::with_capacity_in(blocks, alloc);
-        idom.resize(blocks, NONE);
-        idom[0] = 0;
-        let mut rpo = Vec::with_capacity_in(post.len(), alloc);
-        rpo.extend(post.iter().rev().copied());
-        for _ in 0..2 * blocks + 2 {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new = NONE;
-                let p_start = pred_off[b as usize] as usize;
-                let p_end = pred_off[b as usize + 1] as usize;
-                for &p in &pred_edges[p_start..p_end] {
-                    if idom[p as usize] == NONE {
-                        continue;
-                    }
-                    new = match new {
-                        NONE => p,
-                        _ => intersect(&idom, &order, p, new),
-                    };
-                }
-                if new != idom[b as usize] {
-                    idom[b as usize] = new;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        Cfg { idom, preds }
-    }
-
-    fn reachable(&self, b: u32) -> bool {
-        self.idom[b as usize] != NONE
-    }
-
-    /// Whether `a` dominates `b`, both reachable.
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        // Up the dominator tree from `b`, at most as many steps as there are blocks.
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = self.idom[b as usize];
-        }
-        false
-    }
-}
-
-fn intersect(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    // Each step moves one finger up the tree; the bound is the tree's size twice.
-    for _ in 0..2 * idom.len() + 2 {
-        if a == b {
-            return a;
-        }
-        while order[a as usize] > order[b as usize] {
-            a = idom[a as usize];
-        }
-        while order[b as usize] > order[a as usize] {
-            b = idom[b as usize];
-        }
-    }
-    a
-}
-
 /// Checks what `view`, whose [`structure`] holds, means.
 fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
     let ptr_int = Ty::int(view.head.ptr_bits).unwrap_or(Ty::I64);
@@ -911,7 +755,15 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             }
         }
     }
-    let cfg = Cfg::of(view, alloc);
+    let cfg = CfgAnalysis::build(view, alloc);
+    let mut pred_counts = Vec::with_capacity_in(view.blocks(), alloc);
+    pred_counts.resize(view.blocks(), 0u32);
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else { break };
+        edges(view, view.terminator(Block(b_u32)), |edge| {
+            pred_counts[edge.to.index()] += 1;
+        });
+    }
     let of = block_of(view, alloc);
     // Edges.
     for b in 0..view.blocks() {
@@ -942,7 +794,7 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
                 EdgeKind::Normal => {
                     if kind.is_landing() || !params.is_empty() {
                         Some("a return edge to a block with parameters or a landing block")
-                    } else if cfg.preds[edge.to.index()] != 1 {
+                    } else if pred_counts[edge.to.index()] != 1 {
                         Some("a return edge to a block with another predecessor")
                     } else {
                         None
@@ -975,7 +827,7 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
         }
         types(view, at, op, ty, ptr_int, &own, alloc).map_err(|rule| inst(view, at, rule))?;
         // Every value used is defined where it dominates the use.
-        if !cfg.reachable(of[at]) {
+        if !cfg.is_reachable(of[at]) {
             continue;
         }
         let mut bad = None;
@@ -1009,7 +861,7 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
 
 /// Why the use of `value` at instruction `at` is not dominated by its definition, if it is
 /// not.
-fn dominance<A: Allocator>(view: &View<'_>, cfg: &Cfg<'_, A>, of: &[u32], value: usize, at: usize) -> Option<&'static str> {
+fn dominance<A: Allocator>(view: &View<'_>, cfg: &CfgAnalysis<A>, of: &[u32], value: usize, at: usize) -> Option<&'static str> {
     if view.ty(Value(value as u32)).is_none() {
         return Some("a use of an instruction that makes no value");
     }
@@ -1027,7 +879,7 @@ fn dominance<A: Allocator>(view: &View<'_>, cfg: &Cfg<'_, A>, of: &[u32], value:
         (of[value], value + 1)
     };
     let use_block = of[at];
-    if !cfg.reachable(def_block) {
+    if !cfg.is_reachable(def_block) {
         return Some("a use of a value of an unreachable block");
     }
     let ok = match def_block == use_block {

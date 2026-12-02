@@ -21,7 +21,7 @@
 //! WHERE (read in ONE place, [`store_base`]): `$BLAZE_TEST_STORE` when set, else
 //! `$CARGO_TARGET_TMPDIR/blaze-test-store`; one plain store (blaze-cas `Driven` under a `Lent`,
 //! the command's store code) per world key, in `<base>/<world key hex>`. Never the user's home
-//! store (`~/.blaze/v2/store`): tests do not write the home. The shelf is read from the home
+//! store (`~/.blaze/store`): tests do not write the home. The shelf is read from the home
 //! ([`shelf_dir`]), read-only. A key no longer made leaves its directory: removing the base
 //! removes them all (the target dir's own lifetime).
 //!
@@ -97,11 +97,11 @@ static MADE: Mutex<Option<ContentId>> = Mutex::new(None);
 /// The `names` producer row, walked once per process ([`names_row`]).
 static NAMES_ROW: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
-/// The toolchain shelf this harness reads: `$HOME/.blaze/v2/toolchain`, the installed one,
+/// The toolchain shelf this harness reads: `$HOME/.blaze/toolchain`, the installed one,
 /// read-only. The one place a test's shelf is named.
 pub fn shelf_dir() -> String {
     let home = std::env::var("HOME").expect("HOME is set");
-    format!("{home}/.blaze/v2/toolchain")
+    format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
 /// Where the test stores are: `$BLAZE_TEST_STORE`, else `$CARGO_TARGET_TMPDIR/blaze-test-store`.
@@ -275,7 +275,9 @@ impl TestStore {
 
     /// A section of a toolchain crate, 16-aligned; `Missing` when absent.
     fn section(&self, krate: &'static str, key: ContentId, section: &'static str) -> Result<&'static [u8], TestStoreError> {
-        let bytes = self.get(key)?.ok_or(TestStoreError::Missing { krate, section })?;
+        let Some(bytes) = self.get(key)? else {
+            return Err(TestStoreError::Missing { krate, section });
+        };
         if bytes.as_ptr() as usize % 16 != 0 {
             return Err(TestStoreError::Unaligned { krate, section });
         }

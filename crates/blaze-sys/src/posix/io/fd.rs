@@ -138,14 +138,24 @@ mod on_macos {
 
         unsafe extern "C" {
             /// unistd.h: `int close(int fd)`.
+            #[blaze::noalloc(trusted = "POSIX close C syscall")]
+            #[blaze::nopanic(trusted = "POSIX close C syscall")]
             pub(in crate::posix::io) fn close(fd: c_int) -> c_int;
             /// unistd.h: `ssize_t write(int fd, const void *buf, size_t nbyte)`.
+            #[blaze::noalloc(trusted = "POSIX write C syscall")]
+            #[blaze::nopanic(trusted = "POSIX write C syscall")]
             pub(in crate::posix::io) fn write(fd: c_int, from: *const c_void, len: usize) -> isize;
             /// unistd.h: `int dup(int fildes)`.
+            #[blaze::noalloc(trusted = "POSIX dup C syscall")]
+            #[blaze::nopanic(trusted = "POSIX dup C syscall")]
             pub(in crate::posix::io) fn dup(fd: c_int) -> c_int;
             /// unistd.h: `int dup2(int fildes, int fildes2)`.
+            #[blaze::noalloc(trusted = "POSIX dup2 C syscall")]
+            #[blaze::nopanic(trusted = "POSIX dup2 C syscall")]
             pub(in crate::posix::io) fn dup2(from: c_int, to: c_int) -> c_int;
             /// unistd.h: `int pipe(int fildes[2])`.
+            #[blaze::noalloc(trusted = "POSIX pipe C syscall")]
+            #[blaze::nopanic(trusted = "POSIX pipe C syscall")]
             pub(in crate::posix::io) fn pipe(ends: *mut c_int) -> c_int;
         }
     }

@@ -321,7 +321,9 @@ fn is_nonempty_quoted_str(s: &str) -> bool {
     false
 }
 
-/// The typing attributes of the fn whose head is `f`, already read while that head was made.
+/// The typing attributes of the fn whose head is `f`, already read while that head was made
+/// (including `#[rustc_promotable]`, `#[rustc_intrinsic]`, `#[target_feature]`,
+/// `#[blaze::item_query]`, `#[blaze::pure]`, and `#[blaze::cost(..)]`).
 pub fn fn_type_attrs(f: &FnHead<'_>) -> TypeAttrs {
     f.qualifiers.typing().with_cost(f.cost)
 }

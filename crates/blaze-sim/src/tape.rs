@@ -103,9 +103,9 @@ impl Record {
 
 impl<A: Allocator + Clone> RecordIn<A> {
     /// Empty, in `alloc`, allocating nothing.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "Allocator::clone copies an allocator handle without side effects")]
+    #[blaze::nopanic(trusted = "Allocator::clone copies an allocator handle without panicking")]
+    #[blaze::nonblocking(trusted = "Allocator::clone copies an allocator handle without blocking")]
     pub fn new_in(alloc: A) -> RecordIn<A> {
         RecordIn {
             choices: blaze_own::Vec::new_in(alloc.clone()),
@@ -121,20 +121,23 @@ impl<A: Allocator + Clone> RecordIn<A> {
 }
 
 impl<A: Allocator> RecordIn<A> {
-    /// The values of `choices`, trailing zeros cut.
-    fn kept_values(&self) -> impl Iterator<Item = u64> + '_ {
-        let kept =
-            self.choices.iter().rposition(|choice| choice.value != 0).map_or(0, |last| last + 1);
-        self.choices[..kept].iter().map(|choice| choice.value)
-    }
-
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
-        out.extend(self.kept_values());
+        let mut kept = self.choices.len();
+        while kept > 0 && self.choices[kept - 1].value == 0 {
+            kept -= 1;
+        }
+        if let Some(slice) = self.choices.get(..kept) {
+            let mut i = 0;
+            while i < slice.len() {
+                out.push(slice[i].value);
+                i += 1;
+            }
+        }
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
@@ -143,7 +146,17 @@ impl<A: Allocator> RecordIn<A> {
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
-        out.extend(self.kept_values());
+        let mut kept = self.choices.len();
+        while kept > 0 && self.choices[kept - 1].value == 0 {
+            kept -= 1;
+        }
+        if let Some(slice) = self.choices.get(..kept) {
+            let mut i = 0;
+            while i < slice.len() {
+                out.push(slice[i].value);
+                i += 1;
+            }
+        }
     }
 }
 
@@ -257,7 +270,12 @@ impl State {
 
     fn start(&mut self, prefix: &[u64], tail: Tail) {
         self.prefix.clear();
-        self.prefix.extend(prefix.iter().rev());
+        self.prefix.reserve(prefix.len());
+        let mut i = prefix.len();
+        while i > 0 {
+            i -= 1;
+            self.prefix.push(prefix[i]);
+        }
         self.tail = tail;
         self.choices.clear();
         self.spans.clear();
@@ -785,9 +803,9 @@ impl Tape {
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::nopanic(trusted = "Int is sealed to primitive integers whose draw_int never panics")]
+    #[blaze::noalloc(trusted = "Int is sealed to primitive integers whose draw_int never allocates")]
+    #[blaze::nonblocking(trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
     pub fn int<T: Int>(&self, label: &'static str) -> T {
         T::draw_int(self, label)
     }

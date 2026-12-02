@@ -32,7 +32,7 @@ use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
 use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
-use blaze_wasi::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 pub use crate::sandbox::Read;
 
@@ -374,7 +374,7 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     }
     // blaze's own folder and cargo's tagged build folder are no part of the checkout a script
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
-    // this a run read `.blaze/v2/profile.txt`, which every command rewrites (turso c1851p).
+    // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
     if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next())
         && !served_at_root(root, first.as_encoded_bytes())
     {
@@ -1729,7 +1729,7 @@ impl<'s> GitView<'s> {
                 }
             }
             let alloc = *self.real_folders.allocator();
-            self.real_folders.insert(at, blaze_own::String::from_str_in(folder, alloc));
+            self.real_folders.insert_shift(at, blaze_own::String::from_str_in(folder, alloc));
         }
         Reach::At(root.join(rel))
     }
@@ -2208,7 +2208,7 @@ impl System for ScriptSandbox {
         }
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
         Ok(Err(Errno::INVAL))
     }
 

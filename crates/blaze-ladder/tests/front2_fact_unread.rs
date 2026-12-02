@@ -20,7 +20,7 @@
 //!   store's answers. Each site's refusal is therefore proven only by its type (the sites
 //!   return or note a `FactUnread`; nothing drops one), not by a run.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -146,7 +146,7 @@ fn correct_bodies_read_every_fact() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/fu/src/main.rs".to_owned(), SOURCE.to_owned())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

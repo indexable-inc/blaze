@@ -252,7 +252,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
             return None;
         }
         self.unlink(self.entries[index].hash, held(index));
-        let removed = self.entries.swap_remove(index);
+        let removed = self.entries.remove_swap(index);
         // The entry that was last is at `index` now, unless the removed one was the last.
         if let Some(moved) = self.entries.get(index) {
             let was = held(self.entries.len());
@@ -271,7 +271,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
             return None;
         }
         self.unlink(self.entries[index].hash, held(index));
-        let removed = self.entries.remove(index);
+        let removed = self.entries.remove_shift(index);
         let from = held(index);
         for at in self.table.iter_mut() {
             if *at > from {

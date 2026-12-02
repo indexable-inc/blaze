@@ -19,7 +19,7 @@
 //!   -> u8 { $crate::inner!() }` and `pub fn ..() { $crate::inner!(); }` (bstd's entry shape):
 //!   both check clean.
 //! - (iii) `default` of `#[derive(Default)] pub struct Overrides`: checks with no diagnostic (needs
-//!   the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_records.rs).
+//!   the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_records.rs).
 //!
 //! THE CONTROL is in the program itself: its root defines its own `#[macro_export] macro_rules!
 //! inner` writing `only_the_wrong_inner_names_this`, which names nothing. Read without the mark,
@@ -641,7 +641,7 @@ pub struct Overrides {
 fn main() {}
 ";
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/derived/src/main.rs".to_string(), MAIN.to_string())];
     let edition = PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

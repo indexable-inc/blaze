@@ -1,8 +1,6 @@
 //! What a driven pool ([`Pool::driven`]) must do, as plain functions: the native test binary
-//! (`tests/driven.rs`) runs each, and so does the seed's probe, built for `wasm64-blaze-wasip1`
-//! and run under `blaze-seed-run`, where the pool is driven because the target has no threads.
-//! None starts a thread, sleeps or catches a panic (the seed aborts on one): each asserts, and
-//! an assert that fails ends the run naming the scenario.
+//! (`tests/driven.rs`) runs each without spawning threads. None starts a thread, sleeps or
+//! catches a panic: each asserts, and an assert that fails ends the run naming the scenario.
 
 use std::sync::{
     Arc,

@@ -25,8 +25,6 @@
 //! #[rustc_promotable] const fn cell(v: u64) -> Cell;
 //! ```
 
-use std::vec::Vec;
-
 use super::check_body;
 use crate::fixture::{Bb, Fx};
 use crate::ids::{ItemKey, LangItem, Mutbl, UintTy};
@@ -40,9 +38,9 @@ use crate::world::{ImplPolarity, TypeAttrs};
 /// the record and the borrow's expression.
 fn borrow_of_call(cell: bool, promotable: bool) -> (crate::Checked<'static>, crate::ids::ExprId) {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let freeze = fx.tr("Freeze", 1, Vec::new(), &[]);
+    let freeze = fx.tr("Freeze", 1, [].into(), &[]);
     fx.auto(freeze);
     fx.lang(LangItem::Freeze, freeze);
     let u64_ = fx.ty(PNode::Uint(UintTy::U64));
@@ -51,25 +49,25 @@ fn borrow_of_call(cell: bool, promotable: bool) -> (crate::Checked<'static>, cra
     let p0 = fx.param(0);
     let uc = fx.strukt("UnsafeCell", 1, &[("value", p0)]);
     let uc_p0 = fx.adt(uc, &[p0]);
-    let neg = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], Vec::new());
+    let neg = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], [].into());
     fx.set_polarity(neg, ImplPolarity::Negative);
     let uc_u64 = fx.adt(uc, &[u64_]);
     let cell_s = fx.strukt("Cell", 0, &[("value", uc_u64)]);
     let cell_ty = fx.adt(cell_s, &[]);
     let callee: ItemKey = if cell {
-        fx.func("cell", 0, &[u64_], cell_ty, Vec::new())
+        fx.func("cell", 0, &[u64_], cell_ty, [].into())
     } else {
-        fx.func("new", 0, &[u64_, u64_, u64_, u64_], vt_ty, Vec::new())
+        fx.func("new", 0, &[u64_, u64_, u64_, u64_], vt_ty, [].into())
     };
     if promotable {
         fx.set_attrs(callee, TypeAttrs(TypeAttrs::PROMOTABLE));
     }
     let out = if cell { fx.r(Mutbl::Not, cell_ty) } else { fx.r(Mutbl::Not, vt_ty) };
-    let owner = fx.func("f", 0, &[], out, Vec::new());
+    let owner = fx.func("f", 0, &[], out, [].into());
     fx.finish();
     let mut bb = Bb::new();
     let (path, n) = if cell { (bb.path(&["cell"]), 1) } else { (bb.path(&["new"]), 4) };
-    let mut args = Vec::new();
+    let mut args = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
     for _ in 0..n {
         args.push(bb.int(None));
     }
@@ -283,29 +281,29 @@ fn const_field_projection_is_promoted_when_base_is_promotable_freeze() {
 #[test]
 fn value_based_enum_variant_promotion_and_soundness_controls() {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let freeze = fx.tr("Freeze", 1, Vec::new(), &[]);
+    let freeze = fx.tr("Freeze", 1, [].into(), &[]);
     fx.auto(freeze);
     fx.lang(LangItem::Freeze, freeze);
-    let drop_tr = fx.tr("Drop", 1, Vec::new(), &[]);
+    let drop_tr = fx.tr("Drop", 1, [].into(), &[]);
     fx.lang(LangItem::Drop, drop_tr);
 
     let p0 = fx.param(0);
     let u64_ = fx.ty(PNode::Uint(UintTy::U64));
     let uc = fx.strukt("UnsafeCell", 1, &[("value", p0)]);
     let uc_p0 = fx.adt(uc, &[p0]);
-    let neg_uc = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], Vec::new());
+    let neg_uc = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], [].into());
     fx.set_polarity(neg_uc, ImplPolarity::Negative);
     let uc_u64 = fx.adt(uc, &[u64_]);
 
     let drop_str = fx.strukt("DropStr", 0, &[("ptr", u64_)]);
     let drop_str_ty = fx.adt(drop_str, &[]);
-    fx.imp("impl Drop for DropStr", 0, drop_str_ty, Some((drop_tr, &[])), &[], Vec::new());
+    fx.imp("impl Drop for DropStr", 0, drop_str_ty, Some((drop_tr, &[])), &[], [].into());
 
-    let mk_drop = fx.func("mk_drop", 0, &[], drop_str_ty, Vec::new());
+    let mk_drop = fx.func("mk_drop", 0, &[], drop_str_ty, [].into());
     fx.set_attrs(mk_drop, TypeAttrs(TypeAttrs::PROMOTABLE));
-    let mk_uc = fx.func("mk_uc", 0, &[u64_], uc_u64, Vec::new());
+    let mk_uc = fx.func("mk_uc", 0, &[u64_], uc_u64, [].into());
     fx.set_attrs(mk_uc, TypeAttrs(TypeAttrs::PROMOTABLE));
 
     // enum CrateType { Bin, Other(DropStr) }
@@ -342,37 +340,37 @@ fn value_based_enum_variant_promotion_and_soundness_controls() {
     // struct DropWrapper { ct: CrateType }; impl Drop for DropWrapper
     let drop_wrapper = fx.strukt("DropWrapper", 0, &[("ct", ct_ty)]);
     let drop_wrapper_ty = fx.adt(drop_wrapper, &[]);
-    fx.imp("impl Drop for DropWrapper", 0, drop_wrapper_ty, Some((drop_tr, &[])), &[], Vec::new());
+    fx.imp("impl Drop for DropWrapper", 0, drop_wrapper_ty, Some((drop_tr, &[])), &[], [].into());
     let ref_drop_wrapper = fx.r(Mutbl::Not, drop_wrapper_ty);
 
     // enum DropEnum { Unit }; impl Drop for DropEnum
     let (drop_enum, _) = fx.enum_("DropEnum", 0, &[("Unit", &[])]);
     let drop_enum_ty = fx.adt(drop_enum, &[]);
-    fx.imp("impl Drop for DropEnum", 0, drop_enum_ty, Some((drop_tr, &[])), &[], Vec::new());
+    fx.imp("impl Drop for DropEnum", 0, drop_enum_ty, Some((drop_tr, &[])), &[], [].into());
     let ref_drop_enum = fx.r(Mutbl::Not, drop_enum_ty);
 
     // enum NotFreezeEnum { Unit }; impl !Freeze for NotFreezeEnum
     let (nf_enum, _) = fx.enum_("NotFreezeEnum", 0, &[("Unit", &[])]);
     let nf_enum_ty = fx.adt(nf_enum, &[]);
-    let neg_nf = fx.imp("!Freeze for NotFreezeEnum", 0, nf_enum_ty, Some((freeze, &[])), &[], Vec::new());
+    let neg_nf = fx.imp("!Freeze for NotFreezeEnum", 0, nf_enum_ty, Some((freeze, &[])), &[], [].into());
     fx.set_polarity(neg_nf, ImplPolarity::Negative);
     let ref_nf_enum = fx.r(Mutbl::Not, nf_enum_ty);
 
     let ref_uc = fx.r(Mutbl::Not, uc_u64);
 
-    let f_arr_bin = fx.func("f_arr_bin", 0, &[], ref_ct_slice, Vec::new());
-    let f_bin = fx.func("f_bin", 0, &[], ref_ct, Vec::new());
-    let f_other = fx.func("f_other", 0, &[], ref_ct, Vec::new());
-    let f_opt_none = fx.func("f_opt_none", 0, &[], ref_opt_cell, Vec::new());
-    let f_opt_some = fx.func("f_opt_some", 0, &[], ref_opt_cell, Vec::new());
-    let f_mixed_clean = fx.func("f_mixed_clean", 0, &[], ref_mixed, Vec::new());
-    let f_mixed_sclean = fx.func("f_mixed_sclean", 0, &[], ref_mixed, Vec::new());
-    let f_mixed_sdirty = fx.func("f_mixed_sdirty", 0, &[], ref_mixed, Vec::new());
-    let f_wrapper = fx.func("f_wrapper", 0, &[], ref_wrapper, Vec::new());
-    let f_drop_wrapper = fx.func("f_drop_wrapper", 0, &[], ref_drop_wrapper, Vec::new());
-    let f_drop_enum = fx.func("f_drop_enum", 0, &[], ref_drop_enum, Vec::new());
-    let f_nf_enum = fx.func("f_nf_enum", 0, &[], ref_nf_enum, Vec::new());
-    let f_uc_lit = fx.func("f_uc_lit", 0, &[], ref_uc, Vec::new());
+    let f_arr_bin = fx.func("f_arr_bin", 0, &[], ref_ct_slice, [].into());
+    let f_bin = fx.func("f_bin", 0, &[], ref_ct, [].into());
+    let f_other = fx.func("f_other", 0, &[], ref_ct, [].into());
+    let f_opt_none = fx.func("f_opt_none", 0, &[], ref_opt_cell, [].into());
+    let f_opt_some = fx.func("f_opt_some", 0, &[], ref_opt_cell, [].into());
+    let f_mixed_clean = fx.func("f_mixed_clean", 0, &[], ref_mixed, [].into());
+    let f_mixed_sclean = fx.func("f_mixed_sclean", 0, &[], ref_mixed, [].into());
+    let f_mixed_sdirty = fx.func("f_mixed_sdirty", 0, &[], ref_mixed, [].into());
+    let f_wrapper = fx.func("f_wrapper", 0, &[], ref_wrapper, [].into());
+    let f_drop_wrapper = fx.func("f_drop_wrapper", 0, &[], ref_drop_wrapper, [].into());
+    let f_drop_enum = fx.func("f_drop_enum", 0, &[], ref_drop_enum, [].into());
+    let f_nf_enum = fx.func("f_nf_enum", 0, &[], ref_nf_enum, [].into());
+    let f_uc_lit = fx.func("f_uc_lit", 0, &[], ref_uc, [].into());
     fx.finish();
 
     // Positive 1: `&[CrateType::Bin]` (unsized to `&[CrateType]`) -> PROMOTED.
@@ -834,7 +832,7 @@ fn overloaded_deref_on_freeze_const_is_promoted() {
     fx.lang(LangItem::Deref, deref);
     let p0 = fx.param(0);
     let deref_sup = fx.bound(deref, &[p0]);
-    let deref_mut = fx.tr("DerefMut", 1, std::vec![deref_sup], &[]);
+    let deref_mut = fx.tr("DerefMut", 1, [deref_sup].into(), &[]);
     fx.lang(LangItem::DerefMut, deref_mut);
 
     let u8_ = fx.u8();
@@ -947,4 +945,69 @@ fn overloaded_deref_on_freeze_const_is_promoted() {
         assert!(c.diags.is_empty(), "{:?}", c.diags);
         assert!(c.promoted.is_empty(), "`&*local` must NOT be promoted: {:?}", c.promoted);
     }
+}
+
+/// Memoization & `O(1)` `expr_def` regression: repeated shared DAG types in a promotion-heavy body
+/// (both `Freeze` and `!Freeze` / `Drop` nested structs reused across many borrows) produce the
+/// exact right promotion decisions.
+#[test]
+fn memoized_freeze_without_drop_handles_shared_dag_and_many_consts() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let freeze = fx.tr("Freeze", 1, [].into(), &[]);
+    fx.auto(freeze);
+    fx.lang(LangItem::Freeze, freeze);
+    let drop_tr = fx.tr("Drop", 1, [].into(), &[]);
+    fx.lang(LangItem::Drop, drop_tr);
+
+    let u64_ = fx.ty(PNode::Uint(UintTy::U64));
+    let p0 = fx.param(0);
+    let uc = fx.strukt("UnsafeCell", 1, &[("value", p0)]);
+    let uc_p0 = fx.adt(uc, &[p0]);
+    let neg_uc = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], [].into());
+    fx.set_polarity(neg_uc, ImplPolarity::Negative);
+    let uc_u64 = fx.adt(uc, &[u64_]);
+
+    // Deep shared diamond DAG of `Freeze` structs: L0 -> L1 (2x L0) -> L2 (2x L1) -> L3 (2x L2).
+    let l0 = fx.strukt("L0", 0, &[("a", u64_), ("b", u64_)]);
+    let l0_ty = fx.adt(l0, &[]);
+    let l1 = fx.strukt("L1", 0, &[("x", l0_ty), ("y", l0_ty)]);
+    let l1_ty = fx.adt(l1, &[]);
+    let l2 = fx.strukt("L2", 0, &[("x", l1_ty), ("y", l1_ty)]);
+    let l2_ty = fx.adt(l2, &[]);
+    let l3 = fx.strukt("L3", 0, &[("x", l2_ty), ("y", l2_ty)]);
+    let l3_ty = fx.adt(l3, &[]);
+    fx.konst("CLEAN_DAG", l3_ty);
+
+    // Dirty DAG sharing `L2` on one branch and `UnsafeCell<u64>` on the other.
+    let dirty = fx.strukt("DirtyDag", 0, &[("clean", l2_ty), ("cell", uc_u64)]);
+    let dirty_ty = fx.adt(dirty, &[]);
+    fx.konst("DIRTY_DAG", dirty_ty);
+
+    let unit = fx.unit();
+    let f = fx.func("f", 0, &[], unit, [].into());
+    fx.finish();
+
+    let mut bb = Bb::new();
+    let pairs = core::array::from_fn::<_, 32, _>(|_| {
+        let c = bb.path(&["CLEAN_DAG"]);
+        let r = bb.borrow(Mutbl::Not, c);
+        let s1 = bb.semi(r);
+        let d = bb.path(&["DIRTY_DAG"]);
+        let rd = bb.borrow(Mutbl::Not, d);
+        let s2 = bb.semi(rd);
+        (r, [s1, s2])
+    });
+    let mut expected_promoted = pairs.map(|(r, _)| r);
+    let stmts: [_; 64] = core::array::from_fn(|i| pairs[i / 2].1[i % 2]);
+    let root = bb.block(&stmts, None);
+    let c = check_body(&fx, &bb, f, root, Plant::None, InferPlant::None);
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+    expected_promoted.sort_unstable_by_key(|e| e.0);
+    assert_eq!(
+        &c.promoted[..],
+        &expected_promoted[..],
+        "all 32 CLEAN_DAG borrows promoted, all 32 DIRTY_DAG borrows rejected"
+    );
 }

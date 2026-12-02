@@ -60,29 +60,12 @@ pub enum CadGearError {
     Alloc(AllocFailure),
 }
 
-impl From<CadError> for CadGearError {
-    fn from(e: CadError) -> Self {
-        Self::Cad(e)
-    }
-}
-
-impl From<CompileError> for CadGearError {
-    fn from(e: CompileError) -> Self {
-        Self::Compile(e)
-    }
-}
-
-impl From<MeshError> for CadGearError {
-    fn from(e: MeshError) -> Self {
-        Self::Mesh(e)
-    }
-}
-
-impl From<AllocFailure> for CadGearError {
-    fn from(e: AllocFailure) -> Self {
-        Self::Alloc(e)
-    }
-}
+crate::enum_from!(CadGearError {
+    Cad(CadError),
+    Compile(CompileError),
+    Mesh(MeshError),
+    Alloc(AllocFailure),
+});
 
 #[inline]
 fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), CadGearError> {

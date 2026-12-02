@@ -82,8 +82,8 @@ jobs:
           shelf="$RUNNER_TEMP/toolchain-shelf"
           mkdir -p "$shelf" "$RUNNER_TEMP/crate-cache"
           sources=""
-          if [ -d "$HOME/.blaze/v2/sources" ]; then
-            sources="$HOME/.blaze/v2/sources"
+          if [ -d "$HOME/.blaze/sources" ]; then
+            sources="$HOME/.blaze/sources"
           fi
           timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
           if [ ! -f "$shelf/$pinned" ]; then

@@ -23,7 +23,7 @@
 use core::{
     cell::Cell,
     num::NonZeroUsize,
-    sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::sync::OnceLock;
 
@@ -219,14 +219,15 @@ fn count(holder: Option<Tag>, delta: i64, ptr: *mut u8) {
             }
         }
         let at = slot(holder);
-        let (churned, gross) = match delta >= 0 {
-            true => (&local.churn_allocated[at], delta as u64),
-            false => (&local.churn_freed[at], delta.unsigned_abs()),
-        };
-        let churn_now = churned.get() + gross;
-        churned.set(churn_now);
-        if churn_now >= CHURN_BATCH {
-            churn(local, at);
+        if let Some((churned, gross)) = match delta >= 0 {
+            true => local.churn_allocated.get(at).map(|c| (c, delta as u64)),
+            false => local.churn_freed.get(at).map(|c| (c, delta.unsigned_abs())),
+        } {
+            let churn_now = churned.get() + gross;
+            churned.set(churn_now);
+            if churn_now >= CHURN_BATCH {
+                churn(local, at);
+            }
         }
         if delta > 0 {
             let left = local.sample_left.get() - delta;
@@ -237,12 +238,13 @@ fn count(holder: Option<Tag>, delta: i64, ptr: *mut u8) {
             }
         }
         let batch = local.batch.get().unsigned_abs();
-        let moved = &local.holders[at];
-        let held = moved.get().wrapping_add(delta);
-        if held.unsigned_abs() < batch {
-            moved.set(held);
-        } else {
-            fold(moved, holder, held);
+        if let Some(moved) = local.holders.get(at) {
+            let held = moved.get().wrapping_add(delta);
+            if held.unsigned_abs() < batch {
+                moved.set(held);
+            } else {
+                fold(moved, holder, held);
+            }
         }
         let unflushed = local.unflushed.get().wrapping_add(delta);
         if unflushed.unsigned_abs() < batch {
@@ -257,8 +259,8 @@ fn count(holder: Option<Tag>, delta: i64, ptr: *mut u8) {
 #[cold]
 #[inline(never)]
 fn churn(local: &Local, at: usize) {
-    let allocated = local.churn_allocated[at].replace(0);
-    let freed = local.churn_freed[at].replace(0);
+    let allocated = local.churn_allocated.get(at).map_or(0, |c| c.replace(0));
+    let freed = local.churn_freed.get(at).map_or(0, |c| c.replace(0));
     blaze_mem::tag::heap_churned(holder_of(at), allocated, freed);
 }
 
@@ -357,7 +359,7 @@ fn signed(bytes: usize) -> i64 {
 
 /// The allocator hook: `GlobalAlloc` is an unsafe trait, and this is the one way to see every
 /// allocation (a safe wrapper type would see only the allocations made through it).
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
 mod global {
     use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -372,14 +374,22 @@ mod global {
         /// Whether the allocator keeps blocks by tag. Where it does not, every block counts to
         /// what is held outside any task (`blaze_mem::tag::Snapshot::heap_outside`) and the
         /// tags' global-heap counts stay 0.
-        const BY_TAG: bool;
+        const BY_TAG: bool = false;
 
         /// Allocates `layout`, zeroed when `zeroed` is set, among `tag`'s blocks.
         ///
         /// # Safety
         ///
         /// [`GlobalAlloc::alloc`]'s contract for `layout`.
-        unsafe fn alloc_for(&self, tag: Tag, layout: Layout, zeroed: bool) -> *mut u8;
+        unsafe fn alloc_for(&self, _: Tag, layout: Layout, zeroed: bool) -> *mut u8 {
+            if zeroed {
+                // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
+                unsafe { self.alloc_zeroed(layout) }
+            } else {
+                // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+                unsafe { self.alloc(layout) }
+            }
+        }
 
         /// The tag among whose blocks `ptr` is ([`Holders::alloc_for`]); `None` for a block
         /// allocated outside any task. Allocates nothing.
@@ -387,7 +397,9 @@ mod global {
         /// # Safety
         ///
         /// `ptr` is a live block of this allocator.
-        unsafe fn holder(&self, ptr: *mut u8) -> Option<Tag>;
+        unsafe fn holder(&self, _: *mut u8) -> Option<Tag> {
+            None
+        }
 
         /// [`GlobalAlloc::realloc`], putting the block among `into`'s blocks (the running
         /// task's; `None`, the untagged ones) when it moves. One grown or shrunk in place stays
@@ -396,35 +408,6 @@ mod global {
         /// # Safety
         ///
         /// [`GlobalAlloc::realloc`]'s contract.
-        unsafe fn realloc_for(
-            &self,
-            into: Option<Tag>,
-            ptr: *mut u8,
-            layout: Layout,
-            new_size: usize,
-        ) -> *mut u8;
-    }
-
-                    
-
-    /// std's allocator keeps no blocks apart: its bytes are counted, not named.
-    impl Holders for System {
-        const BY_TAG: bool = false;
-
-        unsafe fn alloc_for(&self, _: Tag, layout: Layout, zeroed: bool) -> *mut u8 {
-            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-            unsafe {
-                match zeroed {
-                    true => self.alloc_zeroed(layout),
-                    false => self.alloc(layout),
-                }
-            }
-        }
-
-        unsafe fn holder(&self, _: *mut u8) -> Option<Tag> {
-            None
-        }
-
         unsafe fn realloc_for(
             &self,
             _: Option<Tag>,
@@ -437,6 +420,9 @@ mod global {
         }
     }
 
+    /// std's allocator keeps no blocks apart: its bytes are counted, not named.
+    impl Holders for System {}
+
     impl<A: Holders> Counting<A> {
         /// The tag a block allocated now is for: the running task's, where `A` keeps tags.
         #[inline(always)]
@@ -448,30 +434,11 @@ mod global {
         }
 
         #[inline(always)]
-        unsafe fn made(&self, layout: Layout, zeroed: bool) -> *mut u8 {
-            let holder = Self::running();
-            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-            let ptr = unsafe {
-                match (holder, zeroed) {
-                    (Some(tag), _) => self.0.alloc_for(tag, layout, zeroed),
-                    (None, true) => self.0.alloc_zeroed(layout),
-                    (None, false) => self.0.alloc(layout),
-                }
-            };
+        fn record_alloc(holder: Option<Tag>, size: usize, ptr: *mut u8) -> *mut u8 {
             if !ptr.is_null() {
-                count(holder, signed(layout.size()), ptr);
+                count(holder, signed(size), ptr);
             }
             ptr
-        }
-
-        /// What holds `ptr`, a live block of `A`.
-        #[inline(always)]
-        unsafe fn holder(&self, ptr: *mut u8) -> Option<Tag> {
-            match A::BY_TAG {
-                // SAFETY: the caller says `ptr` is a live block of this allocator.
-                true => unsafe { self.0.holder(ptr) },
-                false => None,
-            }
         }
     }
 
@@ -483,19 +450,34 @@ mod global {
     // itself here would deadlock or overflow the stack.
     unsafe impl<A: Holders> GlobalAlloc for Counting<A> {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-            unsafe { self.made(layout, false) }
+            let holder = Self::running();
+            let ptr = match holder {
+                // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+                Some(tag) => unsafe { self.0.alloc_for(tag, layout, false) },
+                // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+                None => unsafe { self.0.alloc(layout) },
+            };
+            Self::record_alloc(holder, layout.size(), ptr)
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
-            unsafe { self.made(layout, true) }
+            let holder = Self::running();
+            let ptr = match holder {
+                // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
+                Some(tag) => unsafe { self.0.alloc_for(tag, layout, true) },
+                // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
+                None => unsafe { self.0.alloc_zeroed(layout) },
+            };
+            Self::record_alloc(holder, layout.size(), ptr)
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: the caller says `ptr` was allocated by this allocator with `layout`, so
-            // it is live until the `dealloc` below.
-            let holder = unsafe { self.holder(ptr) };
+            let holder = match A::BY_TAG {
+                // SAFETY: the caller says `ptr` was allocated by this allocator with `layout`, so
+                // it is live until the `dealloc` below.
+                true => unsafe { self.0.holder(ptr) },
+                false => None,
+            };
             // Before the block goes back: once it has, another thread may be handed its address.
             sampled::freed(ptr);
             // SAFETY: the caller says `ptr` was allocated by this allocator with `layout`.
@@ -507,15 +489,21 @@ mod global {
         /// one task made and another grew (a thread's stack of reads, a memo's vector) is the
         /// grower's once it moves, not whoever made its first few bytes.
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            // SAFETY: the caller says `ptr` is a live block of this allocator.
-            let was = unsafe { self.holder(ptr) };
+            let was = match A::BY_TAG {
+                // SAFETY: the caller says `ptr` is a live block of this allocator.
+                true => unsafe { self.0.holder(ptr) },
+                false => None,
+            };
             let lifted = sampled::lift(ptr);
             // SAFETY: the caller upholds `realloc`'s contract for `ptr`, `layout` and `new_size`.
             let new = unsafe { self.0.realloc_for(Self::running(), ptr, layout, new_size) };
             sampled::land(lifted, ptr, new);
             if !new.is_null() {
-                // SAFETY: `new` is the live block the realloc gave.
-                let now = unsafe { self.holder(new) };
+                let now = match A::BY_TAG {
+                    // SAFETY: `new` is the live block the realloc gave.
+                    true => unsafe { self.0.holder(new) },
+                    false => None,
+                };
                 match now == was {
                     true => count(was, signed(new_size) - signed(layout.size()), new),
                     false => {
@@ -527,11 +515,6 @@ mod global {
             new
         }
     }
-
-                    
-
-        
-    
 }
 
 /// How far a thread's bytes for its account may move before they are charged to it: the
@@ -578,13 +561,27 @@ struct Slot {
     freed: AtomicU64,
 }
 
+impl Slot {
+    fn zero() -> Self {
+        Self {
+            generation: AtomicU32::new(0),
+            depth: AtomicU32::new(0),
+            parent: AtomicUsize::new(0),
+            net: AtomicI64::new(0),
+            peak: AtomicI64::new(0),
+            allocated: AtomicU64::new(0),
+            freed: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Every account's slot, in segments that double, each made the first time an index in it is
 /// opened and never freed: a slot's address is fixed for the process's life, so the allocator's
-/// charges reach it with an acquire load and no lock. A segment is taken from the system
-/// allocator, zeroed (a zeroed [`Slot`] is a free one), outside [`Counting`]'s Rust entry points:
-/// making one charges no account ([`uncharged`]) and never reenters a charge.
-static SEGMENTS: [AtomicPtr<Slot>; SEGMENT_COUNT] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; SEGMENT_COUNT];
+/// charges reach it with an acquire load (`OnceLock::get`) and no lock. Each segment is allocated
+/// directly from `std::alloc::System` (outside [`Counting`]), zero-initialized (a zeroed [`Slot`]
+/// is a free one): making one charges no account ([`uncharged`]) and never reenters a charge.
+static SEGMENTS: [OnceLock<Box<[Slot], std::alloc::System>>; SEGMENT_COUNT] =
+    [const { OnceLock::new() }; SEGMENT_COUNT];
 
 /// The slots closed accounts freed, for the next open: the table grows only to the most
 /// accounts open at once.
@@ -604,61 +601,28 @@ fn segment_of(index: usize) -> (usize, usize) {
     (segment, index - FIRST_SLOTS * ((1 << segment) - 1))
 }
 
-/// The layout of segment `segment`. One past the address space is the process out of
-/// memory, as its allocation would be (`handle_alloc_error`): never reached before the
-/// segments below it took the memory there is.
-fn segment_layout(segment: usize) -> core::alloc::Layout {
-    let slots = FIRST_SLOTS.checked_shl(segment as u32).unwrap_or(usize::MAX);
-    core::alloc::Layout::array::<Slot>(slots)
-        .unwrap_or_else(|_| std::alloc::handle_alloc_error(core::alloc::Layout::new::<Slot>()))
+/// Number of slots in `segment`, saturating past the address space (so `Vec::with_capacity_in`
+/// handles OOM identically to `handle_alloc_error`).
+fn segment_slots(segment: usize) -> usize {
+    FIRST_SLOTS.checked_shl(segment as u32).unwrap_or(usize::MAX)
 }
 
 /// Slot `index`, if its segment was made.
-// unsafe: the account table's segments are raw allocations shared lock-free (see SAFETY below).
-#[allow(unsafe_code)]
 fn slot_at(index: usize) -> Option<&'static Slot> {
     let (segment, at) = segment_of(index);
-    let base = SEGMENTS.get(segment)?.load(Ordering::Acquire);
-    if base.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null segment pointer is a zeroed allocation of `FIRST_SLOTS << segment`
-    // slots (`make_segment`), published with release and never freed or moved; `at` is below
-    // that count by `segment_of`, and every field of a slot is an atomic.
-    Some(unsafe { &*base.add(at) })
+    SEGMENTS.get(segment)?.get()?.get(at)
 }
 
-/// Slot `index`, making its segment if no open made it yet. A segment the system cannot give
-/// is the process out of memory, as for any allocation (`handle_alloc_error`).
-#[allow(unsafe_code)]
+/// Slot `index`, making its segment if no open made it yet.
 fn make_slot(index: usize) -> &'static Slot {
-    if let Some(slot) = slot_at(index) {
-        return slot;
-    }
     let (segment, at) = segment_of(index);
-    let layout = segment_layout(segment);
-    // SAFETY: `layout` has a non-zero size (a slot is 64 bytes, a segment holds at least one).
-    let made = unsafe { core::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
-        .cast::<Slot>();
-    if made.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
-    let base = match SEGMENTS[segment].compare_exchange(
-        core::ptr::null_mut(),
-        made,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => made,
-        Err(theirs) => {
-            // Another open made it first: ours was never published.
-            // SAFETY: `made` came from `System` with `layout` just above and nothing else saw it.
-            unsafe { core::alloc::GlobalAlloc::dealloc(&std::alloc::System, made.cast(), layout) };
-            theirs
-        }
-    };
-    // SAFETY: as in `slot_at`: `base` is the published segment, `at` below its count.
-    unsafe { &*base.add(at) }
+    let slots = SEGMENTS[segment].get_or_init(|| {
+        let count = segment_slots(segment);
+        let mut vec = Vec::with_capacity_in(count, std::alloc::System);
+        vec.resize_with(count, Slot::zero);
+        vec.into_boxed_slice()
+    });
+    &slots[at]
 }
 
 /// A task's memory account: what the work of one task allocated less what it freed through
@@ -963,87 +927,85 @@ mod tests {
     static ALLOC: Counting<blaze_alloc_count::Counting> = Counting(blaze_alloc_count::Counting);
 
     /// The test binary's allocator keeps no tags: every block counts outside any task.
-    #[allow(unsafe_code, reason = "forwards to the counter's own GlobalAlloc calls")]
-    impl Holders for blaze_alloc_count::Counting {
-        const BY_TAG: bool = false;
+    impl Holders for blaze_alloc_count::Counting {}
 
-        unsafe fn alloc_for(&self, _: Tag, layout: Layout, zeroed: bool) -> *mut u8 {
-            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-            unsafe {
-                match zeroed {
-                    true => self.alloc_zeroed(layout),
-                    false => self.alloc(layout),
-                }
-            }
-        }
+    /// Keeps blocks by tag in a small static address-to-tag table: what `Counting` asks of an
+    /// allocator that keeps tags ([`Holders::BY_TAG`]), with zero header pointer arithmetic.
+    struct Labelled(std::sync::Mutex<[(usize, u8); 16]>);
 
-        unsafe fn holder(&self, _: *mut u8) -> Option<Tag> {
-            None
-        }
-
-        unsafe fn realloc_for(
-            &self,
-            _: Option<Tag>,
-            ptr: *mut u8,
-            layout: Layout,
-            new_size: usize,
-        ) -> *mut u8 {
-            // SAFETY: the caller upholds `realloc`'s contract.
-            unsafe { self.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    /// Keeps blocks by tag in a byte before each block: what `Counting` asks of an allocator
-    /// that keeps tags ([`Holders::BY_TAG`]), the simplest way, for testing `Counting`.
-    struct Labelled;
-
-    /// The label's room before a block: at least the alignment the test asks for.
-    const LABEL: usize = 64;
     /// The label of a block made outside any task.
     const OUTSIDE: u8 = u8::MAX;
 
-    fn labelled(layout: Layout) -> Layout {
-        assert!(layout.align() <= LABEL, "the test's layouts align to at most {LABEL}");
-        Layout::from_size_align(layout.size() + LABEL, LABEL).expect("a test's layout")
+    impl Labelled {
+        const fn new() -> Self {
+            Self(std::sync::Mutex::new([(0, OUTSIDE); 16]))
+        }
+
+        fn set_tag(&self, ptr: *mut u8, tag: u8) {
+            let addr = ptr.addr();
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.iter_mut().find(|(a, _)| *a == addr) {
+                entry.1 = tag;
+            } else if let Some(slot) = map.iter_mut().find(|(a, _)| *a == 0) {
+                *slot = (addr, tag);
+            } else {
+                panic!("test Labelled table full");
+            }
+        }
+
+        fn clear_tag(&self, ptr: *mut u8) {
+            let addr = ptr.addr();
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.iter_mut().find(|(a, _)| *a == addr) {
+                *entry = (0, OUTSIDE);
+            }
+        }
+
+        fn get_tag(&self, ptr: *mut u8) -> Option<Tag> {
+            let addr = ptr.addr();
+            let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let code = map.iter().find(|(a, _)| *a == addr).map_or(OUTSIDE, |&(_, t)| t);
+            Tag::ALL.get(usize::from(code)).copied()
+        }
+
+        fn alloc_raw(layout: Layout, zeroed: bool) -> *mut u8 {
+            use std::alloc::{Allocator, System};
+            let res = if zeroed {
+                System.allocate_zeroed(layout)
+            } else {
+                System.allocate(layout)
+            };
+            match res {
+                Ok(block) => block.as_ptr().cast(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
     }
 
-    #[allow(unsafe_code, reason = "a test allocator over std's")]
+    #[expect(unsafe_code, reason = "a test allocator over std's GlobalAlloc")]
     mod labelled {
         use std::alloc::{GlobalAlloc, Layout, System};
 
         use blaze_mem::Tag;
 
-        use super::{LABEL, Labelled, OUTSIDE, labelled};
+        use super::{Labelled, OUTSIDE};
         use crate::arena::Holders;
 
-        impl Labelled {
-            unsafe fn made(&self, label: u8, layout: Layout, zeroed: bool) -> *mut u8 {
-                // SAFETY: a layout of nonzero size, `LABEL` more than the caller's.
-                let block = unsafe {
-                    match zeroed {
-                        true => System.alloc_zeroed(labelled(layout)),
-                        false => System.alloc(labelled(layout)),
-                    }
-                };
-                assert!(!block.is_null(), "std's allocator gave a test block");
-                // SAFETY: the label's byte is in the block, before what the caller gets.
-                unsafe {
-                    block.add(LABEL - 1).write(label);
-                    block.add(LABEL)
-                }
-            }
-        }
-
-        // SAFETY: each block is std's, `LABEL` bytes into a block `LABEL` larger.
+        // SAFETY: delegates directly to `std::alloc::System` with caller's layout and records
+        // each live block's tag in `self`'s fixed-size table.
         unsafe impl GlobalAlloc for Labelled {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                // SAFETY: the caller's layout.
-                unsafe { self.made(OUTSIDE, layout, false) }
+                let ptr = Self::alloc_raw(layout, false);
+                if !ptr.is_null() {
+                    self.set_tag(ptr, OUTSIDE);
+                }
+                ptr
             }
 
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                // SAFETY: `ptr` is `LABEL` into a block std made with `labelled(layout)`.
-                unsafe { System.dealloc(ptr.sub(LABEL), labelled(layout)) }
+                self.clear_tag(ptr);
+                // SAFETY: `ptr` was allocated from `System` with `layout`.
+                unsafe { System.dealloc(ptr, layout) }
             }
         }
 
@@ -1051,17 +1013,18 @@ mod tests {
             const BY_TAG: bool = true;
 
             unsafe fn alloc_for(&self, tag: Tag, layout: Layout, zeroed: bool) -> *mut u8 {
-                // SAFETY: the caller's layout.
-                unsafe { self.made(tag as u8, layout, zeroed) }
+                let ptr = Self::alloc_raw(layout, zeroed);
+                if !ptr.is_null() {
+                    self.set_tag(ptr, tag as u8);
+                }
+                ptr
             }
 
             unsafe fn holder(&self, ptr: *mut u8) -> Option<Tag> {
-                // SAFETY: the label's byte, just before a live block.
-                Tag::ALL.get(usize::from(unsafe { ptr.sub(1).read() })).copied()
+                self.get_tag(ptr)
             }
 
-            /// Every realloc here moves the block, as a large one does: it is labelled
-            /// `into`'s.
+            /// Labels the grown block as `into`'s, matching a moving realloc.
             unsafe fn realloc_for(
                 &self,
                 into: Option<Tag>,
@@ -1069,13 +1032,12 @@ mod tests {
                 layout: Layout,
                 new_size: usize,
             ) -> *mut u8 {
-                // SAFETY: std's block, grown whole, label and all; the new label's byte is in it.
-                unsafe {
-                    let block = System.realloc(ptr.sub(LABEL), labelled(layout), new_size + LABEL);
-                    assert!(!block.is_null(), "std's allocator grew a test block");
-                    block.add(LABEL - 1).write(into.map_or(OUTSIDE, |tag| tag as u8));
-                    block.add(LABEL)
-                }
+                // SAFETY: `ptr` was allocated from `System` with `layout`.
+                let block = unsafe { System.realloc(ptr, layout, new_size) };
+                assert!(!block.is_null(), "std's allocator grew a test block");
+                self.clear_tag(ptr);
+                self.set_tag(block, into.map_or(OUTSIDE, |tag| tag as u8));
+                block
             }
         }
     }
@@ -1092,7 +1054,7 @@ mod tests {
 
     // SAFETY: the block is the test allocator's, which any thread may free; the sender keeps no
     // use of it.
-    #[allow(unsafe_code, reason = "a test's block crossing threads")]
+    #[expect(unsafe_code, reason = "a test's block crossing threads")]
     unsafe impl Send for Sent {}
 
     /// What a tag holds in the global heap is what its tasks allocated, or moved in growing,
@@ -1101,9 +1063,9 @@ mod tests {
     /// this binary's tests runs tasks of (the global allocator here keeps no tags anyway), and
     /// every step is past a batch, so each is folded in at once and the counts are exact.
     #[test]
-    #[allow(unsafe_code, reason = "drives a GlobalAlloc by hand")]
+    #[expect(unsafe_code, reason = "drives a GlobalAlloc by hand")]
     fn a_tags_heap_bytes_are_what_its_tasks_allocated_less_what_anyone_freed() {
-        static TAGGED: Counting<Labelled> = Counting(Labelled);
+        static TAGGED: Counting<Labelled> = Counting(Labelled::new());
         let heap = |tag: Tag| blaze_mem::tag::snapshot().get(tag).heap;
         let (fuzz, api) = (heap(Tag::Fuzz), heap(Tag::Api));
         let small = Layout::from_size_align(8 * MB, 16).expect("a layout");
@@ -1128,8 +1090,10 @@ mod tests {
         assert_eq!(heap(Tag::Api), api, "the free is taken off the tag that holds the block");
         assert_eq!(heap(Tag::Fuzz), fuzz, "not off the tag of the task that freed it");
         // Outside any task: no tag's.
-        // SAFETY: a valid layout, freed at once.
-        unsafe { TAGGED.dealloc(TAGGED.alloc(small), small) };
+        // SAFETY: a valid layout, freed at once below.
+        let untagged = unsafe { TAGGED.alloc(small) };
+        // SAFETY: `untagged` was just allocated with `small`.
+        unsafe { TAGGED.dealloc(untagged, small) };
         assert_eq!((heap(Tag::Fuzz), heap(Tag::Api)), (fuzz, api));
     }
 

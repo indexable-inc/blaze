@@ -385,11 +385,13 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
     assert!(!wrapped.contains("epsil\non"));
 
     // NoticeGroup collapses multiple stale stores into one scannable block.
+    let store_home = format!("~/{}", blaze_paths::home::STORE);
+    let store_sub = format!("{store_home}/f5s3");
     let block = Theme::PLAIN.notice_group(
         "note",
         crate::palette::Token::Warning,
         "2 old stores (3.68 GiB)",
-        &[("~/.blaze/v2/store", "8 files · 705.8 MiB"), ("~/.blaze/v2/store/f5s3", "239 files · 2.97 GiB")],
+        &[(store_home.as_str(), "8 files · 705.8 MiB"), (store_sub.as_str(), "239 files · 2.97 GiB")],
         Some("run `blaze clean` to remove (auto-expires after 30 days)"),
     );
     assert!(block.contains("705.8 MiB"));

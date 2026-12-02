@@ -52,6 +52,17 @@ pub(super) enum Lay<'a> {
     PullConstants(AVec<'a, (ItemKey, List)>),
 }
 
+/// Returns the unchecked defining/owner fn when a coroutine lay or build hits an unchecked
+/// opaque definer, closure owner, or coroutine owner so the caller can `core.ensure` it and retry.
+fn unchecked_owner_in(error: &BuildError) -> Option<ItemKey> {
+    match *error {
+        BuildError::OpaqueOwnerUnchecked { owner, .. }
+        | BuildError::ClosureOwnerUnchecked { owner, .. }
+        | BuildError::CoroutineOwnerUnchecked { owner, .. } => Some(owner),
+        _ => None,
+    }
+}
+
 /// A coroutine the front end gave no upvars' facts or no state recipe for.
 fn not_answered() -> BuildError {
     BuildError::UnsupportedSig { what: "a coroutine whose upvars or state recipe the front end did not answer" }
@@ -457,6 +468,9 @@ pub(super) fn relay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             Ok(d) => laid.push((c, d)),
             Err(error) => {
                 forget_laid(bodies, &recorded, ground.view());
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Relaid::Unchecked(owner));
+                }
                 return Err(build_error(program, program.function(asking).named(), error, None));
             }
         }
@@ -590,7 +604,12 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 let error = BuildError::UnsupportedSig { what: HOLDS_ITSELF };
                 return Err(RunError::ItemRefused { function: asking_name(), error, item, path: Some(path.into_boxed_str()) });
             }
-            Err(OrderError::Build(error)) => return Err(build_error(program, asking_name(), error, None)),
+            Err(OrderError::Build(error)) => {
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Ordered::Unchecked(owner));
+                }
+                return Err(build_error(program, asking_name(), error, None));
+            }
         };
         pending.clear();
         if include_uses {
@@ -630,6 +649,9 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             }
             Err(error) => {
                 forget_laid(bodies, &all[..n], ground.view());
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Ordered::Unchecked(owner));
+                }
                 return Err(at_owner(error));
             }
         };
@@ -680,16 +702,23 @@ fn build_laid<'a, P: FrontEnd>(
             let mut subst = Subst { args: &args, ground: &mut *ground, scratch: alloc };
             blaze_build::build_coroutine(&view, done, c.ordinal, &mut subst, &recorded, Some(plan), Global)
         };
-        let built = built.map_err(|error| {
-            let range = match error {
-                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
-                    body.expr_ranges.get(expr.0 as usize).copied()
+        let built = match built {
+            Ok(built) => built,
+            Err(error) => {
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    forget_laid(bodies, all, ground.view());
+                    return Ok(Lay::Unchecked(owner));
                 }
-                BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
-                _ => None,
-            };
-            build_error(program, function.named(), error, range)
-        })?;
+                let range = match error {
+                    BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
+                        body.expr_ranges.get(expr.0 as usize).copied()
+                    }
+                    BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
+                    _ => None,
+                };
+                return Err(build_error(program, function.named(), error, range));
+            }
+        };
         let mut kept = Vec::with_capacity_in(args.len(), Global);
         kept.extend_from_slice(&args);
         let laid = laid_answer(laid, &rows[..]);

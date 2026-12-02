@@ -19,22 +19,32 @@
 //!     summary: one line, for the index
 //!     date: YYYY-MM-DD        a plan's, a record's or a superseded doc's: when it was written
 //!     superseded_by: path#anchor, relative to the doc as a link is, for a superseded doc alone
-//!     unbuilt: [crates/x, crates/y/src/z.rs]   a plan's alone: the crates/ paths it names that
-//!                                              are still to be made
+//!     phase: unstarted | partial | unwired     a plan's alone (`complete` is refused: promote to
+//!                                              `status: current` or delete under Rule 49)
+//!     built: [crates/x, scripts/y.rs]          a plan's alone: existing repo paths already built
+//!                                              (required non-empty for `partial`/`unwired`;
+//!                                              empty/absent for `unstarted`)
+//!     unbuilt: [crates/x, tools/y.txt]         a plan's alone: repo paths under `crates/`,
+//!                                              `scripts/`, `tools/`, `pins/`, `library/`,
+//!                                              `agents/` still to be made
+//!     switches: [old/path -> new/path]         a plan's alone: active rows in `tools/switches.txt`
 //!
 //! `current` says how blaze is now and is kept true: its links and anchors resolve, the repository
 //! paths it names in backticks exist, and the BLAZE_* settings it names are in the code. The
 //! other way round, a BLAZE_* setting blaze's own code reads (`reads`: a `"BLAZE_X"` literal in a
 //! non-test source file under crates/ or harness/) is named by some doc under docs/. A `plan`
-//! is a design not (fully) built, dated: its links and anchors resolve, and every `crates/...`
-//! path it names in backticks exists or is listed under `unbuilt` (a listed path exempts the
-//! paths below it too). A listed path that exists, or that the doc does not name, is refused, so
-//! the list says exactly what is still to come; a plan's other paths (tools/, harness/, ...) may
-//! name what is still to come. A crate path that is gone is how a doc goes on describing a
-//! deleted crate as built and an agent builds a second copy of it (agents/feature-requests.md,
-//! 2026-11-27). A `record` was true on its date and is never brought up to date: only the files
-//! it links have to exist. A `superseded` doc names what replaced it and is left out of the
-//! index. Outside docs/, every doc under docs/ that code or another document names exists.
+//! is a design not (fully) built, dated: its links and anchors resolve, and every repo path under
+//! `crates/`, `scripts/`, `tools/`, `pins/`, `library/`, `agents/` it names in backticks exists
+//! or is listed under `unbuilt` (a listed path exempts the paths below it too). A listed `unbuilt`
+//! path that exists, or that the doc does not name, is refused; a listed `built` path that does
+//! not exist, or that the doc does not name, is refused. Plans with `phase: partial` or
+//! `phase: unwired` must include a `## Today` or `## Where it stands` heading within their first
+//! two `## ` headings, inside which strict `current`-grade path checking applies except on lines
+//! inside a `Not built:` / `Unbuilt:` bullet. Legacy plans without `phase:` are held to a
+//! shrinking ratchet (`tools/ratchets/plan-frontmatter.txt`). A `record` was true on its date and
+//! is never brought up to date: only the files it links have to exist. A `superseded` doc names
+//! what replaced it and is left out of the index. Outside docs/, every doc under docs/ that code
+//! or another document names exists.
 //!
 //! A table of a `current` doc has no two rows with one key (`duplicate_rows`): the key is a row's
 //! first two cells in a table of three columns or more, its first cell in a narrower one. Two rows
@@ -69,11 +79,17 @@ use blaze_script::{
 /// bytes through the switch.
 const SAYS: &str = "tools/docs.py";
 const STATUSES: [&str; 4] = ["current", "plan", "record", "superseded"];
-const FRONT_FIELDS: [&str; 5] = ["status", "summary", "date", "superseded_by", "unbuilt"];
+const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
+const FRONT_FIELDS: [&str; 8] =
+    ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
 /// command, a type or a relative path, not checked.
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts"];
+/// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
+const PLAN_ROOTS: [&str; 6] = ["crates", "scripts", "tools", "pins", "library", "agents"];
+const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
+const SWITCHES_FILE: &str = "tools/switches.txt";
 /// Not checked for the docs they name: docs/ itself (its links are), the history, others' code,
 /// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
 const NOT_OURS: [&str; 6] =
@@ -82,12 +98,18 @@ const ALLOWED_HEAD: &str = "# The Python files left (docs/v2/plan/design/scripts
 # check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
 # file is gone and never adds one. A new script is written in Rust.
 ";
+const PLAN_RATCHET_HEAD: &str = "# Legacy `status: plan` docs that do not yet declare `phase: unstarted | partial | unwired`.
+# `blaze run -q -p scripts --bin docs -- check` refuses any new plan doc missing `phase:`, and
+# refuses any entry here that now declares `phase:`, is no longer a plan, or no longer exists.
+# `... --bin docs -- write` takes out resolved entries and never adds one.
+";
 
 /// The patterns of tools/docs.py, compiled once. The ones Python wrote with a lookaround or a
 /// backreference (`SETTING`, `DOC_NAMED`, `SPAN`) are code here (`settings`, `spans`) or a
 /// pattern plus a check in code (`docs_named`).
 struct Patterns {
     path: Regex,
+    plan_path: Regex,
     doc_named: Regex,
     link: Regex,
     ref_link: Regex,
@@ -107,8 +129,10 @@ impl Patterns {
             Err(e) => fail(SAYS, &format!("a pattern of its own does not compile: {e}")),
         };
         let tree: Vec<String> = TREE.iter().map(|it| blaze_script::regex::escape(it)).collect();
+        let plan_roots: Vec<String> = PLAN_ROOTS.iter().map(|it| blaze_script::regex::escape(it)).collect();
         Patterns {
             path: re(&format!(r"^(?:{})/[\w./@+-]*$", tree.join("|"))),
+            plan_path: re(&format!(r"^(?:{})/[\w./@+-]*$", plan_roots.join("|"))),
             doc_named: re(r"docs/[\w./-]+\.md\b"),
             link: re(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)"#),
             ref_link: re(r"(?m)^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)"),
@@ -201,8 +225,14 @@ struct Front {
     summary: String,
     date: Option<String>,
     superseded_by: Option<String>,
-    /// A plan's `crates/...` paths still to be made, as written in `unbuilt: [..]`.
+    /// A plan's lifecycle phase: `unstarted`, `partial`, or `unwired`.
+    phase: Option<String>,
+    /// A plan's existing repo paths already built, as written in `built: [..]`.
+    built: Vec<String>,
+    /// A plan's repo paths still to be made, as written in `unbuilt: [..]`.
     unbuilt: Vec<String>,
+    /// Active `tools/switches.txt` keys `(old_path, new_path)` tied to this plan.
+    switches: Vec<(String, String)>,
 }
 
 struct Doc {
@@ -336,8 +366,9 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if !unknown.is_empty() {
         let unknown: Vec<&str> = unknown.into_iter().collect();
         errors.push(format!(
-            "{path}: unknown front matter {} (status, summary, date, superseded_by, unbuilt)",
-            unknown.join(", ")
+            "{path}: unknown front matter {} ({})",
+            unknown.join(", "),
+            FRONT_FIELDS.join(", ")
         ));
         return (None, body, first_line);
     }
@@ -346,11 +377,36 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
         errors.push(format!("{path}: front matter needs `status` and `summary`"));
         return (None, body, first_line);
     };
-    let unbuilt = match field("unbuilt") {
-        None => Vec::new(),
-        Some(list) => unbuilt_list(p, path, &list, errors),
+    let phase = field("phase");
+    let built_raw = field("built");
+    let unbuilt_raw = field("unbuilt");
+    let switches_raw = field("switches");
+    let has_phase = phase.is_some();
+    let has_built = built_raw.is_some();
+    let has_unbuilt = unbuilt_raw.is_some();
+    let has_switches = switches_raw.is_some();
+    let (built, built_ok) = match built_raw {
+        None => (Vec::new(), true),
+        Some(list) => path_list(p, path, "built", &list, true, errors),
     };
-    let front = Front { status, summary, date: field("date"), superseded_by: field("superseded_by"), unbuilt };
+    let (unbuilt, _) = match unbuilt_raw {
+        None => (Vec::new(), true),
+        Some(list) => path_list(p, path, "unbuilt", &list, false, errors),
+    };
+    let switches = match switches_raw {
+        None => Vec::new(),
+        Some(list) => switches_list(path, &list, errors),
+    };
+    let front = Front {
+        status,
+        summary,
+        date: field("date"),
+        superseded_by: field("superseded_by"),
+        phase,
+        built,
+        unbuilt,
+        switches,
+    };
     if !STATUSES.contains(&front.status.as_str()) {
         errors.push(format!("{path}: status `{}` is not one of {}", front.status, STATUSES.join(", ")));
     }
@@ -365,57 +421,275 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if (front.status == "superseded") != front.superseded_by.is_some() {
         errors.push(format!("{path}: `superseded_by` goes with status superseded, and only with it"));
     }
-    if front.status != "plan" && !front.unbuilt.is_empty() {
-        errors.push(format!(
-            "{path}: `unbuilt` goes with status plan, and only with it: a {} doc names no crate still to come",
-            front.status
-        ));
+    if front.status != "plan" {
+        if has_phase {
+            errors.push(format!("{path}: `phase` goes with status plan, and only with it"));
+        }
+        if has_built {
+            errors.push(format!("{path}: `built` goes with status plan, and only with it"));
+        }
+        if has_unbuilt {
+            errors.push(format!(
+                "{path}: `unbuilt` goes with status plan, and only with it: a {} doc names no path still to come",
+                front.status
+            ));
+        }
+        if has_switches {
+            errors.push(format!("{path}: `switches` goes with status plan, and only with it"));
+        }
+    } else if let Some(phase) = &front.phase {
+        if phase == "complete" {
+            errors.push(format!(
+                "{path}: phase `complete` is not allowed: promote to `status: current` or delete under Rule 49"
+            ));
+        } else if !PHASES.contains(&phase.as_str()) {
+            errors.push(format!("{path}: phase `{phase}` is not one of {}", PHASES.join(", ")));
+        } else if matches!(phase.as_str(), "partial" | "unwired") && built_ok && front.built.is_empty() {
+            errors.push(format!("{path}: phase `{phase}` requires a non-empty `built: [...]` list"));
+        } else if phase == "unstarted" && !front.built.is_empty() {
+            errors.push(format!("{path}: phase `unstarted` must not list `built` paths"));
+        }
     }
     (Some(front), body, first_line)
 }
 
-/// `unbuilt`'s value, `[crates/x, crates/y/src/z.rs]`: each entry a `crates/...` path, none
-/// twice. What is not is refused, naming the doc and the entry.
-fn unbuilt_list(p: &Patterns, path: &str, list: &str, errors: &mut Vec<String>) -> Vec<String> {
+/// A bracketed list of repo paths (`built: [...]` or `unbuilt: [...]`): each entry a valid repo
+/// path, none twice. Returns `(entries, parsed_without_error)`.
+fn path_list(
+    p: &Patterns,
+    path: &str,
+    field: &str,
+    list: &str,
+    allow_all_tree: bool,
+    errors: &mut Vec<String>,
+) -> (Vec<String>, bool) {
     let Some(inner) = list.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
-        errors.push(format!("{path}: `unbuilt` is a list, `[crates/x, crates/y]`, not {}", py_repr(list)));
-        return Vec::new();
+        errors.push(format!("{path}: `{field}` is a list, `[crates/x, crates/y]`, not {}", py_repr(list)));
+        return (Vec::new(), false);
     };
+    if inner.trim().is_empty() {
+        return (Vec::new(), true);
+    }
     let mut out: Vec<String> = Vec::new();
+    let mut ok = true;
     for entry in inner.split(',').map(str::trim) {
         let entry = entry.trim_end_matches('/');
-        if !(entry.starts_with("crates/") && p.path.is_match(entry)) {
-            errors.push(format!("{path}: `unbuilt` lists {}, which is not a `crates/...` path", py_repr(entry)));
+        let valid = p.plan_path.is_match(entry) || (allow_all_tree && p.path.is_match(entry));
+        if !valid {
+            ok = false;
+            errors.push(format!(
+                "{path}: `{field}` lists {}, which is not a repo path under {}",
+                py_repr(entry),
+                PLAN_ROOTS.iter().map(|r| format!("`{r}/`")).collect::<Vec<String>>().join(", ")
+            ));
         } else if out.iter().any(|it| it == entry) {
-            errors.push(format!("{path}: `unbuilt` lists `{entry}` twice"));
+            ok = false;
+            errors.push(format!("{path}: `{field}` lists `{entry}` twice"));
         } else {
             out.push(entry.to_owned());
+        }
+    }
+    (out, ok)
+}
+
+/// `switches: [old/path -> new/path, ...]`: each entry matches a `(old_path, new_path)` key in
+/// `tools/switches.txt`, none twice.
+fn switches_list(path: &str, list: &str, errors: &mut Vec<String>) -> Vec<(String, String)> {
+    let Some(inner) = list.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
+        errors.push(format!(
+            "{path}: `switches` is a list, `[old/path -> new/path]`, not {}",
+            py_repr(list)
+        ));
+        return Vec::new();
+    };
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in inner.split(',').map(str::trim) {
+        let Some((old, new)) = raw.split_once("->") else {
+            errors.push(format!(
+                "{path}: `switches` entry {} must be `<old path> -> <new path>` matching {SWITCHES_FILE}",
+                py_repr(raw)
+            ));
+            continue;
+        };
+        let old = old.trim().trim_end_matches('/');
+        let new = new.trim().trim_end_matches('/');
+        if old.is_empty() || new.is_empty() || new.contains("->") {
+            errors.push(format!(
+                "{path}: `switches` entry {} must be `<old path> -> <new path>` matching {SWITCHES_FILE}",
+                py_repr(raw)
+            ));
+            continue;
+        }
+        let pair = (old.to_owned(), new.to_owned());
+        if out.iter().any(|it| it == &pair) {
+            errors.push(format!("{path}: `switches` lists `{old} -> {new}` twice"));
+        } else {
+            out.push(pair);
         }
     }
     out
 }
 
+/// Heading text if `line` is a level-2 Markdown heading (`## ...`, not `###`).
+fn h2_title(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("## ")?;
+    Some(rest.trim().trim_end_matches('#').trim())
+}
+
+fn is_today_heading(title: &str) -> bool {
+    matches!(title.to_ascii_lowercase().as_str(), "today" | "where it stands")
+}
+
+/// Line range `(start_after_heading, end_exclusive)` of a `## Today` or `## Where it stands`
+/// section if it appears within the first 2 `## ` headings of `body`.
+fn today_section(body: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut h2_count = 0usize;
+    let mut start: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(title) = h2_title(line) {
+            if let Some(s) = start {
+                return Some((s, idx));
+            }
+            h2_count += 1;
+            if h2_count <= 2 && is_today_heading(title) {
+                start = Some(idx + 1);
+            }
+        }
+    }
+    start.map(|s| (s, lines.len()))
+}
+
+fn strip_list_marker(trimmed: &str) -> Option<&str> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            return Some(rest);
+        }
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = trimmed[digits..].strip_prefix(". ")
+    {
+        return Some(rest);
+    }
+    None
+}
+
+fn is_unbuilt_bullet(trimmed: &str) -> bool {
+    let Some(rest) = strip_list_marker(trimmed) else { return false };
+    let cleaned: String = rest.chars().filter(|&c| c != '*' && c != '_').take(12).collect();
+    let lower = cleaned.trim_start().to_ascii_lowercase();
+    lower.starts_with("not built:") || lower.starts_with("unbuilt:")
+}
+
+fn line_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ' || b == b'\t').map(|b| if b == b'\t' { 4 } else { 1 }).sum()
+}
+
 /// What a doc's backticked repository paths get wrong, each named by doc, line and path: in a
 /// `current` doc every path under the tree's directories (`TREE`) exists; in a `plan` doc every
-/// `crates/...` path exists or is at or below an `unbuilt` entry, and each `unbuilt` entry is
-/// named by the doc and does not exist. `exists` answers for a path relative to the root.
+/// path under `PLAN_ROOTS` exists or is at or below an `unbuilt` entry, each `unbuilt` entry is
+/// named by the doc and does not exist, each `built` entry exists and is named by the doc, and
+/// `phase: partial | unwired` requires a `## Today` or `## Where it stands` section within the
+/// first 2 `## ` headings where strict `current`-grade path checking applies outside explicit
+/// `Not built:` / `Unbuilt:` bullets. `exists` answers for a path relative to the root.
 fn missing_paths(p: &Patterns, doc: &Doc, front: &Front, exists: &dyn Fn(&str) -> bool) -> Vec<String> {
     let plan = front.status == "plan";
     if !plan && front.status != "current" {
         return Vec::new();
     }
     let mut errors = Vec::new();
-    let mut used: BTreeSet<&str> = BTreeSet::new();
+    let needs_today = plan && matches!(front.phase.as_deref(), Some("partial" | "unwired"));
+    let today = if plan { today_section(&doc.body) } else { None };
+    if needs_today && today.is_none() {
+        let phase = front.phase.as_deref().unwrap_or("");
+        errors.push(format!(
+            "{}: phase `{phase}` requires a `## Today` or `## Where it stands` heading within the first 2 `## ` headings",
+            doc.path
+        ));
+    }
+    let mut built_used: BTreeSet<&str> = BTreeSet::new();
+    let mut unbuilt_used: BTreeSet<&str> = BTreeSet::new();
+    let mut unbuilt_bullet: Option<usize> = None;
     for (n, line) in doc.body.split('\n').enumerate() {
+        let in_today = today.is_some_and(|(s, e)| n >= s && n < e);
+        let in_today_unbuilt = if in_today {
+            let trimmed = line.trim_start();
+            let indent = line_indent(line);
+            if trimmed.is_empty() {
+                false
+            } else if is_unbuilt_bullet(trimmed) {
+                unbuilt_bullet = Some(indent);
+                true
+            } else if strip_list_marker(trimmed).is_some() {
+                if unbuilt_bullet.is_some_and(|open| indent > open) {
+                    true
+                } else {
+                    unbuilt_bullet = None;
+                    false
+                }
+            } else if trimmed.starts_with('#') {
+                unbuilt_bullet = None;
+                false
+            } else if unbuilt_bullet.is_some_and(|open| indent > open) {
+                true
+            } else {
+                unbuilt_bullet = None;
+                false
+            }
+        } else {
+            unbuilt_bullet = None;
+            false
+        };
+        let strict_today = in_today && !in_today_unbuilt;
         for span in spans(line) {
             let token = p.line_suffix.replace(span.trim(), "");
             let named = token.trim_end_matches('/');
-            if !p.path.is_match(&token) || token.contains("...") || (plan && !named.starts_with("crates/")) {
+            if token.contains("...") {
                 continue;
             }
-            if plan && let Some(entry) = front.unbuilt.iter().find(|entry| listed_by(entry, named)) {
-                used.insert(entry.as_str());
+            let is_tree = p.path.is_match(&token);
+            let is_plan_root = p.plan_path.is_match(&token);
+            if !is_tree && !is_plan_root {
                 continue;
+            }
+            if plan {
+                for entry in &front.built {
+                    if listed_by(entry, named) {
+                        built_used.insert(entry.as_str());
+                    }
+                }
+            }
+            if strict_today {
+                if !exists(named) {
+                    errors.push(format!(
+                        "{}:{}: `## Today` / `## Where it stands` names `{token}`, which does not exist (fix the path or move it under a `Not built:` / `Unbuilt:` bullet)",
+                        doc.path,
+                        doc.first_line + n
+                    ));
+                }
+                continue;
+            }
+            if !plan && !is_tree {
+                continue;
+            }
+            if plan && !is_plan_root {
+                continue;
+            }
+            if plan {
+                let mut covered = false;
+                for entry in &front.unbuilt {
+                    if listed_by(entry, named) {
+                        unbuilt_used.insert(entry.as_str());
+                        covered = true;
+                    }
+                }
+                if covered {
+                    continue;
+                }
             }
             if !exists(named) {
                 let fix = if plan {
@@ -427,11 +701,30 @@ fn missing_paths(p: &Patterns, doc: &Doc, front: &Front, exists: &dyn Fn(&str) -
             }
         }
     }
+    for entry in &front.built {
+        if !exists(entry) {
+            errors.push(format!(
+                "{}: `built` lists `{entry}`, which does not exist: fix the path, move it to `unbuilt`, or remove it",
+                doc.path
+            ));
+        } else if !built_used.contains(entry.as_str()) {
+            errors.push(format!(
+                "{}: `built` lists `{entry}`, which the doc does not name: name it in backticks or take it out of the list",
+                doc.path
+            ));
+        }
+    }
     for entry in &front.unbuilt {
         if exists(entry) {
-            errors.push(format!("{}: `unbuilt` lists `{entry}`, which exists: take it out of the list", doc.path));
-        } else if !used.contains(entry.as_str()) {
-            errors.push(format!("{}: `unbuilt` lists `{entry}`, which the doc does not name: take it out of the list", doc.path));
+            errors.push(format!(
+                "{}: `unbuilt` lists `{entry}`, which exists: move to `built` or promote doc",
+                doc.path
+            ));
+        } else if !unbuilt_used.contains(entry.as_str()) {
+            errors.push(format!(
+                "{}: `unbuilt` lists `{entry}`, which the doc does not name: take it out of the list",
+                doc.path
+            ));
         }
     }
     errors
@@ -767,6 +1060,111 @@ fn allowed_now(root: &Path) -> Vec<String> {
     allowed(&read_text(&root.join("tools").join("python-allowed.txt")).unwrap_or_default())
 }
 
+/// Active `(old_path, new_path)` keys from `tools/switches.txt` (non-comment TAB-separated rows).
+fn active_switches(text: &str) -> BTreeSet<(String, String)> {
+    text.split('\n')
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let mut cols = line.split('\t');
+            let old = cols.next()?.trim().trim_end_matches('/');
+            let new = cols.next()?.trim().trim_end_matches('/');
+            if old.is_empty() || new.is_empty() {
+                return None;
+            }
+            Some((old.to_owned(), new.to_owned()))
+        })
+        .collect()
+}
+
+fn switches_now(root: &Path) -> BTreeSet<(String, String)> {
+    active_switches(&read_text(&root.join(SWITCHES_FILE)).unwrap_or_default())
+}
+
+/// Each `switches:` entry on a plan doc that is no longer active in `tools/switches.txt`.
+fn switches_problems(doc: &Doc, front: &Front, active: &BTreeSet<(String, String)>) -> Vec<String> {
+    if front.status != "plan" {
+        return Vec::new();
+    }
+    front
+        .switches
+        .iter()
+        .filter(|pair| !active.contains(*pair))
+        .map(|(old, new)| {
+            format!(
+                "{}: `switches` lists `{old} -> {new}`, which is not in {SWITCHES_FILE}: switch landed; update plan",
+                doc.path
+            )
+        })
+        .collect()
+}
+
+fn plan_ratchet_now(root: &Path) -> Vec<String> {
+    allowed(&read_text(&root.join(PLAN_RATCHET)).unwrap_or_default())
+}
+
+/// Shrinking ratchet for legacy `status: plan` docs without `phase:`.
+fn plan_ratchet_problems(docs: &[Doc], listed: &[String]) -> Vec<String> {
+    let all_paths: BTreeSet<&str> = docs.iter().map(|doc| doc.path.as_str()).collect();
+    let mut plans_without_phase: BTreeSet<&str> = BTreeSet::new();
+    let mut plans_with_phase: BTreeSet<&str> = BTreeSet::new();
+    for doc in docs {
+        let Some(front) = &doc.front else { continue };
+        if front.status == "plan" {
+            if front.phase.is_some() {
+                plans_with_phase.insert(doc.path.as_str());
+            } else {
+                plans_without_phase.insert(doc.path.as_str());
+            }
+        }
+    }
+    let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+    let mut errors = Vec::new();
+    for path in &plans_without_phase {
+        if !listed_set.contains(path) {
+            errors.push(format!(
+                "{path}: a plan doc must declare `phase: unstarted | partial | unwired` (not in {PLAN_RATCHET}, which only shrinks)"
+            ));
+        }
+    }
+    for path in listed {
+        if plans_with_phase.contains(path.as_str()) {
+            errors.push(format!("{PLAN_RATCHET}: {path} now declares `phase`: remove from `{PLAN_RATCHET}`"));
+        } else if !all_paths.contains(path.as_str()) {
+            errors.push(format!("{PLAN_RATCHET}: {path} no longer exists: remove from `{PLAN_RATCHET}`"));
+        } else if !plans_without_phase.contains(path.as_str()) {
+            errors.push(format!(
+                "{PLAN_RATCHET}: {path} is no longer a plan without `phase`: remove from `{PLAN_RATCHET}`"
+            ));
+        }
+    }
+    let sorted: Vec<&String> = listed.iter().collect::<BTreeSet<_>>().into_iter().collect();
+    if errors.is_empty() && listed.iter().collect::<Vec<_>>() != sorted {
+        errors.push(format!(
+            "{PLAN_RATCHET}: not sorted, or a path twice: run `blaze run -q -p scripts --bin docs -- write`"
+        ));
+    }
+    errors
+}
+
+/// The ratchet `write` leaves: entries still naming a `status: plan` doc without `phase:`.
+fn plan_ratchet_after(docs: &[Doc], listed: &[String]) -> String {
+    let plans_without_phase: BTreeSet<&str> = docs
+        .iter()
+        .filter(|doc| doc.front.as_ref().is_some_and(|f| f.status == "plan" && f.phase.is_none()))
+        .map(|doc| doc.path.as_str())
+        .collect();
+    let kept: BTreeSet<&String> = listed.iter().filter(|path| plans_without_phase.contains(path.as_str())).collect();
+    let mut out = PLAN_RATCHET_HEAD.to_owned();
+    for path in kept {
+        out.push_str(path);
+        out.push('\n');
+    }
+    out
+}
+
 /// Whether `path` is a source file of blaze itself whose settings a person sets: under crates/
 /// or harness/, and not a test, a bench, an example, a build script or a frontend case (a
 /// program blaze builds, whose variables are its own). demo/ is left out for the same reason.
@@ -814,6 +1212,8 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
     }
     errors.extend(python_problems(&python_files(root), &allowed_now(root)));
+    errors.extend(plan_ratchet_problems(&docs, &plan_ratchet_now(root)));
+    let active = switches_now(root);
     let mut settings: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, String> = BTreeMap::new();
     for path in tracked(root) {
@@ -863,6 +1263,7 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
             check_link(root, p, doc, &target, matches!(status, "current" | "plan"), &mut cache, &mut errors);
         }
         errors.extend(missing_paths(p, doc, front, &|named: &str| root.join(named).exists()));
+        errors.extend(switches_problems(doc, front, &active));
         if status != "current" {
             continue;
         }
@@ -884,12 +1285,16 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
 
 fn index(docs: &[Doc]) -> String {
     fn line(doc: &Doc, front: &Front) -> String {
+        let phase = match (front.status.as_str(), &front.phase) {
+            ("plan", Some(phase)) => format!(" [{phase}]"),
+            _ => String::new(),
+        };
         let when = match (front.status.as_str(), &front.date) {
             ("current", _) | (_, None) => String::new(),
             (_, Some(date)) => format!(" ({date})"),
         };
         let path = doc.path.strip_prefix("docs/").unwrap_or(&doc.path);
-        format!("- [{path}]({path}){when}: {}", front.summary)
+        format!("- [{path}]({path}){phase}{when}: {}", front.summary)
     }
     fn group(docs: &[Doc], status: &str, title: &str, intro: &str) -> Vec<String> {
         let mut chosen: Vec<(&Doc, &Front)> = docs
@@ -1055,7 +1460,10 @@ fn selftest(p: &Patterns) {
                     summary: "s".to_owned(),
                     date: Some("2026-11-11".to_owned()),
                     superseded_by: None,
+                    phase: None,
+                    built: Vec::new(),
                     unbuilt: Vec::new(),
+                    switches: Vec::new(),
                 }),
         "front matter is read, and the body's first line counted",
     );
@@ -1070,10 +1478,10 @@ fn selftest(p: &Patterns) {
         (Doc { path: "d.md".to_owned(), front: Some(front.clone()), body: strip_fences(p, &body), first_line }, front)
     };
     let plan = "---\nstatus: plan\nsummary: s\ndate: 2026-11-27\n";
-    let (doc, front) = doc_of(&format!("{plan}---\n`crates/a/src/lib.rs` and `tools/next.py`\n\n```\n`crates/gone`\n```\n"));
+    let (doc, front) = doc_of(&format!("{plan}---\n`crates/a/src/lib.rs` and `harness/next.py`\n\n```\n`crates/gone`\n```\n"));
     expect(
         missing_paths(p, &doc, &front, &exists).is_empty(),
-        "a plan's crate path that exists holds, its other paths and fenced code are not checked",
+        "a plan's existing path holds, non-plan-root paths outside Today and fenced code are not checked",
     );
     let (doc, front) = doc_of(&format!("{plan}---\nintro\n`crates/gone/src/lib.rs:3` is built\n"));
     expect(
@@ -1088,16 +1496,20 @@ fn selftest(p: &Patterns) {
             == ["d.md:5: names `crates/gone`, which does not exist", "d.md:5: names `tools/gone.py`, which does not exist"],
         "a current doc's paths that are gone are refused, each by line",
     );
-    let (doc, front) = doc_of(&format!("{plan}unbuilt: [crates/next, crates/later/]\n---\n`crates/next/src/x.rs`, `crates/later`\n"));
+    let (doc, front) = doc_of(&format!(
+        "{plan}unbuilt: [crates/next, tools/later.txt, scripts/todo.rs, pins/p, library/l, agents/a/]\n---\n\
+         `crates/next/src/x.rs`, `tools/later.txt`, `scripts/todo.rs`, `pins/p`, `library/l`, `agents/a`\n"
+    ));
     expect(
-        front.unbuilt == ["crates/next", "crates/later"] && missing_paths(p, &doc, &front, &exists).is_empty(),
-        "a path listed under `unbuilt`, or below one, holds",
+        front.unbuilt == ["crates/next", "tools/later.txt", "scripts/todo.rs", "pins/p", "library/l", "agents/a"]
+            && missing_paths(p, &doc, &front, &exists).is_empty(),
+        "a path listed under `unbuilt` across any plan root, or below one, holds",
     );
     let (doc, front) = doc_of(&format!("{plan}unbuilt: [crates/a, crates/never]\n---\n`crates/a`\n"));
     expect(
         missing_paths(p, &doc, &front, &exists)
             == [
-                "d.md: `unbuilt` lists `crates/a`, which exists: take it out of the list",
+                "d.md: `unbuilt` lists `crates/a`, which exists: move to `built` or promote doc",
                 "d.md: `unbuilt` lists `crates/never`, which the doc does not name: take it out of the list",
             ],
         "an `unbuilt` entry that exists, or that the doc does not name, is refused",
@@ -1106,14 +1518,15 @@ fn selftest(p: &Patterns) {
     expect(missing_paths(p, &doc, &front, &exists).is_empty(), "a record's paths are not checked");
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nunbuilt: crates/x\n---\n", &mut errors);
-    parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nunbuilt: [crates/x, tools/y, crates/x]\n---\n", &mut errors);
+    parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nunbuilt: [crates/x, foo/y, crates/x]\n---\n", &mut errors);
     expect(
         errors
             == [
                 "d.md: `unbuilt` is a list, `[crates/x, crates/y]`, not 'crates/x'",
-                "d.md: `unbuilt` lists 'tools/y', which is not a `crates/...` path",
+                "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
+                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `crates/`, `scripts/`, `tools/`, `pins/`, `library/`, `agents/`",
                 "d.md: `unbuilt` lists `crates/x` twice",
-                "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no crate still to come",
+                "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
             ],
         "a malformed `unbuilt`, and one outside a plan, are refused",
     );
@@ -1123,6 +1536,148 @@ fn selftest(p: &Patterns) {
         errors
             == ["d.md:4: front matter line is not `key: value`: 'bad'", "d.md: a plan doc needs `date: YYYY-MM-DD`"],
         "a bad line and a missing date are refused, naming the doc",
+    );
+    // Strict Today vs. Unbuilt plan enforcement: planted violations and controls.
+    let mut errors = Vec::new();
+    parse_front(p, "d.md", &format!("{plan}phase: complete\nbuilt: [crates/a]\n---\n"), &mut errors);
+    expect(
+        errors.len() == 1 && errors[0].contains("promote to `status: current` or delete under Rule 49"),
+        "phase: complete is refused with promote-or-delete guidance",
+    );
+    let mut errors = Vec::new();
+    parse_front(p, "d.md", &format!("{plan}phase: partial\n---\n"), &mut errors);
+    parse_front(p, "d.md", &format!("{plan}phase: partial\nbuilt: []\n---\n"), &mut errors);
+    parse_front(p, "d.md", &format!("{plan}phase: unstarted\nbuilt: [crates/a]\n---\n"), &mut errors);
+    expect(
+        errors.len() == 3
+            && errors[0].contains("requires a non-empty `built: [...]` list")
+            && errors[1].contains("requires a non-empty `built: [...]` list")
+            && errors[2].contains("must not list `built` paths"),
+        "phase: partial with empty/absent built and phase: unstarted with built are refused",
+    );
+    let mut errors = Vec::new();
+    parse_front(
+        p,
+        "d.md",
+        "---\nstatus: current\nsummary: s\nphase: partial\nbuilt: [crates/a]\nswitches: [crates/a -> crates/b]\n---\n",
+        &mut errors,
+    );
+    expect(
+        errors.len() == 3
+            && errors[0].contains("`phase` goes with status plan")
+            && errors[1].contains("`built` goes with status plan")
+            && errors[2].contains("`switches` goes with status plan"),
+        "phase, built and switches are refused on non-plan docs",
+    );
+    let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/missing, crates/a]\n---\n## Today\n- Built: `crates/a`\n"));
+    let built_errs = missing_paths(p, &doc, &front, &exists);
+    expect(
+        built_errs.len() == 1 && built_errs[0].contains("`built` lists `crates/missing`, which does not exist"),
+        "a `built` path missing on disk is refused",
+    );
+    let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## Today\nno path here\n"));
+    let unnamed_built = missing_paths(p, &doc, &front, &exists);
+    expect(
+        unnamed_built.len() == 1 && unnamed_built[0].contains("`built` lists `crates/a`, which the doc does not name"),
+        "a `built` path not named in the doc body is refused",
+    );
+    let (doc, front) = doc_of(&format!("{plan}phase: partial\nbuilt: [crates/a]\n---\n## One\n## Two\n## Today\n`crates/a`\n"));
+    let late_today = missing_paths(p, &doc, &front, &exists);
+    expect(
+        late_today.len() == 1 && late_today[0].contains("within the first 2 `## ` headings"),
+        "phase: partial with missing or too-late `## Today` / `## Where it stands` is refused",
+    );
+    let (doc, front) = doc_of(&format!(
+        "{plan}phase: partial\nbuilt: [crates/a]\nunbuilt: [crates/next]\n---\n## Why\nintro\n## Where it stands\n\
+         - Built: `crates/a/src/lib.rs`\n- **Not built:** `crates/next`\n"
+    ));
+    expect(
+        missing_paths(p, &doc, &front, &exists).is_empty(),
+        "phase: partial with `## Where it stands` as 2nd heading and unbuilt path inside `Not built:` holds",
+    );
+    let (doc, front) = doc_of(&format!(
+        "{plan}phase: partial\nbuilt: [crates/a]\nunbuilt: [crates/next]\n---\n## Today\n\
+         - Built: `crates/a` and `crates/next`\n"
+    ));
+    let today_leak = missing_paths(p, &doc, &front, &exists);
+    expect(
+        today_leak.iter().any(|e| e.contains("`## Today` / `## Where it stands` names `crates/next`, which does not exist")),
+        "a non-existent path in `## Today` outside a `Not built:` bullet is refused even if listed in `unbuilt`",
+    );
+    let active = active_switches("# comment\ncrates/old\tcrates/new\tD1\treason\n");
+    let (doc, front) = doc_of(&format!(
+        "{plan}phase: unwired\nbuilt: [crates/a]\nswitches: [crates/old -> crates/new, crates/done -> crates/new]\n---\n## Today\n`crates/a`\n"
+    ));
+    let sw_errs = switches_problems(&doc, &front, &active);
+    expect(
+        sw_errs.len() == 1 && sw_errs[0].contains("switch landed; update plan"),
+        "a landed switch not in tools/switches.txt is refused",
+    );
+    let legacy_path = format!("{d}/v2/plan/design/legacy.md");
+    let phased_path = format!("{d}/v2/plan/design/phased.md");
+    let new_path = format!("{d}/v2/plan/design/new.md");
+    let gone_path = format!("{d}/v2/plan/design/gone.md");
+    let legacy_doc = Doc {
+        path: legacy_path.clone(),
+        front: Some(Front {
+            status: "plan".to_owned(),
+            summary: "legacy".to_owned(),
+            date: Some("2026-11-01".to_owned()),
+            superseded_by: None,
+            phase: None,
+            built: Vec::new(),
+            unbuilt: Vec::new(),
+            switches: Vec::new(),
+        }),
+        body: String::new(),
+        first_line: 1,
+    };
+    let phased_doc = Doc {
+        path: phased_path.clone(),
+        front: Some(Front {
+            status: "plan".to_owned(),
+            summary: "phased".to_owned(),
+            date: Some("2026-11-27".to_owned()),
+            superseded_by: None,
+            phase: Some("partial".to_owned()),
+            built: vec!["crates/a".to_owned()],
+            unbuilt: Vec::new(),
+            switches: Vec::new(),
+        }),
+        body: String::new(),
+        first_line: 1,
+    };
+    let new_unphased = Doc {
+        path: new_path.clone(),
+        front: Some(Front {
+            status: "plan".to_owned(),
+            summary: "new".to_owned(),
+            date: Some("2026-11-30".to_owned()),
+            superseded_by: None,
+            phase: None,
+            built: Vec::new(),
+            unbuilt: Vec::new(),
+            switches: Vec::new(),
+        }),
+        body: String::new(),
+        first_line: 1,
+    };
+    let docs_slice = [legacy_doc, phased_doc, new_unphased];
+    let ratchet_errs = plan_ratchet_problems(
+        &docs_slice,
+        &[gone_path, legacy_path, phased_path],
+    );
+    expect(
+        ratchet_errs.len() == 3
+            && ratchet_errs.iter().any(|e| e.starts_with(&format!("{new_path}: a plan doc must declare `phase:")))
+            && ratchet_errs.iter().any(|e| e.contains("phased.md now declares `phase`: remove from `tools/ratchets/plan-frontmatter.txt`"))
+            && ratchet_errs.iter().any(|e| e.contains("gone.md no longer exists: remove from `tools/ratchets/plan-frontmatter.txt`")),
+        "new unphased plan docs and stale ratchet entries are each refused",
+    );
+    expect(
+        index(&docs_slice[..2]).contains("- [v2/plan/design/phased.md](v2/plan/design/phased.md) [partial] (2026-11-27): phased")
+            && index(&docs_slice[..2]).contains("- [v2/plan/design/legacy.md](v2/plan/design/legacy.md) (2026-11-01): legacy"),
+        "index renders [phase] badges on plan docs that declare phase",
     );
     // A table's key: two rows with one key are refused.
     let gate = "| workflow | event | what |\n|---|---|---|\n| `blaze.yaml` (`gate`) | pull request | every test |\n";
@@ -1170,6 +1725,8 @@ fn main() {
             write_file(&root.join("docs").join("README.md"), &index(&docs));
             let kept = allowed_after(&python_files(root), &allowed_now(root));
             write_file(&root.join("tools").join("python-allowed.txt"), &kept);
+            let kept_plans = plan_ratchet_after(&docs, &plan_ratchet_now(root));
+            write_file(&root.join(PLAN_RATCHET), &kept_plans);
         }
         ["check"] => {
             end(check(root, &p));

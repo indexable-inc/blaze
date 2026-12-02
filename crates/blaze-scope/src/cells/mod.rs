@@ -55,7 +55,7 @@ use early::EarlyAmbiguity;
 pub(crate) use world::{links_agree_world, solve_world};
 
 pub use agree::{Agreed, Answer, AnswersDiffer, Asked, Disagreement};
-pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, solve_body_in};
+pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, RecordFinishedScopes, solve_body_in};
 pub(crate) use made::Tables;
 pub use made::TablesError;
 pub(crate) use switch::solve_and_write;
@@ -204,6 +204,9 @@ pub enum CellError {
     DecidedTooEarly { module: ItemKey, ns: Namespace },
     /// A group of a quiet point whose every member is a call spared by the textual rule (R5).
     AllSpared { module: ItemKey },
+    /// A call marked `textual_transparent` emitted a `macro_rules!`, `#[macro_use] mod`, or
+    /// non-transparent macro call into its expansion fragment (soundness violation, rule 3).
+    TextualEffectViolated { call: ItemKey, why: &'static str },
 }
 
 impl fmt::Display for CellError {
@@ -215,7 +218,11 @@ impl fmt::Display for CellError {
             CellError::DecidedTooEarly { module, ns } => {
                 write!(f, "module {module:?}: an expansion writes a {ns:?} name whose cell was decided not found (a bug in the core)")
             }
-            CellError::AllSpared { module } => write!(f, "module {module:?}: every member of a stalled group is spared by text order"),            CellError::Facts { module, error } => write!(f, "module {module:?}: reading its facts: {error}"),
+            CellError::AllSpared { module } => write!(f, "module {module:?}: every member of a stalled group is spared by text order"),
+            CellError::TextualEffectViolated { call, why } => {
+                write!(f, "call {call:?}: marked textual-transparent, but its expansion violated transparency ({why})")
+            }
+            CellError::Facts { module, error } => write!(f, "module {module:?}: reading its facts: {error}"),
             CellError::BadVisibility { module, why } => write!(f, "module {module:?}: a visibility that names no ancestor: {why:?}"),
             CellError::NoFixpoint { module, cells } => {
                 write!(f, "module {module:?}: a glob cycle of {cells} cells has no fixed point within its bound")
@@ -684,6 +691,11 @@ struct Item<'a, N> {
     vis: Visibility,
     outcome: Option<Outcome>,
     waiters: AVec<'a, Node>,
+    /// Waiters blocked SOLELY in [`Cells::textual`] on this call: woken immediately upon
+    /// `settle_with` when `textual_transparent` is set, or upon `grown` otherwise. Kept separate
+    /// from `waiters` so `Globs`/growth/`item_fate`/`derive_helper`/`line_of` waiters still wait
+    /// for `grown`.
+    textual_waiters: AVec<'a, Node>,
     /// The undecided nodes the last evaluation stopped on.
     waits: AVec<'a, Node>,
     evaluations: u64,
@@ -691,6 +703,14 @@ struct Item<'a, N> {
     call: Option<CallAt>,
     /// A call that has added what it writes (its expansion, or nothing once it failed).
     grown: bool,
+    /// A settled `Outcome::Called(def)` proven unable to emit `Slot::Rules`, `Slot::Mod(_, true)`,
+    /// or non-transparent item-position macro calls: skipped in `Cells::textual` before expansion,
+    /// verified at runtime in `Cells::expand_calls`.
+    textual_transparent: bool,
+    /// Set on any non-builtin-attribute `Slot::Call` emitted inside a `textual_transparent`
+    /// expansion fragment: if this call settles to `Outcome::Called(_)`, it MUST also be
+    /// `textual_transparent` or `expand_calls` fails with `CellError::TextualEffectViolated`.
+    require_textual_transparent: bool,
     /// A call's expansion, once read.
     expansion: Option<FragId>,
     /// The fragment it is written in (its module's text or an expansion).
@@ -855,6 +875,10 @@ pub(crate) struct Cells<'a, N> {
     frags: AVec<'a, Frag<'a, N>>,
     /// Reusable traversal stack for [`Cells::textual`], avoiding per-call bump allocations.
     textual_stack: AVec<'a, (FragId, usize)>,
+    /// Set to `Some(j)` when [`Cells::textual`] returns `Step::Wait(Node::Item(j))` on an
+    /// unexpanded `Slot::Call(j)` during a real (`guess.is_none()`) evaluation, so [`Cells::eval`]
+    /// registers the waiter in `items[j].textual_waiters` instead of `items[j].waiters`.
+    textual_wait: Option<ItemId>,
     /// Reusable working buffers for `globs_value`, `quiet_point`, `fixpoint`, `stall_with_calls`
     /// and `weak_guess` so repeated quiet points and glob evaluations do not leak bump memory
     /// (rule 11).
@@ -1393,6 +1417,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             items: AVec::new_in(alloc),
             frags: AVec::new_in(alloc),
             textual_stack: AVec::new_in(alloc),
+            textual_wait: None,
             scratch: SolverScratch::new_in(alloc),
             guess_epoch: 0,
             cell_queue: ABTreeSet::new_in(alloc),
@@ -1997,12 +2022,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 vis: Visibility::Crate(self.krate),
                 outcome: None,
                 waiters: AVec::new_in(alloc),
+                textual_waiters: AVec::new_in(alloc),
                 waits: AVec::new_in(alloc),
                 evaluations: 0,
                 call: Some(CallAt { key: c.call, frag: fid, pos: c.pos, shape: c.kind }),
                 // A call past the recursion limit adds nothing: grown from the start, so a read
                 // after it in its fragment (the textual scope) never waits on it.
                 grown: deep,
+                textual_transparent: false,
+                require_textual_transparent: false,
                 expansion: None,
                 at: fid,
                 pos: c.pos,
@@ -2103,10 +2131,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 vis,
                 outcome: None,
                 waiters: AVec::new_in(self.alloc),
+                textual_waiters: AVec::new_in(self.alloc),
                 waits: AVec::new_in(self.alloc),
                 evaluations: 0,
                 call: None,
                 grown: false,
+                textual_transparent: false,
+                require_textual_transparent: false,
                 expansion: None,
                 at: fid,
                 pos: u.pos,
@@ -2159,7 +2190,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Inserts a `#[macro_use]` entry into `self.macro_use` in canonical expanded source order.
     fn insert_macro_use(&mut self, slot: MacroUseSlot<'a, N>) {
         let at = self.macro_use.partition_point(|existing| existing.cmp_order(&slot) != core::cmp::Ordering::Greater);
-        self.macro_use.insert(at, slot);
+        self.macro_use.insert_shift(at, slot);
         self.outer.macro_use = true;
     }
 
@@ -2277,6 +2308,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if ready.is_empty() {
             return Ok(());
         }
+        // Runtime soundness proof (Rule 3): any call emitted inside a `textual_transparent`
+        // expansion that settles to `Outcome::Called(_)` MUST itself be `textual_transparent`.
+        for &(i, _, at, _) in ready.iter() {
+            if usize::try_from(i)
+                .ok()
+                .and_then(|ix| self.items.get(ix))
+                .is_some_and(|it| it.require_textual_transparent && !it.textual_transparent)
+            {
+                return Err(CellError::TextualEffectViolated { call: at.key, why: "nested_call_not_transparent" });
+            }
+        }
         // Read derive helpers before `grown` wakes waiting attributes ([`Cells::derive_helper`]).
         for &(i, _, at, def) in ready.iter() {
             if at.shape == CallShape::Derive
@@ -2317,6 +2359,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Ok(None) => return Err(CellError::NotExpanded { call: at.key }),
                 Err(error) => return Err(CellError::Expansion { call: at.key, error }),
             };
+            if usize::try_from(i)
+                .ok()
+                .and_then(|ix| self.items.get(ix))
+                .is_some_and(|it| it.textual_transparent)
+            {
+                self.verify_textual_transparent(at.key, f)?;
+            }
             for &n in made.iter() {
                 self.read_text(facts, n)?;
             }
@@ -2329,14 +2378,65 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         Ok(())
     }
 
+    /// Runtime soundness proof (Rule 3) for a `textual_transparent` call's expansion fragment `f`:
+    /// verifies `f` contains zero `Slot::Rules` (`macro_rules!`) and zero `Slot::Mod(_, true)`
+    /// (`#[macro_use] mod`), and marks any non-builtin-attribute `Slot::Call` inside `f` with
+    /// `require_textual_transparent` so that if it ever settles to `Outcome::Called(_)` it must
+    /// also be `textual_transparent` (proving transparency inductively across recursive calls).
+    fn verify_textual_transparent(&mut self, call: ItemKey, f: FragId) -> Result<(), CellError> {
+        let Some(frag_ix) = usize::try_from(f).ok() else {
+            return Ok(());
+        };
+        let len = self.frags.get(frag_ix).map_or(0, |fr| fr.slots.len());
+        for k in 0..len {
+            let Some(&(_, slot)) = self.frags.get(frag_ix).and_then(|fr| fr.slots.get(k)) else {
+                continue;
+            };
+            match slot {
+                Slot::Rules(..) => {
+                    return Err(CellError::TextualEffectViolated { call, why: "slot_rules" });
+                }
+                Slot::Mod(_, true) => {
+                    return Err(CellError::TextualEffectViolated { call, why: "macro_use_mod" });
+                }
+                Slot::Mod(_, false) => {}
+                Slot::Call(child) => {
+                    // Built-in attribute checks (`#[repr]`, `#[inline]`, `#[allow]`, etc.) from
+                    // `Lower::attr_checks` never settle to `Outcome::Called` and never expand.
+                    let is_builtin_check = usize::try_from(child)
+                        .ok()
+                        .and_then(|ix| self.items.get(ix))
+                        .is_some_and(|it| {
+                            it.call.is_some_and(|cat| {
+                                it.kind == PathKind::Plain
+                                    && it.segments.len() == 1
+                                    && self.builtin_attr(cat, it.segments[0])
+                            })
+                        });
+                    if !is_builtin_check
+                        && let Some(it) = usize::try_from(child).ok().and_then(|ix| self.items.get_mut(ix))
+                        && !it.deep
+                    {
+                        it.require_textual_transparent = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Call `i` has added all it writes: its module's growth falls by one, its waiters wake.
     fn grown(&mut self, i: ItemId) {
         let it = &mut self.items[i as usize];
         it.grown = true;
         let m = it.module;
         let waiters = core::mem::replace(&mut it.waiters, AVec::new_in(self.alloc));
+        let textual_waiters = core::mem::replace(&mut it.textual_waiters, AVec::new_in(self.alloc));
         self.modules[m as usize].growth -= 1;
         for &w in waiters.iter() {
+            self.wake(w);
+        }
+        for &w in textual_waiters.iter() {
             self.wake(w);
         }
     }
@@ -2914,7 +3014,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 
     /// Runs item `i` from the top.
-    fn eval(&mut self, i: ItemId) {
+    fn eval(&mut self, i: ItemId, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) {
         if self.items[i as usize].outcome.is_some() {
             return;
         }
@@ -2925,15 +3025,33 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             self.stats.max_evaluations = ev;
         }
         self.items[i as usize].waits.clear();
+        self.textual_wait = None;
         match self.try_item(i, None, Hold::Undecided) {
-            Step::Done(o) => self.settle(i, o),
+            Step::Done(o) => {
+                self.textual_wait = None;
+                self.settle_with(i, o, transparent);
+            }
             Step::Wait(_) => {
+                let textual_wait = self.textual_wait.take();
                 let waits = core::mem::replace(&mut self.items[i as usize].waits, AVec::new_in(self.alloc));
-                for w in waits.iter() {
+                for &w in waits.iter() {
                     self.stats.waiters += 1;
-                    match *w {
-                        Node::Cell(c) => self.cells[c as usize].waiters.push(Node::Item(i)),
-                        Node::Item(j) => self.items[j as usize].waiters.push(Node::Item(i)),
+                    match w {
+                        Node::Cell(c) => {
+                            if let Some(cell) = usize::try_from(c).ok().and_then(|ix| self.cells.get_mut(ix)) {
+                                cell.waiters.push(Node::Item(i));
+                            }
+                        }
+                        Node::Item(j) if textual_wait == Some(j) => {
+                            if let Some(item) = usize::try_from(j).ok().and_then(|ix| self.items.get_mut(ix)) {
+                                item.textual_waiters.push(Node::Item(i));
+                            }
+                        }
+                        Node::Item(j) => {
+                            if let Some(item) = usize::try_from(j).ok().and_then(|ix| self.items.get_mut(ix)) {
+                                item.waiters.push(Node::Item(i));
+                            }
+                        }
                     }
                 }
                 self.items[i as usize].waits = waits;
@@ -4323,7 +4441,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                                     }
                                 }
                             }
+                        } else if it.textual_transparent && self.textual_log.is_none() {
+                            self.mark_slot_dead(top_f, top_i);
                         } else if !guess.is_some_and(|g| g.items.contains_key(&j)) {
+                            if guess.is_none() {
+                                self.textual_wait = Some(j);
+                            }
                             return Step::Wait(Node::Item(j));
                         } else if guess_epoch != 0 {
                             self.mark_guess_slot_dead(top_f, top_i, guess_epoch);
@@ -4578,12 +4701,39 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Item `i` is decided: its growth ends.
     fn settle(&mut self, i: ItemId, o: Outcome) {
-        if self.items[i as usize].call.is_some() {
-            self.items[i as usize].outcome = Some(o);
-            self.items[i as usize].waits.clear();
+        self.settle_with(i, o, &|_, _| false);
+    }
+
+    /// Item `i` is decided: if it is a macro call settling to `Outcome::Called(def)` and
+    /// `transparent(call, def)` holds (with `textual_log` unarmed), marks it `textual_transparent`
+    /// and immediately wakes all `textual_waiters` so subsequent calls in the same fragment
+    /// resolve into one parallel expansion wave.
+    fn settle_with(&mut self, i: ItemId, o: Outcome, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) {
+        let Some(ix) = usize::try_from(i).ok() else {
+            return;
+        };
+        if let Some((at, module)) = self.items.get(ix).and_then(|it| it.call.map(|at| (at, it.module))) {
+            if let Some(it) = self.items.get_mut(ix) {
+                it.outcome = Some(o);
+                it.waits.clear();
+            }
             match o {
-                // Its expansion is read next; its waiters wake once it has grown.
-                Outcome::Called(_) => {
+                // Its expansion is read next; its non-textual waiters wake once it has grown.
+                // Never mark calls in block modules (`self.anonymous(module)`) transparent:
+                // `statements_as_items` lifts macro calls out of statement/expression bodies
+                // (not just item position), so item-position `TextualEffect` does not apply there.
+                Outcome::Called(def) => {
+                    if self.textual_log.is_none() && !self.anonymous(module) && transparent(at.key, def.key) {
+                        let textual_waiters = if let Some(it) = self.items.get_mut(ix) {
+                            it.textual_transparent = true;
+                            core::mem::replace(&mut it.textual_waiters, AVec::new_in(self.alloc))
+                        } else {
+                            AVec::new_in(self.alloc)
+                        };
+                        for &w in textual_waiters.iter() {
+                            self.wake(w);
+                        }
+                    }
                     self.expand_queue.insert(i);
                 }
                 _ => self.grown(i),
@@ -4718,21 +4868,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for i in 0..u32::try_from(self.items.len()).unwrap_or(u32::MAX) {
             self.enqueue_item(i);
         }
-        self.turn(&mut |c: &mut Cells<'a, N>, batch: &[ItemId]| c.expand_calls(facts, expand_batch, batch))
+        let transparent = |call: ItemKey, def: ItemKey| facts.call_textual_transparent(call, def);
+        self.turn(&transparent, &mut |c: &mut Cells<'a, N>, batch: &[ItemId]| c.expand_calls(facts, expand_batch, batch))
     }
 
-    /// The loop: as soon as any macro call is ready to expand, drain all other ready macro calls
-    /// (`call_queue`, never `use` imports in `item_queue`) so simultaneously-ready calls form one
-    /// deterministic parallel wave and expand before later `use` imports run; otherwise step the
-    /// next item across `call_queue`/`item_queue` in `ItemId` order; at a quiet point decide sinks.
-    fn turn(&mut self, expand: &mut dyn FnMut(&mut Cells<'a, N>, &[ItemId]) -> Result<(), CellError>) -> Result<(), CellError> {
+    /// The loop: drain all ready cells and non-blocking `use`/item + macro-call steps across
+    /// `item_queue` and `call_queue` before firing `expand_batch`, coalescing simultaneously-ready
+    /// macro expansions across modules into wide deterministic parallel waves (Rule 25). Under
+    /// `CellPlant::InnerAfterWrite`, flush pending expansions before `item_queue` to preserve the
+    /// planted-bug ordering control. At a quiet point decide sinks.
+    fn turn(
+        &mut self,
+        transparent: &dyn Fn(ItemKey, ItemKey) -> bool,
+        expand: &mut dyn FnMut(&mut Cells<'a, N>, &[ItemId]) -> Result<(), CellError>,
+    ) -> Result<(), CellError> {
         let mut batch: AVec<'a, ItemId> = AVec::new_in(self.alloc);
         loop {
             self.drain_cells();
-            if !self.expand_queue.is_empty() {
+            if self.plant == CellPlant::InnerAfterWrite && !self.expand_queue.is_empty() {
                 while let Some(i) = if self.backward { self.call_queue.pop_last() } else { self.call_queue.pop_first() } {
                     if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
-                        self.eval(i);
+                        self.eval(i, transparent);
                     }
                     self.drain_cells();
                 }
@@ -4746,11 +4902,19 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if let Some(i) = self.pop_next_item() {
                 // A call past the recursion limit is never evaluated (its error is written).
                 if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
-                    self.eval(i);
+                    self.eval(i, transparent);
                 }
                 continue;
             }
-            if !self.quiet_point()? {
+            if !self.expand_queue.is_empty() {
+                batch.clear();
+                while let Some(i) = if self.backward { self.expand_queue.pop_last() } else { self.expand_queue.pop_first() } {
+                    batch.push(i);
+                }
+                expand(self, &batch)?;
+                continue;
+            }
+            if !self.quiet_point(transparent)? {
                 self.validate_speculated();
                 self.validate_macro_use();
                 self.validate_expanded();
@@ -4764,7 +4928,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     pub(crate) fn ask(&mut self, module: ItemKey, ns: Namespace, name: N) -> Result<Option<Value>, CellError> {
         let Some(&m) = self.by_key.get(&module) else { return Ok(None) };
         let c = self.cell(m, ns, name, Layer::Full);
-        self.turn(&mut |c: &mut Cells<'a, N>, batch: &[ItemId]| {
+        self.turn(&|_, _| false, &mut |c: &mut Cells<'a, N>, batch: &[ItemId]| {
             let call = batch
                 .first()
                 .copied()
@@ -4882,9 +5046,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Condenses the undecided nodes; decides the sinks of cells alone (glob cycles), else
     /// fails the items of the sinks (stalls). `false` when nothing is undecided.
-    fn quiet_point(&mut self) -> Result<bool, CellError> {
+    fn quiet_point(&mut self, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) -> Result<bool, CellError> {
         let mut q = core::mem::replace(&mut self.scratch.quiet, QuietScratch::new_in(self.alloc));
-        let res = self.run_quiet_point(&mut q);
+        let res = self.run_quiet_point(&mut q, transparent);
         self.scratch.quiet = q;
         res
     }
@@ -4911,7 +5075,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     fn record_extra(&mut self, from: Node, on: Node) {
         let list = self.extra.entry(from).or_insert_with(|| AVec::new_in(self.alloc));
         if let Err(at) = list.binary_search(&on) {
-            list.insert(at, on);
+            list.insert_shift(at, on);
             match on {
                 Node::Cell(d) => {
                     if let Ok(ix) = usize::try_from(d)
@@ -5120,7 +5284,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         Ok(FeedOutcome::Ancestors)
     }
 
-    fn run_quiet_point(&mut self, q: &mut QuietScratch<'a>) -> Result<bool, CellError> {
+    fn run_quiet_point(&mut self, q: &mut QuietScratch<'a>, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) -> Result<bool, CellError> {
         let Some(start) = self.next_undecided(q) else {
             return Ok(false);
         };
@@ -5234,7 +5398,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     let fp = self.fixpoint_step(&q.sink_members, &mut guess);
                     let res = match fp {
                         Ok(FixpointStep::Converged) => {
-                            let concluded = self.conclude(&q.sink_members, &guess);
+                            let concluded = self.conclude_with(&q.sink_members, &guess, transparent);
                             self.scratch.fixpoint = guess;
                             concluded?;
                             return Ok(true);
@@ -5349,9 +5513,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// what the resolved members bring is already read by the rest (d116-decide-4: without the
     /// round, 0 differences on std's 12 crates and tempo's 506).
     fn conclude(&mut self, members: &[Node], guess: &Guess<'a>) -> Result<(), CellError> {
+        self.conclude_with(members, guess, &|_, _| false)
+    }
+
+    fn conclude_with(&mut self, members: &[Node], guess: &Guess<'a>, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) -> Result<(), CellError> {
         let has_call = members.iter().any(|&n| matches!(n, Node::Item(i) if self.items[i as usize].call.is_some()));
         if has_call {
-            return self.stall_with_calls(members, guess);
+            return self.stall_with_calls(members, guess, transparent);
         }
         // Decided: a group holding an import is a stall (R5), one of cells alone a glob cycle.
         if guess.items.is_empty() {
@@ -5476,14 +5644,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// decided by a guess) but one whose textual read waits on a call of the group (spared this
     /// round: the earlier call fails first), every import takes its guess,
     /// and the cells are decided only when no call was spared (a spared call may still write).
-    fn stall_with_calls(&mut self, members: &[Node], guess: &Guess<'a>) -> Result<(), CellError> {
+    fn stall_with_calls(&mut self, members: &[Node], guess: &Guess<'a>, transparent: &dyn Fn(ItemKey, ItemKey) -> bool) -> Result<(), CellError> {
         let mut s = core::mem::replace(&mut self.scratch.stall, StallScratch::new_in(self.alloc));
-        let res = self.stall_with_calls_in(members, guess, &mut s);
+        let res = self.stall_with_calls_in(members, guess, &mut s, transparent);
         self.scratch.stall = s;
         res
     }
 
-    fn stall_with_calls_in(&mut self, members: &[Node], guess: &Guess<'a>, s: &mut StallScratch<'a, N>) -> Result<(), CellError> {
+    fn stall_with_calls_in(
+        &mut self,
+        members: &[Node],
+        guess: &Guess<'a>,
+        s: &mut StallScratch<'a, N>,
+        transparent: &dyn Fn(ItemKey, ItemKey) -> bool,
+    ) -> Result<(), CellError> {
         let alloc = self.alloc;
         // Calls are never decided from a guess: R5 fails them (the reference's sinks), and one
         // resolving under the guess would expand before an earlier call failed.
@@ -5539,7 +5713,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
             for &(i, o) in s.picked.iter() {
-                self.settle(i, o);
+                self.settle_with(i, o, transparent);
             }
             return Ok(());
         }
@@ -5640,4 +5814,347 @@ enum FeedOutcome {
 enum FixpointStep {
     Converged,
     Outside(Node, Node),
+}
+
+#[cfg(test)]
+mod textual_transparency_tests {
+    use core::cell::RefCell;
+
+    use blaze_id::{CrateItemKey, ItemKey};
+    use blaze_own::AVec;
+    use blaze_surface::{CrateRootBuilder, DeclsBuilder, ExpandedDecls, ModuleInfo, SurfaceError};
+
+    use super::{CellError, Cells, Outcome};
+    use crate::facts::ScopeFacts;
+    use crate::tests::{N, V, World};
+    use crate::{CallShape, Def, Edition, Namespace};
+
+    /// Wraps [`World`] and overrides [`ScopeFacts::call_textual_transparent`] via `allow`.
+    struct TransparentFacts<'w, F: Fn(ItemKey, ItemKey) -> bool> {
+        world: &'w World,
+        allow: F,
+    }
+
+    impl<F: Fn(ItemKey, ItemKey) -> bool> ScopeFacts for TransparentFacts<'_, F> {
+        type Name = N;
+
+        fn module(&self, module: ItemKey) -> Result<ModuleInfo<N>, SurfaceError> {
+            self.world.module(module)
+        }
+
+        fn decls(&self, module: ItemKey) -> Result<DeclsBuilder<'_, N>, SurfaceError> {
+            self.world.decls(module)
+        }
+
+        fn crate_root(&self, krate: CrateItemKey) -> Result<CrateRootBuilder<'_, N>, SurfaceError> {
+            self.world.crate_root(krate)
+        }
+
+        fn expansion(&self, call: ItemKey) -> Result<Option<ExpandedDecls<'_, N>>, SurfaceError> {
+            self.world.expansion(call)
+        }
+
+        fn derive_helpers(&self, derive: ItemKey, out: &mut AVec<'_, N>) -> Result<(), SurfaceError> {
+            self.world.derive_helpers(derive, out)
+        }
+
+        fn call_textual_transparent(&self, call: ItemKey, def: ItemKey) -> bool {
+            (self.allow)(call, def)
+        }
+    }
+
+    /// (a) 12 consecutive `rgtest!`-style macro calls resolve & expand in ONE wave (`batch.len() == 12`),
+    /// both in forward and backward evaluation order.
+    #[test]
+    fn consecutive_transparent_calls_batch_into_single_wave() {
+        let heap = blaze_own::testing::heap();
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let rgtest = w.rules(root, "rgtest");
+        let names = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"];
+        let mut fns = AVec::new_in(heap.alloc());
+        for name in names {
+            let call = w.call(root, "rgtest", CallShape::FnLike);
+            fns.push(w.fun(call, name, V::Priv));
+        }
+
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let facts = TransparentFacts { world: &w, allow: |_, def| def == rgtest };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            cells.backward = backward;
+            let wave_sizes: RefCell<AVec<'_, usize>> = RefCell::new(AVec::new_in(heap.alloc()));
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                wave_sizes.borrow_mut().push(batch.len());
+                for &(call, _) in batch {
+                    w.expanded.borrow_mut().insert(call);
+                }
+            };
+            cells.run_batched(&facts, &expand_batch, &[]).expect("run_batched");
+            assert_eq!(
+                wave_sizes.borrow().as_slice(),
+                &[12],
+                "backward={backward}: all 12 transparent calls must expand in 1 wave"
+            );
+            for (name, expected_fn) in names.iter().zip(fns.iter().copied()) {
+                let got = cells.ask(root, Namespace::Values, name).expect("ask");
+                assert!(
+                    matches!(got, Some(super::Value::Found(d, _)) if d.key == expected_fn),
+                    "backward={backward}: expected {name} to resolve to {expected_fn:?}, got {got:?}"
+                );
+            }
+        }
+    }
+
+    /// (b) A `macro_rules!`-emitting macro is NOT transparent: it serializes properly so the
+    /// shadowed `macro_rules!` it emits is seen by later calls identically to serial resolution.
+    #[test]
+    fn rules_emitting_macro_serializes_and_shadows_later_calls() {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let old_m = w.rules(root, "m");
+        let redef = w.rules(root, "redefine_m");
+
+        // Call 1 (transparent): calls `m!` -> resolves to `old_m`.
+        let c1 = w.call(root, "m", CallShape::FnLike);
+        let f1 = w.fun(c1, "from_old", V::Priv);
+        // Call 2 (NOT transparent): calls `redefine_m!` -> emits a new `macro_rules! m` (`new_m`).
+        let c2 = w.call(root, "redefine_m", CallShape::FnLike);
+        let new_m = w.rules(c2, "m");
+        // Call 3 (transparent): calls `m!` -> MUST wait for `c2` to expand and resolve to `new_m`!
+        let c3 = w.call(root, "m", CallShape::FnLike);
+        let f3 = w.fun(c3, "from_new", V::Priv);
+
+        let heap = blaze_own::testing::heap();
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let facts = TransparentFacts {
+                world: &w,
+                allow: |_, def| def == old_m || def == new_m,
+            };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            cells.backward = backward;
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(call, _) in batch {
+                    w.expanded.borrow_mut().insert(call);
+                }
+            };
+            cells.run_batched(&facts, &expand_batch, &[]).expect("run_batched");
+            assert!(
+                matches!(cells.call_outcome(c1), Some(Outcome::Called(d)) if d.key == old_m),
+                "backward={backward}: c1 must call old_m"
+            );
+            assert!(
+                matches!(cells.call_outcome(c2), Some(Outcome::Called(d)) if d.key == redef),
+                "backward={backward}: c2 must call redefine_m"
+            );
+            assert!(
+                matches!(cells.call_outcome(c3), Some(Outcome::Called(d)) if d.key == new_m),
+                "backward={backward}: c3 must see shadowed new_m emitted by c2"
+            );
+            assert!(matches!(cells.ask(root, Namespace::Values, "from_old").expect("ask"), Some(super::Value::Found(d, _)) if d.key == f1));
+            assert!(matches!(cells.ask(root, Namespace::Values, "from_new").expect("ask"), Some(super::Value::Found(d, _)) if d.key == f3));
+        }
+    }
+
+    /// (c) Runtime soundness proof (Rule 3): if a lie is injected claiming a call is
+    /// `textual_transparent` when its expansion emits `Slot::Rules`, `Slot::Mod(_, true)`, or a
+    /// non-transparent `Slot::Call`, `Cells::run_batched` fails with `CellError::TextualEffectViolated`.
+    #[test]
+    fn textual_effect_violated_fires_on_injected_lies() {
+        let heap = blaze_own::testing::heap();
+        // Case 1: Lie claims a macro emitting `Slot::Rules` is transparent.
+        {
+            let mut w = World::new();
+            let root = w.root(1, Edition::E2021);
+            let liar = w.rules(root, "liar");
+            let call = w.call(root, "liar", CallShape::FnLike);
+            let _sneaky = w.rules(call, "sneaky");
+            let facts = TransparentFacts { world: &w, allow: |_, def| def == liar };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            let err = cells.run_batched(&facts, &expand_batch, &[]).expect_err("must detect Slot::Rules violation");
+            assert!(matches!(err, CellError::TextualEffectViolated { call: got, why: "slot_rules" } if got == call), "{err}");
+        }
+
+        // Case 2: Lie claims a macro emitting `#[macro_use] mod` (`Slot::Mod(_, true)`) is transparent.
+        {
+            let mut w = World::new();
+            let root = w.root(1, Edition::E2021);
+            let liar = w.rules(root, "liar");
+            let call = w.call(root, "liar", CallShape::FnLike);
+            let _child = w.module_with(call, "sub", V::Priv, true, false);
+            let facts = TransparentFacts { world: &w, allow: |_, def| def == liar };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            let err = cells.run_batched(&facts, &expand_batch, &[]).expect_err("must detect #[macro_use] mod violation");
+            assert!(matches!(err, CellError::TextualEffectViolated { call: got, why: "macro_use_mod" } if got == call), "{err}");
+        }
+
+        // Case 3: Lie claims a macro emitting a non-transparent `Slot::Call` is transparent.
+        {
+            let mut w = World::new();
+            let root = w.root(1, Edition::E2021);
+            let liar = w.rules(root, "liar");
+            let _opaque = w.rules(root, "opaque");
+            let call = w.call(root, "liar", CallShape::FnLike);
+            let nested_call = w.call(call, "opaque", CallShape::FnLike);
+            let _sneaky = w.rules(nested_call, "sneaky");
+            let facts = TransparentFacts { world: &w, allow: |_, def| def == liar };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            let err = cells.run_batched(&facts, &expand_batch, &[]).expect_err("must detect non-transparent nested Slot::Call violation");
+            assert!(
+                matches!(err, CellError::TextualEffectViolated { call: got, why: "nested_call_not_transparent" } if got == nested_call),
+                "{err}"
+            );
+        }
+    }
+
+    /// (d) Block-module (`__blaze_block_*`) calls are NEVER marked `textual_transparent`, even if
+    /// `call_textual_transparent` returns `true` (e.g. a macro whose item-position analysis skipped
+    /// a `BodyBrace` that `statements_as_items` lifts in a block module): no false
+    /// `TextualEffectViolated` fires and later calls still serialize properly.
+    #[test]
+    fn block_module_calls_are_never_textual_transparent() {
+        let heap = blaze_own::testing::heap();
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let stmt_mac = w.rules(root, "stmt_mac");
+        let _inner_opaque = w.rules(root, "inner_opaque");
+        let blk = w.module_with(root, "__blaze_block_0", V::Priv, false, false);
+        let call = w.call(blk, "stmt_mac", CallShape::FnLike);
+        let nested_call = w.call(call, "inner_opaque", CallShape::FnLike);
+        let _sneaky = w.rules(nested_call, "sneaky");
+        // Even though `allow` claims `stmt_mac` is transparent, `call` lives in `__blaze_block_0`.
+        let facts = TransparentFacts { world: &w, allow: |_, def| def == stmt_mac };
+        let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+        let expand_batch = |batch: &[(ItemKey, Def)]| {
+            for &(c, _) in batch {
+                w.expanded.borrow_mut().insert(c);
+            }
+        };
+        cells.run_batched(&facts, &expand_batch, &[]).expect("block-module call must not violate transparency");
+        assert!(w.expanded.borrow().contains(&call), "outer block-module call must expand");
+        assert!(w.expanded.borrow().contains(&nested_call), "nested call in block module must expand without violation");
+    }
+
+    /// (e) `KEEP_ITEM` (`CallRole::Keep`) emitted inside a `textual_transparent` expansion
+    /// succeeds when `call_textual_transparent(_, KEEP_ITEM.key)` returns `true`, and still checks
+    /// `KEEP_ITEM`'s own expansion fragment inductively.
+    #[test]
+    fn keep_item_inside_transparent_expansion_is_accepted_and_checked() {
+        let heap = blaze_own::testing::heap();
+        let push_keep = |w: &mut World, at: ItemKey, item: u32| -> ItemKey {
+            let k = w.call_on(at, "derive", CallShape::Attr, Some(item));
+            if let Some(d) = w.decls.get_mut(&at)
+                && let Some(last) = d.calls.last_mut()
+            {
+                last.role = blaze_surface::CallRole::Keep;
+            }
+            k
+        };
+        // Clean `KEEP_ITEM` expansion succeeds.
+        {
+            let mut w = World::new();
+            let root = w.root(1, Edition::E2021);
+            let s_mac = w.rules(root, "s");
+            let call = w.call(root, "s", CallShape::FnLike);
+            let keep = push_keep(&mut w, call, 0);
+            let kept_struct = w.item(keep, "Foo", Namespace::Types, crate::DefKind::Other, V::Pub);
+            let facts = TransparentFacts {
+                world: &w,
+                allow: |_, def| def == s_mac || def == super::KEEP_ITEM.key,
+            };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            cells.run_batched(&facts, &expand_batch, &[]).expect("clean KEEP_ITEM must succeed");
+            assert!(
+                matches!(cells.ask(root, Namespace::Types, "Foo").expect("ask"), Some(super::Value::Found(d, _)) if d.key == kept_struct)
+            );
+        }
+        // If `KEEP_ITEM`'s expansion somehow emitted `Slot::Rules`, inductive verification catches it.
+        {
+            let mut w = World::new();
+            let root = w.root(1, Edition::E2021);
+            let s_mac = w.rules(root, "s");
+            let call = w.call(root, "s", CallShape::FnLike);
+            let keep = push_keep(&mut w, call, 0);
+            let _bad = w.rules(keep, "sneaky");
+            let facts = TransparentFacts {
+                world: &w,
+                allow: |_, def| def == s_mac || def == super::KEEP_ITEM.key,
+            };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            let err = cells.run_batched(&facts, &expand_batch, &[]).expect_err("KEEP_ITEM emitting Slot::Rules must fail");
+            assert!(matches!(err, CellError::TextualEffectViolated { call: got, why: "slot_rules" } if got == keep), "{err}");
+        }
+    }
+
+    /// Coalescing ready macro expansions across non-blocking `use` imports in `Cells::turn`:
+    /// two independent modules each have a `use` import that unblocks a macro call; both calls
+    /// must coalesce into ONE parallel `expand_batch` wave (`wave_sizes == &[2]`) rather than
+    /// firing as two serial batch-1 waves.
+    #[test]
+    fn turn_coalesces_macro_calls_across_non_blocking_use_steps() {
+        let heap = blaze_own::testing::heap();
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let defs = w.module_with(root, "defs", V::Pub, false, false);
+        let m1 = w.item(defs, "m1", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let m2 = w.item(defs, "m2", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let mod_a = w.module_with(root, "a", V::Pub, false, false);
+        let mod_b = w.module_with(root, "b", V::Pub, false, false);
+        w.use_(mod_a, "crate::defs::m1", V::Priv);
+        let call_a = w.call(mod_a, "m1", CallShape::FnLike);
+        let fn_a = w.fun(call_a, "from_a", V::Pub);
+        w.use_(mod_b, "crate::defs::m2", V::Priv);
+        let call_b = w.call(mod_b, "m2", CallShape::FnLike);
+        let fn_b = w.fun(call_b, "from_b", V::Pub);
+
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let facts = TransparentFacts { world: &w, allow: |_, _| false };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            cells.backward = backward;
+            let wave_sizes: RefCell<AVec<'_, usize>> = RefCell::new(AVec::new_in(heap.alloc()));
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                wave_sizes.borrow_mut().push(batch.len());
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            cells.run_batched(&facts, &expand_batch, &[]).expect("run_batched");
+            assert_eq!(
+                wave_sizes.borrow().as_slice(),
+                &[2],
+                "backward={backward}: both use-unblocked calls must coalesce into 1 wave"
+            );
+            assert!(matches!(cells.call_outcome(call_a), Some(Outcome::Called(d)) if d.key == m1));
+            assert!(matches!(cells.call_outcome(call_b), Some(Outcome::Called(d)) if d.key == m2));
+            assert!(matches!(cells.ask(mod_a, Namespace::Values, "from_a").expect("ask"), Some(super::Value::Found(d, _)) if d.key == fn_a));
+            assert!(matches!(cells.ask(mod_b, Namespace::Values, "from_b").expect("ask"), Some(super::Value::Found(d, _)) if d.key == fn_b));
+        }
+    }
 }

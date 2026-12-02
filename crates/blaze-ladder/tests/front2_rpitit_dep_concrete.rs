@@ -18,7 +18,7 @@
 //!   (blaze-typeck machine.rs `projection_found`; rustc words it E0308), never three (machine.rs
 //!   `drop_projections_of_unmet_traits`).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 //! NOT YET RUN (written 2026-11-21 by a write-only lane).
 
 #![feature(allocator_api)]
@@ -74,7 +74,7 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 fn check_bodies(bodies: &[&str]) -> Vec<(bool, Vec<&'static str>, String)> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/rpd/src/main.rs";
     let files = [(root.to_owned(), USER.to_owned())];
     let program = UserCrate {

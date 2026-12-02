@@ -57,7 +57,7 @@
 //! head is short or missing is the durable `Effect::Write` of `CACHEDIR.TAG` (core.rs
 //! `HEAD_MAKE` 0), which makes each missing folder of its path, from the top, and syncs each
 //! one's name into its parent (blaze-core `make_parent_durably`): a store three levels down
-//! (`.blaze/v2/store/f5s3`) a fresh home makes whole is as durable as one in a folder its
+//! (`.blaze/store/f5s3`) a fresh home makes whole is as durable as one in a folder its
 //! caller made. Only then is the head made (a Truncate, which then makes no folder), synced,
 //! and its name synced into the store's folder; a SyncDir of a folder makes its CONTENTS'
 //! names durable, never its own, which is why the tag's write comes first. Below that, every

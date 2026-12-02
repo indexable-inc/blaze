@@ -12,7 +12,7 @@
 //! across bodies`: the share of a body's ground goals another body asks too (what a cache of
 //! proved goals across bodies could save).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_start_rule.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 #![feature(allocator_api)]
 
@@ -208,7 +208,7 @@ fn line(name: &str, t: &Tally) -> String {
 #[test]
 fn the_solver_s_cost_per_real_body() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cost/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

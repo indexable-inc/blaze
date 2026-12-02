@@ -623,8 +623,8 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
     /// A constant appended without a lookup, indexed when its row is new: the text form's
     /// declarations, which may repeat a constant and keep their numbers.
     pub(crate) fn push_const(&mut self, decl: ConstDecl) -> Const {
-        if let ConstKind::Bytes { start, len } = decl.kind {
-            if start as usize + len as usize > self.body.data.len() {
+        if let ConstKind::Bytes { start, len } | ConstKind::CStr { start, len } = decl.kind {
+            if u64::from(start) + u64::from(len) > u64::try_from(self.body.data.len()).unwrap_or(u64::MAX) {
                 self.fail(self.out_of_range(Table::Data, start.saturating_add(len)));
             }
         }
@@ -647,12 +647,12 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
     /// A string or byte-string constant of type `ty`, interned by its bytes and type: new
     /// bytes go into the data table.
     pub fn new_bytes(&mut self, bytes: &[u8], ty: PTy) -> Const {
-        let h = FixedState.hash_one((bytes, ty.0));
+        let h = FixedState.hash_one((1u32, bytes, ty.0));
         let mut k = 0u32;
         while let Some(c) = self.bytes_index.get(&(h, k)).copied() {
             if let Some(&w) = self.body.consts.get(c as usize) {
                 let (start, len) = (w.a as usize, w.b as usize);
-                if w.ty == ty.0 && self.body.data.get(start..start + len) == Some(bytes) {
+                if w.kind == 1 && w.ty == ty.0 && self.body.data.get(start..start + len) == Some(bytes) {
                     return Const(c);
                 }
             }
@@ -676,6 +676,70 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
         };
         self.body.data.extend_from_slice(bytes);
         self.push_const(ConstDecl { kind: ConstKind::Bytes { start, len }, ty })
+    }
+
+    /// A NUL-terminated C-string constant (`c"..."`, `bytes_with_nul` ending with `0u8`),
+    /// interned by its bytes and type: new bytes go into the data table.
+    pub fn new_c_str(&mut self, bytes_with_nul: &[u8], ty: PTy) -> Const {
+        let h = FixedState.hash_one((8u32, bytes_with_nul, ty.0));
+        let mut k = 0u32;
+        while let Some(c) = self.bytes_index.get(&(h, k)).copied() {
+            if let Some(&w) = self.body.consts.get(c as usize) {
+                let (start, len) = (w.a as usize, w.b as usize);
+                if w.kind == 8 && w.ty == ty.0 && self.body.data.get(start..start + len) == Some(bytes_with_nul) {
+                    return Const(c);
+                }
+            }
+            k += 1;
+        }
+        let c = self.push_c_str(bytes_with_nul, ty);
+        if c.0 != NONE {
+            self.bytes_index.insert((h, k), c.0);
+        }
+        c
+    }
+
+    /// A C-string constant appended without a lookup: the text form's declarations.
+    pub(crate) fn push_c_str(&mut self, bytes_with_nul: &[u8], ty: PTy) -> Const {
+        let (start, len) = match (next(self.body.data.len(), Table::Data), u32::try_from(bytes_with_nul.len())) {
+            (Ok(s), Ok(l)) if s.checked_add(l).is_some_and(|e| e < NONE) => (s, l),
+            _ => {
+                self.fail(BuildError::Full(Table::Data));
+                return Const(NONE);
+            }
+        };
+        self.body.data.extend_from_slice(bytes_with_nul);
+        self.push_const(ConstDecl { kind: ConstKind::CStr { start, len }, ty })
+    }
+
+    /// Stores a field-name path for [`Value::OffsetOf`] in the body's data table (little-endian
+    /// `u64` per step) and returns `(fields_start, fields_len)`.
+    pub fn new_offset_of_fields(&mut self, names: &[blaze_typeck::Name]) -> (u32, u32) {
+        let byte_len = match names.len().checked_mul(8).and_then(|n| u32::try_from(n).ok()) {
+            Some(l) => l,
+            None => {
+                self.fail(BuildError::Full(Table::Data));
+                return (0, 0);
+            }
+        };
+        let fields_len = match u32::try_from(names.len()) {
+            Ok(n) if n < NONE => n,
+            _ => {
+                self.fail(BuildError::Full(Table::Data));
+                return (0, 0);
+            }
+        };
+        let start = match next(self.body.data.len(), Table::Data) {
+            Ok(s) if s.checked_add(byte_len).is_some_and(|e| e < NONE) => s,
+            _ => {
+                self.fail(BuildError::Full(Table::Data));
+                return (0, 0);
+            }
+        };
+        for name in names {
+            self.body.data.extend_from_slice(&name.0.to_le_bytes());
+        }
+        (start, fields_len)
     }
 
     /// Marks local `l`'s own place as of a type that implements `Drop` (a projection's mark
@@ -784,7 +848,7 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
         self.origin_in_range(origin);
         let row = PairWords { a: local.0, b: origin.0 };
         if let Err(at) = self.body.local_origins.binary_search(&row) {
-            self.body.local_origins.insert(at, row);
+            self.body.local_origins.insert_shift(at, row);
         }
     }
 

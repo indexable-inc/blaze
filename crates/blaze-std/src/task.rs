@@ -618,9 +618,6 @@ impl<'p> Scope<'p> {
     /// How many L3-cache / core-class worker groups this scope's pool has (1 under `Inline` or
     /// when narrowed to a single worker). Used by [`crate::par::by_group`] to keep related work
     /// (e.g. a crate or module shard) hot inside one L3 cache cluster.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn groups(&self) -> u32 {
         if self.workers() <= 1 {
             return 1;
@@ -782,7 +779,7 @@ impl<'p> Scope<'p> {
     #[blaze::nonblocking]
     pub fn running(&self) -> usize {
         let queued = self.live.shared.as_ref().map_or(0, |tally| tally.running());
-        self.live.running.get() + queued
+        self.live.running.get().saturating_add(queued)
     }
 
     /// The scope finished: once each of its tasks has ended (waited for until `cx`'s
@@ -856,9 +853,9 @@ impl Panicked {
 
     /// What the panic said: its message where it carried text (`panic!("..")`, formatted or
     /// not), else `a payload that is not text`. Read in place: no allocation, two type checks.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::nopanic(trusted = "Any::type_id is a compiler-generated constant TypeId read")]
+    #[blaze::noalloc(trusted = "Any::type_id allocates nothing")]
+    #[blaze::nonblocking(trusted = "Any::type_id never blocks")]
     pub fn said(&self) -> &str {
         match self.payload.downcast_ref::<&'static str>() {
             Some(said) => *said,

@@ -171,8 +171,16 @@ fn tls_init_record<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) ->
             let sites = [(8, SiteKind::Load, desc), (16, SiteKind::Load, ender)];
             made(&code, &sites, Some((24, "pthread_key_create")), alloc)
         }
-        Platform::Wasm64 => Err(ExportError::Wasm64RequiresWasmProgram),
     }
+}
+
+/// Builds only the `tls_init` record for a shared library (`export_dylib_par`), without any
+/// executable `main` wrapper or `_start` stub. Both Mach-O (`__mod_init_func`) and ELF
+/// (`DT_INIT_ARRAY`) run it automatically during `dlopen`.
+pub(crate) fn tls_init_only<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) -> Result<(Symbol, AVec<'a, u8>), ExportError> {
+    let init_sym = start_symbol("tls_init");
+    let bytes = tls_init_record(tls, platform, alloc)?;
+    Ok((init_sym, bytes))
 }
 
 /// The wrapper with dyld's (and `__libc_start_main`'s) C main signature, for the forms that need
@@ -273,7 +281,6 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
             Platform::LinuxArm64 => wrapper_init = Some(init_sym),
-            Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
         }
     }
     let wrapper_symbol = start_symbol("wrapper");
@@ -296,7 +303,6 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
             records.push((symbol, bytes));
             symbol
         }
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     Ok(Start { records, entry, tls_init: tls_init_mod })
 }

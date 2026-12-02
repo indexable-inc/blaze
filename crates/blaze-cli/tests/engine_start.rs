@@ -144,7 +144,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
 /// The start's profile's `start list:` line (engine_start.rs `START_PROFILE`, run_parent.rs
 /// `StartTally`).
 fn start_line(dir: &Path) -> String {
-    let profile = std::fs::read_to_string(dir.join(".blaze/v2/start.txt")).expect("the start's profile is written after every start");
+    let profile = std::fs::read_to_string(dir.join(blaze_paths::checkout::START)).expect("the start's profile is written after every start");
     profile.lines().find(|line| line.contains("start list: placed ")).map(str::to_owned).unwrap_or_else(|| panic!("no start list line in the start's profile:\n{profile}"))
 }
 
@@ -550,12 +550,12 @@ fn editing_blaze_edition_main_body_rebuilds_warm_and_after_checkout_clean() {
         let warm = blaze(dir, home, "run", &[]);
         assert_eq!((warm.code, warm.stdout.as_str()), (Some(0), "v2\n"), "{}", warm.evidence("warm edit inside fn main prints v2"));
 
-        // Edit again and run `blaze clean` (removes `.blaze/v2` while keeping `home` store).
+        // Edit again and run `blaze clean` (removes checkout state while keeping `home` store).
         write(dir, "src/main.rs", &main_for("v3"));
         let cleaned = blaze(dir, home, "clean", &[]);
-        assert_eq!(cleaned.code, Some(0), "{}", cleaned.evidence("blaze clean removes .blaze/v2"));
+        assert_eq!(cleaned.code, Some(0), "{}", cleaned.evidence("blaze clean removes checkout state"));
         let after_clean = blaze(dir, home, "run", &[]);
-        assert_eq!((after_clean.code, after_clean.stdout.as_str()), (Some(0), "v3\n"), "{}", after_clean.evidence("edit + remove .blaze/v2 prints v3"));
+        assert_eq!((after_clean.code, after_clean.stdout.as_str()), (Some(0), "v3\n"), "{}", after_clean.evidence("edit + remove checkout state prints v3"));
     });
 }
 
@@ -587,13 +587,13 @@ fn fixing_syntax_error_in_struct_invalidates_stale_failed_bodies() {
         assert!(!warm.stderr.contains("pub gen"), "{}", warm.evidence("warm repair does not cite old syntax error"));
         assert_eq!((warm.code, warm.stdout.as_str()), (Some(0), "fixed\n"), "{}", warm.evidence("warm repair runs and prints fixed"));
 
-        // Re-introduce the syntax error, check, repair again, remove `.blaze/v2` while keeping `home` store, and run.
+        // Re-introduce the syntax error, check, repair again, remove checkout state while keeping `home` store, and run.
         write(dir, "src/main.rs", &source("gen"));
         let broken2 = blaze(dir, home, "check", &[]);
         assert_ne!(broken2.code, Some(0), "{}", broken2.evidence("second broken check fails"));
         write(dir, "src/main.rs", &source("generation"));
         let cleaned = blaze(dir, home, "clean", &[]);
-        assert_eq!(cleaned.code, Some(0), "{}", cleaned.evidence("blaze clean removes .blaze/v2"));
+        assert_eq!(cleaned.code, Some(0), "{}", cleaned.evidence("blaze clean removes checkout state"));
         let after_clean = blaze(dir, home, "run", &[]);
         assert!(!after_clean.stderr.contains("could not be frozen"), "{}", after_clean.evidence("after-clean repair clears stale head failure"));
         assert!(!after_clean.stderr.contains("pub gen"), "{}", after_clean.evidence("after-clean repair does not cite old syntax error"));

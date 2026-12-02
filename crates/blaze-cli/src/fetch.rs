@@ -56,7 +56,7 @@ pub const CANNOT_FETCH: u16 = 13;
 /// `HOME_FOLDER`). One record a unit, keyed from the lock's text alone, so every project and
 /// every worktree on the machine reads the same bytes in place and none fetches or adopts a
 /// unit another already holds. Never under a checkout.
-pub const SOURCES: &str = ".blaze/v2/sources";
+pub const SOURCES: &str = blaze_paths::home::SOURCES;
 
 /// The sources store ([`SOURCES`] beneath the home main.rs read, rule 75), through the effect
 /// layer's second tree (`Fs::home`). No home is a typed stop, never a folder chosen instead.
@@ -378,7 +378,7 @@ pub(crate) fn run<'b>(
         // what they gave is named beside the network's outcome when no place gave the unit.
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
-                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or(CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
+                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
                 if let fetch_task::Made::Failed { message, .. } = &mut made
                     && let Some(tried) = net.tried(at)
                 {
@@ -1347,8 +1347,9 @@ mod net {
                 }
                 self.steps += 1;
                 blaze_fetch::drive::step(&mut self.machine, &mut scope, STEP_MOST_NS);
-                if let Some(error) = scope.failed.take() {
-                    return Err(error);
+                match scope.failed {
+                    Some(error) => return Err(error),
+                    None => scope.failed = None,
                 }
             }
         }
@@ -1669,41 +1670,45 @@ mod net {
             let tag = Tag((u64::from(process::id()) << 32) | u64::from(unit));
             let (mut reserve, first) = Reserve::new(name, room, tag);
             let mut done = ask_disk(disk, first);
-            loop {
+            let mut pending_mapping = None;
+            let mut notify_write_err = false;
+            let outcome = loop {
                 let Some(answer) = done else {
-                    return Reserved::Unkept(StoreFailure::Io);
+                    break Reserved::Unkept(StoreFailure::Io);
                 };
                 match reserve.answer(answer) {
                     Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
                         Some(len) => match reserve.finish(mapping, len) {
                             Ok(effect) => done = ask_disk(disk, effect),
-                            Err(_) => return Reserved::Unkept(StoreFailure::Io),
+                            Err(_) => break Reserved::Unkept(StoreFailure::Io),
                         },
                         None => {
-                            if let Some(effect) = reserve.abandon(Some(mapping)) {
-                                _ = ask_disk(disk, effect);
-                            }
-                            return Reserved::Abandoned;
+                            pending_mapping = Some(mapping);
+                            break Reserved::Abandoned;
                         }
                     },
                     Ok(Next::Ask(effect)) => done = ask_disk(disk, effect),
-                    Ok(Next::Stored) => return Reserved::Kept,
-                    Ok(Next::Abandoned) => return Reserved::Abandoned,
+                    Ok(Next::Stored) => break Reserved::Kept,
+                    Ok(Next::Abandoned) => break Reserved::Abandoned,
                     Err(_) => {
-                        let mapped = reserve.step() != Reserving::Mapping;
-                        if let Some(effect) = reserve.abandon(None) {
-                            _ = ask_disk(disk, effect);
+                        if reserve.step() == Reserving::Mapping {
+                            notify_write_err = true;
+                            break Reserved::Abandoned;
                         }
-                        return match mapped {
-                            false => {
-                                _ = write(&body, Err(StoreFailure::Io));
-                                Reserved::Abandoned
-                            }
-                            true => Reserved::Unkept(StoreFailure::Io),
-                        };
+                        break Reserved::Unkept(StoreFailure::Io);
                     }
                 }
+            };
+            // Single cleanup exit (Stage-1-safe until Stage-2 enables `defer` in `blaze-cli`):
+            // `Reserve::abandon` returns `None` once `Stored`/`Abandoned`, otherwise drops any held
+            // mapping and unlinks the `.part-<tag>` scratch file on every abnormal exit.
+            if let Some(effect) = reserve.abandon(pending_mapping) {
+                _ = ask_disk(disk, effect);
             }
+            if notify_write_err {
+                _ = write(&body, Err(StoreFailure::Io));
+            }
+            outcome
         }
     }
 

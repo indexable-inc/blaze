@@ -1,7 +1,7 @@
 //! Two forms of an associated type written in a fn's head, through front2 with the real core
 //! (tempo census 14: 9 bodies refused "type arguments on a parameter's associated type
 //! (`T::X<A>`)", 7 refused "an associated item constraint"). Needs the installed toolchain
-//! under `$HOME/.blaze/v2/toolchain`, as tests/front2_gat_clauses.rs does.
+//! under `$HOME/.blaze/toolchain`, as tests/front2_gat_clauses.rs does.
 //!
 //! 1. `A::Out<u16>` with `A: Tr` and `trait Tr { type Out<T>; }`. The Reference, "Paths",
 //!    "Paths in types", and "Associated Items", "Associated Types" (generic associated types):
@@ -53,7 +53,7 @@ fn h0(s: impl Gat) { let o = s.out(); let _c = o.clone(); }
 fn assoc_forms_in_heads() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let (dir, root) = ("/assocf/", "/assocf/src/main.rs");
     let files = [(String::from(root), String::from(MAIN))];

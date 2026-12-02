@@ -4,6 +4,19 @@ use core::fmt;
 
 use blaze_own::AllocFailure;
 
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+
 /// An operation on a [`Bdd`](crate::Bdd) that could not finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CondError {
@@ -59,11 +72,7 @@ impl fmt::Display for CondError {
 
 impl core::error::Error for CondError {}
 
-impl From<AllocFailure> for CondError {
-    fn from(failure: AllocFailure) -> CondError {
-        CondError::Alloc(failure)
-    }
-}
+enum_from!(CondError { Alloc(AllocFailure) });
 
 /// Why a space could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,11 +114,7 @@ impl fmt::Display for SpaceError {
 
 impl core::error::Error for SpaceError {}
 
-impl From<AllocFailure> for SpaceError {
-    fn from(failure: AllocFailure) -> SpaceError {
-        SpaceError::Alloc(failure)
-    }
-}
+enum_from!(SpaceError { Alloc(AllocFailure) });
 
 /// Why a condition's portable form was refused on import. `row` counts from 1, as a row's
 /// references do (0 is the constant).
@@ -164,11 +169,7 @@ impl fmt::Display for ImportError {
 
 impl core::error::Error for ImportError {}
 
-impl From<CondError> for ImportError {
-    fn from(e: CondError) -> ImportError {
-        ImportError::Cond(e)
-    }
-}
+enum_from!(ImportError { Cond(CondError) });
 
 /// Why a cfg predicate's text could not be parsed: `at` is a byte offset into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,8 +205,4 @@ impl fmt::Display for ParseError {
 
 impl core::error::Error for ParseError {}
 
-impl From<AllocFailure> for ParseError {
-    fn from(failure: AllocFailure) -> ParseError {
-        ParseError::Alloc(failure)
-    }
-}
+enum_from!(ParseError { Alloc(AllocFailure) });

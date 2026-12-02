@@ -13,6 +13,7 @@ use core::alloc::Allocator;
 
 use blaze_body::{AggregateKind, Body, BorrowKind, LocalDecl, LocalKind, Operand, Place, Proj, Role, Value};
 use blaze_own::Vec;
+use blaze_typeck::env_fields::{CaptureProj, EnvField};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, List, Mutbl, PNode, PTy, PatId};
 
 use crate::scope::Entry;
@@ -38,22 +39,52 @@ pub fn lower_closure<A: Allocator + Copy, F: BodyFacts>(
 }
 
 impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
-    /// The captures of closure `c`, in its environment's field order (blaze-typeck
-    /// env_fields.rs, the active strategy): each captured binding and how. A field holding a
-    /// place below its binding is refused by name (`Construct::CapturedPlace`): its field is the
-    /// place's value, which this lowering does not build yet.
-    pub(crate) fn captures_of(&self, c: ExprId) -> Result<Vec<(PatId, CaptureKind), A>, LowerError> {
+    /// The captures of closure or async block `c`, in its environment's field order (RFC 2229
+    /// `blaze-typeck::env_fields`, supporting both whole-binding and projected place captures).
+    pub(crate) fn env_fields_of(&self, c: ExprId) -> Vec<EnvField, A> {
         let mut out = Vec::new_in(self.alloc);
         for f in self.ck.env_fields(c) {
-            if !f.is_whole() {
-                return self.refuse(Construct::CapturedPlace, c);
-            }
-            out.push((f.base, f.how));
+            out.push(f);
         }
-        Ok(out)
+        out
     }
 
-    /// The type of capture of `x` (its variable's type `t`) as a field of the closure.
+    /// Projects captured environment field `f` in the enclosing frame, returning `(place, place_ty)`.
+    pub(crate) fn project_env_field(&mut self, f: EnvField, e: ExprId) -> Result<(Place, PTy), LowerError> {
+        let at = At::Expr(e);
+        let mut place = self.bound(f.base, e)?;
+        let mut ty = self.local_ty(f.base)?;
+        for i in 0..f.len {
+            let Some((proj, next_ty)) = f.proj(self.ck, i) else {
+                return self.refuse(Construct::Malformed, e);
+            };
+            match proj {
+                CaptureProj::Deref => {
+                    let is_box = f.derefs_box(self.ck, i).unwrap_or(false);
+                    place = self.b.project(place, if is_box { Proj::DerefBox } else { Proj::Deref });
+                }
+                CaptureProj::Field { variant, field } => {
+                    let (is_enum, drop_impl) = match self.node(ty, at)? {
+                        PNode::Adt(k, _) => {
+                            let af = self.adt_facts(k, at)?;
+                            (af.is_enum, af.drop_impl)
+                        }
+                        _ => (false, false),
+                    };
+                    if is_enum {
+                        place = self.b.project(place, Proj::Downcast(variant));
+                    }
+                    let cty = self.canonical_ty(next_ty, at)?;
+                    place = self.b.project_marked(place, Proj::Field { index: field, ty: cty }, drop_impl);
+                }
+                CaptureProj::Index => return self.refuse(Construct::CapturedPlace, e),
+            }
+            ty = next_ty;
+        }
+        Ok((place, ty))
+    }
+
+    /// The type of capture of `x` (its place's type `t`) as a field of the closure.
     pub(crate) fn capture_ty(&mut self, kind: CaptureKind, t: PTy, at: At) -> Result<PTy, LowerError> {
         match kind {
             CaptureKind::ByValue => Ok(t),
@@ -62,18 +93,17 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         }
     }
 
-    /// The closure value of closure expression `e` into `dest`: each capture borrowed or moved
-    /// in, in the record's order, as one aggregate.
+    /// The closure value of closure expression `e` into `dest`: each capture (whole binding or
+    /// RFC 2229 projected place) borrowed or moved in, in the record's order, as one aggregate.
     pub(crate) fn closure_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
         let span = self.span(e);
         let at = At::Expr(e);
         let ty = self.expr_ty(e)?;
-        let caps = self.captures_of(e)?;
+        let caps = self.env_fields_of(e);
         let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
-        for &(p, kind) in caps.iter() {
-            let place = self.bound(p, e)?;
-            let vt = self.local_ty(p)?;
-            let op = match kind {
+        for &f in caps.iter() {
+            let (place, vt) = self.project_env_field(f, e)?;
+            let op = match f.how {
                 CaptureKind::ByValue => {
                     if self.is_copy(vt, at)? {
                         Operand::Copy(place)
@@ -82,10 +112,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     }
                 }
                 CaptureKind::ByRef | CaptureKind::ByMutRef => {
-                    let rt = self.capture_ty(kind, vt, at)?;
+                    let rt = match f.stored {
+                        Some(st) => self.canonical_ty(st, at)?,
+                        None => self.capture_ty(f.how, vt, at)?,
+                    };
                     let t = self.temp(e, rt, Role::Borrow)?;
                     let o = self.b.origin(false);
-                    if kind == CaptureKind::ByRef {
+                    if f.how == CaptureKind::ByRef {
                         self.b.borrow(t, BorrowKind::Shared, place, o, span);
                         Operand::Copy(t)
                     } else {
@@ -102,7 +135,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// The frame of closure `closure`'s body `cb`: `_0`, the environment `_1`, the parameters,
-    /// and each capture's place bound to the variable it captures.
+    /// and each capture's place bound (whole binding or RFC 2229 projected capture table).
     pub(crate) fn closure_frame(&mut self, closure: ExprId, params: List, cb: ExprId) -> Result<(), LowerError> {
         let at = At::Expr(closure);
         let ret_ty = self.adjusted_ty(cb)?;
@@ -132,16 +165,27 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             ClosureKind::FnOnce => env_place,
             _ => self.b.project(env_place, Proj::Deref),
         };
-        let caps = self.captures_of(closure)?;
-        for (index, &(p, ck)) in caps.iter().enumerate() {
-            let vt = self.local_ty(p)?;
-            let fty = self.capture_ty(ck, vt, at)?;
+        let caps = self.env_fields_of(closure);
+        let has_projected = caps.iter().any(|f| !f.is_whole());
+        for (index, &ef) in caps.iter().enumerate() {
+            let vt = ef.place_ty(self.ck).ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+            let fty = match ef.stored {
+                Some(st) => self.canonical_ty(st, at)?,
+                None => self.capture_ty(ef.how, vt, at)?,
+            };
             let f = self.b.project(base, Proj::Field { index: index as u32, ty: fty });
-            let place = match ck {
+            let place = match ef.how {
                 CaptureKind::ByValue => f,
                 _ => self.b.project(f, Proj::Deref),
             };
-            self.bind(p, place);
+            if ef.is_whole() {
+                self.bind(ef.base, place);
+            }
+            if has_projected {
+                self.env_fields.push(ef);
+                self.env_raw_places.push(f);
+                self.env_places.push(place);
+            }
         }
         let env_drops = kind == ClosureKind::FnOnce && self.needs_drop(cty, at)?;
         self.sched.push(Entry { local: env, place: env_place, drops: env_drops, storage: false, cleanup: None });

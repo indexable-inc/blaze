@@ -78,6 +78,14 @@ pub const COUNT_MOST: u32 = 1 << 26;
 /// A prefix's bytes at most, whatever a reader's `Limits::prefix_most` says: the head, a
 /// manifest and the summaries of a published set of some millions of records.
 pub const PREFIX_MOST: u64 = 16 << 20;
+/// Hash domain for a `BZPK` v1 pack index object's digest (`pack-<hex64>`).
+pub const PACK_INDEX_DOMAIN: &str = "blaze-remote pack index 1";
+/// Maximum byte length of one `BZPK` v1 pack index object (4 MiB).
+pub const PACK_INDEX_MOST: u64 = 4 << 20;
+/// Maximum unique segments referenced by one `BZPK` v1 pack index.
+pub const PACK_SEGMENTS_MOST: u32 = ROWS_MOST;
+/// Maximum records listed in one `BZPK` v1 pack index.
+pub const PACK_RECORDS_MOST: u32 = 1 << 20;
 
 /// An object of an origin, by what it is. Its name is spelt from a digest's hex alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +100,8 @@ pub enum Object {
     SegmentWire(ContentId),
     Summary(ContentId),
     Index(ContentId),
+    /// `BZPK` v1 segment-packed closure index (`pack-<hex64>`): immutable, content-addressed.
+    PackIndex(ContentId),
 }
 
 /// An object's name: `head`, or a prefix and 64 lowercase hex digits. At most 73 bytes, every one
@@ -127,6 +137,7 @@ impl Object {
             Object::SegmentWire(id) => (b"segz-", Some(id)),
             Object::Summary(id) => (b"sum-", Some(id)),
             Object::Index(id) => (b"idx-", Some(id)),
+            Object::PackIndex(id) => (b"pack-", Some(id)),
         };
         bytes[..prefix.len()].copy_from_slice(prefix);
         let mut len = prefix.len();
@@ -150,7 +161,7 @@ impl fmt::Display for Object {
             Object::Head => 4,
             Object::Prefix => 6,
             Object::Manifest(_) => 9 + 12,
-            Object::SegmentWire(_) => 5 + 12,
+            Object::SegmentWire(_) | Object::PackIndex(_) => 5 + 12,
             Object::Segment(_) | Object::Summary(_) | Object::Index(_) => 4 + 12,
         })])
     }

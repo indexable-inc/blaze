@@ -19,7 +19,16 @@ use blaze_own::{
     planted::{NoPlant, Planted},
 };
 
-use crate::{ErrorKind, GitError, GitFile, plant::GitEnginePlant, storage::ObjectStore};
+use crate::{
+    ErrorKind, GitError, GitFile,
+    merkle::{
+        B3CommitInput, B3Id, B3TagInput, B3TreeBuildEntry, DualAsGitStore, DualObjectStore,
+        blob_dual_id, encode_b3_tree_planted, gitlink_b3,
+    },
+    objects::TreeIter,
+    plant::GitEnginePlant,
+    storage::{ObjectStore, parse_tag},
+};
 
 /// Options controlling [`write_pack_from_store`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -858,4 +867,577 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
     }
 
     Ok(stats)
+}
+
+/// Statistics returned by [`unpack_pack_into_dual_store`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DualUnpackStats {
+    pub objects_unpacked: u32,
+    pub blobs_unpacked: u32,
+    pub trees_unpacked: u32,
+    pub commits_unpacked: u32,
+    pub tags_unpacked: u32,
+    pub deltas_resolved: u32,
+    pub thin_bases_used: u32,
+}
+
+/// 2-pass streaming Git PACK v2/v3 ingest directly into any [`DualObjectStore`]:
+/// - **Pass 1**: verifies pack SHA-1 trailer, inflates/resolves every object & delta, and
+///   immediately dual-hashes (`file_b3` + SHA-1) and persists blobs while bytes are hot in L1.
+/// - **Pass 2**: topologically closes trees (translating Git `TreeIter` entries into canonical
+///   `B3Tree`s with exact `(child_b3, child_sha1)`), commits (preserving extra headers verbatim),
+///   and annotated tags.
+pub fn unpack_pack_into_dual_store<'a, S: DualObjectStore<'a> + ?Sized>(
+    pack: &[u8],
+    store: &mut S,
+    limits: PackLimits,
+    alloc: Alloc<'a>,
+) -> Result<DualUnpackStats, GitError> {
+    unpack_pack_into_dual_store_planted(pack, store, limits, alloc, NoPlant)
+}
+
+pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
+    pack: &[u8],
+    store: &mut S,
+    limits: PackLimits,
+    alloc: Alloc<'a>,
+    plant: P,
+) -> Result<DualUnpackStats, GitError> {
+    if pack.len() < 32 || &pack[0..4] != b"PACK" {
+        return Err(GitError { file: GitFile::PackWrite, at: 0, kind: ErrorKind::Malformed });
+    }
+    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    if version != 2 && version != 3 {
+        return Err(GitError {
+            file: GitFile::PackWrite,
+            at: 4,
+            kind: ErrorKind::UnsupportedVersion(version),
+        });
+    }
+    let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]);
+    if count > limits.most_objects {
+        return Err(GitError {
+            file: GitFile::PackWrite,
+            at: 8,
+            kind: ErrorKind::TooManyEntries { count, most: limits.most_objects },
+        });
+    }
+
+    let body_end = pack.len() - 20;
+    let mut h = Sha1::new();
+    h.update(&pack[..body_end]);
+    if h.finish() != pack[body_end..] {
+        return Err(GitError {
+            file: GitFile::PackWrite,
+            at: body_end as u64,
+            kind: ErrorKind::ChecksumMismatch,
+        });
+    }
+
+    struct RawDualEntry<'a> {
+        offset: u64,
+        base: Base,
+        inflated: AVec<'a, u8>,
+        resolved: Option<(ObjectKind, Oid)>,
+    }
+
+    struct PendingObj<'a> {
+        oid: Oid,
+        kind: ObjectKind,
+        body: AVec<'a, u8>,
+        closed: bool,
+    }
+
+    let mut entries: AVec<'a, RawDualEntry<'a>> = Vec::with_capacity_in(count as usize, alloc);
+    let mut by_offset: Map<u64, usize, FixedState, Alloc<'a>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(count as usize) });
+    let mut pending_non_blobs: AVec<'a, PendingObj<'a>> = Vec::new_in(alloc);
+    let mut pending_by_oid: Map<Oid, usize, BuildKeyHasher, Alloc<'a>> =
+        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None });
+
+    // Local cache of `(b3, subtree_files, subtree_bytes)` for blobs and already-closed trees.
+    let mut child_meta: Map<Oid, (B3Id, u32, u64), BuildKeyHasher, Alloc<'a>> =
+        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(count as usize) });
+
+    let mut pos = 12usize;
+    let mut total_bytes = 0u64;
+    let mut stats = DualUnpackStats::default();
+
+    // Pass 1a: inflate all entries; dual-hash & store whole blobs immediately!
+    for i in 0..count as usize {
+        if pos >= body_end {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: pos as u64,
+                kind: ErrorKind::Malformed,
+            });
+        }
+        let entry_offset = pos as u64;
+        let window = &pack[pos..body_end];
+        let head = store::entry_head(window).map_err(|why| GitError {
+            file: GitFile::PackWrite,
+            at: entry_offset,
+            kind: ErrorKind::ObjectStore(why),
+        })?;
+        if head.size > limits.most_object {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: entry_offset,
+                kind: ErrorKind::BudgetExceeded,
+            });
+        }
+        let mut inflated = Vec::new_in(alloc);
+        let zlimits = blaze_deflate::Limits {
+            most_out: head.size,
+            most_ratio: blaze_deflate::MAX_RATIO,
+            most_header: 0,
+        };
+        let consumed =
+            blaze_deflate::unzlib_prefix(&window[head.data..], zlimits, alloc, &mut inflated)
+                .map_err(|_| GitError {
+                    file: GitFile::PackWrite,
+                    at: entry_offset + head.data as u64,
+                    kind: ErrorKind::Compression,
+                })?;
+        if inflated.len() as u64 != head.size {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: entry_offset,
+                kind: ErrorKind::Malformed,
+            });
+        }
+        pos += head.data + consumed;
+
+        let resolved = match head.base {
+            Base::Whole(kind) => {
+                total_bytes = total_bytes.saturating_add(inflated.len() as u64);
+                if total_bytes > limits.most_total {
+                    return Err(GitError {
+                        file: GitFile::PackWrite,
+                        at: entry_offset,
+                        kind: ErrorKind::BudgetExceeded,
+                    });
+                }
+                let oid = Oid::of(kind, &inflated);
+                stats.objects_unpacked += 1;
+                if kind == ObjectKind::Blob {
+                    let dual = blob_dual_id(&inflated);
+                    if !plant.has(GitEnginePlant::SkipPackOidVerify) && dual.sha1 != oid {
+                        return Err(GitError {
+                            file: GitFile::PackWrite,
+                            at: entry_offset,
+                            kind: ErrorKind::ChecksumMismatch,
+                        });
+                    }
+                    let blen = inflated.len() as u64;
+                    store.write_raw_dual(dual, ObjectKind::Blob, &inflated)?;
+                    child_meta.insert(oid, (dual.b3, 1, blen));
+                    stats.blobs_unpacked += 1;
+                    inflated.clear();
+                } else if !pending_by_oid.contains_key(&oid) {
+                    let p_idx = pending_non_blobs.len();
+                    let body = core::mem::replace(&mut inflated, Vec::new_in(alloc));
+                    pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
+                    pending_by_oid.insert(oid, p_idx);
+                } else {
+                    inflated.clear();
+                }
+                Some((kind, oid))
+            }
+            Base::Ofs { .. } | Base::Ref { .. } => None,
+        };
+        by_offset.insert(entry_offset, i);
+        entries.push(RawDualEntry { offset: entry_offset, base: head.base, inflated, resolved });
+    }
+
+    if pos != body_end {
+        return Err(GitError {
+            file: GitFile::PackWrite,
+            at: pos as u64,
+            kind: ErrorKind::Malformed,
+        });
+    }
+
+    // Pass 1b: resolve all OFS_DELTA and REF_DELTA entries iteratively.
+    let mut base_buf = Vec::new_in(alloc);
+    let mut result_buf = Vec::new_in(alloc);
+    let mut unresolved = entries.iter().filter(|e| e.resolved.is_none()).count();
+    let mut round = 0u16;
+
+    while unresolved > 0 {
+        round += 1;
+        if round > limits.most_depth {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::DepthExceeded { most: limits.most_depth },
+            });
+        }
+        let mut progressed = 0usize;
+        for i in 0..entries.len() {
+            if entries[i].resolved.is_some() {
+                continue;
+            }
+            let base_info: Option<(Oid, bool)> = match entries[i].base {
+                Base::Whole(_) => continue,
+                Base::Ofs { back } => {
+                    let Some(target_off) = entries[i].offset.checked_sub(back) else {
+                        return Err(GitError {
+                            file: GitFile::PackWrite,
+                            at: entries[i].offset,
+                            kind: ErrorKind::Malformed,
+                        });
+                    };
+                    let Some(&base_idx) = by_offset.get(&target_off) else {
+                        return Err(GitError {
+                            file: GitFile::PackWrite,
+                            at: entries[i].offset,
+                            kind: ErrorKind::Malformed,
+                        });
+                    };
+                    entries[base_idx].resolved.map(|(_, oid)| (oid, false))
+                }
+                Base::Ref { base } => {
+                    if pending_by_oid.contains_key(&base) || store.has_sha1(&base) {
+                        Some((base, !pending_by_oid.contains_key(&base)))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some((base_oid, is_thin_ref)) = base_info else {
+                continue;
+            };
+
+            let kind = if let Some(&p_idx) = pending_by_oid.get(&base_oid) {
+                base_buf.clear();
+                base_buf.extend_from_slice(&pending_non_blobs[p_idx].body);
+                pending_non_blobs[p_idx].kind
+            } else if let Some(base_b3) = store.sha1_to_b3(&base_oid) {
+                let Some(k) = store.read_git_body_by_b3(&base_b3, alloc, &mut base_buf)? else {
+                    return Err(GitError {
+                        file: GitFile::PackWrite,
+                        at: entries[i].offset,
+                        kind: ErrorKind::ObjectMissing(base_oid),
+                    });
+                };
+                k
+            } else {
+                return Err(GitError {
+                    file: GitFile::PackWrite,
+                    at: entries[i].offset,
+                    kind: ErrorKind::ObjectMissing(base_oid),
+                });
+            };
+
+            store::apply_delta(&base_buf, &entries[i].inflated, limits.most_object, &mut result_buf)
+                .map_err(|why| GitError {
+                    file: GitFile::PackWrite,
+                    at: entries[i].offset,
+                    kind: ErrorKind::ObjectStore(why),
+                })?;
+            total_bytes = total_bytes.saturating_add(result_buf.len() as u64);
+            if total_bytes > limits.most_total {
+                return Err(GitError {
+                    file: GitFile::PackWrite,
+                    at: entries[i].offset,
+                    kind: ErrorKind::BudgetExceeded,
+                });
+            }
+            let oid = Oid::of(kind, &result_buf);
+            if kind == ObjectKind::Blob {
+                let dual = blob_dual_id(&result_buf);
+                let blen = result_buf.len() as u64;
+                store.write_raw_dual(dual, ObjectKind::Blob, &result_buf)?;
+                child_meta.insert(oid, (dual.b3, 1, blen));
+                stats.blobs_unpacked += 1;
+            } else if !pending_by_oid.contains_key(&oid) {
+                let p_idx = pending_non_blobs.len();
+                let mut body = Vec::with_capacity_in(result_buf.len(), alloc);
+                body.extend_from_slice(&result_buf);
+                pending_non_blobs.push(PendingObj { oid, kind, body, closed: false });
+                pending_by_oid.insert(oid, p_idx);
+            }
+            entries[i].inflated.clear();
+            entries[i].resolved = Some((kind, oid));
+            stats.objects_unpacked += 1;
+            stats.deltas_resolved += 1;
+            if is_thin_ref {
+                stats.thin_bases_used += 1;
+            }
+            unresolved -= 1;
+            progressed += 1;
+        }
+        if progressed == 0 {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::Malformed,
+            });
+        }
+    }
+
+    // Pass 2a: Bottom-up topological closure of Trees (raw Git tree -> canonical B3Tree).
+    let mut tree_pending = pending_non_blobs
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Tree && !o.closed)
+        .count();
+    let mut tree_round = 0u16;
+    let mut b3_tree_buf = Vec::new_in(alloc);
+    let mut store_scratch = Vec::new_in(alloc);
+
+    while tree_pending > 0 {
+        tree_round += 1;
+        if tree_round > limits.most_depth {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::DepthExceeded { most: limits.most_depth },
+            });
+        }
+        let mut progressed = 0usize;
+        for obj in pending_non_blobs.iter_mut() {
+            if obj.kind != ObjectKind::Tree || obj.closed {
+                continue;
+            }
+            // Check if all children are resolved.
+            let mut iter = TreeIter::new(obj.oid, &obj.body);
+            let mut build: AVec<'a, B3TreeBuildEntry<'_>> = Vec::new_in(alloc);
+            let mut ready = true;
+            while let Some(e) = iter.next_entry()? {
+                if e.mode == 0o160000 {
+                    build.push(B3TreeBuildEntry {
+                        mode: e.mode,
+                        name: e.name,
+                        child_b3: gitlink_b3(e.oid),
+                        child_sha1: e.oid,
+                        subtree_files: 1,
+                        subtree_bytes: 0,
+                    });
+                    continue;
+                }
+                if let Some(&(cb3, cfiles, cbytes)) = child_meta.get(&e.oid) {
+                    build.push(B3TreeBuildEntry {
+                        mode: e.mode,
+                        name: e.name,
+                        child_b3: cb3,
+                        child_sha1: e.oid,
+                        subtree_files: cfiles,
+                        subtree_bytes: cbytes,
+                    });
+                } else if let Some(cb3) = store.sha1_to_b3(&e.oid) {
+                    let (cfiles, cbytes) = if e.is_dir() {
+                        let Some(view) = store.read_tree_b3(&cb3, &mut store_scratch)? else {
+                            return Err(GitError {
+                                file: GitFile::TreeObject(obj.oid),
+                                at: 0,
+                                kind: ErrorKind::ObjectMissing(e.oid),
+                            });
+                        };
+                        (view.subtree_files(), view.subtree_bytes())
+                    } else {
+                        let blen = store.blob_len_b3(&cb3).unwrap_or(0);
+                        (1, blen)
+                    };
+                    child_meta.insert(e.oid, (cb3, cfiles, cbytes));
+                    build.push(B3TreeBuildEntry {
+                        mode: e.mode,
+                        name: e.name,
+                        child_b3: cb3,
+                        child_sha1: e.oid,
+                        subtree_files: cfiles,
+                        subtree_bytes: cbytes,
+                    });
+                } else {
+                    ready = false;
+                    break;
+                }
+            }
+            if !ready {
+                continue;
+            }
+            let dual = encode_b3_tree_planted(&build, alloc, &mut b3_tree_buf, plant)?;
+            if !plant.has(GitEnginePlant::WrongTreeSortOrder) && dual.sha1 != obj.oid {
+                return Err(GitError {
+                    file: GitFile::TreeObject(obj.oid),
+                    at: 0,
+                    kind: ErrorKind::ChecksumMismatch,
+                });
+            }
+            let mut sum_files = 0u32;
+            let mut sum_bytes = 0u64;
+            for b in &build {
+                sum_files = sum_files.saturating_add(b.subtree_files);
+                sum_bytes = sum_bytes.saturating_add(b.subtree_bytes);
+            }
+            drop(build);
+            store.write_raw_dual(dual, ObjectKind::Tree, &b3_tree_buf)?;
+            child_meta.insert(obj.oid, (dual.b3, sum_files, sum_bytes));
+            obj.closed = true;
+            obj.body.clear();
+            stats.trees_unpacked += 1;
+            tree_pending -= 1;
+            progressed += 1;
+        }
+        if progressed == 0 {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::Malformed,
+            });
+        }
+    }
+
+    // Pass 2b: Topological closure of Commits (parent commits before children).
+    let mut commit_pending = pending_non_blobs
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Commit && !o.closed)
+        .count();
+    let max_commit_rounds = (commit_pending as u32).saturating_add(1);
+    let mut commit_round = 0u32;
+    let mut parent_b3s: AVec<'a, B3Id> = Vec::new_in(alloc);
+
+    while commit_pending > 0 {
+        commit_round += 1;
+        if commit_round > max_commit_rounds {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::BudgetExceeded,
+            });
+        }
+        let mut progressed = 0usize;
+        for obj in pending_non_blobs.iter_mut() {
+            if obj.kind != ObjectKind::Commit || obj.closed {
+                continue;
+            }
+            let parsed = store::Commit::parse(&obj.body).map_err(|(at, why)| GitError {
+                file: GitFile::CommitObject(obj.oid),
+                at,
+                kind: ErrorKind::CommitParse(why),
+            })?;
+            let Some(tree_b3) = store.sha1_to_b3(&parsed.tree) else {
+                return Err(GitError {
+                    file: GitFile::CommitObject(obj.oid),
+                    at: 0,
+                    kind: ErrorKind::ObjectMissing(parsed.tree),
+                });
+            };
+            parent_b3s.clear();
+            let mut parents_ready = true;
+            for p_oid in parsed.parents() {
+                if let Some(pb3) = store.sha1_to_b3(&p_oid) {
+                    parent_b3s.push(pb3);
+                } else if pending_by_oid.contains_key(&p_oid) {
+                    parents_ready = false;
+                    break;
+                } else {
+                    return Err(GitError {
+                        file: GitFile::CommitObject(obj.oid),
+                        at: 0,
+                        kind: ErrorKind::ObjectMissing(p_oid),
+                    });
+                }
+            }
+            if !parents_ready {
+                continue;
+            }
+            let input = B3CommitInput {
+                tree_b3,
+                parent_b3s: &parent_b3s,
+                raw_git_commit: &obj.body,
+            };
+            let dual = store.write_commit_planted(&input, alloc, plant)?;
+            if !plant.has(GitEnginePlant::DropCommitExtraHeaders) && dual.sha1 != obj.oid {
+                return Err(GitError {
+                    file: GitFile::CommitObject(obj.oid),
+                    at: 0,
+                    kind: ErrorKind::ChecksumMismatch,
+                });
+            }
+            obj.closed = true;
+            obj.body.clear();
+            stats.commits_unpacked += 1;
+            commit_pending -= 1;
+            progressed += 1;
+        }
+        if progressed == 0 {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::Malformed,
+            });
+        }
+    }
+
+    // Pass 2c: Annotated Tags (bounded tag-of-tag closure up to 16 hops).
+    let mut tag_pending = pending_non_blobs
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Tag && !o.closed)
+        .count();
+    let mut tag_round = 0u8;
+    while tag_pending > 0 {
+        tag_round += 1;
+        if tag_round > 16 {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::RefCycle,
+            });
+        }
+        let mut progressed = 0usize;
+        for obj in pending_non_blobs.iter_mut() {
+            if obj.kind != ObjectKind::Tag || obj.closed {
+                continue;
+            }
+            let tag = parse_tag(obj.oid, &obj.body)?;
+            let Some(target_b3) = store.sha1_to_b3(&tag.object) else {
+                if pending_by_oid.contains_key(&tag.object) {
+                    continue;
+                }
+                return Err(GitError {
+                    file: GitFile::TagObject(obj.oid),
+                    at: 0,
+                    kind: ErrorKind::ObjectMissing(tag.object),
+                });
+            };
+            let dual = store.write_tag(&B3TagInput { target_b3, raw_git_tag: &obj.body }, alloc)?;
+            if dual.sha1 != obj.oid {
+                return Err(GitError {
+                    file: GitFile::TagObject(obj.oid),
+                    at: 0,
+                    kind: ErrorKind::ChecksumMismatch,
+                });
+            }
+            obj.closed = true;
+            obj.body.clear();
+            stats.tags_unpacked += 1;
+            tag_pending -= 1;
+            progressed += 1;
+        }
+        if progressed == 0 {
+            return Err(GitError {
+                file: GitFile::PackWrite,
+                at: 0,
+                kind: ErrorKind::Malformed,
+            });
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Zero-rehash Git PACK v2 exporter directly from any [`DualObjectStore`].
+///
+/// Reads raw blob payloads directly, reconstructs Git trees on the fly from `B3TreeView`, and
+/// emits verbatim Git commits/tags using already-stored SHA-1 OIDs.
+pub fn export_pack_from_dual_store<'a, S: DualObjectStore<'a> + ?Sized>(
+    store: &S,
+    oids: &[Oid],
+    opts: PackWriteOpts,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, u8>,
+) -> Result<AVec<'a, WrittenPackEntry>, GitError> {
+    let git_view = DualAsGitStore::new(store, alloc);
+    write_pack_from_store(&git_view, oids, opts, alloc, out)
 }

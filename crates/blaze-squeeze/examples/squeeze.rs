@@ -8,8 +8,8 @@
 //! its bytes) that blaze-scope's pipeline example writes with `--dump`: `module_scope`,
 //! `module_decls`, `impl_bucket` of one crate; `--library` is a directory whose every `.rs` file
 //! is outlined here to its `FileItems` record; `--ladder` the ladder's rungs, every file under
-//! a `.blaze/v2/records/` (drive envelopes holding code and surface records); `--leaves` leaf
-//! tables (`.blaze/v2/last`), each one record; `--code` linked AArch64 machine code (a binary's
+//! a `.blaze/records/` (drive envelopes holding code and surface records); `--leaves` leaf
+//! tables (`.blaze/last`), each one record; `--code` linked AArch64 machine code (a binary's
 //! `__text`), cut in 4 KiB pieces as a stand-in for code records, with and without the branch
 //! filter; `--profile-before` and `--profile-after` the profile's Parquet files, each one record,
 //! and each rewritten by blaze-parquet under every codec (Part 1's before and after).
@@ -796,7 +796,8 @@ fn main() {
     if let Some(ladder) = arg("ladder") {
         let mut files = vec![];
         walk(&ladder, None, &mut files);
-        let set: Vec<Vec<u8>> = files.iter().filter(|p| p.to_string_lossy().contains("/.blaze/v2/records/")).map(|p| std::fs::read(p).unwrap()).collect();
+        let records_needle = format!("/{}/", blaze_paths::checkout::RECORDS);
+        let set: Vec<Vec<u8>> = files.iter().filter(|p| p.to_string_lossy().contains(&records_needle)).map(|p| std::fs::read(p).unwrap()).collect();
         general("ladder records (drive envelopes: code, surface)", &set, true).print();
     }
 

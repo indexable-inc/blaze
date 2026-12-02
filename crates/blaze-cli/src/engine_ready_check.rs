@@ -7,12 +7,12 @@
 //! `LintsStage::lint_one`/`keep` (engine_lints.rs) and `engine_answer::save_changes` (the ready
 //! commit: pages alone, the header index left `Headers::Absent`, no shard read or written).
 //!
-//! Here: the four kinds a one-function edit enters (`FileItems`, `Given`, `Lint`, `BodyCheck`; the
-//! precondition engine_ready_edit.rs `admit` refuses any other), the request-wide [`Sink`] (the
-//! lint units kept by `Lint` runs on workers, the body rows the bodies' setup decided at the plan,
-//! each body's lines and findings, each kind's typed error), the pool ([`Workers`]), the drive
-//! itself ([`drive_edit`]) and the drive's stop as the command's error ([`stopped`]). The commit's
-//! planted bug is engine_ready_edit.rs `CommitPlant`.
+//! Here: the six kinds an edit can enter (`FileItems`, `Given`, `Signature`, `ImplBucket`, `Lint`,
+//! `BodyCheck`; the precondition engine_ready_edit.rs `admit` refuses any other), the request-wide
+//! [`Sink`] (the lint units kept by `Lint` runs on workers, the body rows the bodies' setup
+//! decided at the plan, each body's lines and findings, each kind's typed error), the pool
+//! ([`Workers`]), the drive itself ([`drive_edit`]) and the drive's stop as the command's error
+//! ([`stopped`]). The commit's planted bug is engine_ready_edit.rs `CommitPlant`.
 //!
 //! What a kind holds is `Sync` by construction: the sink behind its one lock holds only `Send`
 //! parts (a kind's failure as [`KindError`], owned and `Copy`, never the command's `CliError`),
@@ -26,8 +26,6 @@
 //! records a body edit does not move: a member's setup keyed by its files' entry digests, its
 //! files' heads from their stored `FileItems` rows' cells, the uncovered note a member's own, and
 //! the names world's inputs from the `CrateScope` rows' pages.
-
-use core::convert::Infallible;
 
 use blaze_drive::key::Name;
 use blaze_drive::{Kind, Locate};
@@ -197,7 +195,7 @@ impl<'a, 'f> Sunk<'a, 'f> {
     /// The typed error a run kept for `name`, taken.
     pub(crate) fn failure(&mut self, name: Name) -> Option<KindError> {
         let at = self.failed.iter().position(|(one, _)| *one == name)?;
-        Some(self.failed.swap_remove(at).1)
+        Some(self.failed.remove_swap(at).1)
     }
 
     /// The lint units whose tasks ran, into the stage (`LintsStage::keep`), in name order (rule 25).
@@ -271,6 +269,65 @@ impl<'a> TaskKind<'a, Cx> for GivenKind<'_, 'a, '_> {
         };
         let done = crate::engine_script_reads::given_done(task, answer, out.alloc());
         ran_of(src, done, Standing::As(Stands::ByKey), out)
+    }
+}
+
+/// One precomputed `Signature` or `ImplBucket` row from the coordinator's pre-heads wave
+/// (`engine_check.rs::ready_pre_heads`), published through `Ready`'s [`HeadKind`] so its row,
+/// defines, reads, and findings pass through `Ready`'s `Recorded::placed` (K1, K2, K3) and commit
+/// identically to the phase path.
+pub(crate) struct PreHead<'a> {
+    pub(crate) done: Done<'a>,
+    pub(crate) owed: bool,
+}
+
+/// `Signature` or `ImplBucket` on `Ready`: waits until its file (for `Signature`) and every
+/// definer in its precomputed read list are final, then publishes the precomputed row through
+/// [`ran_of`] so `Recorded::placed` verifies every read against today's host digests.
+struct HeadKind<'p, 'a, 'f> {
+    kind: Kind,
+    pre: &'p [PreHead<'a>],
+    sink: &'p Sink<'a, 'f>,
+}
+
+impl<'a> TaskKind<'a, Cx> for HeadKind<'_, 'a, '_> {
+    fn facts(&self) -> KindFacts {
+        KindFacts { kind: self.kind, stage: Stage::Heads, grows_into: None }
+    }
+
+    fn plan(&self, ask: Ask, _out: &mut SVec<'a, Planned>) -> Result<(), Refusal> {
+        Err(Refusal::CannotPlan { kind: self.kind, ask })
+    }
+
+    fn run(&self, _cx: &Cx, src: &Recorded<'_, 'a>, task: &Task, out: &mut Out<'a>) -> Ran<'a> {
+        let name = task.planned.name;
+        if self.kind == Kind::Signature {
+            let _ = src.row(task.planned.file);
+        }
+        let Some(pre) = self.pre.binary_search_by_key(&name, |one| one.done.name).ok().and_then(|at| self.pre.get(at)) else {
+            return self.sink.fail(name, KindError::Host { task: name, what: "a `Signature`/`ImplBucket` task with no precomputed row (engine_ready_check.rs `HeadKind`)" });
+        };
+        let alloc = out.alloc();
+        let mut reads = SVec::with_capacity_in(pre.done.reads.len(), alloc);
+        for &(id, _) in pre.done.reads.iter() {
+            reads.push((id, src.peek(&id).unwrap_or(blaze_drive::key::ABSENT)));
+        }
+        if let Some(needs) = src.need() {
+            return Ran::Need(needs);
+        }
+        let mut defines = SVec::with_capacity_in(pre.done.defines.len(), alloc);
+        defines.extend_from_slice(&pre.done.defines);
+        let done = Done {
+            name,
+            key: task.key,
+            out: pre.done.out,
+            defines,
+            reads,
+            findings: pre.done.findings,
+            failed: pre.done.failed,
+        };
+        let standing = if pre.owed { Standing::Owed } else { Standing::As(Stands::ByReads) };
+        ran_of(src, done, standing, out)
     }
 }
 
@@ -354,6 +411,7 @@ pub(crate) struct BodyKind<'p, 'f, 'r, 'a> {
     pub(crate) runner: Option<BodyRunner<'p, 'f, 'r>>,
     pub(crate) sink: &'p Sink<'a, 'f>,
     pub(crate) given_entering: &'p [Name],
+    pub(crate) head_entering: &'p [Name],
 }
 
 impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
@@ -384,6 +442,9 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
         for &given in self.given_entering {
             let _ = src.peek(&CellId { of: given, cell: crate::engine_tasks::WHOLE });
         }
+        for &head in self.head_entering {
+            let _ = src.row(head);
+        }
         if let Some(own) = runner.own_scope_cell(name) {
             let _ = src.peek(&own);
         }
@@ -403,7 +464,7 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
         let Some(at) = run.out.done.iter().position(|done| done.name == name) else {
             return self.sink.fail(name, KindError::Host { task: name, what: "its body run filed no row of it" });
         };
-        let done = run.out.done.swap_remove(at);
+        let done = run.out.done.remove_swap(at);
         let standing = match run.out.owed.contains(&name) {
             true => Standing::Owed,
             false => Standing::As(Stands::ByReads),
@@ -435,15 +496,17 @@ pub(crate) struct Stages<'p, 'f, 'r, 'a> {
     pub(crate) root: &'p Dir<ReadWrite>,
     pub(crate) runner: Option<BodyRunner<'p, 'f, 'r>>,
     pub(crate) decided: blaze_engine::Buffer<'a>,
+    pub(crate) pre_heads: &'p [PreHead<'a>],
+    pub(crate) head_entering: &'p [Name],
 }
 
 /// One edit on `Ready` (D187): `engine` (made by the coordinator over the last answer with the
 /// edited files' plans, each from engine_ready_edit.rs `file_tasks`, and scoped to the forward
 /// wake's entering names, which the precondition `admit` let through: every one a `FileItems`,
-/// `Given`, `Lint` or `BodyCheck` task) driven on `pool` by its four kinds, and finished. A stop
-/// is the command's typed error: a kind's own (rule 19) or the driver's ([`stopped`]), copied
-/// into `heap`. Nothing here reads a header shard or a page beyond what the host reads for a
-/// woken task's row and its reads' definers.
+/// `Given`, `Signature`, `ImplBucket`, `Lint` or `BodyCheck` task) driven on `pool` by its six
+/// kinds, and finished. A stop is the command's typed error: a kind's own (rule 19) or the
+/// driver's ([`stopped`]), copied into `heap`. Nothing here reads a header shard or a page beyond
+/// what the host reads for a woken task's row and its reads' definers.
 #[expect(clippy::too_many_arguments, reason = "the request's edge: each argument one handle of it")]
 pub(crate) fn drive_edit<'a, 'f>(
     engine: blaze_engine::Engine<'a, crate::engine_ready_edit::Entering<'_>>,
@@ -460,9 +523,11 @@ pub(crate) fn drive_edit<'a, 'f>(
     let drove = {
         let outlines = FileItemsKind { outlined };
         let given = GivenKind { given: given_answers, sink: &sink };
+        let signatures = HeadKind { kind: Kind::Signature, pre: stages.pre_heads, sink: &sink };
+        let impl_buckets = HeadKind { kind: Kind::ImplBucket, pre: stages.pre_heads, sink: &sink };
         let lint = LintKind { lints: stages.lints, root: stages.root, outlined, sink: &sink };
-        let body = BodyKind { runner: stages.runner, sink: &sink, given_entering };
-        let list: [&dyn TaskKind<'a, Cx>; 4] = [&outlines, &given, &lint, &body];
+        let body = BodyKind { runner: stages.runner, sink: &sink, given_entering, head_entering: stages.head_entering };
+        let list: [&dyn TaskKind<'a, Cx>; 6] = [&outlines, &given, &signatures, &impl_buckets, &lint, &body];
         let kinds = blaze_engine::kinds::Kinds::new(&list).map_err(EngineCheckError::ReadyKinds)?;
         // Every other kind is the plan's and stood (kinds.rs `KindTable::stood`): its rows served
         // as stored, and a name of it with no row that nothing plans or owes read as absent, as
@@ -532,33 +597,36 @@ impl<'a> blaze_engine::shell::Pool<'a> for Workers<'_> {
             return;
         }
         let cx = self.cx.span("engine: a ready batch");
-        let scope = cx.scope();
-        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        // The handles live in the batch's span frame (rule 11), not a global heap.
-        let mut running = blaze_own::Vec::with_capacity_in(jobs.len(), cx.frame());
-        for job in jobs.iter_mut() {
-            let clock = self.clock;
-            running.push(scope.may_overlap("engine ready task", READY_TASK_FRAME, move |cx: &Cx| {
-                let began = at(start, clock.now());
-                // A job not started by the deadline is left unrun (shell.rs `Pool::run`).
-                if began.0 > until.0 {
-                    return Ok::<_, Infallible>(());
+        let clock = self.clock;
+        // One job per leaf for small batches so every task overlaps cleanly; balanced grain for
+        // large batches so frame reserves stay bounded by `O(workers)`. Any spawn/join failure
+        // leaves its job unrun or untimed, which the shell names (`Error::Unrun`, rule 3).
+        let grain = if jobs.len() <= usize::try_from(self.workers.get()).unwrap_or(1).saturating_mul(2) {
+            1
+        } else {
+            crate::par_split::balanced_grain(jobs.len(), self.workers, 1)
+        };
+        let _unended_is_named_by_the_shell = crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
+            &cx,
+            self.workers,
+            jobs,
+            grain,
+            "engine ready task",
+            READY_TASK_FRAME,
+            |cx: &Cx, _base: usize, slice: &mut [blaze_engine::shell::Job<'a>]| {
+                for job in slice.iter_mut() {
+                    let began = at(start, clock.now());
+                    // A job not started by the deadline is left unrun (shell.rs `Pool::run`).
+                    if began.0 > until.0 {
+                        continue;
+                    }
+                    if crate::work::unwinding(|| work(cx, job)).is_err() {
+                        job.panicked();
+                    }
+                    job.timed(began, at(start, clock.now()));
                 }
-                if crate::work::unwinding(|| work(cx, job)).is_err() {
-                    job.panicked();
-                }
-                job.timed(began, at(start, clock.now()));
                 Ok(())
-            }));
-        }
-        // A spawn the scope refused ends as a job left unrun: the shell names it
-        // (`Error::Unrun`), never a run quietly dropped (rule 3).
-        for handle in running.into_iter() {
-            let _unrun_is_named_by_the_shell = handle.join(&cx);
-        }
-        // The scope is linear: finished here. Each job's closure returns `Ok` and catches its
-        // own unwind, so the one failure it can report is a task still running at the cx's
-        // deadline, whose job is unrun or untimed: the shell names that job too.
-        let _unended_is_named_by_the_shell = scope.join(&cx);
+            },
+        );
     }
 }

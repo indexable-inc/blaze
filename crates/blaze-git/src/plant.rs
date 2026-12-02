@@ -38,6 +38,20 @@ pub enum GitEnginePlant {
     SkipCasOldOidCheck,
     /// Corrupt the trailing SHA-1 checksum of generated PACK v2 streams.
     CorruptPackTrailer,
+    /// Sort `B3Tree` entries by plain lexicographic byte order instead of Git's `git_tree_name_cmp`
+    /// (breaking directory-vs-file ordering on pairs like `a`, `a-b`, `a/x`).
+    WrongTreeSortOrder,
+    /// Drop extra commit headers (such as `gpgsig`, `encoding`, `mergetag`) when encoding commits.
+    DropCommitExtraHeaders,
+    /// Reuse the parent's old SHA-1 instead of recomputing SHA-1 after a CoW Merkle tree edit.
+    SkipSha1RecomputeOnTreeEdit,
+    /// Skip reporting a file as modified in `MerkleVfs::diff_trees` when only its mode changed
+    /// (same `child_b3` blob, e.g. `100644` <-> `100755`).
+    SkipDiffWhenModeChanged,
+    /// Skip per-record CRC-32 verification when replaying `BGWL` v1 WAL records during recovery.
+    SkipWalCrcCheck,
+    /// Persist a `BGWS` v1 workspace superblock pointing to WAL bytes that have not been synced.
+    UpdateSuperblockBeforeWalSync,
 }
 
 impl blaze_own::planted::Plants for GitEnginePlant {}

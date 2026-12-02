@@ -155,7 +155,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// pointer through the pointer loaded. With it: the owner's field it started from and whether
     /// that field holds exactly `f`.
     fn owner_place(&mut self, e: ExprId, f: EnvField) -> Result<(PlaceAt, Option<(usize, bool)>), BuildError> {
-        let (mut at, from, outer) = match self.slots.get(f.base.ix()).copied().flatten() {
+        let (mut at, from, outer) = match self.pat_state.slots().get(f.base.ix()).copied().flatten() {
             Some((home, _)) => {
                 let (base, off) = self.home(home);
                 (PlaceAt::Sized(base, off), 0, None)
@@ -357,7 +357,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     ///   `f.base` a drop flag so sibling match/`if` arms do not see `self.init[f.base] == false`.
     /// - A by-value capture of a place below its binding whose type needs drop gives `f.base`
     ///   partial-move field flags.
-    pub(in crate::walk) fn scan_env_moves(&mut self, parent: &[(u32, bool)], decl: &[u32]) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_env_moves(&mut self, decl: &[u32]) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
             let e = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
             if !matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
@@ -372,9 +372,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let home = *decl.get(f.base.ix()).ok_or(malformed("a captured binding past `pats`"))?;
                     let mut c = e.0;
                     while c != home {
-                        let (up, cond) = *parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?;
+                        let (up, cond) = self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?;
                         if cond {
-                            *self.needs_flag.get_mut(f.base.ix()).ok_or(malformed("a captured binding past `pats`"))? = true;
+                            self.set_pat_flag(f.base.ix(), crate::walk::PAT_NEEDS_FLAG, true)
+                                .ok_or(malformed("a captured binding past `pats`"))?;
                             break;
                         }
                         if up == NO_EXPR {
@@ -387,7 +388,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 let t = f.place_ty(checked).ok_or(malformed("a captured place's type past the record's types"))?;
                 let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
                 if self.needs_drop(g).map_err(|error| Self::ty_err(e, error))? {
-                    *self.partial.get_mut(f.base.ix()).ok_or(malformed("a captured binding past `pats`"))? = true;
+                    self.set_pat_flag(f.base.ix(), crate::walk::PAT_PARTIAL, true)
+                        .ok_or(malformed("a captured binding past `pats`"))?;
                 }
             }
         }
@@ -490,7 +492,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if c == NO_EXPR {
                 return Ok(None);
             }
-            let (up, edge) = *self.expr_parent.get(c as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?;
+            let (up, edge) = self.expr_parent_of(c as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?;
             // The edge into the owner itself (a closure's body is conditional to its
             // enclosing body) is not the body's own.
             if up != owner.0 {
@@ -517,13 +519,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     }
                     // The context: the parent of the outermost parenthesis around the use.
                     let mut c = x;
-                    while let Some(&(up, _)) = self.expr_parent.get(c as usize)
+                    while let Some((up, _)) = self.expr_parent_of(c as usize)
                         && up != NO_EXPR
                         && let Expr::Paren(_) = body.exprs[up as usize]
                     {
                         c = up;
                     }
-                    let up = self.expr_parent.get(c as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
+                    let up = self.expr_parent_of(c as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
                     // Unlike a local scrutinee (matched in place), an `EnvPlace` scrutinee of
                     // `match` or `let` is evaluated by value (`Task::Eval` -> `env_moved`).
                     let match_or_let_scrutinee = up != NO_EXPR

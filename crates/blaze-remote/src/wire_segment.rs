@@ -108,17 +108,20 @@ pub enum WireSegmentError {
     Alloc(AllocFailure),
 }
 
-impl From<StoreError> for WireSegmentError {
-    fn from(error: StoreError) -> Self {
-        Self::Segment(error)
-    }
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
 }
 
-impl From<AllocFailure> for WireSegmentError {
-    fn from(error: AllocFailure) -> Self {
-        Self::Alloc(error)
-    }
-}
+enum_from!(WireSegmentError { Segment(StoreError), Alloc(AllocFailure) });
 
 impl fmt::Display for WireSegmentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

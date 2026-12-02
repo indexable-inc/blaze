@@ -585,10 +585,13 @@ fn write_statics(
 }
 
 
+/// BLAKE3 domain for a placed body's code record id ([`record_id`]).
+pub const CODE_DOMAIN: &str = "blaze-ladder code 1";
+
 /// The record id `code` is bound under: its bytes' content id, so a body whose bytes did not
 /// change keeps its record (its source position fields are zero in the bytes).
 pub fn record_id(code: &Code<Global>) -> RecordId {
-    RecordId(blaze_ids::ContentId::of("blaze-ladder code 1", &code.bytes).0)
+    RecordId(blaze_ids::ContentId::of(CODE_DOMAIN, &code.bytes).0)
 }
 
 /// Places `bodies`, body `n` in slot `n`, in one edit. `image` is the program's statics and the

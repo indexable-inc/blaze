@@ -9,14 +9,14 @@
 //! machine for it). Each thing it needs and does not find is a typed error naming the path; it
 //! never looks anywhere else (rule 3).
 //!
-//! - The shelf is `<home>/.blaze/v2/toolchain/clang/<sha256 hex>`, the hex being the host's row of
+//! - The shelf is `<home>/.blaze/toolchain/clang/<sha256 hex>`, the hex being the host's row of
 //!   the clang pin table ([`CLANG_JSON`], `pins/clang.json`); its folder name is the
 //!   compiler's digest in a native run's key, so the resolved folder must keep that name.
 //! - The SDK is the folder the command was given (its own argument, or the edge's reading of the
 //!   machine), resolved once; its `SDKSettings.json` must give a `Version`, which the run key
 //!   holds ([`sdk_version`]). Only a host whose pin table row says `macos-sdk` takes one: any
 //!   other sysroot is refused by name (a pinned glibc sysroot is not built yet).
-//! - The work folder is `<home>/.blaze/v2/native-work/<command>`, the command's own: packages
+//! - The work folder is `<home>/.blaze/native-work/<command>`, the command's own: packages
 //!   held in records are written out and each run's `OUT_DIR` made under it, by run key.
 //! - The deadline is [`NATIVE_RUN_DEADLINE`].
 //!
@@ -35,11 +35,13 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::native_unit::{NativeSetting, sdk_version};
 
+const SHELF_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::TOOLCHAIN.join("clang");
+
 /// Where the pinned C toolchains are unpacked, under the home: one folder per archive digest.
-pub const SHELF_DIR: &str = ".blaze/v2/toolchain/clang";
+pub const SHELF_DIR: &str = SHELF_PATH.as_str();
 
 /// Where each command's native runs write, under the home: `<this>/<command>`.
-pub const NATIVE_WORK_DIR: &str = ".blaze/v2/native-work";
+pub const NATIVE_WORK_DIR: &str = blaze_paths::home::NATIVE_WORK;
 
 /// The deadline of one native script run (rule 18). The longest of the five (D112) is
 /// librocksdb-sys, which compiles RocksDB's C++ sources (several hundred translation units)

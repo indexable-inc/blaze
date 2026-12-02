@@ -9,7 +9,7 @@
 //! WITHOUT the body's record (blaze-scope items_record/buckets.rs `OwnNames`) does not find
 //! `Local`. So the record is what answers it, and a reader that skipped it would be caught.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. Prints the verdicts first:
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. Prints the verdicts first:
 //! `projection: Local modules .. bodies ..: SAME`, `projection: impls equal N`,
 //! `projection: control: ..`.
 
@@ -73,7 +73,7 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 /// The two crates' inputs (the user crate at 0, `dep` last), leaked for the test's life.
 fn two_crates(user: &'static str, dep: &'static str) -> (&'static [CrateInput<'static>], Sysroot, &'static WithDep<'static>, usize) {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let user_files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), user.to_string())].into_boxed_slice());

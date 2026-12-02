@@ -45,7 +45,7 @@ blaze-inproc	3
 blaze-json	9
 blaze-keyed	4
 blaze-kit	15
-blaze-ladder	60
+blaze-ladder	55
 blaze-launch	4
 blaze-launch-rt	5
 blaze-launcher	3
@@ -57,7 +57,7 @@ blaze-manifest	243
 blaze-mem	5
 blaze-native	1
 blaze-new	7
-blaze-own	93
+blaze-own	92
 blaze-pg	2
 blaze-proc-macro	81
 blaze-producers	13

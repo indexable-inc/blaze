@@ -1,0 +1,20 @@
+[package]
+name = "blaze-fixed"
+description = "Zero-dependency, `#![no_std]` core-only primitives shared across blaze-machine and blaze-own: inline `FixedVec<T, N>` + `Full<T>`, invariant lifetime `Brand<'id>` + `with_brand`, and the `Planted`/`Plants`/`NoPlant`/`Plant` seam"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+# Nothing: `core` only. Shared leaf crate for `blaze-machine` and `blaze-own`.
+[dependencies]
+
+[lints]
+workspace = true

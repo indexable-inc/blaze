@@ -290,11 +290,19 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("variable `").str(span(0).unwrap_or(range)).str("` does not need to be mutable: remove `mut` (`blaze check --fix`)");
         }
         Template::HeapLeak => {
-            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `ProgramArena` for intentional `'static` state");
+            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)
                 .str("`: prefer `blaze_own::Soa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
+        }
+        Template::LinearShiftInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+        }
+        Template::LinearScanInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
         }
         Template::VariantCount | Template::VariantCountMany => {
             let names = || {

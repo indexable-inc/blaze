@@ -2,6 +2,8 @@
 status: plan
 summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies and nested async blocks as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (per method and argument), proved-`None` places behind a reference written without an overwrite, a dump of the marked and holding types, on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
+phase: partial
+built: [crates/blaze-surface/src/tool_attrs.rs, crates/blaze-flow-lower/src/linear.rs, crates/blaze-ladder/src/front2/borrow_linear.rs, crates/blaze-real/extensions/a_linear.rs, library/core/src/option.rs, library/core/src/result.rs]
 ---
 # Lane linear: `#[blaze::linear]`
 
@@ -69,14 +71,26 @@ marks in library/core are inert attributes on impls that are only split in place
 parameters are looked at only for a type argument that reaches a linear value, and the error
 exits of a body are looked for only once one of its locals holds one.
 
+## Today
+
+- **Built:** attribute registration (`crates/blaze-surface/src/tool_attrs.rs`), core `Option` and
+  `Result` marks (`library/core/src/option.rs`, `library/core/src/result.rs`), the flow-level
+  linear checker (`crates/blaze-flow-lower/src/linear.rs` and
+  `crates/blaze-ladder/src/front2/borrow_linear.rs` covering rules 1–3, 5, 8, 9, and rule 4's
+  interim library-callee list), and the refusal fixture `crates/blaze-real/extensions/a_linear.rs`.
+- **Not built:** rule 4's generic `#[blaze::linear] T` admission, rule 6's fallible-exit
+  abandonment through `Drop`, rule 7's impl exemption, and async closures.
+
 ## Where it lives
 
-Not built on the new layer. blaze-surface knows the names (`crates/blaze-surface/src/tool_attrs.rs`:
-`linear`, `consumes`, `holds`), and `library/core/src/{option,result}.rs` carry the marks of rule 4;
-no check reads them. The check belongs with the borrow check (rule 26, semantics in the front
-end): it runs on each checked body (the owner's, closures, coroutines and inline consts), a
-linear error refuses the item exactly as a borrow error does, and its reads are in the body's
-read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refusal.
+`crates/blaze-surface/src/tool_attrs.rs` knows the names (`linear`, `consumes`, `holds`),
+`library/core/src/option.rs` and `library/core/src/result.rs` carry the marks of rule 4, and
+the initial flow check lives in `crates/blaze-flow-lower/src/linear.rs` and
+`crates/blaze-ladder/src/front2/borrow_linear.rs`. The check belongs with the borrow check
+(rule 26, semantics in the front end): it runs on each checked body (the owner's, closures,
+coroutines and inline consts), a linear error refuses the item exactly as a borrow error does,
+and its reads are in the body's read list. The fixture `crates/blaze-real/extensions/a_linear.rs`
+expects a refusal.
 
 ## The rules
 

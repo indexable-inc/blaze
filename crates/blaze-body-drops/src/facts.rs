@@ -21,7 +21,7 @@
 //! is left out.
 #![blaze::sans_io]
 
-use blaze_body::{Proj, Stmt};
+use blaze_body::{CalleeId, Local, Proj, Stmt};
 use blaze_body::body::PTy;
 
 /// One field step of a part's path: `.index`, whose type is `ty`.
@@ -87,6 +87,26 @@ pub enum NeedsDrop {
     Generic,
 }
 
+/// How a `Drop` row for a `#[blaze::linear]` `DropWith<C>` place is elaborated.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DropWithPlan {
+    /// Standard `Drop` (not a contextual `DropWith<C>` teardown).
+    Normal,
+    /// Rewrite `Drop(place)` into `Call { callee, args: [Move(place), Ref(context_local)] }`.
+    Elaborate {
+        callee: CalleeId,
+        context_local: Local,
+        borrow_mut: bool,
+        /// Type of the borrowed context reference (`&C` or `&mut C`) and unit return type `()`.
+        context_ref_ty: PTy,
+        unit_ty: PTy,
+    },
+    /// Required `DropWith<C>` context has 0 live matching bindings in scope (compile error).
+    MissingContext { required_ty: PTy },
+    /// Required `DropWith<C>` context matches 2+ live bindings in scope (compile error).
+    AmbiguousContext { first: Local, second: Local },
+}
+
 /// The move check's and the type table's answers the pass reads.
 pub trait DropFacts {
     /// The state of the place `drop` (a `Drop` row of the input body) names, at that row.
@@ -101,5 +121,67 @@ pub trait DropFacts {
     /// [`crate::ElabError::PlaceType`]).
     fn project_ty(&self, _parent_ty: PTy, _proj: Proj) -> Option<PTy> {
         None
+    }
+    /// How a `Drop` row for a `#[blaze::linear]` `DropWith<C>` place is elaborated.
+    /// Defaults to [`DropWithPlan::Normal`] (standard `Drop` elaboration).
+    fn drop_with(&self, _drop: Stmt) -> DropWithPlan {
+        DropWithPlan::Normal
+    }
+}
+
+/// Summary of `blaze_flow::moves::inits` (`drop_kind`) for one `StmtKind::Drop` row when driving
+/// [`crate::elaborate`] directly from `blaze-body-flow::Projected::drop_kinds`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MoveInitState {
+    /// Definitely initialized on every reaching path (`DropKind::Static`).
+    Init,
+    /// Uninitialized or unreachable on every path (`DropKind::Nothing`).
+    Uninit,
+    /// Initialized on some paths (`DropKind::Flag`): emit a drop flag.
+    Maybe,
+}
+
+/// Ready-made [`DropFacts`] adapter backed by sorted `(Stmt, MoveInitState)` answers from
+/// `blaze_flow::moves::inits` (`blaze-body-flow::Projected::drop_kinds`), removing manual
+/// boilerplate for wiring `blaze-flow::moves::inits` directly into [`crate::elaborate`].
+pub struct InitsDropFacts<'a, N, P> {
+    /// Sorted by `Stmt` (ascending, matching `Projected::drop_kinds` row order).
+    pub states: &'a [(Stmt, MoveInitState)],
+    /// `bool` type handle in the body's type table.
+    pub bool_ty: PTy,
+    /// Drop-need predicate over `PTy`.
+    pub needs_drop: N,
+    /// Optional non-field projection type resolver.
+    pub project_ty: P,
+}
+
+impl<N, P> DropFacts for InitsDropFacts<'_, N, P>
+where
+    N: Fn(PTy) -> NeedsDrop,
+    P: Fn(PTy, Proj) -> Option<PTy>,
+{
+    fn at(&self, drop: Stmt) -> DropState<'_> {
+        match self.states.binary_search_by_key(&drop.0, |&(s, _)| s.0) {
+            Ok(i) => match self.states.get(i).map(|&(_, st)| st) {
+                Some(MoveInitState::Init) => DropState::Init,
+                Some(MoveInitState::Uninit) => DropState::Uninit,
+                Some(MoveInitState::Maybe) | None => DropState::Maybe,
+            },
+            // Cleanup-block drops are absent from the projected flow: guard them conservatively
+            // with a drop flag (or leave `Maybe` so unwind respects dynamic initialization).
+            Err(_) => DropState::Maybe,
+        }
+    }
+
+    fn needs_drop(&self, ty: PTy) -> NeedsDrop {
+        (self.needs_drop)(ty)
+    }
+
+    fn bool_ty(&self) -> PTy {
+        self.bool_ty
+    }
+
+    fn project_ty(&self, parent_ty: PTy, proj: Proj) -> Option<PTy> {
+        (self.project_ty)(parent_ty, proj)
     }
 }

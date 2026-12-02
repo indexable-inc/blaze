@@ -4,7 +4,7 @@
 //! - the unit graph as blaze-unit-graph's `units` example builds it: the lock, the members'
 //!   manifests through `Layout`, every other package's manifest from the store folder's records
 //!   (`StoreSources`), the platform `aarch64-apple-darwin` for target and host;
-//! - the installed toolchain (`$HOME/.blaze/v2/toolchain`, the pinned id) and its packs;
+//! - the installed toolchain (`$HOME/.blaze/toolchain`, the pinned id) and its packs;
 //! - `SourceTexts`: a member's files from disk, a registry or git package's from its record
 //!   (`StoreSources::files`), a toolchain crate's from its pack;
 //! - one `resolve_crates` on one thread (`Serial`).
@@ -209,7 +209,7 @@ impl Records<'static> for Folder {
     }
 }
 
-/// The installed toolchain's files: `<home>/.blaze/v2/toolchain/<64 hex digits>`.
+/// The installed toolchain's files: `<home>/.blaze/toolchain/<64 hex digits>`.
 struct DirShelf {
     place: String,
 }
@@ -365,7 +365,7 @@ fn main() -> ExitCode {
     // Phase 2: the toolchain and the crate list.
     let t_tc = Instant::now();
     let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set"));
-    let mut shelf = DirShelf { place: format!("{home}/.blaze/v2/toolchain") };
+    let mut shelf = DirShelf { place: format!("{home}/{}", blaze_paths::home::TOOLCHAIN) };
     let id = blaze_toolchain::PINNED;
     let manifest: &'static [u8] = Box::leak(
         blaze_toolchain::shelf::open_manifest(&mut shelf, id).unwrap_or_else(|e| panic!("the toolchain at {}: {e}", shelf.place)).into_boxed_slice(),

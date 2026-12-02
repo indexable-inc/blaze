@@ -158,6 +158,6 @@ fn a_running_check_answers_its_status_and_stops_on_sigterm() {
     assert!(!holds(&err, "did not stop:", false), "the worker reached a scheduling point: no task named stuck; stderr in {}", err.display());
     assert_eq!(ended.code(), Some(143), "the stop's status, 128 + SIGTERM; stderr in {}", err.display());
     assert!(holds(&err, "by SIGTERM in stage Bodies", false), "the stop's first line on stderr; stderr in {}", err.display());
-    assert!(holds(&ws.join(".blaze/v2/profile.txt"), "stopped at ", true), "the profile is the stop's text, whole");
+    assert!(holds(&ws.join(blaze_paths::checkout::PROFILE), "stopped at ", true), "the profile is the stop's text, whole");
     println!("STATUS SIGNALS: status after {asked_ms} ms, stopped {stopped_ms} ms after SIGTERM, exit 143 ({} s in all)", began.elapsed().as_secs());
 }

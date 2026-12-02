@@ -496,7 +496,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         while self.slots.len() >= SLOTS || self.held + len > self.limits.most_cache {
             let (oldest, _) =
                 self.slots.iter().enumerate().min_by_key(|(_, slot)| slot.used).expect("a full cache has a slot");
-            let gone = self.slots.swap_remove(oldest);
+            let gone = self.slots.remove_swap(oldest);
             self.held -= gone.bytes.len() as u64;
         }
         let mut bytes = Vec::try_with_capacity_in(self.now.len(), self.alloc.clone()).map_err(PackWhy::Alloc)?;

@@ -42,7 +42,7 @@
 //! nothing. Removing the marks in type_expand.rs `expand_type_text` fails `class_f`;
 //! reading dyn_ty.rs `member`'s bound at `module` alone fails `proto_get`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/front2_field_defaults_cross.rs.
 
 #![feature(allocator_api)]
@@ -183,7 +183,7 @@ fn written_types_across_crates() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let alloc: Alloc<'static> = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), USER.to_string())];

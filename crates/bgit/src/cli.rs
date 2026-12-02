@@ -943,6 +943,284 @@ const BENCH_SPEC: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+// ---------------------------------------------------------------------------
+// Virtual-First Merkle VFS (`bgit vfs`), Linear Transactions (`bgit tx`),
+// Opt-in Squash (`bgit squash`), and Ed25519 SSH Signing Key (`bgit key`)
+// ---------------------------------------------------------------------------
+
+const DB_OPT: OptSpec<'static> = OptSpec {
+    long: "db",
+    value_name: "PATH",
+    help: "Path to Virtual-First .bgit database (default: auto-discover from cwd)",
+    ..
+};
+
+const VFS_INIT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "init",
+    about: "Initialize a Virtual-First BLAKE3 Merkle VFS database (BGIT0002)",
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "DIR", help: "Target directory or <name>.bgit (default: .)", .. }],
+    ..
+};
+
+const VFS_IMPORT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "import",
+    about: "Import an OS directory or .git repository into a Virtual-First .bgit VFS DB",
+    positionals: &[
+        PositionalSpec { name: "SRC", required: true, help: "Source directory or .git repository", .. },
+        PositionalSpec { name: "DEST", help: "Destination .bgit path (default: <name>.bgit)", .. },
+    ],
+    ..
+};
+
+const VFS_LS_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "ls",
+    about: "List entries in the virtual Merkle tree",
+    flags: &[FlagSpec { long: "long", short: Some('l'), help: "Show mode, size, and short BLAKE3 ID", .. }],
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", help: "Virtual directory path (default: root)", .. }],
+    ..
+};
+
+const VFS_CAT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "cat",
+    about: "Print a file directly from the virtual Merkle VFS (zero OS checkout)",
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", required: true, help: "Virtual file path", .. }],
+    ..
+};
+
+const VFS_STAT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "stat",
+    about: "Show mode, size, BLAKE3 ID, Git SHA-1, and subtree stats for a VFS path",
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", help: "Virtual path (default: root)", .. }],
+    ..
+};
+
+const VFS_WRITE_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "write",
+    about: "Write a file into the virtual Merkle tree via O(depth) CoW path-copying",
+    flags: &[FlagSpec { long: "exec", short: Some('x'), help: "Mark file executable (100755)", .. }],
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "from", value_name: "FILE", help: "Read file contents from host path (default: stdin)", .. },
+    ],
+    positionals: &[PositionalSpec { name: "PATH", required: true, help: "Destination virtual path", .. }],
+    ..
+};
+
+const VFS_MKDIR_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "mkdir",
+    about: "Create a virtual directory in the Merkle VFS",
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", required: true, help: "Virtual directory path", .. }],
+    ..
+};
+
+const VFS_RM_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "rm",
+    about: "Remove a file or directory from the virtual Merkle VFS",
+    flags: &[FlagSpec { long: "recursive", short: Some('r'), help: "Recursively remove non-empty directory", .. }],
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", required: true, help: "Virtual path to remove", .. }],
+    ..
+};
+
+const VFS_MV_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "mv",
+    about: "Move or rename a file or subtree in O(depth) without copying blobs",
+    opts: &[DB_OPT],
+    positionals: &[
+        PositionalSpec { name: "SRC", required: true, help: "Source virtual path", .. },
+        PositionalSpec { name: "DST", required: true, help: "Destination virtual path", .. },
+    ],
+    ..
+};
+
+const VFS_STATUS_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "status",
+    about: "Show O(dirty) Merkle VFS status (head vs index vs work_tree)",
+    opts: &[DB_OPT],
+    ..
+};
+
+const VFS_DIFF_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "diff",
+    about: "Show O(dirty) unified diff directly from Merkle trees",
+    flags: &[
+        FlagSpec { long: "staged", help: "Show staged diff (head_tree vs index_tree)", .. },
+        FlagSpec { long: "no-color", help: "Disable ANSI colors", .. },
+    ],
+    opts: &[DB_OPT],
+    ..
+};
+
+const VFS_ADD_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "add",
+    about: "Stage virtual files/subtrees from work_tree into index_tree in O(K * depth)",
+    opts: &[DB_OPT],
+    positionals: &[PositionalSpec { name: "PATH", multiple: true, help: "Virtual path(s) to stage (default: all)", .. }],
+    ..
+};
+
+const VFS_COMMIT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "commit",
+    about: "Create a proper Git B3Commit (Ed25519 SSH-signed by default) advancing HEAD + vfs.bgws",
+    flags: &[
+        FlagSpec { long: "all", short: Some('a'), help: "Stage all work_tree changes before committing", .. },
+        FlagSpec { long: "allow-empty", help: "Allow committing with no tree changes", .. },
+        FlagSpec { long: "no-sign", help: "Skip automatic Ed25519 SSH commit signing", .. },
+    ],
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "message", short: Some('m'), value_name: "MSG", multiple: true, help: "Commit message", .. },
+    ],
+    ..
+};
+
+const VFS_SWITCH_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "switch",
+    about: "Switch VFS branch in O(1) via atomic BGWS superblock flip",
+    flags: &[FlagSpec { long: "force", short: Some('f'), help: "Discard uncommitted VFS changes", .. }],
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "create", short: Some('c'), value_name: "BRANCH", help: "Create and switch to new branch", .. },
+    ],
+    positionals: &[PositionalSpec { name: "BRANCH", help: "Branch name to switch to", .. }],
+    ..
+};
+
+const VFS_EXPORT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "export",
+    about: "Explicitly export virtual Merkle tree to a POSIX ustar .tar or host directory",
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "tar", value_name: "OUT_TAR", help: "Write standard POSIX ustar archive to OUT_TAR", .. },
+        OptSpec { long: "dir", value_name: "OUT_DIR", help: "Materialize virtual tree into host directory OUT_DIR", .. },
+    ],
+    ..
+};
+
+const VFS_COMPACT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "compact",
+    about: "Compact BGWL v1 WAL records into immutable BGOB v2 slabs + BGIX v2 dual index",
+    opts: &[DB_OPT],
+    ..
+};
+
+const VFS_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "vfs",
+    about: "Virtual-First BLAKE3 Merkle VFS database operations (zero OS checkout / zero FUSE)",
+    subcommands: &[
+        SubcommandSpec { name: "init", about: "Initialize a Virtual-First .bgit VFS DB", spec: &VFS_INIT_SPEC, .. },
+        SubcommandSpec { name: "import", about: "Import OS dir or .git repo into VFS DB", spec: &VFS_IMPORT_SPEC, .. },
+        SubcommandSpec { name: "ls", about: "List virtual directory", spec: &VFS_LS_SPEC, .. },
+        SubcommandSpec { name: "cat", about: "Read virtual file", spec: &VFS_CAT_SPEC, .. },
+        SubcommandSpec { name: "stat", about: "Inspect virtual entry metadata + hashes", spec: &VFS_STAT_SPEC, .. },
+        SubcommandSpec { name: "write", about: "Write virtual file (CoW)", spec: &VFS_WRITE_SPEC, .. },
+        SubcommandSpec { name: "mkdir", about: "Create virtual directory", spec: &VFS_MKDIR_SPEC, .. },
+        SubcommandSpec { name: "rm", about: "Remove virtual path", spec: &VFS_RM_SPEC, .. },
+        SubcommandSpec { name: "mv", about: "Move/rename virtual path in O(depth)", spec: &VFS_MV_SPEC, .. },
+        SubcommandSpec { name: "status", about: "O(dirty) VFS status", spec: &VFS_STATUS_SPEC, .. },
+        SubcommandSpec { name: "diff", about: "O(dirty) VFS unified diff", spec: &VFS_DIFF_SPEC, .. },
+        SubcommandSpec { name: "add", about: "Stage VFS paths into index_tree", spec: &VFS_ADD_SPEC, .. },
+        SubcommandSpec { name: "commit", about: "Create signed Git B3Commit", spec: &VFS_COMMIT_SPEC, .. },
+        SubcommandSpec { name: "switch", about: "O(1) superblock branch switch", spec: &VFS_SWITCH_SPEC, .. },
+        SubcommandSpec { name: "export", about: "Export VFS tree to --tar or --dir", spec: &VFS_EXPORT_SPEC, .. },
+        SubcommandSpec { name: "compact", about: "Compact WAL into BGOB v2 + BGIX v2", spec: &VFS_COMPACT_SPEC, .. },
+    ],
+    ..
+};
+
+const TX_BEGIN_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "begin",
+    about: "Begin a linear VFS transaction isolated from active vfs.bgws",
+    opts: &[DB_OPT],
+    ..
+};
+
+const TX_STATUS_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "status",
+    about: "Show pending edits in the open VFS transaction",
+    opts: &[DB_OPT],
+    ..
+};
+
+const TX_ABORT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "abort",
+    about: "Abort and discard the open VFS transaction",
+    opts: &[DB_OPT],
+    ..
+};
+
+const TX_COMMIT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "commit",
+    about: "Atomically commit the VFS transaction as a proper unsquashed Git B3Commit (SSH-signed by default)",
+    flags: &[FlagSpec { long: "no-sign", help: "Skip automatic Ed25519 SSH commit signing", .. }],
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "message", short: Some('m'), value_name: "MSG", multiple: true, help: "Commit message", .. },
+    ],
+    ..
+};
+
+const TX_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "tx",
+    about: "Linear VFS transactions (every `tx commit` creates a real pushable Git commit)",
+    subcommands: &[
+        SubcommandSpec { name: "begin", about: "Begin a VFS transaction", spec: &TX_BEGIN_SPEC, .. },
+        SubcommandSpec { name: "write", about: "Write a file into the open transaction", spec: &VFS_WRITE_SPEC, .. },
+        SubcommandSpec { name: "mkdir", about: "Create a directory in the open transaction", spec: &VFS_MKDIR_SPEC, .. },
+        SubcommandSpec { name: "rm", about: "Remove a path in the open transaction", spec: &VFS_RM_SPEC, .. },
+        SubcommandSpec { name: "mv", about: "Move a path in the open transaction", spec: &VFS_MV_SPEC, .. },
+        SubcommandSpec { name: "status", about: "Inspect staged transaction diff", spec: &TX_STATUS_SPEC, .. },
+        SubcommandSpec { name: "abort", about: "Abort the open transaction", spec: &TX_ABORT_SPEC, .. },
+        SubcommandSpec { name: "commit", about: "Commit transaction as a real Git commit", spec: &TX_COMMIT_SPEC, .. },
+    ],
+    ..
+};
+
+const SQUASH_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "squash",
+    about: "Explicitly squash VFS commits back to BASE_REV into one commit (opt-in only)",
+    flags: &[FlagSpec { long: "no-sign", help: "Skip automatic Ed25519 SSH commit signing", .. }],
+    opts: &[
+        DB_OPT,
+        OptSpec { long: "message", short: Some('m'), value_name: "MSG", multiple: true, help: "Squashed commit message", .. },
+    ],
+    positionals: &[PositionalSpec {
+        name: "BASE_REV",
+        required: true,
+        help: "New parent commit revision (e.g. HEAD~3, main, or --root)",
+        ..
+    }],
+    ..
+};
+
+const KEY_INIT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "init",
+    about: "Generate a dedicated non-interactive Ed25519 SSH commit-signing key in ~/.blaze/keys/",
+    flags: &[FlagSpec { long: "force", short: Some('f'), help: "Overwrite existing signing key", .. }],
+    ..
+};
+
+const KEY_SHOW_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "show",
+    about: "Print the public Ed25519 SSH signing key for GitHub registration",
+    ..
+};
+
+const KEY_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "key",
+    about: "Manage non-interactive Ed25519 SSH commit-signing keys (GitHub Verified commits)",
+    subcommands: &[
+        SubcommandSpec { name: "init", about: "Generate ~/.blaze/keys/commit-signing.ed25519", spec: &KEY_INIT_SPEC, .. },
+        SubcommandSpec { name: "show", about: "Display public signing key", spec: &KEY_SHOW_SPEC, .. },
+    ],
+    ..
+};
+
 /// Top-level `bgit` CLI specification (ordered by everyday Git workflow frequency).
 pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
     name: "bgit",
@@ -1163,6 +1441,30 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             name: "ls-remote",
             about: "List remote refs via Protocol v2",
             spec: &LS_REMOTE_SPEC,
+            ..
+        },
+        SubcommandSpec {
+            name: "vfs",
+            about: "Virtual-First BLAKE3 Merkle VFS operations (zero OS checkout / zero FUSE)",
+            spec: &VFS_SPEC,
+            ..
+        },
+        SubcommandSpec {
+            name: "tx",
+            about: "Linear VFS transactions (creates real pushable Git commits on commit)",
+            spec: &TX_SPEC,
+            ..
+        },
+        SubcommandSpec {
+            name: "squash",
+            about: "Explicitly squash commits back to a base revision (opt-in only)",
+            spec: &SQUASH_SPEC,
+            ..
+        },
+        SubcommandSpec {
+            name: "key",
+            about: "Manage non-interactive Ed25519 SSH commit-signing keys",
+            spec: &KEY_SPEC,
             ..
         },
         SubcommandSpec {

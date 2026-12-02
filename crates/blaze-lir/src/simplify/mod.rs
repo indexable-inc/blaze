@@ -19,7 +19,7 @@ pub mod bce;
 pub mod bce_hoist;
 pub mod coldsplit;
 pub mod coro_opt;
-mod dce;
+pub(crate) mod dce;
 pub mod devirt;
 pub mod egraph;
 pub mod escape;

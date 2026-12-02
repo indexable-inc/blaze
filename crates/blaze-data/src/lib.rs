@@ -61,6 +61,7 @@ mod lossy;
 mod map;
 mod path;
 mod plant;
+pub mod pointer;
 mod traits;
 #[cfg(feature = "std")]
 #[allow(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]

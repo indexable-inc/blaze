@@ -18,10 +18,12 @@ decision is [end-state](end-state.md) D175.
 Part of [usercode](../../plan.md). Code:
 
 - `crates/blaze-expand/`: macro calls and their expansion records, item-relative.
-- `crates/blaze-cli/src/wasm64_compile.rs`: a macro crate compiled to a module, through
-  `crates/blaze-export/src/lir_wasm64.rs` and `crates/blaze-export/src/wasm64.rs`.
-- `crates/blaze-proc-macro/src/wasm64_runtime.rs`: the Wasmtime store (memory64, fuel, bounded
-  memory and tables, deterministic NaNs) and its three host imports, bounds-checked.
+- `crates/blaze-cli/src/native_module_compile.rs`: a macro or build-script crate compiled to a
+  native host module, through `crates/blaze-export/src/native_dylib.rs` and
+  `crates/blaze-export/src/native_so.rs` (replacing the earlier wasm64 emitter).
+- `crates/blaze-proc-macro/src/native_bridge.rs` and `crates/blaze-proc-macro/src/wasmtime_edge.rs`:
+  the proc-macro and build-script execution bridge and Wasmtime boundary (replacing the deleted
+  wasm64 runtime).
 - `crates/blaze-proc-macro/`: the bridge's server, the sandbox that serves the package's files
   and variables read-only and records every read, and the expansion record.
 

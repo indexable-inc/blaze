@@ -1083,7 +1083,7 @@ impl RoundHoles {
         let mut new = 0u32;
         for &q in missing {
             if let Err(at) = self.seen.binary_search_by(|(s, _)| s.cmp(&q)) {
-                self.seen.insert(at, (q, round));
+                self.seen.insert_shift(at, (q, round));
                 new += 1;
             }
         }
@@ -2815,6 +2815,7 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
         Fill::InferredOutput(_) => Ok(()),
         Fill::ConstHolds(cond, digest) => eval_where_const(r, cond, digest),
         Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque).map_err(MakeFail::Hidden),
+        Fill::OwnerBody(owner) => super::opaque_auto::define_owner_for_reveal(r, owner).map_err(MakeFail::Hidden),
     }
 }
 
@@ -2826,7 +2827,7 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
     }
     let req = {
         let mut pending = r.store.where_const_pending.borrow_mut();
-        pending.iter().position(|p| p.cond == cond && p.digest == digest).map(|idx| pending.remove(idx))
+        pending.iter().position(|p| p.cond == cond && p.digest == digest).map(|idx| pending.remove_shift(idx))
     };
     let Some(req) = req else {
         r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error);

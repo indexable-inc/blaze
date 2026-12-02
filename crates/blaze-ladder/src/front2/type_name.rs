@@ -75,10 +75,10 @@ pub(crate) fn variant_name<'n, S: NamesSource<'n>>(
 }
 
 /// Writes the identifier of field `field` of variant `variant` (a struct's or union's one
-/// variant is 0) of `adt` into `out` (leading `r#` stripped) and returns `true`; returns `false`
-/// without calling `out` when `adt` has no text, an index is out of range or the field has no
-/// name (a tuple field). The ADT's own written text, lowered (the rows `heads.rs` `adt` reads):
-/// typeck's `Field::name` is a hash, which holds no text.
+/// variant is 0) of `adt` into `out` (leading `r#` stripped for braced fields; `"0"`, `"1"`, ...
+/// for tuple fields) and returns `true`; returns `false` without calling `out` when `adt` has no
+/// text or an index is out of range. The ADT's own written text, lowered (the rows `heads.rs`
+/// `adt` reads): typeck's `Field::name` is a hash, which holds no text.
 pub(crate) fn field_name<'n, S: NamesSource<'n>>(
     names: S,
     keys: &Keys,
@@ -105,8 +105,28 @@ pub(crate) fn field_name<'n, S: NamesSource<'n>>(
             v.list(head::FIELDS)
         };
         let row = *v.rows(rows).ok()?.get(usize::try_from(field).ok()?)?;
-        let text = v.name_text(lf::Field::decode(row).ok()?.name?).ok()?;
-        out(text.strip_prefix("r#").unwrap_or(text));
+        let f = lf::Field::decode(row).ok()?;
+        match f.name {
+            Some(nm) => {
+                let text = v.name_text(nm).ok()?;
+                out(text.strip_prefix("r#").unwrap_or(text));
+            }
+            None => {
+                let mut buf = [0u8; 10];
+                let mut n = field;
+                let mut pos = buf.len();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let s = core::str::from_utf8(&buf[pos..]).ok()?;
+                out(s);
+            }
+        }
         Some(())
     });
     matches!(found, Ok(Some(())))

@@ -111,21 +111,19 @@ pub struct Profile<'p> {
 /// The file form written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
-    /// Mach-O `MH_EXECUTE`, position-independent, arm64, ad-hoc signed.
+    /// Mach-O `MH_EXECUTE` / `MH_DYLIB`, position-independent, arm64, ad-hoc signed.
     MacosArm64,
-    /// ELF `ET_DYN` (PIE), AArch64, glibc's dynamic loader.
+    /// ELF `ET_DYN` (PIE / shared library), AArch64, glibc's dynamic loader.
     LinuxArm64,
-    /// WebAssembly 64-bit linear memory (`memory64`, Wasmtime 64) over Blaze's sans-IO ring ABI.
-    Wasm64,
 }
 
 impl Platform {
-    /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux and Wasm64
-    /// 64 KiB (arm64 max kernel page / WebAssembly page size).
+    /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux
+    /// 64 KiB (arm64 max kernel page).
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
-            Platform::LinuxArm64 | Platform::Wasm64 => 0x1_0000,
+            Platform::LinuxArm64 => 0x1_0000,
         }
     }
 }
@@ -165,6 +163,11 @@ pub struct TlsRuntime {
     pub descriptor: Symbol,
     pub ender: Symbol,
 }
+
+/// Default compiler provenance stamp embedded in exported Mach-O (`__TEXT,__blaze_ver`) and ELF
+/// (`.comment`) images when [`ProgramIn::producer`] is `None`. Contains no host paths or
+/// timestamps so output bytes stay bit-for-bit deterministic across machines.
+pub const DEFAULT_PRODUCER: &str = "blaze 0.0.0";
 
 /// One export's whole input.
 #[derive(Clone, Copy)]
@@ -209,4 +212,8 @@ pub struct ProgramIn<'r> {
     /// symbols so `nm`, `lldb`, `sample`, `xctrace`, and `otool`/`llvm-objdump` resolve addresses
     /// to Rust function names). Any order; empty leaves the symbol table with imports only.
     pub symbol_names: &'r [(Symbol, &'r str)],
+    /// Optional compiler provenance stamp (e.g. `"blaze 0.0.0 (nightly-2026-10-27) tier=optimized"`),
+    /// embedded in `__TEXT,__blaze_ver` (Mach-O) and `.comment` (ELF). Must contain no host paths,
+    /// timestamps, or NUL bytes; `None` embeds [`DEFAULT_PRODUCER`].
+    pub producer: Option<&'r str>,
 }

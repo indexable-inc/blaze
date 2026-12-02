@@ -35,8 +35,9 @@ const _: () = assert!(size_of::<usize>() == size_of::<u64>());
 /// the frame pointer is this function's own record (frame pointers are forced), whose return
 /// address is [`capture`]'s caller's.
 #[inline(always)]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::noalloc(trusted = "inline register read touches no memory and never allocates")]
+#[blaze::nopanic(trusted = "inline register read never panics")]
+#[blaze::nonblocking(trusted = "inline register read never blocks")]
 fn registers() -> (u64, u64) {
     let fp: u64;
     let sp: u64;

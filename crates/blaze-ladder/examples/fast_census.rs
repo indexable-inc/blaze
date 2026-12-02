@@ -10,7 +10,7 @@
 //!
 //! - `<program folder>`: holds `src/main.rs` (every `src/*.rs` is read);
 //! - `<package>`, `<edition>`: as its `Cargo.toml` writes them (`hello-world`, `blaze-2026.11`);
-//! - `<shelf>`: the toolchain's shelf (`<HOME>/.blaze/v2/toolchain`), or `-` for none;
+//! - `<shelf>`: the toolchain's shelf (`<HOME>/.blaze/toolchain`), or `-` for none;
 //! - `--inline`: also print every table again with blaze-lir's simplify stage
 //!   (`blaze_lir::simplify::simplify`: the trivial inliner over the walk's other bodies, scalar
 //!   replacement, propagation, dead code) run on each body before the Fast tier.

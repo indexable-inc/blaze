@@ -41,6 +41,7 @@ use blaze_own::Vec;
 use super::SimplifyError;
 use crate::{
     Block, Flags, Func, Op, Ty, View,
+    cfg::CfgAnalysis,
     func::NONE,
     op::{Field, Layout, Word, walk},
     verify,
@@ -226,153 +227,47 @@ const fn is_zeroable_ty(ty: Ty) -> bool {
 /// The function's block graph: edges both ways, reverse postorder, dominators and the
 /// dominator tree's children.
 struct Cfg<A: Allocator> {
-    pred_start: Vec<u32, A>,
-    preds: Vec<u32, A>,
+    inner: CfgAnalysis<A>,
     /// Per block, whether every edge into it carries arguments.
     plain_only: Vec<bool, A>,
-    /// The blocks the entry reaches, in reverse postorder.
-    rpo: Vec<u32, A>,
-    /// Per block its immediate dominator, the entry's itself; [`NONE`] for an unreachable one.
-    idom: Vec<u32, A>,
-    child_start: Vec<u32, A>,
-    children: Vec<u32, A>,
+    /// Per block, whether an unreachable block has an edge into it.
+    has_unreachable_pred: Vec<bool, A>,
 }
 
 impl<A: Allocator + Copy> Cfg<A> {
     fn of(view: &View<'_>, alloc: &A) -> Result<Cfg<A>, SimplifyError> {
         let blocks = view.blocks();
-        let mut succ_start = Vec::with_capacity_in(blocks + 1, *alloc);
-        let mut succs = Vec::new_in(*alloc);
+        let inner = CfgAnalysis::build(view, *alloc);
+        if !inner.dom_settled {
+            return Err(SimplifyError::Refused { inst: 0, what: "a block graph whose dominators did not settle" });
+        }
         let mut plain_only = filled(blocks, true, alloc);
-        // (to, from), one per edge.
-        let mut edges: Vec<(u32, u32), A> = Vec::new_in(*alloc);
+        let mut has_unreachable_pred = filled(blocks, false, alloc);
         for b in 0..blocks {
-            succ_start.push(succs.len() as u32);
-            each_edge(view, view.terminator(Block(b as u32)), |to, plain| {
-                succs.push(to);
-                edges.push((to, b as u32));
+            let b_u32 = to_u32(b);
+            let b_reach = inner.is_reachable(b_u32);
+            each_edge(view, view.terminator(Block(b_u32)), |to, plain| {
+                let to_idx_v = to_idx(to);
                 if !plain {
-                    plain_only[to as usize] = false;
+                    set_at(&mut plain_only, to_idx_v, false);
+                }
+                if !b_reach {
+                    set_at(&mut has_unreachable_pred, to_idx_v, true);
                 }
             })?;
         }
-        succ_start.push(succs.len() as u32);
-        edges.sort_unstable();
-        let mut pred_start = filled(blocks + 1, 0u32, alloc);
-        for &(to, _) in edges.iter() {
-            pred_start[to as usize + 1] += 1;
-        }
-        for b in 0..blocks {
-            pred_start[b + 1] += pred_start[b];
-        }
-        let mut preds = Vec::with_capacity_in(edges.len(), *alloc);
-        for &(_, from) in edges.iter() {
-            preds.push(from);
-        }
-        // Reverse postorder from the entry, by an explicit stack.
-        let mut post = Vec::with_capacity_in(blocks, *alloc);
-        let mut seen = filled(blocks, false, alloc);
-        let mut stack: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-        if blocks > 0 {
-            seen[0] = true;
-            stack.push((0, succ_start[0]));
-        }
-        while let Some(top) = stack.last_mut() {
-            let (b, next) = *top;
-            if next < succ_start[b as usize + 1] {
-                top.1 += 1;
-                let s = succs[next as usize];
-                if !seen[s as usize] {
-                    seen[s as usize] = true;
-                    stack.push((s, succ_start[s as usize]));
-                }
-            } else {
-                post.push(b);
-                stack.pop();
-            }
-        }
-        let mut rpo = Vec::with_capacity_in(post.len(), *alloc);
-        rpo.extend_from_slice(&post);
-        rpo.reverse();
-        let mut order = filled(blocks, NONE, alloc);
-        for (i, &b) in rpo.iter().enumerate() {
-            order[b as usize] = i as u32;
-        }
-        // Cooper, Harvey and Kennedy's iteration: it settles in at most as many rounds as the
-        // graph is deep, so twice the blocks is a bound it never reaches.
-        let mut idom = filled(blocks, NONE, alloc);
-        if blocks > 0 {
-            idom[0] = 0;
-        }
-        let mut settled = false;
-        for _ in 0..2 * blocks + 2 {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new = NONE;
-                for &p in &preds[pred_start[b as usize] as usize..pred_start[b as usize + 1] as usize] {
-                    if idom[p as usize] == NONE {
-                        continue;
-                    }
-                    new = match new {
-                        NONE => p,
-                        _ => intersect(&idom, &order, p, new),
-                    };
-                }
-                if new != idom[b as usize] {
-                    idom[b as usize] = new;
-                    changed = true;
-                }
-            }
-            if !changed {
-                settled = true;
-                break;
-            }
-        }
-        if !settled {
-            return Err(SimplifyError::Refused { inst: 0, what: "a block graph whose dominators did not settle" });
-        }
-        // The dominator tree's children, by block.
-        let mut tree: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-        for &b in rpo.iter().skip(1) {
-            tree.push((idom[b as usize], b));
-        }
-        tree.sort_unstable();
-        let mut child_start = filled(blocks + 1, 0u32, alloc);
-        for &(parent, _) in tree.iter() {
-            child_start[parent as usize + 1] += 1;
-        }
-        for b in 0..blocks {
-            child_start[b + 1] += child_start[b];
-        }
-        let mut children = Vec::with_capacity_in(tree.len(), *alloc);
-        for &(_, child) in tree.iter() {
-            children.push(child);
-        }
-        Ok(Cfg { pred_start, preds, plain_only, rpo, idom, child_start, children })
+        Ok(Cfg { inner, plain_only, has_unreachable_pred })
     }
 
+    #[inline]
     fn reachable(&self, b: u32) -> bool {
-        self.idom[b as usize] != NONE
+        self.inner.is_reachable(b)
     }
 
+    #[inline]
     fn preds_of(&self, b: u32) -> &[u32] {
-        &self.preds[self.pred_start[b as usize] as usize..self.pred_start[b as usize + 1] as usize]
+        self.inner.preds(b)
     }
-}
-
-fn intersect(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    // Each step moves one finger up the tree; the bound is the tree's size twice.
-    for _ in 0..2 * idom.len() + 2 {
-        if a == b {
-            return a;
-        }
-        if order[a as usize] > order[b as usize] {
-            a = idom[a as usize];
-        } else {
-            b = idom[b as usize];
-        }
-    }
-    a
 }
 
 #[inline]
@@ -513,49 +408,36 @@ fn each_plain_target(
     Ok(())
 }
 
-/// Marks every block in `cfg`'s dominator subtree rooted at `root_block` as `true` in `out`.
-fn mark_dom_subtree<A: Allocator + Copy>(
-    cfg: &Cfg<A>,
-    root_block: u32,
-    out: &mut [bool],
-    stack: &mut Vec<u32, A>,
-) {
-    out.fill(false);
-    stack.clear();
-    set_at(out, to_idx(root_block), true);
-    stack.push(root_block);
-    while let Some(b) = stack.pop() {
-        let bi = to_idx(b);
-        let start = to_idx(at_u32(&cfg.child_start, bi));
-        let end = to_idx(at_u32(&cfg.child_start, bi + 1));
-        if let Some(children) = cfg.children.get(start..end) {
-            for &c in children {
-                if !at_bool(out, to_idx(c)) {
-                    set_at(out, to_idx(c), true);
-                    stack.push(c);
-                }
-            }
-        }
-    }
+/// One use edge in the flat CSR def-use adjacency table built once per phi-promotion round.
+#[derive(Clone, Copy, Debug)]
+struct UseEdge {
+    user: u32,
+    op_k: u32,
 }
 
-/// Whether reachable block `b` is a landing block or dominated by one.
-fn dom_by_landing<A: Allocator>(view: &View<'_>, cfg: &Cfg<A>, mut b: u32) -> bool {
-    let limit = view.blocks();
-    for _ in 0..limit {
-        if view.block_kind(Block(b)).is_landing() {
-            return true;
-        }
-        if b == 0 {
-            return false;
-        }
-        let next = at_none(&cfg.idom, to_idx(b));
-        if next == NONE || next == b {
-            return false;
-        }
-        b = next;
-    }
-    true
+/// One reachable incoming plain edge's argument slice in `view.extra`.
+#[derive(Clone, Copy, Debug)]
+struct PlainInEdge {
+    args_start: u32,
+    args_len: u32,
+}
+
+/// Which `(target_block, param_idx)` plain block-argument positions receive a pointer to a slot
+/// across all reachable `Jump`/`Br`/`Switch` terminators in the round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotPlainTarget {
+    None,
+    Single { to: u32, param_idx: u32 },
+    Multi,
+}
+
+/// One reachable non-plain-terminator use of a value derived from a stack slot.
+#[derive(Clone, Copy, Debug)]
+struct SlotUse {
+    inst: u32,
+    block: u32,
+    op_k: u32,
+    val: u32,
 }
 
 /// Iterative pre-pass (up to [`MAX_SLOT_PHI_ROUNDS`]) that promotes read-only `Ty::PTR` block
@@ -613,7 +495,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     // Track `(slot, offset)` for every `SlotAddr` and constant-offset `PtrAdd` in RPO.
     let mut ptr_slot = filled(n, NONE, &alloc);
     let mut ptr_off = filled(n, 0i128, &alloc);
-    for &b in cfg.rpo.iter() {
+    for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
             match view.op(at) {
                 Op::SlotAddr => {
@@ -644,7 +526,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     let mut slot_escapes_any = filled(nslots, false, &alloc);
     let mut slot_copy_count = filled(nslots, 0u32, &alloc);
     let mut slot_has_zeroset = filled(nslots, false, &alloc);
-    for &b in cfg.rpo.iter() {
+    for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
             let op = view.op(at);
             let non_volatile = !view.flags(at).contains(Flags::VOLATILE);
@@ -724,6 +606,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             })?;
         }
     }
+    let mut slot_used_in_unreachable = filled(nslots, false, &alloc);
     for b in 0..blocks {
         if cfg.reachable(to_u32(b)) {
             continue;
@@ -732,8 +615,180 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             each_value(view, at, |_k, v| {
                 if let Some(s) = root(view, v) {
                     set_at(&mut slot_escapes_any, to_idx(s), true);
+                    set_at(&mut slot_used_in_unreachable, to_idx(s), true);
                 }
             })?;
+        }
+    }
+
+    // Precompute O(B) landing-dominance flags in RPO order (idom always precedes its children).
+    let mut dom_by_landing_tbl = filled(blocks, false, &alloc);
+    for &b in cfg.inner.rpo.iter() {
+        let b_idx = to_idx(b);
+        let landing = view.block_kind(Block(b)).is_landing();
+        let idom = cfg.inner.idom(b);
+        let parent_landing = if b == 0 || idom == NONE || idom == b {
+            false
+        } else {
+            at_bool(&dom_by_landing_tbl, to_idx(idom))
+        };
+        set_at(&mut dom_by_landing_tbl, b_idx, landing || parent_landing);
+    }
+
+    // Build flat CSR def-use adjacency (`use_start`/`use_edges`) and owning block (`inst_block`)
+    // across ALL blocks (reachable + unreachable) once per round in O(N).
+    let mut inst_block = filled(n, NONE, &alloc);
+    let mut use_counts = filled(n + 1, 0u32, &alloc);
+    for b in 0..blocks {
+        let b_u32 = to_u32(b);
+        for inst in view.block(Block(b_u32)) {
+            set_at(&mut inst_block, inst, b_u32);
+            each_value(view, inst, |_k, v| {
+                let vi = to_idx(v);
+                if vi < n {
+                    if let Some(c) = use_counts.get_mut(vi + 1) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            })?;
+        }
+    }
+    for v in 0..n {
+        let prev = at_u32(&use_counts, v);
+        if let Some(cur) = use_counts.get_mut(v + 1) {
+            *cur = cur.saturating_add(prev);
+        }
+    }
+    let use_start = use_counts;
+    let total_uses = to_idx(at_u32(&use_start, n));
+    let mut use_fill = filled(n, 0u32, &alloc);
+    let mut use_edges = filled(total_uses, UseEdge { user: 0, op_k: 0 }, &alloc);
+    for b in 0..blocks {
+        let b_u32 = to_u32(b);
+        for inst in view.block(Block(b_u32)) {
+            let inst_u32 = to_u32(inst);
+            each_value(view, inst, |k, v| {
+                let vi = to_idx(v);
+                if vi < n {
+                    let pos = to_idx(at_u32(&use_start, vi)) + to_idx(at_u32(&use_fill, vi));
+                    set_at(&mut use_edges, pos, UseEdge { user: inst_u32, op_k: to_u32(k) });
+                    if let Some(f) = use_fill.get_mut(vi) {
+                        *f = f.saturating_add(1);
+                    }
+                }
+            })?;
+        }
+    }
+
+    // Build flat CSR incoming plain edges per block, per-slot plain-target summary, and per-slot
+    // reachable non-plain-terminator use lists once per round in O(N).
+    let mut in_edge_counts = filled(blocks + 1, 0u32, &alloc);
+    let mut slot_plain_target = filled(nslots, SlotPlainTarget::None, &alloc);
+    let mut slot_use_counts = filled(nslots + 1, 0u32, &alloc);
+    for &b in cfg.inner.rpo.iter() {
+        for inst in view.block(Block(b)) {
+            let op = view.op(inst);
+            if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                each_plain_target(view, inst, |to, args_start, args_len| {
+                    let to_i = to_idx(to);
+                    if to_i < blocks {
+                        if let Some(c) = in_edge_counts.get_mut(to_i + 1) {
+                            *c = c.saturating_add(1);
+                        }
+                    }
+                    for idx in 0..args_len {
+                        let arg = at_u32(view.extra, args_start + idx);
+                        let s = at_none(&ptr_slot, to_idx(arg));
+                        if s != NONE {
+                            let idx_u32 = to_u32(idx);
+                            if let Some(cur) = slot_plain_target.get_mut(to_idx(s)) {
+                                match *cur {
+                                    SlotPlainTarget::None => {
+                                        *cur = SlotPlainTarget::Single { to, param_idx: idx_u32 };
+                                    }
+                                    SlotPlainTarget::Single { to: t0, param_idx: i0 }
+                                        if t0 == to && i0 == idx_u32 => {}
+                                    _ => *cur = SlotPlainTarget::Multi,
+                                }
+                            }
+                        }
+                    }
+                })?;
+            } else {
+                each_value(view, inst, |_k, v| {
+                    let s = at_none(&ptr_slot, to_idx(v));
+                    if s != NONE {
+                        let si = to_idx(s);
+                        if si < nslots {
+                            if let Some(c) = slot_use_counts.get_mut(si + 1) {
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                    }
+                })?;
+            }
+        }
+    }
+    for b in 0..blocks {
+        let prev = at_u32(&in_edge_counts, b);
+        if let Some(cur) = in_edge_counts.get_mut(b + 1) {
+            *cur = cur.saturating_add(prev);
+        }
+    }
+    let in_edge_start = in_edge_counts;
+    let total_in_edges = to_idx(at_u32(&in_edge_start, blocks));
+    let mut in_edge_fill = filled(blocks, 0u32, &alloc);
+    let mut in_edge_data = filled(total_in_edges, PlainInEdge { args_start: 0, args_len: 0 }, &alloc);
+
+    for s in 0..nslots {
+        let prev = at_u32(&slot_use_counts, s);
+        if let Some(cur) = slot_use_counts.get_mut(s + 1) {
+            *cur = cur.saturating_add(prev);
+        }
+    }
+    let slot_use_start = slot_use_counts;
+    let total_slot_uses = to_idx(at_u32(&slot_use_start, nslots));
+    let mut slot_use_fill = filled(nslots, 0u32, &alloc);
+    let mut slot_use_data = filled(total_slot_uses, SlotUse { inst: 0, block: 0, op_k: 0, val: 0 }, &alloc);
+
+    for &b in cfg.inner.rpo.iter() {
+        for inst in view.block(Block(b)) {
+            let op = view.op(inst);
+            if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                each_plain_target(view, inst, |to, args_start, args_len| {
+                    let to_i = to_idx(to);
+                    if to_i < blocks {
+                        let pos = to_idx(at_u32(&in_edge_start, to_i)) + to_idx(at_u32(&in_edge_fill, to_i));
+                        set_at(
+                            &mut in_edge_data,
+                            pos,
+                            PlainInEdge { args_start: to_u32(args_start), args_len: to_u32(args_len) },
+                        );
+                        if let Some(f) = in_edge_fill.get_mut(to_i) {
+                            *f = f.saturating_add(1);
+                        }
+                    }
+                })?;
+            } else {
+                let inst_u32 = to_u32(inst);
+                each_value(view, inst, |k, v| {
+                    let s = at_none(&ptr_slot, to_idx(v));
+                    if s != NONE {
+                        let si = to_idx(s);
+                        if si < nslots {
+                            let pos = to_idx(at_u32(&slot_use_start, si)) + to_idx(at_u32(&slot_use_fill, si));
+                            set_at(
+                                &mut slot_use_data,
+                                pos,
+                                SlotUse { inst: inst_u32, block: b, op_k: to_u32(k), val: v },
+                            );
+                            if let Some(f) = slot_use_fill.get_mut(si) {
+                                *f = f.saturating_add(1);
+                            }
+                        }
+                    }
+                })?;
+            }
         }
     }
 
@@ -746,15 +801,18 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     let mut claimed_blocks = filled(blocks, false, &alloc);
     let mut claimed_slots = filled(nslots, false, &alloc);
 
-    // Reusable per-candidate scratch buffers.
+    // Reusable per-candidate scratch buffers (epoch-stamped so clearing is O(1)).
     let mut incoming_slot_offs: Vec<(u32, i128), A> = Vec::new_in(alloc);
-    let mut derived_off: Vec<Option<i128>, A> = filled(n, None, &alloc);
+    let mut derived_epoch: Vec<u32, A> = filled(n, 0u32, &alloc);
+    let mut derived_val: Vec<i128, A> = filled(n, 0i128, &alloc);
+    let mut derived_epoch_cur: u32 = 0;
+    let mut bfs_work: Vec<u32, A> = Vec::new_in(alloc);
     let mut phi_loads: Vec<(u32, i128, Ty), A> = Vec::new_in(alloc);
     let mut phi_ptr_adds: Vec<u32, A> = Vec::new_in(alloc);
     let mut unique_fields: Vec<(i128, u16), A> = Vec::new_in(alloc);
-    let mut in_set = filled(nslots, false, &alloc);
-    let mut dom_by_m = filled(blocks, false, &alloc);
-    let mut dom_stack: Vec<u32, A> = Vec::new_in(alloc);
+    let mut in_set_epoch: Vec<u32, A> = filled(nslots, 0u32, &alloc);
+    let mut in_epoch: u32 = 0;
+    let mut in_slots: Vec<u32, A> = Vec::new_in(alloc);
     let mut slot_accesses: Vec<(u32, i128, u16), A> = Vec::new_in(alloc);
     let mut slot_zerosets: Vec<(u32, i128, i128), A> = Vec::new_in(alloc);
     let mut copy_partners: Vec<(u32, i128, u32, i128, i128), A> = Vec::new_in(alloc);
@@ -768,13 +826,16 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
         {
             continue;
         }
+        if at_bool(&cfg.has_unreachable_pred, m_idx) {
+            continue;
+        }
         let preds = cfg.preds_of(m);
         if preds.is_empty() {
             continue;
         }
         let mut preds_ok = true;
         for &p in preds {
-            if !cfg.reachable(p) || dom_by_landing(view, &cfg, p) {
+            if !cfg.reachable(p) || at_bool(&dom_by_landing_tbl, to_idx(p)) {
                 preds_ok = false;
                 break;
             }
@@ -782,6 +843,10 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
         if !preds_ok {
             continue;
         }
+
+        let in_s = to_idx(at_u32(&in_edge_start, m_idx));
+        let in_e = to_idx(at_u32(&in_edge_start, m_idx + 1));
+        let m_in_edges = in_edge_data.get(in_s..in_e).unwrap_or(&[]);
 
         let params = view.params(Block(m));
         for at in params.start..params.end {
@@ -793,34 +858,25 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             // Step 1: every incoming edge `P_j -> M` passes `SlotAddr(slot_j) + const_off_j >= 0`.
             incoming_slot_offs.clear();
             let mut step1_ok = true;
-            let mut prev_p: Option<u32> = None;
-            for &p in preds {
-                if Some(p) == prev_p {
-                    continue;
-                }
-                prev_p = Some(p);
-                each_plain_target(view, view.terminator(Block(p)), |to, args_start, args_len| {
-                    if !step1_ok || to != m {
-                        return;
-                    }
-                    if param_idx >= args_len {
-                        step1_ok = false;
-                        return;
-                    }
-                    let arg = at_u32(view.extra, args_start + param_idx);
-                    match resolve_slot_ptr(view, arg) {
-                        Some((slot_j, base_off_j))
-                            if base_off_j >= 0
-                                && to_idx(slot_j) < nslots
-                                && !at_bool(&claimed_slots, to_idx(slot_j)) =>
-                        {
-                            incoming_slot_offs.push((slot_j, base_off_j));
-                        }
-                        _ => step1_ok = false,
-                    }
-                })?;
-                if !step1_ok {
+            for &ie in m_in_edges {
+                let args_len = to_idx(ie.args_len);
+                if param_idx >= args_len {
+                    step1_ok = false;
                     break;
+                }
+                let arg = at_u32(view.extra, to_idx(ie.args_start) + param_idx);
+                match resolve_slot_ptr(view, arg) {
+                    Some((slot_j, base_off_j))
+                        if base_off_j >= 0
+                            && to_idx(slot_j) < nslots
+                            && !at_bool(&claimed_slots, to_idx(slot_j)) =>
+                    {
+                        incoming_slot_offs.push((slot_j, base_off_j));
+                    }
+                    _ => {
+                        step1_ok = false;
+                        break;
+                    }
                 }
             }
             if !step1_ok || incoming_slot_offs.is_empty() {
@@ -828,76 +884,86 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             }
 
             // Step 2: every transitive use of `ptr_phi` is ONLY const non-neg `PtrAdd` or
-            // non-volatile scalar `Load` with `load_off >= 0`.
-            derived_off.fill(None);
-            set_at(&mut derived_off, at, Some(0));
+            // non-volatile scalar `Load` with `load_off >= 0`, discovered via sparse BFS over
+            // `use_edges` with O(1) epoch-stamped clearing.
+            derived_epoch_cur = derived_epoch_cur.wrapping_add(1);
+            if derived_epoch_cur == 0 {
+                derived_epoch.fill(0);
+                derived_epoch_cur = 1;
+            }
+            set_at(&mut derived_epoch, at, derived_epoch_cur);
+            set_at(&mut derived_val, at, 0i128);
+            bfs_work.clear();
+            bfs_work.push(to_u32(at));
             phi_loads.clear();
             phi_ptr_adds.clear();
             let mut uses_ok = true;
-            for &b in cfg.rpo.iter() {
-                for inst in view.block(Block(b)) {
-                    let op = view.op(inst);
-                    let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
-                    each_value(view, inst, |k, v| {
-                        if !uses_ok {
-                            return;
-                        }
-                        let Some(base_off) = derived_off.get(to_idx(v)).copied().flatten() else {
-                            return;
-                        };
-                        match (op, k) {
-                            (Op::PtrAdd, 0) => {
-                                let extra_at = to_idx(at_u32(view.data, inst));
-                                let by_val = at_u32(view.extra, extra_at + 1);
-                                match constant(view, by_val) {
-                                    Some(by) if by >= 0 => match base_off.checked_add(by) {
-                                        Some(new_off) => {
-                                            set_at(&mut derived_off, inst, Some(new_off));
-                                            phi_ptr_adds.push(to_u32(inst));
-                                        }
-                                        None => uses_ok = false,
-                                    },
-                                    _ => uses_ok = false,
-                                }
-                            }
-                            (Op::Load, 0) if non_volatile => {
-                                let load_ty = Ty(at_u16(view.tys, inst));
-                                let extra_at = to_idx(at_u32(view.data, inst));
-                                let load_off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
-                                if !is_sroa_ty(load_ty) || load_ty.is_none() || load_off < 0 {
-                                    uses_ok = false;
-                                } else if let Some(total_off) = base_off.checked_add(load_off) {
-                                    if total_off >= 0 && i32::try_from(total_off).is_ok() {
-                                        phi_loads.push((to_u32(inst), total_off, load_ty));
-                                    } else {
-                                        uses_ok = false;
-                                    }
-                                } else {
-                                    uses_ok = false;
-                                }
-                            }
-                            _ => uses_ok = false,
-                        }
-                    })?;
-                    if !uses_ok {
+            let mut bfs_head = 0usize;
+            while bfs_head < bfs_work.len() && uses_ok {
+                let cur_v = at_u32(&bfs_work, bfs_head);
+                bfs_head += 1;
+                let cur_vi = to_idx(cur_v);
+                let base_off = derived_val.get(cur_vi).copied().unwrap_or(0);
+                let u_s = to_idx(at_u32(&use_start, cur_vi));
+                let u_e = to_idx(at_u32(&use_start, cur_vi + 1));
+                let uses = use_edges.get(u_s..u_e).unwrap_or(&[]);
+                for &ue in uses {
+                    let inst = to_idx(ue.user);
+                    let user_blk = at_none(&inst_block, inst);
+                    if user_blk == NONE || !cfg.reachable(user_blk) {
+                        uses_ok = false;
                         break;
                     }
-                }
-                if !uses_ok {
-                    break;
-                }
-            }
-            if uses_ok {
-                for b in 0..blocks {
-                    if cfg.reachable(to_u32(b)) {
-                        continue;
-                    }
-                    for inst in view.block(Block(to_u32(b))) {
-                        each_value(view, inst, |_k, v| {
-                            if derived_off.get(to_idx(v)).copied().flatten().is_some() {
-                                uses_ok = false;
+                    let op = view.op(inst);
+                    let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
+                    match (op, ue.op_k) {
+                        (Op::PtrAdd, 0) => {
+                            let extra_at = to_idx(at_u32(view.data, inst));
+                            let by_val = at_u32(view.extra, extra_at + 1);
+                            match constant(view, by_val) {
+                                Some(by) if by >= 0 => match base_off.checked_add(by) {
+                                    Some(new_off) => {
+                                        if at_u32(&derived_epoch, inst) != derived_epoch_cur {
+                                            set_at(&mut derived_epoch, inst, derived_epoch_cur);
+                                            set_at(&mut derived_val, inst, new_off);
+                                            phi_ptr_adds.push(ue.user);
+                                            bfs_work.push(ue.user);
+                                        }
+                                    }
+                                    None => {
+                                        uses_ok = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    uses_ok = false;
+                                    break;
+                                }
                             }
-                        })?;
+                        }
+                        (Op::Load, 0) if non_volatile => {
+                            let load_ty = Ty(at_u16(view.tys, inst));
+                            let extra_at = to_idx(at_u32(view.data, inst));
+                            let load_off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
+                            if !is_sroa_ty(load_ty) || load_ty.is_none() || load_off < 0 {
+                                uses_ok = false;
+                                break;
+                            } else if let Some(total_off) = base_off.checked_add(load_off) {
+                                if total_off >= 0 && i32::try_from(total_off).is_ok() {
+                                    phi_loads.push((ue.user, total_off, load_ty));
+                                } else {
+                                    uses_ok = false;
+                                    break;
+                                }
+                            } else {
+                                uses_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            uses_ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -939,161 +1005,157 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
 
             // Step 4: verify every incoming `slot_j` does not escape (except into this `ptr_phi`),
             // is never mutated in any block dominated by `M`, and has a compatible field layout.
-            in_set.fill(false);
-            for &(slot_j, _) in incoming_slot_offs.iter() {
-                set_at(&mut in_set, to_idx(slot_j), true);
+            // Checked in O(|uses of incoming slots|) via prebuilt CSR `slot_use_data`, O(1)
+            // `slot_plain_target`, O(1) `slot_used_in_unreachable`, and O(1) `cfg.inner.dominates`.
+            in_epoch = in_epoch.wrapping_add(1);
+            if in_epoch == 0 {
+                in_set_epoch.fill(0);
+                in_epoch = 1;
             }
-            mark_dom_subtree(&cfg, m, &mut dom_by_m, &mut dom_stack);
+            in_slots.clear();
+            for &(slot_j, _) in incoming_slot_offs.iter() {
+                let sj = to_idx(slot_j);
+                if at_u32(&in_set_epoch, sj) != in_epoch {
+                    set_at(&mut in_set_epoch, sj, in_epoch);
+                    in_slots.push(slot_j);
+                }
+            }
             slot_accesses.clear();
             slot_zerosets.clear();
             copy_partners.clear();
             let mut slots_ok = true;
 
-            for &b in cfg.rpo.iter() {
-                let under_m = at_bool(&dom_by_m, to_idx(b));
-                for inst in view.block(Block(b)) {
-                    let op = view.op(inst);
-                    if matches!(op, Op::Jump | Op::Br | Op::Switch) {
-                        each_plain_target(view, inst, |to, args_start, args_len| {
-                            if !slots_ok {
-                                return;
-                            }
-                            for idx in 0..args_len {
-                                let arg = at_u32(view.extra, args_start + idx);
-                                let s = at_none(&ptr_slot, to_idx(arg));
-                                if s != NONE && at_bool(&in_set, to_idx(s)) && (to != m || idx != param_idx) {
+            for &s in in_slots.iter() {
+                let si = to_idx(s);
+                if at_bool(&slot_used_in_unreachable, si) {
+                    slots_ok = false;
+                    break;
+                }
+                match slot_plain_target.get(si).copied().unwrap_or(SlotPlainTarget::None) {
+                    SlotPlainTarget::None => {}
+                    SlotPlainTarget::Single { to, param_idx: p_idx }
+                        if to == m && to_idx(p_idx) == param_idx => {}
+                    _ => {
+                        slots_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if slots_ok {
+                for &s in in_slots.iter() {
+                    let si = to_idx(s);
+                    let slot_size = view.slots.get(si).map_or(0, |sr| i128::from(sr.size));
+                    let su_s = to_idx(at_u32(&slot_use_start, si));
+                    let su_e = to_idx(at_u32(&slot_use_start, si + 1));
+                    let su_slice = slot_use_data.get(su_s..su_e).unwrap_or(&[]);
+                    for &su in su_slice {
+                        let inst = to_idx(su.inst);
+                        let op = view.op(inst);
+                        let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
+                        let under_m = cfg.inner.dominates(m, su.block);
+                        let base = ptr_off.get(to_idx(su.val)).copied().unwrap_or(0);
+                        match (op, su.op_k) {
+                            (Op::PtrAdd, 0) => {
+                                if at_none(&ptr_slot, inst) != s {
                                     slots_ok = false;
                                 }
                             }
-                        })?;
-                    } else {
-                        let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
-                        each_value(view, inst, |k, v| {
-                            if !slots_ok {
-                                return;
+                            (Op::Load, 0) if non_volatile => {
+                                let ty = Ty(at_u16(view.tys, inst));
+                                let off = i128::from(
+                                    at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1).cast_signed(),
+                                );
+                                if let Some(total) = base.checked_add(off) {
+                                    if is_sroa_ty(ty)
+                                        && total >= 0
+                                        && total + bytes(ty, ptr_bits) <= slot_size
+                                    {
+                                        slot_accesses.push((s, total, ty.0));
+                                    } else {
+                                        slots_ok = false;
+                                    }
+                                } else {
+                                    slots_ok = false;
+                                }
                             }
-                            let s = at_none(&ptr_slot, to_idx(v));
-                            if s == NONE || !at_bool(&in_set, to_idx(s)) {
-                                return;
+                            (Op::Store, 1) if non_volatile && !under_m => {
+                                let extra_at = to_idx(at_u32(view.data, inst));
+                                let stored = at_u32(view.extra, extra_at);
+                                let ty = Ty(at_u16(view.tys, to_idx(stored)));
+                                let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
+                                if let Some(total) = base.checked_add(off) {
+                                    if is_sroa_ty(ty)
+                                        && total >= 0
+                                        && total + bytes(ty, ptr_bits) <= slot_size
+                                    {
+                                        slot_accesses.push((s, total, ty.0));
+                                    } else {
+                                        slots_ok = false;
+                                    }
+                                } else {
+                                    slots_ok = false;
+                                }
                             }
-                            let base = ptr_off.get(to_idx(v)).copied().unwrap_or(0);
-                            let slot_size = view.slots.get(to_idx(s)).map_or(0, |sr| i128::from(sr.size));
-                            match (op, k) {
-                                (Op::PtrAdd, 0) => {
-                                    if at_none(&ptr_slot, inst) != s {
-                                        slots_ok = false;
-                                    }
-                                }
-                                (Op::Load, 0) if non_volatile => {
-                                    let ty = Ty(at_u16(view.tys, inst));
-                                    let off = i128::from(
-                                        at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1).cast_signed(),
-                                    );
-                                    if let Some(total) = base.checked_add(off) {
-                                        if is_sroa_ty(ty)
-                                            && total >= 0
-                                            && total + bytes(ty, ptr_bits) <= slot_size
-                                        {
-                                            slot_accesses.push((s, total, ty.0));
-                                        } else {
-                                            slots_ok = false;
-                                        }
-                                    } else {
-                                        slots_ok = false;
-                                    }
-                                }
-                                (Op::Store, 1) if non_volatile && !under_m => {
+                            (Op::Memcpy | Op::Memmove, 0 | 1) if non_volatile => {
+                                if su.op_k == 0 && under_m {
+                                    slots_ok = false;
+                                } else {
                                     let extra_at = to_idx(at_u32(view.data, inst));
-                                    let stored = at_u32(view.extra, extra_at);
-                                    let ty = Ty(at_u16(view.tys, to_idx(stored)));
-                                    let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
-                                    if let Some(total) = base.checked_add(off) {
-                                        if is_sroa_ty(ty)
-                                            && total >= 0
-                                            && total + bytes(ty, ptr_bits) <= slot_size
-                                        {
-                                            slot_accesses.push((s, total, ty.0));
-                                        } else {
-                                            slots_ok = false;
-                                        }
-                                    } else {
-                                        slots_ok = false;
-                                    }
-                                }
-                                (Op::Memcpy | Op::Memmove, 0 | 1) if non_volatile => {
-                                    if k == 0 && under_m {
-                                        slots_ok = false;
-                                    } else {
-                                        let extra_at = to_idx(at_u32(view.data, inst));
-                                        let dst = at_u32(view.extra, extra_at);
-                                        let src = at_u32(view.extra, extra_at + 1);
-                                        let len_val = at_u32(view.extra, extra_at + 2);
-                                        let ds = at_none(&ptr_slot, to_idx(dst));
-                                        let ss = at_none(&ptr_slot, to_idx(src));
-                                        let doff = ptr_off.get(to_idx(dst)).copied().unwrap_or(-1);
-                                        let soff = ptr_off.get(to_idx(src)).copied().unwrap_or(-1);
-                                        let dsz = view.slots.get(to_idx(ds)).map_or(0, |sr| i128::from(sr.size));
-                                        let ssz = view.slots.get(to_idx(ss)).map_or(0, |sr| i128::from(sr.size));
-                                        let (other_s, s_off, other_off) =
-                                            if k == 0 { (ss, doff, soff) } else { (ds, soff, doff) };
-                                        let valid = ds != NONE
-                                            && ss != NONE
-                                            && !at_bool(&in_set, to_idx(other_s))
-                                            && !at_bool(&slot_escapes_any, to_idx(other_s))
-                                            && at_u32(&slot_copy_count, to_idx(other_s)) == 1
-                                            && !at_bool(&slot_has_zeroset, to_idx(other_s));
-                                        match (valid, constant(view, len_val)) {
-                                            (true, Some(len))
-                                                if len >= 0
-                                                    && doff >= 0
-                                                    && soff >= 0
-                                                    && doff.checked_add(len).is_some_and(|e| e <= dsz)
-                                                    && soff.checked_add(len).is_some_and(|e| e <= ssz) =>
-                                            {
-                                                copy_partners.push((s, s_off, other_s, other_off, len));
-                                            }
-                                            _ => slots_ok = false,
-                                        }
-                                    }
-                                }
-                                (Op::Memset, 0) if non_volatile && !under_m => {
-                                    let extra_at = to_idx(at_u32(view.data, inst));
-                                    let byte_val = at_u32(view.extra, extra_at + 1);
+                                    let dst = at_u32(view.extra, extra_at);
+                                    let src = at_u32(view.extra, extra_at + 1);
                                     let len_val = at_u32(view.extra, extra_at + 2);
-                                    match (constant(view, byte_val), constant(view, len_val)) {
-                                        (Some(0), Some(len))
+                                    let ds = at_none(&ptr_slot, to_idx(dst));
+                                    let ss = at_none(&ptr_slot, to_idx(src));
+                                    let doff = ptr_off.get(to_idx(dst)).copied().unwrap_or(-1);
+                                    let soff = ptr_off.get(to_idx(src)).copied().unwrap_or(-1);
+                                    let dsz = view.slots.get(to_idx(ds)).map_or(0, |sr| i128::from(sr.size));
+                                    let ssz = view.slots.get(to_idx(ss)).map_or(0, |sr| i128::from(sr.size));
+                                    let (other_s, s_off, other_off) =
+                                        if su.op_k == 0 { (ss, doff, soff) } else { (ds, soff, doff) };
+                                    let valid = ds != NONE
+                                        && ss != NONE
+                                        && at_u32(&in_set_epoch, to_idx(other_s)) != in_epoch
+                                        && !at_bool(&slot_escapes_any, to_idx(other_s))
+                                        && at_u32(&slot_copy_count, to_idx(other_s)) == 1
+                                        && !at_bool(&slot_has_zeroset, to_idx(other_s));
+                                    match (valid, constant(view, len_val)) {
+                                        (true, Some(len))
                                             if len >= 0
-                                                && base >= 0
-                                                && base.checked_add(len).is_some_and(|e| e <= slot_size) =>
+                                                && doff >= 0
+                                                && soff >= 0
+                                                && doff.checked_add(len).is_some_and(|e| e <= dsz)
+                                                && soff.checked_add(len).is_some_and(|e| e <= ssz) =>
                                         {
-                                            slot_zerosets.push((s, base, len));
+                                            copy_partners.push((s, s_off, other_s, other_off, len));
                                         }
                                         _ => slots_ok = false,
                                     }
                                 }
-                                _ => slots_ok = false,
                             }
-                        })?;
+                            (Op::Memset, 0) if non_volatile && !under_m => {
+                                let extra_at = to_idx(at_u32(view.data, inst));
+                                let byte_val = at_u32(view.extra, extra_at + 1);
+                                let len_val = at_u32(view.extra, extra_at + 2);
+                                match (constant(view, byte_val), constant(view, len_val)) {
+                                    (Some(0), Some(len))
+                                        if len >= 0
+                                            && base >= 0
+                                            && base.checked_add(len).is_some_and(|e| e <= slot_size) =>
+                                    {
+                                        slot_zerosets.push((s, base, len));
+                                    }
+                                    _ => slots_ok = false,
+                                }
+                            }
+                            _ => slots_ok = false,
+                        }
+                        if !slots_ok {
+                            break;
+                        }
                     }
                     if !slots_ok {
                         break;
-                    }
-                }
-                if !slots_ok {
-                    break;
-                }
-            }
-            if slots_ok {
-                for b in 0..blocks {
-                    if cfg.reachable(to_u32(b)) {
-                        continue;
-                    }
-                    for inst in view.block(Block(to_u32(b))) {
-                        each_value(view, inst, |_k, v| {
-                            if root(view, v).is_some_and(|s| at_bool(&in_set, to_idx(s))) {
-                                slots_ok = false;
-                            }
-                        })?;
                     }
                 }
             }
@@ -1115,48 +1177,43 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                 for &(s, s_off, other_s, other_off, len) in copy_partners.iter() {
                     let s_end = s_off + len;
                     let other_end = other_off + len;
-                    for &b in cfg.rpo.iter() {
-                        for inst in view.block(Block(b)) {
-                            let op = view.op(inst);
-                            let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
-                            if !non_volatile {
-                                continue;
+                    let oi = to_idx(other_s);
+                    let su_s = to_idx(at_u32(&slot_use_start, oi));
+                    let su_e = to_idx(at_u32(&slot_use_start, oi + 1));
+                    let su_slice = slot_use_data.get(su_s..su_e).unwrap_or(&[]);
+                    for &su in su_slice {
+                        let inst = to_idx(su.inst);
+                        let op = view.op(inst);
+                        let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
+                        if !non_volatile {
+                            continue;
+                        }
+                        let (acc_ty, acc_off) = match (op, su.op_k) {
+                            (Op::Load, 0) => {
+                                let extra_at = to_idx(at_u32(view.data, inst));
+                                let off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
+                                (Ty(at_u16(view.tys, inst)), off)
                             }
-                            let (ptr_v, acc_ty, acc_off) = match op {
-                                Op::Load => {
-                                    let extra_at = to_idx(at_u32(view.data, inst));
-                                    let pv = at_u32(view.extra, extra_at);
-                                    let off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
-                                    (pv, Ty(at_u16(view.tys, inst)), off)
-                                }
-                                Op::Store => {
-                                    let extra_at = to_idx(at_u32(view.data, inst));
-                                    let sv = at_u32(view.extra, extra_at);
-                                    let pv = at_u32(view.extra, extra_at + 1);
-                                    let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
-                                    (pv, Ty(at_u16(view.tys, to_idx(sv))), off)
-                                }
-                                _ => continue,
-                            };
-                            if at_none(&ptr_slot, to_idx(ptr_v)) != other_s {
-                                continue;
+                            (Op::Store, 1) => {
+                                let extra_at = to_idx(at_u32(view.data, inst));
+                                let sv = at_u32(view.extra, extra_at);
+                                let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
+                                (Ty(at_u16(view.tys, to_idx(sv))), off)
                             }
-                            let base = ptr_off.get(to_idx(ptr_v)).copied().unwrap_or(0);
-                            let Some(f_off) = base.checked_add(acc_off) else {
+                            _ => continue,
+                        };
+                        let base = ptr_off.get(to_idx(su.val)).copied().unwrap_or(0);
+                        let Some(f_off) = base.checked_add(acc_off) else {
+                            slots_ok = false;
+                            break;
+                        };
+                        let f_end = f_off + bytes(acc_ty, ptr_bits);
+                        if f_off < other_end && f_end > other_off {
+                            if f_off < other_off || f_end > other_end {
                                 slots_ok = false;
                                 break;
-                            };
-                            let f_end = f_off + bytes(acc_ty, ptr_bits);
-                            if f_off < other_end && f_end > other_off {
-                                if f_off < other_off || f_end > other_end {
-                                    slots_ok = false;
-                                    break;
-                                }
-                                slot_accesses.push((s, s_off + (f_off - other_off), acc_ty.0));
                             }
-                        }
-                        if !slots_ok {
-                            break;
+                            slot_accesses.push((s, s_off + (f_off - other_off), acc_ty.0));
                         }
                     }
                     if !slots_ok {
@@ -1716,7 +1773,7 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
         access_of: filled(n, NONE, alloc),
     };
     let mut block_acc = filled(blocks, (0u32, 0u32), alloc);
-    for &b in cfg.rpo.iter() {
+    for &b in cfg.inner.rpo.iter() {
         let start = w.accesses.len() as u32;
         for at in view.block(Block(b)) {
             w.inst(at, true)?;
@@ -1966,7 +2023,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
     let mut defs: Vec<(u32, u32), A> = Vec::new_in(*alloc);
     let mut uses: Vec<(u32, u32), A> = Vec::new_in(*alloc);
     let mut stamp = filled(nfields, NONE, alloc);
-    for &b in cfg.rpo.iter() {
+    for &b in cfg.inner.rpo.iter() {
         let (start, end) = found.block_acc[b as usize];
         for access in &found.accesses[start as usize..end as usize] {
             if found.kept[access.slot as usize] {
@@ -2039,7 +2096,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
     uses.dedup();
     // The dominance frontier, as (block, frontier block), sorted.
     let mut df: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-    for &b in cfg.rpo.iter().skip(1) {
+    for &b in cfg.inner.rpo.iter().skip(1) {
         let preds = cfg.preds_of(b);
         if preds.iter().filter(|&&p| cfg.reachable(p)).count() < 2 {
             continue;
@@ -2047,12 +2104,13 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
         for &p in preds.iter().filter(|&&p| cfg.reachable(p)) {
             let mut runner = p;
             // Up the dominator tree: at most as many steps as blocks.
+            let b_idom = cfg.inner.idom(b);
             for _ in 0..blocks {
-                if runner == cfg.idom[b as usize] {
+                if runner == b_idom {
                     break;
                 }
                 df.push((runner, b));
-                runner = cfg.idom[runner as usize];
+                runner = cfg.inner.idom(runner);
             }
         }
     }
@@ -2263,13 +2321,14 @@ fn rename<A: Allocator + Copy>(
                     }
                 }
             })?;
-            stack.push((b, mark, cfg.child_start[b as usize]));
+            stack.push((b, mark, 0u32));
         }
         let Some(top) = stack.last_mut() else { break };
         let (b, mark, next) = *top;
-        if next < cfg.child_start[b as usize + 1] {
+        let children = cfg.inner.dom_children(b);
+        if let Some(&child) = children.get(to_idx(next)) {
             top.2 += 1;
-            enter = Some(cfg.children[next as usize]);
+            enter = Some(child);
             continue;
         }
         while undo.len() > mark as usize {
@@ -3388,6 +3447,127 @@ mod copy_tests {
                 op.name(),
                 print(out.view())
             );
+        }
+    }
+
+    #[test]
+    fn promotes_many_ptr_phis_linearly_across_large_cfg() {
+        const STAGES: usize = 64;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(256, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let mut lefts: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
+        let mut rights: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
+        let mut merges: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
+        for _ in 0..STAGES {
+            lefts.push(b.create_block(BlockKind::Normal));
+            rights.push(b.create_block(BlockKind::Normal));
+            merges.push(b.create_block(BlockKind::Normal));
+        }
+        let esc_left = b.create_block(BlockKind::Normal);
+        let esc_right = b.create_block(BlockKind::Normal);
+        let esc_merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let mask = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let off8 = b.iconst(Ty::I64, 8);
+        let bit0 = b.binary(Op::And, Flags::NONE, mask, one);
+        let c0 = b.icmp(IntCond::Ne, bit0, zero);
+        b.br(Flags::NONE, c0, (lefts[0], &[]), (rights[0], &[]));
+
+        let mut acc = zero;
+        for i in 0..STAGES {
+            let s_l = b.slot(16, 3, SlotKind::Temp);
+            let s_r = b.slot(16, 3, SlotKind::Temp);
+            let i_u128 = u128::try_from(i).unwrap_or(0);
+
+            b.begin(lefts[i]);
+            let p_l = b.slot_addr(s_l);
+            let lv0 = b.iconst(Ty::I64, i_u128 * 2 + 1);
+            let lv1 = b.iconst(Ty::I64, i_u128 * 2 + 2);
+            b.store(Flags::NONE, lv0, p_l, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, lv1, p_l, 8, MemAttrs::aligned(3));
+            b.jump((merges[i], &[p_l]));
+
+            b.begin(rights[i]);
+            let p_r = b.slot_addr(s_r);
+            let rv0 = b.iconst(Ty::I64, i_u128 * 2 + 101);
+            let rv1 = b.iconst(Ty::I64, i_u128 * 2 + 202);
+            b.store(Flags::NONE, rv0, p_r, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, rv1, p_r, 8, MemAttrs::aligned(3));
+            b.jump((merges[i], &[p_r]));
+
+            b.begin(merges[i]);
+            let p = b.param(Ty::PTR);
+            let a = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            let p8 = b.ptr_add(Flags::INBOUNDS, p, off8);
+            let c = b.load(Ty::I64, Flags::NONE, p8, 0, MemAttrs::aligned(3));
+            let pair = b.binary(Op::Add, Flags::NONE, a, c);
+            acc = b.binary(Op::Add, Flags::NONE, acc, pair);
+            let next_shift = u128::try_from((i + 1) % 63).unwrap_or(0);
+            let sh = b.iconst(Ty::I64, next_shift);
+            let shifted = b.binary(Op::Lshr, Flags::NONE, mask, sh);
+            let bit = b.binary(Op::And, Flags::NONE, shifted, one);
+            let cond = b.icmp(IntCond::Ne, bit, zero);
+            if i + 1 < STAGES {
+                b.br(Flags::NONE, cond, (lefts[i + 1], &[]), (rights[i + 1], &[]));
+            } else {
+                b.br(Flags::NONE, cond, (esc_left, &[]), (esc_right, &[]));
+            }
+        }
+
+        // Trailing volatile-loaded ptr phi: must NOT be promoted (keeps its 2 slots intact).
+        let s_el = b.slot(8, 3, SlotKind::Temp);
+        let s_er = b.slot(8, 3, SlotKind::Temp);
+
+        b.begin(esc_left);
+        let p_el = b.slot_addr(s_el);
+        let k7 = b.iconst(Ty::I64, 7);
+        b.store(Flags::NONE, k7, p_el, 0, MemAttrs::aligned(3));
+        b.jump((esc_merge, &[p_el]));
+
+        b.begin(esc_right);
+        let p_er = b.slot_addr(s_er);
+        let k9 = b.iconst(Ty::I64, 9);
+        b.store(Flags::NONE, k9, p_er, 0, MemAttrs::aligned(3));
+        b.jump((esc_merge, &[p_er]));
+
+        b.begin(esc_merge);
+        let p_esc = b.param(Ty::PTR);
+        let v_esc = b.load(Ty::I64, Flags::VOLATILE, p_esc, 0, MemAttrs::aligned(3));
+        let total = b.binary(Op::Add, Flags::NONE, acc, v_esc);
+        b.ret(&[total]);
+
+        let Ok(func) = b.finish_checked() else {
+            panic!("valid multi-ptr-phi LIR");
+        };
+        let Ok(out) = scalar_replace(func.view(), alloc) else {
+            panic!("scalar_replace failed on multi-ptr-phi CFG");
+        };
+        if let Err(err) = verify(out.view()) {
+            panic!("multi-ptr-phi output failed verify: {err}");
+        }
+        assert_eq!(
+            out.slots.len(),
+            2,
+            "all {} promotable slots must vanish while 2 volatile-used slots stay:\n{}",
+            STAGES * 2,
+            print(out.view())
+        );
+
+        for sample in [0u128, 1, 0x5555_5555_5555_5555, 0xffff_ffff_ffff_ffff] {
+            let Ok(before) = run_in(func.view(), &[Val::Int(sample)], FUEL, alloc) else {
+                panic!("eval input failed for sample={sample:#x}");
+            };
+            let Ok(after) = run_in(out.view(), &[Val::Int(sample)], FUEL, alloc) else {
+                panic!("eval output failed for sample={sample:#x}");
+            };
+            assert_eq!(before, after, "semantics diverged for sample={sample:#x}");
         }
     }
 }

@@ -35,7 +35,7 @@ use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, UintTy};
 use crate::portable::{PNode, PTy, PTys};
 use crate::region_facts::HeadRegionRead;
 use crate::regions::{Arity, MOST_REGION_STEPS, Region, region_arity};
-use crate::world::{AdtKind, PClause, Question, Reads, Shape, World};
+use crate::world::{AdtKind, AssocItem, PClause, Question, Reads, Shape, World};
 
 mod item_bounds;
 
@@ -92,6 +92,18 @@ fn shape_is_body_local(shape: SShape) -> bool {
     }
 }
 
+fn typeck_shape_is_body_local(shape: Shape) -> bool {
+    match shape {
+        Shape::Closure => true,
+        Shape::Adt(k) | Shape::FnDef(k) | Shape::Opaque(k) | Shape::Foreign(k) => is_inner_def(k.0),
+        Shape::Dynamic(Some(k)) => is_inner_def(k.0),
+        _ => false,
+    }
+}
+
+/// Maximum cached `(Shape, Name)` inherent-item lookup entries retained per [`FactCache`] (Rule 18).
+const MOST_INHERENT_CACHE: usize = 65_536;
+
 struct TraitRow {
     flags: STraitFlags,
     generics: u32,
@@ -120,7 +132,6 @@ struct ImplRow {
     digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
-    reusable: bool,
 }
 
 struct AdtRow {
@@ -167,12 +178,19 @@ struct LangRow {
     touched_gen: Cell<u32>,
 }
 
+struct InherentRow {
+    span: Span,
+    reads: Span,
+    touched_gen: Cell<u32>,
+}
+
 /// Key inserted into a persistent [`FactCache`] table during one body round, paired with
 /// whether it is sound to retain across bodies on a clean commit.
 #[derive(Clone, Copy)]
 enum AddedKey {
     Trait(u128),
     Impls(u128, SShape),
+    Inherent(Shape, Name),
     Header(u128),
     Adt(u128),
     Sig(u128),
@@ -192,6 +210,7 @@ struct RoundSnap {
     variants: usize,
     impl_defs: usize,
     impl_columns: usize,
+    inherent_items: usize,
     cached_reads: usize,
     erased: Option<STy>,
 }
@@ -276,6 +295,12 @@ pub struct FactCache<'a> {
     assoc: HashMap<u128, AssocRow, Alloc<'a>>,
     opaques: HashMap<u128, OpaqueRow, Alloc<'a>>,
     lang: HashMap<Lang, LangRow, Alloc<'a>>,
+    /// Per-stretch bounded cache of `Question::Inherent(shape, name)` lookup results, with exact
+    /// `(Question::Inherent(shape, name), digest)` replay on cross-body hits (Rule 21).
+    inherent: HashMap<(Shape, Name), InherentRow, Alloc<'a>>,
+    inherent_items: Vec<AssocItem, Alloc<'a>>,
+    /// Ephemeral scratch buffer used when `inherent` reaches [`MOST_INHERENT_CACHE`].
+    inherent_scratch: Vec<AssocItem, Alloc<'a>>,
     /// Compact side-log of `(Question, digest)` reads captured when each reusable entry was
     /// first populated, replayed into later bodies' `ReadList` on cache hits.
     cached_reads: Vec<(Question, u64), Alloc<'a>>,
@@ -391,6 +416,125 @@ fn float(f: FloatTy) -> blaze_solve::term::FloatTy {
         FloatTy::F64 => S::F64,
         FloatTy::F128 => S::F128,
     }
+}
+
+/// Computes a single impl-side SIMD fingerprint byte (`0` for wildcard) directly from a
+/// [`PNode`] in `types`, matching `blaze_solve::prefilter::fingerprint_impl` bit-for-bit.
+fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
+    let k = match n {
+        PNode::Bool => K::Bool,
+        PNode::Char => K::Char,
+        PNode::Int(i) => K::Int(int(i)),
+        PNode::Uint(u) => K::Uint(uint(u)),
+        PNode::Float(f) => K::Float(float(f)),
+        PNode::Str => K::Str,
+        PNode::Never => K::Never,
+        PNode::Tuple(l) => K::Tuple(SList { start: 0, len: l.len }),
+        PNode::Record(schema, l) => K::Record(schema.0, 0, SList { start: 0, len: l.len }),
+        PNode::Union(l) => K::Union(SList { start: 0, len: l.len }),
+        PNode::Ref(m, _) => K::Ref(STy::NONE, STy::NONE, mutbl(m)),
+        PNode::Ptr(m, _) => K::RawPtr(STy::NONE, mutbl(m)),
+        PNode::Array(..) => K::Array(STy::NONE, STy::NONE),
+        PNode::Slice(_) => K::Slice(STy::NONE),
+        PNode::Pat(_, l) => K::Pat(STy::NONE, SList { start: 0, len: l.len }),
+        PNode::Adt(k, l) => K::Adt(SDef(k.0), SList { start: 0, len: l.len }),
+        PNode::FnDef(k, l) => K::FnDef(SDef(k.0), SList { start: 0, len: l.len }),
+        PNode::FnPtr(l, h) => K::FnPtr(SList { start: 0, len: l.len }, h),
+        PNode::Foreign(k) => K::Foreign(SDef(k.0)),
+        PNode::Dynamic(l) => K::Dynamic(SList { start: 0, len: l.len }, STy::NONE),
+        PNode::ConstValue { ty: vt, bits } => {
+            let val_ty = match types.get(vt).copied() {
+                Some(PNode::Bool) => blaze_solve::term::ValTy::Bool,
+                Some(PNode::Char) => blaze_solve::term::ValTy::Char,
+                Some(PNode::Int(i)) => blaze_solve::term::ValTy::Int(int(i)),
+                Some(PNode::Uint(u)) => blaze_solve::term::ValTy::Uint(uint(u)),
+                Some(PNode::Adt(k, l)) if l.len == 0 => blaze_solve::term::ValTy::Enum(SDef(k.0)),
+                _ => return 0,
+            };
+            K::ConstValue(val_ty, bits)
+        }
+        // Impl parameters, aliases, opaques, errors, existential predicates, and body types are
+        // wildcards on the impl side.
+        PNode::Param(_)
+        | PNode::ConstParam(_)
+        | PNode::Alias { .. }
+        | PNode::Opaque(..)
+        | PNode::Infer
+        | PNode::Error
+        | PNode::ExTrait(..)
+        | PNode::ExProj { .. }
+        | PNode::ExAuto(_)
+        | PNode::Closure { .. }
+        | PNode::Future(..)
+        | PNode::Coroutine { .. } => return 0,
+    };
+    prefilter::impl_head_byte(k)
+}
+
+/// The first 3 children of `n` in `blaze_solve::term::children` order, for impl fingerprinting.
+fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
+    let list_first3 = |l: crate::ids::List| -> [Option<PTy>; 3] {
+        let mut out = [None; 3];
+        for (i, slot) in l.range().take(3).enumerate() {
+            out[i] = types.list_slot(slot);
+        }
+        out
+    };
+    match n {
+        PNode::Tuple(l)
+        | PNode::Record(_, l)
+        | PNode::Union(l)
+        | PNode::Adt(_, l)
+        | PNode::FnDef(_, l)
+        | PNode::FnPtr(l, _)
+        | PNode::Dynamic(l) => list_first3(l),
+        // `TyKind::Ref(region, pointee, _)` has `Children::Two(region, pointee)`: child 0 is a
+        // region (wildcard byte 0) and child 1 is the pointee.
+        PNode::Ref(_, pointee) => [None, Some(pointee), None],
+        PNode::Ptr(_, pointee) | PNode::Slice(pointee) => [Some(pointee), None, None],
+        PNode::Array(elem, len) => [Some(elem), Some(len), None],
+        // `TyKind::Pat(base, ranges)` has `Children::ListThen(ranges, base)`.
+        PNode::Pat(base, ranges) => {
+            let mut out = list_first3(ranges);
+            if let Ok(n) = usize::try_from(ranges.len)
+                && n < 3
+            {
+                out[n] = Some(base);
+            }
+            out
+        }
+        _ => [None; 3],
+    }
+}
+
+/// Computes the 16-byte SIMD impl fingerprint (`blaze_solve::prefilter::Fingerprint`) directly
+/// from a portable [`PTys`] table, `self_ty`, and `trait_args` (arguments after `Self`) with
+/// zero allocations and without converting the impl header into solver `Portable` tables.
+pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crate::ids::List) -> Fingerprint {
+    let mut fp = [0u8; prefilter::WIDTH];
+    let mut fill_arg = |arg_idx: usize, p: PTy| {
+        let Some(&node) = types.get(p) else { return };
+        let b = portable_head_byte(types, node);
+        let base = arg_idx * 4;
+        fp[base] = b;
+        if b == 0 {
+            return;
+        }
+        for (j, kid) in portable_first_children(types, node).into_iter().enumerate() {
+            if let Some(c) = kid
+                && let Some(&cn) = types.get(c)
+            {
+                fp[base + 1 + j] = portable_head_byte(types, cn);
+            }
+        }
+    };
+    fill_arg(0, self_ty);
+    for (idx, slot) in trait_args.range().take(3).enumerate() {
+        if let Some(p) = types.list_slot(slot) {
+            fill_arg(1 + idx, p);
+        }
+    }
+    fp
 }
 
 fn mutbl(m: Mutbl) -> SMutbl {
@@ -628,6 +772,9 @@ impl<'a> FactCache<'a> {
             assoc: HashMap::new_in(alloc),
             opaques: HashMap::new_in(alloc),
             lang: HashMap::new_in(alloc),
+            inherent: HashMap::new_in(alloc),
+            inherent_items: Vec::new_in(alloc),
+            inherent_scratch: Vec::new_in(alloc),
             cached_reads: Vec::new_in(alloc),
             body_replayed: RefCell::new(Vec::new_in(alloc)),
             reuse_mode: false,
@@ -687,6 +834,9 @@ impl<'a> FactCache<'a> {
             for r in self.lang.values() {
                 r.touched_gen.set(0);
             }
+            for r in self.inherent.values() {
+                r.touched_gen.set(0);
+            }
             self.body_gen = 1;
         } else {
             self.body_gen += 1;
@@ -702,6 +852,7 @@ impl<'a> FactCache<'a> {
             variants: self.variants.len(),
             impl_defs: self.impl_defs.len(),
             impl_columns: self.impl_columns.len(),
+            inherent_items: self.inherent_items.len(),
             cached_reads: self.cached_reads.len(),
             erased: self.erased,
         };
@@ -732,6 +883,7 @@ impl<'a> FactCache<'a> {
             self.variants.truncate(self.round_snap.variants);
             self.impl_defs.truncate(self.round_snap.impl_defs);
             self.impl_columns.truncate(self.round_snap.impl_columns);
+            self.inherent_items.truncate(self.round_snap.inherent_items);
             self.cached_reads.truncate(self.round_snap.cached_reads);
             self.erased = self.round_snap.erased;
         } else {
@@ -755,6 +907,9 @@ impl<'a> FactCache<'a> {
             AddedKey::Impls(d, s) => {
                 self.impls.remove(&(d, s));
                 self.impl_cols.remove(&(d, s));
+            }
+            AddedKey::Inherent(s, n) => {
+                self.inherent.remove(&(s, n));
             }
             AddedKey::Header(k) => {
                 self.headers.remove(&k);
@@ -792,6 +947,7 @@ impl<'a> FactCache<'a> {
         self.header_cols.clear();
         self.header_impl_defs.clear();
         self.header_columns.clear();
+        self.inherent_scratch.clear();
         self.retries = 0;
         self.counted = Converted::default();
     }
@@ -940,41 +1096,45 @@ impl<'a> FactCache<'a> {
             SQ::TraitDef(d) => self.fill_trait(ItemKey(d.0), reads),
             SQ::Impls(d, s) => {
                 let holes_before = reads.hole_count();
-                let reads_start = self.cached_reads.len();
                 let got = reads.impls_of(ItemKey(d.0), shape(s))?;
                 #[cfg(test)]
                 let got = if self.first_impl_only { &got[..got.len().min(1)] } else { got };
-                // Every header first: the bucket's fingerprint columns are made from them, so
-                // the solver drops an impl whose head cannot match the goal before it imports
-                // the header (prefilter.rs, trait_goals.rs `assemble_impls`). The solver read
-                // every one of them before this too (each was a candidate), one stop and
-                // retry per header; now the bucket's are read in this one fill.
+                // Build 16-byte SIMD prefilter columns directly from each impl's `ImplHeader`
+                // without calling `fill_impl` (never reading `Predicates(k)` or `AssocGenerics`
+                // and never converting rejected impls into `self.nodes`/`self.lists`/`self.headers`).
+                // Only surviving candidates trigger `SQ::ImplHeader(k)` -> `fill_impl` on demand.
                 let mut all_headers_reusable = true;
-                for k in got {
-                    if let Some(existing) = self.headers.get(&k.0) {
-                        self.touch_row(&existing.touched_gen, existing.reads);
-                        all_headers_reusable &= existing.reusable && !is_inner_def(k.0);
-                    } else {
-                        self.fill_impl(*k, reads)?;
-                        if let Some(added) = self.headers.get(&k.0) {
-                            all_headers_reusable &= added.reusable && !is_inner_def(k.0);
-                        } else {
-                            all_headers_reusable = false;
-                        }
+                let mut saw_bucket_trait = false;
+                let mut other_traits: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+                self.fp_scratch.clear();
+                for &k in got {
+                    let q = Question::ImplHeader(k);
+                    let Some(h) = reads.impl_header(k)? else {
+                        return Err(CheckError::Malformed(Malformed::NoRecord(q)).into());
+                    };
+                    let Some(trait_) = h.trait_ else {
+                        return Err(CheckError::Malformed(Malformed::NoRecord(q)).into());
+                    };
+                    if is_inner_def(k.0) || is_inner_def(trait_.0) {
+                        all_headers_reusable = false;
                     }
+                    if trait_.0 == d.0 {
+                        saw_bucket_trait = true;
+                    } else if !other_traits.contains(&trait_) {
+                        other_traits.push(trait_);
+                    }
+                    self.fp_scratch.push(fingerprint_portable_impl(h.types, h.self_ty, h.trait_args.list()));
                 }
                 let start = self.impl_defs.len();
                 self.impl_defs.extend(got.iter().map(|k| SDef(k.0)));
                 let span = Span::of(&self.impl_defs, start);
                 let mut h = StableHasher::new("blaze-typeck impls");
-                self.fp_scratch.clear();
-                for k in got {
+                for (k, fp) in got.iter().zip(self.fp_scratch.iter()) {
                     h.u128(k.0);
-                    let r = self.headers.get(&k.0).ok_or(CheckError::Malformed(Malformed::NoRecord(Question::ImplHeader(*k))))?;
-                    // The columns come from the headers: a header's change changes this answer.
-                    h.u64(r.digest);
-                    let fp = prefilter::fingerprint_impl(self.portable(r.por), r.args);
-                    self.fp_scratch.push(fp);
+                    // Cover the exact bucket keys and 16-byte SIMD fingerprints returned in
+                    // `ImplSet`: editing a rejected impl's `where`-clauses or associated types
+                    // leaves `ImplSet` unchanged and does not invalidate callers.
+                    h = h.bytes(fp);
                 }
                 let stride = prefilter::columns_of(&self.fp_scratch, &mut self.col_scratch);
                 let at = u32::try_from(self.impl_columns.len()).unwrap_or(u32::MAX);
@@ -987,9 +1147,17 @@ impl<'a> FactCache<'a> {
                 let row_reads = if self.reuse_mode {
                     let s_start = self.cached_reads.len();
                     self.push_read(reads, Question::ImplsOf(ItemKey(d.0), shape(s)), &mut reusable);
+                    if saw_bucket_trait {
+                        self.push_read(reads, Question::TraitDef(ItemKey(d.0)), &mut reusable);
+                    }
+                    for &tr in other_traits.iter() {
+                        self.push_read(reads, Question::TraitDef(tr), &mut reusable);
+                    }
+                    for &k in got {
+                        self.push_read(reads, Question::ImplHeader(k), &mut reusable);
+                    }
                     Span::of(&self.cached_reads, s_start)
                 } else {
-                    let _ = reads_start;
                     Span::default()
                 };
                 self.impl_cols.insert((d.0, s), (at, stride));
@@ -1998,7 +2166,6 @@ impl<'a> FactCache<'a> {
             digest: digest("blaze-typeck impl", &reads.digest(q)?) ^ digest("blaze-typeck impl where", &reads.digest(Question::Predicates(k))?),
             reads: row_reads,
             touched_gen: Cell::new(self.body_gen),
-            reusable,
         };
         self.headers.insert(k.0, row);
         if self.reuse_mode {
@@ -2565,7 +2732,6 @@ impl<'a> FactCache<'a> {
         if !self.header_cols.contains_key(&(trait_, shape)) {
             let def_start = self.header_impl_defs.len();
             self.fp_scratch.clear();
-            let mut terms_buf: Vec<STy, Alloc<'a>> = Vec::new_in(self.alloc);
             for &imp in bucket {
                 let q = Question::ImplHeader(imp);
                 let Some(h) = reads.impl_header(imp)? else {
@@ -2574,19 +2740,7 @@ impl<'a> FactCache<'a> {
                 if h.trait_ != Some(trait_) || h.polarity != crate::world::ImplPolarity::Positive {
                     continue;
                 }
-                let por = self.start();
-                let c = self.table(q, h.types);
-                let self_ty = self.ty(c, h.self_ty)?;
-                terms_buf.clear();
-                terms_buf.push(self_ty);
-                for i in h.trait_args.list().range() {
-                    let p = h.types.list_slot(i).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
-                    terms_buf.push(self.ty(c, p)?);
-                }
-                let args = SList { start: self.lists.len() as u32, len: terms_buf.len() as u32 };
-                self.lists.extend_from_slice(&terms_buf);
-                let por = self.end(por);
-                let fp = prefilter::fingerprint_impl(self.portable(por), args);
+                let fp = fingerprint_portable_impl(h.types, h.self_ty, h.trait_args.list());
                 self.header_impl_defs.push(imp);
                 self.fp_scratch.push(fp);
             }
@@ -2616,6 +2770,64 @@ impl<'a> FactCache<'a> {
         Ok(())
     }
 
+    /// Cached per-stretch lookup for `Question::Inherent(shape, name)`: returns the inherent
+    /// associated items for `(shape, name)`, populating via `reads.inherent(shape, name)` on miss
+    /// and replaying the exact `(Question::Inherent(shape, name), digest)` read on cross-body
+    /// cache hits (Rule 21), with `body_gen` & rollback hygiene matching `Impls` and bounded by
+    /// [`MOST_INHERENT_CACHE`] (Rule 18).
+    pub fn inherent<W: World>(
+        &mut self,
+        shape: Shape,
+        name: Name,
+        reads: &mut Reads<'_, '_, W>,
+    ) -> Result<&[AssocItem], Stop> {
+        let cached = if let Some(row) = self.inherent.get(&(shape, name)) {
+            self.touch_row(&row.touched_gen, row.reads);
+            Some(row.span)
+        } else {
+            None
+        };
+        let span = match cached {
+            Some(span) => Some(span),
+            None => {
+                let holes_before = reads.hole_count();
+                let got = reads.inherent(shape, name)?;
+                if self.inherent.len() >= MOST_INHERENT_CACHE {
+                    self.inherent_scratch.clear();
+                    self.inherent_scratch.extend_from_slice(got);
+                    None
+                } else {
+                    let start = self.inherent_items.len();
+                    self.inherent_items.extend_from_slice(got);
+                    let span = Span::of(&self.inherent_items, start);
+                    let mut reusable = self.reuse_mode
+                        && !typeck_shape_is_body_local(shape)
+                        && reads.hole_count() == holes_before
+                        && got.iter().all(|it| !is_inner_def(it.item.0) && !is_inner_def(it.container.0));
+                    let row_reads = if self.reuse_mode {
+                        let s_start = self.cached_reads.len();
+                        self.push_read(reads, Question::Inherent(shape, name), &mut reusable);
+                        Span::of(&self.cached_reads, s_start)
+                    } else {
+                        Span::default()
+                    };
+                    self.inherent.insert(
+                        (shape, name),
+                        InherentRow { span, reads: row_reads, touched_gen: Cell::new(self.body_gen) },
+                    );
+                    if self.reuse_mode {
+                        self.round_added.push((AddedKey::Inherent(shape, name), reusable));
+                    }
+                    Some(span)
+                }
+            }
+        };
+        Ok(match span {
+            Some(span) => span.get(&self.inherent_items),
+            None => self.inherent_scratch.as_slice(),
+        })
+    }
+
     /// The allocator the cache is in.
     pub fn alloc(&self) -> Alloc<'a> {
         self.alloc
@@ -2643,14 +2855,7 @@ impl Facts for FactCache<'_> {
         let r = self.impls.get(&(t.0, shape)).ok_or(Missing)?;
         let &(at, stride) = self.impl_cols.get(&(t.0, shape)).ok_or(Missing)?;
         let impls = r.span.get(&self.impl_defs);
-        if self.reuse_mode && r.touched_gen.get() != self.body_gen {
-            self.touch_row(&r.touched_gen, r.reads);
-            for &imp in impls {
-                if let Some(h) = self.headers.get(&imp.0) {
-                    self.touch_row(&h.touched_gen, h.reads);
-                }
-            }
-        }
+        self.touch_row(&r.touched_gen, r.reads);
         // `fill_one` writes both entries together, the columns `WIDTH * stride` bytes at `at`.
         let at_usize = usize::try_from(at).unwrap_or(usize::MAX);
         let col_len = prefilter::WIDTH.saturating_mul(usize::try_from(stride).unwrap_or(usize::MAX));
@@ -2736,5 +2941,78 @@ impl Facts for FactCache<'_> {
 
     fn specializes(&self, _: Seal, a: SDef, b: SDef) -> Fetch<bool> {
         self.specializes.get(&(a.0, b.0)).copied().ok_or(Missing)
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{FactCache, SList, fingerprint_portable_impl, prefilter};
+    use crate::ids::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
+    use crate::portable::{PNode, PTy, PortableTys};
+    use crate::world::Question;
+
+    #[test]
+    fn fingerprint_portable_impl_matches_converted_portable() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut t = PortableTys::new_in(alloc);
+        let Ok(bool_ty) = t.intern(PNode::Bool) else { panic!("intern bool failed") };
+        let Ok(u32_ty) = t.intern(PNode::Uint(UintTy::U32)) else { panic!("intern u32 failed") };
+        let Ok(i64_ty) = t.intern(PNode::Int(IntTy::I64)) else { panic!("intern i64 failed") };
+        let Ok(usize_ty) = t.intern(PNode::Uint(UintTy::Usize)) else { panic!("intern usize failed") };
+        let Ok(len8) = t.intern(PNode::ConstValue { ty: usize_ty, bits: 8 }) else { panic!("intern const failed") };
+        let Ok(param0) = t.intern(PNode::Param(0)) else { panic!("intern param failed") };
+        let Ok(ref_u32) = t.intern(PNode::Ref(Mutbl::Not, u32_ty)) else { panic!("intern ref failed") };
+        let Ok(ptr_i64) = t.intern(PNode::Ptr(Mutbl::Mut, i64_ty)) else { panic!("intern ptr failed") };
+        let Ok(arr) = t.intern(PNode::Array(bool_ty, len8)) else { panic!("intern arr failed") };
+        let Ok(slice) = t.intern(PNode::Slice(u32_ty)) else { panic!("intern slice failed") };
+        let Ok(pair_l) = t.intern_list(&[u32_ty, param0]) else { panic!("intern list failed") };
+        let Ok(adt) = t.intern(PNode::Adt(ItemKey(11), pair_l)) else { panic!("intern adt failed") };
+        let Ok(tuple) = t.intern(PNode::Tuple(pair_l)) else { panic!("intern tuple failed") };
+        let Ok(record) = t.intern(PNode::Record(RecordSchema(77), pair_l)) else { panic!("intern record failed") };
+        let Ok(union_ty) = t.intern(PNode::Union(pair_l)) else { panic!("intern union failed") };
+        let Ok(pat_l) = t.intern_list(&[len8]) else { panic!("intern pat list failed") };
+        let Ok(pat) = t.intern(PNode::Pat(u32_ty, pat_l)) else { panic!("intern pat failed") };
+        let Ok(fn_def) = t.intern(PNode::FnDef(ItemKey(22), pair_l)) else { panic!("intern fndef failed") };
+        let Ok(fn_ptr) = t.intern(PNode::FnPtr(pair_l, FnPtrHeader::RUST)) else { panic!("intern fnptr failed") };
+        let Ok(foreign) = t.intern(PNode::Foreign(ItemKey(33))) else { panic!("intern foreign failed") };
+        let Ok(alias) = t.intern(PNode::Alias { trait_: ItemKey(5), name: Name::of("Item"), args: pair_l }) else { panic!("intern alias failed") };
+        let Ok(dyn_ty) = t.intern(PNode::Dynamic(List::EMPTY)) else { panic!("intern dyn failed") };
+
+        let Ok(r0) = t.intern_list(&[adt, tuple, arr]) else { panic!("intern r0 failed") };
+        let Ok(r1) = t.intern_list(&[slice, record, union_ty]) else { panic!("intern r1 failed") };
+        let Ok(r2) = t.intern_list(&[fn_ptr, foreign, alias]) else { panic!("intern r2 failed") };
+        let Ok(r3) = t.intern_list(&[param0, bool_ty, fn_def]) else { panic!("intern r3 failed") };
+        let cases: &[(PTy, List, &[PTy])] = &[
+            (ref_u32, r0, &[adt, tuple, arr]),
+            (ptr_i64, r1, &[slice, record, union_ty]),
+            (pat, r2, &[fn_ptr, foreign, alias]),
+            (dyn_ty, r3, &[param0, bool_ty, fn_def]),
+            (adt, List::EMPTY, &[]),
+        ];
+
+        let view = t.view();
+        let mut cache = FactCache::new_in(alloc);
+        let q = Question::ImplHeader(ItemKey(1));
+        for &(self_ty, rest_list, rest) in cases {
+            let direct = fingerprint_portable_impl(view, self_ty, rest_list);
+
+            let por = cache.start();
+            let c = cache.table(q, view);
+            let Ok(s_self) = cache.ty(c, self_ty) else { panic!("convert self failed") };
+            let mut terms = blaze_own::Vec::with_capacity_in(1 + rest.len(), alloc);
+            terms.push(s_self);
+            for &r in rest {
+                let Ok(sr) = cache.ty(c, r) else { panic!("convert arg failed") };
+                terms.push(sr);
+            }
+            let Ok(list_start) = u32::try_from(cache.lists.len()) else { panic!("lists overflow") };
+            let Ok(list_len) = u32::try_from(terms.len()) else { panic!("terms overflow") };
+            cache.lists.extend_from_slice(&terms);
+            let args = SList { start: list_start, len: list_len };
+            let por = cache.end(por);
+            let converted = prefilter::fingerprint_impl(cache.portable(por), args);
+
+            assert_eq!(direct, converted);
+        }
     }
 }

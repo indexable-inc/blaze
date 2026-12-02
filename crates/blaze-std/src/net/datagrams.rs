@@ -40,7 +40,7 @@ use crate::{
 
 /// Whether `allowed` reaches `peer` for a datagram: any, or only a UDP host whose address
 /// is `peer`.
-#[blaze::nopanic]
+#[blaze::nopanic(trusted = "HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn reaches(allowed: &Allowed, peer: SocketAddr) -> bool {
@@ -56,7 +56,13 @@ fn reaches(allowed: &Allowed, peer: SocketAddr) -> bool {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn carried(batch: &Batch) -> u64 {
-    batch.runs().map(|(head, _)| u64::from(head.len)).sum()
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while let Some(head) = batch.heads.get(i) {
+        total = total.wrapping_add(u64::from(head.len));
+        i = i.wrapping_add(1);
+    }
+    total
 }
 
 impl Net {

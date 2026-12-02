@@ -18,7 +18,8 @@
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
-//! | `--grant`, `-p`/`--bin`, `--open`, `-- args` | REFUSED: `run`'s, never `check`'s |
+//! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |
+//! | `--grant`, `--bin`, `--open`, `-- args` | REFUSED: `run`'s, `test`'s, or `build`'s, never `check`'s |
 //!
 //! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as
 //! [`crate::CliError::NotOnEngine`], naming the flag and why, before anything is read or
@@ -56,6 +57,9 @@ pub(crate) fn run(
 ) -> Result<Status, CliError> {
     let flags = crate::flags_in(args, cx.frame())?;
     refuse_not_taken(&flags)?;
+    if !flags.quiet {
+        crate::print_blaze_version(cx, out)?;
+    }
     crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)
 }
 
@@ -65,14 +69,17 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if let Some((flag, why, _)) = NOT_TAKEN.into_iter().find(|(_, _, given)| given(flags)) {
         return Err(CliError::NotOnEngine { flag, why });
     }
-    if !flags.grants.is_empty() || !flags.program.is_empty() {
-        return Err(CliError::Usage("--grant and the words after -- are `blaze run`'s program's"));
+    if !flags.grants.is_empty() || !flags.raw_grants.is_empty() || !flags.grants_specs.is_empty() || !flags.program.is_empty() {
+        return Err(CliError::Usage("--grant, --grants and the words after -- are `blaze run`'s, `blaze test`'s, or `blaze build`'s"));
     }
-    if flags.select != crate::run_package::Select::NONE {
-        return Err(CliError::Usage("-p and --bin choose `blaze run`'s or `blaze build`'s program"));
+    if flags.select.bin.is_some() {
+        return Err(CliError::Usage("--bin chooses `blaze run`'s or `blaze build`'s program"));
     }
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
+    }
+    if flags.jit || flags.aot || flags.release {
+        return Err(CliError::Usage("--jit, --aot and --release are `blaze build`'s"));
     }
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));

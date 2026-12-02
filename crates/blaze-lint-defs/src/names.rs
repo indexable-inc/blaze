@@ -80,6 +80,8 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::capability_in_sans_io",
             "blaze::local_borrow_across_do",
             "blaze::suspend_in_sans_io",
+            "blaze::coarse_key_in_item_query",
+            "blaze::unsafe_disallowed",
             "blaze::todo",
             "blaze::undeclared_effect",
             "blaze::unfulfilled_effect",
@@ -316,6 +318,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::raw_sync",
             "blaze::anon_tuple_return",
             "blaze::parallel_vecs",
+            "blaze::linear_in_loop",
             // blaze-lint's module rules a crate turns on (`#![deny(blaze::<lint>)]`).
             "blaze::discarded_error",
             "blaze::path_by_spelling",

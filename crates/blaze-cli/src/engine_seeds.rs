@@ -218,6 +218,105 @@ pub(crate) fn crates_unasked(list: &CrateList<'static>) -> std::vec::Vec<CrateAt
     crates
 }
 
+/// Every crate of `list` sorted by 8-byte crate prefix with its standing `CrateScope` names key
+/// populated ONLY for closed dependency crates (`CrateAt::closed`: toolchain and external crates
+/// with no workspace member in their transitive closure). Workspace members are never queried.
+pub(crate) fn closed_crates_from_answer(
+    list: &CrateList<'static>,
+    names_at: &dyn Fn(Name) -> Option<blaze_drive::Input>,
+    alloc: SharedAlloc<'static>,
+) -> blaze_own::Vec<CrateAt, SharedAlloc<'static>> {
+    let mut crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>> = blaze_own::Vec::with_capacity_in(CrateGraph::len(list), alloc);
+    each_crate_by(list, &|_: Name| None::<Key>, &mut |one| crates.push(one));
+    close(list, &mut crates);
+    for one in crates.iter_mut() {
+        if one.closed {
+            one.names_at = names_at(blaze_drive::key::crate_scope_name(&one.key)).map(|input| input.at);
+        }
+    }
+    crates.sort_unstable_by_key(|one| one.prefix);
+    crates
+}
+
+/// Command-scoped read-only [`blaze_ladder::front2::program::lazy::FrozenHeadSource`] over the
+/// store's committed snapshot (`SharedSnapshot`), serving pre-frozen `BZFZ` dependency heads
+/// produced during `blaze check` directly into [`blaze_ladder::front2::program::lazy::SharedLazyFront`].
+///
+/// Only closed dependency crates (`CrateAt::closed`) are served, keyed by [`dependency_key`] and
+/// verified ONCE on read via [`dependency_head_decoded`] (Rules 21 & 74), transparently decoding
+/// `BZR1` envelopes. Any snapshot or format fault is captured in [`Self::fault`] (Rule 3) and
+/// never silently accepted as a cache hit.
+pub(crate) struct StandingFrozenHeads {
+    snapshot: crate::store::SharedSnapshot,
+    crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
+    tool: Tool,
+    fault: bstd::sync::PublishOnce<HeadReadFault>,
+}
+
+impl StandingFrozenHeads {
+    pub(crate) fn new(
+        snapshot: crate::store::SharedSnapshot,
+        crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
+        tool: Tool,
+    ) -> Self {
+        Self { snapshot, crates, tool, fault: bstd::sync::PublishOnce::new() }
+    }
+
+    /// First snapshot or format fault observed while serving backing dependency heads, if any.
+    #[allow(dead_code)]
+    pub(crate) fn fault(&self) -> Option<HeadReadFault> {
+        self.fault.get().copied()
+    }
+}
+
+impl blaze_ladder::front2::program::lazy::FrozenHeadSource for StandingFrozenHeads {
+    fn load_head(
+        &self,
+        cell: Want,
+        alloc: SharedAlloc<'static>,
+    ) -> Option<blaze_ladder::front2::program::lazy::shared::SharedBytes> {
+        let prefix = unit_of(cell);
+        let from = self.crates.partition_point(|one| one.prefix < prefix);
+        let at = *self.crates.get(from)?;
+        if at.prefix != prefix {
+            return None;
+        }
+        // Ambiguous 8-byte prefix: decline rather than guessing which crate owns `cell`.
+        if self.crates.get(from + 1).is_some_and(|next| next.prefix == prefix) {
+            return None;
+        }
+        if !at.closed {
+            return None;
+        }
+        let names_at = at.names_at?;
+        let key = dependency_key(names_at, cell, self.tool);
+        let bytes = match self.snapshot.get(key) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(why) => {
+                let _ = self.fault.set(HeadReadFault::StoreRead {
+                    dependency: true,
+                    key,
+                    why: crate::front_load::store_refusal(key, why),
+                });
+                return None;
+            }
+        };
+        match dependency_head_decoded(bytes, names_at, cell, alloc) {
+            Ok(crate::store::record_codec::Decoded::Owned(decoded)) => Some(std::sync::Arc::new_in(decoded, alloc)),
+            Ok(crate::store::record_codec::Decoded::Borrowed(raw)) => {
+                let mut owned = blaze_own::Vec::with_capacity_in(raw.len(), alloc);
+                owned.extend_from_slice(raw);
+                Some(std::sync::Arc::new_in(owned, alloc))
+            }
+            Err(why) => {
+                let _ = self.fault.set(HeadReadFault::Form(why));
+                None
+            }
+        }
+    }
+}
+
 /// Each crate of `list`, in its order (each closed but a member, until [`close`]).
 fn each_crate(list: &CrateList<'static>, names: crate::engine_names::NamesInputs<'_, '_>, push: &mut dyn FnMut(CrateAt)) {
     each_crate_by(list, &|name: Name| names.input_of(name).map(|input| input.at), push);
@@ -845,7 +944,7 @@ impl<'p> RequestTable<'p> {
         store: &mut CommandStore<'m, '_, D, S>,
         planned: &[Planned],
         view: View<'_, '_>,
-        record: &dyn Fn(Name) -> Option<Key>,
+        record: &dyn Fn(Name) -> Result<Option<Key>, CliError>,
         crates: std::vec::Vec<CrateAt, Global>,
         root: &str,
         tool: Tool,
@@ -869,7 +968,7 @@ impl<'p> RequestTable<'p> {
             if row.out == crate::engine_heads::no_units_out(one.name) {
                 continue;
             }
-            let Some(at) = record(one.name) else {
+            let Some(at) = record(one.name)? else {
                 return Err(CliError::Text { what: "a head task's row has no record key (pages.rs `records`; engine_seeds.rs `RequestTable::build`)" });
             };
             entries.push((one.name, at));
@@ -940,7 +1039,11 @@ impl<'p> RequestTable<'p> {
             }
         };
         let MemberRead::Found { key, at, len } = read else { return None };
-        let bytes = self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT)?.get(at..at + len)?;
+        let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
+        }?
+        .get(at..at + len)?;
         let taken = self.taken.pin();
         if !taken.contains(&id) {
             taken.insert(id);
@@ -1013,7 +1116,10 @@ impl<'p> RequestTable<'p> {
             }
         };
         match read {
-            DependencyRead::Found => self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT).and_then(|bytes| bytes.get(KEY_BYTES..)),
+            DependencyRead::Found => match self.snapshot.get(&blaze_cas::Key(key.0)) {
+                Ok(bytes) => bytes.and_then(|bytes| bytes.get(KEY_BYTES..)),
+                Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
+            },
             DependencyRead::FoundDecoded(slice) => self.decoded_deps.get().map(|slab| slab.get(slice)),
             DependencyRead::Absent | DependencyRead::Bad(_) => None,
         }

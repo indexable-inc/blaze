@@ -126,6 +126,11 @@ pub fn replace_entry(name_eq: &[u8], entry: *const c_char) -> bool {
 /// Returns a vector of (variable, value) byte-vector pairs for all the
 /// environment variables of the current process.
 pub fn env() -> Env {
+    if let crate::sys::provider::caps::HookOutcome::Handled(vars) =
+        crate::sys::provider::caps::env_list()
+    {
+        return Env::new(vars);
+    }
     walked();
     unsafe {
         let _guard = env_read_lock();
@@ -166,6 +171,11 @@ pub fn env() -> Env {
 }
 
 pub fn getenv(k: &OsStr) -> Option<OsString> {
+    if let crate::sys::provider::caps::HookOutcome::Handled(v) =
+        crate::sys::provider::caps::env_get(k)
+    {
+        return v;
+    }
     // environment variables with a nul byte can't be set, so their value is
     // always None as well
     run_with_cstr(k.as_bytes(), &|k| {
@@ -186,6 +196,11 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
 }
 
 pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
+    if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+        crate::sys::provider::caps::env_set(k, v)
+    {
+        return res;
+    }
     run_with_cstr(k.as_bytes(), &|k| {
         run_with_cstr(v.as_bytes(), &|v| {
             let _guard = ENV_LOCK.write();
@@ -195,6 +210,11 @@ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
 }
 
 pub unsafe fn unsetenv(n: &OsStr) -> io::Result<()> {
+    if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+        crate::sys::provider::caps::env_unset(n)
+    {
+        return res;
+    }
     run_with_cstr(n.as_bytes(), &|nbuf| {
         let _guard = ENV_LOCK.write();
         cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)

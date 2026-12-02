@@ -104,6 +104,308 @@ const ITEMS_OUT_DOMAIN: &str = "blaze-cli crate scope items out 1";
 /// The rule named by resolver refusals from both check drivers.
 pub(crate) const RULE: &str = "names.rs";
 
+/// Policy governing `unsafe`, FFI/ABI escapes, and inline assembly in non-blessed crates.
+///
+/// Folded into `CrateScope`, `BodyCheck`, and `Lint` keys/options (Rule 21) so toggling
+/// `--allow-unsafe` never reuses a cached verdict from the opposite policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum UnsafePolicy {
+    /// Standard Rust semantics: every crate may use `unsafe`, FFI, and inline assembly.
+    #[default]
+    Allow,
+    /// Default for remote GitHub repositories unless `--allow-unsafe` (or `"allow_unsafe": true`
+    /// in a grant spec) is passed: non-blessed crates may not use `unsafe`, `extern` blocks,
+    /// `#[no_mangle]`, `#[export_name]`, `#[link_section]`, `static mut`, or `asm!`.
+    ForbidNonBlessed,
+}
+
+impl UnsafePolicy {
+    /// Whether non-blessed crates are forbidden from using `unsafe`, FFI/ABI escapes, and `asm!`.
+    #[inline]
+    pub(crate) const fn forbids_non_blessed(self) -> bool {
+        matches!(self, UnsafePolicy::ForbidNonBlessed)
+    }
+
+    /// Single-byte key tag folded into task keys when policy enforcement is active.
+    #[inline]
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            UnsafePolicy::Allow => 0,
+            UnsafePolicy::ForbidNonBlessed => 1,
+        }
+    }
+}
+
+/// Platform crates blessed to contain `unsafe` even under [`UnsafePolicy::ForbidNonBlessed`],
+/// ONLY when verified to come from the trusted toolchain/sysroot origin (never trusting an
+/// arbitrary crates.io or remote checkout crate merely named `"core"` or `"std"`).
+pub(crate) const BLESSED_PLATFORM_CRATES: &[&str] = &[
+    "core",
+    "alloc",
+    "std",
+    "proc_macro",
+    "bstd",
+    "blaze_own",
+    "blaze_sys",
+    "blaze_std",
+];
+
+/// Anti-spoofing check: returns `true` iff `crate_name` is a blessed platform crate AND its
+/// origin is verified to be the trusted toolchain/sysroot (`Origin::Toolchain(_)` /
+/// `CrateGraph::toolchain`).
+#[inline]
+pub(crate) fn is_blessed_platform_crate(crate_name: &str, is_trusted_origin: bool) -> bool {
+    is_trusted_origin && BLESSED_PLATFORM_CRATES.contains(&crate_name)
+}
+
+/// A Stage-1 (crate-scope / FFI / ABI / `static mut`) violation of [`UnsafePolicy::ForbidNonBlessed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stage1UnsafeViolation {
+    pub(crate) construct: &'static str,
+    pub(crate) detail: String,
+}
+
+/// Token-scans `text` using `blaze_lex` for Stage-1 forbidden constructs:
+/// `extern` blocks (`extern {` / `extern "..." {`), `#[no_mangle]`, `#[export_name]`,
+/// `#[link_section]`, and `static mut`.
+pub(crate) fn scan_stage1_unsafe_tokens(text: &str) -> Option<(&'static str, &'static str)> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+
+    let mut offset = 0usize;
+    let mut prev1: Option<(TokenKind, &str)> = None;
+    let mut prev2: Option<(TokenKind, &str)> = None;
+    let mut attr_depth: u32 = 0;
+
+    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = token.len as usize;
+        let slice = text.get(offset..offset + len).unwrap_or("");
+        offset = offset.saturating_add(len);
+
+        match token.kind {
+            TokenKind::Whitespace
+            | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Frontmatter { .. } => continue,
+            TokenKind::Eof => break,
+            _ => {}
+        }
+
+        // Track `# [ ... ]` / `# ! [ ... ]` attribute brackets.
+        if token.kind == TokenKind::OpenBracket {
+            let starts_attr = matches!(prev1, Some((TokenKind::Pound, _)))
+                || (matches!(prev1, Some((TokenKind::Bang, _)))
+                    && matches!(prev2, Some((TokenKind::Pound, _))));
+            if starts_attr {
+                attr_depth = attr_depth.saturating_add(1);
+            } else if attr_depth > 0 {
+                attr_depth = attr_depth.saturating_add(1);
+            }
+        } else if token.kind == TokenKind::CloseBracket && attr_depth > 0 {
+            attr_depth -= 1;
+        }
+
+        if attr_depth > 0 && token.kind == TokenKind::Ident {
+            match slice {
+                "no_mangle" => return Some(("#[no_mangle]", "symbol export attribute `#[no_mangle]`")),
+                "export_name" => return Some(("#[export_name]", "symbol export attribute `#[export_name]`")),
+                "link_section" => return Some(("#[link_section]", "linker section attribute `#[link_section]`")),
+                _ => {}
+            }
+        }
+
+        // `static mut`
+        if token.kind == TokenKind::Ident
+            && slice == "mut"
+            && matches!(prev1, Some((TokenKind::Ident, "static")))
+        {
+            return Some(("static mut", "mutable static item `static mut`"));
+        }
+
+        // `extern {` or `extern "<abi>" {`
+        if token.kind == TokenKind::OpenBrace {
+            let bare_extern = matches!(prev1, Some((TokenKind::Ident, "extern")));
+            let abi_extern = matches!(
+                prev1,
+                Some((
+                    TokenKind::Literal {
+                        kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. },
+                        ..
+                    },
+                    _,
+                ))
+            ) && matches!(prev2, Some((TokenKind::Ident, "extern")));
+            if bare_extern || abi_extern {
+                return Some(("extern block", "foreign `extern` block"));
+            }
+        }
+
+        prev2 = prev1;
+        prev1 = Some((token.kind, slice));
+    }
+    None
+}
+
+/// Stage-1 enforcement for [`UnsafePolicy::ForbidNonBlessed`] on a non-blessed crate's resolved
+/// `CrateScope` payload and source files.
+///
+/// Checks both the compiled `links` + `items` sections (catching macro-expanded `extern` blocks,
+/// `#[no_mangle]`, `#[export_name]`, and `#[link_section]` init statics) and the crate's source
+/// files via [`scan_stage1_unsafe_tokens`] (catching every `#[link_section]` and `static mut`).
+pub(crate) fn check_stage1_unsafe_policy(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    packs: crate::job_texts::Packs<'_>,
+    crate_name: &str,
+    payload: &[u8],
+    _checkout_files: &[String],
+    alloc: Alloc<'_>,
+) -> Option<Stage1UnsafeViolation> {
+    let make = |construct: &'static str, detail: String| Stage1UnsafeViolation { construct, detail };
+
+    let secs = match sections::sections(payload) {
+        Ok(secs) => secs,
+        Err(err) => {
+            return Some(make(
+                "missing items section",
+                std::format!(
+                    "crate `{crate_name}` has an unreadable crate-scope payload ({err:?}); cannot verify stage1 unsafe policy without `items` section"
+                ),
+            ));
+        }
+    };
+
+    // 1. Check Section 6 (`links`) for FFI decls, foreign symbols, exports, and init sections.
+    if !secs.links.is_empty()
+        && let Ok(blaze_ladder::native_links::Table::Links(links)) =
+            blaze_ladder::native_links::open_table(secs.links, alloc)
+    {
+        if let Some(decl) = links.decls.first() {
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` links native library `{}` (`#[link]` / `extern` block), which is disallowed without `--allow-unsafe`",
+                    decl.name
+                ),
+            ));
+        }
+        if let Some(foreign) = links.foreign.first() {
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` declares foreign symbol `{foreign}` in an `extern` block, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if let Some(export) = links.exports.first() {
+            return Some(make(
+                "#[no_mangle] / #[export_name]",
+                std::format!(
+                    "crate `{crate_name}` exports unmangled symbol `{}` (`#[no_mangle]` / `#[export_name]`), which is disallowed without `--allow-unsafe`",
+                    export.name
+                ),
+            ));
+        }
+        if let Some(init) = links.inits.first() {
+            return Some(make(
+                "#[link_section]",
+                std::format!(
+                    "crate `{crate_name}` places an item in linker section `{}` (`#[link_section]`), which is disallowed without `--allow-unsafe`",
+                    init.section
+                ),
+            ));
+        }
+    }
+
+    // 2. Section 3 (`items`) is mandatory for stage1 unsafe policy verification (Rule 3: no
+    //    fallback disk re-scan).
+    if secs.items.is_empty() {
+        return Some(make(
+            "missing items section",
+            std::format!(
+                "crate `{crate_name}` has an empty `items` section; cannot verify stage1 unsafe policy without `items` section"
+            ),
+        ));
+    }
+    let items = match blaze_scope::items_record::ItemsRecord::open(secs.items, alloc) {
+        Ok(items) => items,
+        Err(err) => {
+            return Some(make(
+                "invalid items section",
+                std::format!(
+                    "crate `{crate_name}` has an unreadable `items` section ({err:?}); cannot verify stage1 unsafe policy"
+                ),
+            ));
+        }
+    };
+
+    for i in 0..items.items() {
+        let Ok(Some(row)) = items.item_at(i) else { continue };
+        if row.kind == blaze_surface::ItemKind::ExternBlock || row.foreign.is_some() {
+            let sym = row.name.unwrap_or("<extern>");
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` contains an `extern` block / foreign item `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if row.export_no_mangle {
+            let sym = row.name.unwrap_or("<item>");
+            return Some(make(
+                "#[no_mangle]",
+                std::format!(
+                    "crate `{crate_name}` uses `#[no_mangle]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if row.export_name {
+            let sym = row.name.unwrap_or("<item>");
+            return Some(make(
+                "#[export_name]",
+                std::format!(
+                    "crate `{crate_name}` uses `#[export_name]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+    }
+
+    // 3. Token-scan every source file belonging to the crate (both `/0/` checkout files
+    //    and `/<pack>/` fetched crate files) for `#[link_section]`, `static mut`,
+    //    `#[no_mangle]`, `#[export_name]`, and `extern` blocks.
+    let mut file_buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy scan");
+    for i in 0..items.files() {
+        let Ok(Some(file)) = items.file_surface(i as u32) else { continue };
+        let path_str = file.path.as_str();
+        let Some(rest) = path_str.strip_prefix('/') else { continue };
+        let Some((tree_str, inner)) = rest.split_once('/') else { continue };
+        let Ok(tree_id) = tree_str.parse::<usize>() else { continue };
+        let text: Option<&str> = if tree_id == 0 {
+            file_buf.clear();
+            Path::new(inner)
+                .ok()
+                .and_then(|p| root.read_all(cx, &p, &mut file_buf).ok())
+                .and_then(|_| core::str::from_utf8(file_buf.as_slice()).ok())
+        } else {
+            packs
+                .tree(cx, cx.frame(), tree_id)
+                .and_then(|pack| pack.read_str_slice(inner, cx.frame()).ok().flatten())
+        };
+        if let Some(text) = text
+            && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
+        {
+            return Some(make(
+                construct,
+                std::format!(
+                    "crate `{crate_name}` ({}) uses {desc}, which is disallowed without `--allow-unsafe`",
+                    file.shown
+                ),
+            ));
+        }
+    }
+
+    None
+}
+
 
 /// Why the names world of a command could not be made.
 #[derive(Debug)]
@@ -687,6 +989,13 @@ fn section_slice<'p>(payload: &'p [u8], places: &[(usize, usize); sections::SECT
         .unwrap_or(&[])
 }
 
+/// Outlier threshold above which a parallel section or zstd-chunk scratch frame trims excess
+/// committed pages back to [`SECTION_SCRATCH_KEEP`] before dropping; normal crates stay below
+/// this and return their hot 2 MiB chunk(s) warm to the chunk cache on drop with zero `madvise`
+/// syscalls.
+const SECTION_SCRATCH_TRIM_AT: usize = 16 << 20;
+const SECTION_SCRATCH_KEEP: usize = 4 << 20;
+
 fn encode_expansions_section<'a>(
     cx: &Cx,
     workers: core::num::NonZeroU32,
@@ -717,7 +1026,9 @@ fn encode_expansions_section<'a>(
                     .map_err(|error| unwritten(blaze_own::format_in!(local_alloc, "{error}").as_str()))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         };
         let mut flat = blaze_own::Vec::with_capacity_in(n_rec, g);
@@ -845,8 +1156,9 @@ fn scope_record<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope:
 #[expect(clippy::too_many_arguments, reason = "section encoder inputs, each named")]
 fn scope_record_mode<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope::crate_scope::CrateScope<'a>, crate_name: &str, member: bool, has_surface: bool, waits: &blaze_scope::waits_on::WaitsOn<'_, 'a>, metered: &metered::Metered<'_>, kept: blaze_own::SharedAlloc<'static>, force_par: bool) -> Result<ScopeRecord, Unwritten> {
     // Match the serial path's `CALL_SCRATCH` ceiling (4 GiB): `Frame::with_reserve` only sets a
-    // logical byte limit (zero VA/RSS committed until used, and every chunk/span is trimmed cold
-    // back to 0 immediately after copying the section out), so giant generated crates such as
+    // logical byte limit (zero VA/RSS committed until used; outlier frames past
+    // `SECTION_SCRATCH_TRIM_AT` trim excess back to `SECTION_SCRATCH_KEEP` while normal crates
+    // return warm chunks to the chunk cache on drop), so giant generated crates such as
     // `aws_sdk_ec2` never hit an artificial 256 MiB cap in parallel section workers.
     scope_record_with_scratch(cx, workers, done, crate_name, member, has_surface, waits, metered, kept, force_par, scope::CALL_SCRATCH)
 }
@@ -866,9 +1178,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
 
         // Sections 2 (`names`), 3 (`items`), 4 (`tests`), and 6 (`links`) encode concurrently on
-        // worker threads (each in its own scratch Frame, immediately trimmed cold to 0 after
-        // copying out), while the calling thread computes `unresolved` findings and Section 5
-        // (`expansions` + inner parallel zstd).
+        // worker threads (each in its own scratch Frame, reset and returning warm chunks on drop
+        // with only >16 MiB outliers trimmed back to 4 MiB), while the calling thread computes
+        // `unresolved` findings and Section 5 (`expansions` + inner parallel zstd).
         let sec2_job = scope.may_overlap("names: encode section 2 (names)", 64 << 10, move |_| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
@@ -880,7 +1192,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec3_job = scope.may_overlap("names: encode section 3 (items)", 64 << 10, move |_| {
@@ -894,7 +1208,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec4_job = scope.may_overlap("names: encode section 4 (tests)", 64 << 10, move |_| {
@@ -905,7 +1221,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>(encode_tests_section(names_ref.get(), member, crate_name, erased.bump().alloc(), kept))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec6_job = scope.may_overlap("names: encode section 6 (links)", 64 << 10, move |_| {
@@ -920,7 +1238,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>(copy_to_kept(&links, kept))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
 
@@ -928,7 +1248,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             .unwrap_or(u32::MAX)
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
         let sec5_res = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept);
-        metered.trim_scratch();
 
         let sec2_res = sec2_job.join(cx);
         let sec3_res = sec3_job.join(cx);
@@ -1006,7 +1325,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             .unwrap_or(u32::MAX)
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
         // Serial streaming path: stream each section directly into `payload` from rolled-back
-        // scratch scopes (rule 11), trimming scratch after each large section.
+        // scratch scopes (rule 11), trimming scratch once after all sections finish.
         let initial_cap = sections::HEAD.saturating_add(done.record.len().saturating_mul(4));
         let mut payload = blaze_own::Vec::with_capacity_in(initial_cap, Global);
         payload.resize(sections::HEAD, 0);
@@ -1021,7 +1340,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 2, &bytes);
             Ok(digest)
         })?;
-        metered.trim_scratch();
         // Section 3: Items.
         let items_out = metered.with_scratch(|scratch| {
             let bytes = blaze_scope::items_record::encode_for(done.names, has_surface, scratch.alloc())
@@ -1030,7 +1348,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 3, &bytes);
             Ok(digest)
         })?;
-        metered.trim_scratch();
         // Section 4: Tests.
         let (tests_refused, test_marks) = metered.with_scratch(|scratch| {
             let TestsSection { bytes, refused, marks } = encode_tests_section(done.names, member, crate_name, scratch.alloc(), kept);
@@ -1041,7 +1358,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let (dir_bytes, extras, expansions_out) = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept)?;
         append_section(&mut payload, &mut places, 5, dir_bytes.as_slice());
         drop(dir_bytes);
-        metered.trim_scratch();
         // Section 6: Link table.
         metered.with_scratch(|scratch| {
             let mut links = blaze_own::AVec::new_in(scratch.alloc());
@@ -1315,8 +1631,8 @@ pub(crate) fn place_pieces(message: &[u8]) -> Result<(Option<(&str, u64, blaze_s
         return Ok((None, words));
     }
     let path = core::str::from_utf8(path).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
-    let chain = blaze_hex::decode_u64(chain).ok().ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
-    let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or(CliError::Text { what: "an unresolved path's finding holds no edition" })?;
+    let chain = blaze_hex::decode_u64(chain).ok().ok_or_else(|| CliError::Text { what: "an unresolved path's item digest is not hex" })?;
+    let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or_else(|| CliError::Text { what: "an unresolved path's finding holds no edition" })?;
     Ok((Some((path, chain, edition)), words))
 }
 
@@ -1366,6 +1682,9 @@ pub struct Names<'f> {
     /// Crates whose names were resolved this command, and the unresolved paths among them.
     pub resolved: u32,
     pub unresolved: u64,
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Rule 21:
+    /// folded into non-blessed `CrateScope` source keys by [`parts`]).
+    unsafe_policy: UnsafePolicy,
 }
 
 /// A crate's build-script module lookup as the list holds it: its subject (script_modules.rs
@@ -1420,10 +1739,6 @@ pub(crate) struct NamesWorld<'f> {
     /// The unit graph the world was made from (leaked with it): a proc-macro crate's unit, whose
     /// module identity the runner keys it by (proc_runner.rs).
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
-    /// Optional resolved `wasm64-blaze-wasip1` host-unit graph carried alongside `graph` in the
-    /// `UnitGraph` record payload, used by `proc_runner::make` and `script_deps_digest` so
-    /// WASI-side unified dependency features enter module identities (Rule 21, Rule 30).
-    wasm_graph: Option<&'static blaze_unit_graph::UnitGraph<'static>>,
     /// Where the world placed each locked package (proc_callers.rs): populated on the eager
     /// discovery path (`make_world`), empty on the lazy standing-list path (`make_world_from_list`).
     placed: &'static [(LockId, blaze_world::Place<'static>)],
@@ -1465,11 +1780,6 @@ impl<'f> NamesWorld<'f> {
     /// The unit graph the world was made from.
     pub(crate) fn graph(&self) -> &'static blaze_unit_graph::UnitGraph<'static> {
         self.graph
-    }
-
-    /// Optional resolved `wasm64-blaze-wasip1` host-unit graph carried beside `graph`.
-    pub(crate) fn wasm_graph(&self) -> Option<&'static blaze_unit_graph::UnitGraph<'static>> {
-        self.wasm_graph
     }
 
     /// What making the world did: its graph decodes, fetched records mapped and packages placed.
@@ -1589,7 +1899,18 @@ impl<'f> Names<'f> {
             procs: core::cell::Cell::new(None),
             resolved: 0,
             unresolved: 0,
+            unsafe_policy: UnsafePolicy::Allow,
         })
+    }
+
+    /// The active unsafe policy for this command.
+    pub(crate) fn unsafe_policy(&self) -> UnsafePolicy {
+        self.unsafe_policy
+    }
+
+    /// Sets the active unsafe policy before `CrateScope` keys are planned by [`parts`] (Rule 21).
+    pub(crate) fn set_unsafe_policy(&mut self, policy: UnsafePolicy) {
+        self.unsafe_policy = policy;
     }
 
     /// The crate list these names plan from.
@@ -1634,7 +1955,7 @@ impl<'f> Names<'f> {
         if view.out != maker.out {
             return refused(WorldWhy::Back(crate::engine_units::BackRefused::Out { key: maker.record }));
         }
-        let made = match make_world(&cx, root, sections.graph, sections.wasm_graph, maker.lock, maker.members, &[], &[], env, Some(self.list)) {
+        let made = match make_world(&cx, root, sections.graph, maker.lock, maker.members, &[], &[], env, Some(self.list)) {
             Ok(made) => made,
             Err(why) => return refused(WorldWhy::Make(why)),
         };
@@ -1958,12 +2279,11 @@ pub(crate) fn world<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock: Option<&'f Lock<'static>>,
     members: Option<&[crate::graph::CheckoutDir]>,
     env: &FetchEnv<'_>,
 ) -> Result<Names<'f>, NamesError> {
-    world_with_mapped(cx, root, graph_record, wasm_graph_record, lock, members, &[], &[], env)
+    world_with_mapped(cx, root, graph_record, lock, members, &[], &[], env)
 }
 
 /// As [`world`], reusing fetched source records already mapped during unit-graph discovery
@@ -1974,7 +2294,6 @@ pub(crate) fn world_with_mapped<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock: Option<&'f Lock<'static>>,
     members: Option<&[crate::graph::CheckoutDir]>,
     pre_mapped: &[(ContentId, &'static [u8])],
@@ -1986,7 +2305,7 @@ pub(crate) fn world_with_mapped<'f>(
     let heap: Alloc<'static> = env.heap.alloc();
     let mut dirs: blaze_own::Vec<blaze_world::CheckoutPath<'_>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(members.len(), heap);
     dirs.extend(members.iter().map(|entry| blaze_world::CheckoutPath { id: entry.id, dir: entry.dir.as_str(), kind: entry.kind }));
-    let made = make_world(cx, root, graph_record, wasm_graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
+    let made = make_world(cx, root, graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
     let list: &'static [u8] = {
         let _cx = cx.span("names: the crate list written");
         blaze_world::crate_list::encode_with(&made.world, &made, heap).map_err(NamesError::List)?.leak_static()
@@ -2032,7 +2351,6 @@ fn make_world<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock_whole: &'f Lock<'static>,
     members: &[blaze_world::CheckoutPath<'_>],
     pre_mapped: &[(ContentId, &'static [u8])],
@@ -2053,13 +2371,6 @@ fn make_world<'f>(
     };
     let decoded: &'static blaze_unit_graph::record::Decoded<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
     let graph = &decoded.graph;
-    let wasm_graph: Option<&'static blaze_unit_graph::UnitGraph<'static>> = if wasm_graph_record.is_empty() {
-        None
-    } else {
-        let wd = blaze_unit_graph::record::decode(wasm_graph_record, frame_alloc).map_err(NamesError::Graph)?;
-        let wd: &'static blaze_unit_graph::record::Decoded<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(wd, frame));
-        Some(&wd.graph)
-    };
     let cx: &'static Cx = std::boxed::Box::leak(std::boxed::Box::new(cx.until(cx.deadline())));
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
@@ -2165,12 +2476,16 @@ fn make_world<'f>(
         pkg_files_cache.push(None);
     }
     collect_dedup_script_units(
-        script_units(world.crates.iter().map(|krate| krate.origin), |unit| graph.units[unit.index()].build_script),
+        script_units(world.crates.iter().map(|krate| krate.origin), |unit| {
+            graph.units.get(unit.index()).and_then(|u| u.build_script)
+        }),
         graph.units.len(),
         &script_scratch,
         |script_id| -> Result<ComputedScript, NamesError> {
             let ran_as = crate::scripts::placement(Some(home), graph, script_id, heap);
-            let script = &graph.units[script_id.index()];
+            let Some(script) = graph.units.get(script_id.index()) else {
+                return Err(NamesError::ListFact { row: script_id.index(), what: "build-script unit id out of range" });
+            };
             let features: &'static [&'static str] = {
                 let mut feat_buf: blaze_own::Vec<&'static str, &Frame> =
                     blaze_own::Vec::with_capacity_in(script.features.len(), &io_scratch);
@@ -2185,7 +2500,7 @@ fn make_world<'f>(
             io_scratch.reset();
             let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 graph,
-                crate::scripts::deps_wasm_graph(ran_as, wasm_graph),
+                None,
                 lock,
                 script_id,
                 |dep_pkg| {
@@ -2222,19 +2537,27 @@ fn make_world<'f>(
                     hasher.finish()
                 }
             };
-            Ok(ComputedScript { ran_as, subject, features, files, deps })
+            Ok(ComputedScript {
+                ran_as,
+                subject,
+                root: script.root.as_str(),
+                package: script.name.as_str(),
+                version: script.version.as_str(),
+                features,
+                files,
+                deps,
+            })
         },
         |at, script_id, computed| {
             placements.push((at, computed.ran_as));
-            let script = &graph.units[script_id.index()];
-            script_roots.push((at, script.root.as_str()));
+            script_roots.push((at, computed.root));
             script_modules.push(crate::script_modules::ScriptModule {
                 subject: computed.subject,
                 crate_at: at,
                 script_unit: script_id,
                 ran_as: computed.ran_as,
-                package: script.name.as_str(),
-                version: script.version.as_str(),
+                package: computed.package,
+                version: computed.version,
                 features: computed.features,
                 files: computed.files,
                 deps: computed.deps,
@@ -2253,13 +2576,16 @@ fn make_world<'f>(
     // Decommit any over-committed span tail pages past the cursor in `NAMES_FRAME` while keeping
     // all live world allocations intact for the remainder of the command.
     frame.trim_tail();
-    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, wasm_graph, placed, lazy_trees, frame, opened })
+    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, placed, lazy_trees, frame, opened })
 }
 
 #[derive(Clone, Copy)]
 struct ComputedScript {
     ran_as: crate::scripts::RanAs,
     subject: ContentId,
+    root: &'static str,
+    package: &'static str,
+    version: &'static str,
     features: &'static [&'static str],
     files: Option<&'static str>,
     deps: Option<&'static str>,
@@ -2347,6 +2673,26 @@ pub(crate) fn crate_scope_source(key: blaze_id::CrateItemKey, proc_macro: bool) 
     }
 }
 
+/// Rule 21: folds [`UnsafePolicy`] into the `CrateScope` source key for non-blessed crates so
+/// toggling `--allow-unsafe` never reuses a cached scope verdict from the opposite policy, while
+/// leaving blessed platform crates and `UnsafePolicy::Allow` byte-identical to [`crate_scope_source`].
+pub(crate) fn crate_scope_source_with_policy(
+    key: blaze_id::CrateItemKey,
+    proc_macro: bool,
+    policy: UnsafePolicy,
+    is_blessed: bool,
+) -> ContentId {
+    if policy.forbids_non_blessed() && !is_blessed {
+        let mut tagged = [0u8; 34];
+        tagged[..32].copy_from_slice(&key.0.0);
+        tagged[32] = u8::from(proc_macro);
+        tagged[33] = policy.tag();
+        ContentId::of(SOURCE_DOMAIN, &tagged)
+    } else {
+        crate_scope_source(key, proc_macro)
+    }
+}
+
 /// The `CrateScope` parts the graph's record names: one per crate of the world, by subject,
 /// its source the same key's digest. Owed (drive.md): every part runs, so a
 /// `#![no_core]` workspace still resolves all 15 toolchain crates cold; a `Need` locates its
@@ -2354,10 +2700,12 @@ pub(crate) fn crate_scope_source(key: blaze_id::CrateItemKey, proc_macro: bool) 
 /// drive needs a part that is located but run only when wanted.
 pub(crate) fn parts(names: &Names<'_>) -> std::vec::Vec<(Name, ContentId), Global> {
     let list = &names.list;
+    let policy = names.unsafe_policy;
     let mut parts = std::vec::Vec::with_capacity(list.len());
     for r in 0..list.len() {
         let key = list.key(r);
-        let source = crate_scope_source(key, CrateGraph::proc_macro(list, r));
+        let is_blessed = is_blessed_platform_crate(CrateGraph::name(list, r), CrateGraph::toolchain(list, r));
+        let source = crate_scope_source_with_policy(key, CrateGraph::proc_macro(list, r), policy, is_blessed);
         parts.push((blaze_drive::key::crate_scope_name(&key), source));
     }
     parts.sort_unstable_by_key(|(name, _)| name.subject);
@@ -2751,7 +3099,7 @@ mod unresolved_tests {
     }
 
     #[test]
-    fn native_script_deps_digest_covers_host_only_path_build_dep_absent_from_wasm_graph() {
+    fn native_script_deps_digest_covers_host_only_path_build_dep() {
         use blaze_manifest::lock::{Lock, LockId};
         use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -2786,25 +3134,19 @@ mod unresolved_tests {
             }
         };
 
-        // Host graph has host-only path build-dep `unix_host_helper`; wasm_graph has NO build-deps.
+        // Host graph has host-only path build-dep `unix_host_helper`.
         let mut host_units = OwnVec::new_in(alloc);
         host_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[("unix_host_helper", 1)]));
         host_units.push(mk_unit(1, "unix_host_helper", UnitKind::Lib, &[]));
         let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
-        let mut wasm_units = OwnVec::new_in(alloc);
-        wasm_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[]));
-        let wasm_graph = UnitGraph { units: wasm_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-
-        // Native placement uses `deps_wasm_graph(RanAs::Native, Some(&wasm_graph)) == None`,
-        // so editing the host-only path build-dep invalidates `deps_digest` and the module subject.
-        let native_wg = crate::scripts::deps_wasm_graph(crate::scripts::RanAs::Native, Some(&wasm_graph));
-        assert!(native_wg.is_none());
-        let d_v1 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, native_wg, &lock, UnitId(0), |id| {
+        // Native placement walks `host_graph` directly, so editing the host-only path build-dep
+        // invalidates `deps_digest` and the module subject.
+        let d_v1 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v1"))
         })
         .expect("ok");
-        let d_v2 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, native_wg, &lock, UnitId(0), |id| {
+        let d_v2 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v2"))
         })
         .expect("ok");
@@ -2813,15 +3155,6 @@ mod unresolved_tests {
         // deps digest is the lookup's own input (`ScriptModule::deps`), so it is the digest that
         // must move here.
         assert_ne!(d_v1, d_v2, "native script deps_digest must change when host-only path build-dep changes");
-
-        // Control: Wasm placement uses `Some(&wasm_graph)`, returning None when wasm closure has zero build-deps.
-        let wasm_wg = crate::scripts::deps_wasm_graph(crate::scripts::RanAs::Wasm, Some(&wasm_graph));
-        assert!(wasm_wg.is_some());
-        let d_wasm = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, wasm_wg, &lock, UnitId(0), |_| {
-            panic!("wasm closure has zero build-deps and must not hash host-only deps")
-        })
-        .expect("ok");
-        assert_eq!(d_wasm, None);
     }
 }
 

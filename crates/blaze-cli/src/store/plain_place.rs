@@ -47,7 +47,7 @@ pub(crate) mod forms;
 /// holds blaze's cache directory tag, the store of each form a blaze on this machine made
 /// ([`STORE_DIR`]), and, from format 4 and before, that store's files directly (the legacy
 /// layout, [`forms`]).
-pub(crate) const STORE_ROOT: &str = "v2/store";
+pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
 
 /// THE PLACE OF THIS BLAZE'S STORE (D160): `v2/store/<forms>`, the forms every blaze must agree
 /// on to read it, named by blaze-cas alone ([`PlaceName::THIS`], `f5s3` today: the store's
@@ -106,10 +106,23 @@ const STORE_TAGS: u64 = 1 << 50;
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
 pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
+/// Uncommitted byte ceiling for a single answer-save batch ([`PlainPlace::put_local_batch_with_crc_par`]).
+/// Commits use zero-copy streamed layout (`set_stream_commits(true)`), so holding up to 128 MiB
+/// lets a full cold answer (~94 MiB of BEP6 pages + headers) land in ONE shared arena and commit
+/// atomically once in `after_answer` instead of fragmenting into 3 redundant mid-loop flushes and
+/// manifest flips, while still bounding arena memory on multi-hundred-MiB monorepos (Rule 18).
+pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 128 << 20;
+
 /// Minimum uncommitted arena size before a stage boundary (`flush_puts_if_large`) flushes eagerly
 /// so large cold-stage arenas (`Names`/`Heads`) free before the next stage allocates while tiny
 /// incremental edits stay in the shared `InArena` and commit once in `after_answer`.
 pub(crate) const STAGE_FLUSH_BYTES: u64 = 16 << 20;
+
+/// Uncommitted byte ceiling below which a zero-slice foreground `after_answer` commit runs
+/// directly on the calling thread (`Serial`) instead of fanning out onto the worker pool, avoiding
+/// thread-pool wake/join latency on 1-line incremental edits (~3-8 records, `< 256 KiB`) while
+/// preserving full parallel hashing/Bloom/TwoValues for larger cold commits.
+pub(crate) const SMALL_COMMIT_BYTES: u64 = 256 << 10;
 
 /// THE PUT PATH'S SEAM (blaze-cas plain/arena.rs, rule 78): where a reader finds a record this
 /// command put and has not committed. `AfterCommit` (today's): each phase commits its puts
@@ -463,6 +476,66 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         Ok(())
     }
 
+    /// Batched local-namespace write path for answer pages and header shards: constructs one `par`
+    /// handle and commits cleanly whenever uncommitted arena bytes cross [`ANSWER_BATCH_COMMIT_BYTES`],
+    /// keeping exact `TwoValues` verification while avoiding per-page `CxPar` / namespace dispatch
+    /// overhead. Returns the number of items written, or `(failed_index, error)` on failure so
+    /// callers can render a rich `TwoValues` clash diagnostic for the exact failing key.
+    pub(crate) fn put_local_batch_par<P: Par>(
+        lent: &Lent<D, StoreAlloc>,
+        items: &[(Key, &[u8])],
+        par: &P,
+    ) -> Result<usize, (usize, PlaceError)> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tag = ReservedTag::Drive.tag();
+        let mut with_crc: blaze_own::Vec<(CasKey, Tag, &[u8], u32), StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
+        if items.len() >= 32 && par.workers() > 1 {
+            let mut crcs: blaze_own::Vec<u32, StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
+            crcs.resize(items.len(), 0);
+            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(8);
+            par.for_each_mut_chunks(crcs.as_mut_slice(), grain, |start, chunk| {
+                for (offset, dst) in chunk.iter_mut().enumerate() {
+                    if let Some(&(key, bytes)) = items.get(start.saturating_add(offset)) {
+                        *dst = blaze_cas::plain::record_crc(&key.0, tag, bytes);
+                    }
+                }
+            });
+            for (&(key, bytes), crc) in items.iter().zip(crcs.into_iter()) {
+                with_crc.push((CasKey(key.0), tag, bytes, crc));
+            }
+        } else {
+            for &(key, bytes) in items {
+                let cas_key = CasKey(key.0);
+                let crc = blaze_cas::plain::record_crc(&cas_key.0, tag, bytes);
+                with_crc.push((cas_key, tag, bytes, crc));
+            }
+        }
+        Self::put_local_batch_with_crc_par(lent, with_crc.as_slice(), par)
+    }
+
+    /// Pre-CRC'd batched local-namespace write path for answer pages and header shards: accepts
+    /// worker-computed `(CasKey, Tag, &[u8], crc)` records (skipping serial CRC-32C on the main
+    /// thread), skips segment probing on a cold store or probes mapped segments in parallel via
+    /// `par`, and commits only when uncommitted arena bytes cross [`ANSWER_BATCH_COMMIT_BYTES`] so
+    /// one cold answer lands without redundant mid-loop flushes while preserving exact `TwoValues`
+    /// checks (Rule 21) and children-before-parent durable commit ordering (Rule 43).
+    pub(crate) fn put_local_batch_with_crc_par<P: Par>(
+        lent: &Lent<D, StoreAlloc>,
+        items: &[(CasKey, Tag, &[u8], u32)],
+        par: &P,
+    ) -> Result<usize, (usize, PlaceError)> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if lent.uncommitted_bytes() > ANSWER_BATCH_COMMIT_BYTES {
+            lent.commit_par(par).map_err(|err| (0, PlaceError::from(err)))?;
+        }
+        lent.put_batch_with_crc(Namespace::LOCAL, items, par)
+            .map_err(|(idx, err)| (idx, PlaceError::from(err)))
+    }
+
     /// A record keyed by its own bytes (an expansion record: `tag` [`ReservedTag::Expansion`]) that many
     /// owners of either namespace may name: equal bytes already held under `key`, this
     /// command's or committed, in any namespace and under any tag (a record a remote fetch
@@ -556,6 +629,22 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
         cas.extend(keys.iter().map(|key| CasKey(key.0)));
         Ok(self.lent.index_beside(CasKey(owner.0), &cas)?)
+    }
+
+    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`PlainPlace::index_beside`]
+    /// (`Lent::index_beside_presorted`).
+    #[allow(dead_code)]
+    pub(crate) fn index_beside_presorted(&self, owner_beside: CasKey, bytes: &[u8], crc: u32) -> Result<CasKey, PlaceError> {
+        Ok(self.lent.index_beside_presorted(owner_beside, bytes, crc)?)
+    }
+
+    /// Batched twin of [`PlainPlace::index_beside_presorted`] (`Lent::index_beside_presorted_batch_par`).
+    pub(crate) fn index_beside_presorted_batch_par<P: Par>(
+        lent: &Lent<D, StoreAlloc>,
+        items: &[(CasKey, &[u8], u32)],
+        par: &P,
+    ) -> Result<(), PlaceError> {
+        Ok(lent.index_beside_presorted_batch_par(items, par)?)
     }
 
     /// The index filed beside `owner` when this store holds one (an index record there, by
@@ -741,8 +830,15 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
     lent.release_lease();
     let committed = {
         let commit_cx = cx.span("store after answer: commit (batch copy, layout copy, segment digest, flip)");
-        let par = super::CxPar::new(&commit_cx);
-        lent.commit_par(&par)?
+        if slices == 0 && lent.uncommitted_bytes() <= SMALL_COMMIT_BYTES {
+            // Fast foreground incremental commit: write only the small incremental segment + root
+            // delta manifest directly on the calling thread without waking worker threads, leaving
+            // index/tier compaction and exit-tail sealing to detached `blaze gc --background`.
+            lent.commit_par(&Serial)?
+        } else {
+            let par = super::CxPar::new(&commit_cx);
+            lent.commit_par(&par)?
+        }
     };
     let first = lent.take_sliced();
     #[cfg(target_os = "macos")]
@@ -911,5 +1007,31 @@ mod qos_tests {
         assert_eq!(done.cleanup.put.after_answer.disk.barriers, 0, "zero foreground barriers on commit");
         assert_eq!(done.qos, super::QosSeen { called_at: Qos::UserInitiated.raw(), ran_at: Qos::UserInitiated.raw() });
         assert_eq!(after, Qos::UserInitiated, "foreground commit never throttles the calling thread onto E-cores");
+    }
+
+    #[test]
+    fn small_incremental_commit_and_batched_put_local_are_crash_durable() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(7, Faults::default());
+        let cfg = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 7777 }, alloc);
+        let lent = open(sim, cfg, alloc).expect("the store opens");
+        let k1 = Key(ContentId::of("batch put", b"k1"));
+        let k2 = Key(ContentId::of("batch put", b"k2"));
+        let k3 = Key(ContentId::of("batch put", b"k3"));
+        let items: [(Key, &[u8]); 3] = [(k1, b"alpha"), (k2, b"beta-payload"), (k3, b"gamma-payload-3")];
+        let written = PlainPlace::put_local_batch_par(&lent, &items, &blaze_cas::plain::Serial).expect("batch put");
+        assert_eq!(written, 3);
+        assert!(lent.uncommitted_bytes() <= super::SMALL_COMMIT_BYTES);
+        let done = after_answer_at(&test_cx(), &lent, 0, AfterAnswerQos::Scoped).expect("small commit");
+        assert_eq!(done.segments_written, 1);
+        assert!(!done.sealed);
+        let sim = lent.into_store().into_driver();
+
+        let cfg2 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(2), nonce: 7778 }, alloc);
+        let reopened = open(sim, cfg2, alloc).expect("reopen after small commit");
+        for (k, expected) in items {
+            let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("durable record");
+            assert_eq!(held.bytes, expected);
+        }
     }
 }

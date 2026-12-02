@@ -111,8 +111,8 @@ macro_rules! path {
 }
 
 impl Path {
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state")]
+    #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
     pub fn new(raw: &str) -> Result<Path, PathError> {
         if let Some(why) = refused(raw, false) {
             // alloc: an error's message.
@@ -142,7 +142,7 @@ impl Path {
     }
 
     /// `self` then `more`: two paths beneath a directory make one beneath it.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "formatting into a String and blaze_core::FileName::new never block")]
     pub fn join(&self, more: &Path) -> Path {
         // alloc: once per path joined.
         let joined = format!("{}/{}", self.as_str(), more.as_str());
@@ -151,7 +151,7 @@ impl Path {
 
     /// Its `/`-separated parts, in order: each non-empty and none `.` or `..` (what
     /// [`Path::new`] holds), so this is std's `components()` with nothing but normal parts.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "char::encode_utf8 uses a 4-byte stack buffer for ASCII '/' and never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn parts(&self) -> core::str::Split<'_, char> {
@@ -159,59 +159,69 @@ impl Path {
     }
 
     /// The last part (std's `file_name`): always there, since a path is never empty.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn file_name(&self) -> &str {
         let text = self.as_str();
-        text.rfind('/').map_or(text, |at| &text[at + 1..])
+        rfind_byte(text.as_bytes(), b'/')
+            .and_then(|at| at.checked_add(1))
+            .and_then(|start| text.get(start..))
+            .unwrap_or(text)
     }
 
     /// The text of the path one part shorter (std's `parent`), `None` for a path of one part:
     /// a relative path's parent is the directory it is joined to, which is no path. The text
     /// is a path by [`Path::new`]'s rule (a prefix of whole parts), and borrowed, so asking
     /// allocates nothing; `Path::new` of it makes one when a caller must own it.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn parent_str(&self) -> Option<&str> {
         let text = self.as_str();
-        text.rfind('/').map(|at| &text[..at])
+        rfind_byte(text.as_bytes(), b'/').and_then(|at| text.get(..at))
     }
 
     /// The last part's text after its last `.` (std's `extension`): `None` when it has no `.`,
     /// or its only `.` is its first byte (`.profile` is a name, not an extension).
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn extension(&self) -> Option<&str> {
         let name = self.file_name();
-        match name.rfind('.') {
+        match rfind_byte(name.as_bytes(), b'.') {
             Some(0) | None => None,
-            Some(at) => Some(&name[at + 1..]),
+            Some(at) => at.checked_add(1).and_then(|start| name.get(start..)),
         }
     }
 
     /// The last part without its [`Path::extension`] and that `.` (std's `file_stem`).
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn file_stem(&self) -> &str {
         let name = self.file_name();
-        match name.rfind('.') {
+        match rfind_byte(name.as_bytes(), b'.') {
             Some(0) | None => name,
-            Some(at) => &name[..at],
+            Some(at) => name.get(..at).unwrap_or(name),
         }
     }
 
     /// The rest of the path after `base`'s parts, when `base` is its first whole parts (std's
     /// `strip_prefix`): `a/bc` is not beneath `a/b`. `None` when it is not beneath `base`, and
     /// when it is `base` itself (the rest would be empty, which is no path).
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn strip_prefix(&self, base: &Path) -> Option<&str> {
-        self.as_str().strip_prefix(base.as_str())?.strip_prefix('/')
+        let text = self.as_str();
+        let base_bytes = base.as_str().as_bytes();
+        let (head, tail) = text.as_bytes().split_at_checked(base_bytes.len())?;
+        if head != base_bytes || tail.first() != Some(&b'/') {
+            return None;
+        }
+        let start = base_bytes.len().checked_add(1)?;
+        text.get(start..)
     }
 
     /// Whether `base`'s parts are this path's first parts, or all of them (std's
@@ -236,6 +246,21 @@ impl Path {
     pub(crate) fn of(name: FileName) -> Path {
         Path(name)
     }
+}
+
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = bytes.len();
+    while let Some(prev) = i.checked_sub(1) {
+        i = prev;
+        if bytes.get(i) == Some(&needle) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 impl fmt::Display for Path {

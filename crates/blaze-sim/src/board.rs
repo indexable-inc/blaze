@@ -229,7 +229,7 @@ const fn u64_of(n: usize) -> u64 {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn pad8(n: usize) -> usize {
-    n.div_ceil(8) * 8
+    n.wrapping_add(7) & !7
 }
 
 impl Shape {
@@ -239,7 +239,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn values_at(&self) -> usize {
-        PLAN_AT + pad8(4 * at(self.given_tapes))
+        PLAN_AT.wrapping_add(pad8(4usize.wrapping_mul(at(self.given_tapes))))
     }
 
     /// Where the current case's tape starts: the end of the plan.
@@ -248,7 +248,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn tape_at(&self) -> usize {
-        self.values_at() + 8 * at(self.given_values)
+        self.values_at().wrapping_add(8usize.wrapping_mul(at(self.given_values)))
     }
 
     #[blaze::pure]
@@ -256,7 +256,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn record_at(&self) -> usize {
-        self.tape_at() + 8 * at(self.record_cap)
+        self.tape_at().wrapping_add(8usize.wrapping_mul(at(self.record_cap)))
     }
 
     #[blaze::pure]
@@ -264,7 +264,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn spans_at(&self) -> usize {
-        self.record_at() + 8 * at(self.record_cap)
+        self.record_at().wrapping_add(8usize.wrapping_mul(at(self.record_cap)))
     }
 
     #[blaze::pure]
@@ -272,7 +272,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn text_at(&self) -> usize {
-        self.spans_at() + 8 * at(self.record_cap)
+        self.spans_at().wrapping_add(8usize.wrapping_mul(at(self.record_cap)))
     }
 
     #[blaze::pure]
@@ -280,7 +280,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn coverage_at(&self) -> usize {
-        self.text_at() + TEXT_CAP
+        self.text_at().wrapping_add(TEXT_CAP)
     }
 
     /// The board's length: where its coverage ends.
@@ -289,7 +289,7 @@ impl Shape {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn end(&self) -> usize {
-        self.coverage_at() + at(self.coverage_bytes)
+        self.coverage_at().wrapping_add(at(self.coverage_bytes))
     }
 
     /// The shape of a plan, every count checked against its cap.
@@ -485,15 +485,19 @@ impl<'b> Plan<'b> {
             return Err(BoardError::Short { len: front.len(), need: end });
         }
         let lengths_end = PLAN_AT + 4 * at(shape.given_tapes);
-        if let Some(stray) = front[lengths_end..shape.values_at()].iter().position(|byte| *byte != 0)
-        {
-            return Err(BoardError::Reserved { at: lengths_end + stray });
+        let reserved = &front[lengths_end..shape.values_at()];
+        let mut stray = 0;
+        while stray < reserved.len() {
+            if reserved[stray] != 0 {
+                return Err(BoardError::Reserved { at: lengths_end + stray });
+            }
+            stray += 1;
         }
         let lengths = &front[PLAN_AT..lengths_end];
         let mut sum: u64 = 0;
         let mut longest = 0;
-        for (index, length) in lengths.chunks_exact(4).enumerate() {
-            let len = le32(length, 0);
+        for index in 0..at(shape.given_tapes) {
+            let len = le32(lengths, 4 * index);
             if len > shape.record_cap {
                 return Err(BoardError::GivenTooLong {
                     tape: capped("given tapes", index, GIVEN_CAP)?,
@@ -587,8 +591,8 @@ impl<'b> GivenTape<'b> {
                 bound: u64_of(out.len()),
             });
         }
-        for (slot, value) in out.iter_mut().zip(self.values()) {
-            *slot = value;
+        for at in 0..len {
+            out[at] = le64(self.values, at * 8);
         }
         Ok(&out[..len])
     }
@@ -851,8 +855,13 @@ impl<'b> Board<'b> {
 
 /// The progress block of `board` (its whole length, checked by `Shape::open`), read.
 fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Progress<'b>, BoardError> {
-    if let Some(stray) = board[PROGRESS_RESERVED..PLAN_AT].iter().position(|byte| *byte != 0) {
-        return Err(BoardError::Reserved { at: PROGRESS_RESERVED + stray });
+    let reserved = &board[PROGRESS_RESERVED..PLAN_AT];
+    let mut stray = 0;
+    while stray < reserved.len() {
+        if reserved[stray] != 0 {
+            return Err(BoardError::Reserved { at: PROGRESS_RESERVED + stray });
+        }
+        stray += 1;
     }
     if board[STATE + 3] != 0 {
         return Err(BoardError::Reserved { at: STATE + 3 });
@@ -878,8 +887,13 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
             return Err(BoardError::Bound { what: "the case of a board with none started", value: u64::from(case), bound: 0 });
         }
         if check == 0 {
-            if let Some(stray) = board[PROGRESS_AT..PLAN_AT].iter().position(|byte| *byte != 0) {
-                return Err(BoardError::Reserved { at: PROGRESS_AT + stray });
+            let progress = &board[PROGRESS_AT..PLAN_AT];
+            let mut stray = 0;
+            while stray < progress.len() {
+                if progress[stray] != 0 {
+                    return Err(BoardError::Reserved { at: PROGRESS_AT + stray });
+                }
+                stray += 1;
             }
             return Ok(Progress::Untouched);
         }
@@ -963,8 +977,8 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
         return Err(BoardError::Reserved { at: CUTS });
     }
     let record_len = le32(board, RECORD_LEN);
-    let spans = le32(board, RECORD_SPANS);
-    for (what, value) in [("a record's values", record_len), ("a record's spans", spans)] {
+    let spans_len = le32(board, RECORD_SPANS);
+    for (what, value) in [("a record's values", record_len), ("a record's spans", spans_len)] {
         if value > shape.record_cap {
             return Err(BoardError::Bound {
                 what,
@@ -974,9 +988,9 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
         }
     }
     let values = &board[shape.record_at()..shape.record_at() + 8 * at(record_len)];
-    let spans = &board[shape.spans_at()..shape.spans_at() + 8 * at(spans)];
-    for span in spans.chunks_exact(8) {
-        let (start, end) = (le32(span, 0), le32(span, 4));
+    let spans = &board[shape.spans_at()..shape.spans_at() + 8 * at(spans_len)];
+    for i in 0..at(spans_len) {
+        let (start, end) = (le32(spans, 8 * i), le32(spans, 8 * i + 4));
         if start > end || end > record_len {
             return Err(BoardError::Bound {
                 what: "a span's end, against its start and the record's values",

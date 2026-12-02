@@ -8,7 +8,7 @@ use blaze_own::{
 };
 
 use crate::ZstdError;
-use crate::xxh64::xxh64;
+use blaze_own::xxhash::xxh64;
 
 /// Maximum raw-content dictionary size (128 KiB, well within both fast 512 KiB and default 2 MiB
 /// LZ77 windows).

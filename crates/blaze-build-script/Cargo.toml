@@ -52,6 +52,8 @@ blaze-fetch.workspace = true
 blaze-sha1.workspace = true
 # git_tests.rs: a path's stable inode, 32-bit FNV-1a (its one home).
 blaze-hash.workspace = true
+# Tests: canonical `.blaze/` checkout and home paths (`blaze_paths`).
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

@@ -22,13 +22,14 @@ use core::fmt;
 use blaze_core::FileName;
 use blaze_core::handle::{Dir, File, ReadWrite, Unflushed};
 use blaze_core::request::{
-    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, OpenOpts, RenameFlushedOpts,
-    RenameUnsyncedOpts, WriteFromOpts,
+    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOutcome, OpenOpts,
+    RenameFlushedOpts, RenameUnsyncedOpts, WriteFromOpts,
 };
 use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
     StateId, StateNode, Stopped, Turn,
 };
+use blaze_own::Share;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 use crate::Key;
@@ -75,6 +76,7 @@ pub struct CasPublished {
 pub enum CasPublishError {
     Fs(FsError),
     Cancelled(CancelReason),
+    UnexpectedState(&'static str),
 }
 
 impl fmt::Display for CasPublishError {
@@ -84,8 +86,16 @@ impl fmt::Display for CasPublishError {
             CasPublishError::Cancelled(reason) => {
                 write!(f, "CAS record publish cancelled ({reason:?})")
             }
+            CasPublishError::UnexpectedState(msg) => {
+                write!(f, "CAS record publish unexpected state: {msg}")
+            }
         }
     }
+}
+
+enum RenameFrom {
+    Flushed(FlushedProof),
+    Unsynced(FileName),
 }
 
 enum State<'io, 'a> {
@@ -110,8 +120,7 @@ enum State<'io, 'a> {
     ClosingBeforeRename {
         tmp: FileName,
         final_name: FileName,
-        proof: Option<FlushedProof>,
-        unsynced_from: Option<FileName>,
+        from: RenameFrom,
     },
     ClosingOnError {
         err: FsError,
@@ -127,6 +136,58 @@ enum State<'io, 'a> {
     RemovingOnCancel {
         reason: CancelReason,
     },
+    ClosingUnexpected {
+        extra: Option<FsRequest<'io, 'a>>,
+        message: &'static str,
+    },
+}
+
+/// Intentionally abandons a linear [`File`] handle without issuing [`FsRequest::Close`] ONLY under
+/// the [`CasPublishPlant::SkipCloseOnError`] DST planted-bug seam, so `DriverHandler::finish_task`
+/// proves it catches leaked handles (rules 43 & 53).
+#[blaze::consumes]
+#[inline]
+fn abandon_file_for_planted_bug(_file: File<'_, Unflushed>) {}
+
+fn cleanup_unexpected_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
+    match answer {
+        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+            filled.buf.release();
+            None
+        }
+        FsAnswer::ReadInto(Err(be))
+        | FsAnswer::ReadAll(Err(be))
+        | FsAnswer::Written(Err(be))
+        | FsAnswer::WrittenDurable(Err(be)) => {
+            be.buf.release();
+            None
+        }
+        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+            buf.release();
+            None
+        }
+        FsAnswer::OpenedWrite(Err(_))
+        | FsAnswer::OpenedRead(Err(_))
+        | FsAnswer::Closed(_)
+        | FsAnswer::Read(_)
+        | FsAnswer::Renamed(_)
+        | FsAnswer::SyncedDir(_)
+        | FsAnswer::Stat(_)
+        | FsAnswer::Listed(_)
+        | FsAnswer::Removed(_)
+        | FsAnswer::MadeDir(_)
+        | FsAnswer::RemovedDir(_)
+        | FsAnswer::Truncated(_)
+        | FsAnswer::Locked(Ok(LockOutcome::Contended))
+        | FsAnswer::Locked(Err(_))
+        | FsAnswer::Unlocked(_)
+        | FsAnswer::CopiedData(_) => None,
+    }
 }
 
 /// Explicit typestate sans-IO machine publishing one content-addressed CAS record durably over
@@ -143,7 +204,7 @@ impl<'io, 'a> CasRecordPublishMachine<'io, 'a, NoPlant> {
     /// Creates a production [`CasRecordPublishMachine`] with zero planted bugs.
     #[inline]
     pub fn new(opts: CasPublishOpts<'io, 'a>) -> Self {
-        let bytes = opts.record_buf.len() as u64;
+        let bytes = u64::try_from(opts.record_buf.len()).unwrap_or(u64::MAX);
         Self {
             dir: opts.dir,
             key: opts.key,
@@ -162,7 +223,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> CasRecordPublishMachine<'io, 'a, P> {
     /// Creates a [`CasRecordPublishMachine`] carrying a planted-bug seam for DST controls.
     #[inline]
     pub fn with_plant(opts: CasPublishOpts<'io, 'a>, plant: P) -> Self {
-        let bytes = opts.record_buf.len() as u64;
+        let bytes = u64::try_from(opts.record_buf.len()).unwrap_or(u64::MAX);
         Self {
             dir: opts.dir,
             key: opts.key,
@@ -187,7 +248,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
         match state {
             State::Init { tmp, final_name, record_buf } => {
                 let req = dir.open_write(OpenOpts {
-                    path: tmp.clone(),
+                    path: tmp.share(),
                     create: true,
                     truncate: true,
                 });
@@ -202,16 +263,46 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     },
                 }
             }
-            State::Opening { .. }
-            | State::Writing { .. }
-            | State::Flushing { .. }
+            State::Opening { record_buf, .. } => {
+                record_buf.release();
+                Turn::Fail(CasPublishError::UnexpectedState(
+                    "CasRecordPublishMachine::start called on Opening state",
+                ))
+            }
+            State::Writing { file, .. } => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected {
+                        extra: None,
+                        message: "CasRecordPublishMachine::start called on non-Init state",
+                    },
+                    plant,
+                },
+            },
+            State::ClosingUnexpected { extra: Some(req), message } => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected { extra: None, message },
+                    plant,
+                },
+            },
+            State::Flushing { .. }
             | State::ClosingBeforeRename { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
             | State::SyncingDir
             | State::ClosingOnCancel { .. }
-            | State::RemovingOnCancel { .. } => {
-                unreachable!("CasRecordPublishMachine::start called on non-Init state")
+            | State::RemovingOnCancel { .. }
+            | State::ClosingUnexpected { extra: None, .. } => {
+                Turn::Fail(CasPublishError::UnexpectedState(
+                    "CasRecordPublishMachine::start called on non-Init state",
+                ))
             }
         }
     }
@@ -253,10 +344,9 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                             key,
                             bytes,
                             state: State::ClosingBeforeRename {
-                                tmp: tmp.clone(),
+                                tmp: tmp.share(),
                                 final_name,
-                                proof: None,
-                                unsynced_from: Some(tmp),
+                                from: RenameFrom::Unsynced(tmp),
                             },
                             plant,
                         },
@@ -277,7 +367,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             (State::Writing { file, .. }, FsAnswer::Written(Err(buf_err))) => {
                 buf_err.buf.release();
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    abandon_file_for_planted_bug(file);
                     Turn::Fail(CasPublishError::Fs(buf_err.error))
                 } else {
                     Turn::Ask {
@@ -293,7 +383,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                 }
             }
             (State::Flushing { final_name }, FsAnswer::Flushed(Ok((file, proof)))) => {
-                let tmp = proof.path().clone();
+                let tmp = proof.path().share();
                 Turn::Ask {
                     request: FsRequest::Close(file.close()),
                     next: Self {
@@ -303,8 +393,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                         state: State::ClosingBeforeRename {
                             tmp,
                             final_name,
-                            proof: Some(proof),
-                            unsynced_from: None,
+                            from: RenameFrom::Flushed(proof),
                         },
                         plant,
                     },
@@ -312,7 +401,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             }
             (State::Flushing { .. }, FsAnswer::Flushed(Err((file, err)))) => {
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    abandon_file_for_planted_bug(file);
                     Turn::Fail(CasPublishError::Fs(err))
                 } else {
                     Turn::Ask {
@@ -328,10 +417,10 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                 }
             }
             (
-                State::ClosingBeforeRename { final_name, proof, unsynced_from, .. },
+                State::ClosingBeforeRename { final_name, from, .. },
                 FsAnswer::Closed(Ok(())),
-            ) => {
-                if let Some(flushed) = proof {
+            ) => match from {
+                RenameFrom::Flushed(flushed) => {
                     let req = dir.rename_flushed(RenameFlushedOpts { flushed, to: final_name });
                     Turn::Ask {
                         request: FsRequest::RenameFlushed(req),
@@ -343,9 +432,8 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                             plant,
                         },
                     }
-                } else {
-                    let from = unsynced_from
-                        .expect("planted SkipFlushBeforeRename always carries unsynced_from");
+                }
+                RenameFrom::Unsynced(from) => {
                     let req = dir.rename_unsynced(RenameUnsyncedOpts { from, to: final_name });
                     Turn::Ask {
                         request: FsRequest::RenameUnsynced(req),
@@ -358,7 +446,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                         },
                     }
                 }
-            }
+            },
             (State::ClosingBeforeRename { .. }, FsAnswer::Closed(Err(err)))
             | (State::Renaming { .. }, FsAnswer::Renamed(Err(err)))
             | (State::SyncingDir, FsAnswer::SyncedDir(Err(err))) => {
@@ -387,7 +475,65 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             (State::RemovingOnCancel { reason }, FsAnswer::Removed(_)) => {
                 Turn::Fail(CasPublishError::Cancelled(reason))
             }
-            _ => unreachable!("FsAnswer always matches active waiting state"),
+            (
+                State::ClosingUnexpected { extra: Some(req), message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected { extra: None, message },
+                    plant,
+                },
+            },
+            (
+                State::ClosingUnexpected { extra: None, message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Fail(CasPublishError::UnexpectedState(message)),
+            (state, answer) => {
+                const MSG: &str = "FsAnswer did not match active waiting state";
+                let first = match state {
+                    State::Init { record_buf, .. } | State::Opening { record_buf, .. } => {
+                        record_buf.release();
+                        None
+                    }
+                    State::Writing { file, .. } => Some(FsRequest::Close(file.close())),
+                    State::ClosingUnexpected { extra, .. } => extra,
+                    State::Flushing { .. }
+                    | State::ClosingBeforeRename { .. }
+                    | State::ClosingOnError { .. }
+                    | State::Renaming { .. }
+                    | State::SyncingDir
+                    | State::ClosingOnCancel { .. }
+                    | State::RemovingOnCancel { .. } => None,
+                };
+                let second = cleanup_unexpected_answer(answer);
+                match (first, second) {
+                    (Some(req), extra) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            key,
+                            bytes,
+                            state: State::ClosingUnexpected { extra, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, Some(req)) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            key,
+                            bytes,
+                            state: State::ClosingUnexpected { extra: None, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, None) => Turn::Fail(CasPublishError::UnexpectedState(MSG)),
+                }
+            }
         }
     }
 
@@ -435,12 +581,25 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                 record_buf.release();
                 CancelAction::Abandon
             }
+            State::ClosingUnexpected { extra: Some(req), message } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self {
+                        dir,
+                        key,
+                        bytes,
+                        state: State::ClosingUnexpected { extra: None, message },
+                        plant,
+                    },
+                })
+            }
             State::Flushing { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
             | State::SyncingDir
             | State::ClosingOnCancel { .. }
-            | State::RemovingOnCancel { .. } => CancelAction::Abandon,
+            | State::RemovingOnCancel { .. }
+            | State::ClosingUnexpected { extra: None, .. } => CancelAction::Abandon,
         }
     }
 }
@@ -657,15 +816,13 @@ pub fn cas_publish_graph() -> MachineGraph<'static> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_core::FileName;
     use blaze_core::handle::{ExitKind, TaskId};
     use blaze_core::request::{DmaBuf, DriverHandlerError, FsError, SimHandler};
     use blaze_core::sim::{Faults, Sim};
     use blaze_ids::Hasher;
     use blaze_machine::{DriveError, DriveOpts, drive, emit_lean, verify_graph};
-    use blaze_own::{Erased, FixedString, with_brand};
+    use blaze_own::{FixedString, Vec as OwnVec, testing::heap, with_brand};
 
     use super::{
         CasPublishError, CasPublishOpts, CasPublishPlant, CasPublished, CasRecordPublishMachine,
@@ -697,14 +854,15 @@ mod tests {
 
     #[test]
     fn cas_publish_machine_commits_durably_over_sim_handler_with_zero_leaks() {
-        let alloc = blaze_own::Alloc::global();
+        let h = heap();
+        let alloc = h.alloc();
 
         // Multi-sector payload (2048 bytes = 4 sectors) so an unflushed crash tears visibly.
-        let mut payload = std::vec::Vec::with_capacity(2048);
+        let mut payload = OwnVec::with_capacity_in(2048, alloc);
         for i in 0..2048usize {
             payload.push(((i.wrapping_mul(37)) ^ 0xA5) as u8);
         }
-        let key = Key(Hasher::new("cas publish test").update(&payload).finish());
+        let key = Key(Hasher::new("cas publish test").update(payload.as_slice()).finish());
         let tmp = FileName::new("cas/seg-0001.tmp").expect("valid tmp name");
         let final_name = FileName::new("cas/seg-0001.obj").expect("valid final name");
 
@@ -712,7 +870,7 @@ mod tests {
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
             let root = handler.root();
-            let record_buf = DmaBuf::from_slice_in(&payload, alloc);
+            let record_buf = DmaBuf::from_slice_in(payload.as_slice(), alloc);
             let machine = CasRecordPublishMachine::new(CasPublishOpts {
                 dir: root,
                 key,
@@ -728,7 +886,7 @@ mod tests {
         // Power cut after commit: exact record bytes MUST survive crash intact.
         sim.crash();
         assert!(sim.exists(&final_name), "published CAS record missing after crash");
-        assert_eq!(sim.contents(&final_name), payload);
+        assert_eq!(sim.contents(&final_name), payload.as_slice());
         assert!(!sim.exists(&tmp), "temp file should no longer exist after rename");
 
         // Planted-bug control: SkipFlushBeforeRename loses or tears durability across crash seeds.
@@ -738,7 +896,7 @@ mod tests {
             with_brand(|brand| {
                 let mut handler = SimHandler::new(&mut planted_sim, TaskId(2), brand, alloc);
                 let root = handler.root();
-                let record_buf = DmaBuf::from_slice_in(&payload, alloc);
+                let record_buf = DmaBuf::from_slice_in(payload.as_slice(), alloc);
                 let machine = CasRecordPublishMachine::with_plant(
                     CasPublishOpts {
                         dir: root,
@@ -754,7 +912,7 @@ mod tests {
                 assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
             });
             planted_sim.crash();
-            if !planted_sim.exists(&final_name) || planted_sim.contents(&final_name) != payload {
+            if !planted_sim.exists(&final_name) || planted_sim.contents(&final_name) != payload.as_slice() {
                 caught_durability_loss = true;
                 break;
             }
@@ -767,7 +925,8 @@ mod tests {
 
     #[test]
     fn cas_publish_machine_closes_handle_on_fault_and_planted_control_triggers_leak_error() {
-        let alloc = blaze_own::Alloc::global();
+        let h = heap();
+        let alloc = h.alloc();
 
         let payload = [0x5Au8; 1024];
         let key = Key(Hasher::new("cas fault test").update(&payload).finish());

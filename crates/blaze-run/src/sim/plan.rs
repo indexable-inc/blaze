@@ -499,6 +499,8 @@ fn postings_refuse_rows_out_of_order() {
 
 #[test]
 fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
     // Deliberately assign higher TestId hashes to suite 0 (rows 0..3) and lower TestId hashes to
     // suite 1 (rows 3..6) so hash-based tie-breaking would scramble suites while asked-order
     // tie-breaking keeps suite 0 together before starting suite 1.
@@ -510,17 +512,13 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         TestId([0x20; 32]),
         TestId([0x30; 32]),
     ];
-    let asked: Vec<Asked<'static>> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, &test)| Asked {
-            test,
-            path: if i < 3 { "s0::t" } else { "s1::t" },
-            ignore: None,
-            should_panic: ShouldPanic::No,
-            bench: false,
-        })
-        .collect();
+    let asked: [Asked<'static>; 6] = core::array::from_fn(|i| Asked {
+        test: ids[i],
+        path: if i < 3 { "s0::t" } else { "s1::t" },
+        ignore: None,
+        should_panic: ShouldPanic::No,
+        bench: false,
+    });
     let config = Config {
         width: 2,
         deadline: DEADLINE,
@@ -530,12 +528,12 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         filter: Filter::All,
         skip: &NO_SKIP,
     };
-    let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("plan");
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut out = Own::new_in(alloc);
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
-    let mut started: Vec<TestId> = Vec::new();
+    let mut started: Own<TestId, _> = Own::new_in(alloc);
     for step in 0..3u64 {
-        let mut batch = Vec::new();
+        let mut batch: Own<TestId, _> = Own::new_in(alloc);
         for effect in out.as_slice() {
             if let Effect::Start { test, .. } = *effect {
                 started.push(test);
@@ -553,10 +551,10 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
             .expect("ended");
         }
     }
-    assert_eq!(started, ids, "cold tests must start in asked order so multi-suite runs stay grouped by suite");
+    assert_eq!(started.as_slice(), ids.as_slice(), "cold tests must start in asked order so multi-suite runs stay grouped by suite");
 
     // Warm tests with known durations still prioritize longer-running tests first (LPT).
-    let mut kept = vec![
+    let mut kept = [
         Kept { test: ids[0], last: Last::Failed, micros: 50 },
         Kept { test: ids[3], last: Last::Failed, micros: 5_000 },
         Kept { test: ids[4], last: Last::Failed, micros: 100 },
@@ -564,7 +562,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     kept.sort_by_key(|row| row.test);
     let mut warm = Plan::new(
         Config { width: 1, ..config },
-        blaze_own::testing::heap().alloc(),
+        alloc,
     )
     .expect("warm plan");
     out.clear();

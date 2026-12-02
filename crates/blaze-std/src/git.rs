@@ -59,17 +59,7 @@ impl fmt::Display for RepoError {
 
 impl core::error::Error for RepoError {}
 
-impl From<FsError> for RepoError {
-    fn from(e: FsError) -> RepoError {
-        RepoError::Fs(e)
-    }
-}
-
-impl From<GitError> for RepoError {
-    fn from(e: GitError) -> RepoError {
-        RepoError::Git(e)
-    }
-}
+crate::enum_from!(RepoError { Fs(FsError), Git(GitError) });
 
 /// Capability handle to an opened Git repository (normal, linked worktree, or bare).
 pub struct Repo {

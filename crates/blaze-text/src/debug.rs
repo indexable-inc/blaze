@@ -153,6 +153,8 @@ struct Parts {
 enum Form {
     /// The type's own [`DebugForm`].
     Own(DynMetadata<dyn DebugForm>),
+    /// A type's `core::fmt::Debug` impl when reflection cannot read its variants/fields.
+    CoreDebug(DynMetadata<dyn core::fmt::Debug>),
     Bool,
     Char,
     Unsigned(usize),
@@ -184,6 +186,20 @@ unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plan
             Form::Own(own) => {
                 let value: &dyn DebugForm = &*ptr::from_raw_parts::<dyn DebugForm>(at.cast::<()>(), own);
                 value.debug_form(out);
+            }
+            Form::CoreDebug(dbg) => {
+                use core::fmt::Write as _;
+                struct PutFmt<'a>(&'a mut dyn Put);
+                impl core::fmt::Write for PutFmt<'_> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        self.0.put_str(s);
+                        Ok(())
+                    }
+                }
+                let value: &dyn core::fmt::Debug = &*ptr::from_raw_parts::<dyn core::fmt::Debug>(at.cast::<()>(), dbg);
+                let pretty = out.pretty();
+                let mut sink = PutFmt(out);
+                let _ = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
             }
             Form::Bool =>_ = out.bool(at.cast::<bool>().read()),
             Form::Char => char_debug(at.cast::<char>().read(), out),
@@ -403,8 +419,15 @@ fn form_of(id: TypeId, name: &'static str) -> Form {
             let count = id.variants();
             Form::Enum { type_name: name, variants: variants_of(id, count, name) }
         }
-        TypeKind::Enum => refuse_enum(id, name),
-        _ => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
+        TypeKind::Enum => match id.trait_info_of::<dyn core::fmt::Debug>() {
+            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
+            None => refuse_enum(id, name),
+        },
+        _ => match id.trait_info_of::<dyn core::fmt::Debug>() {
+            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
+            None if starts_with(name, "pattern_type!(usize is ") => Form::Unsigned(size),
+            None => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
+        },
     }
 }
 

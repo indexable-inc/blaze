@@ -177,8 +177,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut local_names: Vec<Option<Name>, Alloc<'a>> = Vec::with_capacity_in(pat_count, alloc);
         local_names.resize(pat_count, None);
         for (i, pat) in self.body.pats.iter().enumerate() {
-            if let Pat::Bind { name, .. } = *pat {
-                local_names[i] = Some(name);
+            if let Pat::Bind { name, .. } = *pat
+                && let Some(slot) = local_names.get_mut(i)
+            {
+                *slot = Some(name);
             }
         }
 
@@ -239,27 +241,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Step::Combine { expr, count, check_ty } => {
-                    let count = count as usize;
+                    let count = usize::try_from(count).unwrap_or(usize::MAX);
                     if count == 0 {
                         val_marks.push(val_pool.len());
                         continue;
                     }
                     let base_idx = val_marks.len().saturating_sub(count);
-                    let base = val_marks[base_idx];
+                    let base = val_marks.get(base_idx).copied().unwrap_or(val_pool.len());
                     val_marks.truncate(base_idx + 1);
-                    if check_ty {
-                        let ty = self.expr_ty[expr.ix()];
-                        if !self.ty_may_borrow(ty)? {
-                            val_pool.truncate(base);
-                            continue;
-                        }
+                    if check_ty
+                        && let Some(&ty) = self.expr_ty.get(expr.ix())
+                        && !self.ty_may_borrow(ty)?
+                    {
+                        val_pool.truncate(base);
+                        continue;
                     }
                     dedup_tail(&mut val_pool, base);
                 }
                 Step::FinishRef { operand } => {
                     let base = val_marks.last().copied().unwrap_or(val_pool.len());
                     if let Some(root_local) = self.place_root_local(operand)? {
-                        if !val_pool[base..].contains(&root_local) {
+                        if !val_pool.get(base..).is_some_and(|s| s.contains(&root_local)) {
                             val_pool.push(root_local);
                         }
                     }
@@ -288,7 +290,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let mut init_locals: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
                     if init.is_some() {
                         if let Some(mark) = val_marks.pop() {
-                            init_locals.extend_from_slice(&val_pool[mark..]);
+                            if let Some(slice) = val_pool.get(mark..) {
+                                init_locals.extend_from_slice(slice);
+                            }
                             val_pool.truncate(mark);
                         }
                     }
@@ -320,7 +324,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // Stack has `[lhs_res, rhs_res]` (rhs on top).
                     let mut rhs_locals: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
                     if let Some(mark) = val_marks.pop() {
-                        rhs_locals.extend_from_slice(&val_pool[mark..]);
+                        if let Some(slice) = val_pool.get(mark..) {
+                            rhs_locals.extend_from_slice(slice);
+                        }
                         val_pool.truncate(mark);
                     }
                     if let Some(mark) = val_marks.pop() {
@@ -328,7 +334,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     if let Some(p) = self.plain_local(lhs)? {
                         state.retain(|edge| edge.holder != p);
-                        if self.ty_may_borrow(self.local_ty[p.ix()])? {
+                        if let Some(&ty) = self.local_ty.get(p.ix())
+                            && self.ty_may_borrow(ty)?
+                        {
                             for &local in rhs_locals.iter() {
                                 push_edge(&mut state, BorrowEdge { holder: p, local, crossed_do: false });
                             }
@@ -337,43 +345,51 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     val_marks.push(val_pool.len());
                 }
                 Step::BranchSnapshot { join_idx, capture_scrutinee } => {
-                    let j = &mut joins[join_idx];
-                    j.before.clear();
-                    j.before.extend_from_slice(&state);
-                    if capture_scrutinee {
-                        j.scrutinee_locals.clear();
-                        if let Some(mark) = val_marks.pop() {
-                            j.scrutinee_locals.extend_from_slice(&val_pool[mark..]);
-                            val_pool.truncate(mark);
+                    if let Some(j) = joins.get_mut(join_idx) {
+                        j.before.clear();
+                        j.before.extend_from_slice(&state);
+                        if capture_scrutinee {
+                            j.scrutinee_locals.clear();
+                            if let Some(mark) = val_marks.pop() {
+                                if let Some(slice) = val_pool.get(mark..) {
+                                    j.scrutinee_locals.extend_from_slice(slice);
+                                }
+                                val_pool.truncate(mark);
+                            }
                         }
                     }
                 }
                 Step::BindArmPat { pat, scrutinee, join_idx } => {
                     let scrutinee_root = self.place_root_local(scrutinee)?;
                     let mut locals: Vec<PatId, Alloc<'a>> = Vec::new_in(alloc);
-                    locals.extend_from_slice(&joins[join_idx].scrutinee_locals);
+                    if let Some(j) = joins.get(join_idx) {
+                        locals.extend_from_slice(&j.scrutinee_locals);
+                    }
                     self.bind_pat_borrows(pat, &locals, scrutinee_root, &mut state)?;
                 }
                 Step::BranchStart { join_idx } => {
                     state.clear();
-                    state.extend_from_slice(&joins[join_idx].before);
+                    if let Some(j) = joins.get(join_idx) {
+                        state.extend_from_slice(&j.before);
+                    }
                 }
                 Step::BranchEnd { join_idx } => {
-                    let j = &mut joins[join_idx];
-                    if let Some(mark) = val_marks.pop() {
-                        for &local in &val_pool[mark..] {
-                            if !j.result_locals.contains(&local) {
-                                j.result_locals.push(local);
+                    if let Some(j) = joins.get_mut(join_idx) {
+                        if let Some(mark) = val_marks.pop() {
+                            for &local in val_pool.get(mark..).unwrap_or(&[]) {
+                                if !j.result_locals.contains(&local) {
+                                    j.result_locals.push(local);
+                                }
                             }
+                            val_pool.truncate(mark);
                         }
-                        val_pool.truncate(mark);
-                    }
-                    if !j.any_done {
-                        j.joined.clear();
-                        j.joined.extend_from_slice(&state);
-                        j.any_done = true;
-                    } else {
-                        merge_states(&mut j.joined, &state);
+                        if !j.any_done {
+                            j.joined.clear();
+                            j.joined.extend_from_slice(&state);
+                            j.any_done = true;
+                        } else {
+                            merge_states(&mut j.joined, &state);
+                        }
                     }
                 }
                 Step::BranchRestore { join_idx, restore_scrutinee } => {
@@ -397,7 +413,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     let base = val_pool.len();
                     val_marks.push(base);
-                    if self.ty_may_borrow(self.expr_ty[expr.ix()])? {
+                    if let Some(&ty) = self.expr_ty.get(expr.ix())
+                        && self.ty_may_borrow(ty)?
+                    {
                         val_pool.extend_from_slice(&j.result_locals);
                     }
                 }
@@ -406,7 +424,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(mark) = val_marks.pop() {
                         val_pool.truncate(mark);
                     }
-                    let pre = &loop_saves[saved_idx];
+                    let Some(pre) = loop_saves.get(saved_idx) else {
+                        return Err(CheckError::Malformed(crate::error::Malformed::Expr(body)).into());
+                    };
                     let mut next: Vec<BorrowEdge, Alloc<'a>> = Vec::with_capacity_in(pre.len() + state.len(), alloc);
                     next.extend_from_slice(pre);
                     merge_states(&mut next, &state);
@@ -507,13 +527,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if edge.crossed_do {
                                 self.emit_local_borrow(edge.local, local_names, at, emitted);
                             }
-                            if !val_pool[base..].contains(&edge.local) {
+                            if !val_pool.get(base..).is_some_and(|s| s.contains(&edge.local)) {
                                 val_pool.push(edge.local);
                             }
                         }
                     }
                     if let Some(rl) = autoref_local {
-                        if !val_pool[base..].contains(&rl) {
+                        if !val_pool.get(base..).is_some_and(|s| s.contains(&rl)) {
                             val_pool.push(rl);
                         }
                     }
@@ -632,7 +652,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::Call { callee, args } => {
                 let arg_list = self.body.expr_list(args)?;
-                steps.push(Step::Combine { expr: e, count: (1 + arg_list.len()) as u32, check_ty: true });
+                let count = u32::try_from(1 + arg_list.len()).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                steps.push(Step::Combine { expr: e, count, check_ty: true });
                 for &a in arg_list.iter().rev() {
                     steps.push(Step::Eval { expr: a, as_place_write: false });
                 }
@@ -640,7 +661,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::MethodCall { receiver, args, .. } => {
                 let arg_list = self.body.expr_list(args)?;
-                steps.push(Step::Combine { expr: e, count: (1 + arg_list.len()) as u32, check_ty: true });
+                let count = u32::try_from(1 + arg_list.len()).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                steps.push(Step::Combine { expr: e, count, check_ty: true });
                 for &a in arg_list.iter().rev() {
                     steps.push(Step::Eval { expr: a, as_place_write: false });
                 }
@@ -679,7 +701,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                 let list = self.body.expr_list(elems)?;
-                steps.push(Step::Combine { expr: e, count: list.len() as u32, check_ty: true });
+                let count = u32::try_from(list.len()).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                steps.push(Step::Combine { expr: e, count, check_ty: true });
                 for &x in list.iter().rev() {
                     steps.push(Step::Eval { expr: x, as_place_write: false });
                 }
@@ -691,8 +714,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 let inits = self.body.field_init_list(fields)?;
                 let base_expr = base.expr();
-                let count = inits.len() + usize::from(base_expr.is_some());
-                steps.push(Step::Combine { expr: e, count: count as u32, check_ty: true });
+                let count = u32::try_from(inits.len() + usize::from(base_expr.is_some())).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                steps.push(Step::Combine { expr: e, count, check_ty: true });
                 if let Some(b) = base_expr {
                     steps.push(Step::Eval { expr: b, as_place_write: false });
                 }
@@ -777,7 +800,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
                         }
                     }
-                    if self.ty_may_borrow(self.local_ty[p.ix()])? {
+                    if let Some(&ty) = self.local_ty.get(p.ix())
+                        && self.ty_may_borrow(ty)?
+                    {
                         for &local in init_locals {
                             push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
                         }
@@ -848,12 +873,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn has_deref_adjust(&self, e: ExprId) -> bool {
         let kinds = self.adjust.column::<1>();
-        self.adjust.rows_rev(e).any(|i| matches!(kinds[i], AdjustKind::Deref { .. }))
+        self.adjust.rows_rev(e).any(|i| matches!(kinds.get(i), Some(AdjustKind::Deref { .. })))
     }
 
     fn has_borrow_adjust(&self, e: ExprId) -> bool {
         let kinds = self.adjust.column::<1>();
-        self.adjust.rows_rev(e).any(|i| matches!(kinds[i], AdjustKind::Borrow { .. }))
+        self.adjust.rows_rev(e).any(|i| matches!(kinds.get(i), Some(AdjustKind::Borrow { .. })))
     }
 
     /// Whether a settled type `ty` can hold a reference/pointer (i.e. a borrow of a local).
@@ -1010,9 +1035,11 @@ fn merge_states(dst: &mut Vec<BorrowEdge, Alloc<'_>>, src: &[BorrowEdge]) {
 fn dedup_tail(pool: &mut Vec<PatId, Alloc<'_>>, base: usize) {
     let mut write = base;
     for read in base..pool.len() {
-        let p = pool[read];
-        if !pool[base..write].contains(&p) {
-            pool[write] = p;
+        let Some(&p) = pool.get(read) else { break };
+        if !pool.get(base..write).is_some_and(|s| s.contains(&p)) {
+            if let Some(slot) = pool.get_mut(write) {
+                *slot = p;
+            }
             write += 1;
         }
     }

@@ -187,7 +187,7 @@ fn reader(f: &Fixture) -> NamesRecords<'static> {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
-    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
 fn logged(records: &Records<'_>) -> Vec<String> {

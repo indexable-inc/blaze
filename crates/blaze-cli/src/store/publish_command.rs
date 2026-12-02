@@ -140,6 +140,7 @@ pub(crate) mod trusted {
         let alloc = *lent.alloc();
         let mut walked = std::vec::Vec::new_in(alloc);
         published::walk_toolchain(lent, toolchain, &mut walked)?;
+        let counts = published::summarize_toolchain_records(&walked);
         let dir = fs.open_dir(cx, &Path::new(origin)?)?;
         let set_dir = folder::set_dir(cx, &dir, &set)?;
         let plan = folder::plan(cx, &set_dir, &set, &walked, &signer, alloc)?;
@@ -157,6 +158,21 @@ pub(crate) mod trusted {
                 signer.public(),
             ),
         )?;
+        if counts.has_std_bstd_artifacts() {
+            out.line(
+                cx,
+                format_args!(
+                    "  std+bstd public closure: {} typed, {} bzir01, {} blzlir02, {} sota, {} code-entries, {} expansions, {} drive",
+                    counts.typed,
+                    counts.body_ir,
+                    counts.lir,
+                    counts.sota_code,
+                    counts.code_entries,
+                    counts.expansions,
+                    counts.drive_other,
+                ),
+            )?;
+        }
         Ok(Status::OK)
     }
 }

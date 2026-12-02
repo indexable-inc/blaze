@@ -298,9 +298,6 @@ fn rows_of<'a>(members: &[Member02<'_>], alloc: Alloc<'a>) -> AVec<'a, Row> {
 /// Exports `program` for `platform` from its `bzcode02` records: the file's bytes replace `out`'s
 /// contents. The same input gives the same bytes on every machine.
 pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<Exported, ExportError> {
-    if platform == Platform::Wasm64 {
-        return Err(ExportError::Wasm64RequiresWasmProgram);
-    }
     let has = |symbol: Symbol| program.functions.iter().any(|f| f.symbol == symbol);
     let main = main_of(program.entry);
     if !matches!(program.entry, Entry::Hosted { .. }) && !has(main) {
@@ -334,14 +331,17 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let (plan, initial_root) = match platform {
         Platform::MacosArm64 => (macho::plan(), 0u64),
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
     let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;
-    let laid = lay_out_records_with_tls(&members, program.data, start.entry, program.profile, plan, room, tls_plan, init_plan, alloc)?;
+    let ver_tail = match platform {
+        Platform::MacosArm64 => u64::try_from(crate::input::DEFAULT_PRODUCER.len() + 1).unwrap_or(u64::MAX),
+        Platform::LinuxArm64 => 0,
+    };
+    let laid = lay_out_records_with_tls(&members, program.data, start.entry, program.profile, plan, room.saturating_add(ver_tail), tls_plan, init_plan, alloc)?;
     let eh = eh_sections_rows(&laid, &unwinds, program.personality, platform, alloc)?;
     let panics = match program.panic {
         Panic::Unwind => Panics::Unwind { functions: eh.functions },
@@ -351,7 +351,6 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
     let identity = match platform {
         Platform::MacosArm64 => macho::write(&laid, &eh, program.name, &seed, out, alloc)?,
         Platform::LinuxArm64 => elf::write(&laid, &eh, &seed, out, alloc)?,
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let (mut functions, mut folded, mut fast, mut optimized, mut made_count) = (0u32, 0u32, 0u32, 0u32, 0u32);
     for p in laid.placed.iter() {

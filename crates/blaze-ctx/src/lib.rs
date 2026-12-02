@@ -44,12 +44,13 @@ pub use format::{
 };
 pub use graph::{EdgeKind, ExpandedNeighbor, GraphEdge, expand_1hop};
 pub use search::{
-    AreaDoc, AreaExport, AreaNote, AreaReport, DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_HITS, HybridWeights, NodeKind,
-    OutlineEntry, OutlineReport, QueryOpts, SearchError, SearchHit, SearchResult, SectionHit, area_report, doc_outline,
-    estimate_tokens, extract_trigrams, search, tokenize,
+    AREA_KB_BUDGET_TOKENS, AREA_KB_MAX_ENTRIES, AreaDoc, AreaExport, AreaNote, AreaOpts, AreaReport,
+    DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_HITS, HybridWeights, NodeKind, OutlineEntry, OutlineReport,
+    QUERY_KB_BUDGET_PCT, QUERY_KB_MAX_ENTRIES, QueryOpts, SearchError, SearchHit, SearchResult, SectionHit,
+    area_report, doc_outline, estimate_tokens, extract_trigrams, search, tokenize,
 };
 pub use tree::{
     AgentNoteNode, CacheError, CrateNode, CrateSnapshot, CrateStatus, CtxIndex, DocNode, DocStatus, DomainSummary,
-    ExportItem, FileSnapshot, HeadingSlice, IndexStats, NoteKind, RepoSnapshot, SCHEMA_VERSION, SlicePtr,
-    classify_domain, format_slice_ptr,
+    ExportItem, FileSnapshot, HeadingSlice, IndexStats, KbSummary, NoteKind, RepoSnapshot, SCHEMA_VERSION, SlicePtr,
+    classify_domain, collect_kb_anchor_paths, format_slice_ptr,
 };

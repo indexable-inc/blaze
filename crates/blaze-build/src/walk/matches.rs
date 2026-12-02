@@ -58,7 +58,8 @@ enum ResidualTest {
 /// A place a pattern is matched against.
 #[derive(Clone, Copy)]
 pub(super) struct At {
-    /// The place; of an unsized type (`[T]`, `str`), the memory of the wide pointer to it.
+    /// The place; of an unsized type (`[T]`, `str`, `dyn`, or a struct/tuple/record with an
+    /// unsized tail), the memory of the wide pointer to it.
     pub(super) at: (Value, i32),
     /// Its ground type.
     g: PTy,
@@ -701,10 +702,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let by_ref = ann.by_ref.is_some() || (!ann.mutable && at.by_ref);
                     let mut moved = false;
                     let v = if by_ref {
-                        match self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if self.is_unsized_ground(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
-                            PNode::Slice(_) | PNode::Str => V::Place(at.at.0, at.at.1),
-                            _ => V::Scalar(self.address(at.at)),
+                            V::Place(at.at.0, at.at.1)
+                        } else {
+                            V::Scalar(self.address(at.at))
                         }
                     } else {
                         if self.needs_drop(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
@@ -781,14 +783,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// Stores `v` into binding `p`'s slot, made on first use.
     fn bind_slot(&mut self, p: PatId, v: V) -> Result<(), BuildError> {
-        let (home, repr) = match self.slots[p.ix()] {
+        let (home, repr) = match self.pat_state.slots()[p.ix()] {
             Some(found) => found,
             None => {
                 let repr = self.local_repr(p)?;
                 let (size, align) = self.size_align(repr);
                 let slot = self.b.slot(size, align, SlotKind::Named);
                 self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
-                self.slots[p.ix()] = Some((Home::Slot(slot), repr));
+                self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
                 (Home::Slot(slot), repr)
             }
         };
@@ -839,15 +841,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(at)
     }
 
-    /// The place the reference at `at` points to, of type `inner`: an unsized one is held as
-    /// the wide pointer's own memory.
+    /// The place the reference at `at` points to, of type `inner`: an unsized one (a slice,
+    /// `str`, `dyn`, or a struct/tuple/record with an unsized tail) is held as the wide pointer's
+    /// own memory.
     fn deref_at(&mut self, p: PatId, at: At, inner: PTy) -> Result<At, BuildError> {
         if at.no_read {
             return Ok(At { at: at.at, g: inner, by_ref: at.by_ref, copy: false, no_read: true });
         }
-        let to = match self.ground_node(inner).map_err(|error| Self::pat_ty_err(p, error))? {
-            PNode::Slice(_) | PNode::Str => at.at,
-            _ => (self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3)), 0),
+        let to = if self.is_unsized_ground(inner).map_err(|error| Self::pat_ty_err(p, error))? {
+            at.at
+        } else {
+            (self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3)), 0)
         };
         Ok(At { at: to, g: inner, by_ref: at.by_ref, copy: false, no_read: false })
     }
@@ -931,6 +935,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(Some(self.b.icmp(if rest { IntCond::Uge } else { IntCond::Eq }, len, k)))
     }
 
+    /// Projects field `row` of aggregate `at` (layout `l`) for pattern `p`, handling both sized
+    /// aggregates (offset add on `at.at`) and unsized-tail structs/tuples/records (where `at.at`
+    /// holds the wide pointer `(data_ptr, meta)`).
+    fn field_part(&mut self, p: PatId, at: At, l: u32, row: u32, is_tail: bool) -> Result<At, BuildError> {
+        let off = self.layout_fields[row as usize].1;
+        let g = self.layout_field_tys[row as usize];
+        if self.has_unsized_tail(l) {
+            if at.no_read {
+                return Ok(At { at: at.at, g, by_ref: at.by_ref, copy: false, no_read: true });
+            }
+            let off_i32 = i32::try_from(off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
+            let proj = self
+                .project_unsized_field(at.g, at.at.0, at.at.1, is_tail, off_i32)
+                .map_err(|error| Self::pat_ty_err(p, error))?;
+            return Ok(At { at: proj, g, by_ref: at.by_ref, copy: false, no_read: false });
+        }
+        let off = i32::try_from(i64::from(at.at.1) + i64::from(off))
+            .map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
+        Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
+    }
+
     /// The subpatterns of `p` (a tuple, a struct or variant, a slice or array pattern) at
     /// `at` (references followed), each with its part's place, into `out`.
     fn parts(&mut self, p: PatId, at: At, out: &mut Vec<(PatId, At), A>) -> Result<(), BuildError> {
@@ -969,10 +994,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         Some(r) if j >= r as usize => n - (subs.len() - j),
                         _ => j,
                     };
-                    let row = first as usize + k;
-                    let off = self.layout_fields[row].1;
-                    let g = self.layout_field_tys[row];
-                    out.push((sub, part(at, i64::from(off), g)?));
+                    let row = first + k as u32;
+                    out.push((sub, self.field_part(p, at, l, row, k + 1 == n)?));
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -991,9 +1014,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let row = (first..first + len)
                         .find(|&i| self.layout_fields[i as usize].0 == fp.name)
                         .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
-                    let off = self.layout_fields[row as usize].1;
-                    let g = self.layout_field_tys[row as usize];
-                    out.push((fp.pat, part(at, i64::from(off), g)?));
+                    out.push((fp.pat, self.field_part(p, at, l, row, row + 1 == first + len)?));
                 }
             }
             Pat::Slice { elems, rest } => {

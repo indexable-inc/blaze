@@ -1,0 +1,26 @@
+[package]
+name = "blaze-compute-quic"
+description = "Pure `#![no_std]`, zero-unsafe, sans-IO stateless QUIC Merkle-task compute shipping protocol and LPT cluster scheduler with zero-trust BLAKE3 verification and straggler hedging"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-id.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

@@ -42,6 +42,7 @@ blaze-own = { workspace = true, features = ["testing"] }
 # `sim/declare.rs`: the run wire's bytes (`blaze_launch::wire::run`) between the parent and
 # the simulated program.
 blaze-launch.workspace = true
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

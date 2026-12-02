@@ -1,0 +1,26 @@
+[package]
+name = "blaze-native-macro"
+description = "Pure `#![no_std]`, zero-unsafe, sans-IO 2-tier native macro & build-script ABI (`BZNM01`), execution classifier (`InProcessNative` / `MicroVm`), exact read-tracing session, and O(log N) module dispatch table with zero stored allocators (`BrandedAlloc` / `UnmanagedVec` / `DropWith`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-id.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

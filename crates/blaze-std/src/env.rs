@@ -85,7 +85,7 @@ pub const fn check_literal(raw: &str) {
 }
 
 impl VarName {
-    #[blaze::pure]
+    #[blaze::pure(trusted = "Arc::from(raw) allocates a fresh immutable Arc<str> and never mutates ambient state")]
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<VarName, VarNameError> {
         if let Some(why) = refused(raw) {
@@ -228,7 +228,34 @@ impl Vars {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.each().find(|(it, _)| *it == name).map(|(_, value)| value)
+        match &self.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((it, value)) = split(entry.to_bytes())
+                        && it == name
+                    {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            Source::Given(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_str() == name {
+                        return Some(value.as_str());
+                    }
+                }
+                None
+            }
+            Source::Owned(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_str() == name {
+                        return Some(value.as_str());
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// The first value of the variable whose name is the bytes `name`, as the host spells it:
@@ -238,7 +265,34 @@ impl Vars {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn get_os(&self, name: &[u8]) -> Option<&OsStr> {
-        self.each_os().find(|(it, _)| it.as_bytes() == name).map(|(_, value)| value)
+        match &self.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
+                        && it.as_bytes() == name
+                    {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            Source::Given(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_bytes() == name {
+                        return Some(OsStr::from_text(value));
+                    }
+                }
+                None
+            }
+            Source::Owned(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_bytes() == name {
+                        return Some(OsStr::from_text(value.as_str()));
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Each variable as the host spells it, in the world's order: a native world's every
@@ -285,6 +339,7 @@ fn split(entry: &[u8]) -> Option<(&str, &str)> {
 }
 
 /// The variables a holder may read.
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Env {
     vars: Vars,
@@ -370,17 +425,48 @@ impl Env {
     /// allocation of that many pairs, one scan to fill. An allocator that refuses is
     /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
+    fn for_each_os<'a>(&'a self, mut f: impl FnMut((&'a OsStr, &'a OsStr))) {
+        match &self.vars.0 {
+            Source::Process(entries) => {
+                for entry in *entries {
+                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
+                        && self.may_read_bytes(name.as_bytes())
+                    {
+                        f((name, value));
+                    }
+                }
+            }
+            Source::Given(vars) => {
+                for (name, value) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        f((OsStr::from_text(name), OsStr::from_text(value)));
+                    }
+                }
+            }
+            Source::Owned(vars) => {
+                for (name, value) in vars.iter() {
+                    if self.may_read_bytes(name.as_bytes()) {
+                        f((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
+                    }
+                }
+            }
+        }
+    }
+
     #[blaze::nonblocking]
     pub fn pairs_in<A: Allocator>(&self, alloc: A) -> Result<blaze_own::Vec<(&OsStr, &OsStr), A>, Stopped> {
-        let count = self.each_os().count();
+        let mut count = 0usize;
+        self.for_each_os(|_| {
+            count = count.saturating_add(1);
+        });
         let mut pairs = blaze_own::Vec::new_in(alloc);
         if pairs.try_reserve_exact(count).is_err() {
             return Err(Stopped::OutOfMemory { arena: "bstd::env pairs_in", asked: count.saturating_mul(size_of::<(&OsStr, &OsStr)>()) });
         }
-        for pair in self.each_os() {
+        self.for_each_os(|pair| {
             // Reserved above: the push grows nothing.
             pairs.push(pair);
-        }
+        });
         Ok(pairs)
     }
 
@@ -410,12 +496,18 @@ impl Env {
     /// Only the variables of `names` this may read already: never one more.
     #[blaze::nonblocking]
     pub fn only(&self, names: &[VarName]) -> Env {
-        let kept = names.iter().filter(|name| match self.plant {
-            Plant::EnvOnlyReplaces => true,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => self.may_read(name),
-        });
         // alloc: once per narrowing, the names kept (each a refcount).
-        let allowed: Arc<[VarName]> = kept.cloned().collect();
+        let mut kept = alloc::vec::Vec::new();
+        for name in names {
+            let keep = match self.plant {
+                Plant::EnvOnlyReplaces => true,
+                Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => self.may_read(name),
+            };
+            if keep {
+                kept.push(name.clone());
+            }
+        }
+        let allowed: Arc<[VarName]> = Arc::from(kept);
         // clone: the world's environment, a refcount or a `&'static`.
         Env { vars: self.vars.clone(), allowed: Some(allowed), plant: self.plant }
     }

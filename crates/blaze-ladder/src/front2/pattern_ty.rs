@@ -46,7 +46,8 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         sink: Option<&mut super::types::RegionSink<'_>>,
     ) -> Result<PTy, Why> {
         let text = v.text_at(v.type_range(t)?)?;
-        let text_marks = self.marks_for(text);
+        // Select the token-mark column that covers `text` (`self.marks` or `self.expanded_marks`).
+        let text_marks = self.marks_for_slice(text);
         let x = super::type_expand::expand_type_text(self.resolver.names, env.module, text, text_marks, r, tys.alloc())?;
         // A fn's return type with a macro in it is expanded whole by `heads.rs` `fn_head`
         // before its opaques are numbered, so no return opaque arrives here. An `impl Trait`
@@ -69,11 +70,12 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         // `ExpandedOwner` so item-declaring const blocks in the expansion map back to the
         // `blaze-scope` expansion block modules created under the direct head call.
         let exp_marks = x.expansion_marks();
-        let expanded = self.owner.and_then(|(item, owner_text)| {
+        let head = self.owner.and_then(|(item, owner_text)| {
             blaze_scope::expansion_origins::offset_in(owner_text, text).map(|base_offset| {
-                super::types::ExpandedOwner { item, owner_text, base_offset, view: x.view() }
+                super::types::ExpandedHead { item, owner_text, base_offset }
             })
         });
+        let expanded = Some(super::types::ExpandedOwner { head, view: x.view() });
         let own = Builder {
             resolver: crate::resolve::Paths { names: self.resolver.names },
             heads: self.heads,

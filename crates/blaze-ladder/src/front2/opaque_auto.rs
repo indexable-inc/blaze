@@ -576,7 +576,7 @@ pub(crate) fn after_auto_gap<'n, S: NamesSource<'n>>(
         define(r, opaque).map_err(|f| into_check_fail(r, owner, f))?;
     }
     if let Err(at) = leaks.binary_search(&opaque) {
-        leaks.insert(at, opaque);
+        leaks.insert_shift(at, opaque);
     }
     Ok(true)
 }
@@ -592,6 +592,61 @@ fn define<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -
 /// defining fn via `tait::defining_fn`.
 pub(crate) fn define_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey) -> Result<(), HiddenFail> {
     define_with(r, opaque, true)
+}
+
+/// Files `owner`'s checked closures and coroutines for post-analysis `Reveal::All` resolution
+/// (when a worker or warm-cache hit asks `closure(owner, ordinal)` or `coroutine(owner, ordinal)`
+/// before checking `owner` on that worker).
+pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, owner: ItemKey) -> Result<(), HiddenFail> {
+    if r.store.closures.has_owner(owner) && r.store.hidden.filed(owner) {
+        return Ok(());
+    }
+    if r.store.hidden.defining.contains(&owner) {
+        return Err(HiddenFail::Cycle { opaque: owner, asked_by: owner, shown: shown(r, owner) });
+    }
+    let saved_defining_len = r.store.hidden.defining.len();
+    r.store.hidden.defining.push(owner);
+    let mut got = Err(HiddenFail::TooMany { opaque: owner, most: MOST_DEFINES });
+    for _ in 0..MOST_DEFINES {
+        if r.store.closures.has_owner(owner) && r.store.hidden.filed(owner) {
+            got = Ok(());
+            break;
+        }
+        match check_defining(r, owner, owner) {
+            Err(err) => {
+                got = Err(err);
+                break;
+            }
+            Ok(Ok(())) => {
+                got = Ok(());
+                break;
+            }
+            Ok(Err(why)) => match (r.store.hidden.cycle.take(), r.store.hidden.wanted.take()) {
+                (Some((o, asked_by)), _) => {
+                    got = Err(HiddenFail::Cycle { opaque: o, asked_by, shown: shown(r, asked_by) });
+                    break;
+                }
+                (None, Some(w)) => {
+                    let mut stack: Vec<ItemKey, Alloc<'static>> = r.store.hidden.new_leaks();
+                    stack.push(w);
+                    if let Err(err) = run(r, &mut stack, true) {
+                        got = Err(err);
+                        break;
+                    }
+                    r.store.hidden.defining.truncate(saved_defining_len);
+                    r.store.hidden.defining.push(owner);
+                }
+                (None, None) => {
+                    got = Err(HiddenFail::Defining { opaque: owner, owner, shown: shown(r, owner), why });
+                    break;
+                }
+            },
+        }
+    }
+    r.store.hidden.defining.truncate(saved_defining_len);
+    r.store.hidden.wanted = None;
+    r.store.hidden.cycle = None;
+    got
 }
 
 fn define_with<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), HiddenFail> {
@@ -849,7 +904,7 @@ mod tests {
 
     fn fixture_toolchain() -> Toolchain {
         let home = std::env::var("HOME").expect("HOME");
-        Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("fixture toolchain")
+        Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
     }
 
     /// A defining body checked FOR a caller's auto trait takes the command's own check

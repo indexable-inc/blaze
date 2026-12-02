@@ -1540,6 +1540,8 @@ enum Task {
     LetInit(StmtId),
     /// An `.await`, its operand's value on the stack (coroutine.rs `await_done`).
     AwaitDone(ExprId),
+    /// A `.do`, its request operand's value on the stack (`Lower::do_done`).
+    DoDone(ExprId),
     /// An operand of a call, a tuple, an array or a struct expression just evaluated, another
     /// after it: its value read now ([`Lower::settle_operand`]).
     Settle(ExprId),
@@ -2389,6 +2391,10 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// statement's and deeper), so an exit drops them before its variables; those under it are
     /// of a statement around the scope, dropped after (`exit_drops`).
     scope_temps: Vec<(u32, u32), A>,
+    /// Registered `defer { body }` cleanup expressions paired with `scope_marks.len()` at
+    /// declaration (non-decreasing). Emitted in strict LIFO order whenever control leaves that
+    /// scope (normal exit, `return`, `break`, `continue`, `?`, `become`, and suspend cancel).
+    defer_scopes: Vec<(u32, ExprId), A>,
     temps: Vec<Local, A>,
     temp_marks: Vec<u32, A>,
     /// The temporaries of `if` conditions that are not `let`s, taken out of `temps` once the
@@ -2568,6 +2574,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             vars: Vec::new_in(alloc),
             scope_marks: Vec::new_in(alloc),
             scope_temps: Vec::new_in(alloc),
+            defer_scopes: Vec::new_in(alloc),
             temps: Vec::new_in(alloc),
             temp_marks: Vec::new_in(alloc),
             cond_temps: Vec::new_in(alloc),
@@ -4060,47 +4067,171 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(())
     }
 
+    /// Whether any `defer` cleanup block is registered inside scopes deeper than `scopes`.
+    #[inline]
+    fn has_defers_above(&self, scopes: u32) -> bool {
+        self.defer_scopes.last().is_some_and(|&(d, _)| d > scopes)
+    }
+
+    /// Evaluates one popped `defer { body }` cleanup expression inside its own isolated scope
+    /// and temporary frame on `self.tasks`, discarding its result.
+    fn eval_defer_body(&mut self, defer_body: ExprId, e: ExprId) -> Result<(), Refusal> {
+        let tasks_base = self.tasks.len();
+        let vals_base = self.vals.len();
+        let temps_base = self.temps.len();
+        self.tasks.push(Task::CloseScope(defer_body));
+        self.tasks.push(Task::CloseTemps(defer_body));
+        self.tasks.push(Task::Discard);
+        self.tasks.push(Task::Eval(defer_body, false));
+        self.tasks.push(Task::OpenTemps);
+        self.tasks.push(Task::OpenScope);
+        let fuel = 32 * (self.body.exprs.len() + self.body.pats.len() + self.body.stmts.len()) as u64 + 256;
+        let mut steps = 0u64;
+        while self.tasks.len() > tasks_base {
+            steps += 1;
+            if steps > fuel {
+                return self.refuse(Form::Bound, e);
+            }
+            let Some(t) = self.tasks.pop() else { break };
+            self.step(t)?;
+        }
+        if self.vals.len() != vals_base || self.temps.len() != temps_base {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(())
+    }
+
+    /// Pops and runs all `defer` bodies registered at `depth >= min_depth` in strict LIFO order.
+    fn run_defers_closing(&mut self, min_depth: u32, e: ExprId) -> Result<(), Refusal> {
+        const MAX_DEFER_STEPS: usize = 4096;
+        let mut steps = 0usize;
+        while self.defer_scopes.last().is_some_and(|&(d, _)| d >= min_depth) {
+            let Some((_, defer_body)) = self.defer_scopes.pop() else { break };
+            steps += 1;
+            if steps > MAX_DEFER_STEPS {
+                return self.refuse(Form::Bound, e);
+            }
+            self.eval_defer_body(defer_body, e)?;
+        }
+        Ok(())
+    }
+
     /// The drops of leaving every scope above `scopes` and every temporary above `temps`
     /// (a `break`, `continue` or `return`): the Reference's reverse order, nothing truncated.
     /// Scopes unwind innermost first ("Destructors": "When control flow leaves a drop scope
     /// all variables associated to that scope are freed"; scopes nest, a statement's
     /// temporaries around a block inside it): per variable scope from the innermost, the
-    /// temporaries made inside it, then its variables; last the temporaries around the
-    /// outermost one left. Before, every temporary went first and every variable after: `for x
-    /// in read()?.lines() { f(x)?; }` dropped `read()`'s `String` (the `for` statement's
-    /// temporary) at the `?` before the iterator variable borrowing it, a false "goes out of
-    /// scope while the borrow is live" (tempo corpus fuzz.rs:390, :391; precompiles
-    /// storage_tests/vecs.rs:28, tip403_registry/mod.rs:1147).
+    /// temporaries made inside it, then its `defer` blocks in LIFO order, then its variables;
+    /// last the temporaries around the outermost one left. Before, every temporary went first
+    /// and every variable after: `for x in read()?.lines() { f(x)?; }` dropped `read()`'s
+    /// `String` (the `for` statement's temporary) at the `?` before the iterator variable
+    /// borrowing it, a false "goes out of scope while the borrow is live" (tempo corpus
+    /// fuzz.rs:390, :391; precompiles storage_tests/vecs.rs:28, tip403_registry/mod.rs:1147).
     fn exit_drops(&mut self, scopes: u32, temps: u32, e: ExprId) -> Result<(), Refusal> {
         if self.scope_temps.len() != self.scope_marks.len() {
             return self.refuse(Form::Malformed, e);
         }
-        let (mut tend, mut vend) = (self.temps.len(), self.vars.len());
         let tlo = temps as usize;
-        for d in (scopes as usize..self.scope_marks.len()).rev() {
-            let (vm, tm) = (self.scope_marks[d] as usize, self.scope_temps[d].0 as usize);
-            let inside = tm.clamp(tlo, tend.max(tlo));
-            for i in (inside..tend).rev() {
+        if !self.has_defers_above(scopes) {
+            let (mut tend, mut vend) = (self.temps.len(), self.vars.len());
+            for d in (scopes as usize..self.scope_marks.len()).rev() {
+                let (vm, tm) = (self.scope_marks[d] as usize, self.scope_temps[d].0 as usize);
+                let inside = tm.clamp(tlo, tend.max(tlo));
+                for i in (inside..tend).rev() {
+                    let l = self.temps[i];
+                    self.drop_local(l, e)?;
+                }
+                tend = tend.min(inside);
+                let vlo = vm.min(vend);
+                for i in (vlo..vend).rev() {
+                    let l = self.vars[i];
+                    // A parameter (or a closure's or async block's argument) too: its drop when it
+                    // needs one, and its storage's end whatever its type (storage-end-loans:
+                    // before, a parameter of a type with no drop glue was never ended, and a loan
+                    // of it that must outlive the function was accepted).
+                    self.drop_local(l, e)?;
+                }
+                vend = vlo;
+            }
+            for i in (tlo..tend).rev() {
                 let l = self.temps[i];
                 self.drop_local(l, e)?;
             }
-            tend = tend.min(inside);
-            let vlo = vm.min(vend);
-            for i in (vlo..vend).rev() {
-                let l = self.vars[i];
-                // A parameter (or a closure's or async block's argument) too: its drop when it
-                // needs one, and its storage's end whatever its type (storage-end-loans:
-                // before, a parameter of a type with no drop glue was never ended, and a loan
-                // of it that must outlive the function was accepted).
-                self.drop_local(l, e)?;
+            return Ok(());
+        }
+
+        // At least one `defer` block is active inside the scopes being exited: unwind scope by
+        // scope so each defer sees the exact live outer scopes/locals (and already-popped inner
+        // defers), then restore the stacks unconditionally for sibling branches and normal exits.
+        let scopes_ix = (scopes as usize).min(self.scope_marks.len());
+        let vars_keep = self
+            .scope_marks
+            .get(scopes_ix)
+            .map_or(self.vars.len(), |&m| (m as usize).min(self.vars.len()));
+        let temps_keep = tlo.min(self.temps.len());
+        let defer_keep = self.defer_scopes.partition_point(|&(dep, _)| dep <= scopes);
+
+        let mut saved_scope_marks: Vec<u32, A> = Vec::with_capacity_in(self.scope_marks.len() - scopes_ix, self.alloc);
+        if let Some(tail) = self.scope_marks.get(scopes_ix..) {
+            saved_scope_marks.extend_from_slice(tail);
+        }
+        let mut saved_scope_temps: Vec<(u32, u32), A> = Vec::with_capacity_in(self.scope_temps.len() - scopes_ix, self.alloc);
+        if let Some(tail) = self.scope_temps.get(scopes_ix..) {
+            saved_scope_temps.extend_from_slice(tail);
+        }
+        let mut saved_vars: Vec<Local, A> = Vec::with_capacity_in(self.vars.len() - vars_keep, self.alloc);
+        if let Some(tail) = self.vars.get(vars_keep..) {
+            saved_vars.extend_from_slice(tail);
+        }
+        let mut saved_temps: Vec<Local, A> = Vec::with_capacity_in(self.temps.len() - temps_keep, self.alloc);
+        if let Some(tail) = self.temps.get(temps_keep..) {
+            saved_temps.extend_from_slice(tail);
+        }
+        let mut saved_defers: Vec<(u32, ExprId), A> = Vec::with_capacity_in(self.defer_scopes.len() - defer_keep, self.alloc);
+        if let Some(tail) = self.defer_scopes.get(defer_keep..) {
+            saved_defers.extend_from_slice(tail);
+        }
+
+        let res = (|| -> Result<(), Refusal> {
+            while self.scope_marks.len() > scopes_ix {
+                let d = self.scope_marks.len() - 1;
+                let vm = (self.scope_marks[d] as usize).min(self.vars.len());
+                let tm = (self.scope_temps[d].0 as usize).min(self.temps.len());
+                let inside = tm.max(temps_keep);
+                while self.temps.len() > inside {
+                    if let Some(l) = self.temps.pop() {
+                        self.drop_local(l, e)?;
+                    }
+                }
+                let depth = u32::try_from(d + 1).unwrap_or(u32::MAX);
+                self.run_defers_closing(depth, e)?;
+                self.scope_marks.pop();
+                self.scope_temps.pop();
+                while self.vars.len() > vm {
+                    if let Some(l) = self.vars.pop() {
+                        self.drop_local(l, e)?;
+                    }
+                }
             }
-            vend = vlo;
-        }
-        for i in (tlo..tend).rev() {
-            let l = self.temps[i];
-            self.drop_local(l, e)?;
-        }
-        Ok(())
+            while self.temps.len() > temps_keep {
+                if let Some(l) = self.temps.pop() {
+                    self.drop_local(l, e)?;
+                }
+            }
+            Ok(())
+        })();
+
+        self.scope_marks.truncate(scopes_ix);
+        self.scope_marks.extend_from_slice(&saved_scope_marks);
+        self.scope_temps.truncate(scopes_ix);
+        self.scope_temps.extend_from_slice(&saved_scope_temps);
+        self.vars.truncate(vars_keep);
+        self.vars.extend_from_slice(&saved_vars);
+        self.temps.truncate(temps_keep);
+        self.temps.extend_from_slice(&saved_temps);
+        self.defer_scopes.truncate(defer_keep);
+        self.defer_scopes.extend_from_slice(&saved_defers);
+        res
     }
 
     // ---- the walk ----
@@ -4415,36 +4546,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             // inside the body but no slot in the external C signature column: give each of its
             // lifetime positions a fresh placeholder unrelated to `'static` or other parameters.
             if c_variadic && i == sig_inputs {
-                let p = match usize::try_from(i).ok().and_then(|idx| self.body.params.get(idx)) {
-                    Some(&p) => p,
-                    None => return self.refuse(Form::Malformed, root),
-                };
-                let pat_ty = match self.ck.pat_ty.get(p.ix()) {
-                    Some(&t) => t,
-                    None => return self.refuse_pat(Form::Malformed, p),
-                };
-                let t = TyD::of(pat_ty);
-                let l = Local(1 + i);
-                let n = self.npos_d(t, root)?;
-                let start = match u32::try_from(self.origs.len()) {
-                    Ok(s) => s,
-                    Err(_) => return self.refuse(Form::Bound, root),
-                };
-                let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
-                if n > 0 {
-                    self.origin_live_mask(t, &mut live_mask, root)?;
-                }
-                for k in 0..n {
-                    let o = self.hidden_placeholder();
-                    match usize::try_from(k).ok().and_then(|ki| live_mask.get(ki)).copied().unwrap_or(OriginLive::Full) {
-                        OriginLive::Full => self.b.mentions(l.0, o),
-                        OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
-                        OriginLive::None => {}
-                    }
-                    self.origs.push(o);
-                }
-                self.set_local(l, t, start, n);
-                self.vars.push(l);
+                self.signature_c_variadic_param(i, root)?;
                 continue;
             }
             let Some(regions) = (if is_out { sig.output() } else { sig.input(i) }) else {
@@ -4529,7 +4631,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if !self.lay_over_rpit(inner_declared, t.ty, rest_r, &mut laid, None, root)? {
                     return self.refuse(unaligned(SigSite::Unlaid { input }), root);
                 }
-                laid.insert(0, Some(first_r));
+                laid.push(Some(first_r));
+                laid.as_mut_slice().rotate_right(1);
                 if u32::try_from(laid.len()) != Ok(n) {
                     return self.refuse(unaligned(SigSite::Count { input }), root);
                 }
@@ -4538,105 +4641,176 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             } else if laid.len() != n as usize {
                 return self.refuse(unaligned(SigSite::Count { input }), root);
             }
-            let start = self.origs.len() as u32;
-            // The return value's slots an opaque output relates (each into its region below):
-            // its outlives components, never a `dyn`'s predicate slots, which hold the object's
-            // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
-            // through it or hands it to a generic callee). Rust's hidden-type check reads the
-            // type's FREE regions; a region its binder binds is none. Before, every slot was
-            // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
-            // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
-            // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
-            // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
-            // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
-            // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
-            let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
-            if rpit_opaque || !rpit_laid.slots.is_empty() {
-                let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
-                if walked != n {
-                    return self.refuse(unaligned(SigSite::Count { input }), root);
-                }
-            }
-            if rpit_opaque {
-                let out_o = self.future_region(regions);
-                for k in 0..n {
-                    if free.get(k as usize).copied() == Some(true) {
-                        self.rpit_outs.push((k, out_o));
-                    }
-                }
-            }
-            let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
-            for &(cap_start, cap_len) in rpit_laid.groups.iter() {
-                let lo = usize::try_from(cap_start).unwrap_or(usize::MAX);
-                let hi = lo.saturating_add(usize::try_from(cap_len).unwrap_or(0));
-                let caps = rpit_laid.caps.get(lo..hi).unwrap_or(&[]);
-                rpit_group_origins.push(self.future_region(caps));
-            }
-            let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
-            if n > 0 && !async_body {
-                self.origin_live_mask(t, &mut live_mask, root)?;
-            }
-            for k in 0..n as usize {
-                let o = if async_body {
-                    self.future_region(regions)
-                } else if rpit_future || rpit_opaque {
-                    // The concrete future's or RPIT opaque's positions: distinct existentials,
-                    // never one shared placeholder (that would relate independent captures or
-                    // conflict with invariant positions like `&'static` in a closure). For
-                    // `rpit_opaque`, each return constrains every position one-way into
-                    // `self.rpit_outs` (`future_region(regions)`).
-                    self.b.origin(false)
-                } else if let Ok(k32) = u32::try_from(k)
-                    && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
-                    && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
-                {
-                    // A slot under a nested opaque: related into its group's region when it
-                    // is an outlives component (`free`, above), as the whole opaque's are.
-                    if free.get(k).copied() == Some(true) {
-                        self.rpit_outs.push((k32, out_o));
-                    }
-                    self.b.origin(false)
-                } else {
-                    match laid.get(k) {
-                        Some(&Some(r)) => self.universal(r),
-                        // An opaque type's or a projection's one position (`lay_positions`).
-                        Some(&None) => self.hidden_placeholder(),
-                        None => return self.refuse(Form::Malformed, root),
-                    }
-                };
-                match live_mask.get(k).copied().unwrap_or(OriginLive::Full) {
-                    OriginLive::Full => self.b.mentions(l.0, o),
-                    OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
-                    OriginLive::None => {}
-                }
-                self.origs.push(o);
-            }
+            let start = self.signature_bind_origins(
+                l,
+                t,
+                n,
+                regions,
+                &laid,
+                &rpit_laid,
+                async_body,
+                rpit_future,
+                rpit_opaque,
+                input,
+                root,
+            )?;
             self.set_local(l, t, start, n);
             if !is_out {
                 self.vars.push(l);
             }
             self.sig_param_bounds(t, start, root)?;
             self.ref_ranges(t, root, &mut ranges)?;
-            for j in 0..ranges.len() {
-                let Some(&(at, inner)) = ranges.get(j) else {
-                    return self.refuse(Form::Malformed, root);
-                };
-                let Some(&outer) = self.origs.get((start + at) as usize) else {
-                    return self.refuse(Form::Malformed, root);
-                };
-                for k in 1..=inner {
-                    let Some(&o) = self.origs.get((start + at + k) as usize) else {
-                        return self.refuse(Form::Malformed, root);
-                    };
-                    if o != outer && self.plant != Plant::NoKnown {
-                        self.b.known(o, outer);
-                    }
-                }
-            }
+            self.signature_record_ref_ranges(start, &ranges, root)?;
         }
         // The declared outlives clauses (`'a: 'b` and concrete structural `T: 'r` components).
         self.load_declared_bounds(sig, root)?;
         self.stats.sig_read = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn signature_c_variadic_param(&mut self, i: u32, root: ExprId) -> Result<(), Refusal> {
+        let p = match usize::try_from(i).ok().and_then(|idx| self.body.params.get(idx)) {
+            Some(&p) => p,
+            None => return self.refuse(Form::Malformed, root),
+        };
+        let pat_ty = match self.ck.pat_ty.get(p.ix()) {
+            Some(&t) => t,
+            None => return self.refuse_pat(Form::Malformed, p),
+        };
+        let t = TyD::of(pat_ty);
+        let l = Local(1 + i);
+        let n = self.npos_d(t, root)?;
+        let start = match u32::try_from(self.origs.len()) {
+            Ok(s) => s,
+            Err(_) => return self.refuse(Form::Bound, root),
+        };
+        let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
+        if n > 0 {
+            self.origin_live_mask(t, &mut live_mask, root)?;
+        }
+        for k in 0..n {
+            let o = self.hidden_placeholder();
+            match usize::try_from(k).ok().and_then(|ki| live_mask.get(ki)).copied().unwrap_or(OriginLive::Full) {
+                OriginLive::Full => self.b.mentions(l.0, o),
+                OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
+                OriginLive::None => {}
+            }
+            self.origs.push(o);
+        }
+        self.set_local(l, t, start, n);
+        self.vars.push(l);
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, reason = "extracted per-parameter origin binding from signature")]
+    fn signature_bind_origins(
+        &mut self,
+        l: Local,
+        t: TyD,
+        n: u32,
+        regions: &[Region],
+        laid: &[Option<Region>],
+        rpit_laid: &grain::RpitLaid<A>,
+        async_body: bool,
+        rpit_future: bool,
+        rpit_opaque: bool,
+        input: Option<u32>,
+        root: ExprId,
+    ) -> Result<u32, Refusal> {
+        let start = self.origs.len() as u32;
+        let unaligned = |site| Form::SigPositionsUnaligned { positions: n as usize, regions: regions.len(), site };
+        // The return value's slots an opaque output relates (each into its region below):
+        // its outlives components, never a `dyn`'s predicate slots, which hold the object's
+        // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
+        // through it or hands it to a generic callee). Rust's hidden-type check reads the
+        // type's FREE regions; a region its binder binds is none. Before, every slot was
+        // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
+        // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
+        // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
+        // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
+        // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
+        // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
+        let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
+        if rpit_opaque || !rpit_laid.slots.is_empty() {
+            let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
+            if walked != n {
+                return self.refuse(unaligned(SigSite::Count { input }), root);
+            }
+        }
+        if rpit_opaque {
+            let out_o = self.future_region(regions);
+            for k in 0..n {
+                if free.get(k as usize).copied() == Some(true) {
+                    self.rpit_outs.push((k, out_o));
+                }
+            }
+        }
+        let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
+        for &(cap_start, cap_len) in rpit_laid.groups.iter() {
+            let lo = usize::try_from(cap_start).unwrap_or(usize::MAX);
+            let hi = lo.saturating_add(usize::try_from(cap_len).unwrap_or(0));
+            let caps = rpit_laid.caps.get(lo..hi).unwrap_or(&[]);
+            rpit_group_origins.push(self.future_region(caps));
+        }
+        let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
+        if n > 0 && !async_body {
+            self.origin_live_mask(t, &mut live_mask, root)?;
+        }
+        for k in 0..n as usize {
+            let o = if async_body {
+                self.future_region(regions)
+            } else if rpit_future || rpit_opaque {
+                // The concrete future's or RPIT opaque's positions: distinct existentials,
+                // never one shared placeholder (that would relate independent captures or
+                // conflict with invariant positions like `&'static` in a closure). For
+                // `rpit_opaque`, each return constrains every position one-way into
+                // `self.rpit_outs` (`future_region(regions)`).
+                self.b.origin(false)
+            } else if let Ok(k32) = u32::try_from(k)
+                && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
+                && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
+            {
+                // A slot under a nested opaque: related into its group's region when it
+                // is an outlives component (`free`, above), as the whole opaque's are.
+                if free.get(k).copied() == Some(true) {
+                    self.rpit_outs.push((k32, out_o));
+                }
+                self.b.origin(false)
+            } else {
+                match laid.get(k) {
+                    Some(&Some(r)) => self.universal(r),
+                    // An opaque type's or a projection's one position (`lay_positions`).
+                    Some(&None) => self.hidden_placeholder(),
+                    None => return self.refuse(Form::Malformed, root),
+                }
+            };
+            match live_mask.get(k).copied().unwrap_or(OriginLive::Full) {
+                OriginLive::Full => self.b.mentions(l.0, o),
+                OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
+                OriginLive::None => {}
+            }
+            self.origs.push(o);
+        }
+        Ok(start)
+    }
+
+    #[inline(never)]
+    fn signature_record_ref_ranges(&mut self, start: u32, ranges: &[(u32, u32)], root: ExprId) -> Result<(), Refusal> {
+        for &(at, inner) in ranges {
+            let Some(&outer) = self.origs.get((start + at) as usize) else {
+                return self.refuse(Form::Malformed, root);
+            };
+            for k in 1..=inner {
+                let Some(&o) = self.origs.get((start + at + k) as usize) else {
+                    return self.refuse(Form::Malformed, root);
+                };
+                if o != outer && self.plant != Plant::NoKnown {
+                    self.b.known(o, outer);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -5857,6 +6031,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::IndexDone(e, m) => self.index_done(e, m),
             Task::LetInit(s) => self.let_init(s),
             Task::AwaitDone(e) => self.await_done(e),
+            Task::DoDone(e) => self.do_done(e),
         }
     }
 
@@ -5892,7 +6067,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let Some(at) = self.temps.iter().rposition(|l| l.0 == d.0) else {
             return self.refuse(Form::Malformed, e);
         };
-        let l = self.temps.remove(at);
+        let l = self.temps.remove_shift(at);
         self.temp_left(at);
         self.temps.push(l);
         Ok(())
@@ -5942,6 +6117,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn close_scope(&mut self, e: ExprId) -> Result<(), Refusal> {
+        let min_depth = u32::try_from(self.scope_marks.len()).unwrap_or(u32::MAX);
+        self.run_defers_closing(min_depth, e)?;
         self.scope_temps.pop();
         let mark = self.scope_marks.pop().unwrap_or(0) as usize;
         for i in (mark..self.vars.len()).rev() {
@@ -5949,6 +6126,66 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.drop_local(l, e)?;
         }
         self.vars.truncate(mark);
+        Ok(())
+    }
+
+    /// Lowers `Expr::Do(req)` (`req.do`, one-shot lexical algebraic effect suspension):
+    /// 1. Consumes the evaluated request operand `v` before suspending (moving linear requests
+    ///    into the handler so borrow/move/linear checks see `req` consumed before `Suspend`).
+    /// 2. Emits `StmtKind::Suspend { resume, cancel }` and records `e` in `self.points`.
+    /// 3. In `cancel`: runs active `defer` blocks and local/temp drops in strict LIFO order via
+    ///    `exit_drops(0, 0, e)`, initializes `_0 = Const`, and returns.
+    /// 4. In `resume`: binds the resumed `<R as Request>::Answer` value in a fresh temporary
+    ///    (propagating request lifetimes into the answer when both carry lifetime positions).
+    fn do_done(&mut self, e: ExprId) -> Result<(), Refusal> {
+        let v = self.pop(e)?;
+        let span = self.span(e);
+        let out = TyD::of(self.expr_ty(e)?);
+
+        // Consume the request operand before suspending so linear requests are ended prior to
+        // `StmtKind::Suspend` and not kept live across the suspension boundary.
+        let req_op = self.operand(v, e)?;
+        let sink = self.new_local_with(TyD { wrap: Some(Mutbl::Not), ty: v.ty.ty }, false, None, e)?;
+        self.name_local(sink, Identity::Temp(e, Role::Value));
+        self.b.stmt(StmtKind::StorageLive(sink), span);
+        let sp = self.place_of(sink);
+        self.b.call(&[req_op], sp, span);
+        self.b.stmt(StmtKind::StorageDead(sink), span);
+
+        let (resume, cancel) = (self.b.block(), self.b.block());
+        self.b.suspend(resume, cancel);
+        self.points.push(e);
+
+        // Cancel / unwind path: run active `defer` blocks and drops in strict LIFO order.
+        self.b.start(cancel);
+        self.exit_drops(0, 0, e)?;
+        let ret = self.place_of(Local(0));
+        self.b.assign(ret, Operand::Const, span);
+        self.b.ret(span);
+
+        // Resume path: bind the resumed answer value.
+        self.b.start(resume);
+        let r = self.new_local_with(out, false, None, e)?;
+        self.name_local(r, Identity::Temp(e, Role::Result));
+        self.b.stmt(StmtKind::StorageLive(r), span);
+        let rp = self.place_of(r);
+        self.b.call(&[], rp, span);
+        if let At::Place(vp) = v.at
+            && R::RELATES
+            && self.info(rp).len > 0
+            && self.info(vp).len > 0
+        {
+            self.unify(&[vp, rp]);
+        }
+        if out.wrap.is_none() && matches!(self.node(out.ty, e)?, PNode::Never) {
+            self.b.stmt(StmtKind::StorageDead(r), span);
+            self.b.stmt(StmtKind::Unreachable, span);
+            self.fresh();
+            self.vals.push(Val { at: At::Const, ty: out });
+        } else {
+            self.temps.push(r);
+            self.push_place(rp, out);
+        }
         Ok(())
     }
 
@@ -6480,7 +6717,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::AwaitDone(e));
                 self.tasks.push(Task::Eval(op, false));
             }
-            Expr::Do(_) | Expr::Defer(_) => return self.refuse(Form::Await, e),
+            Expr::Do(op) => {
+                self.tasks.push(Task::DoDone(e));
+                self.tasks.push(Task::Eval(op, false));
+            }
+            Expr::Defer(defer_body) => {
+                let depth = u32::try_from(self.scope_marks.len()).unwrap_or(u32::MAX);
+                self.defer_scopes.push((depth, defer_body));
+                self.vals.push(Val { at: At::Const, ty });
+            }
             Expr::Underscore => return self.refuse(Form::Malformed, e),
             Expr::Asm { operands, options, .. } => {
                 let Some(ops) = body.asm_operands.get(operands.range()) else {
@@ -7537,7 +7782,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if at >= self.temps.len() || (depth != STATIC_EXTENDED && d > self.scope_marks.len()) {
             return self.refuse(Form::Malformed, e);
         }
-        let l = self.temps.remove(at);
+        let l = self.temps.remove_shift(at);
         self.temp_left(at);
         // A temporary scope opened since it was made (an arm's, a tail's) and a `break` or
         // `continue` target's count start one earlier.
@@ -7557,7 +7802,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         match self.scope_marks.get(d) {
             Some(&m) => {
-                self.vars.insert(m as usize, l);
+                self.vars.insert_shift(m as usize, l);
                 for x in self.scope_marks.iter_mut().skip(d) {
                     *x += 1;
                 }
@@ -12280,7 +12525,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if pi.parent == u32::MAX
                         && let Some(at) = self.temps.iter().rposition(|l| l.0 == pi.local)
                     {
-                        let l = self.temps.remove(at);
+                        let l = self.temps.remove_shift(at);
                         self.temp_left(at);
                         self.vars.push(l);
                     }
@@ -12322,7 +12567,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if pi.parent == u32::MAX
                         && let Some(at) = self.temps.iter().rposition(|l| l.0 == pi.local)
                     {
-                        let l = self.temps.remove(at);
+                        let l = self.temps.remove_shift(at);
                         self.temp_left(at);
                         self.vars.push(l);
                     }
@@ -12874,5 +13119,271 @@ mod region_record_tests {
         let root = b.block(&[s], None);
         let plain = findings_with(&w.fx, &b, w.clean, root, &Bare, Plant::None);
         assert!(matches!(&plain, Ok(f) if f.is_empty()), "CONTROL: nothing carries a lifetime: {plain:?}");
+    }
+
+    /// `defer { .. }` registers cleanup blocks on the current lexical block's LIFO stack and emits
+    /// them in reverse declaration order on normal exit and early `return`:
+    /// - LIFO order (`defer { consume(o); }; defer { borrow(&o); }`): `borrow(&o)` runs before
+    ///   `consume(o)` -> clean on both normal exit and early `return`.
+    /// - Swapped order (`defer { borrow(&o); }; defer { consume(o); }`): `consume(o)` runs first
+    ///   so `borrow(&o)` sees a moved-out `o` -> caught as a move finding.
+    #[test]
+    fn defer_runs_lifo_on_normal_exit_and_early_return() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(blaze_typeck::LangItem::Sized, sized);
+        let copy = fx.tr("Copy", 1, Default::default(), &[]);
+        fx.lang(blaze_typeck::LangItem::Copy, copy);
+        let unit = fx.unit();
+        let owned = fx.strukt("Owned", 0, &[]);
+        let owned_t = fx.adt(owned, &[]);
+        let ref_owned = fx.r(Mutbl::Not, owned_t);
+        let make = fx.func("make", 0, &[], owned_t, vec::Vec::new());
+        let consume = fx.func("consume", 0, &[owned_t], unit, vec::Vec::new());
+        let borrow = fx.func("borrow", 0, &[ref_owned], unit, vec::Vec::new());
+        let owner = fx.func("defer_test", 0, &[], unit, vec::Vec::new());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.func(make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: owned_t, slots: &[] });
+        decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[owned_t], output: unit, slots: &[] });
+        decls.func(
+            borrow,
+            FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_owned], output: unit, slots: &[Region::Param(0)] },
+        );
+        decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+
+        struct OwnedFacts {
+            owned: ItemKey,
+        }
+        impl Facts for OwnedFacts {
+            fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+            fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+            fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { None }
+            fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> { None }
+            fn constant_initializer(&self) -> bool { false }
+            fn fn_binders(&self) -> bool { true }
+            fn closure_bodies_checked(&self) -> bool { false }
+            fn closure_requirements(&self, _: ExprId) -> &[crate::Requirement] { &[] }
+            fn async_bodies_checked(&self) -> bool { false }
+            fn is_future(&self, _: PTy) -> Option<bool> { None }
+            fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+            fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
+            fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+            fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { None }
+            fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+            fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+            fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+            fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+            fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+            fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+                (k == self.owned).then_some(AdtFacts {
+                    copy: false,
+                    drop_impl: false,
+                    needs_drop: false,
+                    lifetimes: 0,
+                    union: false,
+                    is_enum: false,
+                    is_box: false,
+                })
+            }
+            fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            }
+            fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+            fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+            fn param_copy(&self, _: u32) -> bool { false }
+        }
+        let facts = OwnedFacts { owned };
+
+        let build_case = |consume_first: bool, early_return: bool| -> (Bb, ExprId) {
+            let mut b = Bb::new();
+            let o = b.bind("o");
+            let mk_p = b.path(&["make"]);
+            let mk_call = b.call(mk_p, &[]);
+            let s_let = b.let_(o, None, mk_call);
+
+            let lo1 = b.local(o);
+            let cp = b.path(&["consume"]);
+            let c_call = b.call(cp, &[lo1]);
+            let c_stmt = b.semi(c_call);
+            let c_blk = b.block(&[c_stmt], None);
+            let d_consume = b.defer_expr(c_blk);
+            let s_consume = b.semi(d_consume);
+
+            let lo2 = b.local(o);
+            let br = b.borrow(Mutbl::Not, lo2);
+            let bp = b.path(&["borrow"]);
+            let b_call = b.call(bp, &[br]);
+            let b_stmt = b.semi(b_call);
+            let b_blk = b.block(&[b_stmt], None);
+            let d_borrow = b.defer_expr(b_blk);
+            let s_borrow = b.semi(d_borrow);
+
+            let (first, second) = if consume_first { (s_consume, s_borrow) } else { (s_borrow, s_consume) };
+            let root = if early_return {
+                let r = b.ret(None);
+                let s_ret = b.semi(r);
+                b.block(&[s_let, first, second, s_ret], None)
+            } else {
+                b.block(&[s_let, first, second], None)
+            };
+            (b, root)
+        };
+
+        // 1. LIFO normal exit: `defer { consume(o); }` then `defer { borrow(&o); }` -> borrow runs first -> clean.
+        let (b_ok, r_ok) = build_case(true, false);
+        let ok_lines = findings(&fx, &b_ok, owner, r_ok, &facts, &decls, Plant::None).expect("LIFO defer lowers");
+        assert!(ok_lines.is_empty(), "LIFO defer normal exit must be clean: {ok_lines:?}");
+
+        // 2. LIFO early return: `return;` runs both defers in strict reverse order -> clean.
+        let (b_ret, r_ret) = build_case(true, true);
+        let ret_lines = findings(&fx, &b_ret, owner, r_ret, &facts, &decls, Plant::None).expect("LIFO early-return defer lowers");
+        assert!(ret_lines.is_empty(), "LIFO defer early return must be clean: {ret_lines:?}");
+
+        // 3. Reversed declaration order: `defer { borrow(&o); }` then `defer { consume(o); }` -> consume runs first -> UseAfterMove!
+        let (b_bad, r_bad) = build_case(false, false);
+        let bad_lines = findings(&fx, &b_bad, owner, r_bad, &facts, &decls, Plant::None).expect("reversed defer lowers");
+        assert!(
+            bad_lines.iter().any(|l| l.starts_with("move ")),
+            "reversed defer order must report use-after-move proving LIFO execution: {bad_lines:?}"
+        );
+    }
+
+    /// `Expr::Do` lowers cleanly into `StmtKind::Suspend { resume, cancel }`, consumes its request
+    /// operand before suspending, binds the resumed answer, and emits registered `defer` blocks on
+    /// its cancel edge.
+    #[test]
+    fn do_expr_lowers_suspend_and_runs_defers_on_cancel() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(blaze_typeck::LangItem::Sized, sized);
+        let copy = fx.tr("Copy", 1, Default::default(), &[]);
+        fx.lang(blaze_typeck::LangItem::Copy, copy);
+        let u8_ = fx.u8();
+        fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], Default::default());
+        let unit = fx.unit();
+        let req_tr = fx.tr("Request", 1, Default::default(), &["Answer"]);
+        fx.lang(blaze_typeck::LangItem::Request, req_tr);
+        let read_byte = fx.strukt("ReadByte", 0, &[]);
+        let read_byte_t = fx.adt(read_byte, &[]);
+        fx.imp(
+            "impl Request for ReadByte",
+            0,
+            read_byte_t,
+            Some((req_tr, &[])),
+            &[("Answer", u8_)],
+            Default::default(),
+        );
+        let owned = fx.strukt("Owned", 0, &[]);
+        let owned_t = fx.adt(owned, &[]);
+        let make = fx.func("make", 0, &[], owned_t, vec::Vec::new());
+        let consume = fx.func("consume", 0, &[owned_t], unit, vec::Vec::new());
+        let perform = fx.func("perform", 0, &[read_byte_t], u8_, vec::Vec::new());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.func(make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: owned_t, slots: &[] });
+        decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[owned_t], output: unit, slots: &[] });
+        decls.func(perform, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[read_byte_t], output: u8_, slots: &[] });
+
+        struct DoFacts {
+            read_byte: ItemKey,
+            owned: ItemKey,
+        }
+        impl Facts for DoFacts {
+            fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+            fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+            fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { None }
+            fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> { None }
+            fn constant_initializer(&self) -> bool { false }
+            fn fn_binders(&self) -> bool { true }
+            fn closure_bodies_checked(&self) -> bool { false }
+            fn closure_requirements(&self, _: ExprId) -> &[crate::Requirement] { &[] }
+            fn async_bodies_checked(&self) -> bool { false }
+            fn is_future(&self, _: PTy) -> Option<bool> { None }
+            fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+            fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
+            fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+            fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { None }
+            fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+            fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+            fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+            fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+            fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+            fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+                (k == self.read_byte || k == self.owned).then_some(AdtFacts {
+                    copy: false,
+                    drop_impl: false,
+                    needs_drop: false,
+                    lifetimes: 0,
+                    union: false,
+                    is_enum: false,
+                    is_box: false,
+                })
+            }
+            fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+                Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+            }
+            fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+            fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+            fn param_copy(&self, _: u32) -> bool { false }
+        }
+        let facts = DoFacts { read_byte, owned };
+
+        let build_do = |premature_consume: bool| -> (Bb, ExprId) {
+            let mut b = Bb::new();
+            let req = b.param("req");
+            let o = b.bind("o");
+            let mk_p = b.path(&["make"]);
+            let mk_call = b.call(mk_p, &[]);
+            let s_let = b.let_(o, None, mk_call);
+
+            let lo = b.local(o);
+            let cp = b.path(&["consume"]);
+            let c_call = b.call(cp, &[lo]);
+            let c_stmt = b.semi(c_call);
+            let c_blk = b.block(&[c_stmt], None);
+            let d_expr = b.defer_expr(c_blk);
+            let s_defer = b.semi(d_expr);
+
+            let req_e = b.local(req);
+            let do_e = b.do_expr(req_e);
+            let ans = b.bind("ans");
+            let s_ans = b.let_(ans, None, do_e);
+            let tail = b.local(ans);
+
+            let root = if premature_consume {
+                let lo2 = b.local(o);
+                let cp2 = b.path(&["consume"]);
+                let c2 = b.call(cp2, &[lo2]);
+                let s_pre = b.semi(c2);
+                b.block(&[s_let, s_defer, s_pre, s_ans], Some(tail))
+            } else {
+                b.block(&[s_let, s_defer, s_ans], Some(tail))
+            };
+            (b, root)
+        };
+
+        let (b_ok, r_ok) = build_do(false);
+        let view_ok = b_ok.view(perform, r_ok);
+        let run_ok = crate::region_fixture::run(&fx, &view_ok, &facts, &decls, Plant::None)
+            .expect("`.do` + `defer` body must lower cleanly");
+        assert!(run_ok.lines.is_empty(), "valid `.do` + `defer` body must be clean: {:?}", run_ok.lines);
+        assert!(
+            run_ok.flow.contains("suspend -> "),
+            "`.do` must emit a Suspend terminator in flow CFG:\n{}",
+            run_ok.flow
+        );
+
+        let (b_bad, r_bad) = build_do(true);
+        let bad_lines = findings(&fx, &b_bad, perform, r_bad, &facts, &decls, Plant::None)
+            .expect("control `.do` + `defer` body lowers");
+        assert!(
+            bad_lines.iter().any(|l| l.starts_with("move ")),
+            "prematurely moving `o` before `.do` must fail when `defer` consumes `o` on cancel/exit: {bad_lines:?}"
+        );
     }
 }

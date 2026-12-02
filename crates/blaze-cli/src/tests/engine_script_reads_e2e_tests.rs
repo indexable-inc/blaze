@@ -515,6 +515,10 @@ mod parallel {
     }
 
     impl Timeline {
+        fn new() -> Self {
+            Self { now: 0, events: std::vec::Vec::new(), crates: std::collections::BTreeMap::new() }
+        }
+
         fn member_scopes(&self, krate: &str) -> [Name; 2] {
             let mut scopes = self.crates.iter().filter(|(_, label)| label.as_str() == krate).map(|(&task, _)| task);
             let (Some(first), Some(second), None) = (scopes.next(), scopes.next(), scopes.next()) else {
@@ -594,16 +598,20 @@ mod parallel {
         printed: std::string::String,
     }
 
+    fn leak_runner<T>(value: T) -> &'static T {
+        std::boxed::Box::leak(std::boxed::Box::new(value))
+    }
+
     fn overlap_request(seed: u64, workers: u32, order: Order) -> (&'static SlowScript, Result<AnswerBytes, CliError>) {
         let io = ten_script_free(seed);
         let mut costs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         io.with_sim(|sim| sim.rng().shuffle(&mut costs)).expect("a simulation");
-        let runner = std::boxed::Box::leak(std::boxed::Box::new(SlowScript {
+        let runner = leak_runner(SlowScript {
             outputs: Double { runs: AtomicU32::new(0), prints: Prints::Fixed, plant: ReadsPlant::None, declared: b"" },
             order,
             costs,
-            clock: Lock::new("scripts and names simulation", Timeline { now: 0, events: std::vec::Vec::new(), crates: std::collections::BTreeMap::new() }),
-        }));
+            clock: Lock::new("scripts and names simulation", Timeline::new()),
+        });
         let frame = Frame::with_reserve(engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("a request frame");
         let opts = engine_check::Opts { frame: &frame, ..super::super::engine_check_tests::opts(&io, workers, false) };
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -721,6 +729,172 @@ mod parallel {
         assert_eq!(wall("Names:"), 8000.0, "first names start to last names end, including gaps\n{text}");
         assert!(text.lines().any(|line| line == "Names ran 3.0 s beside Scripts"), "jointly busy in [1,2) and [3,5)\n{text}");
         println!("Scripts wall 6.0 s, Names wall 8.0 s, Names ran 3.0 s beside Scripts");
+    }
+
+    fn proc_macro_overlap_workspace(seed: u64) -> Io {
+        let mut world = SimWorld::new(seed, Limits::USUAL);
+        world.faults.max_latency = core::time::Duration::ZERO;
+        let io = Io::simulated(world);
+        write(&io, "Cargo.toml", "[workspace]\nmembers = [\"pm\", \"app\", \"free0\", \"free1\", \"free2\", \"free3\"]\nresolver = \"2\"\n");
+        write(&io, "pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n");
+        write(&io, "pm/src/lib.rs", "pub fn nothing() {}\n");
+        write(&io, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\npm = { path = \"../pm\" }\n");
+        write(&io, "app/src/lib.rs", "pub fn uses_pm() -> u8 { 1 }\n");
+        for at in 0..4 {
+            let package = format!("free{at}");
+            write(&io, &format!("{package}/Cargo.toml"), &format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"));
+            write(&io, &format!("{package}/src/lib.rs"), "pub fn free() -> u8 { 1 }\n");
+        }
+        io
+    }
+
+    struct SlowMacroModule {
+        mm: Name,
+        order: Order,
+        costs: [u64; 4],
+        clock: Lock<Timeline>,
+    }
+
+    impl ScriptClock for SlowMacroModule {
+        fn now(&self) -> u64 { self.clock.lock().now }
+
+        fn start(&self, task: Name, tick: u64) -> u64 {
+            assert_eq!(task, self.mm, "this world has one proc-macro MacroModule");
+            let mut clock = self.clock.lock();
+            let start = tick.max(clock.now);
+            clock.events.push(Event::Start(task, start));
+            start + 1000
+        }
+
+        fn end(&self, task: Name, tick: u64) {
+            let mut clock = self.clock.lock();
+            assert!(tick >= clock.now, "the simulated pool delivered {task} at {tick} after {}", clock.now);
+            clock.now = tick;
+            clock.events.push(Event::End(task, tick));
+        }
+
+        fn names_entered(&self, task: Name, krate: &str) {
+            let mut clock = self.clock.lock();
+            let tick = clock.now;
+            clock.events.push(Event::Enter(task, tick));
+            assert!(clock.crates.insert(task, krate.to_owned()).is_none(), "{krate} task {task} entered twice");
+        }
+
+        fn names_admitted(&self, task: Name, krate: &str) -> u64 {
+            let mut clock = self.clock.lock();
+            let start = clock.now;
+            clock.events.push(Event::Start(task, start));
+            let cost = krate.strip_prefix("free").map(|at| self.costs[at.parse::<usize>().unwrap()]).unwrap_or(1);
+            start + cost
+        }
+
+        fn names_finished(&self, task: Name, tick: u64) { self.end(task, tick); }
+
+        fn global_names_barrier(&self) -> bool { self.order == Order::GlobalBarrier }
+
+        fn drop_names_producer(&self) -> bool { self.order == Order::MissingProducer }
+
+        fn simulate_macro_modules(&self) -> bool { true }
+    }
+
+    impl ScriptRunner for SlowMacroModule {
+        fn clock(&self) -> Option<&dyn ScriptClock> { Some(self) }
+
+        fn run(&self, _cx: &Cx, _root: &bstd::fs::Dir<bstd::fs::ReadWrite>, name: Name, _kept: Option<crate::engine_scripts::KeptReads>, _producers: &[(blaze_drive::Input, &[u8])]) -> crate::scripts::PooledScript {
+            unreachable!("proc_macro_overlap_workspace has no build.rs scripts: unexpected {name}");
+        }
+    }
+
+    fn macro_overlap_request(seed: u64, workers: u32, order: Order) -> (&'static SlowMacroModule, Result<AnswerBytes, CliError>) {
+        let io = proc_macro_overlap_workspace(seed);
+        let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("pm", "0.1.0"));
+        let runner = leak_runner(SlowMacroModule {
+            mm,
+            order,
+            costs: [1, 2, 3, 4],
+            clock: Lock::new("macro module and names simulation", Timeline::new()),
+        });
+        let frame = Frame::with_reserve(engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("a request frame");
+        let opts = engine_check::Opts { frame: &frame, ..super::super::engine_check_tests::opts(&io, workers, false) };
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let root = io.need_fs().unwrap().open_dir(&cx, &Path::new("ws").unwrap()).unwrap();
+        let out = io.need_out().unwrap();
+        let err = io.need_err().unwrap();
+        let mut phases = Phases::new(io.need_clock().unwrap());
+        let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", cx.frame());
+        let fs = io.need_fs().unwrap();
+        let host = io.need_host().unwrap();
+        let mut rng = io.need_rng().unwrap();
+        let args = io.args();
+        let net = io.net();
+        let (answer, mut names) = crate::engine_names::schedule_test::capture(false, false, || {
+            crate::engine_scripts::with_runner(runner, || engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts, &mut shown, &mut phases, &out, &err))
+        });
+        names.sort_unstable_by_key(|row| row.name);
+        let answer = answer.map(|checked| {
+            let printed = stdout(&io);
+            let clock = runner.clock.lock();
+            assert_eq!(names.len(), clock.crates.len(), "one published Names row per entered task");
+            for (&task, row) in clock.crates.keys().zip(&names) {
+                assert_eq!(row.name, task, "publication and entry must name the same task");
+                times(&clock.events, task);
+            }
+            AnswerBytes { records: checked.records.digest(), names, printed }
+        });
+        (runner, answer)
+    }
+
+    #[test]
+    fn proc_macro_free_names_overlap_pending_macro_module_and_match_serial_bytes() {
+        let (_, serial) = macro_overlap_request(200, 1, Order::Producers);
+        let serial = serial.expect("serial proc-macro overlap answer");
+        let (runner, parallel) = macro_overlap_request(201, 4, Order::Producers);
+        let parallel = parallel.expect("parallel proc-macro overlap answer");
+        assert_eq!(parallel, serial, "overlapping Names beside pending MacroModule must match serial bytes");
+
+        let clock = runner.clock.lock();
+        let (mm_start, mm_end) = times(&clock.events, runner.mm);
+        for at in 0..4 {
+            for task in clock.member_scopes(&format!("free{at}")) {
+                assert!(
+                    times(&clock.events, task).1 < mm_end,
+                    "proc-macro-free crate {task} must finish before slow MacroModule ends ({mm_end}): {:?}",
+                    clock.events
+                );
+            }
+        }
+        assert!(
+            (0..4).flat_map(|at| clock.member_scopes(&format!("free{at}"))).any(|task| times(&clock.events, task).1 > mm_start),
+            "proc-macro-free crates must overlap alongside the running MacroModule"
+        );
+        assert!(
+            clock.crates.iter().filter(|(_, label)| label.as_str() == "pm").any(|(&pm_task, _)| {
+                clock.events.iter().any(|e| matches!(*e, Event::Enter(task, tick) if task == pm_task && tick >= mm_end))
+            }),
+            "proc-macro crate pm must wait until its MacroModule settles at {mm_end}"
+        );
+        for app_task in clock.member_scopes("app") {
+            assert!(
+                clock.events.iter().any(|e| matches!(*e, Event::Enter(task, tick) if task == app_task && tick >= mm_end)),
+                "dependent app task {app_task} must wait until pm's MacroModule settles at {mm_end}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_dropped_macro_module_producer_edge_is_caught() {
+        let (runner, answer) = macro_overlap_request(202, 4, Order::MissingProducer);
+        let clock = runner.clock.lock();
+        let Err(CliError::EngineCheck(engine_check::EngineCheckError::Unseen { task: reader, read })) = answer else {
+            panic!("prematurely admitted proc-macro crate must fail with Unseen naming its MacroModule: {answer:?}");
+        };
+        assert_eq!(read, runner.mm);
+        assert_eq!(clock.crates[&reader], "pm");
+        let entered = clock.events.iter().position(|e| matches!(*e, Event::Enter(task, _) if task == reader)).unwrap();
+        assert!(
+            !clock.events[..entered].iter().any(|e| matches!(*e, Event::End(task, _) if task == runner.mm)),
+            "pm entered before its MacroModule ended"
+        );
     }
 }
 

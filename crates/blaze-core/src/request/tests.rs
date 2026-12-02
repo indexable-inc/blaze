@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use blaze_machine::{Batch, Chain, ChainOutcome, DriveOpts, Handler, Machine, Perform, Turn, drive};
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, with_brand};
+use blaze_own::{Alloc, Vec as OwnVec, with_brand};
 use blaze_sim::{Broke, Config};
 
 use super::{
@@ -196,8 +196,13 @@ impl<'io, 'a> Machine for AtomicWrite<'io, 'a> {
     }
 }
 
-fn read_file_direct(sim: &Sim, path: &FileName) -> Option<std::vec::Vec<u8>> {
-    sim.exists(path).then(|| sim.contents(path))
+fn read_file_direct<'a>(sim: &Sim, path: &FileName, alloc: Alloc<'a>) -> Option<OwnVec<u8, Alloc<'a>>> {
+    sim.exists(path).then(|| {
+        let raw = sim.contents(path);
+        let mut out = OwnVec::with_capacity_in(raw.len(), alloc);
+        out.extend_from_slice(&raw);
+        out
+    })
 }
 
 /// The invariant: every committed `AtomicWrite` survives any subsequent `Sim::crash()` intact
@@ -213,14 +218,14 @@ fn run_durability_dst(plant: DurabilityPlant) {
         let tmp = FileName::new("state.tmp").unwrap();
         let target = FileName::new("state.bin").unwrap();
 
-        let mut last_committed: Option<std::vec::Vec<u8>> = None;
+        let mut last_committed: Option<[u8; 1536]> = None;
         let rounds = 1 + (tape.below(4, "rounds") as usize);
         let mut verdict: Result<(), Broke> = Ok(());
 
         for r in 0..rounds {
             // Use > 2 sectors (1536 bytes) so an unsynced crash tears sectors visibly.
             let byte = (0xA0 + r as u8) as u8;
-            let payload = std::vec![byte; 1536];
+            let payload = [byte; 1536];
             with_brand(|brand| {
                 let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
                 let root = handler.root();
@@ -239,7 +244,7 @@ fn run_durability_dst(plant: DurabilityPlant) {
                     return;
                 }
                 if res.is_ok() {
-                    last_committed = Some(payload.clone());
+                    last_committed = Some(payload);
                 }
             });
             if verdict.is_err() {
@@ -248,10 +253,10 @@ fn run_durability_dst(plant: DurabilityPlant) {
 
             // Cut power after each round!
             sim.crash();
-            let on_disk = read_file_direct(&sim, &target);
+            let on_disk = read_file_direct(&sim, &target, h.alloc());
             if last_committed.as_ref() == Some(&payload) {
                 // Round committed: disk MUST hold the exact new payload, never torn or rolled back.
-                if on_disk.as_ref() != Some(&payload) {
+                if on_disk.as_deref() != Some(payload.as_slice()) {
                     return Err(Broke::Oracle(format!(
                         "durability lost after crash in round {r}: expected {} bytes of {:#x}, got {:?}",
                         payload.len(),
@@ -263,8 +268,8 @@ fn run_durability_dst(plant: DurabilityPlant) {
                 // Round failed (e.g. injected fault during Write, Flush, Rename, or trailing SyncDir):
                 // disk must hold EITHER the previous durable payload OR the full untorn new payload
                 // (if Rename already landed before a trailing SyncDir fault)—NEVER torn bytes.
-                let matches_prev = on_disk == last_committed;
-                let matches_full_new = on_disk.as_ref() == Some(&payload);
+                let matches_prev = on_disk.as_deref() == last_committed.as_ref().map(|b| b.as_slice());
+                let matches_full_new = on_disk.as_deref() == Some(payload.as_slice());
                 if !matches_prev && !matches_full_new {
                     return Err(Broke::Oracle(format!(
                         "torn or corrupted state after failed round {r} crash: got {:?}",
@@ -559,7 +564,7 @@ fn net_echo_machine_over_sim_driver_handler() {
         let seed = tape.next_u64("sim seed");
         let len = 1 + (tape.below(256, "payload_len") as usize);
         let fill_byte = (tape.below(255, "fill_byte") as u8).wrapping_add(1);
-        let mut expected = std::vec::Vec::with_capacity(len);
+        let mut expected = OwnVec::with_capacity_in(len, h.alloc());
         for i in 0..len {
             expected.push(fill_byte.wrapping_add(i as u8));
         }
@@ -571,7 +576,7 @@ fn net_echo_machine_over_sim_driver_handler() {
         with_brand(|brand| {
             let mut handler: DriverHandler<'_, '_, Sim> =
                 DriverHandler::new(&mut sim, TaskId(7), brand, h.alloc());
-            let payload = DmaBuf::from_slice_in(&expected, h.alloc());
+            let payload = DmaBuf::from_slice_in(expected.as_slice(), h.alloc());
             let machine = NetEchoMachine::Start { addr: addr.clone(), payload, alloc: h.alloc() };
             match drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 32 }) {
                 Ok(echoed) => {
@@ -1043,7 +1048,7 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
     let target = FileName::new("chain/commit.bin").unwrap();
     let ro_path = FileName::new("chain/readonly.bin").unwrap();
     let sc_path = FileName::new("chain/shortcircuit.bin").unwrap();
-    let payload = std::vec![0x5Au8; 1536];
+    let payload = [0x5Au8; 1536];
 
     // 1. Success path: `Chain<WriteFrom, Flush>` followed by `Chain<RenameFlushed, SyncDir>`.
     with_brand(|brand| {
@@ -1130,7 +1135,7 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
 
     // Power cut: committed bytes & name MUST survive intact.
     sim.crash();
-    assert_eq!(read_file_direct(&sim, &target).as_deref(), Some(payload.as_slice()));
+    assert_eq!(read_file_direct(&sim, &target, h.alloc()).as_deref(), Some(payload.as_slice()));
 
     // 2. Short-circuit paths: hold all syncs under `chain/` so if `Flush` ever ran, it would
     //    either stall or increment `sim.held_syncs()`.
@@ -1275,12 +1280,12 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
 
         // Create 4 files with distinct sizes.
         for (i, (path, size)) in files.iter().enumerate() {
-            let data = std::vec![0x10 + i as u8; *size];
+            let data = [0x10 + i as u8; 128];
             let buf = handler
                 .perform(
                     root.write_durable(WriteDurableOpts {
                         path: path.clone(),
-                        buf: DmaBuf::from_slice_in(&data, h.alloc()),
+                        buf: DmaBuf::from_slice_in(&data[..*size], h.alloc()),
                     }),
                     |p| match p {
                         Perform::Answered(res) => res,
@@ -1317,7 +1322,7 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
             Some(files[3].1 as u64),
         ];
         let mut seen = [false; 5];
-        for entry in ready.as_slice() {
+        for entry in ready.iter() {
             let idx = entry.index as usize;
             assert!(idx < 5, "unexpected batch index {idx}");
             assert!(!seen[idx], "duplicate batch index {idx}");
@@ -1349,7 +1354,7 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
         assert_eq!(mixed_ready.len(), 2);
         let mut saw_stale = false;
         let mut saw_valid = false;
-        for entry in mixed_ready.as_slice() {
+        for entry in mixed_ready.iter() {
             match entry.index {
                 0 => {
                     assert!(matches!(entry.answer, Err(FsError::StaleHandle(_))));
@@ -1780,7 +1785,7 @@ fn direct_fs_handler_commits_chained_write_flush_without_effect_enum_bridge() {
             })
             .unwrap();
         assert_eq!(ready.len(), 4);
-        for entry in ready.as_slice() {
+        for entry in ready.iter() {
             match entry.index {
                 0 => {
                     let meta = entry.answer.as_ref().unwrap().as_ref().unwrap();
@@ -1808,8 +1813,8 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
     let dirty = FileName::new("real-sim-unflushed.bin").unwrap();
     let missing = FileName::new("real-sim-absent.bin").unwrap();
     // > 2 sectors (1536 bytes) so unsynced writes tear visibly across sectors on crash.
-    let payload = std::vec![0xC3u8; 1536];
-    let dirty_payload = std::vec![0x5Du8; 1536];
+    let payload = [0xC3u8; 1536];
+    let dirty_payload = [0x5Du8; 1536];
     let mut saw_dirty_lost_or_torn = false;
 
     for seed in 0..64u64 {
@@ -1936,14 +1941,14 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
         // Flushed & dir-synced target MUST survive intact on every single seed.
         assert!(sim.exists(&target), "seed {seed}: flushed target must survive crash");
         assert_eq!(
-            sim.contents(&target),
-            payload,
+            sim.contents(&target).as_slice(),
+            payload.as_slice(),
             "seed {seed}: flushed target bytes must match exactly after crash"
         );
         assert!(!sim.exists(&tmp), "seed {seed}: renamed tmp must not exist after SyncDir + crash");
 
         let dirty_after = sim.exists(&dirty).then(|| sim.contents(&dirty));
-        if dirty_after.as_ref() != Some(&dirty_payload) {
+        if dirty_after.as_deref() != Some(dirty_payload.as_slice()) {
             saw_dirty_lost_or_torn = true;
         }
 
@@ -2002,7 +2007,7 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
                 })
                 .unwrap();
             assert_eq!(ready.len(), 4);
-            for entry in ready.as_slice() {
+            for entry in ready.iter() {
                 match entry.index {
                     0 => {
                         let meta = entry.answer.as_ref().unwrap().as_ref().unwrap();
@@ -2040,10 +2045,10 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
     target: &FileName,
     payload: &[u8],
     alloc: Alloc<'static>,
-) -> (std::vec::Vec<u8>, [Option<u64>; 2]) {
+) -> (OwnVec<u8, Alloc<'static>>, [Option<u64>; 2]) {
     use super::DirectFsHandler;
 
-    let mut readback = std::vec::Vec::new();
+    let mut readback = OwnVec::new_in(alloc);
     let mut stat_lens = [None, None];
 
     with_brand(|brand| {
@@ -2156,7 +2161,7 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
             })
             .unwrap();
         assert_eq!(ready.len(), 2);
-        for entry in ready.as_slice() {
+        for entry in ready.iter() {
             match (&entry.answer, entry.index) {
                 (Ok(Some(meta)), idx @ (0 | 1)) => {
                     assert!(!meta.dir);
@@ -2203,16 +2208,18 @@ fn direct_fs_handler_native_matches_sim_byte_for_byte() {
 
     let tmp = FileName::new("atomic.tmp").unwrap();
     let target = FileName::new("atomic.bin").unwrap();
-    let payload: std::vec::Vec<u8> =
-        (0..2048usize).map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8).collect();
+    let mut payload = [0u8; 2048];
+    for (i, slot) in payload.iter_mut().enumerate() {
+        *slot = ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8;
+    }
 
     let (native_bytes, native_stats) =
         run_direct_atomic_publish_and_readback(&mut native, &tmp, &target, &payload, h.alloc());
     let (sim_bytes, sim_stats) =
         run_direct_atomic_publish_and_readback(&mut sim, &tmp, &target, &payload, h.alloc());
 
-    assert_eq!(native_bytes, payload);
-    assert_eq!(native_bytes, sim_bytes);
+    assert_eq!(native_bytes.as_slice(), payload.as_slice());
+    assert_eq!(native_bytes.as_slice(), sim_bytes.as_slice());
     assert_eq!(native_stats, [Some(payload.len() as u64), None]);
     assert_eq!(native_stats, sim_stats);
 

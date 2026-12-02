@@ -1,8 +1,6 @@
-//! wasm: each fiber runs on a stack of the host's, switched by the host. The seed's runner
-//! (blaze-seed-run) runs every fiber on one of Wasmtime's own fibers, the native stacks its async
-//! calls run on; the calls are blaze's own (`blaze_seed.fiber_*`, defined once in blaze-wasi's
-//! `seed`). A fiber's wasm frames (its locals, the engine's return addresses) are on that native
-//! stack, and the frames' address-taken memory on its shadow stack, a region of linear memory
+//! wasm: each fiber runs on a stack of the host's, switched by the host via `blaze_seed.fiber_*`
+//! host imports. A fiber's wasm frames (its locals, the engine's return addresses) are on that
+//! host stack, and the frames' address-taken memory on its shadow stack, a region of linear memory
 //! ([`Stack`]) that the host switches `__stack_pointer` to while it runs and back as it
 //! suspends.
 //!
@@ -17,7 +15,7 @@ use std::alloc;
 
 use super::{Resumed, StackError};
 
-// The seed's fiber calls (blaze-wasi `seed`): the host runs `entry(arg)` on a fiber of its own
+// Host fiber imports: the host runs `entry(arg)` on a fiber of its own
 // with `__stack_pointer` at `stack_pointer`; `fiber_resume` answers 0 when the fiber suspended,
 // 1 when `entry` returned. Misuse (an unknown fiber, a resume of one running or returned, a
 // suspend off any fiber) traps, naming the fiber and the call.

@@ -176,7 +176,7 @@ impl<A: Allocator, B: Allocator> PartialEq<Image<B>> for Image<A> {
             && self.height == other.height
             && self.color == other.color
             && self.depth == other.depth
-            && self.pixels[..] == other.pixels[..]
+            && self.pixels.as_slice() == other.pixels.as_slice()
     }
 }
 
@@ -220,7 +220,7 @@ pub fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Im
 }
 
 /// `image` as a PNG, in `alloc`. The same image always gives the same bytes.
-#[blaze::noalloc]
+#[blaze::pure]
 #[blaze::nonblocking]
 pub fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     png::encode(image, alloc)

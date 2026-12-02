@@ -184,6 +184,27 @@ impl Folder for Chosen<'_, '_> {
         }
     }
 
+    fn file_keyed(&mut self, key: Option<CodeKey>, record: &[u8]) -> Result<RecordId, ParentError> {
+        match self {
+            Chosen::Files(files) => files.file_keyed(key, record),
+            Chosen::Inline(inline) => inline.file_keyed(key, record),
+        }
+    }
+
+    fn seed_key_record(&mut self, key: CodeKey, record: RecordId) {
+        match self {
+            Chosen::Files(files) => files.seed_key_record(key, record),
+            Chosen::Inline(inline) => inline.seed_key_record(key, record),
+        }
+    }
+
+    fn note_preloaded(&mut self, record: RecordId, code: Option<CodeKey>) {
+        match self {
+            Chosen::Files(files) => files.note_preloaded(record, code),
+            Chosen::Inline(inline) => inline.note_preloaded(record, code),
+        }
+    }
+
     fn kept(&mut self, record: RecordId, kept: Kept, store: &mut dyn CodeStore) -> Result<(), ParentError> {
         match self {
             Chosen::Files(files) => files.kept(record, kept, store),
@@ -223,11 +244,22 @@ pub(crate) struct RunBytes<'a> {
     /// How many of `queued` the one writer took: the rest are dropped as not sent at `begin`.
     taken: usize,
     codes: ByHash<[u8; 32], CodeKey, Alloc<'a>>,
+    /// Pure content-addressed memo `CodeKey -> RecordId` (BLAKE3 of the entry's record payload),
+    /// seeded from start-list rows, boot images, and prior `file_keyed` calls so CAS hits skip
+    /// redundant full-record BLAKE3 hashing.
+    by_key: ByHash<[u8; 32], RecordId, Alloc<'a>>,
 }
 
 impl<'a> RunBytes<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> RunBytes<'a> {
-        RunBytes { sent: ByHashSet::new_in(alloc), queued: Vec::new_in(alloc), bytes: Vec::new_in(alloc), taken: 0, codes: ByHash::new_in(alloc) }
+        RunBytes {
+            sent: ByHashSet::new_in(alloc),
+            queued: Vec::new_in(alloc),
+            bytes: Vec::new_in(alloc),
+            taken: 0,
+            codes: ByHash::new_in(alloc),
+            by_key: ByHash::new_in(alloc),
+        }
     }
 
     /// `bytes` queued as record `id`'s, once a run; a record no part can carry is refused by
@@ -266,6 +298,32 @@ impl Folder for RunBytes<'_> {
         let id = blaze_blake3::hash(record);
         self.queue(id, record)?;
         Ok(RecordId(id))
+    }
+
+    fn file_keyed(&mut self, key: Option<CodeKey>, record: &[u8]) -> Result<RecordId, ParentError> {
+        if let Some(key) = key
+            && let Some(&cached) = self.by_key.get(&key.0.0)
+        {
+            self.queue(cached.0, record)?;
+            return Ok(cached);
+        }
+        let id = RecordId(blaze_blake3::hash(record));
+        if let Some(key) = key {
+            self.by_key.insert(key.0.0, id);
+        }
+        self.queue(id.0, record)?;
+        Ok(id)
+    }
+
+    fn seed_key_record(&mut self, key: CodeKey, record: RecordId) {
+        self.by_key.insert(key.0.0, record);
+    }
+
+    fn note_preloaded(&mut self, record: RecordId, code: Option<CodeKey>) {
+        if let Some(key) = code {
+            self.codes.insert(record.0, key);
+            self.by_key.insert(key.0.0, record);
+        }
     }
 
     fn kept(&mut self, record: RecordId, kept: Kept, store: &mut dyn CodeStore) -> Result<(), ParentError> {
@@ -308,6 +366,9 @@ impl Folder for RunBytes<'_> {
                 return Ok(false);
             }
             self.codes.insert(record.0, key);
+            if !moves {
+                self.by_key.insert(key.0.0, *record);
+            }
             self.queue(record.0, bytes)?;
             return Ok(true);
         }
@@ -316,17 +377,18 @@ impl Folder for RunBytes<'_> {
             && let Some(entry) = store.get(under).map_err(stored)?
         {
             let bytes = front.record_of(entry).map_err(unread)?;
+            self.by_key.insert(under.0.0, *record);
             self.queue(record.0, bytes)?;
             return Ok(true);
         }
-        // A vtable's datum: the one of the pointed entry's vtables whose BLAKE3 is the id (a
-        // datum is small; the search hashes only them).
+        // A vtable's datum: match by vtable symbol first before hashing so sibling vtables in the
+        // same entry are never hashed needlessly.
         if let Some(under) = store.pointed(pointer(VTABLE_OF, &record.0)).map_err(stored)?
             && let Some(entry) = store.get(under).map_err(stored)?
         {
             let mut found = false;
-            front.each_vtable(symbol.0, entry, &mut |_, datum| {
-                if !found && blaze_blake3::hash(datum) == record.0 {
+            front.each_vtable(symbol.0, entry, &mut |vtable_sym, datum| {
+                if !found && vtable_sym == symbol && blaze_blake3::hash(datum) == record.0 {
                     self.queue(record.0, datum)?;
                     found = true;
                 }

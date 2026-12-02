@@ -129,9 +129,10 @@ unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
         }
     }
 
-    // blaze: the provider this process was given, read before `main` can change the
-    // environment (`sys::provider`).
+    // blaze: the provider and capability grants this process was given, read before `main` can
+    // change the environment (`sys::provider`, `sys::provider::caps`).
     sys::provider::init();
+    sys::provider::caps::init();
 }
 
 /// Clean up the thread-local runtime state. This *should* be run after all other

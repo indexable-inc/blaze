@@ -159,7 +159,7 @@ fn coerce_many_unconstrained_expected_positive_and_negative_controls() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain")))
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)))
         .expect("installed toolchain");
     let root = "/coerce_many_lub/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];

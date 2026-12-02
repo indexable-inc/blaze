@@ -1,4 +1,4 @@
-//! Compile-time layout goldens (docs/hot-reload.md, "Migrations").
+//! Compile-time layout goldens (den:docs/hot-reload.md, "Migrations").
 //!
 //! Every `Layout` and `Component` type is checked against its line in its crate's `layouts.lock` (beside its Cargo.toml) while the crate compiles: size,
 //! alignment, every field's name, type text and offset, and every enum constant's value. A mismatch is a compile error that names

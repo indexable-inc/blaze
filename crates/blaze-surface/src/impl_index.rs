@@ -337,7 +337,7 @@ pub struct Bucket<'a> {
     pub bytes: RecordBytes<'a>,
 }
 
-/// A crate's impl index as [`build_impl_index`] writes it: three kinds of record, each a
+/// A Crate's impl index as [`build_impl_index`] writes it: three kinds of record, each a
 /// buffer of its own. The buckets are in the directory's order.
 #[derive(Clone, Debug)]
 pub struct CrateImpls<'a> {
@@ -346,6 +346,48 @@ pub struct CrateImpls<'a> {
     pub buckets: AVec<'a, Bucket<'a>>,
     /// The rows left out, each a finding on its impl, by impl key: the index holds the rest.
     pub refused: AVec<'a, ImplIndexError>,
+}
+
+/// A previously encoded, untouched impl bucket passed to [`build_impl_index_with_reuse`].
+///
+/// Reused buckets copy their `BucketRoot` bytes and `ContentId` verbatim without re-encoding or
+/// re-hashing, while contributing their `BucketKey` trait/bucket marks and unread row counts to
+/// the rebuilt `DirectoryRoot` and `NoImplsRoot`.
+#[derive(Clone, Copy, Debug)]
+pub struct ReuseBucket<'a> {
+    pub hash: BucketHash,
+    pub key: BucketKey,
+    pub id: ContentId,
+    pub rows: u32,
+    pub bytes: &'a [u8],
+}
+
+/// Planted-bug control for incremental bucket reuse (Rule 43).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeltaPlant {
+    None,
+    /// Reuses a previous bucket even when its hash is in `dirty_buckets`.
+    SkipDirtyCheck,
+}
+
+impl<'a> CrateImpls<'a> {
+    /// Incremental impl index builder accepting pre-encoded untouched bucket tuples
+    /// `(hash, key, id, rows, bytes)` alongside dirty rows and dirty bucket hashes.
+    /// Delegates to [`build_impl_index_with_reuse`] (Rule 30).
+    pub fn build_with_reuse<'b>(
+        krate: CrateItemKey,
+        dirty_rows: &[ImplRow],
+        reused: &[(BucketHash, BucketKey, ContentId, u32, &'b [u8])],
+        dirty_buckets: &[BucketHash],
+        alloc: Alloc<'a>,
+    ) -> Result<CrateImpls<'a>, ImplIndexError> {
+        let mut items: AVec<'a, ReuseBucket<'b>> = AVec::with_capacity_in(reused.len(), alloc);
+        for &(hash, key, id, rows, bytes) in reused {
+            items.push(ReuseBucket { hash, key, id, rows, bytes });
+        }
+        build_impl_index_with_reuse(krate, dirty_rows, &items, dirty_buckets, alloc)
+    }
 }
 
 /// Refuses `row` as a row of `krate`'s index.
@@ -400,14 +442,80 @@ pub fn build_impl_index<'a>(
     rows: &[ImplRow],
     alloc: Alloc<'a>,
 ) -> Result<CrateImpls<'a>, ImplIndexError> {
-    if rows.len() > MAX_ROWS {
-        return Err(ImplIndexError::TooManyRows { krate, count: rows.len() });
+    build_impl_index_with_reuse(krate, rows, &[], &[], alloc)
+}
+
+/// Builds `krate`'s impl index incrementally from `dirty_rows` and previously encoded `reused`
+/// buckets, reusing untouched `BucketRoot` bytes and `ContentId`s verbatim without re-encoding or
+/// re-hashing. Any bucket whose hash appears in `dirty_buckets` is rebuilt from `dirty_rows` (or
+/// omitted if all its rows were removed).
+pub fn build_impl_index_with_reuse<'a, 'b>(
+    krate: CrateItemKey,
+    dirty_rows: &[ImplRow],
+    reused: &[ReuseBucket<'b>],
+    dirty_buckets: &[BucketHash],
+    alloc: Alloc<'a>,
+) -> Result<CrateImpls<'a>, ImplIndexError> {
+    #[cfg(test)]
+    let plant = DeltaPlant::None;
+    #[cfg(not(test))]
+    let plant = ();
+    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, plant)
+}
+
+#[cfg(test)]
+fn build_impl_index_with_reuse_planted<'a, 'b>(
+    krate: CrateItemKey,
+    dirty_rows: &[ImplRow],
+    reused: &[ReuseBucket<'b>],
+    dirty_buckets: &[BucketHash],
+    alloc: Alloc<'a>,
+    plant: DeltaPlant,
+) -> Result<CrateImpls<'a>, ImplIndexError> {
+    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, plant)
+}
+
+fn build_impl_index_with_reuse_inner<'a, 'b>(
+    krate: CrateItemKey,
+    dirty_rows: &[ImplRow],
+    reused: &[ReuseBucket<'b>],
+    dirty_buckets: &[BucketHash],
+    alloc: Alloc<'a>,
+    #[cfg(test)] plant: DeltaPlant,
+    #[cfg(not(test))] _plant: (),
+) -> Result<CrateImpls<'a>, ImplIndexError> {
+    if dirty_rows.len() > MAX_ROWS {
+        return Err(ImplIndexError::TooManyRows { krate, count: dirty_rows.len() });
     }
+    #[cfg(test)]
+    let skip_dirty = plant == DeltaPlant::SkipDirtyCheck;
+    #[cfg(not(test))]
+    let skip_dirty = false;
+
+    let mut dirty_sorted: AVec<'a, BucketHash> = AVec::with_capacity_in(dirty_buckets.len(), alloc);
+    dirty_sorted.extend(dirty_buckets.iter().copied());
+    dirty_sorted.sort_unstable();
+    dirty_sorted.dedup();
+
+    // Sort and filter eligible reused buckets by BucketHash.
+    let mut kept_reused: AVec<'a, ReuseBucket<'b>> = AVec::with_capacity_in(reused.len(), alloc);
+    for &rb in reused {
+        if rb.rows == 0 {
+            continue;
+        }
+        if !skip_dirty && dirty_sorted.binary_search(&rb.hash).is_ok() {
+            continue;
+        }
+        kept_reused.push(rb);
+    }
+    kept_reused.sort_unstable_by_key(|rb| rb.hash);
+    kept_reused.dedup_by_key(|rb| rb.hash);
+
     // The rows by impl key: a key given twice is refused whole, whichever row came first.
-    let mut sorted: AVec<'a, ImplRow> = AVec::with_capacity_in(rows.len(), alloc);
-    sorted.extend(rows.iter().copied());
+    let mut sorted: AVec<'a, ImplRow> = AVec::with_capacity_in(dirty_rows.len(), alloc);
+    sorted.extend(dirty_rows.iter().copied());
     sorted.sort_unstable();
-    let mut kept: AVec<'a, ImplRow> = AVec::with_capacity_in(rows.len(), alloc);
+    let mut kept: AVec<'a, ImplRow> = AVec::with_capacity_in(dirty_rows.len(), alloc);
     let mut refused: AVec<'a, ImplIndexError> = AVec::new_in(alloc);
     for group in sorted.chunk_by(|a, b| a.impl_ == b.impl_) {
         match group {
@@ -430,9 +538,8 @@ pub fn build_impl_index<'a>(
     }));
     keyed.sort_unstable_by(|a, b| (a.0, a.2.impl_).cmp(&(b.0, b.2.impl_)));
 
-    let mut buckets: AVec<'a, Bucket<'a>> = AVec::new_in(alloc);
-    let mut entries: AVec<'a, DirEntry> = AVec::new_in(alloc);
-    let mut stored: AVec<'a, StoredRow> = AVec::new_in(alloc);
+    // Group dirty rows into (hash, key, range_start, range_end) runs while checking hash clashes.
+    let mut groups: AVec<'a, (BucketHash, BucketKey, usize, usize)> = AVec::new_in(alloc);
     let mut start = 0;
     while start < keyed.len() {
         let (hash, key, first) = keyed[start];
@@ -446,8 +553,76 @@ pub fn build_impl_index<'a>(
             }
             end += 1;
         }
+        groups.push((hash, key, start, end));
+        start = end;
+    }
+
+    let est_buckets = groups.len().saturating_add(kept_reused.len());
+    let mut buckets: AVec<'a, Bucket<'a>> = AVec::with_capacity_in(est_buckets, alloc);
+    let mut entries: AVec<'a, DirEntry> = AVec::with_capacity_in(est_buckets, alloc);
+    let mut stored: AVec<'a, StoredRow> = AVec::new_in(alloc);
+    let mut traits: AVec<'a, u64> = AVec::with_capacity_in(est_buckets, alloc);
+    let mut unread = Unread { trait_: 0, blind: 0 };
+    let mut total_rows = 0usize;
+
+    let mut emit_reused = |rb: ReuseBucket<'b>,
+                           buckets: &mut AVec<'a, Bucket<'a>>,
+                           entries: &mut AVec<'a, DirEntry>,
+                           traits: &mut AVec<'a, u64>,
+                           unread: &mut Unread,
+                           total_rows: &mut usize| {
+        let mut bytes = RecordBytes::with_capacity_in(rb.bytes.len(), alloc);
+        bytes.extend_from_slice(rb.bytes);
+        let (kind, _, _) = rb.key.parts();
+        entries.push(DirEntry { hash: rb.hash.0, bucket: rb.id, rows: rb.rows, kind });
+        buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
+        if let Some(trait_) = rb.key.trait_() {
+            traits.push(trait_mark(trait_));
+        }
+        match rb.key {
+            BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(rb.rows),
+            BucketKey::Blind => unread.blind = unread.blind.saturating_add(rb.rows),
+            _ => {}
+        }
+        *total_rows = total_rows.saturating_add(rb.rows as usize);
+    };
+
+    let mut gi = 0usize;
+    let mut ri = 0usize;
+    while gi < groups.len() || ri < kept_reused.len() {
+        let take_reuse = match (groups.get(gi), kept_reused.get(ri)) {
+            (Some(&(gh, gkey, gstart, gend)), Some(&rb)) => match gh.cmp(&rb.hash) {
+                core::cmp::Ordering::Less => false,
+                core::cmp::Ordering::Greater => true,
+                core::cmp::Ordering::Equal => {
+                    // Both have this hash: reuse verbatim when untouched (or when planted bug skips
+                    // the dirty check) and key matches; otherwise re-encode from `groups`.
+                    let count = (gend - gstart) as u32;
+                    let can_reuse = skip_dirty || (dirty_sorted.binary_search(&gh).is_err() && rb.key == gkey && rb.rows == count);
+                    if can_reuse {
+                        emit_reused(rb, &mut buckets, &mut entries, &mut traits, &mut unread, &mut total_rows);
+                        gi += 1;
+                        ri += 1;
+                        continue;
+                    }
+                    ri += 1;
+                    false
+                }
+            },
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => break,
+        };
+        if take_reuse {
+            let rb = kept_reused[ri];
+            emit_reused(rb, &mut buckets, &mut entries, &mut traits, &mut unread, &mut total_rows);
+            ri += 1;
+            continue;
+        }
+        let (hash, key, gstart, gend) = groups[gi];
+        gi += 1;
         stored.clear();
-        stored.extend(keyed[start..end].iter().map(|(_, _, row)| StoredRow {
+        stored.extend(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
             impl_: row.impl_.0,
             header: row.header,
             flags: row.flags.bits(),
@@ -455,26 +630,35 @@ pub fn build_impl_index<'a>(
         let bytes = write_bucket(hash, key, &stored, alloc);
         let id = blaze_format::buffer_id(&bytes);
         let (kind, _, _) = key.parts();
-        entries.push(DirEntry { hash: hash.0, bucket: id, rows: (end - start) as u32, kind });
+        let count = (gend - gstart) as u32;
+        entries.push(DirEntry { hash: hash.0, bucket: id, rows: count, kind });
         buckets.push(Bucket { id, hash, key, bytes });
-        start = end;
+        if let Some(trait_) = key.trait_() {
+            traits.push(trait_mark(trait_));
+        }
+        match key {
+            BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(count),
+            BucketKey::Blind => unread.blind = unread.blind.saturating_add(count),
+            _ => {}
+        }
+        total_rows = total_rows.saturating_add(gend - gstart);
     }
     drop(stored);
+    drop(groups);
     drop(keyed);
+    drop(kept_reused);
+    drop(dirty_sorted);
 
-    let mut traits: AVec<'a, u64> = AVec::with_capacity_in(rows.len(), alloc);
-    traits.extend(rows.iter().filter_map(|row| row.trait_).map(trait_mark));
+    if total_rows > MAX_ROWS {
+        return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
+    }
+
     traits.sort_unstable();
     traits.dedup();
     let mut marks: AVec<'a, u64> = AVec::with_capacity_in(entries.len(), alloc);
     marks.extend(entries.iter().map(|entry| BucketHash(entry.hash).mark()));
     marks.sort_unstable();
     marks.dedup();
-    // At most `MAX_ROWS` rows, checked above: each count fits.
-    let unread = Unread {
-        trait_: rows.iter().filter(|row| row.flags.contains(ImplFlags::TRAIT_UNREAD)).count() as u32,
-        blind: rows.iter().filter(|row| row.flags.contains(ImplFlags::BLIND)).count() as u32,
-    };
 
     Ok(CrateImpls {
         directory: write_directory(krate, &entries, alloc),
@@ -684,6 +868,11 @@ impl<'a> NoImplsOfView<'a> {
         self.traits
     }
 
+    /// The sorted bucket-hash mark table of buckets held in this crate.
+    pub fn bucket_marks(&self) -> &'a [u64] {
+        self.buckets
+    }
+
     /// False when the crate has no impl of `trait_`: exact. True when it may, and always
     /// while the crate has an impl whose trait was not read ([`ImplFlags::TRAIT_UNREAD`],
     /// [`ImplFlags::BLIND`]): that impl may be of `trait_`.
@@ -704,5 +893,161 @@ impl<'a> NoImplsOfView<'a> {
     /// False when the crate has no bucket of `hash`: exact. True when it may.
     pub fn may_hold_bucket(&self, hash: BucketHash) -> bool {
         self.buckets.binary_search(&hash.mark()).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use blaze_sim::{Broke, Config, Tape};
+
+    fn item_in(krate: CrateItemKey, id: u8) -> ItemKey {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&krate.0.0[..8]);
+        bytes[16] = id;
+        bytes[31] = id.wrapping_mul(17).wrapping_add(1);
+        ItemKey(ContentId(bytes))
+    }
+
+    fn trait_key(id: u8) -> ItemKey {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0xAA;
+        bytes[16] = id;
+        bytes[17] = id.wrapping_mul(31);
+        ItemKey(ContentId(bytes))
+    }
+
+    fn def_shape(krate: CrateItemKey, id: u8) -> SelfShape {
+        SelfShape::new(crate::shape::Shape::Def(item_in(krate, id))).expect("non-zero crate prefix")
+    }
+
+    fn draw_row(tape: &Tape, krate: CrateItemKey, slot: u8) -> ImplRow {
+        let impl_ = item_in(krate, slot);
+        let header = ContentId([tape.range(0..256, "hdr") as u8; 32]);
+        match tape.index(5, "kind") {
+            0 => ImplRow {
+                impl_,
+                trait_: Some(trait_key(tape.index(4, "tr") as u8)),
+                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                flags: ImplFlags::NONE,
+                header,
+            },
+            1 => ImplRow {
+                impl_,
+                trait_: Some(trait_key(tape.index(4, "tr") as u8)),
+                shape: SelfShape::BLANKET,
+                flags: ImplFlags::NONE,
+                header,
+            },
+            2 => ImplRow {
+                impl_,
+                trait_: None,
+                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                flags: ImplFlags::NONE,
+                header,
+            },
+            3 => ImplRow {
+                impl_,
+                trait_: None,
+                shape: def_shape(krate, 100 + tape.index(4, "sh") as u8),
+                flags: ImplFlags::TRAIT_UNREAD,
+                header,
+            },
+            _ => ImplRow {
+                impl_,
+                trait_: None,
+                shape: SelfShape::BLANKET,
+                flags: ImplFlags::BLIND,
+                header,
+            },
+        }
+    }
+
+    fn reuse_matches_full(tape: &Tape, plant: DeltaPlant) -> Result<(), Broke> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([0x42; 32]));
+        let n = 2 + tape.index(12, "rows");
+        let mut before = AVec::with_capacity_in(n, alloc);
+        for i in 0..n {
+            before.push(draw_row(tape, krate, (i + 1) as u8));
+        }
+        let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
+
+        // Apply a random edit: mutate at least one row (or delete/add) so dirty_buckets is non-empty.
+        let mut after = AVec::with_capacity_in(n + 2, alloc);
+        after.extend(before.iter().copied());
+        let mut dirty: AVec<'_, BucketHash> = AVec::new_in(alloc);
+        let victim = tape.index(after.len(), "victim");
+        dirty.push(BucketKey::of(&after[victim]).hash());
+        if tape.bool("mutate") && after.len() > 1 {
+            // Mutate header or move bucket.
+            let mut mutated = draw_row(tape, krate, (victim + 1) as u8);
+            mutated.header.0[0] ^= 0xFF;
+            dirty.push(BucketKey::of(&mutated).hash());
+            after[victim] = mutated;
+        } else {
+            // Delete the victim row and optionally add a fresh row.
+            after.remove(victim);
+            if tape.bool("add") {
+                let fresh = draw_row(tape, krate, (n + 20) as u8);
+                dirty.push(BucketKey::of(&fresh).hash());
+                after.push(fresh);
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+
+        // Build full reference and incremental reuse from only dirty rows + previous buckets.
+        let full = build_impl_index(krate, &after, alloc).map_err(|e| Broke::Oracle(std::format!("full: {e}")))?;
+        let mut dirty_rows = AVec::new_in(alloc);
+        for &row in after.iter() {
+            let h = BucketKey::of(&row).hash();
+            if dirty.binary_search(&h).is_ok() {
+                dirty_rows.push(row);
+            }
+        }
+        let mut reused: AVec<'_, ReuseBucket<'_>> = AVec::with_capacity_in(base.buckets.len(), alloc);
+        let base_dir = DirectoryView::read(&base.directory).map_err(|e| Broke::Oracle(std::format!("dir: {e}")))?;
+        for b in base.buckets.iter() {
+            let hit = base_dir.lookup(b.hash).ok_or_else(|| Broke::Oracle(std::string::String::from("missing hit")))?;
+            reused.push(ReuseBucket { hash: b.hash, key: b.key, id: b.id, rows: hit.rows, bytes: &b.bytes });
+        }
+
+        let inc = build_impl_index_with_reuse_planted(krate, &dirty_rows, &reused, &dirty, alloc, plant)
+            .map_err(|e| Broke::Oracle(std::format!("inc: {e}")))?;
+
+        if inc.directory != full.directory {
+            return Err(Broke::Oracle(std::string::String::from("directory differs from full build")));
+        }
+        if inc.no_impls_of != full.no_impls_of {
+            return Err(Broke::Oracle(std::string::String::from("no_impls_of differs from full build")));
+        }
+        if inc.buckets.len() != full.buckets.len() {
+            return Err(Broke::Oracle(std::string::String::from("bucket count differs from full build")));
+        }
+        for (a, b) in inc.buckets.iter().zip(full.buckets.iter()) {
+            if a.id != b.id || a.hash != b.hash || a.key != b.key || a.bytes != b.bytes {
+                return Err(Broke::Oracle(std::string::String::from("bucket bytes differ from full build")));
+            }
+        }
+        // Verify NoImplsOfView::bucket_marks exposes every emitted bucket mark in sorted order.
+        let no_impls = NoImplsOfView::read(&inc.no_impls_of).map_err(|e| Broke::Oracle(std::format!("no_impls: {e}")))?;
+        for b in inc.buckets.iter() {
+            if no_impls.bucket_marks().binary_search(&b.hash.mark()).is_err() {
+                return Err(Broke::Oracle(std::string::String::from("bucket_marks missing emitted bucket")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impl_index_reuse_matches_full_build_bit_for_bit() {
+        blaze_sim::control(
+            Config::cases(200),
+            DeltaPlant::None,
+            DeltaPlant::SkipDirtyCheck,
+            "differs from full build",
+            reuse_matches_full,
+        );
     }
 }

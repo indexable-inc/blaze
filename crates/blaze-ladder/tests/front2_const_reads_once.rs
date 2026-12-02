@@ -20,7 +20,7 @@
 //! read-list digests under `<impl SpanYears>::MAX`). A hole in writeback is now a need of the
 //! run. The control, that two different lists under one body are still refused, is
 //! `body_reads::tests::reads_differ_names_the_rows`.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_consts.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_consts.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -68,7 +68,7 @@ fn main() {}
 #[test]
 fn a_constant_body_reads_the_same_in_any_order() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/bounds/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

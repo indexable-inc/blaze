@@ -97,13 +97,16 @@ use core::fmt;
 
 use blaze_own::planted::Plants;
 
+pub mod advise;
 mod brief;
 mod chain;
+pub mod custom;
 mod dist;
 mod effects;
 mod encode;
 mod pool;
 mod report;
+pub mod rpc;
 pub mod sampler;
 mod sink;
 mod sites;
@@ -158,6 +161,26 @@ impl Level {
             Level::Totals => 0,
             Level::Spans => 1,
             Level::Detail => 2,
+        }
+    }
+
+    /// Decode a wire discriminant back into a [`Level`].
+    pub const fn from_code(code: u64) -> Option<Level> {
+        match code {
+            0 => Some(Level::Totals),
+            1 => Some(Level::Spans),
+            2 => Some(Level::Detail),
+            _ => None,
+        }
+    }
+
+    /// Parse a level name (`"totals"`, `"spans"`, `"detail"`).
+    pub fn from_name(name: &str) -> Option<Level> {
+        match name {
+            "totals" => Some(Level::Totals),
+            "spans" => Some(Level::Spans),
+            "detail" => Some(Level::Detail),
+            _ => None,
         }
     }
 

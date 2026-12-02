@@ -1061,40 +1061,56 @@ unsafe extern "C" {
     /// -1 with `errno`. Async-signal-safe. macOS only: Linux's is [`get_action`] and
     /// [`set_action`] by `rt_sigaction`.
     /// replaces libc::sigaction
+    #[blaze::noalloc(trusted = "POSIX sigaction C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigaction C syscall")]
     pub fn sigaction(sig: c_int, act: *const sigaction, oact: *mut sigaction) -> c_int;
 
     /// signal.h: `int sigaltstack(const stack_t *ss, stack_t *oss)`. The calling thread's
     /// alternate stack read into `oss` and set to `ss` (each unless null). Async-signal-safe.
     /// replaces libc::sigaltstack
+    #[blaze::noalloc(trusted = "POSIX sigaltstack C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigaltstack C syscall")]
     pub fn sigaltstack(ss: *const stack_t, oss: *mut stack_t) -> c_int;
 
     /// signal.h: `int sigemptyset(sigset_t *set)`. Async-signal-safe.
     /// replaces libc::sigemptyset
+    #[blaze::noalloc(trusted = "POSIX sigemptyset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigemptyset C call")]
     pub fn sigemptyset(set: *mut sigset_t) -> c_int;
 
     /// signal.h: `int sigfillset(sigset_t *set)`: every signal. Async-signal-safe.
     /// replaces libc::sigfillset
+    #[blaze::noalloc(trusted = "POSIX sigfillset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigfillset C call")]
     pub fn sigfillset(set: *mut sigset_t) -> c_int;
 
     /// signal.h: `int sigaddset(sigset_t *set, int signo)`: -1 with `EINVAL` for a number
     /// that is no signal. Async-signal-safe.
     /// replaces libc::sigaddset
+    #[blaze::noalloc(trusted = "POSIX sigaddset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigaddset C call")]
     pub fn sigaddset(set: *mut sigset_t, signo: c_int) -> c_int;
 
     /// signal.h: `int sigprocmask(int how, const sigset_t *set, sigset_t *oset)`: the calling
     /// thread's mask (libSystem acts on the thread, as `pthread_sigmask`). Async-signal-safe.
     /// replaces libc::sigprocmask
+    #[blaze::noalloc(trusted = "POSIX sigprocmask C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigprocmask C syscall")]
     pub fn sigprocmask(how: c_int, set: *const sigset_t, oset: *mut sigset_t) -> c_int;
 
     /// signal.h: `int raise(int sig)`: `sig` sent to the calling thread, its handler run before
     /// the return. Async-signal-safe.
     /// replaces libc::raise
+    #[blaze::noalloc(trusted = "POSIX raise C syscall")]
+    #[blaze::nopanic(trusted = "POSIX raise C syscall")]
     pub fn raise(sig: c_int) -> c_int;
 
     /// signal.h: `void (*signal(int sig, void (*func)(int)))(int)`, with both handlers as
     /// words: BSD semantics (`SA_RESTART`, the handler kept). [`SIG_ERR`] with `errno` on
     /// failure. macOS only; [`set_handler`] is the typed form on both systems.
     /// replaces libc::signal
+    #[blaze::noalloc(trusted = "POSIX signal C syscall")]
+    #[blaze::nopanic(trusted = "POSIX signal C syscall")]
     pub fn signal(sig: c_int, func: sighandler_t) -> sighandler_t;
 }
 
@@ -1103,9 +1119,13 @@ unsafe extern "C" {
 mod ffi {
     unsafe extern "C" {
         /// unistd.h: the process ends at once, no `atexit` handler run. Async-signal-safe.
+        #[blaze::noalloc(trusted = "POSIX _exit C syscall")]
+        #[blaze::nopanic(trusted = "POSIX _exit C syscall")]
         pub(super) fn _exit(status: core::ffi::c_int) -> !;
         /// stdlib.h: `void abort(void)`: `SIGABRT` unblocked and raised, then, if the process
         /// lives, its action reset to the default and raised again. Async-signal-safe.
+        #[blaze::noalloc(trusted = "POSIX abort C call")]
+        #[blaze::nopanic(trusted = "POSIX abort C call")]
         pub(super) fn abort() -> !;
     }
 }

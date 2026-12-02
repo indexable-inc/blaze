@@ -596,6 +596,15 @@ pub(super) const BLAZE: &[Lint] = &[
     // No `.do` suspension point inside a `#![blaze::sans_io]` body, checked by blaze-typeck's `suspend-in-sans-io` rule.
     l("blaze::suspend_in_sans_io", Deny, "detects a `.do` suspension point inside a `#![blaze::sans_io]` body")
         .externally_loaded(),
+    // O(N) collection shift or linear scan inside a loop (O(N^2) risk), checked by blaze-lint's `linear-in-loop` rule.
+    l("blaze::linear_in_loop", Allow, "detects an O(N) collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`) or linear scan (`.iter().{any,find,position,rposition}`, slice/vec `.contains`) inside a loop where a `Map`/`Set`, dense `Id` table, or `push` + sort + dedup avoids O(N^2) scaling")
+        .externally_loaded(),
+    // Coarse key passed to an item-grained query (`#[blaze::coarse_key]` in `#[blaze::item_query]`), checked by blaze-typeck's `coarse-key-in-item-query` rule.
+    l("blaze::coarse_key_in_item_query", Deny, "detects a `#[blaze::coarse_key]` type passed (directly or transitively) as a parameter to a `#[blaze::item_query]` function")
+        .externally_loaded(),
+    // `unsafe` code disallowed unless `--allow-unsafe` is enabled, checked by blaze-lint's `unsafe-disallowed` rule.
+    l("blaze::unsafe_disallowed", Deny, "detects `unsafe` code (`unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, `#[unsafe(..)]`) when `--allow-unsafe` is not enabled")
+        .externally_loaded(),
     // blaze-lint's module rules (rules.rs `MODULES`), in rule-id order (49..): each at the
     // level its file states; one a crate turns on by `#![deny(blaze::<lint>)]` is allowed here.
     l("blaze::discarded_error", Allow, "detects an error dropped where nothing says so (`.ok()`, `let _ =` on a call, `Err(_)`, `if let Ok(..)` with no `else`, `.is_ok();`, a conversion's `.unwrap_or(..)`), where it is propagated, matched by variant, `absent_if`'d or given to `bstd::error::ignored`")

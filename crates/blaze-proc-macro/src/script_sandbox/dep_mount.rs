@@ -39,7 +39,7 @@ use blaze_build_script::env::DepMetadata;
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc};
-use blaze_wasi::{Answer, Errno, Filestat, Filetype, Open, Stop};
+use crate::vfs::{Answer, Errno, Filestat, Filetype, Open, Stop};
 
 use super::{Node, Opened, Place, RealRoot, Refusal, ScriptRoot, ScriptSandbox, Tree, filestat};
 
@@ -781,7 +781,7 @@ impl ScriptSandbox {
 #[cfg(test)]
 mod tests {
     use blaze_build_script::key::{CMode, RunLimits};
-    use blaze_wasi::{ROOT_FD, System};
+    use crate::vfs::{ROOT_FD, System};
 
     use super::*;
     use crate::script_sandbox::Script;

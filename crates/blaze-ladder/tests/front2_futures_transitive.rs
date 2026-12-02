@@ -35,7 +35,7 @@
 //! body that changes what its future stores rechecks the asker, rule 21), and are equal for
 //! `recursive`, which never reads `c`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -137,7 +137,7 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 fn check_bodies(user: &'static str, dep: Option<&'static str>, bodies: &[&str]) -> Vec<Got> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/w3/src/main.rs";
     let files = [(root.to_owned(), user.to_owned())];
     let program = UserCrate {

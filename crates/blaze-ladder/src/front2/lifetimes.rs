@@ -2364,7 +2364,9 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, fie
                     }
                     _ => false,
                 };
-                plain &= quiet;
+                if !quiet {
+                    plain = false;
+                }
             }
             _ => plain = false,
         }

@@ -43,6 +43,14 @@ pub struct ReadStdinReq {
     pub max_bytes: usize,
 }
 
+impl ReadStdinReq {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_max_bytes(self) -> usize {
+        self.max_bytes
+    }
+}
+
 impl Request for ReadStdinReq {
     type Answer<'s> = Result<&'s [u8], StdioError>;
 }
@@ -54,6 +62,14 @@ pub struct WriteStdoutReq<'a> {
     pub bytes: &'a [u8],
 }
 
+impl<'a> WriteStdoutReq<'a> {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
 impl Request for WriteStdoutReq<'_> {
     type Answer<'s> = Result<usize, StdioError>;
 }
@@ -63,6 +79,14 @@ impl Request for WriteStdoutReq<'_> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct WriteStderrReq<'a> {
     pub bytes: &'a [u8],
+}
+
+impl<'a> WriteStderrReq<'a> {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_bytes(self) -> &'a [u8] {
+        self.bytes
+    }
 }
 
 impl Request for WriteStderrReq<'_> {
@@ -158,7 +182,7 @@ impl<'a> SimStdioHandler<'a> {
     }
 
     fn read_stdin(&mut self, req: ReadStdinReq) -> Result<&[u8], StdioError> {
-        let ReadStdinReq { max_bytes } = req;
+        let max_bytes = req.into_max_bytes();
         if self.stdin_closed {
             return Err(StdioError::Closed);
         }
@@ -166,11 +190,11 @@ impl<'a> SimStdioHandler<'a> {
         let n = max_bytes.min(rem);
         let start = self.stdin_pos;
         self.stdin_pos = start.saturating_add(n);
-        Ok(&self.stdin[start..start + n])
+        Ok(self.stdin.get(start..start.saturating_add(n)).unwrap_or(&[]))
     }
 
     fn write_stdout(&mut self, req: WriteStdoutReq<'_>) -> Result<usize, StdioError> {
-        let WriteStdoutReq { bytes } = req;
+        let bytes = req.into_bytes();
         if self.stdout_closed {
             return Err(StdioError::Closed);
         }
@@ -182,7 +206,7 @@ impl<'a> SimStdioHandler<'a> {
     }
 
     fn write_stderr(&mut self, req: WriteStderrReq<'_>) -> Result<usize, StdioError> {
-        let WriteStderrReq { bytes } = req;
+        let bytes = req.into_bytes();
         if self.stderr_closed {
             return Err(StdioError::Closed);
         }

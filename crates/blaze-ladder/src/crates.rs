@@ -180,14 +180,14 @@ impl Toolchain {
     }
 
     /// Opens `id`'s manifest from `shelf` and reads the packs of every unit reachable from bstd,
-    /// core, alloc and std for `triple` (e.g., `"wasm64-blaze-wasip1"`).
+    /// core, alloc and std for `triple` (e.g., `"aarch64-apple-darwin"`).
     pub fn open_target(shelf: &mut DirShelf, id: ToolchainId, triple: &str) -> Result<Toolchain, CratesError> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(CratesError::Toolchain)?;
         let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
         let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(CratesError::NoTarget)?;
         let all: Vec<_> = view.units(triple).ok_or(CratesError::NoTarget)?.collect();
         // The closure of bstd, core, alloc, Rust's std and proc_macro over dependencies, by a work
-        // list: std because Rust-edition crates name it implicitly, proc_macro for wasm64 proc-macros.
+        // list: std because Rust-edition crates name it implicitly, proc_macro for self-compiled proc-macros.
         let mut keep = vec![false; all.len()];
         let mut todo = vec![
             sys.bstd.0 as usize,
@@ -207,7 +207,8 @@ impl Toolchain {
                 todo.extend(all[u].deps().map(|(_, d)| d as usize));
             }
         }
-        let mut cfg: Vec<(String, Option<String>)> = blaze_toolchain::target_cfg(&view, triple)
+        let mut cfg: Vec<(String, Option<String>)> = view
+            .cfg(triple)
             .ok_or(CratesError::NoTarget)?
             .map(|(n, v)| (n.to_owned(), v.map(str::to_owned)))
             .collect();
@@ -276,8 +277,8 @@ fn target_cfg(alloc: Alloc<'_>) -> Vec<(String, Option<String>)> {
     cfg.atoms().iter().map(|&(n, v)| (n.to_owned(), v.map(str::to_owned))).collect()
 }
 
-/// A unit's key: its crate's pack digest, its features, and its sorted effective target cfg
-/// (Rule 21: covers both `ToolchainView::cfg` and `blaze_toolchain::target_extra_cfgs`).
+/// A unit's key: its crate's pack digest, its features, and its sorted target cfg
+/// (Rule 21: covers `ToolchainView::cfg`).
 fn unit_key<'f, 'c>(
     pack: &[u8; 32],
     features: impl Iterator<Item = &'f str>,
@@ -526,49 +527,49 @@ impl Par for ScratchSerial {
 
 #[cfg(test)]
 mod tests {
+    use blaze_toolchain::ToolchainView;
     use blaze_toolchain::record::{TargetIn, write};
-    use blaze_toolchain::{ToolchainView, WASM64_TARGET, target_cfg};
 
     use super::unit_key;
 
     #[test]
-    fn unit_key_covers_effective_target_cfg_including_wasm64_extra_cfgs() {
+    fn unit_key_covers_target_cfg() -> Result<(), &'static str> {
         let pack = [0x42u8; 32];
         let feats = ["std", "alloc"];
-        let base_cfg = [("panic", Some("abort")), ("target_arch", Some("wasm64")), ("target_os", Some("wasi"))];
+        let macos_cfg = [("panic", Some("abort")), ("target_arch", Some("aarch64")), ("target_os", Some("macos"))];
+        let linux_cfg = [("panic", Some("abort")), ("target_arch", Some("aarch64")), ("target_os", Some("linux"))];
 
-        // Synthetic toolchain with identical base cfg atoms for `wasm64-blaze-wasip1` (which
-        // receives `getrandom_backend="custom"` via `target_cfg`) and a non-wasm64 triple (which
-        // does not).
         let alloc = blaze_own::testing::heap().alloc();
         let targets = [
-            TargetIn { triple: WASM64_TARGET, units: &[], cfg: &base_cfg },
-            TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &base_cfg },
+            TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &macos_cfg },
+            TargetIn { triple: "aarch64-unknown-linux-gnu", units: &[], cfg: &linux_cfg },
         ];
-        let bytes = write(&[], &targets, alloc).expect("encode toolchain");
-        let view = ToolchainView::open(bytes.as_slice(), ToolchainView::id_of_bytes(bytes.as_slice())).expect("open view");
+        let bytes = write(&[], &targets, alloc).map_err(|_| "encode toolchain")?;
+        let view = ToolchainView::open(bytes.as_slice(), ToolchainView::id_of_bytes(bytes.as_slice()))
+            .map_err(|_| "open view")?;
 
-        let sorted_cfg = |triple: &str| {
+        let sorted_cfg = |triple: &str| -> Result<_, &'static str> {
             let mut v = blaze_own::Vec::new_in(alloc);
-            v.extend(target_cfg(&view, triple).expect("target cfg"));
+            v.extend(view.cfg(triple).ok_or("target cfg")?);
             v.sort_unstable();
             v.dedup();
-            v
+            Ok(v)
         };
 
-        let wasm_cfg = sorted_cfg(WASM64_TARGET);
-        let other_cfg = sorted_cfg("aarch64-apple-darwin");
-        let wasm_key = unit_key(&pack, feats.iter().copied(), wasm_cfg.iter().copied());
-        let other_key = unit_key(&pack, feats.iter().copied(), other_cfg.iter().copied());
+        let mac_atoms = sorted_cfg("aarch64-apple-darwin")?;
+        let linux_atoms = sorted_cfg("aarch64-unknown-linux-gnu")?;
+        let mac_key = unit_key(&pack, feats.iter().copied(), mac_atoms.iter().copied());
+        let linux_key = unit_key(&pack, feats.iter().copied(), linux_atoms.iter().copied());
 
         // Deterministic for identical inputs.
-        assert_eq!(wasm_key, unit_key(&pack, feats.iter().copied(), wasm_cfg.iter().copied()));
-        // Negative control: `wasm64-blaze-wasip1`'s extra target cfg changes the unit key.
-        assert_ne!(wasm_key, other_key, "effective target cfg (getrandom_backend=\"custom\") must enter Toolchain unit_key");
+        assert_eq!(mac_key, unit_key(&pack, feats.iter().copied(), mac_atoms.iter().copied()));
+        // Negative control: distinct target cfgs produce distinct unit keys.
+        assert_ne!(mac_key, linux_key, "target cfg must enter Toolchain unit_key");
         // Flag (`None`) vs empty value (`Some("")`) hash distinctly.
         assert_ne!(
-            unit_key(&pack, feats.iter().copied(), [("getrandom_backend", None)].into_iter()),
-            unit_key(&pack, feats.iter().copied(), [("getrandom_backend", Some(""))].into_iter()),
+            unit_key(&pack, feats.iter().copied(), [("custom_flag", None)].into_iter()),
+            unit_key(&pack, feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
         );
+        Ok(())
     }
 }

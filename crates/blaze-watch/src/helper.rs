@@ -72,7 +72,7 @@ pub const FORM: u64 = 1;
 /// it listens and by a command before it connects, so a socket found there was made by this
 /// user. Under the home, not the checkout (since 2026-11-21): the path's length is the home's
 /// plus a constant, never the checkout's depth, so no checkout is too deep for a helper.
-pub const SOCKET_FOLDER: &str = "v2/journal";
+pub const SOCKET_FOLDER: &str = blaze_paths::home::names::JOURNAL;
 
 /// Bytes of a socket's name in [`SOCKET_FOLDER`] ([`socket_path`]): 16 hex digits, `.sock`.
 pub const SOCKET_NAME_BYTES: usize = 16 + ".sock".len();
@@ -80,7 +80,7 @@ pub const SOCKET_NAME_BYTES: usize = 16 + ".sock".len();
 /// Bytes of [`socket_path`]: the folder, a `/`, the name.
 pub const SOCKET_PATH_BYTES: usize = SOCKET_FOLDER.len() + 1 + SOCKET_NAME_BYTES;
 
-/// The checkout's socket, relative to blaze's folder in the home: `v2/journal/<the first 8
+/// The checkout's socket, relative to blaze's folder in the home: `journal/<the first 8
 /// bytes of its key in hex>.sock`, mode 0600 (blaze-core net.rs makes it so before its name
 /// appears). Named by the key, never by a path (no absolute path in a name): two checkouts
 /// whose keys share their first 8 bytes (2^-64 a pair) meet at one socket, where the hello's
@@ -512,11 +512,7 @@ impl fmt::Display for WireError {
     }
 }
 
-impl From<cbor::Error> for WireError {
-    fn from(error: cbor::Error) -> WireError {
-        WireError::Cbor(error)
-    }
-}
+crate::feed::enum_from!(WireError { Cbor(cbor::Error) });
 
 /// The frame's length word, then its body, appended: `body` writes the CBOR array.
 fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)) {

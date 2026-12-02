@@ -891,17 +891,18 @@ mod after {
     }
 
     const BULK: usize = 8;
+    const STORE_SAMPLE_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::STORE.join("s");
     const CREATE: [&str; 14] = [
         "a.txt", "b.txt", "src/new.rs", "src/deep/q.rs", "u/x.txt", "u/v/z.txt", "t/one.txt", "t/two/three.txt", "k.tmp", "u/keep.tmp", "nested/n.txt", "nested/m.tmp", ".blaze/x.txt",
-        ".blaze/v2/store/s",
+        STORE_SAMPLE_PATH.as_str(),
     ];
     /// blaze's own folder in the checkout, its ignore file and the bytes that ignore all of it
     /// (blaze-cli sweep.rs `HOME_IGNORE`, `HOME_IGNORE_TEXT`), and the profile every command
     /// writes there.
-    const BLAZES: &str = ".blaze";
+    const BLAZES: &str = blaze_paths::ROOT;
     const BLAZES_IGNORE: &str = ".blaze/.gitignore";
     const IGNORE_ALL: &[u8] = b"*\n";
-    const PROFILE: &str = ".blaze/v2/profile.txt";
+    const PROFILE: &str = blaze_paths::checkout::PROFILE;
     const CONTENTS: [&[u8]; 3] = [b"one\n", b"two two\n", b"3\n"];
     const IGNORE_FILES: [&str; 3] = [".gitignore", "u/.gitignore", "t/.gitignore"];
     const IGNORE_LINES: [&str; 6] = ["*.tmp", "u/", "!keep.tmp", "v/", "three.txt", "two/"];

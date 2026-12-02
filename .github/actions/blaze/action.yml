@@ -1,6 +1,6 @@
 # Installs the pinned v2 `blaze` and `blaze-launcher` release (.github/blaze-cli-version) via
 # site/install.sh, configures Linux user namespaces and locked memory for sandboxing and io_uring,
-# preserves the v2 home store ($HOME/.blaze/v2) across warm ix runner snapshots, and pre-warms the
+# preserves the home store ($HOME/.blaze) across warm ix runner snapshots, and pre-warms the
 # pinned toolchain records (`blaze warm-toolchain`). Zero cargo, zero rustc, zero rustup.
 name: blaze
 description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), configure Linux sandbox/memlock, and warm toolchain records
@@ -66,7 +66,7 @@ runs:
           need_install=true
         elif [ "$REQUIRE_LAUNCHER" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
           need_install=true
-        elif [ -n "$pinned_toolchain" ] && [ ! -f "$blaze_home/v2/toolchain/$pinned_toolchain" ]; then
+        elif [ -n "$pinned_toolchain" ] && [ ! -f "$blaze_home/toolchain/$pinned_toolchain" ]; then
           need_install=true
         fi
         if [ "$need_install" = "true" ]; then
@@ -86,24 +86,24 @@ runs:
         fi
         blaze --version
 
-        # Persistent v2 home store on warm ix runners (snapshot preserves $HOME/.blaze/v2 across jobs).
+        # Persistent home store on warm ix runners (snapshot preserves $HOME/.blaze across jobs).
         echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
         if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
           echo "BLAZE_STORE_MAX_GB=200" >> "$GITHUB_ENV"
         else
           echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
         fi
-        mkdir -p "$blaze_home/v2"
+        mkdir -p "$blaze_home"
 
     # Pinned clang-23 shelf for Linux ARM64 deferred C tasks and clang probes (pins/clang.json).
-    # Cached under $BLAZE_HOME/v2/toolchain/clang/<sha256> across warm ix runner snapshots.
+    # Cached under $BLAZE_HOME/toolchain/clang/<sha256> across warm ix runner snapshots.
     - name: ensure Linux ARM64 clang shelf (pins/clang.json)
       if: runner.os == 'Linux' && runner.arch == 'ARM64'
       shell: bash
       run: |
         set -euo pipefail
         shelf_sha="9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91"
-        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/v2/toolchain/clang"
+        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
         shelf_dir="$shelf_root/$shelf_sha"
         if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
           mkdir -p "$shelf_root"
@@ -135,7 +135,7 @@ runs:
       run: |
         set -euo pipefail
         shelf_sha="5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb64d39ef"
-        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/v2/toolchain/clang"
+        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/toolchain/clang"
         shelf_dir="$shelf_root/$shelf_sha"
         if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
           mkdir -p "$shelf_root"

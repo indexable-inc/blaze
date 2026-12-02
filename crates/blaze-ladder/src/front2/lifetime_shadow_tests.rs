@@ -30,7 +30,7 @@ fn a_head_shadowing_a_lifetime_in_scope_is_refused() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+    let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
     let files = [("/shadow/src/main.rs".to_string(), SOURCE.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

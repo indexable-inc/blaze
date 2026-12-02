@@ -437,7 +437,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     break;
                 }
                 path.push(cur);
-                cur = self.expr_parent.get(cur as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
+                cur = self.expr_parent_of(cur as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
             }
             if found == 0 {
                 return Err(malformed("a cycle among a body's expressions"));
@@ -448,7 +448,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if found != 1 {
                 continue;
             }
-            let outer = self.slots.get(p.ix()).copied().flatten().is_some();
+            let outer = self.pat_state.slots().get(p.ix()).copied().flatten().is_some();
             let in_record = caps.iter().any(|c| c.0 == p)
                 || self
                     .checked
@@ -505,7 +505,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     self.store_env_place(e, fields[j], dst)?;
                     continue;
                 }
-                let (home, prepr) = self.slots.get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
+                let (home, prepr) = self.pat_state.slots().get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
                 let src = self.home(home);
                 let dst = (at.0, at.1 + (base + self.field_offset(le, j)?) as i32);
                 match by {
@@ -1181,7 +1181,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let ret_g = self.ground_in(sig.types, sig.output).map_err(co_err)?;
         self.ret = self.repr(ret_g).map_err(co_err)?;
 
-        let mut param_tys: Vec<PTy, A> = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        let mut param_tys: blaze_own::Vec<PTy, A> = blaze_own::Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         for &inp in sig.inputs {
             param_tys.push(self.ground_in(sig.types, inp).map_err(co_err)?);
         }
@@ -1209,7 +1209,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         );
         self.b.set_signature(own);
         let entry = self.create();
-        self.reached[entry.index()] = true;
+        if let Some(slot) = self.reached.get_mut(entry.index()) {
+            *slot = true;
+        }
         self.begin(entry);
         let state = self.b.param(Ty::PTR);
         let answer = self.b.param(Ty::PTR);
@@ -1217,10 +1219,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.do_co = Some(DoCo { answer, out, points: 0 });
         self.scope_marks.push(0);
 
-        for (k, &param_ty) in param_tys.iter().enumerate() {
-            let p = self.body.params[k];
+        for (k, (&param_ty, &p)) in param_tys.iter().zip(self.body.params.iter()).enumerate() {
             let off = match prefix_layout {
-                Some(le) => self.field_offset(le, k)? as i32,
+                Some(le) => i32::try_from(self.field_offset(le, k)?)
+                    .map_err(|_| malformed("a `.do` parameter field offset past `i32`"))?,
                 None => 0,
             };
             let at = (state, off);
@@ -1237,7 +1239,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.walk_root()?;
 
         let unresumed = self.create();
-        self.reached[unresumed.index()] = true;
+        if let Some(slot) = self.reached.get_mut(unresumed.index()) {
+            *slot = true;
+        }
         self.begin(unresumed);
         if let Some(pty) = prefix_ty
             && self.needs_drop(pty).map_err(co_err)?
@@ -1245,9 +1249,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.drop_at(pty, (state, 0))?;
         }
         self.b.cancelled();
-        if let Some(error) = self.b.error() {
-            return Err(BuildError::Lir(error.clone()));
-        }
         let points = self.do_co.map_or(0, |d| d.points);
         let grace = if grace_max_steps == 0 { points } else { grace_max_steps };
         Ok(blaze_lir::coroutine_machine::MachineShape {
@@ -1284,7 +1285,7 @@ pub fn build_do_machine_body<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics).ok() != Some(subst.args.len()) {
         return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
     }
     let mut w = Walk::new(body, checked, subst, adts, alloc);

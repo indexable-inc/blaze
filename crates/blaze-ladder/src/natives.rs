@@ -61,7 +61,7 @@ use blaze_build_script::outputs::OutputsRef;
 use blaze_export::native_dylib::{self, DylibError};
 use blaze_export::native_so::{self, SoError};
 use blaze_hash::FixedState;
-use blaze_ids::producer::{ProducerId, Whole};
+use blaze_ids::producer::{Native, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_native::Platform;
 use blaze_native::descriptor::{self, DescriptorError, Names};
@@ -93,7 +93,7 @@ const STATIC_ONLY: &str = "`whole-archive` and `bundle` are only compatible with
 pub(crate) struct NativeInputs<'b, 'a> {
     pub platform: Platform,
     /// The producer's id (D105), handed down from the entry.
-    pub producer: &'b ProducerId<Whole>,
+    pub producer: &'b ProducerId<Native>,
     /// Reverse topological order, the program's crate first.
     pub crates: &'b [CrateNative<'a>],
     /// The libraries [`asked`] names by an SDK stub, each resolved from the stub's bytes the
@@ -663,13 +663,13 @@ mod tests {
         out
     }
 
-    fn key_with<'a>(text: &'a str, installs: &[Linked<'a>], producer: &ProducerId<Whole>, bump: Bump<'a>) -> Result<ContentId, NativeError<'a>> {
+    fn key_with<'a>(text: &'a str, installs: &[Linked<'a>], producer: &ProducerId<Native>, bump: Bump<'a>) -> Result<ContentId, NativeError<'a>> {
         let links: &'a CrateLinks<'a> = bump.alloc_val(links(text, bump));
         let crates = [CrateNative { package: "t@0.1.0", outputs: None, links }];
         native_key(&NativeInputs { platform: Platform::MacosArm64, producer, crates: &crates, installs }, bump.alloc())
     }
 
-    fn key_of_text<'a>(text: &'a str, producer: &ProducerId<Whole>, bump: Bump<'a>) -> ContentId {
+    fn key_of_text<'a>(text: &'a str, producer: &ProducerId<Native>, bump: Bump<'a>) -> ContentId {
         let installs = linked(&[("c", LIBSYSTEM), ("z", LIBZ)], bump.alloc());
         key_with(text, &installs, producer, bump).unwrap_or_else(|e| panic!("key refused: {e:?}"))
     }
@@ -687,7 +687,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let text = "#[link(name = \"z\")]\nextern \"C\" { fn crc32(); }\n";
         let other: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.2.dylib'\n...\n";
         let one = key_with(text, &linked(&[("c", LIBSYSTEM), ("z", LIBZ)], alloc), &producer, bump);
@@ -730,7 +730,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let before = "#[link(name = \"z\")]\nextern \"C\" { fn crc32(); }\n\
                       #[unsafe(no_mangle)] pub extern \"C\" fn cb() -> i32 { 1 }\n";
         let body = "#[link(name = \"z\")]\nextern \"C\" { fn crc32(); }\n\
@@ -781,7 +781,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let links = links("", bump);
         let installs = linked(&[("c", LIBSYSTEM)], alloc);
         let printed = "cargo:rustc-link-search=native=/out\ncargo:rustc-link-lib=static=ring_core_0_17_14_\n";
@@ -820,7 +820,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let printed = "cargo:rustc-link-lib=static=ckzg\ncargo:rustc-link-search=native=/out\ncargo:rustc-link-lib=ckzg\n";
         let bytes = record(printed, &[("libckzg.a", ARCHIVE)], alloc);
         let outputs = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
@@ -849,7 +849,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let links = links("", bump);
         let installs = linked(&[("c", LIBSYSTEM)], alloc);
         let cases = [
@@ -885,7 +885,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let links = links("", bump);
         let pthread = record("cargo:rustc-link-arg=-pthread\n", &[], alloc);
         let build_id = record("cargo:rustc-link-arg=-Wl,--build-id=sha1\n", &[], alloc);
@@ -902,7 +902,7 @@ mod tests {
         first: &'a [u8],
         second: &'a [u8],
         links: &'a CrateLinks<'a>,
-        producer: &'a ProducerId<Whole>,
+        producer: &'a ProducerId<Native>,
         alloc: Alloc<'a>,
         expected: Option<NativeError<'static>>,
     ) {
@@ -928,7 +928,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let producers = Producers::for_tests(b"natives");
-        let producer = producers.get::<Whole>();
+        let producer = producers.get::<Native>();
         let links = links("", bump);
         let stdout = "cargo:rustc-link-lib=static=secp256k1\ncargo:rustc-link-search=native=/out\n";
         let dup_stdout = "cargo:rustc-link-lib=static=secp256k1\ncargo:rustc-link-lib=static:+whole-archive=secp256k1\ncargo:rustc-link-search=native=/out\n";

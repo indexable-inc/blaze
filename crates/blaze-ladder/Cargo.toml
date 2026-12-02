@@ -18,9 +18,25 @@ producer = ["body-checker", "code-builder"]
 
 [package.metadata.blaze.producer-exclude]
 # `blaze-ladder` depends on `blaze-export` only for `natives.rs` (`Kind::Native`, keyed by
-# `Row::Whole`) and `run/wasm64.rs` (`MacroModule`), never for `CodeRecord` emission
-# (`code_records.rs`, `run/make_one.rs`). Guarded by `code_builder_never_calls_blaze_export`.
+# `Row::Native`), never for `CodeRecord` emission (`code_records.rs`, `run/make_one.rs`).
+# Guarded by `code_builder_never_calls_blaze_export`.
 code-builder = ["blaze-export"]
+# `front2` body checking (`BodyCheck`) uses `blaze-build` (layout/ground/consteval), never
+# the codegen/export/launcher/native backend crates. Guarded by `body_checker_ignores_backend_edits`.
+body-checker = [
+    "blaze-emit",
+    "blaze-lir",
+    "blaze-export",
+    "blaze-tier",
+    "blaze-code",
+    "blaze-run",
+    "blaze-launch",
+    "blaze-launch-rt",
+    "blaze-native",
+    "blaze-inproc",
+    "blaze-body-build",
+    "blaze-body-eval",
+]
 
 [lib]
 doctest = false
@@ -115,15 +131,14 @@ blaze-expand.workspace = true
 # crates.rs `DirShelf`: the toolchain's packs mapped read-only (`blaze_core::Mapping`), never
 # copied to the heap.
 blaze-core.workspace = true
-
-[dev-dependencies]
-# D119 Wave 4 live cutover & side-by-side ladder oracles (front2/tables/task.rs):
-# `blaze-body` and `blaze-body-lower` are already in `[dependencies]`; the remaining four crates
-# live in `[dev-dependencies]` until Wave 5 resolves D173's `bare` ratchet (`0 -> 1` on `reached`).
+# Pillar #1 Unified Typed IR (`BZIR01` / `BZCV01`): drop elaboration, direct body->LIR build,
+# and const evaluation wired into `borrows::lower_and_encode_bzir01` and `unified::*`.
 blaze-body-drops.workspace = true
-blaze-body-flow.workspace = true
 blaze-body-build.workspace = true
 blaze-body-eval.workspace = true
+blaze-body-flow.workspace = true
+
+[dev-dependencies]
 blaze-lir = { workspace = true, features = ["eval"] }
 # The store the command keeps records in (`plain::Driven`, `plain::Lent`), for the tests that
 # write and read records through it.
@@ -137,6 +152,8 @@ blaze-alloc-count.workspace = true
 blaze-producers.workspace = true
 # tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
 blaze-ty.workspace = true
+# Tests and examples: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
+blaze-paths.workspace = true
 
 [features]
 # D161 step 3's oracle over every body any test checks (front2 tables/task.rs `compare_asks`):

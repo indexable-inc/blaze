@@ -72,7 +72,7 @@ impl fmt::Display for MarkError {
             MarkError::UnknownWord => "`#[blaze::expect(..)]` names a word that is none of `panic`, `alloc`, `block`, `diverge`, `state`",
             MarkError::RepeatedWord => "`#[blaze::expect(..)]` lists one word twice",
             MarkError::ExpectTwice => "two `#[blaze::expect(..)]` on one item",
-            MarkError::MarkWithArgs => "`#[blaze::pure]`, `noalloc`, `nopanic` and `nonblocking` take no arguments",
+            MarkError::MarkWithArgs => "`#[blaze::pure]`, `noalloc`, `nopanic` and `nonblocking` take no arguments other than `(trusted = \"<reason>\")`",
             MarkError::ExactWithBound => "`#[blaze::expect(..)]` beside `pure`, `noalloc`, `nopanic` or `nonblocking`: the exact row says it all; keep one",
         })
     }
@@ -84,19 +84,25 @@ pub enum ItemRow {
     /// No effect attribute: the check asks nothing of it.
     Unmarked,
     Declared(Declared),
+    /// Bound mark(s) where a non-empty subset `trusted` of the forbidden words (`!bound`) carries
+    /// `trusted = "<reason>"`: the item promises `bound` to callers, while `trusted` words are
+    /// exempted from body checking (and masked from its settled summary).
+    Trusted { bound: EffectSet, trusted: EffectSet },
     /// An attribute written wrong: the check refuses the item by name.
     Malformed(MarkError),
 }
 
 impl ItemRow {
-    /// The head record's two bytes: a tag (`0` unmarked, `1` exact, `2` bound, `3` malformed)
-    /// and the row's bits or the error's code.
+    /// The head record's two bytes: a tag (`0` unmarked, `1` exact, `2` bound, `3` malformed,
+    /// `5..=67` trusted bound with `tag - 4 == trusted.bits()`) and the row's bits or the error's
+    /// code.
     pub const fn to_bytes(self) -> [u8; 2] {
         match self {
             ItemRow::Unmarked => [0, 0],
             ItemRow::Declared(Declared::Exact(row)) => [1, row.bits()],
             ItemRow::Declared(Declared::Bound(row)) => [2, row.bits()],
             ItemRow::Malformed(e) => [3, e.code()],
+            ItemRow::Trusted { bound, trusted } => [4 + trusted.bits(), bound.bits()],
         }
     }
 
@@ -109,6 +115,18 @@ impl ItemRow {
             1 => row().map(|r| ItemRow::Declared(Declared::Exact(r))),
             2 => row().map(|r| ItemRow::Declared(Declared::Bound(r))),
             3 => MarkError::of_code(value).map(ItemRow::Malformed),
+            5..=67 => {
+                let t_bits = tag - 4;
+                let trusted = EffectSet::from_bits(t_bits);
+                if trusted.bits() != t_bits || trusted.is_pure() {
+                    return None;
+                }
+                let bound = row()?;
+                if !bound.intersection(trusted).is_pure() {
+                    return None;
+                }
+                Some(ItemRow::Trusted { bound, trusted })
+            }
             _ => None,
         }
     }
@@ -132,6 +150,7 @@ pub struct MarksReader {
     noalloc: bool,
     nopanic: bool,
     nonblocking: bool,
+    trusted: EffectSet,
     exact: Option<EffectSet>,
     error: Option<MarkError>,
 }
@@ -144,7 +163,15 @@ impl Default for MarksReader {
 
 impl MarksReader {
     pub const fn new() -> MarksReader {
-        MarksReader { pure: false, noalloc: false, nopanic: false, nonblocking: false, exact: None, error: None }
+        MarksReader {
+            pure: false,
+            noalloc: false,
+            nopanic: false,
+            nonblocking: false,
+            trusted: EffectSet::PURE,
+            exact: None,
+            error: None,
+        }
     }
 
     /// Reads one attribute whose path is `path` as written (`blaze::pure`, spaces around `::`
@@ -152,11 +179,11 @@ impl MarksReader {
     /// reader, and changes nothing here).
     pub fn read(&mut self, path: &str, args: Args<'_>) -> bool {
         let Some(name) = blaze_name(path) else { return false };
-        let flag = match name {
-            "pure" => &mut self.pure,
-            "noalloc" => &mut self.noalloc,
-            "nopanic" => &mut self.nopanic,
-            "nonblocking" => &mut self.nonblocking,
+        let (flag, forbids) = match name {
+            "pure" => (&mut self.pure, EffectSet::ALL.difference(EffectSet::PURE_BOUND)),
+            "noalloc" => (&mut self.noalloc, EffectSet::ALLOC),
+            "nopanic" => (&mut self.nopanic, EffectSet::PANIC),
+            "nonblocking" => (&mut self.nonblocking, EffectSet::BLOCK),
             "expect" => {
                 let row = match args {
                     Args::Tokens(text) => expect_list(text),
@@ -173,8 +200,12 @@ impl MarksReader {
         };
         // A bound mark written twice is the same bound: intersection is idempotent.
         *flag = true;
-        if !matches!(args, Args::None) {
-            self.fail(MarkError::MarkWithArgs);
+        match args {
+            Args::None => {}
+            Args::Tokens(text) if is_trusted_arg(text) => {
+                self.trusted = self.trusted.union(forbids);
+            }
+            Args::Tokens(_) | Args::Other => self.fail(MarkError::MarkWithArgs),
         }
         true
     }
@@ -193,10 +224,58 @@ impl MarksReader {
         match (self.exact, bound) {
             (Some(_), Some(_)) => ItemRow::Malformed(MarkError::ExactWithBound),
             (Some(row), None) => ItemRow::Declared(Declared::Exact(row)),
+            (None, Some(Declared::Bound(b))) if !self.trusted.is_pure() => {
+                ItemRow::Trusted { bound: b, trusted: self.trusted }
+            }
             (None, Some(b)) => ItemRow::Declared(b),
             (None, None) => ItemRow::Unmarked,
         }
     }
+}
+
+/// Checks whether a parenthesized token list has the exact form `(trusted = "<non-empty reason>")`
+/// (with optional whitespace and optional trailing comma).
+fn is_trusted_arg(text: &str) -> bool {
+    let Some(inner) = text.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    let inner = inner.strip_suffix(',').map_or(inner, str::trim);
+    let Some((key, val)) = inner.split_once('=') else {
+        return false;
+    };
+    key.trim() == "trusted" && is_nonempty_quoted_str(val.trim())
+}
+
+/// Whether `s` is a single well-formed double-quoted string literal with at least one
+/// non-whitespace character (matching `front2/fn_attrs.rs`).
+fn is_nonempty_quoted_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return false;
+    }
+    let mut i = 1usize;
+    let mut has_non_ws = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return false;
+                }
+                has_non_ws = true;
+                i += 1;
+            }
+            b'"' => return i + 1 == bytes.len() && has_non_ws,
+            b => {
+                if !b.is_ascii_whitespace() {
+                    has_non_ws = true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// The segment after `blaze::` of an attribute path as written, `None` for any other path.
@@ -260,7 +339,7 @@ mod tests {
         }
         // Bytes no row writes are refused, never read as unmarked.
         assert_eq!(ItemRow::from_bytes([0, 1]), None);
-        assert_eq!(ItemRow::from_bytes([1, 0b10_0000]), None);
+        assert_eq!(ItemRow::from_bytes([1, 0b100_0000]), None);
         assert_eq!(ItemRow::from_bytes([3, 0]), None);
         assert_eq!(ItemRow::from_bytes([4, 0]), None);
     }
@@ -282,5 +361,44 @@ mod tests {
         }
         let twice = row_of(&[("blaze::expect", Args::Tokens("()")), ("blaze::expect", Args::Tokens("(panic)"))]);
         assert_eq!(twice, ItemRow::Malformed(MarkError::ExpectTwice));
+    }
+
+    /// `(trusted = "<non-empty reason>")` on bound marks round-trips through two bytes; empty or
+    /// malformed arguments are still refused.
+    #[test]
+    fn trusted_bound_marks_parse_and_round_trip() {
+        let trusted_pure = row_of(&[("blaze::pure", Args::Tokens("(\n    trusted = \"memoized SIMD dispatch\"\n)"))]);
+        assert_eq!(
+            trusted_pure,
+            ItemRow::Trusted {
+                bound: EffectSet::PURE_BOUND,
+                trusted: EffectSet::ALL.difference(EffectSet::PURE_BOUND),
+            }
+        );
+        assert_eq!(ItemRow::from_bytes(trusted_pure.to_bytes()), Some(trusted_pure));
+
+        let mixed = row_of(&[
+            ("blaze::noalloc", Args::None),
+            ("blaze::nopanic", Args::Tokens("(trusted = \"prechecked non-null\")")),
+        ]);
+        assert_eq!(
+            mixed,
+            ItemRow::Trusted {
+                bound: EffectSet::ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC),
+                trusted: EffectSet::PANIC,
+            }
+        );
+        assert_eq!(ItemRow::from_bytes(mixed.to_bytes()), Some(mixed));
+
+        for bad in ["()", "(trusted = \"\")", "(trusted = \"   \")", "(trusted = 1)", "(trusted = \"ok\", extra = \"no\")"] {
+            assert_eq!(
+                row_of(&[("blaze::pure", Args::Tokens(bad))]),
+                ItemRow::Malformed(MarkError::MarkWithArgs),
+                "bad trusted arg: {bad}"
+            );
+        }
+        // Invalid trusted encodings (trusted bit overlaps allowed bound, or tag past 67) are refused.
+        assert_eq!(ItemRow::from_bytes([5, EffectSet::ALL.bits()]), None);
+        assert_eq!(ItemRow::from_bytes([68, 0]), None);
     }
 }

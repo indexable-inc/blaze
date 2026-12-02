@@ -19,7 +19,7 @@
 //! The Reference is silent on `T::NAME` paths taking the same order as method calls: this is
 //! what rustc does (rustc_hir_typeck `probe_op` in `Mode::Path`:
 //! `assemble_inherent_candidates_from_param` before `assemble_extension_candidates_for_trait`).
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_panics.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -112,7 +112,7 @@ const MEMBERS: [(&str, &str); 2] = [
 #[test]
 fn param_paths_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/prm/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

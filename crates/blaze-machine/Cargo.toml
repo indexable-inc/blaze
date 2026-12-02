@@ -14,7 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-own.workspace = true
+blaze-fixed.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true

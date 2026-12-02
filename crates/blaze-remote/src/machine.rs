@@ -25,7 +25,7 @@ use core::fmt;
 
 use blaze_machine::{
     EdgeKind, GraphEdge, HandleOp, Machine, MachineGraph, RecordableRequest, Request, StateId,
-    StateNode, Turn,
+    StateNode, StepCopy, Turn,
 };
 use blaze_own::FixedVec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -213,6 +213,34 @@ impl<'s> From<RecordedRemoteAnswer> for RemoteCacheAnswer<'s> {
     }
 }
 
+impl StepCopy for RecordedRemoteAnswer {
+    fn copy_step(&self) -> Self {
+        match self {
+            RecordedRemoteAnswer::HeadCheck(ans) => RecordedRemoteAnswer::HeadCheck(*ans),
+            RecordedRemoteAnswer::DownloadBundle(RecordedDownloadAnswer::Ok {
+                namespace_hash,
+                bytes,
+            }) => {
+                let mut inline = FixedVec::new();
+                for &b in bytes.as_slice() {
+                    if inline.push(b).is_err() {
+                        break;
+                    }
+                }
+                RecordedRemoteAnswer::DownloadBundle(RecordedDownloadAnswer::Ok {
+                    namespace_hash: *namespace_hash,
+                    bytes: inline,
+                })
+            }
+            RecordedRemoteAnswer::DownloadBundle(RecordedDownloadAnswer::Err(err)) => {
+                RecordedRemoteAnswer::DownloadBundle(RecordedDownloadAnswer::Err(*err))
+            }
+            RecordedRemoteAnswer::CommitLocal(res) => RecordedRemoteAnswer::CommitLocal(*res),
+            RecordedRemoteAnswer::UploadBundle(res) => RecordedRemoteAnswer::UploadBundle(*res),
+        }
+    }
+}
+
 impl RecordableRequest for RemoteCacheReq {
     type Recorded = RecordedRemoteAnswer;
 
@@ -308,6 +336,8 @@ pub enum RemoteCacheError {
     Transport(RemoteTransportError),
     /// Local store commit failure.
     LocalStore(LocalStoreError),
+    /// Internal state/answer protocol mismatch.
+    UnexpectedState(&'static str),
 }
 
 impl fmt::Display for RemoteCacheError {
@@ -327,6 +357,9 @@ impl fmt::Display for RemoteCacheError {
             }
             RemoteCacheError::Transport(err) => write!(f, "remote cache transport error: {err}"),
             RemoteCacheError::LocalStore(err) => write!(f, "remote cache local store error: {err}"),
+            RemoteCacheError::UnexpectedState(msg) => {
+                write!(f, "remote cache unexpected state: {msg}")
+            }
         }
     }
 }
@@ -399,9 +432,9 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
             State::HeadChecking
             | State::Downloading
             | State::CommittingLocal { .. }
-            | State::Uploading { .. } => {
-                unreachable!("RemoteCacheMachine::start called on non-Init state")
-            }
+            | State::Uploading { .. } => Turn::Fail(RemoteCacheError::UnexpectedState(
+                "RemoteCacheMachine::start called on non-Init state",
+            )),
         }
     }
 
@@ -466,7 +499,9 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
                 }),
             ) => {
                 let RemoteCacheOp::Pull { expected_content_hash, max_bytes } = spec.op else {
-                    unreachable!("Downloading state is only entered for Pull");
+                    return Turn::Fail(RemoteCacheError::UnexpectedState(
+                        "Downloading state is only entered for Pull",
+                    ));
                 };
                 if !plant.has(RemoteMachinePlant::SkipNamespaceCheck)
                     && namespace_hash != spec.namespace_hash
@@ -477,7 +512,7 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
                     });
                 }
                 let raw = bytes.as_slice();
-                let bytes_len = raw.len() as u64;
+                let bytes_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
                 if bytes_len > max_bytes {
                     return Turn::Fail(RemoteCacheError::PayloadTooLarge {
                         actual: bytes_len,
@@ -515,7 +550,9 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
             (State::Uploading { .. }, RemoteCacheAnswer::UploadBundle(Err(err))) => {
                 Turn::Fail(RemoteCacheError::Transport(err))
             }
-            _ => unreachable!("RemoteCacheAnswer always matches active waiting state"),
+            _ => Turn::Fail(RemoteCacheError::UnexpectedState(
+                "RemoteCacheAnswer did not match active waiting state",
+            )),
         }
     }
 }
@@ -706,11 +743,10 @@ mod tests {
 
     #[test]
     fn remote_cache_pull_happy_path_and_record_handler_replay() {
-        let alloc = blaze_own::Alloc::global();
         let spec = pull_spec();
         let expected_hash = blaze_ids::b3::hash(VALID_BUNDLE);
 
-        let mut inner: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> = Script::new_in(alloc);
+        let mut inner: Script<RemoteCacheReq, ScriptRemoteAnswer> = Script::new();
         inner.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -745,21 +781,21 @@ mod tests {
         );
 
         // Drive through `RecordHandler`, verify transcript, and replay via `into_script`.
-        let mut recorder = RecordHandler::new_in(&mut inner, alloc);
+        let mut recorder = RecordHandler::new(&mut inner);
         let live_res =
             drive(&mut recorder, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
         assert_eq!(live_res, Ok(RemoteCacheOutcome::Pulled { bytes_len: VALID_BUNDLE.len() as u64 }));
         assert_eq!(recorder.entries().len(), 3);
         assert!(matches!(
-            recorder.entries()[0],
-            TranscriptEntry::Answered { req: RemoteCacheReq::HeadCheck { .. }, .. }
+            recorder.entries().get(0),
+            Some(TranscriptEntry::Answered { req: RemoteCacheReq::HeadCheck { .. }, .. })
         ));
         assert!(matches!(
-            recorder.entries()[2],
-            TranscriptEntry::Answered { req: RemoteCacheReq::CommitLocal { .. }, .. }
+            recorder.entries().get(2),
+            Some(TranscriptEntry::Answered { req: RemoteCacheReq::CommitLocal { .. }, .. })
         ));
 
-        let mut replay = recorder.into_script(alloc);
+        let mut replay = recorder.into_script();
         assert_eq!(inner.finish(), Ok(()));
 
         let replay_res =
@@ -773,10 +809,9 @@ mod tests {
 
     #[test]
     fn remote_cache_pull_miss_skips_download_and_commit() {
-        let alloc = blaze_own::Alloc::global();
         let spec = pull_spec();
 
-        let mut script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> = Script::new_in(alloc);
+        let mut script: Script<RemoteCacheReq, ScriptRemoteAnswer> = Script::new();
         script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -794,13 +829,12 @@ mod tests {
 
     #[test]
     fn remote_cache_pull_corrupt_payload_refused_before_commit_and_planted_control_caught() {
-        let alloc = blaze_own::Alloc::global();
         let spec = pull_spec();
         let expected_hash = blaze_ids::b3::hash(VALID_BUNDLE);
         let corrupt_hash = blaze_ids::b3::hash(CORRUPT_BUNDLE);
 
         // Normal machine: refuses corrupt payload with `HashMismatch` BEFORE `CommitLocal`.
-        let mut script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> = Script::new_in(alloc);
+        let mut script: Script<RemoteCacheReq, ScriptRemoteAnswer> = Script::new();
         script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -842,8 +876,8 @@ mod tests {
 
         // Planted-bug control: `AcceptUnverifiedBundle` attempts `CommitLocal` on corrupt bytes,
         // caught immediately by `Script` as an unexpected step!
-        let mut planted_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> =
-            Script::new_in(alloc);
+        let mut planted_script: Script<RemoteCacheReq, ScriptRemoteAnswer> =
+            Script::new();
         planted_script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -890,13 +924,12 @@ mod tests {
 
     #[test]
     fn remote_cache_namespace_isolation_refuses_cross_namespace_and_local_keys() {
-        let alloc = blaze_own::Alloc::global();
 
         // 1. Local-only private namespace is refused before any network request.
         let mut local_spec = push_spec();
         local_spec.record_namespace_hash = LOCAL_NAMESPACE_HASH;
-        let mut empty_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> =
-            Script::new_in(alloc);
+        let mut empty_script: Script<RemoteCacheReq, ScriptRemoteAnswer> =
+            Script::new();
         let local_res = drive(
             &mut empty_script,
             &mut (),
@@ -909,8 +942,8 @@ mod tests {
         // 2. Cross-namespace push (`OTHER_NS` record into `ORG_NS` bucket) is refused before `HeadCheck`.
         let mut cross_spec = push_spec();
         cross_spec.record_namespace_hash = OTHER_NS;
-        let mut cross_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> =
-            Script::new_in(alloc);
+        let mut cross_script: Script<RemoteCacheReq, ScriptRemoteAnswer> =
+            Script::new();
         let cross_res = drive(
             &mut cross_script,
             &mut (),
@@ -928,7 +961,7 @@ mod tests {
 
         // 3. Downloaded bundle tagged with another namespace is refused before `CommitLocal`.
         let pull = pull_spec();
-        let mut rx_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> = Script::new_in(alloc);
+        let mut rx_script: Script<RemoteCacheReq, ScriptRemoteAnswer> = Script::new();
         rx_script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -966,13 +999,12 @@ mod tests {
 
     #[test]
     fn remote_cache_push_deduplicates_when_found_and_uploads_once_when_absent() {
-        let alloc = blaze_own::Alloc::global();
         let spec = push_spec();
         let content_hash = blaze_ids::b3::hash(VALID_BUNDLE);
 
         // 1. `HeadCheck(Found)` -> skips `UploadBundle`, completes with `AlreadyPresent`.
-        let mut dedup_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> =
-            Script::new_in(alloc);
+        let mut dedup_script: Script<RemoteCacheReq, ScriptRemoteAnswer> =
+            Script::new();
         dedup_script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,
@@ -993,8 +1025,8 @@ mod tests {
         assert_eq!(dedup_script.finish(), Ok(()));
 
         // 2. `HeadCheck(Absent)` -> emits `UploadBundle` once, completes with `Pushed`.
-        let mut upload_script: Script<'_, RemoteCacheReq, ScriptRemoteAnswer> =
-            Script::new_in(alloc);
+        let mut upload_script: Script<RemoteCacheReq, ScriptRemoteAnswer> =
+            Script::new();
         upload_script.expect_answer(
             RemoteCacheReq::HeadCheck {
                 namespace_hash: ORG_NS,

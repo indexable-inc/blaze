@@ -78,8 +78,16 @@ fn save_worktrees<'a>(
     encode_worktrees(records, &mut buf);
     let path = bgit_dir.join(WORKTREES_FILE);
     let tmp = bgit_dir.join("worktrees.bgwt.tmp");
+    let mut committed = false;
+    defer {
+        if !committed {
+            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+        }
+    }
     fs::write(&tmp, buf.as_slice())?;
-    fs::rename(tmp, path)
+    fs::rename(&tmp, &path)?;
+    committed = true;
+    Ok(())
 }
 
 /// Entry point for `bgit worktree` (alias `bgit wt`).
@@ -1131,10 +1139,18 @@ pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
     content.push_str(&snippet);
 
     let tmp = hooks_dir.join("reference-transaction.bgit.tmp");
+    let mut committed = false;
+    defer {
+        if !committed {
+            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+        }
+    }
     fs::write(&tmp, content).map_err(fs_err(FsOp::WriteHook, &tmp))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
         .map_err(fs_err(FsOp::SetPermissions, &tmp))?;
-    fs::rename(&tmp, &hook_path).map_err(fs_err(FsOp::WriteHook, &hook_path))
+    fs::rename(&tmp, &hook_path).map_err(fs_err(FsOp::WriteHook, &hook_path))?;
+    committed = true;
+    Ok(())
 }
 
 /// If a sibling `.git` directory has refs modified more recently than `.bgit/refs.bgref`

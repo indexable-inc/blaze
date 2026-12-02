@@ -11,7 +11,7 @@
 //! fn with none written: Reference, "Functions", "If the output type is not explicitly
 //! stated, it is the unit type").
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_suite.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_suite.rs.
 //! Run: `LANECHECK_WAIT=540 bash /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh blaze-ladder test '--test rust_start'`
 //! prints "test blaze-ladder: exit 0; 1 passed, 0 failed". Before start.rs it fails to compile
 //! (no module `front2::start`); with a `rust_start` that called `main` directly or read the
@@ -35,7 +35,7 @@ const MAIN: &str = "fn main() {}\n";
 #[test]
 fn rust_start_of_hello() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

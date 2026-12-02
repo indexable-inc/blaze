@@ -658,3 +658,151 @@ fn previous_items_version_19_is_rejected() {
         "version-19 items record must be rejected as NotThisRecord"
     );
 }
+
+#[test]
+fn previous_items_version_20_is_rejected() {
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let n = solve_one("#![no_core]\npub struct S;\n", None);
+    let mut bytes = encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")).to_vec();
+    bytes[4..8].copy_from_slice(&20u32.to_le_bytes());
+    let aligned_bytes = aligned(&bytes, bump);
+    assert!(
+        matches!(ItemsRecord::open(aligned_bytes, g), Err(ItemsRecordError::NotThisRecord)),
+        "version-20 items record must be rejected as NotThisRecord"
+    );
+}
+
+#[test]
+fn macro_effect_persists_in_items_record_v21() {
+    use blaze_file_items::nested::MacroEffect;
+
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let src = "\
+#![no_core]
+pub trait Marker {}
+pub struct S;
+macro_rules! expr_only { () => { 42 } }
+macro_rules! writes_impl { () => { impl crate::Marker for crate::S {} } }
+macro_rules! binds_top { () => { macro_rules! inner { () => { 1 } } } }
+";
+    let n = solve_one(src, None);
+    let bytes = encode(n, g).unwrap_or_else(|e| panic!("encode v21: {e:?}"));
+    let aligned_bytes = aligned(&bytes, bump);
+    let rec = ItemsRecord::open(aligned_bytes, g).expect("open items v21");
+    let mut saw_expr = false;
+    let mut saw_impl = false;
+    let mut saw_binds = false;
+    for i in 0..rec.macros() {
+        let row = rec.macro_at(i).expect("macro_at").expect("row");
+        let direct = rec.macro_effect(row.key).expect("macro_effect").expect("present");
+        assert_eq!(row.effect, direct, "MacroRow::effect must match ItemsRecord::macro_effect");
+        match row.name {
+            "expr_only" => {
+                assert_eq!(direct, MacroEffect::NONE);
+                saw_expr = true;
+            }
+            "writes_impl" => {
+                assert_eq!(direct, MacroEffect { emits_surface: true, binds_at_top: false });
+                saw_impl = true;
+            }
+            "binds_top" => {
+                assert_eq!(direct, MacroEffect { emits_surface: false, binds_at_top: true });
+                saw_binds = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_expr && saw_impl && saw_binds, "expected all three macros in ItemsRecord v21");
+}
+
+#[test]
+fn d189_held_bodies_record_and_solve_from_records_match_in_memory() {
+    use crate::body_scope::{body_scope, body_scope_from_records};
+    use crate::held_bodies_record::{HeldBodiesRecord, VerifiedHeldBodies, write as write_held_bodies};
+    use crate::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
+    use crate::prepares::Prepares;
+    use crate::resolve::{BodyDeps, RecordHost, resolve_crates};
+    use crate::surface::BlockScopes;
+    use crate::task::Par;
+
+    struct BodiesPar;
+    impl Par for BodiesPar {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+            Serial.map(n, f, out);
+        }
+        fn block_scopes(&self) -> BlockScopes {
+            BlockScopes::Bodies
+        }
+    }
+
+    const SRC: &str = "\
+#![no_core]
+pub trait Tr { fn f(&self); }
+pub struct Host;
+macro_rules! make_impl { ($t:ty) => { impl crate::Tr for $t { fn f(&self) {} } } }
+pub fn with_local_items() {
+    struct LocalA;
+    impl Tr for LocalA { fn f(&self) {} }
+    make_impl!(Host);
+}
+pub fn with_nested_block() {
+    {
+        struct LocalB;
+        let _ = LocalB;
+    }
+}
+";
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let krate = input("d189_rec", "/d189/lib.rs", &[]);
+    let texts = Texts(&[&[("/d189/lib.rs", SRC)]]);
+    let sysroot = Sysroot { core: None, alloc: None, std: None, proc_macro: None, bstd: None };
+    let names = resolve_crates(&[krate], sysroot, &texts, &BodiesPar, bump).expect("resolve under BlockScopes::Bodies");
+    let c = names.krate(0);
+    assert!(!c.bodies.is_empty(), "expected held bodies under BlockScopes::Bodies");
+
+    // Persist NamesRecord, ItemsRecord, TreeRecord, and HeldBodiesRecord (`BZHB` v1).
+    let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
+    let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
+    let items_bytes = encode(c, alloc).expect("encode ItemsRecord");
+    let mut items_rec = ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");
+    items_rec.use_solved_texts(c, bump);
+    let items_ref: &_ = bump.alloc_val(items_rec);
+
+    let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v1");
+    let hb_aligned = aligned(&hb_bytes, bump);
+    let hb_rec = HeldBodiesRecord::open(VerifiedHeldBodies::check(hb_aligned).expect("check BZHB v1"));
+    assert_eq!(hb_rec.len(), c.bodies.len());
+
+    // Build RecordHost from persisted records alone.
+    let mut exp_map = blaze_hash::HashMap::new_in(alloc);
+    for (&call, exp) in c.expansions.iter() {
+        if let Some(made) = exp.made {
+            exp_map.insert(call, made);
+        }
+    }
+    let exp_ref: &_ = bump.alloc_val(exp_map);
+    let files_slice: &_ = bump.alloc_slice_copy(c.files.as_slice());
+    let host = RecordHost::new(names_rec, items_ref, c.tree_record, exp_ref, files_slice, bump).expect("RecordHost::new");
+
+    let deps = BodyDeps::of_names(&names, 0, alloc);
+    let prepares = Prepares::new_in(bump);
+
+    for &held_body in c.bodies.iter() {
+        let row = hb_rec.get(held_body.src.key).expect("held body row present in BZHB");
+        let in_mem = body_scope(c, &deps, &krate, 0, held_body, &texts, prepares, bump).expect("in-memory body_scope");
+        let from_rec = body_scope_from_records(&host, row, &deps, &krate, 0, &texts, prepares, &crate::task::Scratch::kept, bump)
+            .expect("record-backed body_scope_from_records");
+        assert_eq!(from_rec.key, in_mem.key, "BodyScope key must match");
+        assert_eq!(from_rec.reads, in_mem.reads, "BodyScope reads digest must match");
+        assert_eq!(from_rec.impl_rows, in_mem.impl_rows, "BodyScope impl_rows digest must match");
+        assert_eq!(from_rec.outermost, in_mem.outermost, "BodyScope outermost blocks must match");
+        assert_eq!(from_rec.impls, in_mem.impls, "BodyScope impls must match");
+        assert_eq!(from_rec.locals, in_mem.locals, "BodyScope locals must match");
+        let mem_bytes = in_mem.write(alloc).expect("write in_mem");
+        let rec_bytes = from_rec.write(alloc).expect("write from_rec");
+        assert_eq!(rec_bytes.as_slice(), mem_bytes.as_slice(), "BodyScope serialized bytes must match bit-for-bit");
+    }
+}

@@ -168,9 +168,9 @@ fn idat_count(bytes: &[u8], from: usize, color: Color) -> Result<usize, ImageErr
     Ok(idats)
 }
 
-#[blaze::pure]
+#[blaze::pure(trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
 pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Image<A>, ImageError> {
-    if bytes.get(..8) != Some(&SIGNATURE[..]) {
+    if bytes.get(..8) != Some(SIGNATURE.as_slice()) {
         return Err(ImageError::NotPng);
     }
     let mut chunks = Chunks { bytes, at: 8 };
@@ -323,12 +323,11 @@ fn color_type(color: Color) -> u8 {
     }
 }
 
-/// `len` zeroed values in `alloc`, its failure named `what`.
-fn zeroed<T: Copy + Default, A: Allocator>(len: usize, alloc: A, what: &'static str) -> Result<Vec<T, A>, ImageError> {
+/// `len` zeroed bytes in `alloc`, its failure named `what`.
+fn zeroed<A: Allocator>(len: usize, alloc: A, what: &'static str) -> Result<Vec<u8, A>, ImageError> {
     let mut v = Vec::new_in(alloc);
-    v.try_reserve_exact(len)
-        .map_err(|_| ImageError::OutOfMemory { what, asked: len.saturating_mul(size_of::<T>()) })?;
-    v.resize(len, T::default());
+    v.try_reserve_exact(len).map_err(|_| ImageError::OutOfMemory { what, asked: len })?;
+    v.resize(len, 0);
     Ok(v)
 }
 
@@ -343,8 +342,8 @@ fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &[u8]) {
     out.extend_from_slice(&sum.finish().to_be_bytes());
 }
 
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::pure(trusted = "Allocator::clone copies an allocator handle without side effects")]
+#[blaze::nonblocking(trusted = "Allocator::clone copies an allocator handle without blocking")]
 pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     let (width, height) = (image.width(), image.height());
     let stride = image.stride();

@@ -13,6 +13,12 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[package.metadata.blaze.producer-exclude]
+# `blaze-consteval` and `blaze-ladder`'s front2 body checking only call `blaze-build`'s
+# `layout`, `instance`, `data`, and `FnTrait` modules; they never invoke `blaze-emit`,
+# `blaze-inproc` (testing-only optional deps), `blaze-lir`, or `blaze-code`.
+body-checker = ["blaze-emit", "blaze-inproc", "blaze-lir", "blaze-code"]
+
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
 blaze-typeck.workspace = true

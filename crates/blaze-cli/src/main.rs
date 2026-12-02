@@ -17,13 +17,17 @@
 //! `CLICOLOR_FORCE`, lines otherwise; blaze_report::frame::detect), `--stats` (the profile's
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
-#![feature(macro_attr, allocator_api, alloc_error_hook)]
+#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
+#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+mod bin_shelf;
 mod body_types;
+mod boot_image;
 // The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
 // entries there across commands.
 mod code_store;
+mod compile_stats;
 mod item_name;
 mod checkout;
 mod clean;
@@ -32,6 +36,7 @@ mod fetch;
 mod fix;
 mod front_load;
 mod gc;
+mod grant_spec;
 mod home;
 mod jit_exec;
 mod job_texts;
@@ -54,13 +59,22 @@ mod native_runner_c;
 mod script_modules;
 mod scripts;
 mod sdk;
+mod shell_assets;
 mod not_checked;
+mod par_split;
+mod parallel_walk;
 mod peer;
 mod pgo_store;
 mod phases;
 mod print;
 mod producers;
+mod prof;
 mod program;
+mod pkg_selector;
+mod query_command;
+mod codemod_command;
+// Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
+mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
 mod host_grants;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
@@ -112,7 +126,7 @@ mod test_run;
 mod toolchain;
 mod units;
 mod unused_deps;
-mod wasm64_compile;
+mod native_module_compile;
 mod work;
 mod check_command;
 mod ci_command;
@@ -189,8 +203,8 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
 #[derive(Debug)]
 pub enum CliError {
     Usage(&'static str),
-    /// Dynamic usage refusal from `blaze-cli-spec::app::parse_argv` (unknown flag/command,
-    /// wrong-command flag, missing value, or disallowed passthrough), kept inline without heap allocation.
+    /// Dynamic usage refusal from `bstd::cli::parse_in` (unknown flag/command,
+    /// invalid value, missing value, or disallowed passthrough), kept inline without heap allocation.
     UsageText(blaze_own::fixed::FixedString<160>),
     /// A word that is no command of blaze and never will be: the commands that do its work.
     NoSuchCommand { command: &'static str, instead: &'static str },
@@ -240,6 +254,12 @@ pub enum CliError {
     /// A `--grant` that cannot reach a hosted program (host_grants.rs): before it starts, so
     /// [`program::NOT_RUN`] (L6).
     HostGrant(host_grants::HostGrantError),
+    /// Capability grant specification (`--grants` / `--grant`) failed to classify, load, parse,
+    /// validate, or encode (grant_spec.rs).
+    GrantSpec(grant_spec::GrantSpecError),
+    /// Remote GitHub repository checkout preparation failed (remote_checkout.rs). Boxed in the
+    /// process heap (`CliError`'s size cap).
+    RemoteCheckout(blaze_own::Box<remote_checkout::RemoteCheckoutError, blaze_own::Alloc<'static>>),
     /// A named origin's read path stopped the command (store.rs; a miss is not this).
     Remote(store::RemoteError),
     /// The one store under the home refused (store.rs `StoreFailure`: no `HOME`, the open, a
@@ -300,6 +320,8 @@ pub enum CliError {
     /// `blaze build` failed to build or write the standalone executable (engine_export.rs).
     /// Boxed in the process heap (`CliError`'s size cap).
     Export(blaze_own::Box<engine_export::ExportCliError, blaze_own::Alloc<'static>>),
+    /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
+    ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
 }
 
 // THE ERROR IS SMALL: a debug build reserves a `Result<_, CliError>` and its `?` residual for
@@ -349,11 +371,11 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::Usage(what) => {
-                blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
+                blaze_cli_spec::blaze_app::render_usage(f)?;
                 write!(f, ": {what}")
             }
             CliError::UsageText(what) => {
-                blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
+                blaze_cli_spec::blaze_app::render_usage(f)?;
                 write!(f, ": {what}")
             }
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
@@ -366,7 +388,7 @@ impl fmt::Display for CliError {
             CliError::Out(error) => write!(f, "{error}"),
             CliError::Changed { paths } => write!(f, "changed while the command ran; run again (nothing of these was kept):\n{paths}"),
             CliError::MacroFiles(error) => write!(f, "{error}"),
-            CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of .blaze/v2/at), of this build's form, is malformed: {error}"),
+            CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of {}), of this build's form, is malformed: {error}", blaze_paths::checkout::AT),
             CliError::Text { what } => write!(f, "{what}"),
             CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
@@ -375,6 +397,8 @@ impl fmt::Display for CliError {
             CliError::OwnProcess(error) => write!(f, "{error}"),
             CliError::RunPackage(why) => write!(f, "{why}"),
             CliError::HostGrant(error) => write!(f, "{error}"),
+            CliError::GrantSpec(error) => write!(f, "{error}"),
+            CliError::RemoteCheckout(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
             CliError::BuildId(error) => write!(f, "{error}: blaze keys every record by its own code and will not run without that id"),
@@ -388,7 +412,7 @@ impl fmt::Display for CliError {
             CliError::CrateInput { krate, name, why } => write!(f, "the input {name} the crate `{krate}` needed could not be read: {why}"),
             CliError::Shelf(error) => write!(f, "{error}"),
             CliError::Toolchain(error) => write!(f, "the pinned toolchain: {error}"),
-            CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in .blaze/v2/profile.txt"),
+            CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in {}", blaze_paths::checkout::PROFILE),
             CliError::Draw(error) => write!(f, "{error}"),
             CliError::Lints(error) => write!(f, "{error}"),
             CliError::RunNames(error) => write!(f, "{error}"),
@@ -398,6 +422,7 @@ impl fmt::Display for CliError {
             CliError::Start(error) => write!(f, "{error}"),
             CliError::Inspect(error) => write!(f, "{error}"),
             CliError::Export(error) => write!(f, "{error}"),
+            CliError::ShellAssets(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
         }
@@ -416,7 +441,7 @@ macro_rules! from {
     };
 }
 
-from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError));
+from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError), GrantSpec(grant_spec::GrantSpecError));
 
 /// `blaze run` and `test` fail on any finding, lints included (bottom.md 11); `check` reports.
 /// A body whose types were not checked (`body_types::TYPES_NOT_CHECKED`) says what the command
@@ -438,7 +463,7 @@ fn every_rule(rule: u16) -> bool {
 }
 
 /// What follows the command word.
-struct Flags<'a> {
+pub(crate) struct Flags<'a> {
     dir: Option<&'a str>,
     color: Choice,
     stats: bool,
@@ -450,8 +475,13 @@ struct Flags<'a> {
     verbose: bool,
     origin: Option<&'a str>,
     origin_key: Option<&'a str>,
-    /// `--grant name=value`, each a capability the program is given (run.md).
+    /// `--grant name=value` pairs for backward-compatible `bstd` hosted grants (run.md).
     grants: std::vec::Vec<(&'a str, &'a str)>,
+    /// Raw `--grants <spec>` arguments (inline `{...}`, `@file.json`, or `@-`).
+    pub(crate) grants_specs: std::vec::Vec<&'a str>,
+    /// Raw `--grant <spec>` arguments in command-line order (supports bare shorthands like
+    /// `all`, `net`, `time`, `env-write`, `fs=ro:.`, as well as `<param>=whole`).
+    pub(crate) raw_grants: std::vec::Vec<&'a str>,
     /// The words after `--`: the program's own arguments.
     program: std::vec::Vec<&'a str>,
     /// `--workers N`: at most N of a batch's tasks at once (default: one per core). For
@@ -466,18 +496,32 @@ struct Flags<'a> {
     fix: Option<(usize, usize)>,
     /// `-p <package>` and `--bin <name>`: which program `blaze run` or `blaze build` picks (run_package.rs).
     select: run_package::Select<'a>,
+    /// `--lib`: check and run only library unit tests (`blaze test`).
+    pub(crate) test_lib: bool,
+    /// `--test <name>`: integration test target(s) to check and run (`blaze test`, repeatable).
+    pub(crate) test_targets: std::vec::Vec<&'a str>,
+    /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
+    pub(crate) test_bins: std::vec::Vec<&'a str>,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
     output: Option<&'a str>,
-    /// `--target <triple>`: target backend for `blaze build` (`native` or `wasm64`).
+    /// `--target <triple>`: target backend for `blaze build` (`native`).
     target: Option<&'a str>,
-    /// `--release` / `-r`: build a standalone AOT PGO-optimized release binary (`blaze build`).
+    /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot`).
     release: bool,
-    /// `--standalone`: build a standalone AOT binary instead of a JIT-on-call executable (`blaze build`).
-    standalone: bool,
+    /// `--jit`: build a fast JIT-on-call executable (`blaze build`).
+    pub(crate) jit: bool,
+    /// `--aot`: build a standalone AOT native executable (`blaze build`).
+    pub(crate) aot: bool,
+    /// `--opt-all`: optimize all functions with Sota in `blaze build --aot` (default optimizes hot/PGO paths only).
+    pub(crate) opt_all: bool,
+    /// `--deny-stubs`: fail `blaze build --aot` right after walk if any unbuilt stub is emitted.
+    pub(crate) deny_stubs: bool,
+    /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
+    pub(crate) allow_unsafe: bool,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
@@ -506,16 +550,25 @@ impl<'a> Flags<'a> {
             origin: None,
             origin_key: None,
             grants: std::vec::Vec::new(),
+            grants_specs: std::vec::Vec::new(),
+            raw_grants: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
             workers: None,
             status_every: None,
             select: run_package::Select::NONE,
+            test_lib: false,
+            test_targets: std::vec::Vec::new(),
+            test_bins: std::vec::Vec::new(),
             open: blaze_run::viewer::OpenExplore::No,
             quiet: false,
             output: None,
             target: None,
             release: false,
-            standalone: false,
+            jit: false,
+            aot: false,
+            opt_all: false,
+            deny_stubs: false,
+            allow_unsafe: false,
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
@@ -523,7 +576,7 @@ impl<'a> Flags<'a> {
     }
 }
 
-fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
+pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
     struct Capped {
         buf: blaze_own::fixed::FixedString<160>,
         truncated: bool,
@@ -563,9 +616,15 @@ fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedStrin
     out.buf
 }
 
-fn parse_error_to_cli(error: blaze_cli_spec::app::ParseError<'_>) -> CliError {
+pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
-        blaze_cli_spec::app::ParseError::Renamed { old, instead } => CliError::NoSuchCommand { command: old, instead },
+        bstd::cli::CliError::RenamedCommand { old, .. } => {
+            if let Some(ren) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == old) {
+                CliError::NoSuchCommand { command: ren.old, instead: ren.message }
+            } else {
+                CliError::UsageText(format_usage_text(&error))
+            }
+        }
         other => CliError::UsageText(format_usage_text(&other)),
     }
 }
@@ -592,87 +651,118 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
     argv.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
-    let parsed = match blaze_cli_spec::app::parse_argv(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle()) {
-        Ok(blaze_cli_spec::app::ParseOutcome::Command(parsed)) => parsed,
-        Ok(blaze_cli_spec::app::ParseOutcome::Help(_) | blaze_cli_spec::app::ParseOutcome::Version) => return Ok(Flags::empty()),
+    let parsed = match bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        erased.handle(),
+    ) {
+        Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
+        Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => return Ok(Flags::empty()),
         Err(error) => return Err(parse_error_to_cli(error)),
     };
     let mut flags = Flags::empty();
-    if parsed.positionals.len() > 1 {
+    let positionals = parsed.pre_passthrough_positionals();
+    if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
     }
-    flags.dir = parsed.positionals.first().copied();
-    for &word in parsed.passthrough.iter() {
+    flags.dir = positionals.first().copied();
+    for &word in parsed.passthrough() {
         flags.program.push(word);
     }
-    for name in parsed.values("package") {
+    for name in parsed.opt_all("package", frame).map_err(|_| CliError::Text { what: "cannot allocate package list" })? {
         package(name);
         flags.select.package = Some(name);
     }
-    if let Some(name) = parsed.last_value("bin") {
+    if parsed.flag("lib") {
+        flags.test_lib = true;
+    }
+    for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
+        flags.test_targets.push(name);
+    }
+    for name in parsed.opt_all("bin", frame).map_err(|_| CliError::Text { what: "cannot allocate bin list" })? {
+        flags.test_bins.push(name);
         flags.select.bin = Some(name);
     }
-    if let Some(path) = parsed.last_value("output") {
+    if let Some(path) = parsed.opt("output") {
         flags.output = Some(path);
     }
-    if let Some(target) = parsed.last_value("target") {
+    if let Some(target) = parsed.opt("target") {
         flags.target = Some(target);
     }
-    for word in parsed.values("view") {
-        flags.view = Some(View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))?);
+    if let Some(word) = parsed.opt("view") {
+        flags.view = Some(View::parse(word).ok_or_else(|| CliError::Usage("--view is person, agent or json"))?);
     }
-    for word in parsed.values("color") {
+    if let Some(word) = parsed.opt("color") {
         flags.color = choice(word)?;
     }
-    if let Some(span) = parsed.span("fix") {
-        flags.fix = Some(span);
+    if let Some((start, end)) = parsed.opt_span("fix") {
+        // `bstd::cli::parse_in` receives `&argv[1..]` (omitting `argv[0]`), while `flags.fix`
+        // indexes into `args` (which includes `argv[0]`).
+        flags.fix = Some((start + 1, end + 1));
     }
-    for grant in parsed.values("grant") {
-        let pair = grant.split_once('=').ok_or(CliError::Usage("--grant takes name=value"))?;
-        flags.grants.push(pair);
+    for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
+        flags.grants_specs.push(spec);
     }
-    if parsed.has("stats") {
+    for grant in parsed.opt_all("grant", frame).map_err(|_| CliError::Text { what: "cannot allocate grant list" })? {
+        flags.raw_grants.push(grant);
+        if let Some(pair) = grant.split_once('=') {
+            flags.grants.push(pair);
+        }
+    }
+    if parsed.flag("stats") {
         flags.stats = true;
     }
-    if parsed.has("each") {
+    if parsed.flag("each") {
         flags.each = true;
     }
-    if parsed.has("verbose") {
+    if parsed.flag("verbose") {
         flags.verbose = true;
     }
-    if parsed.has("open") {
+    if parsed.flag("open") {
         flags.open = blaze_run::viewer::OpenExplore::Open;
     }
-    if parsed.has("quiet") {
+    if parsed.flag("quiet") {
         flags.quiet = true;
     }
-    if parsed.has("release") {
+    if parsed.flag("release") {
         flags.release = true;
     }
-    if parsed.has("standalone") {
-        flags.standalone = true;
+    if parsed.flag("jit") {
+        flags.jit = true;
     }
-    if parsed.has("names-oracle") {
+    if parsed.flag("aot") {
+        flags.aot = true;
+    }
+    if parsed.flag("opt-all") {
+        flags.opt_all = true;
+    }
+    if parsed.flag("deny-stubs") {
+        flags.deny_stubs = true;
+    }
+    if parsed.flag("allow-unsafe") {
+        flags.allow_unsafe = true;
+    }
+    if parsed.flag("names-oracle") {
         flags.names_oracle = engine_names::NamesOracle::On;
     }
-    for word in parsed.values("driver") {
-        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
+    if let Some(word) = parsed.opt("driver") {
+        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or_else(|| CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
     }
-    for word in parsed.values("block-scopes") {
-        flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or(CliError::Usage("--block-scopes is bodies or modules"))?;
+    if let Some(word) = parsed.opt("block-scopes") {
+        flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or_else(|| CliError::Usage("--block-scopes is bodies or modules"))?;
     }
-    for word in parsed.values("workers") {
+    if let Some(word) = parsed.opt("workers") {
         let n = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?;
         flags.workers = Some(n);
     }
-    for word in parsed.values("status-every") {
+    if let Some(word) = parsed.opt("status-every") {
         let seconds = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--status-every takes a count of seconds of at least 1"))?;
         flags.status_every = Some(seconds);
     }
-    if let Some(origin) = parsed.last_value("origin") {
+    if let Some(origin) = parsed.opt("origin") {
         flags.origin = Some(origin);
     }
-    if let Some(key) = parsed.last_value("origin-key") {
+    if let Some(key) = parsed.opt("origin-key") {
         flags.origin_key = Some(key);
     }
     // D189 step 4: the block-scopes differential reports inside the names oracle, so without
@@ -712,10 +802,11 @@ fn choice(word: &str) -> Result<Choice, CliError> {
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-/// Release version embedded at build time (`BLAZE_RELEASE` in release CI, else `CARGO_PKG_VERSION`).
-const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
+/// Minecraft-style `MAJOR.MINOR` release version (`BLAZE_RELEASE` in release CI, e.g. `0.1`,
+/// else `0.1-dev` on local development builds; never ambiguous `0.0.0`).
+pub(crate) const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => "0.1-dev",
 };
 
 /// Formats `blaze-<version>` into a NUL-terminated fixed buffer fitting within `max_bytes`
@@ -728,38 +819,41 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
     let mut out = [0u8; 64];
     let limit = if max_bytes < 63 { max_bytes } else { 63 };
     let prefix = b"blaze-";
-    let v = version.as_bytes();
+    let mut v = version.as_bytes();
     // Strip leading `v` if present (`v0.20261128.0` -> `0.20261128.0`).
-    let mut v_start = 0usize;
-    if v.len() > 1 && v[0] == b'v' && v[1].is_ascii_digit() {
-        v_start = 1;
+    if let [b'v', d, ..] = v {
+        if d.is_ascii_digit() {
+            if let Some((_, tail)) = v.split_first() {
+                v = tail;
+            }
+        }
     }
-    let v_len = v.len() - v_start;
-    if prefix.len() + v_len > limit
-        && v_len >= 5
-        && v[v_start] == b'0'
-        && v[v_start + 1] == b'.'
-        && v[v_start + 2] == b'2'
-        && v[v_start + 3] == b'0'
-        && v[v_start + 4].is_ascii_digit()
+    if prefix.len() + v.len() > limit {
+        if let [b'0', b'.', b'2', b'0', d, ..] = v {
+            if d.is_ascii_digit() {
+                let (_, compacted) = v.split_at(4);
+                v = compacted;
+            }
+        }
+    }
     {
-        v_start += 4;
-    }
-    let mut i = 0usize;
-    while i < prefix.len() && i < limit {
-        out[i] = prefix[i];
-        i += 1;
-    }
-    let mut j = v_start;
-    while j < v.len() && i < limit {
-        let b = v[j];
-        if b != 0 {
-            out[i] = b;
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < prefix.len() && written < limit {
+            out[written] = prefix[i];
+            written += 1;
             i += 1;
         }
-        j += 1;
+        let mut j = 0usize;
+        while j < v.len() && written < limit {
+            let b = v[j];
+            j += 1;
+            if b != 0 {
+                out[written] = b;
+                written += 1;
+            }
+        }
     }
-    out[i] = 0;
     out
 }
 
@@ -889,9 +983,44 @@ fn words<'o>(command: Command, out: &'o Out, err: &'o Out) -> &'o Out {
     }
 }
 
+/// Prints the single-line `blaze <MAJOR.MINOR> (<date>, <rev>, <toolchain>)` banner to `out`.
+pub(crate) fn print_blaze_version(cx: &Cx, out: &Out) -> Result<(), CliError> {
+    let ver = BLAZE_VERSION;
+    let tc = include_str!("../../../pins/toolchain").trim();
+    let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
+    let date = option_env!("BLAZE_BUILD_DATE").filter(|s| !s.is_empty());
+    let sha = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty());
+    match (date, sha) {
+        (Some(d), Some(s)) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, {s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (Some(d), None) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (None, Some(s)) => {
+            out.line(cx, format_args!("blaze {ver} ({s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (None, None) => {
+            out.line(cx, format_args!("blaze {ver} (src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+    }
+    Ok(())
+}
+
 fn print_help(cx: &Cx, sub: Option<&str>, out: &Out) -> Result<Status, CliError> {
     let mut buf = blaze_own::String::new_in(cx.frame());
-    if blaze_cli_spec::app::render_help(&blaze_cli_spec::blaze_app::BLAZE_APP, sub, &mut buf).is_err() {
+    let color = out.is_terminal();
+    let res = if let Some(entry) = sub.and_then(blaze_cli_spec::blaze_app::find_subcommand) {
+        bstd::cli::format_help_with_path_into(entry.spec, &["blaze", entry.name], color, &mut buf)
+    } else {
+        bstd::cli::format_help_with_path_into(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            &["blaze"],
+            color,
+            &mut buf,
+        )
+    };
+    if res.is_err() {
         return Err(CliError::Text { what: "cannot render CLI help text" });
     }
     out.line(cx, format_args!("{}", buf.as_str().trim_end_matches('\n')))?;
@@ -920,9 +1049,7 @@ fn command(
         "--help" | "-h" => return print_help(cx, None, out),
         "help" => return print_help(cx, args.get(2), out),
         "--version" | "-V" | "version" => {
-            let ver = BLAZE_VERSION;
-            let tc = include_str!("../../../pins/toolchain").trim();
-            out.line(cx, format_args!("blaze {ver} ({tc})"))?;
+            print_blaze_version(cx, out)?;
             return Ok(Status::OK);
         }
         _ => {}
@@ -930,10 +1057,10 @@ fn command(
     if let Some(renamed) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == sub) {
         return Err(CliError::NoSuchCommand { command: renamed.old, instead: renamed.message });
     }
-    let Some(spec) = blaze_cli_spec::app::find_command(&blaze_cli_spec::blaze_app::BLAZE_APP, sub) else {
-        return Err(parse_error_to_cli(blaze_cli_spec::app::ParseError::UnknownCommand { got: sub }));
+    let Some(spec) = blaze_cli_spec::blaze_app::find_subcommand(sub) else {
+        return Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand { name: sub, suggestion: None }));
     };
-    if spec.name != "warm-toolchain"
+    if !matches!(spec.name, "warm-toolchain" | "__complete")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
@@ -973,7 +1100,13 @@ fn command(
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "store" => store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap),
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
-        _ => Err(parse_error_to_cli(blaze_cli_spec::app::ParseError::UnknownCommand { got: sub })),
+        "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
+        "man" => shell_assets::man(cx, args, fs, env, out, heap),
+        "prof" => prof::command(cx, args, fs, env, &clock, out, err),
+        "query" => query_command::command(cx, args, fs, out, heap),
+        "codemod" => codemod_command::command(cx, args, fs, out, heap),
+        "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
+        _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand { name: sub, suggestion: None })),
     }
 }
 
@@ -2075,5 +2208,35 @@ mod tests {
         assert_eq!(print_help(&cx, Some("build"), &out).expect("build help"), Status::OK);
         let rendered = stdout(&io);
         assert!(rendered.contains("build"), "help lists build:\n{rendered}");
+
+        let jit_build = args_of(&["blaze", "build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:."]);
+        let parsed = flags(&jit_build).expect("build --jit flags");
+        assert!(parsed.jit);
+        assert!(!parsed.aot);
+        assert!(parsed.allow_unsafe);
+        assert_eq!(parsed.grants_specs, ["{\"net\":true}"]);
+        assert_eq!(parsed.raw_grants, ["fs=ro:."]);
+        assert_eq!(parsed.grants, [("fs", "ro:.")]);
+
+        let aot_build = args_of(&["blaze", "build", "--aot"]);
+        let parsed = flags(&aot_build).expect("build --aot flags");
+        assert!(parsed.aot);
+        assert!(!parsed.jit);
+
+        let bare_grants = args_of(&["blaze", "run", "--grant", "all", "--grant", "net", "--grant", "time", "--grant", "env-write", "--grant", "fs=ro:.", "--grant", "files=whole"]);
+        let parsed = flags(&bare_grants).expect("run bare grants");
+        assert_eq!(parsed.raw_grants, ["all", "net", "time", "env-write", "fs=ro:.", "files=whole"]);
+        assert_eq!(parsed.grants, [("fs", "ro:."), ("files", "whole")]);
+
+        let standalone = args_of(&["blaze", "build", "--standalone"]);
+        assert!(matches!(flags(&standalone), Err(CliError::UsageText(_))));
+
+        let version_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let vcx = version_io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let vout = version_io.need_out().expect("out");
+        print_blaze_version(&vcx, &vout).expect("print_blaze_version");
+        let banner = stdout(&version_io);
+        assert!(banner.starts_with("blaze "), "version banner starts with `blaze `: {banner:?}");
+        assert!(banner.contains('(') && banner.contains(')'), "version banner includes toolchain: {banner:?}");
     }
 }

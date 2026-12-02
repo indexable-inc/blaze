@@ -25,6 +25,7 @@ pub mod code;
 pub mod kept;
 pub mod record;
 pub mod text;
+pub mod unified;
 pub mod verify;
 
 #[cfg(test)]
@@ -41,4 +42,10 @@ pub use build::{AsmOpInput, AsmPieceInput, BodyBuilder, BuildError};
 pub use kept::{KEPT_VERSION, Kept, KeptColumn, KeptError, KeptRoot, TableId};
 pub use record::{EncodeError, OpenError, VERSION, encode, open, try_encode};
 pub use text::{ParseError, ParseWhat, PrintError, parse, print};
+pub use unified::{
+    ClosureEntry, CoroutineEntry, FmtTemplateRow, ItemSiteRow, LocalItemEntry, OpaqueEntry,
+    PTysView, ParamUseRow, RecordSchemaWords, RefEntry, SubConstEntry, UNIFIED_MAGIC,
+    UNIFIED_VERSION, UnifiedBodyRoot, UnifiedColumn, UnifiedError, UnifiedInput, VerifiedSegment,
+    VerifiedUnified, ref_flags, ref_kind, sub_const_flags, unified_flags,
+};
 pub use verify::{Site, Verified, VerifyError, verify, verify_ref};

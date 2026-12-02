@@ -72,6 +72,13 @@ pub struct Placed {
     pub folded: bool,
 }
 
+/// A static or vtable datum placed in the image (sorted ascending by `target`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlacedData {
+    pub target: Target,
+    pub at: u64,
+}
+
 /// What the loader writes into an 8-byte word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FixTo {
@@ -135,6 +142,8 @@ pub struct Laid<'a, 'r> {
     pub entry: u64,
     /// In placement order.
     pub placed: AVec<'a, Placed>,
+    /// Placed static and vtable data, sorted ascending by `target` (for dylib data symbol exports).
+    pub placed_data: AVec<'a, PlacedData>,
     /// Index into `members` corresponding 1:1 with `placed`, so `eh_sections_with` reads unwind
     /// rows in O(1) without re-sorting `by_symbol`.
     pub(crate) placed_member: AVec<'a, u32>,
@@ -170,6 +179,15 @@ impl Laid<'_, '_> {
     /// The end of the data region's file bytes.
     pub fn data_end(&self) -> u64 {
         self.data_at + self.data.len() as u64
+    }
+
+    /// Looks up a placed static or vtable datum's image offset by `target`.
+    pub fn data_home(&self, target: Target) -> Option<u64> {
+        self.placed_data
+            .binary_search_by_key(&target, |p| p.target)
+            .ok()
+            .and_then(|i| self.placed_data.get(i))
+            .map(|p| p.at)
     }
 }
 
@@ -1101,6 +1119,22 @@ impl<'a> ConstAndData<'a> {
         let has_tls = tls_desc.is_some();
         let mut placed_member: AVec<'a, u32> = Vec::with_capacity_in(order.len(), alloc);
         placed_member.extend_from_slice(order);
+        let mut placed_data: AVec<'a, PlacedData> = Vec::with_capacity_in(by_target.len().saturating_add(usize::from(tls_desc.is_some())), alloc);
+        for &d in by_target.iter() {
+            let Ok(idx) = usize::try_from(d) else { continue };
+            let Some(datum) = data.get(idx) else { continue };
+            if datum.target.space == Space::Tls {
+                continue;
+            }
+            if let Some(&at) = data_home.get(idx) {
+                placed_data.push(PlacedData { target: datum.target, at });
+            }
+        }
+        if let Some((symbol, at)) = tls_desc {
+            let target = Target { space: Space::Static, symbol };
+            let pos = placed_data.partition_point(|p| p.target < target);
+            placed_data.insert_shift(pos, PlacedData { target, at });
+        }
         drop(relro_at);
         drop(data_home);
         drop(tls_targets);
@@ -1120,6 +1154,7 @@ impl<'a> ConstAndData<'a> {
             fixups,
             entry: entry_at,
             placed,
+            placed_data,
             placed_member,
             tables_room: tail,
             inits,
@@ -1190,9 +1225,56 @@ fn to_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
+/// Packed per-member boolean flags for 16 KB BOLT / Ext-TSP function layout (5 per-member
+/// `AVec<bool>`s -> 1 `u8` column).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct MemberFlags(u8);
+
+impl MemberFlags {
+    const EMPTY: Self = Self(0);
+    const TRAP_STUB: u8 = 1 << 0;
+    const IS_START: u8 = 1 << 1;
+    const DIRECT_REACH: u8 = 1 << 2;
+    const CODE_LOAD_REACH: u8 = 1 << 3;
+    const EMITTED: u8 = 1 << 4;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+}
+
+blaze_own::soa! {
+    /// Single-slab per-member metadata table for [`bolt_order_members`] and [`pack_tier_ext_tsp`]
+    /// (collapses `fn_bytes`, `trap_stub`, `is_start`, `in_calls`, `direct_reach`,
+    /// `code_load_reach`, `dfs_pre`, `node_weight`, `node_rank`, and `emitted` into one 6-col
+    /// `Soa`).
+    #[derive(Clone, Copy)]
+    struct BoltMember, BoltMembers, BoltMemberRef {
+        fn_bytes: u64 => fn_bytes / fn_bytes_mut,
+        in_calls: u64 => in_calls / in_calls_mut,
+        node_weight: u64 => node_weight / node_weight_mut,
+        node_rank: u32 => node_rank / node_rank_mut,
+        dfs_pre: u32 => dfs_pre / dfs_pre_mut,
+        flags: MemberFlags => flags / flags_mut,
+    }
+}
+
 #[inline]
-fn at_bool(s: &[bool], i: usize) -> bool {
-    s.get(i).copied().unwrap_or(false)
+fn has_flag(s: &[MemberFlags], i: usize, bit: u8) -> bool {
+    s.get(i).is_some_and(|f| f.has(bit))
+}
+
+#[inline]
+fn set_flag(s: &mut [MemberFlags], i: usize, bit: u8) {
+    if let Some(slot) = s.get_mut(i) {
+        slot.set(bit);
+    }
 }
 
 #[inline]
@@ -1292,10 +1374,7 @@ struct TierEdge {
 #[allow(clippy::too_many_arguments)]
 fn pack_tier_ext_tsp<'a>(
     tier_nodes: &[usize],
-    fn_bytes: &[u64],
-    node_weight: &[u64],
-    node_rank: &[u32],
-    dfs_pre: &[u32],
+    members_meta: &BoltMembers<Alloc<'_>>,
     call_head: &[usize],
     call_edges: &[RawCallEdge],
     use_profile_edge_weight: bool,
@@ -1314,7 +1393,11 @@ fn pack_tier_ext_tsp<'a>(
         return;
     }
 
-    let n = fn_bytes.len();
+    let fn_bytes = members_meta.fn_bytes();
+    let node_weight = members_meta.node_weight();
+    let node_rank = members_meta.node_rank();
+    let dfs_pre = members_meta.dfs_pre();
+    let n = members_meta.len();
     let mut slot_of: AVec<'_, usize> = Vec::from_elem_in(usize::MAX, n, alloc);
     let mut chains: AVec<'_, BoltChain> = Vec::with_capacity_in(t_len, alloc);
     let mut next_node: AVec<'_, u32> = Vec::from_elem_in(CHAIN_END, t_len, alloc);
@@ -1516,75 +1599,88 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
         .and_then(|m| find_id(m.symbol()))
         .unwrap_or(0);
 
-    // 1. Build per-function canonical metadata and flat CSR direct call graph in `0..n` symbol
-    //    order so nothing below ever observes the raw input slice permutation.
-    let mut fn_bytes: AVec<'_, u64> = Vec::with_capacity_in(n, alloc);
-    let mut trap_stub: AVec<'_, bool> = Vec::with_capacity_in(n, alloc);
-    let mut is_start: AVec<'_, bool> = Vec::with_capacity_in(n, alloc);
+    // 1. Build per-function canonical metadata in ONE single-slab `BoltMembers` SoA and flat CSR
+    //    direct call graph in `0..n` symbol order so nothing below ever observes the raw input
+    //    slice permutation.
+    let mut meta = BoltMembers::from_elem_in(
+        BoltMember {
+            fn_bytes: CODE_ALIGN_BYTES,
+            in_calls: 0,
+            node_weight: 1,
+            node_rank: u32::MAX,
+            dfs_pre: u32::MAX,
+            flags: MemberFlags::EMPTY,
+        },
+        n,
+        alloc,
+    );
     let mut call_head: AVec<'_, usize> = Vec::with_capacity_in(n.saturating_add(1), alloc);
     let mut call_edges: AVec<'_, RawCallEdge> = Vec::new_in(alloc);
-    let mut in_calls: AVec<'_, u64> = Vec::from_elem_in(0, n, alloc);
 
-    for sym_id in 0..n {
-        call_head.push(call_edges.len());
-        let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
-            fn_bytes.push(CODE_ALIGN_BYTES);
-            trap_stub.push(false);
-            is_start.push(false);
-            continue;
-        };
-        let code_len = u64::try_from(m.code().len()).unwrap_or(u64::MAX);
-        fn_bytes.push(align_up_u64(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES));
-        let start_flag = m.is_made_start();
-        is_start.push(start_flag);
-        let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m);
-        trap_stub.push(stub_flag);
-
-        let edge_start = call_edges.len();
-        let mut site_ord = 0u32;
-        m.for_each_direct_call(|target_sym| {
-            if let Some(to_id) = find_id(target_sym)
-                && to_id != sym_id
-            {
-                call_edges.push(RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
+    {
+        let (fn_bytes, in_calls, _, _, _, flags) = meta.columns_mut();
+        for sym_id in 0..n {
+            call_head.push(call_edges.len());
+            let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
+                continue;
+            };
+            let code_len = u64::try_from(m.code().len()).unwrap_or(u64::MAX);
+            set_at(fn_bytes, sym_id, align_up_u64(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES));
+            let start_flag = m.is_made_start();
+            if start_flag {
+                set_flag(flags, sym_id, MemberFlags::IS_START);
             }
-            site_ord = site_ord.saturating_add(1);
-        });
-        // Coalesce duplicate edges `(sym_id -> to)` while preserving callsite multiplicity and
-        // earliest callsite index, then restore code order (`first_site`).
-        if let Some(slice) = call_edges.get_mut(edge_start..) {
-            slice.sort_unstable_by(|a, b| a.to.cmp(&b.to).then_with(|| a.first_site.cmp(&b.first_site)));
-            let mut w = 0usize;
-            for r in 0..slice.len() {
-                let Some(cur) = slice.get(r).copied() else {
-                    break;
-                };
-                let merged = if w > 0
-                    && let Some(prev) = slice.get_mut(w - 1)
-                    && prev.to == cur.to
+            let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m);
+            if stub_flag {
+                set_flag(flags, sym_id, MemberFlags::TRAP_STUB);
+            }
+
+            let edge_start = call_edges.len();
+            let mut site_ord = 0u32;
+            m.for_each_direct_call(|target_sym| {
+                if let Some(to_id) = find_id(target_sym)
+                    && to_id != sym_id
                 {
-                    prev.mult = prev.mult.saturating_add(cur.mult);
-                    true
-                } else {
-                    false
-                };
-                if !merged {
-                    set_at(slice, w, cur);
-                    w = w.saturating_add(1);
+                    call_edges.push(RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
                 }
+                site_ord = site_ord.saturating_add(1);
+            });
+            // Coalesce duplicate edges `(sym_id -> to)` while preserving callsite multiplicity and
+            // earliest callsite index, then restore code order (`first_site`).
+            if let Some(slice) = call_edges.get_mut(edge_start..) {
+                slice.sort_unstable_by(|a, b| a.to.cmp(&b.to).then_with(|| a.first_site.cmp(&b.first_site)));
+                let mut w = 0usize;
+                for r in 0..slice.len() {
+                    let Some(cur) = slice.get(r).copied() else {
+                        break;
+                    };
+                    let merged = if w > 0
+                        && let Some(prev) = slice.get_mut(w - 1)
+                        && prev.to == cur.to
+                    {
+                        prev.mult = prev.mult.saturating_add(cur.mult);
+                        true
+                    } else {
+                        false
+                    };
+                    if !merged {
+                        set_at(slice, w, cur);
+                        w = w.saturating_add(1);
+                    }
+                }
+                if let Some(dedup) = slice.get_mut(..w) {
+                    dedup.sort_unstable_by(|a, b| a.first_site.cmp(&b.first_site).then_with(|| a.to.cmp(&b.to)));
+                }
+                call_edges.truncate(edge_start.saturating_add(w));
             }
-            if let Some(dedup) = slice.get_mut(..w) {
-                dedup.sort_unstable_by(|a, b| a.first_site.cmp(&b.first_site).then_with(|| a.to.cmp(&b.to)));
-            }
-            call_edges.truncate(edge_start.saturating_add(w));
-        }
-        if !stub_flag
-            && let Some(slice) = call_edges.get(edge_start..)
-        {
-            for edge in slice {
-                let dst = to_idx(edge.to);
-                let prev = at_u64(&in_calls, dst);
-                set_at(&mut in_calls, dst, prev.saturating_add(u64::from(edge.mult)));
+            if !stub_flag
+                && let Some(slice) = call_edges.get(edge_start..)
+            {
+                for edge in slice {
+                    let dst = to_idx(edge.to);
+                    let prev = at_u64(in_calls, dst);
+                    set_at(in_calls, dst, prev.saturating_add(u64::from(edge.mult)));
+                }
             }
         }
     }
@@ -1606,60 +1702,62 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
 
     // 3. Direct-call reachability from `entry` (and profile hot roots when present), never
     //    propagating through noreturn trap/panic stubs so panic formatting callees sink to Cold.
-    let mut direct_reach: AVec<'_, bool> = Vec::from_elem_in(false, n, alloc);
     let mut bfs_queue: AVec<'_, usize> = Vec::with_capacity_in(n, alloc);
-    let enqueue_direct = |sym_id: usize, direct_reach: &mut [bool], bfs_queue: &mut AVec<'a, usize>| {
-        if sym_id < n && !at_bool(direct_reach, sym_id) {
-            set_at(direct_reach, sym_id, true);
-            bfs_queue.push(sym_id);
+    {
+        let flags = meta.flags_mut();
+        let enqueue_direct = |sym_id: usize, flags: &mut [MemberFlags], bfs_queue: &mut AVec<'a, usize>| {
+            if sym_id < n && !has_flag(flags, sym_id, MemberFlags::DIRECT_REACH) {
+                set_flag(flags, sym_id, MemberFlags::DIRECT_REACH);
+                bfs_queue.push(sym_id);
+            }
+        };
+        enqueue_direct(entry_sym_id, flags, &mut bfs_queue);
+        for &u in profile_hot_nodes.iter() {
+            enqueue_direct(u, flags, &mut bfs_queue);
         }
-    };
-    enqueue_direct(entry_sym_id, &mut direct_reach, &mut bfs_queue);
-    for &u in profile_hot_nodes.iter() {
-        enqueue_direct(u, &mut direct_reach, &mut bfs_queue);
-    }
-    let mut head = 0usize;
-    while head < bfs_queue.len() {
-        let u = at_usize(&bfs_queue, head);
-        head = head.saturating_add(1);
-        let start = at_usize(&call_head, u);
-        let end = at_usize(&call_head, u.saturating_add(1));
-        if let Some(slice) = call_edges.get(start..end) {
-            for edge in slice {
-                let v = to_idx(edge.to);
-                if !at_bool(&trap_stub, v) || at_u32(&hot_rank, v) != u32::MAX {
-                    enqueue_direct(v, &mut direct_reach, &mut bfs_queue);
+        let mut head = 0usize;
+        while head < bfs_queue.len() {
+            let u = at_usize(&bfs_queue, head);
+            head = head.saturating_add(1);
+            let start = at_usize(&call_head, u);
+            let end = at_usize(&call_head, u.saturating_add(1));
+            if let Some(slice) = call_edges.get(start..end) {
+                for edge in slice {
+                    let v = to_idx(edge.to);
+                    if !has_flag(flags, v, MemberFlags::TRAP_STUB) || at_u32(&hot_rank, v) != u32::MAX {
+                        enqueue_direct(v, flags, &mut bfs_queue);
+                    }
                 }
             }
-        }
-        // Start records (`_start` on Linux, `LangStart` wrapper) pass `main` via code-site `Load`.
-        if (u == entry_sym_id || at_bool(&is_start, u))
-            && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
-        {
-            m.for_each_code_func_load(|target_sym| {
-                if let Some(v) = find_id(target_sym)
-                    && !at_bool(&trap_stub, v)
-                {
-                    enqueue_direct(v, &mut direct_reach, &mut bfs_queue);
-                }
-            });
+            // Start records (`_start` on Linux, `LangStart` wrapper) pass `main` via code-site `Load`.
+            if (u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START))
+                && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
+            {
+                m.for_each_code_func_load(|target_sym| {
+                    if let Some(v) = find_id(target_sym)
+                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
+                    {
+                        enqueue_direct(v, flags, &mut bfs_queue);
+                    }
+                });
+            }
         }
     }
 
     // 4. Secondary code-load reachability (non-trap callbacks taken by address in direct-reachable
     //    code, plus their non-trap direct callees) for the Warm tier when no profile is present.
-    let mut code_load_reach: AVec<'_, bool> = Vec::from_elem_in(false, n, alloc);
     if !has_profile_hot {
+        let flags = meta.flags_mut();
         let mut warm_q: AVec<'_, usize> = Vec::new_in(alloc);
         for &u in bfs_queue.iter() {
             if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                 m.for_each_code_func_load(|target_sym| {
                     if let Some(v) = find_id(target_sym)
-                        && !at_bool(&direct_reach, v)
-                        && !at_bool(&trap_stub, v)
-                        && !at_bool(&code_load_reach, v)
+                        && !has_flag(flags, v, MemberFlags::DIRECT_REACH)
+                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
+                        && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
                     {
-                        set_at(&mut code_load_reach, v, true);
+                        set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
                         warm_q.push(v);
                     }
                 });
@@ -1674,8 +1772,11 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
             if let Some(slice) = call_edges.get(start..end) {
                 for edge in slice {
                     let v = to_idx(edge.to);
-                    if !at_bool(&direct_reach, v) && !at_bool(&trap_stub, v) && !at_bool(&code_load_reach, v) {
-                        set_at(&mut code_load_reach, v, true);
+                    if !has_flag(flags, v, MemberFlags::DIRECT_REACH)
+                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
+                        && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
+                    {
+                        set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
                         warm_q.push(v);
                     }
                 }
@@ -1685,7 +1786,6 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
 
     // 5. Canonical iterative DFS preorder (`dfs_pre`) over direct calls so equal-weight tie-breaks
     //    in Ext-TSP preserve caller-before-first-callee locality on simple trees.
-    let mut dfs_pre: AVec<'_, u32> = Vec::from_elem_in(u32::MAX, n, alloc);
     let mut dfs_stack: AVec<'_, usize> = Vec::with_capacity_in(n, alloc);
     let mut next_pre = 0u32;
     let mut dfs_seeds: AVec<'_, usize> = Vec::with_capacity_in(n.saturating_add(1), alloc);
@@ -1696,41 +1796,44 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     for u in 0..n {
         dfs_seeds.push(u);
     }
-    for &seed in dfs_seeds.iter() {
-        if at_u32(&dfs_pre, seed) != u32::MAX {
-            continue;
-        }
-        dfs_stack.push(seed);
-        while let Some(u) = dfs_stack.pop() {
-            if at_u32(&dfs_pre, u) != u32::MAX {
+    {
+        let (_, _, _, _, dfs_pre, flags) = meta.columns_mut();
+        for &seed in dfs_seeds.iter() {
+            if at_u32(dfs_pre, seed) != u32::MAX {
                 continue;
             }
-            set_at(&mut dfs_pre, u, next_pre);
-            next_pre = next_pre.saturating_add(1);
-            // Push start-wrapper loads first (so direct calls pop ahead of them), then direct calls
-            // in reverse code order so the first callee in code pops first.
-            if (u == entry_sym_id || at_bool(&is_start, u))
-                && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
-            {
-                let mut loaded: AVec<'_, usize> = Vec::new_in(alloc);
-                m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym)
-                        && at_u32(&dfs_pre, v) == u32::MAX
-                    {
-                        loaded.push(v);
-                    }
-                });
-                for &v in loaded.iter().rev() {
-                    dfs_stack.push(v);
+            dfs_stack.push(seed);
+            while let Some(u) = dfs_stack.pop() {
+                if at_u32(dfs_pre, u) != u32::MAX {
+                    continue;
                 }
-            }
-            let start = at_usize(&call_head, u);
-            let end = at_usize(&call_head, u.saturating_add(1));
-            if let Some(slice) = call_edges.get(start..end) {
-                for edge in slice.iter().rev() {
-                    let v = to_idx(edge.to);
-                    if at_u32(&dfs_pre, v) == u32::MAX {
+                set_at(dfs_pre, u, next_pre);
+                next_pre = next_pre.saturating_add(1);
+                // Push start-wrapper loads first (so direct calls pop ahead of them), then direct calls
+                // in reverse code order so the first callee in code pops first.
+                if (u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START))
+                    && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
+                {
+                    let mut loaded: AVec<'_, usize> = Vec::new_in(alloc);
+                    m.for_each_code_func_load(|target_sym| {
+                        if let Some(v) = find_id(target_sym)
+                            && at_u32(dfs_pre, v) == u32::MAX
+                        {
+                            loaded.push(v);
+                        }
+                    });
+                    for &v in loaded.iter().rev() {
                         dfs_stack.push(v);
+                    }
+                }
+                let start = at_usize(&call_head, u);
+                let end = at_usize(&call_head, u.saturating_add(1));
+                if let Some(slice) = call_edges.get(start..end) {
+                    for edge in slice.iter().rev() {
+                        let v = to_idx(edge.to);
+                        if at_u32(dfs_pre, v) == u32::MAX {
+                            dfs_stack.push(v);
+                        }
                     }
                 }
             }
@@ -1741,60 +1844,64 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     let mut hot_tier: AVec<'_, usize> = Vec::new_in(alloc);
     let mut warm_tier: AVec<'_, usize> = Vec::new_in(alloc);
     let mut cold_tier: AVec<'_, usize> = Vec::new_in(alloc);
-    let mut node_weight: AVec<'_, u64> = Vec::from_elem_in(1, n, alloc);
-    let mut node_rank: AVec<'_, u32> = Vec::from_elem_in(u32::MAX, n, alloc);
 
-    if has_profile_hot {
-        let h_len = profile_hot_nodes.len();
-        for (pos, &u) in profile_hot_nodes.iter().enumerate() {
-            hot_tier.push(u);
-            let w = u64::try_from(h_len.saturating_sub(pos)).unwrap_or(1).max(1);
-            set_at(&mut node_weight, u, w.saturating_mul(w));
-            set_at(&mut node_rank, u, to_u32(pos));
-        }
-        for u in 0..n {
-            if at_u32(&hot_rank, u) != u32::MAX {
-                continue;
-            }
-            if at_bool(&direct_reach, u) && !at_bool(&trap_stub, u) {
-                warm_tier.push(u);
-                let w = 1u64.saturating_add(at_u64(&in_calls, u).saturating_mul(4));
-                set_at(&mut node_weight, u, w);
-                set_at(&mut node_rank, u, at_u32(&dfs_pre, u));
-            } else {
-                cold_tier.push(u);
-                set_at(&mut node_rank, u, at_u32(&dfs_pre, u));
-            }
-        }
-    } else {
-        for u in 0..n {
-            if at_bool(&direct_reach, u) && !at_bool(&trap_stub, u) {
+    {
+        let (_, in_calls, node_weight, node_rank, dfs_pre, flags) = meta.columns_mut();
+        if has_profile_hot {
+            let h_len = profile_hot_nodes.len();
+            for (pos, &u) in profile_hot_nodes.iter().enumerate() {
                 hot_tier.push(u);
-                let w = 1u64.saturating_add(at_u64(&in_calls, u).saturating_mul(4));
-                set_at(&mut node_weight, u, w);
-                set_at(&mut node_rank, u, at_u32(&dfs_pre, u));
-            } else if at_bool(&code_load_reach, u) && !at_bool(&trap_stub, u) {
-                warm_tier.push(u);
-                let w = 1u64.saturating_add(at_u64(&in_calls, u).saturating_mul(4));
-                set_at(&mut node_weight, u, w);
-                set_at(&mut node_rank, u, at_u32(&dfs_pre, u));
-            } else {
-                cold_tier.push(u);
-                set_at(&mut node_rank, u, at_u32(&dfs_pre, u));
+                let w = u64::try_from(h_len.saturating_sub(pos)).unwrap_or(1).max(1);
+                set_at(node_weight, u, w.saturating_mul(w));
+                set_at(node_rank, u, to_u32(pos));
             }
+            for u in 0..n {
+                if at_u32(&hot_rank, u) != u32::MAX {
+                    continue;
+                }
+                if has_flag(flags, u, MemberFlags::DIRECT_REACH)
+                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
+                {
+                    warm_tier.push(u);
+                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
+                    set_at(node_weight, u, w);
+                    set_at(node_rank, u, at_u32(dfs_pre, u));
+                } else {
+                    cold_tier.push(u);
+                    set_at(node_rank, u, at_u32(dfs_pre, u));
+                }
+            }
+        } else {
+            for u in 0..n {
+                if has_flag(flags, u, MemberFlags::DIRECT_REACH)
+                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
+                {
+                    hot_tier.push(u);
+                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
+                    set_at(node_weight, u, w);
+                    set_at(node_rank, u, at_u32(dfs_pre, u));
+                } else if has_flag(flags, u, MemberFlags::CODE_LOAD_REACH)
+                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
+                {
+                    warm_tier.push(u);
+                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
+                    set_at(node_weight, u, w);
+                    set_at(node_rank, u, at_u32(dfs_pre, u));
+                } else {
+                    cold_tier.push(u);
+                    set_at(node_rank, u, at_u32(dfs_pre, u));
+                }
+            }
+            hot_tier.sort_unstable_by(|&a, &b| at_u32(dfs_pre, a).cmp(&at_u32(dfs_pre, b)).then_with(|| a.cmp(&b)));
         }
-        hot_tier.sort_unstable_by(|&a, &b| at_u32(&dfs_pre, a).cmp(&at_u32(&dfs_pre, b)).then_with(|| a.cmp(&b)));
+        warm_tier.sort_unstable_by(|&a, &b| at_u32(dfs_pre, a).cmp(&at_u32(dfs_pre, b)).then_with(|| a.cmp(&b)));
     }
-    warm_tier.sort_unstable_by(|&a, &b| at_u32(&dfs_pre, a).cmp(&at_u32(&dfs_pre, b)).then_with(|| a.cmp(&b)));
 
     // 7. Pack Hot and Warm tiers via 16 KB-page-aware Ext-TSP / C³ greedy chain merging.
     let mut canonical_order: AVec<'_, usize> = Vec::with_capacity_in(n, alloc);
     pack_tier_ext_tsp(
         &hot_tier,
-        &fn_bytes,
-        &node_weight,
-        &node_rank,
-        &dfs_pre,
+        &meta,
         &call_head,
         &call_edges,
         has_profile_hot,
@@ -1804,10 +1911,7 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     );
     pack_tier_ext_tsp(
         &warm_tier,
-        &fn_bytes,
-        &node_weight,
-        &node_rank,
-        &dfs_pre,
+        &meta,
         &call_head,
         &call_edges,
         false,
@@ -1820,9 +1924,9 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     //    iterative DFS affinity order over calls/loads/relro refs), then any remaining cold
     //    functions (e.g., data/vtable-only targets) in canonical symbol order.
     if !cold_tier.is_empty() {
-        let mut emitted: AVec<'_, bool> = Vec::from_elem_in(false, n, alloc);
+        let flags = meta.flags_mut();
         for &u in canonical_order.iter() {
-            set_at(&mut emitted, u, true);
+            set_flag(flags, u, MemberFlags::EMITTED);
         }
         let mut cold_roots: AVec<'_, usize> = Vec::with_capacity_in(cold_tier.len(), alloc);
         let placed_hot_warm = canonical_order.len();
@@ -1833,7 +1937,7 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
             if let Some(slice) = call_edges.get(start..end) {
                 for edge in slice {
                     let v = to_idx(edge.to);
-                    if !at_bool(&emitted, v) {
+                    if !has_flag(flags, v, MemberFlags::EMITTED) {
                         cold_roots.push(v);
                     }
                 }
@@ -1841,14 +1945,14 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
             if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                 m.for_each_code_func_load(|target_sym| {
                     if let Some(v) = find_id(target_sym)
-                        && !at_bool(&emitted, v)
+                        && !has_flag(flags, v, MemberFlags::EMITTED)
                     {
                         cold_roots.push(v);
                     }
                 });
                 m.for_each_relro_func_ref(|target_sym| {
                     if let Some(v) = find_id(target_sym)
-                        && !at_bool(&emitted, v)
+                        && !has_flag(flags, v, MemberFlags::EMITTED)
                     {
                         cold_roots.push(v);
                     }
@@ -1862,15 +1966,15 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
         let mut cold_stack: AVec<'_, usize> = Vec::with_capacity_in(cold_tier.len(), alloc);
         let mut scratch_refs: AVec<'_, usize> = Vec::new_in(alloc);
         for &root in cold_roots.iter() {
-            if at_bool(&emitted, root) {
+            if has_flag(flags, root, MemberFlags::EMITTED) {
                 continue;
             }
             cold_stack.push(root);
             while let Some(u) = cold_stack.pop() {
-                if at_bool(&emitted, u) {
+                if has_flag(flags, u, MemberFlags::EMITTED) {
                     continue;
                 }
-                set_at(&mut emitted, u, true);
+                set_flag(flags, u, MemberFlags::EMITTED);
                 canonical_order.push(u);
                 // Push relro refs and code loads first, then direct calls in reverse so direct
                 // callees pop first.
@@ -1878,14 +1982,14 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
                 if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                     m.for_each_relro_func_ref(|target_sym| {
                         if let Some(v) = find_id(target_sym)
-                            && !at_bool(&emitted, v)
+                            && !has_flag(flags, v, MemberFlags::EMITTED)
                         {
                             scratch_refs.push(v);
                         }
                     });
                     m.for_each_code_func_load(|target_sym| {
                         if let Some(v) = find_id(target_sym)
-                            && !at_bool(&emitted, v)
+                            && !has_flag(flags, v, MemberFlags::EMITTED)
                         {
                             scratch_refs.push(v);
                         }
@@ -1899,7 +2003,7 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
                 if let Some(slice) = call_edges.get(start..end) {
                     for edge in slice.iter().rev() {
                         let v = to_idx(edge.to);
-                        if !at_bool(&emitted, v) {
+                        if !has_flag(flags, v, MemberFlags::EMITTED) {
                             cold_stack.push(v);
                         }
                     }
@@ -2272,6 +2376,1639 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     )?;
     times.fixups_ns = runner.now_ns().saturating_sub(t_fixups);
     Ok(laid)
+}
+
+const DELTA_NON_TEXT_DOMAIN: &str = "blaze-export delta non-text 1";
+const DELTA_CODE_DOMAIN: &str = "blaze-export delta fn code 1";
+const DELTA_RAW_RECORD_DOMAIN: &str = "blaze-export delta raw record 1";
+const DELTA_UNWIND_DOMAIN: &str = "blaze-export delta fn unwind 1";
+const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
+
+/// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
+pub const SLOT_TABLE_MAGIC: &[u8; 8] = b"BLZSLT01";
+const SLOT_TABLE_VERSION: u32 = 1;
+const SLOT_TABLE_FLAG_HAS_META: u32 = 1;
+const SLOT_TABLE_HEADER_LEN: usize = 236;
+const SLOT_TABLE_CHECKSUM_LEN: usize = 32;
+const SLOT_ENTRY_WIRE_LEN: usize = 90;
+const SLOT_META_WIRE_LEN: usize = 74;
+const GOT_SLOT_WIRE_LEN: usize = 33;
+const DATA_HOME_WIRE_LEN: usize = 41;
+const TLS_SYM_WIRE_LEN: usize = 32;
+
+/// Why encoding or decoding a canonical `BLZSLT01` [`SlotTable`] failed (Rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlotTableCodecError {
+    /// Input buffer is shorter than the fixed header + checksum, or shorter than its declared tables.
+    Truncated { need: usize, have: usize },
+    /// Input buffer contains unconsumed trailing bytes after the checksummed payload.
+    TrailingBytes { extra: usize },
+    /// First 8 bytes do not match [`SLOT_TABLE_MAGIC`] (`BLZSLT01`).
+    BadMagic,
+    /// Trailing BLAKE3 checksum does not match the payload bytes.
+    ChecksumMismatch,
+    /// Format version is not supported by this decoder.
+    UnsupportedVersion { version: u32 },
+    /// Header flags or per-entry flag/reserved bytes contain unknown bits.
+    InvalidFlags { what: &'static str, value: u32 },
+    /// A `PlacedData` target space tag is not `Space::Static` or `Space::Vtable`.
+    InvalidSpaceTag { tag: u8 },
+    /// A table expected to be strictly sorted ascending had an out-of-order or duplicate key.
+    UnsortedOrDuplicate { table: &'static str },
+    /// A table count or encoded byte length overflowed `u32` / `usize`.
+    TooLarge { what: &'static str },
+}
+
+impl core::fmt::Display for SlotTableCodecError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            SlotTableCodecError::Truncated { need, have } => {
+                write!(f, "BLZSLT01 slot table truncated: need {need} bytes, have {have}")
+            }
+            SlotTableCodecError::TrailingBytes { extra } => {
+                write!(f, "BLZSLT01 slot table has {extra} unexpected trailing bytes")
+            }
+            SlotTableCodecError::BadMagic => write!(f, "BLZSLT01 slot table has invalid magic header"),
+            SlotTableCodecError::ChecksumMismatch => write!(f, "BLZSLT01 slot table checksum mismatch"),
+            SlotTableCodecError::UnsupportedVersion { version } => {
+                write!(f, "BLZSLT01 slot table version {version} is not supported")
+            }
+            SlotTableCodecError::InvalidFlags { what, value } => {
+                write!(f, "BLZSLT01 slot table has invalid {what} flags ({value:#x})")
+            }
+            SlotTableCodecError::InvalidSpaceTag { tag } => {
+                write!(f, "BLZSLT01 slot table has invalid data space tag {tag}")
+            }
+            SlotTableCodecError::UnsortedOrDuplicate { table } => {
+                write!(f, "BLZSLT01 slot table {table} entries are unsorted or duplicated")
+            }
+            SlotTableCodecError::TooLarge { what } => {
+                write!(f, "BLZSLT01 slot table {what} exceeds representable size")
+            }
+        }
+    }
+}
+
+impl core::error::Error for SlotTableCodecError {}
+
+/// Explicit, typed reason why an in-place Mach-O delta patch-link cannot safely apply and the
+/// caller must run a full link (Rule 3: zero silent fallbacks).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PatchSkipReason {
+    /// No previous Mach-O image bytes were provided (empty buffer).
+    MissingExistingImage,
+    /// The existing Mach-O header, segment commands, or load commands do not match.
+    HeaderOrLoadCommandMismatch,
+    /// `__TEXT,__text` file offset or byte length changed.
+    TextOffsetMismatch,
+    /// The set of placed functions changed (added or removed function).
+    FunctionSetChanged,
+    /// A changed function's code (`need` bytes) outgrew its aligned slot (`have` bytes).
+    FunctionGrewPastSlot { symbol: Symbol, need: u64, have: u64 },
+    /// A patched function's address, fold sharing, instruction alignment, relro, or relocation
+    /// targets changed.
+    RelocLayoutChanged,
+    /// `__DATA_CONST`, `__DATA`, fixups, unwind tables, imports, or symbol table digest changed.
+    DataOrSymtabChanged,
+    /// The existing Mach-O image lacks a valid SHA-256 `LC_CODE_SIGNATURE` `CodeDirectory`.
+    SignatureMissing,
+}
+
+impl core::fmt::Display for PatchSkipReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            PatchSkipReason::MissingExistingImage => write!(f, "no existing Mach-O image bytes to patch"),
+            PatchSkipReason::HeaderOrLoadCommandMismatch => write!(f, "existing Mach-O header or load commands do not match"),
+            PatchSkipReason::TextOffsetMismatch => write!(f, "__TEXT,__text file offset or size changed"),
+            PatchSkipReason::FunctionSetChanged => write!(f, "placed function set changed"),
+            PatchSkipReason::FunctionGrewPastSlot { symbol, need, have } => {
+                write!(f, "function {symbol} grew to {need} bytes, exceeding aligned slot capacity {have}")
+            }
+            PatchSkipReason::RelocLayoutChanged => write!(f, "patched function relocation, alignment, or slot layout changed"),
+            PatchSkipReason::DataOrSymtabChanged => write!(f, "non-text section, fixup, unwind, or symtab digest changed"),
+            PatchSkipReason::SignatureMissing => write!(f, "existing Mach-O lacks a valid SHA-256 LC_CODE_SIGNATURE CodeDirectory"),
+        }
+    }
+}
+
+/// Outcome of attempting an in-place Mach-O delta patch-link (Rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PatchOutcome {
+    /// In-place patch succeeded: `patched_fns` function slots were overwritten in `__TEXT,__text`
+    /// and `rehashed_pages` 4 KiB pages were re-hashed in `LC_CODE_SIGNATURE`.
+    Patched { patched_fns: usize, rehashed_pages: usize },
+    /// In-place patch could not safely apply; caller must run a full link for `reason`.
+    NeedFullLink { reason: PatchSkipReason },
+}
+
+/// One placed function's fixed slot in a baseline Mach-O image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotEntry {
+    pub symbol: Symbol,
+    /// Image/file offset inside `__TEXT,__text`.
+    pub at: u64,
+    /// Original code byte length of this function in the baseline image.
+    pub code_len: u64,
+    /// Total aligned slot capacity in bytes (distance to next unique placed slot or end of `__text`).
+    pub slot_cap: u64,
+    /// Whether this symbol was folded onto another identical record in the baseline layout.
+    pub folded: bool,
+    /// `true` iff 2 or more distinct symbols share physical slot `at` (refused on edit so patching
+    /// one symbol never corrupts a folded twin).
+    pub shared_slot: bool,
+    /// Deterministic BLAKE3 digest of the relocated machine code in `[at .. at + code_len)`.
+    pub code_digest: [u8; 32],
+}
+
+/// One GOT import cell in a baseline Mach-O image (sorted ascending by `symbol`; import `k` sits
+/// at `got_at + 8 * k`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GotSlot {
+    pub symbol: Symbol,
+    pub weak: bool,
+}
+
+/// Per-slot raw record & unwind provenance parallel 1:1 with [`SlotTable::slots`] when captured
+/// from a full export (enables `O(|changed|)` diffing and unwind/LSDA safety checks).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotMeta {
+    /// BLAKE3 digest of the raw `CodeView::bytes()` before relocation.
+    pub record_digest: [u8; 32],
+    /// BLAKE3 digest of `CodeView::frame()` and `CodeView::pad(..)` unwind metadata.
+    pub unwind_digest: [u8; 32],
+    /// Original full-link code length (the FDE `pc_range` when `has_lsda` is true).
+    pub baseline_code_len: u64,
+    /// `true` iff this function has landing pads (`unwind.frame().is_some() && unwind.lands()`).
+    pub has_lsda: bool,
+    /// `true` iff this slot is a user function (`tier.is_some()`), `false` for export-made start records.
+    pub is_user_fn: bool,
+}
+
+/// Compact, deterministic snapshot of a baseline [`Laid`] image's section geometry, non-text
+/// digest (const/data/imports/fixups/TLS/EH/symtab), relocation lookup tables (GOT, data, TLS),
+/// and per-function aligned slot table.
+#[derive(PartialEq, Eq, Debug)]
+pub struct SlotTable<'a> {
+    pub text_at: u64,
+    pub text_len: u64,
+    pub const_at: u64,
+    pub data_at: u64,
+    pub zero_at: u64,
+    pub zero_len: u64,
+    pub end: u64,
+    pub entry: u64,
+    pub non_text_digest: [u8; 32],
+    got_at: u64,
+    tls_indices_at: u64,
+    inputs_digest: [u8; 32],
+    uuid_seed: [u8; 32],
+    binary_uuid: [u8; 16],
+    user_fn_count: u32,
+    bound_imports: u32,
+    eh_functions: u32,
+    slots: AVec<'a, SlotEntry>,
+    slot_meta: AVec<'a, SlotMeta>,
+    got_imports: AVec<'a, GotSlot>,
+    data_homes: AVec<'a, PlacedData>,
+    tls_symbols: AVec<'a, Symbol>,
+}
+
+/// Deterministic BLAKE3 digest of a raw `CodeView::bytes()` record for `O(1)` delta diffing.
+pub fn hash_raw_record(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_RAW_RECORD_DOMAIN);
+    h.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(bytes);
+    h.finish().0
+}
+
+/// Deterministic BLAKE3 digest of a `CodeView`'s unwind metadata (`frame` word and `pad` rows).
+pub(crate) fn hash_record_unwind(record: CodeView<'_>) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_UNWIND_DOMAIN);
+    h.update(&record.frame().to_le_bytes());
+    let pads = record.pads();
+    h.update(&u64::try_from(pads).unwrap_or(u64::MAX).to_le_bytes());
+    for i in 0..pads {
+        let p = record.pad(i);
+        h.update(&p.start.to_le_bytes());
+        h.update(&p.len.to_le_bytes());
+        h.update(&p.landing.to_le_bytes());
+        h.update(&p.action.to_le_bytes());
+    }
+    h.finish().0
+}
+
+pub(crate) fn record_has_lsda(record: CodeView<'_>) -> bool {
+    blaze_code::unwind::read(record).map_or(true, |u| u.frame().is_some() && u.lands())
+}
+
+fn hash_non_text_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32]) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_NON_TEXT_DOMAIN);
+    h.update(&laid.page.to_le_bytes());
+    h.update(&laid.const_at.to_le_bytes());
+    h.update(&u64::try_from(laid.konst.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(laid.konst.as_slice());
+    h.update(&laid.got_at.to_le_bytes());
+    h.update(&laid.data_at.to_le_bytes());
+    h.update(&u64::try_from(laid.data.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(laid.data.as_slice());
+    h.update(&laid.zero_at.to_le_bytes());
+    h.update(&laid.zero_len.to_le_bytes());
+    h.update(&laid.end.to_le_bytes());
+    h.update(&laid.entry.to_le_bytes());
+    h.update(&laid.tables_room.to_le_bytes());
+    match laid.inits {
+        Some((at, len)) => {
+            h.update(&[1]);
+            h.update(&at.to_le_bytes());
+            h.update(&len.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match laid.native_inits_at {
+        Some(at) => {
+            h.update(&[1]);
+            h.update(&at.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.update(&[u8::from(laid.has_tls)]);
+    h.update(&laid.tls_count.to_le_bytes());
+    h.update(&u64::try_from(laid.imports.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for imp in laid.imports.iter() {
+        h.update(&imp.symbol.0);
+        h.update(&u64::try_from(imp.name.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(imp.name.as_bytes());
+        h.update(&[u8::from(imp.weak)]);
+    }
+    h.update(&u64::try_from(laid.fixups.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for f in laid.fixups.iter() {
+        h.update(&f.at.to_le_bytes());
+        match f.to {
+            FixTo::Rebase { target } => {
+                h.update(&[0]);
+                h.update(&target.to_le_bytes());
+            }
+            FixTo::Bind { import } => {
+                h.update(&[1]);
+                h.update(&import.to_le_bytes());
+            }
+        }
+    }
+    h.update(&aux_digest);
+    h.finish().0
+}
+
+pub(crate) fn hash_fn_code(code: &[u8]) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_CODE_DOMAIN);
+    h.update(&u64::try_from(code.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(code);
+    h.finish().0
+}
+
+struct SlotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SlotReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], SlotTableCodecError> {
+        let end = self.pos.checked_add(len).ok_or(SlotTableCodecError::TooLarge { what: "cursor" })?;
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return Err(SlotTableCodecError::Truncated { need: end, have: self.bytes.len() });
+        };
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, SlotTableCodecError> {
+        let s = self.take(1)?;
+        s.first().copied().ok_or(SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })
+    }
+
+    fn u32(&mut self) -> Result<u32, SlotTableCodecError> {
+        let s = self.take(4)?;
+        let arr = <[u8; 4]>::try_from(s).map_err(|_| SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })?;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    fn u64(&mut self) -> Result<u64, SlotTableCodecError> {
+        let s = self.take(8)?;
+        let arr = <[u8; 8]>::try_from(s).map_err(|_| SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })?;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn bytes16(&mut self) -> Result<[u8; 16], SlotTableCodecError> {
+        let s = self.take(16)?;
+        <[u8; 16]>::try_from(s).map_err(|_| SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })
+    }
+
+    fn bytes32(&mut self) -> Result<[u8; 32], SlotTableCodecError> {
+        let s = self.take(32)?;
+        <[u8; 32]>::try_from(s).map_err(|_| SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })
+    }
+
+    fn symbol(&mut self) -> Result<Symbol, SlotTableCodecError> {
+        Ok(Symbol(self.bytes32()?))
+    }
+}
+
+fn encode_data_space(space: Space) -> Result<u8, SlotTableCodecError> {
+    match space {
+        Space::Static => Ok(1),
+        Space::Vtable => Ok(2),
+        Space::Func => Err(SlotTableCodecError::InvalidSpaceTag { tag: 0 }),
+        Space::Tls => Err(SlotTableCodecError::InvalidSpaceTag { tag: 3 }),
+        Space::Outside => Err(SlotTableCodecError::InvalidSpaceTag { tag: 4 }),
+        Space::WeakOutside => Err(SlotTableCodecError::InvalidSpaceTag { tag: 5 }),
+    }
+}
+
+fn decode_data_space(tag: u8) -> Result<Space, SlotTableCodecError> {
+    match tag {
+        1 => Ok(Space::Static),
+        2 => Ok(Space::Vtable),
+        other => Err(SlotTableCodecError::InvalidSpaceTag { tag: other }),
+    }
+}
+
+/// Full-export context captured alongside [`Laid`] when building a Mach-O delta [`SlotTable`].
+pub(crate) struct SlotExportContext<'a> {
+    pub(crate) aux_digest: [u8; 32],
+    pub(crate) inputs_digest: [u8; 32],
+    pub(crate) uuid_seed: [u8; 32],
+    pub(crate) binary_uuid: [u8; 16],
+    pub(crate) bound_imports: u32,
+    pub(crate) eh_functions: u32,
+    pub(crate) tls_indices_at: u64,
+    pub(crate) tls_symbols: &'a [Symbol],
+}
+
+impl<'a> SlotTable<'a> {
+    /// Captures the fixed aligned slot table and non-text digest from a baseline [`Laid`] image.
+    /// `aux_digest` covers writer-owned non-text metadata (EH tables, symbol table / names,
+    /// code-signature identifier, and merged native image if any).
+    pub fn from_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32], alloc: Alloc<'a>) -> Result<SlotTable<'a>, ExportError> {
+        let text_len = u64::try_from(laid.text.len())
+            .map_err(|_| ExportError::TooLarge { what: "SlotTable __text length", len: u64::MAX })?;
+        let text_end = laid.text_at.saturating_add(text_len);
+
+        // Sort unique physical slot addresses so each slot's aligned capacity is exact up to the
+        // next placed function (or end of `__text`), and detect folded slots shared by 2+ symbols.
+        let mut all_ats: AVec<'_, u64> = Vec::with_capacity_in(laid.placed.len(), alloc);
+        for p in laid.placed.iter() {
+            all_ats.push(p.at);
+        }
+        all_ats.sort_unstable();
+
+        let mut unique_ats: AVec<'_, (u64, u32)> = Vec::with_capacity_in(all_ats.len(), alloc);
+        for &at in all_ats.iter() {
+            if let Some(last) = unique_ats.last_mut()
+                && last.0 == at
+            {
+                last.1 = last.1.saturating_add(1);
+            } else {
+                unique_ats.push((at, 1));
+            }
+        }
+
+        let mut slots: AVec<'a, SlotEntry> = Vec::with_capacity_in(laid.placed.len(), alloc);
+        for p in laid.placed.iter() {
+            let rel_u64 = p
+                .at
+                .checked_sub(laid.text_at)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let len_usize = usize::try_from(p.len)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let end_usize = rel
+                .checked_add(len_usize)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let code_slice = laid
+                .text
+                .get(rel..end_usize)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+
+            let idx = unique_ats
+                .binary_search_by_key(&p.at, |&(at, _)| at)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let count = unique_ats.get(idx).map_or(1, |&(_, c)| c);
+            let next_at = unique_ats
+                .get(idx.saturating_add(1))
+                .map_or(text_end, |&(at, _)| at);
+            let slot_cap = next_at.saturating_sub(p.at);
+
+            slots.push(SlotEntry {
+                symbol: p.symbol,
+                at: p.at,
+                code_len: p.len,
+                slot_cap,
+                folded: p.folded,
+                shared_slot: count > 1,
+                code_digest: hash_fn_code(code_slice),
+            });
+        }
+        slots.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+
+        let mut got_imports: AVec<'a, GotSlot> = Vec::with_capacity_in(laid.imports.len(), alloc);
+        for imp in laid.imports.iter() {
+            got_imports.push(GotSlot { symbol: imp.symbol, weak: imp.weak });
+        }
+        let mut data_homes: AVec<'a, PlacedData> = Vec::with_capacity_in(laid.placed_data.len(), alloc);
+        data_homes.extend_from_slice(laid.placed_data.as_slice());
+
+        Ok(SlotTable {
+            text_at: laid.text_at,
+            text_len,
+            const_at: laid.const_at,
+            data_at: laid.data_at,
+            zero_at: laid.zero_at,
+            zero_len: laid.zero_len,
+            end: laid.end,
+            entry: laid.entry,
+            non_text_digest: hash_non_text_laid(laid, aux_digest),
+            got_at: laid.got_at,
+            tls_indices_at: 0,
+            inputs_digest: [0u8; 32],
+            uuid_seed: [0u8; 32],
+            binary_uuid: [0u8; 16],
+            user_fn_count: 0,
+            bound_imports: u32::try_from(laid.imports.len()).unwrap_or(u32::MAX),
+            eh_functions: 0,
+            slots,
+            slot_meta: Vec::new_in(alloc),
+            got_imports,
+            data_homes,
+            tls_symbols: Vec::new_in(alloc),
+        })
+    }
+
+    /// Captures a complete Mach-O delta [`SlotTable`] from a full export, including per-slot raw
+    /// record and unwind digests, GOT imports, placed data homes, TLS index table, and `LC_UUID`.
+    pub(crate) fn from_laid_with_context(
+        laid: &Laid<'_, '_>,
+        members: &[Member<'_>],
+        ctx: &SlotExportContext<'_>,
+        alloc: Alloc<'a>,
+    ) -> Result<SlotTable<'a>, ExportError> {
+        let text_len = u64::try_from(laid.text.len())
+            .map_err(|_| ExportError::TooLarge { what: "SlotTable __text length", len: u64::MAX })?;
+        let text_end = laid.text_at.saturating_add(text_len);
+
+        let mut all_ats: AVec<'_, u64> = Vec::with_capacity_in(laid.placed.len(), alloc);
+        for p in laid.placed.iter() {
+            all_ats.push(p.at);
+        }
+        all_ats.sort_unstable();
+
+        let mut unique_ats: AVec<'_, (u64, u32)> = Vec::with_capacity_in(all_ats.len(), alloc);
+        for &at in all_ats.iter() {
+            if let Some(last) = unique_ats.last_mut()
+                && last.0 == at
+            {
+                last.1 = last.1.saturating_add(1);
+            } else {
+                unique_ats.push((at, 1));
+            }
+        }
+
+        let mut paired: AVec<'_, (SlotEntry, SlotMeta)> = Vec::with_capacity_in(laid.placed.len(), alloc);
+        let mut user_fn_count = 0u32;
+        for (p, &member_idx_u32) in laid.placed.iter().zip(laid.placed_member.iter()) {
+            let member_idx = usize::try_from(member_idx_u32)
+                .map_err(|_| ExportError::EhNoRecord { symbol: p.symbol })?;
+            let member = members.get(member_idx).ok_or(ExportError::EhNoRecord { symbol: p.symbol })?;
+            let rel_u64 = p
+                .at
+                .checked_sub(laid.text_at)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let len_usize = usize::try_from(p.len)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let end_usize = rel
+                .checked_add(len_usize)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let code_slice = laid
+                .text
+                .get(rel..end_usize)
+                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+
+            let idx = unique_ats
+                .binary_search_by_key(&p.at, |&(at, _)| at)
+                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            let count = unique_ats.get(idx).map_or(1, |&(_, c)| c);
+            let next_at = unique_ats
+                .get(idx.saturating_add(1))
+                .map_or(text_end, |&(at, _)| at);
+            let slot_cap = next_at.saturating_sub(p.at);
+
+            let is_user_fn = member.tier.is_some();
+            if is_user_fn {
+                user_fn_count = user_fn_count.saturating_add(1);
+            }
+            let entry = SlotEntry {
+                symbol: p.symbol,
+                at: p.at,
+                code_len: p.len,
+                slot_cap,
+                folded: p.folded,
+                shared_slot: count > 1,
+                code_digest: hash_fn_code(code_slice),
+            };
+            let meta = SlotMeta {
+                record_digest: hash_raw_record(member.record.bytes()),
+                unwind_digest: hash_record_unwind(member.record),
+                baseline_code_len: p.len,
+                has_lsda: record_has_lsda(member.record),
+                is_user_fn,
+            };
+            paired.push((entry, meta));
+        }
+        paired.sort_unstable_by(|a, b| a.0.symbol.cmp(&b.0.symbol));
+
+        let mut slots: AVec<'a, SlotEntry> = Vec::with_capacity_in(paired.len(), alloc);
+        let mut slot_meta: AVec<'a, SlotMeta> = Vec::with_capacity_in(paired.len(), alloc);
+        for (entry, meta) in paired.iter() {
+            slots.push(*entry);
+            slot_meta.push(*meta);
+        }
+
+        let mut got_imports: AVec<'a, GotSlot> = Vec::with_capacity_in(laid.imports.len(), alloc);
+        for imp in laid.imports.iter() {
+            got_imports.push(GotSlot { symbol: imp.symbol, weak: imp.weak });
+        }
+        let mut data_homes: AVec<'a, PlacedData> = Vec::with_capacity_in(laid.placed_data.len(), alloc);
+        data_homes.extend_from_slice(laid.placed_data.as_slice());
+
+        let mut tls_symbols: AVec<'a, Symbol> = Vec::with_capacity_in(ctx.tls_symbols.len(), alloc);
+        tls_symbols.extend_from_slice(ctx.tls_symbols);
+        tls_symbols.sort_unstable();
+        tls_symbols.dedup();
+
+        Ok(SlotTable {
+            text_at: laid.text_at,
+            text_len,
+            const_at: laid.const_at,
+            data_at: laid.data_at,
+            zero_at: laid.zero_at,
+            zero_len: laid.zero_len,
+            end: laid.end,
+            entry: laid.entry,
+            non_text_digest: hash_non_text_laid(laid, ctx.aux_digest),
+            got_at: laid.got_at,
+            tls_indices_at: if tls_symbols.is_empty() { 0 } else { ctx.tls_indices_at },
+            inputs_digest: ctx.inputs_digest,
+            uuid_seed: ctx.uuid_seed,
+            binary_uuid: ctx.binary_uuid,
+            user_fn_count,
+            bound_imports: ctx.bound_imports,
+            eh_functions: ctx.eh_functions,
+            slots,
+            slot_meta,
+            got_imports,
+            data_homes,
+            tls_symbols,
+        })
+    }
+
+    /// Encodes this [`SlotTable`] into the canonical, deterministic, BLAKE3-checksummed `BLZSLT01`
+    /// little-endian binary format in `alloc` (zero `unsafe`, zero `as` casts).
+    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, SlotTableCodecError> {
+        let has_meta = !self.slot_meta.is_empty();
+        if has_meta && self.slot_meta.len() != self.slots.len() {
+            return Err(SlotTableCodecError::InvalidFlags { what: "slot_meta count", value: 1 });
+        }
+        let slots_len = u32::try_from(self.slots.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "slots count" })?;
+        let got_len = u32::try_from(self.got_imports.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "GOT count" })?;
+        let data_len = u32::try_from(self.data_homes.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "data homes count" })?;
+        let tls_len = u32::try_from(self.tls_symbols.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "TLS count" })?;
+
+        let slots_bytes = self.slots.len().checked_mul(SLOT_ENTRY_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slots bytes" })?;
+        let meta_bytes = if has_meta {
+            self.slot_meta.len().checked_mul(SLOT_META_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slot_meta bytes" })?
+        } else {
+            0
+        };
+        let got_bytes = self.got_imports.len().checked_mul(GOT_SLOT_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "GOT bytes" })?;
+        let data_bytes = self.data_homes.len().checked_mul(DATA_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "data bytes" })?;
+        let tls_bytes = self.tls_symbols.len().checked_mul(TLS_SYM_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "TLS bytes" })?;
+        let total = SLOT_TABLE_HEADER_LEN
+            .checked_add(slots_bytes)
+            .and_then(|n| n.checked_add(meta_bytes))
+            .and_then(|n| n.checked_add(got_bytes))
+            .and_then(|n| n.checked_add(data_bytes))
+            .and_then(|n| n.checked_add(tls_bytes))
+            .and_then(|n| n.checked_add(SLOT_TABLE_CHECKSUM_LEN))
+            .ok_or(SlotTableCodecError::TooLarge { what: "total encoded length" })?;
+
+        let mut out: AVec<'b, u8> = Vec::with_capacity_in(total, alloc);
+        let flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };
+        out.extend_from_slice(SLOT_TABLE_MAGIC);
+        out.extend_from_slice(&SLOT_TABLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&self.text_at.to_le_bytes());
+        out.extend_from_slice(&self.text_len.to_le_bytes());
+        out.extend_from_slice(&self.const_at.to_le_bytes());
+        out.extend_from_slice(&self.data_at.to_le_bytes());
+        out.extend_from_slice(&self.zero_at.to_le_bytes());
+        out.extend_from_slice(&self.zero_len.to_le_bytes());
+        out.extend_from_slice(&self.end.to_le_bytes());
+        out.extend_from_slice(&self.entry.to_le_bytes());
+        out.extend_from_slice(&self.got_at.to_le_bytes());
+        out.extend_from_slice(&self.tls_indices_at.to_le_bytes());
+        out.extend_from_slice(&self.non_text_digest);
+        out.extend_from_slice(&self.inputs_digest);
+        out.extend_from_slice(&self.uuid_seed);
+        out.extend_from_slice(&self.binary_uuid);
+        out.extend_from_slice(&self.user_fn_count.to_le_bytes());
+        out.extend_from_slice(&self.bound_imports.to_le_bytes());
+        out.extend_from_slice(&self.eh_functions.to_le_bytes());
+        out.extend_from_slice(&slots_len.to_le_bytes());
+        out.extend_from_slice(&got_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&tls_len.to_le_bytes());
+
+        for entry in self.slots.iter() {
+            let entry_flags: u8 = u8::from(entry.folded) | (u8::from(entry.shared_slot) << 1);
+            out.extend_from_slice(&entry.symbol.0);
+            out.extend_from_slice(&entry.at.to_le_bytes());
+            out.extend_from_slice(&entry.code_len.to_le_bytes());
+            out.extend_from_slice(&entry.slot_cap.to_le_bytes());
+            out.push(entry_flags);
+            out.push(0);
+            out.extend_from_slice(&entry.code_digest);
+        }
+
+        if has_meta {
+            for meta in self.slot_meta.iter() {
+                let meta_flags: u8 = u8::from(meta.has_lsda) | (u8::from(meta.is_user_fn) << 1);
+                out.extend_from_slice(&meta.record_digest);
+                out.extend_from_slice(&meta.unwind_digest);
+                out.extend_from_slice(&meta.baseline_code_len.to_le_bytes());
+                out.push(meta_flags);
+                out.push(0);
+            }
+        }
+
+        for got in self.got_imports.iter() {
+            out.extend_from_slice(&got.symbol.0);
+            out.push(u8::from(got.weak));
+        }
+
+        for placed in self.data_homes.iter() {
+            let space_tag = encode_data_space(placed.target.space)?;
+            out.push(space_tag);
+            out.extend_from_slice(&placed.target.symbol.0);
+            out.extend_from_slice(&placed.at.to_le_bytes());
+        }
+
+        for sym in self.tls_symbols.iter() {
+            out.extend_from_slice(&sym.0);
+        }
+
+        let checksum = Hasher::new(SLOT_TABLE_CHECKSUM_DOMAIN).update(out.as_slice()).finish().0;
+        out.extend_from_slice(&checksum);
+        Ok(out)
+    }
+
+    /// Decodes and validates a canonical `BLZSLT01` [`SlotTable`] binary into `alloc`, verifying
+    /// magic, BLAKE3 checksum, version, exact byte length (no truncation or trailing bytes), flags,
+    /// and strict ascending table order.
+    pub fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<SlotTable<'a>, SlotTableCodecError> {
+        let min_len = SLOT_TABLE_HEADER_LEN
+            .checked_add(SLOT_TABLE_CHECKSUM_LEN)
+            .ok_or(SlotTableCodecError::TooLarge { what: "minimum length" })?;
+        if bytes.len() < SLOT_TABLE_MAGIC.len() {
+            return Err(SlotTableCodecError::Truncated { need: min_len, have: bytes.len() });
+        }
+        if bytes.get(..SLOT_TABLE_MAGIC.len()) != Some(SLOT_TABLE_MAGIC.as_slice()) {
+            return Err(SlotTableCodecError::BadMagic);
+        }
+        if bytes.len() < min_len {
+            return Err(SlotTableCodecError::Truncated { need: min_len, have: bytes.len() });
+        }
+
+        let payload_len = bytes.len().saturating_sub(SLOT_TABLE_CHECKSUM_LEN);
+        let Some(payload) = bytes.get(..payload_len) else {
+            return Err(SlotTableCodecError::Truncated { need: min_len, have: bytes.len() });
+        };
+        let Some(stored_checksum) = bytes.get(payload_len..) else {
+            return Err(SlotTableCodecError::Truncated { need: min_len, have: bytes.len() });
+        };
+        let expected_checksum = Hasher::new(SLOT_TABLE_CHECKSUM_DOMAIN).update(payload).finish().0;
+        if stored_checksum != expected_checksum.as_slice() {
+            return Err(SlotTableCodecError::ChecksumMismatch);
+        }
+
+        let mut r = SlotReader::new(payload);
+        let _magic = r.take(SLOT_TABLE_MAGIC.len())?;
+        let version = r.u32()?;
+        if version != SLOT_TABLE_VERSION {
+            return Err(SlotTableCodecError::UnsupportedVersion { version });
+        }
+        let flags = r.u32()?;
+        if (flags & !SLOT_TABLE_FLAG_HAS_META) != 0 {
+            return Err(SlotTableCodecError::InvalidFlags { what: "header", value: flags });
+        }
+        let has_meta = (flags & SLOT_TABLE_FLAG_HAS_META) != 0;
+
+        let text_at = r.u64()?;
+        let text_len = r.u64()?;
+        let const_at = r.u64()?;
+        let data_at = r.u64()?;
+        let zero_at = r.u64()?;
+        let zero_len = r.u64()?;
+        let end = r.u64()?;
+        let entry = r.u64()?;
+        let got_at = r.u64()?;
+        let tls_indices_at = r.u64()?;
+        let non_text_digest = r.bytes32()?;
+        let inputs_digest = r.bytes32()?;
+        let uuid_seed = r.bytes32()?;
+        let binary_uuid = r.bytes16()?;
+        let user_fn_count = r.u32()?;
+        let bound_imports = r.u32()?;
+        let eh_functions = r.u32()?;
+        let slots_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "slots count" })?;
+        let got_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "GOT count" })?;
+        let data_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "data count" })?;
+        let tls_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "TLS count" })?;
+
+        let slots_bytes = slots_len.checked_mul(SLOT_ENTRY_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slots bytes" })?;
+        let meta_bytes = if has_meta {
+            slots_len.checked_mul(SLOT_META_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slot_meta bytes" })?
+        } else {
+            0
+        };
+        let got_bytes = got_len.checked_mul(GOT_SLOT_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "GOT bytes" })?;
+        let data_bytes = data_len.checked_mul(DATA_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "data bytes" })?;
+        let tls_bytes = tls_len.checked_mul(TLS_SYM_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "TLS bytes" })?;
+        let expected_payload = SLOT_TABLE_HEADER_LEN
+            .checked_add(slots_bytes)
+            .and_then(|n| n.checked_add(meta_bytes))
+            .and_then(|n| n.checked_add(got_bytes))
+            .and_then(|n| n.checked_add(data_bytes))
+            .and_then(|n| n.checked_add(tls_bytes))
+            .ok_or(SlotTableCodecError::TooLarge { what: "payload length" })?;
+
+        if payload_len < expected_payload {
+            let need = expected_payload
+                .checked_add(SLOT_TABLE_CHECKSUM_LEN)
+                .ok_or(SlotTableCodecError::TooLarge { what: "total length" })?;
+            return Err(SlotTableCodecError::Truncated { need, have: bytes.len() });
+        }
+        if payload_len > expected_payload {
+            return Err(SlotTableCodecError::TrailingBytes { extra: payload_len.saturating_sub(expected_payload) });
+        }
+
+        let mut slots: AVec<'a, SlotEntry> = Vec::with_capacity_in(slots_len, alloc);
+        let mut prev_slot_sym: Option<Symbol> = None;
+        for _ in 0..slots_len {
+            let symbol = r.symbol()?;
+            if let Some(prev) = prev_slot_sym
+                && symbol <= prev
+            {
+                return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "slots" });
+            }
+            prev_slot_sym = Some(symbol);
+            let at = r.u64()?;
+            let code_len = r.u64()?;
+            let slot_cap = r.u64()?;
+            let entry_flags = r.u8()?;
+            let reserved = r.u8()?;
+            if (entry_flags & !0b11) != 0 || reserved != 0 {
+                return Err(SlotTableCodecError::InvalidFlags {
+                    what: "slot entry",
+                    value: u32::from(entry_flags) | (u32::from(reserved) << 8),
+                });
+            }
+            let code_digest = r.bytes32()?;
+            slots.push(SlotEntry {
+                symbol,
+                at,
+                code_len,
+                slot_cap,
+                folded: (entry_flags & 0b01) != 0,
+                shared_slot: (entry_flags & 0b10) != 0,
+                code_digest,
+            });
+        }
+
+        let mut slot_meta: AVec<'a, SlotMeta> = Vec::with_capacity_in(if has_meta { slots_len } else { 0 }, alloc);
+        if has_meta {
+            for _ in 0..slots_len {
+                let record_digest = r.bytes32()?;
+                let unwind_digest = r.bytes32()?;
+                let baseline_code_len = r.u64()?;
+                let meta_flags = r.u8()?;
+                let reserved = r.u8()?;
+                if (meta_flags & !0b11) != 0 || reserved != 0 {
+                    return Err(SlotTableCodecError::InvalidFlags {
+                        what: "slot meta",
+                        value: u32::from(meta_flags) | (u32::from(reserved) << 8),
+                    });
+                }
+                slot_meta.push(SlotMeta {
+                    record_digest,
+                    unwind_digest,
+                    baseline_code_len,
+                    has_lsda: (meta_flags & 0b01) != 0,
+                    is_user_fn: (meta_flags & 0b10) != 0,
+                });
+            }
+        }
+
+        let mut got_imports: AVec<'a, GotSlot> = Vec::with_capacity_in(got_len, alloc);
+        let mut prev_got: Option<Symbol> = None;
+        for _ in 0..got_len {
+            let symbol = r.symbol()?;
+            if let Some(prev) = prev_got
+                && symbol <= prev
+            {
+                return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "got_imports" });
+            }
+            prev_got = Some(symbol);
+            let weak_byte = r.u8()?;
+            let weak = match weak_byte {
+                0 => false,
+                1 => true,
+                other => return Err(SlotTableCodecError::InvalidFlags { what: "GOT weak", value: u32::from(other) }),
+            };
+            got_imports.push(GotSlot { symbol, weak });
+        }
+
+        let mut data_homes: AVec<'a, PlacedData> = Vec::with_capacity_in(data_len, alloc);
+        let mut prev_target: Option<Target> = None;
+        for _ in 0..data_len {
+            let space = decode_data_space(r.u8()?)?;
+            let symbol = r.symbol()?;
+            let target = Target { space, symbol };
+            if let Some(prev) = prev_target
+                && target <= prev
+            {
+                return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "data_homes" });
+            }
+            prev_target = Some(target);
+            let at = r.u64()?;
+            data_homes.push(PlacedData { target, at });
+        }
+
+        let mut tls_symbols: AVec<'a, Symbol> = Vec::with_capacity_in(tls_len, alloc);
+        let mut prev_tls: Option<Symbol> = None;
+        for _ in 0..tls_len {
+            let symbol = r.symbol()?;
+            if let Some(prev) = prev_tls
+                && symbol <= prev
+            {
+                return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "tls_symbols" });
+            }
+            prev_tls = Some(symbol);
+            tls_symbols.push(symbol);
+        }
+
+        Ok(SlotTable {
+            text_at,
+            text_len,
+            const_at,
+            data_at,
+            zero_at,
+            zero_len,
+            end,
+            entry,
+            non_text_digest,
+            got_at,
+            tls_indices_at,
+            inputs_digest,
+            uuid_seed,
+            binary_uuid,
+            user_fn_count,
+            bound_imports,
+            eh_functions,
+            slots,
+            slot_meta,
+            got_imports,
+            data_homes,
+            tls_symbols,
+        })
+    }
+
+    /// Deep-copies this [`SlotTable`] into `alloc`.
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> SlotTable<'b> {
+        let mut slots: AVec<'b, SlotEntry> = Vec::with_capacity_in(self.slots.len(), alloc);
+        slots.extend_from_slice(self.slots.as_slice());
+        let mut slot_meta: AVec<'b, SlotMeta> = Vec::with_capacity_in(self.slot_meta.len(), alloc);
+        slot_meta.extend_from_slice(self.slot_meta.as_slice());
+        let mut got_imports: AVec<'b, GotSlot> = Vec::with_capacity_in(self.got_imports.len(), alloc);
+        got_imports.extend_from_slice(self.got_imports.as_slice());
+        let mut data_homes: AVec<'b, PlacedData> = Vec::with_capacity_in(self.data_homes.len(), alloc);
+        data_homes.extend_from_slice(self.data_homes.as_slice());
+        let mut tls_symbols: AVec<'b, Symbol> = Vec::with_capacity_in(self.tls_symbols.len(), alloc);
+        tls_symbols.extend_from_slice(self.tls_symbols.as_slice());
+        SlotTable {
+            text_at: self.text_at,
+            text_len: self.text_len,
+            const_at: self.const_at,
+            data_at: self.data_at,
+            zero_at: self.zero_at,
+            zero_len: self.zero_len,
+            end: self.end,
+            entry: self.entry,
+            non_text_digest: self.non_text_digest,
+            got_at: self.got_at,
+            tls_indices_at: self.tls_indices_at,
+            inputs_digest: self.inputs_digest,
+            uuid_seed: self.uuid_seed,
+            binary_uuid: self.binary_uuid,
+            user_fn_count: self.user_fn_count,
+            bound_imports: self.bound_imports,
+            eh_functions: self.eh_functions,
+            slots,
+            slot_meta,
+            got_imports,
+            data_homes,
+            tls_symbols,
+        }
+    }
+
+    /// All placed slots, sorted ascending by [`Symbol`].
+    pub fn slots(&self) -> &[SlotEntry] {
+        self.slots.as_slice()
+    }
+
+    /// Looks up `symbol`'s index in [`SlotTable::slots`] in `O(log N)`.
+    pub fn slot_index(&self, symbol: Symbol) -> Option<usize> {
+        self.slots.binary_search_by_key(&symbol, |s| s.symbol).ok()
+    }
+
+    /// Looks up `symbol`'s baseline slot in `O(log N)`.
+    pub fn slot_of(&self, symbol: Symbol) -> Option<&SlotEntry> {
+        let idx = self.slot_index(symbol)?;
+        self.slots.get(idx)
+    }
+
+    /// Returns `true` iff per-slot [`SlotMeta`] (raw record + unwind digests) was captured.
+    pub fn has_full_meta(&self) -> bool {
+        self.slot_meta.len() == self.slots.len() && !self.slots.is_empty()
+    }
+
+    /// Returns the [`SlotMeta`] corresponding 1:1 with `self.slots()[idx]`.
+    pub fn slot_meta(&self, idx: usize) -> Option<&SlotMeta> {
+        self.slot_meta.get(idx)
+    }
+
+    /// Looks up a GOT cell's `(image_offset, weak)` for an outside C symbol in `O(log N)`.
+    pub fn got_of(&self, symbol: Symbol) -> Option<(u64, bool)> {
+        let idx = self.got_imports.binary_search_by_key(&symbol, |g| g.symbol).ok()?;
+        let got = self.got_imports.get(idx)?;
+        let idx_u64 = u64::try_from(idx).ok()?;
+        let off = self.got_at.checked_add(idx_u64.checked_mul(8)?)?;
+        Some((off, got.weak))
+    }
+
+    /// Looks up a placed static or vtable datum's image offset by `target` in `O(log N)`.
+    pub fn data_home(&self, target: Target) -> Option<u64> {
+        let idx = self.data_homes.binary_search_by_key(&target, |p| p.target).ok()?;
+        self.data_homes.get(idx).map(|p| p.at)
+    }
+
+    /// Looks up a thread-local variable's index word image offset in `O(log N)`.
+    pub fn tls_index_word_of(&self, symbol: Symbol) -> Option<u64> {
+        if self.tls_symbols.is_empty() {
+            return None;
+        }
+        let idx = self.tls_symbols.binary_search(&symbol).ok()?;
+        let idx_u64 = u64::try_from(idx).ok()?;
+        self.tls_indices_at.checked_add(idx_u64.checked_mul(8)?)
+    }
+
+    /// Digest of all non-function-body `ProgramIn` inputs captured at full export.
+    pub fn inputs_digest(&self) -> [u8; 32] {
+        self.inputs_digest
+    }
+
+    /// Profile seed digest used to compute `LC_UUID` identically to full `write_native_par`.
+    pub fn uuid_seed(&self) -> [u8; 32] {
+        self.uuid_seed
+    }
+
+    /// `LC_UUID` of the exact Mach-O binary matching this [`SlotTable`] (`[0; 16]` if unset).
+    pub fn binary_uuid(&self) -> [u8; 16] {
+        self.binary_uuid
+    }
+
+    /// Count of user functions (`tier.is_some()`) placed in the baseline image.
+    pub fn user_fn_count(&self) -> u32 {
+        self.user_fn_count
+    }
+
+    /// Bound C import count reported by `Exported::imports`.
+    pub fn bound_imports(&self) -> u32 {
+        self.bound_imports
+    }
+
+    /// Unwind-covered function count reported by `Exported::panics`.
+    pub fn eh_functions(&self) -> u32 {
+        self.eh_functions
+    }
+
+    /// Returns a `Copy + Sync` borrowed lookup view for parallel relocation workers.
+    pub(crate) fn view(&self) -> SlotTableView<'_> {
+        SlotTableView {
+            slots: self.slots.as_slice(),
+            got_at: self.got_at,
+            got_imports: self.got_imports.as_slice(),
+            data_homes: self.data_homes.as_slice(),
+            tls_indices_at: self.tls_indices_at,
+            tls_symbols: self.tls_symbols.as_slice(),
+        }
+    }
+
+    /// Updates one patched slot's active length and digests after a successful delta patch.
+    pub(crate) fn update_slot(&mut self, idx: usize, new_code_len: u64, new_code_digest: [u8; 32], new_record_digest: [u8; 32]) {
+        if let Some(entry) = self.slots.get_mut(idx) {
+            entry.code_len = new_code_len;
+            entry.code_digest = new_code_digest;
+        }
+        if let Some(meta) = self.slot_meta.get_mut(idx) {
+            meta.record_digest = new_record_digest;
+        }
+    }
+
+    /// Updates the stored `LC_UUID` after a successful delta patch refreshes the binary's UUID.
+    pub(crate) fn set_binary_uuid(&mut self, uuid: [u8; 16]) {
+        self.binary_uuid = uuid;
+    }
+}
+
+/// One changed function slot ready to be written into `__TEXT,__text` by the Mach-O delta patcher.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PatchedSlot {
+    pub symbol: Symbol,
+    /// Exact file/image offset in `__TEXT,__text`.
+    pub file_offset: u64,
+    /// New function's active code byte length (excluding any trailing ARM64 `NOP` padding).
+    pub code_len: u64,
+    /// Aligned slot capacity in the baseline image.
+    pub slot_cap: u64,
+    bytes_offset: u32,
+    bytes_len: u32,
+}
+
+/// Verified delta patch plan over an existing Mach-O image's `__TEXT,__text` section.
+///
+/// Every patch is guaranteed to fit inside its baseline aligned slot, have ARM64 4-byte
+/// alignment, pad shrunk trailing bytes with ARM64 `NOP` (`0xD503_201F`), and leave all other
+/// sections, fixups, unwind tables, and symbol addresses untouched.
+pub struct DeltaPlan<'a> {
+    pub text_at: u64,
+    pub text_len: u64,
+    patches: AVec<'a, PatchedSlot>,
+    patch_bytes: AVec<'a, u8>,
+}
+
+impl<'a> DeltaPlan<'a> {
+    /// Number of changed function slots to overwrite.
+    pub fn patches_len(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// `true` iff zero function bytes changed relative to the baseline [`SlotTable`].
+    pub fn is_empty(&self) -> bool {
+        self.patches.is_empty()
+    }
+
+    /// Returns the `idx`-th [`PatchedSlot`] together with the exact bytes to write at
+    /// `slot.file_offset`.
+    pub fn patch(&self, idx: usize) -> Option<(PatchedSlot, &[u8])> {
+        let slot = *self.patches.get(idx)?;
+        let start = usize::try_from(slot.bytes_offset).ok()?;
+        let len = usize::try_from(slot.bytes_len).ok()?;
+        let end = start.checked_add(len)?;
+        let bytes = self.patch_bytes.get(start..end)?;
+        Some((slot, bytes))
+    }
+
+    /// Compares a newly laid-out [`Laid`] against the baseline [`SlotTable`], returning a
+    /// verified [`DeltaPlan`] containing ONLY changed functions, or an explicit
+    /// [`PatchSkipReason`] requiring a full link (Rule 3).
+    pub fn plan_from_laid(
+        prev: &SlotTable<'_>,
+        next: &Laid<'_, '_>,
+        next_aux_digest: [u8; 32],
+        alloc: Alloc<'a>,
+    ) -> Result<DeltaPlan<'a>, PatchSkipReason> {
+        // 1. Verify exact function set and check whether any function outgrew its baseline slot
+        //    BEFORE checking aggregate `text_len` so growth reports `FunctionGrewPastSlot`.
+        if next.placed.len() != prev.slots.len() {
+            return Err(PatchSkipReason::FunctionSetChanged);
+        }
+        for p in next.placed.iter() {
+            let Some(prev_slot) = prev.slot_of(p.symbol) else {
+                return Err(PatchSkipReason::FunctionSetChanged);
+            };
+            if p.len > prev_slot.slot_cap {
+                return Err(PatchSkipReason::FunctionGrewPastSlot {
+                    symbol: p.symbol,
+                    need: p.len,
+                    have: prev_slot.slot_cap,
+                });
+            }
+        }
+
+        // 2. Verify `__TEXT,__text` geometry and non-text region/symtab/EH digest match exactly.
+        let Ok(next_text_len) = u64::try_from(next.text.len()) else {
+            return Err(PatchSkipReason::TextOffsetMismatch);
+        };
+        if next.text_at != prev.text_at || next_text_len != prev.text_len {
+            return Err(PatchSkipReason::TextOffsetMismatch);
+        }
+        if next.const_at != prev.const_at
+            || next.data_at != prev.data_at
+            || next.zero_at != prev.zero_at
+            || next.zero_len != prev.zero_len
+            || next.end != prev.end
+            || next.entry != prev.entry
+        {
+            return Err(PatchSkipReason::DataOrSymtabChanged);
+        }
+        if hash_non_text_laid(next, next_aux_digest) != prev.non_text_digest {
+            return Err(PatchSkipReason::DataOrSymtabChanged);
+        }
+
+        // 3. Collect every changed function slot, verifying address stability, exclusive ownership
+        //    (not folded onto another symbol), and ARM64 4-byte instruction alignment.
+        let mut patches: AVec<'a, PatchedSlot> = Vec::new_in(alloc);
+        let mut patch_bytes: AVec<'a, u8> = Vec::new_in(alloc);
+        let nop_le = NOP.to_le_bytes();
+
+        for p in next.placed.iter() {
+            let Some(prev_slot) = prev.slot_of(p.symbol) else {
+                return Err(PatchSkipReason::FunctionSetChanged);
+            };
+            if p.at != prev_slot.at {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+            let Some(rel_u64) = p.at.checked_sub(next.text_at) else {
+                return Err(PatchSkipReason::TextOffsetMismatch);
+            };
+            let (Ok(rel), Ok(len_usize)) = (usize::try_from(rel_u64), usize::try_from(p.len)) else {
+                return Err(PatchSkipReason::TextOffsetMismatch);
+            };
+            let Some(end_usize) = rel.checked_add(len_usize) else {
+                return Err(PatchSkipReason::TextOffsetMismatch);
+            };
+            let Some(new_code) = next.text.get(rel..end_usize) else {
+                return Err(PatchSkipReason::TextOffsetMismatch);
+            };
+            if p.len == prev_slot.code_len && hash_fn_code(new_code) == prev_slot.code_digest {
+                continue;
+            }
+            if prev_slot.shared_slot {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+            if !p.len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+            let write_len = p.len.max(prev_slot.code_len);
+            if write_len > prev_slot.slot_cap {
+                return Err(PatchSkipReason::FunctionGrewPastSlot {
+                    symbol: p.symbol,
+                    need: write_len,
+                    have: prev_slot.slot_cap,
+                });
+            }
+            let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            let Ok(bytes_len) = u32::try_from(write_len) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            patch_bytes.extend_from_slice(new_code);
+            let pad_bytes = write_len.saturating_sub(p.len);
+            for _ in 0..(pad_bytes / 4) {
+                patch_bytes.extend_from_slice(&nop_le);
+            }
+            patches.push(PatchedSlot {
+                symbol: p.symbol,
+                file_offset: prev_slot.at,
+                code_len: p.len,
+                slot_cap: prev_slot.slot_cap,
+                bytes_offset,
+                bytes_len,
+            });
+        }
+
+        patches.sort_unstable_by_key(|p| p.file_offset);
+        for win in patches.as_slice().windows(2) {
+            if let [a, b] = win
+                && a.file_offset == b.file_offset
+            {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+        }
+
+        Ok(DeltaPlan {
+            text_at: prev.text_at,
+            text_len: prev.text_len,
+            patches,
+            patch_bytes,
+        })
+    }
+
+    /// Relocates ONLY `changed` [`Member`] records directly into their fixed baseline slots in
+    /// `prev` without re-laying out the rest of the program (`O(|changed|)`), padding any shrunk
+    /// trailing bytes in a slot with ARM64 `NOP` (`0xD503_201F`) and verifying every relocation
+    /// target resolves cleanly against the baseline image.
+    pub fn plan_changed_members(
+        prev: &SlotTable<'_>,
+        changed: &[Member<'_>],
+        resolve_target: impl Fn(Target) -> Option<u64>,
+        resolve_got: impl Fn(Symbol) -> Option<u64>,
+        resolve_tls_index: impl Fn(Symbol) -> Option<u64>,
+        alloc: Alloc<'a>,
+    ) -> Result<DeltaPlan<'a>, PatchSkipReason> {
+        let mut patches: AVec<'a, PatchedSlot> = Vec::with_capacity_in(changed.len(), alloc);
+        let mut patch_bytes: AVec<'a, u8> = Vec::new_in(alloc);
+        let nop_le = NOP.to_le_bytes();
+
+        for m in changed.iter() {
+            let Some(prev_slot) = prev.slot_of(m.symbol) else {
+                return Err(PatchSkipReason::FunctionSetChanged);
+            };
+            if prev_slot.shared_slot || !m.record.relro().is_empty() {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+            let raw_code = m.record.code();
+            let Ok(new_len) = u64::try_from(raw_code.len()) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            if new_len > prev_slot.slot_cap {
+                return Err(PatchSkipReason::FunctionGrewPastSlot {
+                    symbol: m.symbol,
+                    need: new_len,
+                    have: prev_slot.slot_cap,
+                });
+            }
+            if !new_len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+            let write_len = new_len.max(prev_slot.code_len);
+            if write_len > prev_slot.slot_cap {
+                return Err(PatchSkipReason::FunctionGrewPastSlot {
+                    symbol: m.symbol,
+                    need: write_len,
+                    have: prev_slot.slot_cap,
+                });
+            }
+            let Ok(write_usize) = usize::try_from(write_len) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            let mut relocated: AVec<'_, u8> = Vec::with_capacity_in(write_usize, alloc);
+            relocated.extend_from_slice(raw_code);
+            let pad_bytes = write_len.saturating_sub(new_len);
+            for _ in 0..(pad_bytes / 4) {
+                relocated.extend_from_slice(&nop_le);
+            }
+
+            let slice = relocated.as_mut_slice();
+            let at_home = prev_slot.at;
+            for s in 0..m.record.sites() {
+                let site = m.record.site(s);
+                let x = u64::from(site.at);
+                let pc = at_home.saturating_add(x);
+                if site.kind == SiteKind::Relro {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                }
+                let Ok(t_idx) = usize::try_from(site.target) else {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                };
+                if t_idx >= m.record.targets() {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                }
+                let t = m.record.target(t_idx);
+                let Ok(first) = expect(slice, x, ADRP, m.symbol, "adrp") else {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                };
+                let Ok(second) = expect(slice, x.saturating_add(4), LDR64, m.symbol, "ldr") else {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                };
+                if site.kind == SiteKind::Call
+                    && expect(slice, x.saturating_add(8), BLR, m.symbol, "blr").is_err()
+                {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                }
+                match t.space {
+                    Space::Tls => {
+                        if site.kind == SiteKind::Call {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        }
+                        let Some(word) = resolve_tls_index(t.symbol) else {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        };
+                        let Ok(enc_adrp) = adrp(first, pc, word, m.symbol) else {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        };
+                        write32(slice, x, enc_adrp);
+                        write32(slice, x.saturating_add(4), ldr_lo12(second, word));
+                    }
+                    Space::Outside | Space::WeakOutside => {
+                        let Some(word) = resolve_got(t.symbol) else {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        };
+                        let Ok(enc_adrp) = adrp(first, pc, word, m.symbol) else {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        };
+                        write32(slice, x, enc_adrp);
+                        write32(slice, x.saturating_add(4), ldr_lo12(second, word));
+                    }
+                    Space::Func | Space::Static | Space::Vtable => {
+                        let to = match t.space {
+                            Space::Func => prev.slot_of(t.symbol).map(|slot| slot.at),
+                            Space::Static | Space::Vtable => resolve_target(t),
+                            Space::Tls | Space::Outside | Space::WeakOutside => None,
+                        };
+                        let Some(to) = to else {
+                            return Err(PatchSkipReason::RelocLayoutChanged);
+                        };
+                        match site.kind {
+                            SiteKind::Call if t.space != Space::Func => {
+                                return Err(PatchSkipReason::RelocLayoutChanged);
+                            }
+                            SiteKind::Call => {
+                                if let Ok(branch) = bl(pc.saturating_add(8), to, m.symbol) {
+                                    write32(slice, x, NOP);
+                                    write32(slice, x.saturating_add(4), NOP);
+                                    write32(slice, x.saturating_add(8), branch);
+                                } else {
+                                    let Ok(enc_adrp) = adrp(first, pc, to, m.symbol) else {
+                                        return Err(PatchSkipReason::RelocLayoutChanged);
+                                    };
+                                    write32(slice, x, enc_adrp);
+                                    write32(slice, x.saturating_add(4), add_lo12(second, to));
+                                }
+                            }
+                            SiteKind::Load | SiteKind::Relro => {
+                                let Ok(enc_adrp) = adrp(first, pc, to, m.symbol) else {
+                                    return Err(PatchSkipReason::RelocLayoutChanged);
+                                };
+                                write32(slice, x, enc_adrp);
+                                write32(slice, x.saturating_add(4), add_lo12(second, to));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(active_code) = relocated.get(..raw_code.len()) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            if new_len == prev_slot.code_len && hash_fn_code(active_code) == prev_slot.code_digest {
+                continue;
+            }
+            let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            let Ok(bytes_len) = u32::try_from(relocated.len()) else {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            };
+            patch_bytes.extend_from_slice(relocated.as_slice());
+            patches.push(PatchedSlot {
+                symbol: m.symbol,
+                file_offset: prev_slot.at,
+                code_len: new_len,
+                slot_cap: prev_slot.slot_cap,
+                bytes_offset,
+                bytes_len,
+            });
+        }
+
+        patches.sort_unstable_by_key(|p| p.file_offset);
+        for win in patches.as_slice().windows(2) {
+            if let [a, b] = win
+                && a.file_offset == b.file_offset
+            {
+                return Err(PatchSkipReason::RelocLayoutChanged);
+            }
+        }
+
+        Ok(DeltaPlan {
+            text_at: prev.text_at,
+            text_len: prev.text_len,
+            patches,
+            patch_bytes,
+        })
+    }
+
+    /// Constructs a [`DeltaPlan`] from pre-validated, pre-relocated slots and their packed bytes.
+    pub(crate) fn from_parts(
+        text_at: u64,
+        text_len: u64,
+        patches: AVec<'a, PatchedSlot>,
+        patch_bytes: AVec<'a, u8>,
+    ) -> DeltaPlan<'a> {
+        DeltaPlan { text_at, text_len, patches, patch_bytes }
+    }
+}
+
+/// `Copy + Sync` borrowed lookup view over a [`SlotTable`] for parallel relocation workers.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotTableView<'a> {
+    slots: &'a [SlotEntry],
+    got_at: u64,
+    got_imports: &'a [GotSlot],
+    data_homes: &'a [PlacedData],
+    tls_indices_at: u64,
+    tls_symbols: &'a [Symbol],
+}
+
+impl SlotTableView<'_> {
+    fn slot_of(&self, symbol: Symbol) -> Option<&SlotEntry> {
+        let idx = self.slots.binary_search_by_key(&symbol, |s| s.symbol).ok()?;
+        self.slots.get(idx)
+    }
+
+    fn got_of(&self, symbol: Symbol) -> Option<(u64, bool)> {
+        let idx = self.got_imports.binary_search_by_key(&symbol, |g| g.symbol).ok()?;
+        let got = self.got_imports.get(idx)?;
+        let idx_u64 = u64::try_from(idx).ok()?;
+        let off = self.got_at.checked_add(idx_u64.checked_mul(8)?)?;
+        Some((off, got.weak))
+    }
+
+    fn data_home(&self, target: Target) -> Option<u64> {
+        let idx = self.data_homes.binary_search_by_key(&target, |p| p.target).ok()?;
+        self.data_homes.get(idx).map(|p| p.at)
+    }
+
+    fn tls_index_word_of(&self, symbol: Symbol) -> Option<u64> {
+        if self.tls_symbols.is_empty() {
+            return None;
+        }
+        let idx = self.tls_symbols.binary_search(&symbol).ok()?;
+        let idx_u64 = u64::try_from(idx).ok()?;
+        self.tls_indices_at.checked_add(idx_u64.checked_mul(8)?)
+    }
+}
+
+/// Specific relocation refusal returned by [`relocate_delta_slot_bytes`] so
+/// `export_par_macho_delta` can emit exact [`crate::DeltaRefusal`] variants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DeltaSlotRelocError {
+    RelroSite,
+    FunctionMissing { symbol: Symbol },
+    ImportChanged { symbol: Symbol },
+    DataMissing { target: Target },
+    TlsMissing { symbol: Symbol },
+    BadInstructionOrSite,
+}
+
+/// Copies `record.code()` into `dst` (which must have length `write_len >= record.code().len()`,
+/// 4-byte aligned), pads `record.code().len()..write_len` with ARM64 `NOP` (`0xD503_201F`), and
+/// applies every ARM64 relocation site against `prev` (`SlotTableView`) in place.
+pub(crate) fn relocate_delta_slot_bytes(
+    prev: SlotTableView<'_>,
+    symbol: Symbol,
+    record: CodeView<'_>,
+    at_home: u64,
+    dst: &mut [u8],
+) -> Result<[u8; 32], DeltaSlotRelocError> {
+    let raw_code = record.code();
+    let Some(code_dst) = dst.get_mut(..raw_code.len()) else {
+        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+    };
+    code_dst.copy_from_slice(raw_code);
+    let nop_le = NOP.to_le_bytes();
+    if let Some(pad_dst) = dst.get_mut(raw_code.len()..) {
+        if !pad_dst.len().is_multiple_of(4) {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        }
+        for chunk in pad_dst.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&nop_le);
+        }
+    }
+
+    for s in 0..record.sites() {
+        let site = record.site(s);
+        let x = u64::from(site.at);
+        let pc = at_home.saturating_add(x);
+        if site.kind == SiteKind::Relro {
+            return Err(DeltaSlotRelocError::RelroSite);
+        }
+        let Ok(t_idx) = usize::try_from(site.target) else {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        };
+        if t_idx >= record.targets() {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        }
+        let t = record.target(t_idx);
+        let Ok(first) = expect(dst, x, ADRP, symbol, "adrp") else {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        };
+        let Ok(second) = expect(dst, x.saturating_add(4), LDR64, symbol, "ldr") else {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        };
+        if site.kind == SiteKind::Call
+            && expect(dst, x.saturating_add(8), BLR, symbol, "blr").is_err()
+        {
+            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+        }
+        match t.space {
+            Space::Tls => {
+                if site.kind == SiteKind::Call {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                }
+                let Some(word) = prev.tls_index_word_of(t.symbol) else {
+                    return Err(DeltaSlotRelocError::TlsMissing { symbol: t.symbol });
+                };
+                let Ok(enc_adrp) = adrp(first, pc, word, symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, enc_adrp);
+                write32(dst, x.saturating_add(4), ldr_lo12(second, word));
+            }
+            Space::Outside | Space::WeakOutside => {
+                let Some((word, was_weak)) = prev.got_of(t.symbol) else {
+                    return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                };
+                // Upgrading a previously weak import to strong alters Mach-O N_WEAK_REF / bind flags.
+                if was_weak && t.space == Space::Outside {
+                    return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
+                }
+                let Ok(enc_adrp) = adrp(first, pc, word, symbol) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                write32(dst, x, enc_adrp);
+                write32(dst, x.saturating_add(4), ldr_lo12(second, word));
+            }
+            Space::Func | Space::Static | Space::Vtable => {
+                let to = match t.space {
+                    Space::Func => match prev.slot_of(t.symbol) {
+                        Some(slot) => slot.at,
+                        None => return Err(DeltaSlotRelocError::FunctionMissing { symbol: t.symbol }),
+                    },
+                    Space::Static | Space::Vtable => match prev.data_home(t) {
+                        Some(at) => at,
+                        None => return Err(DeltaSlotRelocError::DataMissing { target: t }),
+                    },
+                    Space::Tls | Space::Outside | Space::WeakOutside => {
+                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    }
+                };
+                match site.kind {
+                    SiteKind::Call if t.space != Space::Func => {
+                        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                    }
+                    SiteKind::Call => {
+                        if let Ok(branch) = bl(pc.saturating_add(8), to, symbol) {
+                            write32(dst, x, NOP);
+                            write32(dst, x.saturating_add(4), NOP);
+                            write32(dst, x.saturating_add(8), branch);
+                        } else {
+                            let Ok(enc_adrp) = adrp(first, pc, to, symbol) else {
+                                return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                            };
+                            write32(dst, x, enc_adrp);
+                            write32(dst, x.saturating_add(4), add_lo12(second, to));
+                        }
+                    }
+                    SiteKind::Load | SiteKind::Relro => {
+                        let Ok(enc_adrp) = adrp(first, pc, to, symbol) else {
+                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                        };
+                        write32(dst, x, enc_adrp);
+                        write32(dst, x.saturating_add(4), add_lo12(second, to));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(active_code) = dst.get(..raw_code.len()) else {
+        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+    };
+    Ok(hash_fn_code(active_code))
+}
+
+impl PatchedSlot {
+    pub(crate) fn new(
+        symbol: Symbol,
+        file_offset: u64,
+        code_len: u64,
+        slot_cap: u64,
+        bytes_offset: u32,
+        bytes_len: u32,
+    ) -> PatchedSlot {
+        PatchedSlot { symbol, file_offset, code_len, slot_cap, bytes_offset, bytes_len }
+    }
 }
 
 #[cfg(test)]

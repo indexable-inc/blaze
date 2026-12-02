@@ -126,6 +126,7 @@ struct LazyVerifyingMaker<'a, 'h> {
     start: MakerStart,
     ids: RunIds<'h>,
     enclosers: LocalEnclosers,
+    shared_front: Option<&'a blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     maker: &'a mut Option<RunMaker<'h>>,
     verified_closed: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_workspace: &'a mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
@@ -135,8 +136,13 @@ struct LazyVerifyingMaker<'a, 'h> {
 impl<'h> LazyVerifyingMaker<'_, 'h> {
     fn ensure_maker(&mut self) -> Result<&mut RunMaker<'h>, LadderRunError> {
         let want = MakerKind::of(self.entry, self.start);
+        let shared_front = self.shared_front;
         let maker = self.maker.get_or_insert_with(|| {
-            Maker::of_start(self.names, self.entry, self.start, ByKind::new(self.typed.over(self.ids)), self.builder, Some(self.make_watch), self.tables)
+            let mut made = Maker::of_start(self.names, self.entry, self.start, ByKind::new(self.typed.over(self.ids)), self.builder, Some(self.make_watch), self.tables);
+            if let Some(sf) = shared_front {
+                made.share_front(std::sync::Arc::clone(sf));
+            }
+            made
         });
         if maker.made_for() != want
             || (matches!(self.start, MakerStart::Direct(_)) && !maker.set_direct_entry(self.entry, self.start))
@@ -320,6 +326,7 @@ pub(crate) struct SuiteCache<'h> {
     typed: crate::engine_body_record::TypedFrom<'h>,
     tables: Alloc<'static>,
     make_watch: MakeWatch<'static>,
+    shared_front: Option<blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     walk: Walk<'static>,
     scratch: Scratch<'static>,
     list: DeclaredList<'static>,
@@ -354,6 +361,7 @@ impl<'h> SuiteCache<'h> {
         typed: crate::engine_body_record::TypedFrom<'h>,
         tables: Alloc<'static>,
         make_watch: MakeWatch<'static>,
+        shared_front: Option<blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     ) -> SuiteCache<'h> {
         SuiteCache {
             names,
@@ -361,6 +369,7 @@ impl<'h> SuiteCache<'h> {
             typed,
             tables,
             make_watch,
+            shared_front,
             walk: Walk::new_in(tables),
             scratch: Scratch::new_in(tables),
             list: DeclaredList::new_in(tables),
@@ -492,7 +501,7 @@ impl<'h> SuiteCache<'h> {
             let entry = store
                 .get(made.key)
                 .map_err(|why| ParentError::Store { symbol: symbol.0, why })?
-                .ok_or(ParentError::NotStored { symbol: symbol.0 })?;
+                .ok_or_else(|| ParentError::NotStored { symbol: symbol.0 })?;
             let record = entry_record(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
             let mut values = Vec::new_in(self.tables);
             let lands = run_parent::record_publication(symbol.0, record, head.personality.is_none(), &mut values, || Ok(self.names))?;
@@ -789,7 +798,7 @@ impl<'h> SuiteCache<'h> {
                 let bytes = store
                     .get(key)
                     .map_err(|why| ParentError::Store { symbol, why })?
-                    .ok_or(ParentError::NotStored { symbol })?;
+                    .ok_or_else(|| ParentError::NotStored { symbol })?;
                 let mut copy = Vec::with_capacity_in(bytes.len(), self.tables);
                 copy.extend_from_slice(bytes);
                 match stepped {
@@ -799,7 +808,7 @@ impl<'h> SuiteCache<'h> {
                 Ok(StepRow::Ready(stepped, copy))
             }
             How::Done(stepped @ Stepped::Unkeyed(_)) => {
-                let bytes = self.unkeyed_entries.get(&row).ok_or(ParentError::ResolvedTwice { symbol })?;
+                let bytes = self.unkeyed_entries.get(&row).ok_or_else(|| ParentError::ResolvedTwice { symbol })?;
                 let mut copy = Vec::with_capacity_in(bytes.len(), self.tables);
                 copy.extend_from_slice(bytes.as_slice());
                 counts.unkeyed += 1;
@@ -845,6 +854,7 @@ impl<'h> SuiteCache<'h> {
                     start: roots.maker_start,
                     ids: *ids,
                     enclosers,
+                    shared_front: self.shared_front.as_ref(),
                     maker: &mut self.maker,
                     verified_closed: &mut self.verified_closed,
                     verified_workspace: &mut self.verified_workspace,
@@ -922,7 +932,7 @@ impl<'h> SuiteCache<'h> {
                     Stepped::Found(key) => store
                         .get(key)
                         .map_err(|why| ParentError::Store { symbol, why })?
-                        .ok_or(ParentError::NotStored { symbol })?,
+                        .ok_or_else(|| ParentError::NotStored { symbol })?,
                     Stepped::Made(_) | Stepped::Unkeyed(_) => self.scratch.made(),
                 };
                 let mut copy = Vec::with_capacity_in(raw.len(), self.tables);
@@ -1020,6 +1030,7 @@ impl<'h> SuiteCache<'h> {
             start: maker_start,
             ids: *ids,
             enclosers,
+            shared_front: self.shared_front.as_ref(),
             maker: &mut self.maker,
             verified_closed: &mut self.verified_closed,
             verified_workspace: &mut self.verified_workspace,
@@ -1362,7 +1373,7 @@ impl<'h> SuiteCache<'h> {
             CachedRecord::Fn(sym) => self.pubs.get(&sym).map(|p| p.bytes.as_slice()),
             CachedRecord::Datum(sym) => self.datums.get(&sym).map(|d| d.bytes.as_slice()),
         }
-        .ok_or(ParentError::NotStored { symbol: record.0 })?;
+        .ok_or_else(|| ParentError::NotStored { symbol: record.0 })?;
         into.try_extend(bytes).map_err(|_| ParentError::Sent {
             record: record.0,
             why: crate::run_bytes::SentWhy::NoRoom { len: bytes.len() },

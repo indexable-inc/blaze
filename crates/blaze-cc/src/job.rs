@@ -572,7 +572,7 @@ impl<'r, 'a, P: Planted<JobPlant>> Job<'r, 'a, P> {
         let Some(at) = self.pending.iter().position(|p| p.id == id) else {
             return self.fail(JobError::UnknownLook { id });
         };
-        let Pending { op, root, path, .. } = self.pending.swap_remove(at);
+        let Pending { op, root, path, .. } = self.pending.remove_swap(at);
         let rel = RelPath::new(path.as_str(), u32::MAX).unwrap_or(RelPath::ROOT);
         let Some(r) = self.roots.get(root) else {
             return self.fail(JobError::Outside { root, path, why: Outside::UnknownRoot { root } });

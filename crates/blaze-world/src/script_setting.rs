@@ -225,7 +225,7 @@ mod setup {
         /// edge has no setting (no SDK, no shim beside it); a script placed native then fails
         /// with it, never run as wasm (D112).
         pub native: Result<NativeRunOpts<'a, 's>, R>,
-        /// Pre-opened command spawn setting (derived-fact pins) to share with wasm64 dependency
+        /// Pre-opened command spawn setting (derived-fact pins) to share with native dependency
         /// build-script keying and execution; when `None`, opened here via `command_spawn_setting`.
         pub spawn: Option<SpawnSetting>,
         pub alloc: Alloc<'a>,

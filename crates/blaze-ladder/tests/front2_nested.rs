@@ -1,5 +1,5 @@
 //! Impls written inside blocks, through the real front end over the installed toolchain
-//! (`$HOME/.blaze/v2/toolchain`, as tests/front2_locals.rs): each fixture is a fn whose body
+//! (`$HOME/.blaze/toolchain`, as tests/front2_locals.rs): each fixture is a fn whose body
 //! must check clean ONLY IF an impl written in some other item's block is in the impl index.
 //!
 //! The rule (the Rust Reference, fetched 2026-11-16). "Statements", "Item declarations": "An
@@ -178,7 +178,7 @@ const REFUSED: &[&str] = &["no_impl"];
 #[test]
 fn impls_inside_blocks_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/nest/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

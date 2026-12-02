@@ -84,6 +84,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 /// a pinned box (`Box::pin_in(future, heap)`), which needs an allocator that never reuses a
 /// live block ([`StaticAllocator`]): a frame or an arena is not one, since either can be reset
 /// or dropped under a box that was forgotten. Everything shorter lives in `cx.frame()`.
+#[blaze::capability]
 #[derive(Clone, Copy)]
 pub struct Heap {
     heap: &'static blaze_own::Heap,
@@ -236,8 +237,8 @@ impl<'a> Bytes<'a> {
     }
 
     /// `more` added at the end, or [`Stopped::OutOfMemory`] with the bytes as they were.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn try_extend(&mut self, more: &[u8]) -> Result<(), Stopped> {
         self.try_reserve(more.len())?;
         self.bytes.extend_from_slice(more);
@@ -245,8 +246,8 @@ impl<'a> Bytes<'a> {
     }
 
     /// Room for `more` bytes past the end, or [`Stopped::OutOfMemory`].
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn try_reserve(&mut self, more: usize) -> Result<(), Stopped> {
         self.bytes
             .try_reserve(more)
@@ -256,8 +257,8 @@ impl<'a> Bytes<'a> {
     /// `more` zero bytes added at the end, lent back to be filled (by a
     /// [`crate::pending::Pending`] read), or [`Stopped::OutOfMemory`] with the bytes as they
     /// were.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn grow_zeroed(&mut self, more: usize) -> Result<&mut [u8], Stopped> {
         self.try_reserve(more)?;
         let at = self.bytes.len();
@@ -266,13 +267,14 @@ impl<'a> Bytes<'a> {
     }
 
     /// Only the first `len` bytes kept; nothing changes if it holds no more.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "blaze_own::Vec::truncate only shrinks len and never panics for u8")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn truncate(&mut self, len: usize) {
         self.bytes.truncate(len);
     }
 
+    #[blaze::pure(trusted = "borrows the backing byte slice via from_raw_parts without mutating ambient state")]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -294,7 +296,7 @@ impl<'a> Bytes<'a> {
         self.bytes.is_empty()
     }
 
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "Vec<u8>::clear truncates to 0 without underflow or Drop panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn clear(&mut self) {
@@ -409,13 +411,13 @@ impl Arena {
     }
 
     /// Copies `text` into this arena, returning a `&mut str` reclaimed when the arena drops.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.frame.alloc_str(text)
     }
 
     /// Copies `values` into this arena, returning a `&mut [T]` reclaimed when the arena drops.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
         self.frame.alloc_slice_copy(values)
     }

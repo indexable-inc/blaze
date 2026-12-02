@@ -21,7 +21,7 @@
 //! without the crate's name gives `option::Option<..>` and `D`. Without the fix every line is
 //! the refusal "`type_name` in a world that names no items".
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_consts.rs
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_consts.rs
 //! does. NOT RUN by the writer (a write-only lane).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -68,7 +68,7 @@ fn note(s: &str) {
 fn type_name_prints_item_paths_from_the_records() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/type_names/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -452,7 +452,7 @@ fn real_core_any_type_name_and_type_name_of_val_for_local_and_impl_items() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let main = r#"
 #![feature(const_type_name)]
 #![no_std]

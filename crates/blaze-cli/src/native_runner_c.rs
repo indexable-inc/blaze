@@ -24,7 +24,7 @@
 //! record never reaches the link.
 //!
 //! Checkout packages (`Place::Checkout`, `Place::CheckoutDep`, such as workspace members and
-//! vendored path dependencies like `vendor/wasmtime`) are walked deterministically in sorted
+//! vendored path dependencies like `vendor/dep`) are walked deterministically in sorted
 //! relative-path order (skipping `.git`, `target`, and `.blaze`, refusing escaping symlinks and
 //! invalid paths) to compute a content-addressed BLAKE3 digest (`Pinned { source: d, files: d }`).
 //! On a built-record hit nothing is copied or compiled; on a miss an immutable snapshot of those
@@ -374,7 +374,7 @@ enum PkgSource<'s, 'l, 'a> {
     Checkout {
         /// Canonical host path of the package directory on disk.
         host_dir: &'s str,
-        /// Checkout-relative package directory (`""` for workspace root, e.g. `"vendor/wasmtime"`).
+        /// Checkout-relative package directory (`""` for workspace root, e.g. `"vendor/dep"`).
         rel_dir: &'l str,
         /// Sorted file list and content-addressed BLAKE3 digest of the package folder.
         walk: CheckoutWalk<'a>,
@@ -560,13 +560,19 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let mut on = OnCStore { store, cx: &cx, failed: None };
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
+    let OnCStore { store, cx: _, failed } = on;
     let run = match ran_tasks {
-        Ok(run) => run,
+        Ok(run) => {
+            if let Some(store_err) = failed {
+                bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+            }
+            run
+        }
         Err(error) => {
-            let words = match on.failed.take() {
-                Some(store) => {
-                    let words = kept(scratch, format_args!("{error}: {store}"));
-                    bstd::error::ignored(store, Ignore::SaidInWords);
+            let words = match failed {
+                Some(store_err) => {
+                    let words = kept(scratch, format_args!("{error}: {store_err}"));
+                    bstd::error::ignored(store_err, Ignore::SaidInWords);
                     words
                 }
                 None => kept(scratch, format_args!("{error}")),
@@ -584,7 +590,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     body.extend_from_slice(&encoded);
     let mut bytes = Vec::new_in(alloc);
     c_tasks_built::encode_built(&body, &mut bytes);
-    on.store.put(&cx, Key(key), &bytes).map_err(|e| {
+    store.put(&cx, Key(key), &bytes).map_err(|e| {
         let words = kept(scratch, format_args!("the store: {e}"));
         bstd::error::ignored(e, Ignore::BuiltInWords);
         CTaskWhy::Built { words }
@@ -933,7 +939,7 @@ fn validate_rel_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Extracts the validated checkout-relative package directory from a tree-0 `shown_from` spelling
-/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/wasmtime/"` -> `"vendor/wasmtime"`).
+/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/dep/"` -> `"vendor/dep"`).
 fn checkout_rel_dir(shown_from: &str) -> Result<&str, &'static str> {
     let rest = shown_from.strip_prefix("/0").ok_or("its shown_from does not start with `/0`")?;
     let rel = match rest {
@@ -1526,7 +1532,7 @@ mod checkout_tests {
         // Valid tree-0 `shown_from` spellings.
         assert_eq!(checkout_rel_dir("/0"), Ok(""));
         assert_eq!(checkout_rel_dir("/0/"), Ok(""));
-        assert_eq!(checkout_rel_dir("/0/vendor/wasmtime/"), Ok("vendor/wasmtime"));
+        assert_eq!(checkout_rel_dir("/0/vendor/dep/"), Ok("vendor/dep"));
         assert_eq!(checkout_rel_dir("/0/crates/foo"), Ok("crates/foo"));
 
         // Invalid `shown_from` spellings: non-tree-0, traversal, backslashes, NUL, empty parts.

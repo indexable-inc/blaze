@@ -148,10 +148,10 @@ pub(crate) fn file_area(home: Option<&str>, outputs: &OutputsRef<'_>) -> blaze_w
 /// builder (`toolrun.sh proc_macro_modules`, build-script mode). Its listing is a
 /// `HomeListing` row read with the layout (main.rs), so it is in the units' source, the
 /// graph's source and every `Script` part's: a module that comes or goes asks again.
-pub(crate) const MODULE_LISTING: &str = "v2/build-script/modules";
+pub(crate) const MODULE_LISTING: &str = "build-script/modules";
 
-/// The store `script_unit::Setting::store` names: `<home>/.blaze/v2` (its `build-script/`).
-pub(crate) const STORE_UNDER_HOME: &str = ".blaze/v2";
+/// The store `script_unit::Setting::store` names: `<home>/.blaze` (its `build-script/`).
+pub(crate) const STORE_UNDER_HOME: &str = blaze_paths::home::ROOT;
 
 /// What every command asks of a script today: `check`'s placement and C mode (C requests kept,
 /// nothing compiled; `NATIVE_EVERY_MODE` native). `run` and `build` take the same records
@@ -212,20 +212,6 @@ fn sdk_bytes(ran_as: RanAs, sdk: Option<blaze_apple_sdk::SdkId>) -> ([u8; 1 + bl
             out[1..].copy_from_slice(&id.key());
             (out, out.len())
         }
-    }
-}
-
-/// Selects `wasm_graph` only for `RanAs::Wasm` build scripts; `RanAs::Native` build scripts run as
-/// host executables and must be keyed from the host `UnitGraph` dependency closure so host-only
-/// target-specific build-dependencies invalidate both the module subject and the script run's
-/// `deps_digest` (Rule 21).
-pub(crate) fn deps_wasm_graph<'g>(
-    ran_as: RanAs,
-    wasm_graph: Option<&'g UnitGraph<'g>>,
-) -> Option<&'g UnitGraph<'g>> {
-    match ran_as {
-        RanAs::Wasm => wasm_graph,
-        RanAs::Native => None,
     }
 }
 
@@ -313,9 +299,6 @@ pub(crate) struct Scripts<'f> {
     /// The decoded unit graph: either the names world's (`NamesWorld::graph`) or decoded once
     /// into `frame` when no `Names` task ran yet ([`Scripts::open_light`]).
     graph: &'f UnitGraph<'f>,
-    /// Optional decoded `wasm64-blaze-wasip1` host-unit graph carried beside `graph` so
-    /// `script_deps_digest` includes WASI-side unified dependency features (Rule 21).
-    wasm_graph: Option<&'f UnitGraph<'f>>,
     /// Lightweight toolchain + script-cfg world when `Names` has not built the full world yet.
     script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
     /// (subject, script unit, side), sorted: each run a crate of the world reads, by the world's
@@ -493,19 +476,18 @@ impl<'f> Scripts<'f> {
             let _cx = cx.span("scripts: the world's runs by subject");
             names.script_runs(frame)
         };
-        Self::finish_open(cx, env, names.graph(), names.wasm_graph(), None, by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, names.graph(), None, by_subject, graph_record, lock, members, frame)
     }
 
     /// Lightweight scripts setup when no `Names` task has built the full world yet: decodes the
     /// unit graph and opens only the toolchain shelf (for `ScriptSetup::open_recorded`) and
     /// script-reading crates' `cfg`s, without mapping or laying out any fetched package.
-    #[expect(clippy::too_many_arguments, reason = "lightweight Scripts setup taking graph and optional wasm64 host graph")]
+    #[expect(clippy::too_many_arguments, reason = "lightweight Scripts setup taking graph, lock, members, and frame")]
     pub(crate) fn open_light(
         cx: &Cx,
         env: &FetchEnv<'_>,
         names: &crate::names::Names<'f>,
         graph_record: &'f [u8],
-        wasm_graph_record: &'f [u8],
         lock: Option<&'f Lock<'static>>,
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
@@ -525,14 +507,6 @@ impl<'f> Scripts<'f> {
         };
         let decoded: &'f blaze_unit_graph::record::Decoded<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
         let graph: &'f UnitGraph<'f> = &decoded.graph;
-        let wasm_graph: Option<&'f UnitGraph<'f>> = if wasm_graph_record.is_empty() {
-            None
-        } else {
-            let wd = blaze_unit_graph::record::decode(wasm_graph_record, bump.alloc())
-                .map_err(|e| SetupError::Setting(said(frame, format_args!("wasm64 unit graph decode: {e}"))))?;
-            let wd: &'f blaze_unit_graph::record::Decoded<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(wd, frame));
-            Some(&wd.graph)
-        };
         let mut shelf = {
             let _cx = cx.span("scripts: toolchain shelf opened");
             crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
@@ -550,7 +524,7 @@ impl<'f> Scripts<'f> {
         };
         let sw: &'f blaze_world::ScriptWorld<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sw, frame));
         let by_subject = names.script_runs(frame);
-        Self::finish_open(cx, env, graph, wasm_graph, Some(sw), by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, members, frame)
     }
 
     #[expect(clippy::too_many_arguments, reason = "shared Scripts constructor")]
@@ -558,7 +532,6 @@ impl<'f> Scripts<'f> {
         cx: &Cx,
         env: &FetchEnv<'_>,
         graph: &'f UnitGraph<'f>,
-        wasm_graph: Option<&'f UnitGraph<'f>>,
         script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
         by_subject: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame>,
         graph_record: &'f [u8],
@@ -581,7 +554,7 @@ impl<'f> Scripts<'f> {
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
         let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), frame };
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
-        Ok(Scripts { shared: None, graph_record, graph, wasm_graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
+        Ok(Scripts { shared: None, graph_record, graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
     }
 
     /// The shared setups opened this command: 1 once a job was made ready to run, else 0.
@@ -704,8 +677,7 @@ pub(crate) enum ProbeErrorKind {
     CProbesOpen = 1,
     SpawnPinsOpen = 2,
     AnswererIdentity = 3,
-    WasmGraphMissing = 4,
-    WasmRootMissing = 5,
+    RootUnitMissing = 5,
     FrameReserve = 6,
     PlannedDrift = 7,
 }
@@ -716,8 +688,7 @@ impl ProbeErrorKind {
             ProbeErrorKind::CProbesOpen => 1,
             ProbeErrorKind::SpawnPinsOpen => 2,
             ProbeErrorKind::AnswererIdentity => 3,
-            ProbeErrorKind::WasmGraphMissing => 4,
-            ProbeErrorKind::WasmRootMissing => 5,
+            ProbeErrorKind::RootUnitMissing => 5,
             ProbeErrorKind::FrameReserve => 6,
             ProbeErrorKind::PlannedDrift => 7,
         }
@@ -832,11 +803,11 @@ impl CheckedHexSlot {
         }
     }
 
-    fn publish(&self, hex: crate::wasm64_compile::Hex64) {
+    fn publish(&self, hex: crate::native_module_compile::Hex64) {
         self.publish_with_hook(hex, || {});
     }
 
-    fn publish_with_hook(&self, hex: crate::wasm64_compile::Hex64, on_mid_write: impl FnOnce()) {
+    fn publish_with_hook(&self, hex: crate::native_module_compile::Hex64, on_mid_write: impl FnOnce()) {
         use core::sync::atomic::Ordering;
         let odd = self.acquire_write();
         let bytes = hex.to_content_id().0;
@@ -864,7 +835,7 @@ impl CheckedHexSlot {
 
     /// Single non-blocking seqlock read attempt: returns `Ok(val)` when a consistent snapshot was
     /// observed, or `Err(())` when a concurrent write was in progress and the caller must retry.
-    fn try_load_once(&self) -> Result<Option<crate::wasm64_compile::Hex64>, ()> {
+    fn try_load_once(&self) -> Result<Option<crate::native_module_compile::Hex64>, ()> {
         use core::sync::atomic::Ordering;
         let [w0, w1, w2, w3] = &self.words;
         let s1 = self.seq.load(Ordering::Acquire);
@@ -894,10 +865,10 @@ impl CheckedHexSlot {
         for (dst, word) in bytes.chunks_exact_mut(8).zip(words) {
             dst.copy_from_slice(&word.to_le_bytes());
         }
-        Ok(Some(crate::wasm64_compile::Hex64::from_bytes(bytes)))
+        Ok(Some(crate::native_module_compile::Hex64::from_bytes(bytes)))
     }
 
-    fn load(&self) -> Option<crate::wasm64_compile::Hex64> {
+    fn load(&self) -> Option<crate::native_module_compile::Hex64> {
         loop {
             match self.try_load_once() {
                 Ok(val) => return val,
@@ -910,7 +881,7 @@ impl CheckedHexSlot {
 /// Lifetime-free command-level lazy holder for `CProbeSetting` and derived-fact `SpawnSetting`,
 /// instantiated once at the command's edge and paired with `&FetchEnv` via [`CommandProbes`] so:
 /// - Zero home/clang-shelf/userland I/O runs until actually needed (workspace `Script` run, or a
-///   unit whose wasm64 closure runs dependency build scripts).
+///   unit whose host-unit closure runs dependency build scripts).
 /// - `open_command_c_probes` (`HermeticClangProbe`'s `verify_flight` and `VerifiedExec`) and
 ///   `fact_pins::command_spawn_setting` are each opened at most once per command and reused
 ///   between planning, wave-0 self-compiles/keying, and wave-1 `Script` runs (Rule 30).
@@ -958,7 +929,7 @@ impl SharedCommandProbes {
     /// (certificate hit, accepted ready preflight, phase planning, or pinned JIT launch),
     /// overwriting any earlier preflight observation so start-time `RunProcs` with
     /// `.with_checked_snapshot()` always look up the exact `MacroModule` tag produced.
-    pub(crate) fn publish_checked_dep_probe_hex(&self, hex: crate::wasm64_compile::Hex64) {
+    pub(crate) fn publish_checked_dep_probe_hex(&self, hex: crate::native_module_compile::Hex64) {
         self.checked_dep_probe_hex.publish(hex);
     }
 
@@ -1096,7 +1067,7 @@ impl<'a> CommandProbes<'a> {
     }
 
     /// Returns an owned hermetic snapshot of the single command-level `SpawnSetting` (`Once`
-    /// cached and shared between workspace `Script` execution and wasm64 dep-script execution /
+    /// cached and shared between workspace `Script` execution and dep-script execution /
     /// keying).
     pub(crate) fn spawn_setting_snapshot(&self, cx: &Cx) -> Result<SpawnSetting, ProbeSetupError> {
         let shared = self.env.heap.shared();
@@ -1111,7 +1082,7 @@ impl<'a> CommandProbes<'a> {
         #[cfg(test)]
         if matches!(self.inner.plant, ProbeOncePlant::SkipOnce) {
             return match open(cx) {
-                Ok(setting) => Ok(crate::wasm64_compile::dep_script_spawn_setting(Some(&setting))),
+                Ok(setting) => Ok(crate::native_module_compile::dep_script_spawn_setting(Some(&setting))),
                 Err(why) => Err(why),
             };
         }
@@ -1126,7 +1097,7 @@ impl<'a> CommandProbes<'a> {
                 ProbeSetupError::new(ProbeErrorKind::SpawnPinsOpen, msg)
             })?;
         match slot {
-            Ok(setting) => Ok(crate::wasm64_compile::dep_script_spawn_setting(Some(setting))),
+            Ok(setting) => Ok(crate::native_module_compile::dep_script_spawn_setting(Some(setting))),
             Err(why) => Err(why.duplicate()),
         }
     }
@@ -1139,7 +1110,7 @@ impl<'a> CommandProbes<'a> {
     pub(crate) fn dep_probe_identity_hex(
         &self,
         cx: &Cx,
-    ) -> Result<crate::wasm64_compile::Hex64, ProbeSetupError> {
+    ) -> Result<crate::native_module_compile::Hex64, ProbeSetupError> {
         if self.reuse_checked_dep_probes
             && let Some(hex) = self.inner.checked_dep_probe_hex.load()
         {
@@ -1149,7 +1120,7 @@ impl<'a> CommandProbes<'a> {
         let c_probes = self.c_probes(cx)?;
         let mut sdk_buf = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
         let sdk_id = encode_sdk_hex(self.sdk, &mut sdk_buf).map(|(_, id)| id);
-        crate::wasm64_compile::dep_probe_identity_from_setting(
+        crate::native_module_compile::dep_probe_identity_from_setting(
             cx,
             crate::graph::TRIPLE,
             spawn,
@@ -1422,7 +1393,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         // The world (the crate list's rows, both sides): made once a command, here when no
         // `CrateScope` task made it first, as engine_units.rs does.
         if names.is_none() {
-            match crate::names::world(&cx, root, sections.graph, sections.wasm_graph, lock, members, env) {
+            match crate::names::world(&cx, root, sections.graph, lock, members, env) {
                 Ok(made) => {
                     crate::names::tell_public(store, &made);
                     *names = Some(made);
@@ -1432,14 +1403,13 @@ pub(crate) fn job<'f: 'j, 'j>(
         }
         if scripts.is_none() {
             let bytes: &'f [u8] = held_bytes(sections.graph, frame);
-            let wasm_bytes: &'f [u8] = held_bytes(sections.wasm_graph, frame);
             let Some(listed) = names.as_ref() else { return Err(CliError::Text { what: "the names world, made above, is gone" }) };
             // Avoid building the full 1,200-crate world (mapping all fetched packages) when no
             // `Names` task has needed it yet: `open_light` opens only the toolchain shelf and
             // unit graph for script execution.
             let opened = match listed.made().filter(|made| made.has_open_packs()) {
                 Some(made) => Scripts::open(&cx, env, made, bytes, lock, members, frame),
-                None => Scripts::open_light(&cx, env, listed, bytes, wasm_bytes, lock, members, frame),
+                None => Scripts::open_light(&cx, env, listed, bytes, lock, members, frame),
             };
             match opened {
                 Ok(opened) => *scripts = Some(Ok(opened)),
@@ -1546,7 +1516,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(shared) => shared,
         Err(words) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{words}")), hole: true }),
     };
-    let ran_as = {
+    let _ran_as = {
         let erased = blaze_own::Erased::new(frame);
         RanAs::of(&blaze_proc_macro::native_unit::placed_in_store(
             &shared.store,
@@ -1564,7 +1534,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     let dep_files = &mut scripts.dep_files;
     let deps_digest = match blaze_proc_macro::script_unit::script_deps_digest_with(
         graph,
-        deps_wasm_graph(ran_as, scripts.wasm_graph),
+        None,
         lock,
         script,
         |dep_pkg| match dep_files.binary_search_by_key(&dep_pkg, |(id, _)| *id) {
@@ -1584,11 +1554,9 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(opt) => opt.map(|hex| crate::work::held_str(hex.as_str(), jobs)),
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    let deps_digest = match fold_wasm_script_dep_probes(
+    let deps_digest = match fold_script_dep_probes(
         &cx,
-        ran_as,
         graph,
-        scripts.wasm_graph,
         script,
         module_subject,
         Some(planned_script_probes),
@@ -1602,19 +1570,14 @@ pub(crate) fn job<'f: 'j, 'j>(
     Ok(Prepared::Ready(ScriptJob { name: task.name, shared, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest }))
 }
 
-/// Folds the dependency build-script probe identity digest into `deps_digest` ONLY for
-/// `RanAs::Wasm` build scripts (which execute wasm64 self-compiled modules and require
-/// `wasm_graph`). When `planned_script_probes` is supplied by `ScriptsStage`, binds strictly to
-/// the planned `MacroModule` probe tag instead of rescanning live probe state so wave-1 `Script`
-/// runs always open the exact module keyed and compiled in wave 0 (Rule 21). Native build scripts
-/// (`RanAs::Native`) skip wasm64 dependency scanning so minimal toolchains without
-/// `wasm64-blaze-wasip1` never fail native preparation.
-#[expect(clippy::too_many_arguments, reason = "build-script deps-digest folding over cx, placement, graphs, unit, module_subject, planned, digest, probes, and bump")]
-fn fold_wasm_script_dep_probes<'j>(
+/// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
+/// host-unit dependency closure executes dependency build scripts. When `planned_script_probes`
+/// is supplied by `ScriptsStage`, binds strictly to the planned `MacroModule` probe tag instead
+/// of rescanning live probe state so wave-1 `Script` runs always match wave-0 compilation (Rule 21).
+#[expect(clippy::too_many_arguments, reason = "build-script deps-digest folding over cx, graph, unit, module_subject, planned, digest, probes, and bump")]
+fn fold_script_dep_probes<'j>(
     cx: &Cx,
-    ran_as: RanAs,
     graph: &UnitGraph<'_>,
-    wasm_graph: Option<&UnitGraph<'_>>,
     script: UnitId,
     module_subject: ContentId,
     planned_script_probes: Option<&[(ContentId, crate::engine_scripts::PlannedProbe)]>,
@@ -1622,19 +1585,16 @@ fn fold_wasm_script_dep_probes<'j>(
     probes: CommandProbes<'_>,
     jobs: &'j Frame,
 ) -> Result<Option<&'j str>, ProbeSetupError> {
-    if ran_as != RanAs::Wasm {
-        return Ok(deps_digest);
-    }
     let planned_entry = planned_script_probes.and_then(|table| {
         let at = table.binary_search_by_key(&module_subject, |(s, _)| *s).ok()?;
         table.get(at).map(|(_, entry)| entry)
     });
     match planned_entry {
         Some(crate::engine_scripts::PlannedProbe::Digest(planned_hex)) => {
-            Ok(Some(crate::wasm64_compile::fold_dep_probes_opt(deps_digest, planned_hex.as_str(), jobs)))
+            Ok(Some(crate::native_module_compile::fold_dep_probes_opt(deps_digest, planned_hex.as_str(), jobs)))
         }
         Some(crate::engine_scripts::PlannedProbe::Failed(err)) => Err(err.duplicate()),
-        None => match crate::wasm64_compile::unit_has_dep_build_scripts(graph, wasm_graph, script, false, probes.shared())? {
+        None => match crate::native_module_compile::unit_has_dep_build_scripts(graph, script, false, probes.shared())? {
             true if planned_script_probes.is_some() => Err(ProbeSetupError::from_str(
                 ProbeErrorKind::PlannedDrift,
                 "build script has dependency build scripts at job time without a planned module probe identity",
@@ -1642,7 +1602,7 @@ fn fold_wasm_script_dep_probes<'j>(
             )),
             true => {
                 let probes_hex = probes.dep_probe_identity_hex(cx)?;
-                Ok(Some(crate::wasm64_compile::fold_dep_probes_opt(deps_digest, probes_hex.as_str(), jobs)))
+                Ok(Some(crate::native_module_compile::fold_dep_probes_opt(deps_digest, probes_hex.as_str(), jobs)))
             }
             false => Ok(deps_digest),
         },
@@ -2109,7 +2069,7 @@ mod shared_command_probes_dst {
         let mut first_c_tag: Option<Option<blaze_own::AString<'_>>> = None;
         let mut first_spawn_ok: Option<blaze_own::AString<'_>> = None;
         let mut first_spawn_err: Option<blaze_own::AString<'_>> = None;
-        let mut first_dep_hex: Option<crate::wasm64_compile::Hex64> = None;
+        let mut first_dep_hex: Option<crate::native_module_compile::Hex64> = None;
 
         let test_alloc = env.heap.alloc();
         let test_shared = env.heap.shared();
@@ -2284,7 +2244,7 @@ mod shared_command_probes_dst {
                                     "dep identity saw Ok spawn setting under injected error".into(),
                                 ));
                             }
-                            let hex = crate::wasm64_compile::dep_probe_identity_from_setting(
+                            let hex = crate::native_module_compile::dep_probe_identity_from_setting(
                                 &cx,
                                 crate::graph::TRIPLE,
                                 &sp,
@@ -2333,7 +2293,7 @@ mod shared_command_probes_dst {
                     let _ = cx.scope_with(|scope| {
                         scope.cancel();
                         let sp = SpawnSetting::off();
-                        let res = crate::wasm64_compile::dep_probe_identity_from_setting(
+                        let res = crate::native_module_compile::dep_probe_identity_from_setting(
                             scope.cx(),
                             crate::graph::TRIPLE,
                             &sp,
@@ -2471,7 +2431,7 @@ mod shared_command_probes_dst {
     }
 
     #[test]
-    fn native_script_skips_wasm_dep_scan_when_wasm_graph_is_none() {
+    fn script_without_dep_build_scripts_skips_probe_init() {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
         let env = sim_env(&io);
@@ -2505,14 +2465,12 @@ mod shared_command_probes_dst {
             left_out: blaze_own::Vec::new_in(a),
         };
 
-        // Native build script with `wasm_graph = None` MUST succeed untouched without
-        // requiring `wasm64-blaze-wasip1` or initializing `SharedCommandProbes`.
+        // Build script with no dependency build scripts MUST succeed untouched without
+        // initializing `SharedCommandProbes`.
         let mod_subj = blaze_ids::ContentId([0x33; 32]);
-        let native_res = super::fold_wasm_script_dep_probes(
+        let native_res = super::fold_script_dep_probes(
             &cx,
-            super::RanAs::Native,
             &graph,
-            None,
             blaze_unit_graph::UnitId(0),
             mod_subj,
             Some(&[]),
@@ -2520,26 +2478,24 @@ mod shared_command_probes_dst {
             probes,
             &frame,
         )
-        .expect("native script must skip wasm_graph scan when wasm_graph is None");
+        .expect("script without dep build scripts must succeed untouched");
         assert_eq!(native_res, Some("orig-deps"));
         assert!(!holder.c_probes_initialized());
         assert!(!holder.spawn_setting_initialized());
 
-        // Contrast: Wasm build script with `wasm_graph = None` MUST refuse with `WasmGraphMissing`.
-        let wasm_err = super::fold_wasm_script_dep_probes(
+        // Contrast: out-of-range root unit MUST refuse with `RootUnitMissing`.
+        let missing_err = super::fold_script_dep_probes(
             &cx,
-            super::RanAs::Wasm,
             &graph,
-            None,
-            blaze_unit_graph::UnitId(0),
+            blaze_unit_graph::UnitId(99),
             mod_subj,
             Some(&[]),
             Some("orig-deps"),
             probes,
             &frame,
         )
-        .expect_err("wasm script must refuse when wasm_graph is None");
-        assert_eq!(wasm_err.kind, ProbeErrorKind::WasmGraphMissing);
+        .expect_err("out-of-range script unit must refuse with RootUnitMissing");
+        assert_eq!(missing_err.kind, ProbeErrorKind::RootUnitMissing);
     }
 
     #[test]
@@ -2858,9 +2814,9 @@ mod shared_command_probes_dst {
             .expect("command store");
         let tools = Tools([Tool(ContentId([0x44; 32])); blaze_drive::key::KINDS]);
 
-        let hex_a = crate::wasm64_compile::Hex64::from_bytes([0xa5; 32]);
+        let hex_a = crate::native_module_compile::Hex64::from_bytes([0xa5; 32]);
         assert_eq!(
-            crate::wasm64_compile::Hex64::from_bytes(hex_a.to_content_id().0),
+            crate::native_module_compile::Hex64::from_bytes(hex_a.to_content_id().0),
             hex_a,
             "Hex64 <-> ContentId round-trip must be exact"
         );
@@ -2959,7 +2915,7 @@ mod shared_command_probes_dst {
 
         // Case 2: Pointer matching `cert` with `LeafKind::DepProbes` carrying `hex_b` seeds
         // directly from the certificate's `DepProbes` leaf (O(leaves), zero MacroModule reads).
-        let hex_b = crate::wasm64_compile::Hex64::from_bytes([0xb6; 32]);
+        let hex_b = crate::native_module_compile::Hex64::from_bytes([0xb6; 32]);
         let mut ptr_rows = crate::sweep::Rows::new_in(frame);
         crate::sweep::record_dep_probes(&mut ptr_rows, hex_b.to_content_id());
         let root_name = crate::engine_answer::root_name("/pinned-checkout", frame);
@@ -3107,12 +3063,12 @@ mod shared_command_probes_dst {
         let slot = super::CheckedHexSlot::new_with_plant(plant);
         let steps = *tape.one_of(&[8usize, 16, 24, 32], "seqlock steps");
         let palette = [
-            crate::wasm64_compile::Hex64::from_bytes([0x11; 32]),
-            crate::wasm64_compile::Hex64::from_bytes([0x22; 32]),
-            crate::wasm64_compile::Hex64::from_bytes([0x33; 32]),
-            crate::wasm64_compile::Hex64::from_bytes([0x44; 32]),
+            crate::native_module_compile::Hex64::from_bytes([0x11; 32]),
+            crate::native_module_compile::Hex64::from_bytes([0x22; 32]),
+            crate::native_module_compile::Hex64::from_bytes([0x33; 32]),
+            crate::native_module_compile::Hex64::from_bytes([0x44; 32]),
         ];
-        let mut expected: Option<crate::wasm64_compile::Hex64> = None;
+        let mut expected: Option<crate::native_module_compile::Hex64> = None;
         for _ in 0..steps {
             let op = *tape.one_of(&[0u8, 1, 2, 3], "seqlock op");
             match op {
@@ -3479,12 +3435,10 @@ mod shared_command_probes_dst {
         let hex_b = probes.dep_probe_identity_hex(&cx).expect("hex B");
         assert_ne!(hex_a, hex_b);
 
-        // `fold_wasm_script_dep_probes` MUST bind strictly to planned tag A (never live B!).
-        let got = super::fold_wasm_script_dep_probes(
+        // `fold_script_dep_probes` MUST bind strictly to planned tag A (never live B!).
+        let got = super::fold_script_dep_probes(
             &cx,
-            super::RanAs::Wasm,
             &graph,
-            Some(&graph),
             blaze_unit_graph::UnitId(2),
             mod_subj,
             Some(&planned),
@@ -3493,17 +3447,15 @@ mod shared_command_probes_dst {
             frame,
         )
         .expect("planned tag must bind cleanly");
-        let expected_a = crate::wasm64_compile::fold_dep_probes_opt(Some("base-deps"), hex_a.as_str(), frame);
-        let drifted_b = crate::wasm64_compile::fold_dep_probes_opt(Some("base-deps"), hex_b.as_str(), frame);
+        let expected_a = crate::native_module_compile::fold_dep_probes_opt(Some("base-deps"), hex_a.as_str(), frame);
+        let drifted_b = crate::native_module_compile::fold_dep_probes_opt(Some("base-deps"), hex_b.as_str(), frame);
         assert_eq!(got, Some(expected_a), "Script job deps_digest must stay bound to planned module tag A");
         assert_ne!(got, Some(drifted_b));
 
         // Contrast: if `planned` does NOT include `mod_subj` for a dep-script-using unit, refuse PlannedDrift.
-        let drift_err = super::fold_wasm_script_dep_probes(
+        let drift_err = super::fold_script_dep_probes(
             &cx,
-            super::RanAs::Wasm,
             &graph,
-            Some(&graph),
             blaze_unit_graph::UnitId(2),
             mod_subj,
             Some(&[]),
@@ -3521,10 +3473,10 @@ mod shared_command_probes_dst {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
         let env = sim_env(&io);
 
-        let hex_scoped_stale = crate::wasm64_compile::Hex64::from_bytes([0xa1; 32]);
-        let hex_whole_fresh = crate::wasm64_compile::Hex64::from_bytes([0xb2; 32]);
+        let hex_scoped_stale = crate::native_module_compile::Hex64::from_bytes([0xa1; 32]);
+        let hex_whole_fresh = crate::native_module_compile::Hex64::from_bytes([0xb2; 32]);
         let holder = SharedCommandProbes::new();
-        let cert_cell: core::cell::Cell<Option<crate::wasm64_compile::Hex64>> = core::cell::Cell::new(None);
+        let cert_cell: core::cell::Cell<Option<crate::native_module_compile::Hex64>> = core::cell::Cell::new(None);
 
         // 1. Stale scoped sweep observed `hex_scoped_stale`, then missed.
         cert_cell.set(Some(hex_scoped_stale));

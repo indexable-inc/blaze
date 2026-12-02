@@ -1,6 +1,6 @@
 //! Overloaded dereference and `?` through front2 with the real library: each fixture is a fn whose
 //! BODY is checked by the real front end against the installed toolchain, and must check clean.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 //!
 //! The Reference, "Method call expressions": the candidate receiver types are got by repeatedly
 //! dereferencing the receiver's type, then one unsized coercion at the end, and for each candidate
@@ -233,7 +233,7 @@ const REFUSED: &[(&str, &str)] = &[
 #[test]
 fn deref_and_try_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/chks/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

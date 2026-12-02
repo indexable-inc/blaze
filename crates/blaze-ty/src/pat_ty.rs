@@ -17,6 +17,11 @@
 //!    ([`ConstSetPatTy`]), with free subset subtyping (`OLD <: ALL <: T`), flow-sensitive
 //!    exhaustiveness narrowing (`narrow_exclude` + `missing_members` witnesses), strict `&uniq`
 //!    field-and-whole write guards, and deterministic interning into `TyKind::Pat`.
+//! 4. **Symbolic length-refined indices (`u32 is 0..soa.len`) & `Soa<T>` column layouts**:
+//!    symbolic container length tokens ([`SymLen`]), zero-cost length-refined index types
+//!    ([`LenRefinedIdx`]), cross-column bounds-check elimination proofs ([`proves_in_bounds`]),
+//!    free widening back to the base integer ([`widen_to_int`]), and [`SoaColumnLayout`] proving
+//!    every column of `Soa<T>` shares one [`SymLen`].
 
 use core::fmt;
 
@@ -24,7 +29,7 @@ use blaze_int::Cast;
 use blaze_own::{Alloc, Vec};
 
 use crate::cx::TyCx;
-use crate::ids::{Arg, Ty};
+use crate::ids::{Arg, IntTy, Ty, UintTy};
 
 /// Inclusive integer interval `[lo, hi]` (`lo <= hi`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -747,12 +752,334 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
     }
 }
 
+/// Symbolic container length binding (`soa.len`, `col_a.len`, `other_vec.len`).
+///
+/// Two containers or columns that carry the same canonical `SymLen` are statically known to have
+/// identical runtime lengths within the current scope.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SymLen(pub u32);
+
+impl SymLen {
+    /// Underlying symbolic length identifier.
+    #[inline(always)]
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for SymLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "len#{}", self.0)
+    }
+}
+
+/// Base integer type of a [`LenRefinedIdx`] (`u32 is 0..LEN`, `usize is 0..LEN`, `i32 is 0..LEN`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum IdxIntTy {
+    Uint(UintTy),
+    Int(IntTy),
+}
+
+impl IdxIntTy {
+    pub const USIZE: Self = Self::Uint(UintTy::Usize);
+    pub const U8: Self = Self::Uint(UintTy::U8);
+    pub const U16: Self = Self::Uint(UintTy::U16);
+    pub const U32: Self = Self::Uint(UintTy::U32);
+    pub const U64: Self = Self::Uint(UintTy::U64);
+    pub const U128: Self = Self::Uint(UintTy::U128);
+    pub const ISIZE: Self = Self::Int(IntTy::Isize);
+    pub const I8: Self = Self::Int(IntTy::I8);
+    pub const I16: Self = Self::Int(IntTy::I16);
+    pub const I32: Self = Self::Int(IntTy::I32);
+    pub const I64: Self = Self::Int(IntTy::I64);
+    pub const I128: Self = Self::Int(IntTy::I128);
+
+    /// Converts this index base integer kind into its primitive [`Ty`].
+    #[inline(always)]
+    pub const fn to_ty(self) -> Ty {
+        match self {
+            Self::Uint(u) => Ty::uint(u),
+            Self::Int(i) => Ty::int(i),
+        }
+    }
+
+    /// Recovers the integer kind from a primitive integer [`Ty`], returning `None` for non-integers.
+    #[inline]
+    pub const fn from_ty(ty: Ty) -> Option<Self> {
+        let idx = ty.index();
+        if idx >= Ty::INT0 && idx < Ty::UINT0 {
+            match IntTy::of_code(idx - Ty::INT0) {
+                Some(i) => Some(Self::Int(i)),
+                None => None,
+            }
+        } else if idx >= Ty::UINT0 && idx < Ty::FLOAT0 {
+            match UintTy::of_code(idx - Ty::UINT0) {
+                Some(u) => Some(Self::Uint(u)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this integer kind is signed (`i8..i128` or `isize`).
+    #[inline(always)]
+    pub const fn is_signed(self) -> bool {
+        matches!(self, Self::Int(_))
+    }
+
+    /// Bit width of this integer kind (`isize`/`usize` match the host pointer width).
+    #[inline(always)]
+    pub const fn bit_width(self) -> u8 {
+        match self {
+            Self::Uint(UintTy::U8) | Self::Int(IntTy::I8) => 8,
+            Self::Uint(UintTy::U16) | Self::Int(IntTy::I16) => 16,
+            Self::Uint(UintTy::U32) | Self::Int(IntTy::I32) => 32,
+            Self::Uint(UintTy::U64) | Self::Int(IntTy::I64) => 64,
+            Self::Uint(UintTy::U128) | Self::Int(IntTy::I128) => 128,
+            Self::Uint(UintTy::Usize) | Self::Int(IntTy::Isize) => match usize::BITS {
+                32 => 32,
+                _ => 64,
+            },
+        }
+    }
+}
+
+impl From<UintTy> for IdxIntTy {
+    #[inline(always)]
+    fn from(u: UintTy) -> Self {
+        Self::Uint(u)
+    }
+}
+
+impl From<IntTy> for IdxIntTy {
+    #[inline(always)]
+    fn from(i: IntTy) -> Self {
+        Self::Int(i)
+    }
+}
+
+/// Symbolic length-refined index pattern type (`base is 0..bound`, e.g. `u32 is 0..soa.len`).
+///
+/// Carries the exact same runtime layout as `base` with zero wrapper overhead:
+/// - [`proves_in_bounds`] proves that indexing any slice/column with symbolic length `target_len`
+///   is statically in bounds (no runtime bounds check needed).
+/// - [`widen_to_int`] freely forgets the refinement back to the underlying integer [`Ty`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LenRefinedIdx {
+    pub base: IdxIntTy,
+    pub bound: SymLen,
+}
+
+/// Returns `true` iff `idx` (`base is 0..idx.bound`) statically proves an access into a
+/// container/column of symbolic length `target_len` is strictly in bounds (`0 <= idx < target_len`).
+#[inline(always)]
+pub const fn proves_in_bounds(idx: &LenRefinedIdx, target_len: SymLen) -> bool {
+    idx.bound.0 == target_len.0
+}
+
+/// Freely widens a [`LenRefinedIdx`] (`T is 0..LEN`) back to its underlying integer [`Ty`] (`T`).
+#[inline(always)]
+pub const fn widen_to_int(idx: &LenRefinedIdx) -> Ty {
+    idx.base.to_ty()
+}
+
+impl LenRefinedIdx {
+    /// Constructs `base is 0..bound`.
+    #[inline(always)]
+    pub const fn new(base: IdxIntTy, bound: SymLen) -> Self {
+        Self { base, bound }
+    }
+
+    /// Constructs an unsigned length-refined index (`u32 is 0..bound`, `usize is 0..bound`, ...).
+    #[inline(always)]
+    pub const fn uint(base: UintTy, bound: SymLen) -> Self {
+        Self { base: IdxIntTy::Uint(base), bound }
+    }
+
+    /// Constructs a signed non-negative length-refined index (`i32 is 0..bound`, ...).
+    #[inline(always)]
+    pub const fn int(base: IntTy, bound: SymLen) -> Self {
+        Self { base: IdxIntTy::Int(base), bound }
+    }
+
+    /// Checks whether this index proves an access into `target_len` is strictly in bounds.
+    #[inline(always)]
+    pub const fn proves_in_bounds(&self, target_len: SymLen) -> bool {
+        proves_in_bounds(self, target_len)
+    }
+
+    /// Freely widens `T is 0..LEN` back to its base integer type `T` (`Ty`).
+    #[inline(always)]
+    pub const fn widen_to_int(self) -> Ty {
+        widen_to_int(&self)
+    }
+
+    /// Subtyping check between two length-refined indices: `self <: other` iff both share the same
+    /// base integer type and symbolic length bound.
+    #[inline(always)]
+    pub const fn is_subtype_of(self, other: LenRefinedIdx) -> bool {
+        self.base.to_ty().index() == other.base.to_ty().index() && self.bound.0 == other.bound.0
+    }
+
+    /// Interns `base is 0..bound` into `cx.tys` as a first-class `TyKind::Pat(base, [sym_len])`.
+    ///
+    /// Uses `Ty::UNIT` as the domain-separating const type of the symbolic length token so it
+    /// never collides with concrete [`IntPatTy`] ranges (whose const args have integer `base`) or
+    /// [`ConstSetPatTy`] sets.
+    pub fn intern_into(&self, cx: &mut TyCx<'_>) -> Ty {
+        let sym_const = cx.tys.const_value(Ty::UNIT, u128::from(self.bound.0)).arg();
+        let list = cx.tys.mk_list(&[sym_const]);
+        cx.tys.pat(self.base.to_ty(), list)
+    }
+}
+
+/// Errors produced when validating a [`SoaColumnLayout`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoaLayoutError {
+    /// A `Soa<T>` row must declare at least one column.
+    EmptySoaLayout,
+    /// Two columns in the same `Soa<T>` row shared the same field name.
+    DuplicateColumn { index: u16 },
+    /// Column count exceeded `u16::MAX`.
+    TooManyColumns { count: usize },
+}
+
+impl fmt::Display for SoaLayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            SoaLayoutError::EmptySoaLayout => {
+                write!(f, "Soa<T> column layout must have at least one field")
+            }
+            SoaLayoutError::DuplicateColumn { index } => {
+                write!(f, "duplicate column name in Soa<T> layout at field index {index}")
+            }
+            SoaLayoutError::TooManyColumns { count } => {
+                write!(f, "Soa<T> layout has {count} columns, exceeding maximum {}", u16::MAX)
+            }
+        }
+    }
+}
+
+/// One column of a [`SoaColumnLayout`], carrying its element type and the parent `Soa<T>`'s
+/// shared [`SymLen`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SoaColumnField<'s> {
+    pub name: &'s str,
+    pub ordinal: u16,
+    pub elem_ty: Ty,
+    pub len: SymLen,
+}
+
+/// Compile-time column layout for `Soa<T>`, statically proving that every column shares the exact
+/// same [`SymLen`] as the parent container.
+///
+/// Any [`LenRefinedIdx`] bound to `soa.len` (or to any sibling column's length) therefore proves
+/// bounds-check elimination across **all** columns of `Soa<T>`.
+#[derive(Debug)]
+pub struct SoaColumnLayout<'a, 's> {
+    row_ty: Ty,
+    shared_len: SymLen,
+    columns: Vec<SoaColumnField<'s>, Alloc<'a>>,
+}
+
+impl<'a, 's> SoaColumnLayout<'a, 's> {
+    /// Builds a `Soa<T>` column layout whose every column shares `shared_len`.
+    pub fn new(
+        row_ty: Ty,
+        shared_len: SymLen,
+        fields: &[(&'s str, Ty)],
+        alloc: Alloc<'a>,
+    ) -> Result<Self, SoaLayoutError> {
+        if fields.is_empty() {
+            return Err(SoaLayoutError::EmptySoaLayout);
+        }
+        if fields.len() > usize::from(u16::MAX) {
+            return Err(SoaLayoutError::TooManyColumns { count: fields.len() });
+        }
+        let mut columns = Vec::with_capacity_in(fields.len(), alloc);
+        for (i, &(name, elem_ty)) in fields.iter().enumerate() {
+            let Ok(ordinal) = u16::try_from(i) else {
+                return Err(SoaLayoutError::TooManyColumns { count: fields.len() });
+            };
+            if columns.iter().any(|existing: &SoaColumnField<'s>| existing.name == name) {
+                return Err(SoaLayoutError::DuplicateColumn { index: ordinal });
+            }
+            columns.push(SoaColumnField { name, ordinal, elem_ty, len: shared_len });
+        }
+        Ok(Self { row_ty, shared_len, columns })
+    }
+
+    /// Row struct type `T` of `Soa<T>`.
+    #[inline(always)]
+    pub const fn row_ty(&self) -> Ty {
+        self.row_ty
+    }
+
+    /// The single [`SymLen`] shared by the `Soa<T>` container and every one of its columns.
+    #[inline(always)]
+    pub const fn shared_len(&self) -> SymLen {
+        self.shared_len
+    }
+
+    /// All columns in declaration order.
+    #[inline(always)]
+    pub fn columns(&self) -> &[SoaColumnField<'s>] {
+        &self.columns
+    }
+
+    /// Number of columns in this `Soa<T>` layout.
+    #[inline(always)]
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Looks up a column descriptor by field name.
+    #[inline]
+    pub fn column(&self, name: &str) -> Option<SoaColumnField<'s>> {
+        self.columns.iter().copied().find(|c| c.name == name)
+    }
+
+    /// Looks up a column descriptor by zero-based ordinal.
+    #[inline]
+    pub fn column_at(&self, ordinal: usize) -> Option<SoaColumnField<'s>> {
+        self.columns.get(ordinal).copied()
+    }
+
+    /// Constructs the canonical [`LenRefinedIdx`] (`base is 0..self.shared_len`) for this `Soa<T>`.
+    #[inline(always)]
+    pub const fn index_ty(&self, base: IdxIntTy) -> LenRefinedIdx {
+        LenRefinedIdx { base, bound: self.shared_len }
+    }
+
+    /// Proves whether `idx` is statically in bounds for column `column_name` of this `Soa<T>`.
+    ///
+    /// Returns `Some(field)` iff `column_name` exists in this layout AND
+    /// [`proves_in_bounds(idx, field.len)`](proves_in_bounds) holds.
+    #[inline]
+    pub fn proves_column_access(
+        &self,
+        idx: &LenRefinedIdx,
+        column_name: &str,
+    ) -> Option<SoaColumnField<'s>> {
+        let field = self.column(column_name)?;
+        if proves_in_bounds(idx, field.len) { Some(field) } else { None }
+    }
+
+    /// Structural invariant check: every column in this layout carries `self.shared_len()`.
+    #[inline]
+    pub fn all_columns_share_len(&self) -> bool {
+        self.columns.iter().all(|c| c.len == self.shared_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use crate::ids::{Def, IntTy, List, UintTy};
+    use crate::ids::{Def, List};
     use crate::tys::TyKind;
 
     #[test]
@@ -945,6 +1272,96 @@ mod tests {
         assert_eq!(
             ConstSetPatTy::from_values(semver, true, &[], a).unwrap_err(),
             PatTyError::EmptyPattern
+        );
+    }
+
+    #[test]
+    fn len_refined_idx_proves_cross_column_soa_bounds_and_refuses_other_vec() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let dom_row = cx.tys.adt(Def(101), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let u64_ty = Ty::uint(UintTy::U64);
+        let i32_ty = Ty::int(IntTy::I32);
+
+        let soa_len = SymLen(1);
+        let other_vec_len = SymLen(2);
+
+        let layout = match SoaColumnLayout::new(
+            dom_row,
+            soa_len,
+            &[("col_a", u32_ty), ("col_b", u64_ty), ("idom", u32_ty)],
+            a,
+        ) {
+            Ok(l) => l,
+            Err(err) => panic!("valid SoaColumnLayout must succeed: {err}"),
+        };
+
+        assert_eq!(layout.row_ty(), dom_row);
+        assert_eq!(layout.shared_len(), soa_len);
+        assert_eq!(layout.column_count(), 3);
+        assert!(layout.all_columns_share_len());
+
+        let Some(col_a) = layout.column("col_a") else {
+            panic!("col_a must exist");
+        };
+        let Some(col_b) = layout.column("col_b") else {
+            panic!("col_b must exist");
+        };
+        assert_eq!(col_a.len, soa_len);
+        assert_eq!(col_b.len, soa_len);
+        assert_eq!(col_a.len, col_b.len);
+        assert_eq!(layout.column_at(1), Some(col_b));
+        assert_eq!(layout.column("missing"), None);
+
+        // `idx: u32 is 0..soa.len` proves BOTH `soa.col_a[idx]` and `soa.col_b[idx]` in bounds.
+        let idx = layout.index_ty(IdxIntTy::U32);
+        assert!(proves_in_bounds(&idx, col_a.len));
+        assert!(proves_in_bounds(&idx, col_b.len));
+        assert!(idx.proves_in_bounds(soa_len));
+        assert_eq!(layout.proves_column_access(&idx, "col_a"), Some(col_a));
+        assert_eq!(layout.proves_column_access(&idx, "col_b"), Some(col_b));
+        assert_eq!(layout.proves_column_access(&idx, "nonexistent"), None);
+
+        // `other_vec.len != soa.len`: refused for both `proves_in_bounds` and `proves_column_access`.
+        assert!(!proves_in_bounds(&idx, other_vec_len));
+        let other_idx = LenRefinedIdx::uint(UintTy::U32, other_vec_len);
+        assert!(!proves_in_bounds(&other_idx, col_a.len));
+        assert_eq!(layout.proves_column_access(&other_idx, "col_a"), None);
+        assert_eq!(layout.proves_column_access(&other_idx, "col_b"), None);
+
+        // Free widening back to base integer `Ty` (`u32` / `i32`).
+        assert_eq!(idx.widen_to_int(), u32_ty);
+        assert_eq!(widen_to_int(&idx), u32_ty);
+        let signed_idx = LenRefinedIdx::int(IntTy::I32, soa_len);
+        assert_eq!(signed_idx.widen_to_int(), i32_ty);
+        assert_eq!(IdxIntTy::from_ty(u32_ty), Some(IdxIntTy::U32));
+        assert_eq!(IdxIntTy::from_ty(i32_ty), Some(IdxIntTy::I32));
+        assert_eq!(IdxIntTy::from_ty(Ty::BOOL), None);
+        assert!(!IdxIntTy::U32.is_signed());
+        assert!(IdxIntTy::I32.is_signed());
+
+        // Subtyping and deterministic interning into `TyKind::Pat`.
+        assert!(idx.is_subtype_of(LenRefinedIdx::uint(UintTy::U32, soa_len)));
+        assert!(!idx.is_subtype_of(other_idx));
+        assert!(!idx.is_subtype_of(signed_idx));
+
+        let ty_soa_1 = idx.intern_into(&mut cx);
+        let ty_soa_2 = LenRefinedIdx::uint(UintTy::U32, soa_len).intern_into(&mut cx);
+        let ty_other = other_idx.intern_into(&mut cx);
+        assert_eq!(ty_soa_1, ty_soa_2);
+        assert_ne!(ty_soa_1, ty_other);
+        assert!(matches!(cx.tys.ty_kind(ty_soa_1), TyKind::Pat(base, _) if base == u32_ty));
+
+        // Layout validation refuses empty layouts and duplicate column names.
+        assert_eq!(
+            SoaColumnLayout::new(dom_row, soa_len, &[], a).err(),
+            Some(SoaLayoutError::EmptySoaLayout)
+        );
+        assert_eq!(
+            SoaColumnLayout::new(dom_row, soa_len, &[("x", u32_ty), ("x", u64_ty)], a).err(),
+            Some(SoaLayoutError::DuplicateColumn { index: 1 })
         );
     }
 }

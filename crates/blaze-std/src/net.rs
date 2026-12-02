@@ -258,6 +258,7 @@ fn unexpected(op: NetOp, addr: &Addr, done: Done) -> NetError {
 }
 
 /// The network, from [`Io::net`].
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Net {
     io: Io,

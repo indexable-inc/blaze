@@ -72,7 +72,7 @@ impl<'a> Ignores<'a> {
                 }
                 ignore.push_str(".gitignore");
                 let rules = self.parse(&ignore, files);
-                self.folders.insert(at, (String::from_str_in(base, self.alloc), rules));
+                self.folders.insert_shift(at, (String::from_str_in(base, self.alloc), rules));
                 at
             }
         }

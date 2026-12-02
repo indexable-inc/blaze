@@ -74,10 +74,11 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
 /// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), and `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
-/// policy, 2026-11-28). A stage that starts to check one, or the verdict that removes one,
-/// changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 63] = {
+/// 2026-11-27), `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
+/// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
+/// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
+/// one, changes its `state` here and nowhere else.
+pub const KNOWN: [KnownAttr; 65] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -98,6 +99,10 @@ pub const KNOWN: [KnownAttr; 63] = {
         // `capability-in-sans-io` (blaze-typeck rules/capability.rs), read from `AdtRow::capability`.
         KnownAttr { name: "capability", state: State::Checked(Ownership), planned: Ownership },
         known("checkfree", Proofs),
+        // Coarse/graph-level key type (`#[blaze::coarse_key]` on structs/enums/type aliases):
+        // forbidden directly or transitively in `#[blaze::item_query]` parameters
+        // (`blaze-typeck` rules/capability.rs, `TypeAttrs::COARSE_KEY`).
+        KnownAttr { name: "coarse_key", state: State::Checked(Ownership), planned: Ownership },
         // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
         // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
         // blaze-flow-lower linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
@@ -132,6 +137,10 @@ pub const KNOWN: [KnownAttr; 63] = {
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
         known("invariant", Proofs),
+        // Item-grained query function (`#[blaze::item_query]` on fns): checked by
+        // `coarse-key-in-item-query` (`blaze-typeck` rules/capability.rs, `TypeAttrs::ITEM_QUERY`)
+        // to reject any `#[blaze::coarse_key]` parameter directly or transitively.
+        KnownAttr { name: "item_query", state: State::Checked(Effects), planned: Effects },
         KnownAttr { name: "linear", state: State::Checked(Ownership), planned: Ownership },
         known("lock_checked", Effects),
         // `#[blaze::lock_exception(tried = "published"|"gathered"|"claimed", why = "..")]` on
@@ -155,7 +164,8 @@ pub const KNOWN: [KnownAttr; 63] = {
         known("pattern_types", Syntax),
         known("policy", Effects),
         known("program_lifetime", Effects),
-        known("pure", Effects),
+        // Pure function (`#[blaze::pure]` on fns): checked by effect analysis (`TypeAttrs::PURE`).
+        KnownAttr { name: "pure", state: State::Checked(Effects), planned: Effects },
         known("query", Proofs),
         known("records", Syntax),
         known("reflect", Comptime),
@@ -252,6 +262,24 @@ mod tests {
             assert_eq!(
                 KNOWN[usize::from(idx)],
                 KnownAttr { name, state: State::Checked(Stage::Effects), planned: Stage::Effects },
+            );
+        }
+    }
+
+    #[test]
+    fn coarse_key_item_query_and_pure_are_checked_attrs() {
+        let cases = [
+            ("coarse_key", Stage::Ownership),
+            ("item_query", Stage::Effects),
+            ("pure", Stage::Effects),
+        ];
+        for (name, stage) in cases {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Checked(stage), planned: stage },
             );
         }
     }

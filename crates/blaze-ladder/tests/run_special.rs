@@ -14,7 +14,7 @@
 //!   solve, read with nothing solved) equals `start_of` over the solved names, and so do the
 //!   roots (entry, form, rows).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (all but the second), as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (all but the second), as
 //! tests/front2_start_rule.rs.
 
 #![feature(allocator_api)]
@@ -48,7 +48,7 @@ fn alloc() -> Alloc<'static> {
 
 fn shelf() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let place = format!("{home}/.blaze/v2/toolchain");
+    let place = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(place.clone())).unwrap_or_else(|e| panic!("the toolchain at {place}: {e}"))
 }
 

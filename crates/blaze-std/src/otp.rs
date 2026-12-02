@@ -76,11 +76,7 @@ pub mod base32 {
         Alloc(AllocFailure),
     }
 
-    impl From<AllocFailure> for Base32Error {
-        fn from(err: AllocFailure) -> Self {
-            Base32Error::Alloc(err)
-        }
-    }
+    crate::enum_from!(Base32Error { Alloc(AllocFailure) });
 
     impl fmt::Display for Base32Error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -523,17 +519,7 @@ pub mod pem {
         Alloc(AllocFailure),
     }
 
-    impl From<AllocFailure> for PemError {
-        fn from(err: AllocFailure) -> Self {
-            PemError::Alloc(err)
-        }
-    }
-
-    impl From<fmt::Error> for PemError {
-        fn from(err: fmt::Error) -> Self {
-            PemError::Write(err)
-        }
-    }
+    crate::enum_from!(PemError { Alloc(AllocFailure), Write(fmt::Error) });
 
     impl fmt::Display for PemError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -806,11 +792,7 @@ pub enum OtpError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for OtpError {
-    fn from(err: AllocFailure) -> Self {
-        OtpError::Alloc(err)
-    }
-}
+crate::enum_from!(OtpError { Alloc(AllocFailure) });
 
 impl fmt::Display for OtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

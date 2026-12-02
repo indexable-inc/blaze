@@ -43,18 +43,31 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// always (the build reads the run's lowering), then checked here or read from the check's
     /// record, then tabled the same way. The record arm never calls `check_body`.
     pub(super) fn check_one_key_by(&mut self, key: ItemKey, typer: Typer<'_>) -> Result<Option<(usize, Checked<'static>)>, LazyRefusal> {
+        use blaze_core::wait::Clock as _;
         if let Some(&i) = self.rows.by_key.get(&key)
-            && self.rows.checked[i as usize]
+            && self.rows.is_checked(i as usize)
         {
             return Err(LazyRefusal::AskedTwice { key });
         }
+        self.last_check_timings = crate::seam::CheckTimings::default();
+        let clock = self.clock;
+        let elapsed_ns = |from: Option<core::time::Duration>| -> u64 {
+            match (clock, from) {
+                (Some(c), Some(t0)) => u64::try_from(c.now().saturating_sub(t0).as_nanos()).unwrap_or(u64::MAX),
+                _ => 0,
+            }
+        };
+        let t_open = clock.map(|c| c.now());
         let (target, want) = self.target_of(key)?;
+        self.last_check_timings.open_names_ns = elapsed_ns(t_open);
         let function: Box<str> = self.shown(key).into_boxed_str();
         let prepared = self.prepared;
+        let t_lower = clock.map(|c| c.now());
         let lowered = {
             let mut r = self.records(true);
             lower_made(&mut r, prepared, target)
         };
+        self.last_check_timings.lower_body_ns = elapsed_ns(t_lower);
         let mut made = match lowered {
             Ok(body) => {
                 self.lowerings.count.bodies_lowered += 1;
@@ -73,6 +86,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
             Err(error) => return Err(LazyRefusal::Lower { function, error }),
         };
+        let t_type = clock.map(|c| c.now());
         let checked = match typer {
             Typer::Check => {
                 let checked = if made.typeck.inline_fors.is_empty() {
@@ -110,9 +124,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 checked
             }
         };
+        self.last_check_timings.type_record_ns = elapsed_ns(t_type);
+        let t_facts = clock.map(|c| c.now());
         let i = self.row(key, false)?;
-        self.rows.checked[i] = true;
+        self.rows.mark_checked(i);
         self.table_body_facts(i, key, made, &checked, &function)?;
+        self.last_check_timings.table_facts_ns = elapsed_ns(t_facts);
         Ok(Some((i, checked)))
     }
 
@@ -201,7 +218,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if !has_inline_for {
             return Ok(None);
         }
-        let Some(&orig_key) = self.rows.key.get(orig_i) else {
+        let Some(&orig_key) = self.rows.cols.keys().get(orig_i) else {
             return Ok(None);
         };
         let function = self.shown(orig_key).into_boxed_str();
@@ -214,9 +231,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Ok(None);
         };
         let spec_i = self.push_specialized_row(orig_i, spec.spec_key, &function)?;
-        if let Some(flag) = self.rows.checked.get_mut(spec_i) {
-            *flag = true;
-        }
+        self.rows.mark_checked(spec_i);
         self.counts.checked += 1;
         self.table_body_facts(spec_i, orig_key, spec.body, &spec.checked, &function)?;
         self.inline_for_specs.push(crate::front2::inline_for::SpecRow { orig: orig_key, args: spec.args, row: spec_i });
@@ -227,25 +242,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let i = self.rows.len();
         let idx = u32::try_from(i).map_err(|_| LazyRefusal::Table { function: function.into() })?;
         let missing = || LazyRefusal::Table { function: function.into() };
-        let abi = *self.rows.abi.get(orig_i).ok_or_else(missing)?;
-        let nounwind = *self.rows.nounwind.get(orig_i).ok_or_else(missing)?;
-        let track_caller = *self.rows.track_caller.get(orig_i).ok_or_else(missing)?;
-        let at = *self.rows.at.get(orig_i).ok_or_else(missing)?;
-        let path = *self.rows.path.get(orig_i).ok_or_else(missing)?;
-        let symbol = *self.rows.symbol.get(orig_i).ok_or_else(missing)?;
-        let intrinsic = *self.rows.intrinsic.get(orig_i).ok_or_else(missing)?;
-        self.rows.key.push(spec_key);
-        self.rows.kind.push(FnKind::Free);
-        self.rows.abi.push(abi);
-        self.rows.nounwind.push(nounwind);
-        self.rows.track_caller.push(track_caller);
-        self.rows.at.push(at);
-        self.rows.path.push(path);
-        self.rows.symbol.push(symbol);
-        self.rows.export.push(None);
-        self.rows.intrinsic.push(intrinsic);
-        self.rows.live.push(None);
-        self.rows.checked.push(false);
+        let orig = self.rows.cols.get(orig_i).ok_or_else(missing)?;
+        let row = FnRow {
+            key: spec_key,
+            kind: FnKind::Free,
+            abi: *orig.abi,
+            flags: *orig.flags & !ROW_CHECKED,
+            fn_attrs: *orig.fn_attrs,
+            at: *orig.at,
+            path: *orig.path,
+            symbol: *orig.symbol,
+            export: None,
+            intrinsic: *orig.intrinsic,
+            live: None,
+        };
+        self.rows.cols.push(row);
         self.rows.by_key.insert(spec_key, idx);
         self.counts.rows += 1;
         Ok(i)
@@ -323,7 +334,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// The seam's `done`: row `i`'s body is dropped (its head facts stay).
     pub(super) fn done_row(&mut self, i: usize) {
-        let Some(slot) = self.rows.live.get_mut(i).and_then(Option::take) else { return };
+        let Some(slot) = self.rows.cols.lives_mut().get_mut(i).and_then(Option::take) else { return };
         self.live[slot as usize] = None;
         self.counts.live -= 1;
     }
@@ -403,9 +414,47 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// attached so sibling workers and subsequent worker epochs never re-lower the same head.
     /// `asker` names the step of this file that asked (rule 19): a refusal says who asked which
     /// want for which item.
-    fn make_want(&mut self, want: Want, item: ItemKey, asker: &'static str) -> Result<(), LazyRefusal> {
+    pub(super) fn make_want(&mut self, want: Want, item: ItemKey, asker: &'static str) -> Result<(), LazyRefusal> {
         const MOST_ADT_LENS: u32 = 1024;
+        if self.store.made(want) {
+            return Ok(());
+        }
+        // `MemberFn` and `Members` require their container head (and for trait impls, the trait's
+        // head + members) to be filed in `self.store` before any frozen-head hit returns `Ok(())`;
+        // otherwise `lower_member` -> `own_trait::of_member` fails with `BodyError::NoHead(container)`.
+        match want {
+            Want::MemberFn(container, _) => {
+                let parent = Want::Impl(container);
+                if !self.store.made(parent) {
+                    self.make_want(parent, checker_of(container), asker)?;
+                }
+                if let Some(imp) = self.store.impls.get(&checker_of(container))
+                    && let Some(trait_) = imp.trait_
+                    && let Some(trait_lib) = self.front.keys.library_in(self.front.names, trait_)
+                {
+                    let trait_head = Want::Head(trait_lib);
+                    if !self.store.made(trait_head) {
+                        self.make_want(trait_head, trait_, asker)?;
+                    }
+                    let members = Want::Members(trait_lib);
+                    if !self.store.made(members) {
+                        self.make_want(members, trait_, asker)?;
+                    }
+                }
+            }
+            Want::Members(container) => {
+                let parent = Want::Head(container);
+                if !self.store.made(parent) {
+                    self.make_want(parent, checker_of(container), asker)?;
+                }
+            }
+            _ => {}
+        }
+        if self.store.made(want) {
+            return Ok(());
+        }
         let shared = self.shared();
+        let mut _head_guard = None;
         if let Some(ref shared) = shared
             && !self.store.made(want)
         {
@@ -414,6 +463,34 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let import_cache = cache_guard.get_or_insert_with(|| crate::front2::tables::head::FrozenImportCache::new(alloc));
             if super::try_import_need_from_shared(self.front.names, shared, &self.store, &self.front.keys, want, import_cache, alloc) {
                 return Ok(());
+            }
+            if !crate::front2::tables::seeds::of_the_body(&self.store, want)
+                && let Ok(cell) = crate::front2::tables::head::cell_of(self.front.names, want)
+            {
+                let key = crate::front2::tables::head::want_bytes(cell);
+                match shared.claim_head_guard_for(cell, &key) {
+                    super::shared::HeadGuardOutcome::Hit(bytes) => {
+                        if let Ok(frozen) = crate::front2::tables::head::FrozenHead::read(bytes.as_slice())
+                            && crate::front2::tables::head::file_frozen_cached(
+                                self.front.names,
+                                cell,
+                                frozen,
+                                &self.store,
+                                &self.front.keys,
+                                import_cache,
+                                alloc,
+                            )
+                            .is_ok()
+                            && self.store.made(want)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    super::shared::HeadGuardOutcome::Claimed(guard) => {
+                        _head_guard = Some(guard);
+                    }
+                    super::shared::HeadGuardOutcome::TimedOut => {}
+                }
             }
         }
         let mut lens = 0u32;
@@ -639,19 +716,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let path = self.rows.put(path);
         let symbol = self.rows.put(symbol);
         let export = export.map(|e| self.rows.put(e));
-        self.rows.key.push(key);
-        self.rows.kind.push(kind);
-        self.rows.abi.push(build.abi);
-        self.rows.nounwind.push(build.nounwind);
-        self.rows.track_caller.push(track_caller);
-        self.rows.fn_attrs.push(fn_attrs);
-        self.rows.at.push(at);
-        self.rows.path.push(path);
-        self.rows.symbol.push(symbol);
-        self.rows.export.push(export);
-        self.rows.intrinsic.push(intrinsic);
-        self.rows.live.push(None);
-        self.rows.checked.push(false);
+        self.rows.cols.push(FnRow {
+            key,
+            kind,
+            abi: build.abi,
+            flags: Rows::flags_of(build.nounwind, track_caller, false),
+            fn_attrs,
+            at,
+            path,
+            symbol,
+            export,
+            intrinsic,
+            live: None,
+        });
         self.rows.by_key.insert(key, i as u32);
         self.counts.rows += 1;
         i
@@ -1066,6 +1143,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if let Some(ref shared) = shared
                 && let Some(record) = shared.get_pure_const(k)
             {
+                self.locate_record_statics(&record);
                 if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
                     self.const_values.insert_shift(at, (k, record));
                 }
@@ -1096,7 +1174,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             };
             match made {
                 Ok(record) => {
-                    if let Some(ref shared) = shared {
+                    if let Some(ref shared) = shared
+                        && !self.record_has_foreign_static(&record)
+                    {
                         shared.put_pure_const(k, &record);
                     }
                     if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
@@ -1192,6 +1272,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if let Some(ref shared) = shared
             && let Some((record, kind)) = shared.get_pure_static(item)
         {
+            self.locate_record_statics(&record);
             if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.values.insert(at, (item, record));
             }
@@ -1558,7 +1639,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             self.live[free] = Some(live);
             free
         };
-        self.rows.live[i] = Some(slot as u32);
+        self.rows.cols.lives_mut()[i] = Some(slot as u32);
         self.counts.live += 1;
         Ok(())
     }

@@ -25,7 +25,7 @@
 //!   `tier: 6 of 6 keys moved; the planted key without the tier: caught (6 of 6 equal across tiers)`
 //!
 //! The rungs are edition 2024 with no `core` (no toolchain needed) except where a rung's
-//! edition is a blaze edition, which reads the toolchain's shelf under `$HOME/.blaze/v2`.
+//! edition is a blaze edition, which reads the toolchain's shelf under `$HOME/.blaze`.
 
 #![feature(allocator_api)]
 
@@ -128,7 +128,7 @@ fn walk(files: &[(String, String)], edition: &str, store: &mut dyn CodeStore, ti
 /// read list answered otherwise today) and built again.
 fn walk_reading(files: &[(String, String)], edition: &str, store: &mut dyn CodeStore, tier: TierName, overflow: OverflowChecks, plant: ReadPlant) -> Result<(Vec<Met>, String, usize), String> {
     let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
-    let shelf = edition.starts_with("blaze-").then(|| format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME")));
+    let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN));
     let new = NewFront { package: "ladder", edition, shelf: shelf.as_deref(), overflow };
     let mut run = RecordRun::planted(store, builder_of(tier, overflow, edition), plant, blaze_own::testing::heap().alloc()).map_err(|e| e.to_string())?;
     build_records_new(&views, "src/main.rs", new, &mut run, blaze_own::Alloc::global()).map_err(|e| e.to_string())?;

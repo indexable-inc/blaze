@@ -91,7 +91,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
     let (func, shape, panics, slot_names, refs, statics, thread_locals, vtables) = {
         let mut cx = Cx {
             v: body,
-            from,
+            from: crate::TySource::Borrowed(from),
             item: owner,
             abi: Abi::Rust,
             track: Track::No,

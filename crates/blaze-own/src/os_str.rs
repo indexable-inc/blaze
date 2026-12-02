@@ -81,7 +81,7 @@ impl OsStr {
     /// The bytes as text when they are UTF-8: one validation pass over them (SIMD in core), no
     /// allocation. Not UTF-8 is a [`NotUtf8`] naming where, never a lossy copy.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "core::str::from_utf8 returns Err on invalid UTF-8 and never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn to_str(&self) -> Result<&str, NotUtf8> {
@@ -134,9 +134,10 @@ impl OsStr {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn split_once(&self, byte: u8) -> Option<(&OsStr, &OsStr)> {
-        let at = self.bytes.iter().position(|&each| each == byte)?;
-        let (before, after) = self.bytes.split_at(at);
-        Some((OsStr::from_bytes(before), OsStr::from_bytes(&after[1..])))
+        let at = find_byte(&self.bytes, byte)?;
+        let before = self.bytes.get(..at)?;
+        let rest = self.bytes.get(at.checked_add(1)?..)?;
+        Some((OsStr::from_bytes(before), OsStr::from_bytes(rest)))
     }
 
     /// The rest after `prefix`, when the bytes start with it.
@@ -145,8 +146,58 @@ impl OsStr {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn strip_prefix(&self, prefix: &OsStr) -> Option<&OsStr> {
-        self.bytes.strip_prefix(&prefix.bytes).map(OsStr::from_bytes)
+        strip_byte_prefix(&self.bytes, &prefix.bytes).map(OsStr::from_bytes)
     }
+}
+
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == needle {
+            return Some(i);
+        }
+        let Some(next) = i.checked_add(1) else { break };
+        i = next;
+    }
+    None
+}
+
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = bytes.len();
+    while let Some(prev) = i.checked_sub(1) {
+        i = prev;
+        if bytes.get(i) == Some(&needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[blaze::pure(trusted = "split_at_checked returns sub-slices without mutating state")]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn strip_byte_prefix<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (head, tail) = bytes.split_at_checked(prefix.len())?;
+    (head == prefix).then_some(tail)
+}
+
+#[blaze::pure(trusted = "split_at_checked returns sub-slices without mutating state")]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn strip_byte_suffix<'a>(bytes: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
+    let cut = bytes.len().checked_sub(suffix.len())?;
+    let (init, tail) = bytes.split_at_checked(cut)?;
+    (tail == suffix).then_some(init)
 }
 
 impl AsRef<OsStr> for OsStr {
@@ -306,8 +357,28 @@ impl HostPath {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn file_name(&self) -> Option<&OsStr> {
-        let last = self.parts().filter(|part| part.as_bytes() != b".").last()?;
-        (last.as_bytes() != b"..").then_some(last)
+        let mut bytes = self.as_bytes();
+        loop {
+            while let Some(trimmed) = strip_byte_suffix(bytes, b"/") {
+                bytes = trimmed;
+            }
+            if bytes.is_empty() {
+                return None;
+            }
+            let empty: &[u8] = &[];
+            let (rest, part) = match rfind_byte(bytes, b'/') {
+                None => (empty, bytes),
+                Some(at) => match (bytes.get(..at), at.checked_add(1).and_then(|start| bytes.get(start..))) {
+                    (Some(rest), Some(part)) => (rest, part),
+                    _ => return None,
+                },
+            };
+            if part == b"." {
+                bytes = rest;
+                continue;
+            }
+            return (part != b"..").then(|| OsStr::from_bytes(part));
+        }
     }
 
     /// The path without its last part and the `/`s before it (std's `parent`, by text alone):
@@ -318,26 +389,25 @@ impl HostPath {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn parent(&self) -> Option<&HostPath> {
-        let bytes = self.as_bytes();
-        let mut end = bytes.len();
-        while end > 0 && bytes[end - 1] == b'/' {
-            end -= 1;
+        let mut bytes = self.as_bytes();
+        while let Some(trimmed) = strip_byte_suffix(bytes, b"/") {
+            bytes = trimmed;
         }
-        if end == 0 {
+        if bytes.is_empty() {
             return None;
         }
-        let cut = match bytes[..end].iter().rposition(|&byte| byte == b'/') {
+        let cut = match rfind_byte(bytes, b'/') {
             None => 0,
             Some(at) => {
-                let mut keep = at;
-                while keep > 0 && bytes[keep - 1] == b'/' {
-                    keep -= 1;
+                let mut prefix = bytes.get(..at)?;
+                while let Some(trimmed) = strip_byte_suffix(prefix, b"/") {
+                    prefix = trimmed;
                 }
                 // A rooted path keeps its root.
-                if keep == 0 { 1 } else { keep }
+                if prefix.is_empty() { 1 } else { prefix.len() }
             }
         };
-        Some(HostPath::from_bytes(&bytes[..cut]))
+        Some(HostPath::from_bytes(self.as_bytes().get(..cut)?))
     }
 
     /// The last part's bytes after its last `.`; `None` without one, or when its only `.` is its
@@ -348,9 +418,9 @@ impl HostPath {
     #[blaze::nonblocking]
     pub fn extension(&self) -> Option<&OsStr> {
         let name = self.file_name()?.as_bytes();
-        match name.iter().rposition(|&byte| byte == b'.') {
+        match rfind_byte(name, b'.') {
             Some(0) | None => None,
-            Some(at) => Some(OsStr::from_bytes(&name[at + 1..])),
+            Some(at) => Some(OsStr::from_bytes(at.checked_add(1).and_then(|start| name.get(start..))?)),
         }
     }
 
@@ -363,16 +433,19 @@ impl HostPath {
     #[blaze::nonblocking]
     pub fn strip_prefix(&self, base: &HostPath) -> Option<&HostPath> {
         let mut base_bytes = base.as_bytes();
-        while base_bytes.len() > 1 && base_bytes.last() == Some(&b'/') {
-            base_bytes = &base_bytes[..base_bytes.len() - 1];
+        while base_bytes.len() > 1 {
+            let Some(trimmed) = strip_byte_suffix(base_bytes, b"/") else { break };
+            base_bytes = trimmed;
         }
-        let rest = self.as_bytes().strip_prefix(base_bytes)?;
-        let whole = base_bytes.is_empty() || base_bytes == b"/" || rest.is_empty() || rest[0] == b'/';
+        let mut rest = strip_byte_prefix(self.as_bytes(), base_bytes)?;
+        let whole = base_bytes.is_empty() || base_bytes == b"/" || rest.is_empty() || rest.first() == Some(&b'/');
         if !whole {
             return None;
         }
-        let skip = rest.iter().take_while(|&&byte| byte == b'/').count();
-        Some(HostPath::from_bytes(&rest[skip..]))
+        while let Some(trimmed) = strip_byte_prefix(rest, b"/") {
+            rest = trimmed;
+        }
+        Some(HostPath::from_bytes(rest))
     }
 }
 
@@ -477,7 +550,15 @@ impl<'a> EnvView<'a> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn get(&self, name: &OsStr) -> Option<&'a OsStr> {
-        self.vars.iter().find(|(each, _)| *each == name).map(|(_, value)| *value)
+        let mut i = 0;
+        while let Some(&(each, value)) = self.vars.get(i) {
+            if each == name {
+                return Some(value);
+            }
+            let Some(next) = i.checked_add(1) else { break };
+            i = next;
+        }
+        None
     }
 
     /// The value of `name` as text: `Ok(None)` when unset, `Err` naming where it stops being

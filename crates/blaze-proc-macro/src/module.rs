@@ -341,6 +341,10 @@ pub fn files_digest(files: &mut [(String, Vec<u8>)]) -> String {
     blaze_hex::Hex(&hasher.finish()).to_string()
 }
 
+fn io_err(path: &Path, error: IoError) -> ModuleError {
+    ModuleError::Io { path: PathBuf::from(path), error }
+}
+
 /// Walks `dir` by the one package rule (`served::in_package`), collecting `(raw_rel_bytes, full_path)`
 /// for every regular file and sorting strictly by ascending `raw_rel_bytes` (`/`-separated raw
 /// encoded OS filename bytes, never lossy UTF-8) so ordering is unique and filesystem-independent.
@@ -348,19 +352,18 @@ fn walk_package_entries<'f>(
     dir: &Path,
     frame: &'f bstd::mem::Frame,
 ) -> Result<blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let mut files: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
         blaze_own::Vec::new_in(frame);
     let mut folders: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
         blaze_own::Vec::new_in(frame);
-    folders.push((blaze_own::Vec::new_in(frame), dir.to_path_buf()));
+    folders.push((blaze_own::Vec::new_in(frame), PathBuf::from(dir)));
     while let Some((relative, folder)) = folders.pop() {
-        for entry in read_dir(&folder).map_err(|e| io(&folder, e))? {
-            let entry = entry.map_err(|e| io(&folder, e))?;
+        for entry in read_dir(&folder).map_err(|e| io_err(&folder, e))? {
+            let entry = entry.map_err(|e| io_err(&folder, e))?;
             let file_name = entry.file_name();
             let raw_name = file_name.as_encoded_bytes();
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| io(&path, e))?;
+            let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
             let place = if relative.is_empty() { InPackage::Root } else { InPackage::Beneath };
             if !in_package(raw_name, kind.is_dir(), place) {
                 continue;
@@ -427,17 +430,16 @@ fn stream_file_into_hasher(
 /// for UTF-8 paths and uniquely ordered for distinct non-UTF-8 Unix filenames). Allocates the
 /// returned 64-byte hex digest in `alloc` with zero per-file heap or frame buffering.
 pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) -> Result<blaze_own::String<A>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|e| io(dir, IoError::other(format!("allocating package_files_digest_in frame: {e:?}"))))?;
+        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files_digest_in frame")))?;
     let files = walk_package_entries(dir, &frame)?;
     let mut hasher = FilesHasher::new();
     let mut chunk = [0u8; 64 * 1024];
     for (rel_bytes, full_path) in files.iter() {
-        let mut file = File::open(full_path).map_err(|e| io(full_path, e))?;
-        let expected_len = file.metadata().map_err(|e| io(full_path, e))?.len();
+        let mut file = File::open(full_path).map_err(|e| io_err(full_path, e))?;
+        let expected_len = file.metadata().map_err(|e| io_err(full_path, e))?.len();
         stream_file_into_hasher(&mut hasher, rel_bytes.as_slice(), &mut file, expected_len, &mut chunk)
-            .map_err(|e| io(full_path, e))?;
+            .map_err(|e| io_err(full_path, e))?;
     }
     Ok(hasher.finish_hex_in(alloc))
 }
@@ -447,16 +449,15 @@ pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) 
 /// filenames instead of corrupting them lossily; callers computing a package's digest should use
 /// [`package_files_digest_in`] directly.
 pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|e| io(dir, IoError::other(format!("allocating package_files frame: {e:?}"))))?;
+        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files frame")))?;
     let files = walk_package_entries(dir, &frame)?;
     let mut out = Vec::with_capacity(files.len());
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
             .map(str::to_owned)
-            .map_err(|_| io(path, IoError::new(ErrorKind::InvalidData, "non-UTF-8 path in package_files; use package_files_digest_in")))?;
-        out.push((at, read(path).map_err(|e| io(path, e))?));
+            .map_err(|_| io_err(path, IoError::new(ErrorKind::InvalidData, "non-UTF-8 path in package_files; use package_files_digest_in")))?;
+        out.push((at, read(path).map_err(|e| io_err(path, e))?));
     }
     Ok(out)
 }
@@ -466,16 +467,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
-/// Current proc-macro module identity header (`blaze proc-macro module wasm64 12`): target-bearing
-/// so on-demand `wasm64-blaze-wasip1` self-compiled modules never share a write-once key with
-/// `wasm32-wasip1` bootstrap records (`blaze proc-macro module wasm32 7`) or older records.
-/// Form 10 enables target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1` (Rule 21).
-/// Form 11 links the shim's `getenv` (the host's keyed `env_var`) in place of `wasi_rt`'s: a
-/// form-10 module answered every `std::env::var` unset and recorded no read. It did not hold: std's
-/// call stayed bound to `wasi_rt`'s `getenv`, so form-11 modules answer the same.
-/// Form 12 names the shim's `host_getenv` as `wasi_rt`'s environment reader at `_initialize`
-/// (library/wasi_rt/src/rt/env.rs `__blaze_reactor_environment`): std's `env::var` asks the host.
-pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 12";
+/// Current proc-macro module identity header (`blaze proc-macro module native 1`): host-arch
+/// and OS-keyed native shared library (`module.dylib` on macOS, `module.so` on Linux) executed
+/// directly in-process via `dlopen` + `dlsym` over `BlazePmHostCallbacks`. Stale `.wasm`
+/// records from pre-native homes (`wasm64 12` and earlier) have distinct keys and are never
+/// loaded as native libraries (Rule 21).
+pub const MODULE_HEADER: &str = "blaze proc-macro module native 1";
+
+/// Filename of the compiled native proc-macro shared library inside `<store>/proc-macro/modules/<key>/`.
+pub const NATIVE_MODULE_FILE: &str = if cfg!(target_os = "macos") {
+    "module.dylib"
+} else if cfg!(target_os = "windows") {
+    "module.dll"
+} else {
+    "module.so"
+};
 
 /// Result of comparing a candidate `wasm_graph` unit's feature set against the requested
 /// `host_graph` feature set (`want_sorted_dedup`, sorted and deduplicated).
@@ -751,39 +757,12 @@ pub fn identity(id: &CrateId<'_>) -> String {
         Source::Path { files_sha256 } => format!("files {files_sha256}"),
     };
     format!(
-        // Form 3 (2026-11-18): the profile is an input of the module. A macro's own code reads
-        // `cfg(debug_assertions)` (tempo's `tempo-precompiles-macros` writes its `*_BYTES`
-        // constants only under it), and `check` models cargo's dev profile, where it is on.
-        // Form 2's modules were built without it and are another key.
-        // Form 4 (2026-11-20): the standard library's crates (core, alloc, std, proc_macro and
-        // the rest of std's own workspace) are built WITHOUT debug assertions, and no crate of
-        // the module emits UB checks (`-Zub-checks=no`); the macro crate and its dependencies
-        // keep `cfg(debug_assertions)`. Form 3's std carried both into every call. The builder
-        // (scripts proc_macro_modules.rs) writes the same text.
-        // Form 5 (2026-11-27): wasm64 self-compilation no longer pulls ambient `bstd` (and its
-        // transitive closure) into proc-macro sysroot records unless the unit closure references it.
-        // Form 6 (2026-11-27): proc-macro `_DECLS` and `macros` exports are synthesized after
-        // macro expansion (#2746), invalidating pre-#2746 form-5 records whose `macros` files
-        // missed macro-generated `#[proc_macro*]` exports (e.g. `zerocopy-derive`, `derive_more-impl`).
-        // Form 7 (2026-11-27): `blaze-build` `bind_let_place` uses `adjusted_ty(init)` so
-        // `let S { ref a, ref b } = self;` over a reference place dereferences `self` instead of
-        // projecting off `self`'s stack slot, invalidating stale form-6 `clap_derive` modules.
-        // Form 8 (2026-11-27): wasm64 self-compilation resolves `[target.'cfg(...)'.dependencies]`
-        // against `wasm64-blaze-wasip1` instead of the host triple, invalidating pre-fix form-7 records.
-        // Form 9 (2026-11-27): `blaze-build` `Task::ScopeEnd` / `Task::TempScopeEnd` use adjusted
-        // repr for already-adjusted arm/branch bodies (`Box<T> -> Box<dyn Trait>`, `&T -> &dyn Trait`,
-        // `&[T; N] -> &[T]`), invalidating stale form-8 wasm64 modules (e.g. `snafu-derive`).
-        // Form 10 (2026-11-27): `wasm64-blaze-wasip1` target cfg includes `getrandom_backend="custom"`
-        // matching `library/wasi_rt/src/rt/random.rs` and `.cargo/config.toml` (Rule 21).
-        // Form 11 (2026-11-28): the reactor shim's `getenv` is a root and the module's export
-        // `getenv` (blaze-cli wasm64_compile.rs `emit_wasm64_from_records`), so `std::env::var`
-        // reaches the host's `env_var` and its read is recorded; form-10 modules linked
-        // `wasi_rt`'s `getenv` over an empty `environ` (every read unset, none recorded). (main's
-        // own form 11, an `export_override_crates` binding of `libc::getenv`, also misses here.)
-        // Form 12 (2026-11-28): form 11's exported shim `getenv` was never called (std's
-        // declaration is bound to `wasi_rt`'s definition in the front end); the shim now names
-        // `host_getenv` as `wasi_rt`'s reader at `_initialize`, and form-11 records miss.
-        "{MODULE_HEADER}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder bootstrap\n",
+        // Native form 1: direct in-process native shared library (`module.dylib` on macOS,
+        // `module.so` on Linux), keyed by host arch+OS so stale `.wasm` files from older homes
+        // or cross-architecture libraries never collide (Rule 21).
+        "{MODULE_HEADER}\nhost {}-{}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder native\n",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
         id.name,
         id.version,
         id.deps,
@@ -846,16 +825,27 @@ impl ModuleRecord {
         self.macros.iter().find(|it| it.kind == kind && it.name == name)
     }
 
-    /// The module's wasm, `module.wasm` in its folder, checked against [`Self::wasm_sha256`]:
-    /// what a compile reads, once, and drops when it is done. Not kept here (the type's docs).
-    pub fn wasm(&self) -> Result<Vec<u8>, ModuleError> {
-        let path = self.dir.join("module.wasm");
-        let wasm = std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })?;
-        let found = sha256_hex(&wasm);
+    /// Path to the native shared library (`module.dylib` on macOS, `module.so` on Linux) in
+    /// this record's folder.
+    pub fn module_path(&self) -> PathBuf {
+        self.dir.join(NATIVE_MODULE_FILE)
+    }
+
+    /// Reads the native shared library bytes at [`Self::module_path`] and verifies their
+    /// SHA-256 against [`Self::wasm_sha256`].
+    pub fn module_bytes(&self) -> Result<Vec<u8>, ModuleError> {
+        let path = self.module_path();
+        let bytes = std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })?;
+        let found = sha256_hex(&bytes);
         if found != self.wasm_sha256 {
             return Err(ModuleError::Digest { key: self.key.clone(), held: self.wasm_sha256.clone(), found });
         }
-        Ok(wasm)
+        Ok(bytes)
+    }
+
+    /// Alias for [`Self::module_bytes`] preserved for callers using the legacy name.
+    pub fn wasm(&self) -> Result<Vec<u8>, ModuleError> {
+        self.module_bytes()
     }
 }
 
@@ -881,7 +871,7 @@ impl core::fmt::Display for ModuleError {
             ),
             ModuleError::Io { path, error } => write!(f, "{}: {error}", path.display()),
             ModuleError::Digest { key, held, found } => {
-                write!(f, "module {key}: its wasm-sha256 says {held}, its module.wasm is {found}")
+                write!(f, "module {key}: its recorded digest says {held}, its {} is {found}", NATIVE_MODULE_FILE)
             }
             ModuleError::Macros { key, line } => write!(f, "module {key}: `macros` has the line {line:?}, which lists no macro"),
         }
@@ -890,13 +880,28 @@ impl core::fmt::Display for ModuleError {
 
 impl core::error::Error for ModuleError {}
 
-/// Whether `store` holds `id`'s module, by its key: the wasm's digest as the record states it,
-/// the module's bytes not read. What a command that expands nothing asks; a compile checks the
-/// bytes when it reads them ([`ModuleRecord::wasm`]). A module is wasm or it is missing: no other
-/// file in the record's folder makes one (rules 1 and 9: no host route).
+fn native_dylib_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "native.dylib"
+    } else if cfg!(target_os = "windows") {
+        "native.dll"
+    } else {
+        "native.so"
+    }
+}
+
+/// Whether `store` holds `id`'s module, by its key: returns `(key, sha256_hex)`.
 pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), ModuleError> {
     let key = module_key(id);
-    let path = store.join("proc-macro/modules").join(&key).join("wasm-sha256");
+    let dir = store.join("proc-macro/modules").join(&key);
+    let dylib_digest = dir.join("dylib-sha256");
+    if let Ok(held) = std::fs::read(&dylib_digest) {
+        if dir.join(native_dylib_filename()).is_file() {
+            return Ok((key, String::from_utf8_lossy(&held).trim().to_owned()));
+        }
+    }
+    let module_digest = dir.join("module-sha256");
+    let path = if module_digest.is_file() { module_digest } else { dir.join("wasm-sha256") };
     match std::fs::read(&path) {
         Ok(held) => Ok((key, String::from_utf8_lossy(&held).trim().to_owned())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ModuleError::Missing { name: id.name.to_owned(), version: id.version.to_owned(), key }),
@@ -911,11 +916,14 @@ pub fn read_module(store: &Path, id: &CrateId<'_>) -> Result<ModuleRecord, Modul
 
 /// The record for `key` (`name` `version`) in `store`. Used both on initial registration
 /// ([`read_module`]) and when a `MacroModule` task self-compiles and publishes the module later
-/// in the same command. The wasm is not read here: a compile reads and checks it
-/// ([`ModuleRecord::wasm`]).
+/// in the same command.
 pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) -> Result<ModuleRecord, ModuleError> {
     let dir = store.join("proc-macro/modules").join(&key);
-    if !dir.join("wasm-sha256").exists() {
+    let native_path = dir.join(native_dylib_filename());
+    let is_native = dir.join("dylib-sha256").is_file() && native_path.is_file();
+    let has_module_digest = dir.join("module-sha256").is_file();
+    let has_wasm_digest = dir.join("wasm-sha256").is_file();
+    if !is_native && !has_module_digest && !has_wasm_digest {
         return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
     }
     let read = |file: &str| -> Result<Vec<u8>, ModuleError> {
@@ -923,7 +931,14 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })
     };
     let text = |file: &str| -> Result<String, ModuleError> { Ok(String::from_utf8_lossy(&read(file)?).into_owned()) };
-    let held = text("wasm-sha256")?.trim().to_owned();
+    let digest_name = if is_native {
+        "dylib-sha256"
+    } else if has_module_digest {
+        "module-sha256"
+    } else {
+        "wasm-sha256"
+    };
+    let held = text(digest_name)?.trim().to_owned();
     let mut macros = Vec::new();
     for line in text("macros")?.lines() {
         let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
@@ -949,10 +964,14 @@ mod lock_tests;
 
 #[cfg(test)]
 mod header_tests {
+    use std::{env, fs, process};
+    #[cfg(unix)]
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
     use super::*;
 
     #[test]
-    fn proc_macro_module_identity_uses_form_12_and_misses_stale_form_11_through_4_store_entries() {
+    fn proc_macro_module_identity_uses_native_form_1_and_misses_stale_wasm_store_entries() {
         let id = CrateId {
             name: "demo_derive",
             version: "0.1.0",
@@ -960,80 +979,66 @@ mod header_tests {
             deps: "deps-hash",
             features: &["default"],
         };
-        let cur_identity = identity(&id);
-        assert_eq!(MODULE_HEADER, "blaze proc-macro module wasm64 12");
-        let v11_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 11", 1);
-        let v11_w64_key = sha256_hex(v11_w64_identity.as_bytes());
-        assert_ne!(v11_w64_key, module_key(&id), "wasm64 form 12 key must differ from stale form 11 (uncalled shim getenv) key");
-        assert_eq!(cur_identity.lines().next(), Some(MODULE_HEADER));
-        let v10_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 10", 1);
-        let v10_w64_key = sha256_hex(v10_w64_identity.as_bytes());
-        assert_ne!(v10_w64_key, module_key(&id), "wasm64 form 11 key must differ from stale form 10 (wasi_rt getenv) key");
-        let v9_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 9", 1);
-        let v8_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 8", 1);
-        let v7_w32_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm32 7", 1);
-        let v7_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 7", 1);
-        let v6_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 6", 1);
-        let v5_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 5", 1);
-        let v4_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 4", 1);
-        let v9_w64_key = sha256_hex(v9_w64_identity.as_bytes());
-        let v8_w64_key = sha256_hex(v8_w64_identity.as_bytes());
-        let v7_w32_key = sha256_hex(v7_w32_identity.as_bytes());
-        let v7_key = sha256_hex(v7_identity.as_bytes());
-        let v6_key = sha256_hex(v6_identity.as_bytes());
-        let v5_key = sha256_hex(v5_identity.as_bytes());
-        let v4_key = sha256_hex(v4_identity.as_bytes());
-        let cur_key = module_key(&id);
-        assert_ne!(v9_w64_key, cur_key, "wasm64 form 10 key must differ from stale wasm64 form 9 key");
-        assert_ne!(v8_w64_key, cur_key, "wasm64 form 10 key must differ from stale wasm64 form 8 key");
-        assert_ne!(v7_w32_key, cur_key, "wasm64 form 10 key must differ from wasm32 bootstrap form 7 key");
-        assert_ne!(v7_key, cur_key, "form 10 key must differ from stale form 7 key");
-        assert_ne!(v6_key, cur_key, "form 10 key must differ from stale form 6 key");
-        assert_ne!(v5_key, cur_key, "form 10 key must differ from stale form 5 key");
-        assert_ne!(v4_key, cur_key, "form 10 key must differ from stale form 4 key");
+        let native_identity = identity(&id);
+        assert_eq!(MODULE_HEADER, "blaze proc-macro module native 1");
+        assert_eq!(native_identity.lines().next(), Some(MODULE_HEADER));
+        let host_line = format!("host {}-{}", std::env::consts::ARCH, std::env::consts::OS);
+        assert!(native_identity.lines().any(|l| l == host_line), "native identity must carry host arch+os");
+        let stale_headers = [
+            "blaze proc-macro module wasm64 12",
+            "blaze proc-macro module wasm64 11",
+            "blaze proc-macro module wasm64 10",
+            "blaze proc-macro module wasm64 9",
+            "blaze proc-macro module wasm64 8",
+            "blaze proc-macro module wasm32 7",
+            "blaze proc-macro module 7",
+            "blaze proc-macro module 6",
+            "blaze proc-macro module 5",
+            "blaze proc-macro module 4",
+        ];
+        let native_key = module_key(&id);
+        let stale_entries: Vec<(String, String)> = stale_headers
+            .iter()
+            .map(|h| {
+                let text = native_identity.replacen(MODULE_HEADER, h, 1);
+                let key = sha256_hex(text.as_bytes());
+                assert_ne!(key, native_key, "native form 1 key must differ from stale {h}");
+                (key, text)
+            })
+            .collect();
 
-        use std::{env, fs, process};
-        let store = env::temp_dir().join(format!("blaze-pm-module-v11-test-{}", process::id()));
+        let store = env::temp_dir().join(format!("blaze-pm-module-native1-test-{}", process::id()));
         let _ = fs::remove_dir_all(&store);
-        let write_entry = |dir: &Path, id_text: &str, digest: &str, macros: &str| {
+        let write_entry = |dir: &Path, id_text: &str, digest_file: &str, digest: &str, macros: &str| {
             fs::create_dir_all(dir).expect("create module dir");
             for (name, body) in [
                 ("identity", id_text),
-                ("wasm-sha256", digest),
+                (digest_file, digest),
                 ("macros", macros),
                 ("decls", "__rustc_proc_macro_decls_blaze__\n"),
             ] {
                 fs::write(dir.join(name), body).expect(name);
             }
         };
-        for (stale_key, stale_identity, stale_digest) in [
-            (&v4_key, &v4_identity, "deadbeef\n"),
-            (&v5_key, &v5_identity, "feedface\n"),
-            (&v6_key, &v6_identity, "badc0ffe\n"),
-            (&v7_key, &v7_identity, "01234567\n"),
-            (&v7_w32_key, &v7_w32_identity, "76543210\n"),
-            (&v8_w64_key, &v8_w64_identity, "89abcdef\n"),
-            (&v9_w64_key, &v9_w64_identity, "fedcba98\n"),
-            (&v10_w64_key, &v10_w64_identity, "0badf00d\n"),
-            (&v11_w64_key, &v11_w64_identity, "0ddba11e\n"),
-        ] {
-            write_entry(&store.join("proc-macro/modules").join(stale_key), stale_identity, stale_digest, "");
+        for (i, (stale_key, stale_identity)) in stale_entries.iter().enumerate() {
+            write_entry(&store.join("proc-macro/modules").join(stale_key), stale_identity, "wasm-sha256", &format!("dead{i:04}\n"), "");
         }
 
-        // Lookup by current wasm64 form 10 misses stale wasm64 form 9..8, wasm32 form 7, and form 7..4 directories cleanly.
-        assert!(matches!(find_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &cur_key));
-        assert!(matches!(read_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &cur_key));
+        // Lookup by current native form 1 misses stale wasm64/wasm32/form 4..12 directories cleanly.
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &native_key));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &native_key));
 
-        // Publishing form 10 alongside stale form 9..4 resolves uniquely to form 10.
-        let cur_dir = store.join("proc-macro/modules").join(&cur_key);
-        write_entry(&cur_dir, &cur_identity, "cafebabe\n", "0 derive Demo\n");
+        // Publishing native form 1 alongside stale entries resolves uniquely to native form 1.
+        let native_dir = store.join("proc-macro/modules").join(&native_key);
+        write_entry(&native_dir, &native_identity, "module-sha256", "cafebabe\n", "0 derive Demo\n");
 
-        let (found_key, digest) = find_module(&store, &id).expect("find v10 module");
-        assert_eq!(found_key, cur_key);
+        let (found_key, digest) = find_module(&store, &id).expect("find native v1 module");
+        assert_eq!(found_key, native_key);
         assert_eq!(digest, "cafebabe");
-        let rec = read_module(&store, &id).expect("read v10 module");
-        assert_eq!(rec.key, cur_key);
+        let rec = read_module(&store, &id).expect("read native v1 module");
+        assert_eq!(rec.key, native_key);
         assert_eq!(rec.wasm_sha256, "cafebabe");
+        assert_eq!(rec.module_path(), native_dir.join(NATIVE_MODULE_FILE));
         assert_eq!(rec.macros.len(), 1);
         assert_eq!(rec.macros[0].name, "Demo");
 
@@ -1316,37 +1321,43 @@ mod header_tests {
 
     #[test]
     fn streaming_files_digest_and_package_files_digest_match_exact_wire_format() {
-        let dir = std::env::temp_dir().join(format!("blaze-module-streaming-digest-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src/nested")).expect("mkdir src/nested");
-        std::fs::create_dir_all(dir.join("target/ignored")).expect("mkdir target");
-        std::fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"demo\"\n").expect("write Cargo.toml");
-        std::fs::write(dir.join("src/lib.rs"), b"pub fn a() -> u32 { 1 }\n").expect("write src/lib.rs");
-        std::fs::write(dir.join("src/nested/mod.rs"), b"pub const X: &[u8] = b\"\x00\xff\";\n").expect("write nested");
-        std::fs::write(dir.join("target/ignored/out.bin"), b"must be excluded").expect("write ignored");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir().join(format!("blaze-module-streaming-digest-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["src/nested", "target/ignored"] {
+            fs::create_dir_all(dir.join(sub)).expect("mkdir");
+        }
+        for (rel, body) in [
+            ("Cargo.toml", &b"[package]\nname = \"demo\"\n"[..]),
+            ("src/lib.rs", &b"pub fn a() -> u32 { 1 }\n"[..]),
+            ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
+            ("target/ignored/out.bin", &b"must be excluded"[..]),
+        ] {
+            fs::write(dir.join(rel), body).expect("write");
+        }
 
         // Reference oracle using explicit `path || 0u8 || len_le64 || bytes` concatenation.
-        let mut expected_entries = vec![
+        let mut expected_entries = [
             ("Cargo.toml", &b"[package]\nname = \"demo\"\n"[..]),
             ("src/lib.rs", &b"pub fn a() -> u32 { 1 }\n"[..]),
             ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
         ];
         expected_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut wire = Vec::new();
+        let mut wire = blaze_own::Vec::new_in(alloc);
         for (path, bytes) in &expected_entries {
             wire.extend_from_slice(path.as_bytes());
             wire.push(0);
             wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             wire.extend_from_slice(bytes);
         }
-        let oracle = sha256_hex(&wire);
+        let oracle = sha256_hex(wire.as_slice());
 
         // `files_digest` (unsorted input) must match oracle bit-for-bit.
-        let mut unsorted: Vec<(String, Vec<u8>)> = expected_entries
-            .iter()
-            .rev()
-            .map(|(p, b)| ((*p).to_owned(), (*b).to_vec()))
-            .collect();
+        let mut unsorted = [
+            ("src/nested/mod.rs".to_owned(), b"pub const X: &[u8] = b\"\x00\xff\";\n".to_vec()),
+            ("src/lib.rs".to_owned(), b"pub fn a() -> u32 { 1 }\n".to_vec()),
+            ("Cargo.toml".to_owned(), b"[package]\nname = \"demo\"\n".to_vec()),
+        ];
         assert_eq!(files_digest(&mut unsorted), oracle);
 
         // `package_files` + `files_digest` must match oracle.
@@ -1354,7 +1365,6 @@ mod header_tests {
         assert_eq!(files_digest(&mut collected), oracle);
 
         // `FilesHasher::finish_hex_in` and `package_files_digest_in` must match oracle as well.
-        let alloc = blaze_own::testing::heap().alloc();
         let mut hasher = FilesHasher::new();
         for (path, bytes) in &expected_entries {
             hasher.update_file(path, bytes);
@@ -1362,31 +1372,30 @@ mod header_tests {
         assert_eq!(hasher.finish_hex_in(alloc).as_str(), oracle);
         assert_eq!(package_files_digest_in(&dir, alloc).expect("package_files_digest_in").as_str(), oracle);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn package_files_digest_in_orders_colliding_non_utf8_paths_canonically() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-        let dir = std::env::temp_dir().join(format!("blaze-module-non-utf8-order-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir().join(format!("blaze-module-non-utf8-order-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
         // Both filenames collapse to `bad_\u{FFFD}.rs` under `to_string_lossy()`, so raw byte
         // ordering (`0xfe < 0xff`) must distinguish and order them deterministically.
-        std::fs::write(dir.join(OsStr::from_bytes(b"bad_\xff.rs")), b"ff-bytes").expect("write ff");
-        std::fs::write(dir.join(OsStr::from_bytes(b"bad_\xfe.rs")), b"fe-bytes").expect("write fe");
+        for (raw, body) in [(&b"bad_\xff.rs"[..], &b"ff-bytes"[..]), (&b"bad_\xfe.rs"[..], &b"fe-bytes"[..])] {
+            fs::write(dir.join(OsStr::from_bytes(raw)), body).expect("write non-utf8");
+        }
 
-        let mut wire = Vec::new();
+        let mut wire = blaze_own::Vec::new_in(alloc);
         for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
             wire.extend_from_slice(rel);
             wire.push(0);
             wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             wire.extend_from_slice(bytes);
         }
-        let oracle = sha256_hex(&wire);
-        let alloc = blaze_own::testing::heap().alloc();
+        let oracle = sha256_hex(wire.as_slice());
         assert_eq!(
             package_files_digest_in(&dir, alloc).expect("digest").as_str(),
             oracle,
@@ -1394,32 +1403,36 @@ mod header_tests {
         );
         // Legacy UTF-8 `package_files` refuses non-UTF-8 names loudly instead of corrupting them lossily.
         assert!(package_files(&dir).is_err(), "package_files must refuse non-UTF-8 paths instead of lossy replacement");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn chunked_file_streaming_matches_update_file_bytes_and_detects_size_mismatch() {
-        let payload: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut payload = blaze_own::Vec::with_capacity_in(200_000, alloc);
+        for i in 0..200_000usize {
+            payload.push((i.wrapping_mul(31) & 0xff) as u8);
+        }
         let mut expected = FilesHasher::new();
-        expected.update_file_bytes(b"assets/large.bin", &payload);
+        expected.update_file_bytes(b"assets/large.bin", payload.as_slice());
 
         let mut streamed = FilesHasher::new();
         let mut small_chunk = [0u8; 4096];
-        let mut cursor = std::io::Cursor::new(&payload);
+        let mut cursor = payload.as_slice();
         stream_file_into_hasher(&mut streamed, b"assets/large.bin", &mut cursor, payload.len() as u64, &mut small_chunk)
             .expect("chunked streaming must succeed when observed length matches expected_len");
         assert_eq!(streamed.finish(), expected.finish(), "chunked streaming digest must match update_file_bytes bit-for-bit");
 
         // Negative control 1: file grew beyond declared metadata length.
         let mut grew = FilesHasher::new();
-        let mut cur_grew = std::io::Cursor::new(&payload);
+        let mut cur_grew = payload.as_slice();
         let err_grew = stream_file_into_hasher(&mut grew, b"assets/large.bin", &mut cur_grew, (payload.len() - 1) as u64, &mut small_chunk)
             .expect_err("file growth beyond expected_len must fail");
         assert_eq!(err_grew.kind(), ErrorKind::InvalidData);
 
         // Negative control 2: file shrank below declared metadata length.
         let mut shrank = FilesHasher::new();
-        let mut cur_shrank = std::io::Cursor::new(&payload);
+        let mut cur_shrank = payload.as_slice();
         let err_shrank = stream_file_into_hasher(&mut shrank, b"assets/large.bin", &mut cur_shrank, (payload.len() + 1) as u64, &mut small_chunk)
             .expect_err("file shrink below expected_len must fail");
         assert_eq!(err_shrank.kind(), ErrorKind::UnexpectedEof);

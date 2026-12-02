@@ -38,8 +38,9 @@ use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
     AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MNote, MOp, MReg, MShift,
-    MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, mverify,
+    MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp,
 };
+use super::mfunc::mverify;
 
 // -----------------------------------------------------------------------------
 // Constants & Zero-`as` Numeric Helpers
@@ -1811,6 +1812,26 @@ impl SpillSlots {
 // Rewrite Builder & Spill / Remat / ParallelCopy Emission Helpers
 // -----------------------------------------------------------------------------
 
+/// Bit-packed per-spill-slot access flags for [`RewriteOut`] soundness verification.
+#[derive(Clone, Copy)]
+struct SpillFlags(u8);
+
+impl SpillFlags {
+    const NONE: Self = Self(0);
+    const READ: u8 = 1 << 0;
+    const WRITTEN: u8 = 1 << 1;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+}
+
 struct RewriteOut<'a> {
     ops: Vec<MOp, Alloc<'a>>,
     flags: Vec<MInstFlags, Alloc<'a>>,
@@ -1819,8 +1840,7 @@ struct RewriteOut<'a> {
     note_idx: Vec<u32, Alloc<'a>>,
     notes: Vec<MNote, Alloc<'a>>,
     spill_base_off: u32,
-    spill_read: Vec<bool, Alloc<'a>>,
-    spill_written: Vec<bool, Alloc<'a>>,
+    spill_flags: Vec<SpillFlags, Alloc<'a>>,
 }
 
 /// Whether `[SP + off]` fits in a single unsigned-scaled `ldr`/`str` without `addr_scratch`.
@@ -1870,11 +1890,9 @@ impl<'a> RewriteOut<'a> {
             notes.push(n);
         }
         let n_slots = to_idx(spill_bytes / 8).saturating_add(1);
-        let mut spill_read = Vec::with_capacity_in(n_slots, alloc);
-        let mut spill_written = Vec::with_capacity_in(n_slots, alloc);
+        let mut spill_flags = Vec::with_capacity_in(n_slots, alloc);
         for _ in 0..n_slots {
-            spill_read.push(false);
-            spill_written.push(false);
+            spill_flags.push(SpillFlags::NONE);
         }
         Self {
             ops: Vec::with_capacity_in(cap, alloc),
@@ -1884,26 +1902,25 @@ impl<'a> RewriteOut<'a> {
             note_idx: Vec::with_capacity_in(cap, alloc),
             notes,
             spill_base_off,
-            spill_read,
-            spill_written,
+            spill_flags,
         }
     }
 
     #[inline]
     fn mark_spill_read(&mut self, off: u32) {
         if let Some(rel) = off.checked_sub(self.spill_base_off)
-            && let Some(slot) = self.spill_read.get_mut(to_idx(rel / 8))
+            && let Some(slot) = self.spill_flags.get_mut(to_idx(rel / 8))
         {
-            *slot = true;
+            slot.set(SpillFlags::READ);
         }
     }
 
     #[inline]
     fn mark_spill_written(&mut self, off: u32) {
         if let Some(rel) = off.checked_sub(self.spill_base_off)
-            && let Some(slot) = self.spill_written.get_mut(to_idx(rel / 8))
+            && let Some(slot) = self.spill_flags.get_mut(to_idx(rel / 8))
         {
-            *slot = true;
+            slot.set(SpillFlags::WRITTEN);
         }
     }
 
@@ -2965,6 +2982,65 @@ fn rewrite_three_spilled_gpr_op(
 // Main Linear-Time SSA Register Allocator Entry Point
 // -----------------------------------------------------------------------------
 
+/// Bit-packed per-block boolean flags for [`allocate_mfunc`].
+#[derive(Clone, Copy)]
+struct BlockRaFlags(u8);
+
+impl BlockRaFlags {
+    const NONE: Self = Self(0);
+    const HAS_BACKEDGE: u8 = 1 << 0;
+    const IN_WORKLIST: u8 = 1 << 1;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    fn clear(&mut self, bit: u8) {
+        self.0 &= !bit;
+    }
+}
+
+blaze_own::soa! {
+    #[derive(Clone, Copy)]
+    struct BlockRaRow, BlockRaSoa, BlockRaRef {
+        lin_range: (u32, u32) => lin_ranges / lin_ranges_mut,
+        ord_pos: u32 => ord_pos / ord_pos_mut,
+        flags: BlockRaFlags => flags / flags_mut,
+        is_hot: bool => is_hot / is_hot_mut,
+    }
+}
+
+blaze_own::soa! {
+    #[derive(Clone, Copy)]
+    struct BlockPhysRow, BlockPhysSoa, BlockPhysRef {
+        col0: u64 => col0 / col0_mut,
+        col1: u64 => col1 / col1_mut,
+        col2: u64 => col2 / col2_mut,
+        col3: u64 => col3 / col3_mut,
+    }
+}
+
+blaze_own::soa! {
+    #[derive(Clone, Copy)]
+    struct VRegRaRow, VRegRaSoa, VRegRaRef {
+        def_stamp: u32 => def_stamps / def_stamps_mut,
+        use_stamp: u32 => use_stamps / use_stamps_mut,
+        to_global: u32 => to_globals / to_globals_mut,
+        meta: VRegMeta => metas / metas_mut,
+        range_head: u32 => range_heads / range_heads_mut,
+        alloc_loc: AllocLoc => alloc_locs / alloc_locs_mut,
+        copy_cursor: u32 => copy_cursors / copy_cursors_mut,
+        copy_edge_len: u16 => copy_edge_lens / copy_edge_lens_mut,
+    }
+}
+
 /// Allocates physical AArch64 registers for an SSA [`MFunc`], lowering all [`VReg`]s and
 /// [`MOp::ParallelCopy`]s in place, setting `func.is_ssa = false`, and returning exact
 /// [`CallClobbers`], callee-saved register masks, stack spill size, and telemetry.
@@ -3007,14 +3083,12 @@ pub fn allocate_mfunc<'a>(
     // -------------------------------------------------------------------------
     // Phase 1: Linearize instructions in `block_order` & inspect calls / SP / FP
     // -------------------------------------------------------------------------
-    let mut block_lin_range: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut block_ord_pos: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut block_has_backedge: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        block_lin_range.push((0, 0));
-        block_ord_pos.push(NONE_U32);
-        block_has_backedge.push(false);
-    }
+    let mut block_ra: BlockRaSoa<Alloc<'a>> = BlockRaSoa::from_elem_in(
+        BlockRaRow { lin_range: (0, 0), ord_pos: NONE_U32, flags: BlockRaFlags::NONE, is_hot: false },
+        n_blocks,
+        alloc,
+    );
+    let (block_lin_range, block_ord_pos, block_flags, block_is_hot) = block_ra.columns_mut();
 
     let mut lin_to_orig: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(func.ops.len(), alloc);
     let mut call_sites: Vec<CallSite, Alloc<'a>> = Vec::new_in(alloc);
@@ -3026,7 +3100,7 @@ pub fn allocate_mfunc<'a>(
 
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         let b = to_idx(blk.0);
-        slice_set(&mut block_ord_pos, b, u32_of(ord_pos).unwrap_or(NONE_U32));
+        slice_set(block_ord_pos, b, u32_of(ord_pos).unwrap_or(NONE_U32));
         let lin_s = u32_of(lin_to_orig.len()).ok_or(MRaError::FunctionTooLarge)?;
         let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
         for orig in to_idx(orig_s)..to_idx(orig_e) {
@@ -3060,19 +3134,21 @@ pub fn allocate_mfunc<'a>(
             }
         }
         let lin_e = u32_of(lin_to_orig.len()).ok_or(MRaError::FunctionTooLarge)?;
-        slice_set(&mut block_lin_range, b, (lin_s, lin_e));
+        slice_set(block_lin_range, b, (lin_s, lin_e));
     }
 
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        let pos = slice_at(&block_ord_pos, b, NONE_U32);
+        let pos = slice_at(block_ord_pos, b, NONE_U32);
         if pos == NONE_U32 {
             continue;
         }
         for &succ in func.block_succs(blk) {
-            let sp = slice_at(&block_ord_pos, to_idx(succ.0), NONE_U32);
+            let sp = slice_at(block_ord_pos, to_idx(succ.0), NONE_U32);
             if sp != NONE_U32 && sp <= pos {
-                slice_set(&mut block_has_backedge, b, true);
+                if let Some(f) = block_flags.get_mut(b) {
+                    f.set(BlockRaFlags::HAS_BACKEDGE);
+                }
                 break;
             }
         }
@@ -3089,20 +3165,16 @@ pub fn allocate_mfunc<'a>(
     // -------------------------------------------------------------------------
     // Phase 2: Forward `phys_def_reach` + Bounded Backward Liveness (`VReg` & `PReg`)
     // -------------------------------------------------------------------------
-    let mut phys_reach_in: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut phys_reach_out: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut block_phys_gen: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut block_phys_kill: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        phys_reach_in.push(0);
-        phys_reach_out.push(0);
-        block_phys_gen.push(0);
-        block_phys_kill.push(0);
-    }
+    let mut block_phys: BlockPhysSoa<Alloc<'a>> = BlockPhysSoa::from_elem_in(
+        BlockPhysRow { col0: 0, col1: 0, col2: 0, col3: 0 },
+        n_blocks,
+        alloc,
+    );
+    let (phys_reach_in, phys_reach_out, block_phys_gen, block_phys_kill) = block_phys.columns_mut();
 
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+        let (ls, le) = slice_at(block_lin_range, b, (0, 0));
         let mut phys_gen: u64 = 0;
         let mut kill: u64 = 0;
         for p in to_idx(ls)..to_idx(le) {
@@ -3120,8 +3192,8 @@ pub fn allocate_mfunc<'a>(
                 kill |= clob;
             }
         }
-        slice_set(&mut block_phys_gen, b, phys_gen);
-        slice_set(&mut block_phys_kill, b, kill);
+        slice_set(block_phys_gen, b, phys_gen);
+        slice_set(block_phys_kill, b, kill);
     }
 
     // Bounded forward dataflow for `phys_def_reach` (tells `Bl`/`Blr`/`Ret` which arg/ret regs are written).
@@ -3138,15 +3210,15 @@ pub fn allocate_mfunc<'a>(
             let b = to_idx(blk.0);
             let mut in_mask: u64 = 0;
             for &pred in func.block_preds(blk) {
-                in_mask |= slice_at(&phys_reach_out, to_idx(pred.0), 0);
+                in_mask |= slice_at(phys_reach_out, to_idx(pred.0), 0);
             }
             let out_mask =
-                slice_at(&block_phys_gen, b, 0) | (in_mask & !slice_at(&block_phys_kill, b, 0));
-            if in_mask != slice_at(&phys_reach_in, b, 0)
-                || out_mask != slice_at(&phys_reach_out, b, 0)
+                slice_at(block_phys_gen, b, 0) | (in_mask & !slice_at(block_phys_kill, b, 0));
+            if in_mask != slice_at(phys_reach_in, b, 0)
+                || out_mask != slice_at(phys_reach_out, b, 0)
             {
-                slice_set(&mut phys_reach_in, b, in_mask);
-                slice_set(&mut phys_reach_out, b, out_mask);
+                slice_set(phys_reach_in, b, in_mask);
+                slice_set(phys_reach_out, b, out_mask);
                 changed = true;
             }
         }
@@ -3171,8 +3243,8 @@ pub fn allocate_mfunc<'a>(
     let ret_allowed_mask = (u64::from(func.ret_live_gprs) & 0xff) | (0xffu64 << 32);
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
-        let mut reach = slice_at(&phys_reach_in, b, 0);
+        let (ls, le) = slice_at(block_lin_range, b, (0, 0));
+        let mut reach = slice_at(phys_reach_in, b, 0);
         for p in to_idx(ls)..to_idx(le) {
             let orig_u32 = slice_at(&lin_to_orig, p, 0);
             let orig = to_idx(orig_u32);
@@ -3195,34 +3267,47 @@ pub fn allocate_mfunc<'a>(
     // Prune liveness to upward-exposed (cross-block) `VReg`s and compute per-block `PReg` use/def
     // masks in one pass. A `VReg` never upward-exposed in any block is strictly block-local and
     // can never appear in `live_in` or `live_out` of any block.
-    let mut def_stamp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    let mut use_stamp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    let mut vreg_to_global: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    for _ in 0..n_vregs {
-        def_stamp.push(0);
-        use_stamp.push(0);
-        vreg_to_global.push(NONE_U32);
+    let mut vreg_ra: VRegRaSoa<Alloc<'a>> = VRegRaSoa::with_capacity_in(n_vregs, alloc);
+    for &cls in func.vreg_class.iter() {
+        vreg_ra.push(VRegRaRow {
+            def_stamp: 0,
+            use_stamp: 0,
+            to_global: NONE_U32,
+            meta: VRegMeta::new(cls),
+            range_head: NONE_U32,
+            alloc_loc: AllocLoc::Unassigned,
+            copy_cursor: 0,
+            copy_edge_len: 0,
+        });
     }
+    let (
+        def_stamp,
+        use_stamp,
+        vreg_to_global,
+        vreg_meta,
+        vreg_range_heads,
+        alloc_loc,
+        copy_cursor,
+        copy_edge_len,
+    ) = vreg_ra.columns_mut();
+
     let mut global_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     // Deduplicated `(g, b_u32)` pairs for upward-exposed uses of global `VReg`s.
     let mut upward_uses: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
 
-    let mut p_use: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut p_def: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut p_live_in: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut p_live_out: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        p_use.push(0);
-        p_def.push(0);
-        p_live_in.push(0);
-        p_live_out.push(0);
-    }
+    // Reuse `block_phys` columns for backward physical-register liveness (`phys_reach_*` is dead).
+    phys_reach_in.fill(0);
+    phys_reach_out.fill(0);
+    block_phys_gen.fill(0);
+    block_phys_kill.fill(0);
+    let (p_use, p_def, p_live_in, p_live_out) =
+        (phys_reach_in, phys_reach_out, block_phys_gen, block_phys_kill);
 
     for (ord_idx, &blk) in func.block_order.iter().enumerate() {
         let b = to_idx(blk.0);
         let b_u32 = blk.0;
         let stamp = u32_of(ord_idx.saturating_add(1)).ok_or(MRaError::FunctionTooLarge)?;
-        let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+        let (ls, le) = slice_at(block_lin_range, b, (0, 0));
         let mut pu_acc: u64 = 0;
         let mut pd_acc: u64 = 0;
         for p in to_idx(ls)..to_idx(le) {
@@ -3236,14 +3321,14 @@ pub fn allocate_mfunc<'a>(
                 if let MReg::V(v) = r {
                     let vi = to_idx(v.0);
                     if vi < n_vregs
-                        && slice_at(&def_stamp, vi, 0) != stamp
-                        && slice_at(&use_stamp, vi, 0) != stamp
+                        && slice_at(def_stamp, vi, 0) != stamp
+                        && slice_at(use_stamp, vi, 0) != stamp
                     {
-                        slice_set(&mut use_stamp, vi, stamp);
-                        let g = match slice_at(&vreg_to_global, vi, NONE_U32) {
+                        slice_set(use_stamp, vi, stamp);
+                        let g = match slice_at(vreg_to_global, vi, NONE_U32) {
                             NONE_U32 => {
                                 let ng = u32_of(global_to_vreg.len()).unwrap_or(NONE_U32);
-                                slice_set(&mut vreg_to_global, vi, ng);
+                                slice_set(vreg_to_global, vi, ng);
                                 global_to_vreg.push(v.0);
                                 ng
                             }
@@ -3265,12 +3350,12 @@ pub fn allocate_mfunc<'a>(
             pd_acc |= op_pd;
             visit_op_defs(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
-                    slice_set(&mut def_stamp, to_idx(v.0), stamp);
+                    slice_set(def_stamp, to_idx(v.0), stamp);
                 }
             });
         }
-        slice_set(&mut p_use, b, pu_acc);
-        slice_set(&mut p_def, b, pd_acc);
+        slice_set(p_use, b, pu_acc);
+        slice_set(p_def, b, pd_acc);
     }
 
     // Collect deduplicated `(g, b_u32)` pairs for every block defining a global `VReg`.
@@ -3281,7 +3366,7 @@ pub fn allocate_mfunc<'a>(
             let b = to_idx(blk.0);
             let b_u32 = blk.0;
             let stamp = u32_of(ord_idx.saturating_add(1)).ok_or(MRaError::FunctionTooLarge)?;
-            let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+            let (ls, le) = slice_at(block_lin_range, b, (0, 0));
             for p in to_idx(ls)..to_idx(le) {
                 let orig = to_idx(slice_at(&lin_to_orig, p, 0));
                 let Some(op) = func.ops.get(orig) else {
@@ -3290,9 +3375,9 @@ pub fn allocate_mfunc<'a>(
                 visit_op_defs(op, &func.copy_pairs, |r| {
                     if let MReg::V(v) = r {
                         let vi = to_idx(v.0);
-                        let g = slice_at(&vreg_to_global, vi, NONE_U32);
-                        if g != NONE_U32 && slice_at(&def_stamp, vi, 0) != stamp {
-                            slice_set(&mut def_stamp, vi, stamp);
+                        let g = slice_at(vreg_to_global, vi, NONE_U32);
+                        if g != NONE_U32 && slice_at(def_stamp, vi, 0) != stamp {
+                            slice_set(def_stamp, vi, stamp);
                             global_defs.push((g, b_u32));
                         }
                     }
@@ -3304,14 +3389,15 @@ pub fn allocate_mfunc<'a>(
     // Bounded worklist backward `PReg` liveness fixed point (`8 * n_blocks` bytes total, seeded in
     // reverse `block_order` via stack so acyclic switch trees process each block once).
     let mut worklist: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(func.block_order.len(), alloc);
-    let mut in_worklist: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        in_worklist.push(false);
-    }
     for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        if b < n_blocks && !slice_at(&in_worklist, b, true) {
-            slice_set(&mut in_worklist, b, true);
+        if b < n_blocks
+            && !slice_at(block_flags, b, BlockRaFlags(BlockRaFlags::IN_WORKLIST))
+                .has(BlockRaFlags::IN_WORKLIST)
+        {
+            if let Some(f) = block_flags.get_mut(b) {
+                f.set(BlockRaFlags::IN_WORKLIST);
+            }
             worklist.push(blk);
         }
     }
@@ -3327,26 +3413,31 @@ pub fn allocate_mfunc<'a>(
         }
         steps += 1;
         let b = to_idx(blk.0);
-        slice_set(&mut in_worklist, b, false);
+        if let Some(f) = block_flags.get_mut(b) {
+            f.clear(BlockRaFlags::IN_WORKLIST);
+        }
         let succs = func.block_succs(blk);
 
         let mut new_po: u64 = 0;
         for &succ in succs {
-            new_po |= slice_at(&p_live_in, to_idx(succ.0), 0);
+            new_po |= slice_at(p_live_in, to_idx(succ.0), 0);
         }
-        let new_pi = slice_at(&p_use, b, 0) | (new_po & !slice_at(&p_def, b, 0));
-        if new_po != slice_at(&p_live_out, b, 0) {
-            slice_set(&mut p_live_out, b, new_po);
+        let new_pi = slice_at(p_use, b, 0) | (new_po & !slice_at(p_def, b, 0));
+        if new_po != slice_at(p_live_out, b, 0) {
+            slice_set(p_live_out, b, new_po);
         }
-        if new_pi != slice_at(&p_live_in, b, 0) {
-            slice_set(&mut p_live_in, b, new_pi);
+        if new_pi != slice_at(p_live_in, b, 0) {
+            slice_set(p_live_in, b, new_pi);
             for &pred in func.block_preds(blk) {
                 let pb = to_idx(pred.0);
                 if pb < n_blocks
-                    && slice_at(&block_ord_pos, pb, NONE_U32) != NONE_U32
-                    && !slice_at(&in_worklist, pb, true)
+                    && slice_at(block_ord_pos, pb, NONE_U32) != NONE_U32
+                    && !slice_at(block_flags, pb, BlockRaFlags(BlockRaFlags::IN_WORKLIST))
+                        .has(BlockRaFlags::IN_WORKLIST)
                 {
-                    slice_set(&mut in_worklist, pb, true);
+                    if let Some(f) = block_flags.get_mut(pb) {
+                        f.set(BlockRaFlags::IN_WORKLIST);
+                    }
                     worklist.push(pred);
                 }
             }
@@ -3367,26 +3458,22 @@ pub fn allocate_mfunc<'a>(
         }
         saw_hot && saw_cold
     };
-    let mut block_is_hot: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
     if has_hot_cold_weights {
-        block_is_hot.reserve(n_blocks);
-        for _ in 0..n_blocks {
-            block_is_hot.push(false);
-        }
         for &blk in func.block_order.iter() {
             if block_raw_weight(opts.block_weights, blk) >= HOT_BLOCK_WEIGHT_MIN {
-                slice_set(&mut block_is_hot, to_idx(blk.0), true);
+                slice_set(block_is_hot, to_idx(blk.0), true);
             }
         }
     }
+    let hot_slice: &[bool] = if has_hot_cold_weights { block_is_hot } else { &[] };
 
     // Unified sparse per-global-`VReg` backward CFG BFS (`O(n_blocks)` scratch, zero dense
     // `n_blocks * n_global_vregs` matrices).
     let sparse_liveness = compute_sparse_vreg_liveness_with(
         func,
-        &block_lin_range,
-        &block_ord_pos,
-        &block_is_hot,
+        block_lin_range,
+        block_ord_pos,
+        hot_slice,
         &global_to_vreg,
         &upward_uses,
         &global_defs,
@@ -3400,12 +3487,6 @@ pub fn allocate_mfunc<'a>(
     let mut phys_range_heads = [NONE_U32; 64];
     let mut phys_range_nodes: Vec<RangeNode, Alloc<'a>> = Vec::new_in(alloc);
 
-    let mut vreg_meta: Vec<VRegMeta, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    let mut vreg_range_heads: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    for &cls in func.vreg_class.iter() {
-        vreg_meta.push(VRegMeta::new(cls));
-        vreg_range_heads.push(NONE_U32);
-    }
     let mut vreg_range_nodes: Vec<RangeNode, Alloc<'a>> = Vec::with_capacity_in(n_vregs * 2, alloc);
     let mut raw_copy_edges: Vec<(u32, u32, u64), Alloc<'a>> = if opts.fast_mode {
         Vec::new_in(alloc)
@@ -3416,7 +3497,7 @@ pub fn allocate_mfunc<'a>(
     // Single reverse pass over `block_order` constructs exact multi-range intervals with holes.
     for &blk in func.block_order.iter().rev() {
         let b = to_idx(blk.0);
-        let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+        let (ls, le) = slice_at(block_lin_range, b, (0, 0));
         if ls >= le {
             continue;
         }
@@ -3424,7 +3505,7 @@ pub fn allocate_mfunc<'a>(
         let blk_end_pt = (le - 1).saturating_mul(2).saturating_add(1);
         let raw_w = block_raw_weight(opts.block_weights, blk);
         let eff_w = block_eff_weight(opts.block_weights, blk);
-        let is_backedge = slice_at(&block_has_backedge, b, false);
+        let is_backedge = slice_at(block_flags, b, BlockRaFlags::NONE).has(BlockRaFlags::HAS_BACKEDGE);
 
         // Seed `[blk_start_pt, blk_end_pt]` for every `VReg` that is both `live_out[b]` AND
         // defined in `b` so `range_list_shorten_def` shortens it accurately. Pass-through
@@ -3438,7 +3519,7 @@ pub fn allocate_mfunc<'a>(
         }
 
         // Track exact physical register occupancy backward through `blk`.
-        let mut p_live = slice_at(&p_live_out, b, 0);
+        let mut p_live = slice_at(p_live_out, b, 0);
 
         let mut p = to_idx(le);
         while p > to_idx(ls) {
@@ -3526,7 +3607,7 @@ pub fn allocate_mfunc<'a>(
                     &func.copy_pairs,
                     eff_w,
                     is_backedge,
-                    &mut vreg_meta,
+                    vreg_meta,
                     &mut raw_copy_edges,
                 );
             }
@@ -3588,7 +3669,7 @@ pub fn allocate_mfunc<'a>(
     );
     for vi in 0..n_vregs {
         let start_idx = u32_of(vreg_ranges.len()).ok_or(MRaError::FunctionTooLarge)?;
-        let pt_slice = match slice_at(&vreg_to_global, vi, NONE_U32) {
+        let pt_slice = match slice_at(vreg_to_global, vi, NONE_U32) {
             NONE_U32 => &[],
             g => {
                 let gi = to_idx(g);
@@ -3597,7 +3678,7 @@ pub fn allocate_mfunc<'a>(
                 subslice(&sparse_liveness.pass_through_ranges, ps, pe)
             }
         };
-        let mut cur_a = slice_at(&vreg_range_heads, vi, NONE_U32);
+        let mut cur_a = slice_at(vreg_range_heads, vi, NONE_U32);
         let mut pt_idx = 0usize;
         let max_steps = vreg_range_nodes.len().saturating_add(pt_slice.len());
         let mut steps = 0usize;
@@ -3740,10 +3821,6 @@ pub fn allocate_mfunc<'a>(
     // Any single-def `VReg` defined outside hot blocks (`raw_weight < 8`), live across >= 1 hot
     // block (`raw_weight >= 8`), with ZERO uses in hot/non-cold blocks and >= 1 uses ONLY in cold
     // exit blocks (`raw_weight <= 1`), is split before the hot loop!
-    let mut alloc_loc: Vec<AllocLoc, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    for _ in 0..n_vregs {
-        alloc_loc.push(AllocLoc::Unassigned);
-    }
     let mut spills = SpillSlots::new(opts.spill_base_off);
     let mut stats = MRaStats::default();
 
@@ -3762,7 +3839,7 @@ pub fn allocate_mfunc<'a>(
             if def_w >= HOT_BLOCK_WEIGHT_MIN {
                 continue;
             }
-            let g_u32 = slice_at(&vreg_to_global, vi, NONE_U32);
+            let g_u32 = slice_at(vreg_to_global, vi, NONE_U32);
             if g_u32 == NONE_U32 {
                 continue;
             }
@@ -3772,11 +3849,11 @@ pub fn allocate_mfunc<'a>(
                 meta.is_cold_split = true;
                 stats.vregs_cold_split = stats.vregs_cold_split.saturating_add(1);
                 if meta.is_remat {
-                    slice_set(&mut alloc_loc, vi, AllocLoc::Remat { def_inst: meta.def_inst });
+                    slice_set(alloc_loc, vi, AllocLoc::Remat { def_inst: meta.def_inst });
                 } else {
                     let size = meta.spill_mem_size();
                     let off = spills.alloc_slot(size)?;
-                    slice_set(&mut alloc_loc, vi, AllocLoc::Spill { off, size });
+                    slice_set(alloc_loc, vi, AllocLoc::Spill { off, size });
                 }
             }
         }
@@ -3786,7 +3863,7 @@ pub fn allocate_mfunc<'a>(
     // Phase 4: CSR Coalescing Graph, Multi-Hop Hint Propagation, & Linear Scan
     // -------------------------------------------------------------------------
     if opts.fast_mode {
-        allocate_linear_scan_fast(&vreg_meta, max_half_pt, &pools, &mut alloc_loc, &mut spills, alloc)?;
+        allocate_linear_scan_fast(vreg_meta, max_half_pt, &pools, alloc_loc, &mut spills, alloc)?;
     } else {
     // Build deduplicated, non-overlapping CSR coalescing adjacency list (top `MAX_COPY_EDGES_PER_VREG`
     // partners per `VReg` sorted by descending weight).
@@ -3821,14 +3898,9 @@ pub fn allocate_mfunc<'a>(
     raw_copy_edges.truncate(write_e);
 
     let mut copy_edge_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs + 1, alloc);
-    let mut copy_cursor: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    let mut copy_edge_len: Vec<u16, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
-    for _ in 0..n_vregs {
+    for _ in 0..=n_vregs {
         copy_edge_off.push(0);
-        copy_cursor.push(0);
-        copy_edge_len.push(0);
     }
-    copy_edge_off.push(0);
     for &(u, v, _) in raw_copy_edges.iter() {
         let ui = to_idx(u);
         let vi = to_idx(v);
@@ -3843,7 +3915,7 @@ pub fn allocate_mfunc<'a>(
     for vi in 0..n_vregs {
         let deg = slice_at(&copy_edge_off, vi, 0);
         slice_set(&mut copy_edge_off, vi, dir_edge_total);
-        slice_set(&mut copy_cursor, vi, dir_edge_total);
+        slice_set(copy_cursor, vi, dir_edge_total);
         dir_edge_total = dir_edge_total
             .checked_add(deg)
             .ok_or(MRaError::FunctionTooLarge)?;
@@ -3858,14 +3930,14 @@ pub fn allocate_mfunc<'a>(
     for &(u, v, w) in raw_copy_edges.iter() {
         let ui = to_idx(u);
         let vi = to_idx(v);
-        let upos = to_idx(slice_at(&copy_cursor, ui, u32::MAX));
+        let upos = to_idx(slice_at(copy_cursor, ui, u32::MAX));
         if let Some(slot) = copy_edges.get_mut(upos) {
             *slot = (v, w);
             if let Some(cur) = copy_cursor.get_mut(ui) {
                 *cur = cur.saturating_add(1);
             }
         }
-        let vpos = to_idx(slice_at(&copy_cursor, vi, u32::MAX));
+        let vpos = to_idx(slice_at(copy_cursor, vi, u32::MAX));
         if let Some(slot) = copy_edges.get_mut(vpos) {
             *slot = (u, w);
             if let Some(cur) = copy_cursor.get_mut(vi) {
@@ -3921,7 +3993,7 @@ pub fn allocate_mfunc<'a>(
                 }
             }
         }
-        slice_set(&mut copy_edge_len, vi, u16::try_from(out_len).unwrap_or(0));
+        slice_set(copy_edge_len, vi, u16::try_from(out_len).unwrap_or(0));
     }
 
     // Bounded multi-hop fixed-hint propagation along non-overlapping copy edges (`<= 4` hops)
@@ -3937,7 +4009,7 @@ pub fn allocate_mfunc<'a>(
                 continue;
             }
             let es = to_idx(slice_at(&copy_edge_off, vi, 0));
-            let elen = usize::from(slice_at(&copy_edge_len, vi, 0));
+            let elen = usize::from(slice_at(copy_edge_len, vi, 0));
             let bank_bit_base: u8 = match meta.bank {
                 RegBank::Gpr => 0,
                 RegBank::Fp => 32,
@@ -4143,9 +4215,9 @@ pub fn allocate_mfunc<'a>(
                 RegBank::Gpr => PReg::Gpr(r.hw),
                 RegBank::Fp => PReg::V(r.hw),
             };
-            let still_valid = slice_at(&alloc_loc, to_idx(r.vreg), AllocLoc::Unassigned)
+            let still_valid = slice_at(alloc_loc, to_idx(r.vreg), AllocLoc::Unassigned)
                 == AllocLoc::Unassigned
-                && slice_at(&alloc_loc, to_idx(r.from_vreg), AllocLoc::Unassigned)
+                && slice_at(alloc_loc, to_idx(r.from_vreg), AllocLoc::Unassigned)
                     == AllocLoc::Reg(expected_preg)
                 && vreg_meta.get(to_idx(r.vreg)).is_some_and(|m| m.last_end >= cur_start);
             if !still_valid {
@@ -4183,7 +4255,7 @@ pub fn allocate_mfunc<'a>(
         };
 
         let es = to_idx(slice_at(&copy_edge_off, vi, 0));
-        let elen = usize::from(slice_at(&copy_edge_len, vi, 0));
+        let elen = usize::from(slice_at(copy_edge_len, vi, 0));
         let v_edges = subslice(&copy_edges, es, es.saturating_add(elen));
 
         // Cost of choosing `hw` when unallocated coalescing partners of `vi` forbid `hw` (e.g.
@@ -4193,7 +4265,7 @@ pub fn allocate_mfunc<'a>(
             let mut cost: u64 = 0;
             for &(partner, ew) in v_edges {
                 let pi = to_idx(partner);
-                if slice_at(&alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned
+                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned
                     && vreg_meta.get(pi).is_some_and(|m| m.forbidden_phys.contains(Reg(full_bit)))
                 {
                     cost = cost.saturating_add(ew);
@@ -4278,7 +4350,7 @@ pub fn allocate_mfunc<'a>(
                     if res.hw == hw
                         && res.bank == meta.bank
                         && res.vreg != v_u32
-                        && slice_at(&alloc_loc, to_idx(res.vreg), AllocLoc::Unassigned)
+                        && slice_at(alloc_loc, to_idx(res.vreg), AllocLoc::Unassigned)
                             == AllocLoc::Unassigned
                         && let Some(&rm) = vreg_meta.get(to_idx(res.vreg))
                     {
@@ -4296,7 +4368,7 @@ pub fn allocate_mfunc<'a>(
                     while c < end {
                         let u = slice_at(&fixed_want_vregs, c, (NONE_U32, 0)).0;
                         if u == NONE_U32
-                            || slice_at(&alloc_loc, to_idx(u), AllocLoc::Unassigned)
+                            || slice_at(alloc_loc, to_idx(u), AllocLoc::Unassigned)
                                 != AllocLoc::Unassigned
                             || vreg_meta.get(to_idx(u)).is_some_and(|m| m.last_end < cur_start)
                         {
@@ -4310,7 +4382,7 @@ pub fn allocate_mfunc<'a>(
                     for &(u, fw) in subslice(&fixed_want_vregs, c, scan_lim) {
                         if u == NONE_U32
                             || u == v_u32
-                            || slice_at(&alloc_loc, to_idx(u), AllocLoc::Unassigned)
+                            || slice_at(alloc_loc, to_idx(u), AllocLoc::Unassigned)
                                 != AllocLoc::Unassigned
                         {
                             continue;
@@ -4377,7 +4449,7 @@ pub fn allocate_mfunc<'a>(
                 RegBank::Gpr => PReg::Gpr(hw),
                 RegBank::Fp => PReg::V(hw),
             };
-            slice_set(&mut alloc_loc, vi, AllocLoc::Reg(preg));
+            slice_set(alloc_loc, vi, AllocLoc::Reg(preg));
             active_list.push((v_u32, hw));
             let is_callee_hw = match meta.bank {
                 RegBank::Gpr => (19..=30).contains(&hw),
@@ -4391,7 +4463,7 @@ pub fn allocate_mfunc<'a>(
             }
             for &(partner, ew) in v_edges {
                 let pi = to_idx(partner);
-                if slice_at(&alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
+                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
                     let full_bit = bank_bit_base.saturating_add(hw);
                     if pools.is_allocatable(meta.bank, hw)
                         && vreg_meta
@@ -4508,14 +4580,14 @@ pub fn allocate_mfunc<'a>(
                     if ranges_overlap(cur_ranges, ar) {
                         if am.is_remat {
                             slice_set(
-                                &mut alloc_loc,
+                                alloc_loc,
                                 to_idx(av),
                                 AllocLoc::Remat { def_inst: am.def_inst },
                             );
                         } else {
                             let sz = am.spill_mem_size();
                             let off = spills.alloc_slot(sz)?;
-                            slice_set(&mut alloc_loc, to_idx(av), AllocLoc::Spill { off, size: sz });
+                            slice_set(alloc_loc, to_idx(av), AllocLoc::Spill { off, size: sz });
                         }
                         swap_remove_fast(&mut active_list, j);
                         continue;
@@ -4527,7 +4599,7 @@ pub fn allocate_mfunc<'a>(
                 RegBank::Gpr => PReg::Gpr(evict_hw),
                 RegBank::Fp => PReg::V(evict_hw),
             };
-            slice_set(&mut alloc_loc, vi, AllocLoc::Reg(preg));
+            slice_set(alloc_loc, vi, AllocLoc::Reg(preg));
             active_list.push((v_u32, evict_hw));
             let is_callee_hw = match meta.bank {
                 RegBank::Gpr => (19..=30).contains(&evict_hw),
@@ -4541,7 +4613,7 @@ pub fn allocate_mfunc<'a>(
             }
             for &(partner, ew) in v_edges {
                 let pi = to_idx(partner);
-                if slice_at(&alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
+                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
                     let full_bit = bank_bit_base.saturating_add(evict_hw);
                     if pools.is_allocatable(meta.bank, evict_hw)
                         && vreg_meta
@@ -4562,11 +4634,11 @@ pub fn allocate_mfunc<'a>(
                 }
             }
         } else if meta.is_remat {
-            slice_set(&mut alloc_loc, vi, AllocLoc::Remat { def_inst: meta.def_inst });
+            slice_set(alloc_loc, vi, AllocLoc::Remat { def_inst: meta.def_inst });
         } else {
             let sz = meta.spill_mem_size();
             let off = spills.alloc_slot(sz)?;
-            slice_set(&mut alloc_loc, vi, AllocLoc::Spill { off, size: sz });
+            slice_set(alloc_loc, vi, AllocLoc::Spill { off, size: sz });
         }
     }
     }
@@ -4634,8 +4706,8 @@ pub fn allocate_mfunc<'a>(
                 lower_parallel_copy(
                     inst,
                     subslice(&func.copy_pairs, ps, pe),
-                    &alloc_loc,
-                    &vreg_meta,
+                    alloc_loc,
+                    vreg_meta,
                     &func.ops,
                     &func.note_idx,
                     &mut out,
@@ -4650,8 +4722,8 @@ pub fn allocate_mfunc<'a>(
                     vdef,
                     vuse,
                     note,
-                    &alloc_loc,
-                    &vreg_meta,
+                    alloc_loc,
+                    vreg_meta,
                     &func.ops,
                     &func.note_idx,
                     &mut out,
@@ -4665,10 +4737,8 @@ pub fn allocate_mfunc<'a>(
 
     // Soundness invariant (Rule 53): every spill slot loaded anywhere in the function MUST have
     // at least one spill store writing it.
-    for (slot_idx, (&was_read, &was_written)) in
-        out.spill_read.iter().zip(out.spill_written.iter()).enumerate()
-    {
-        if was_read && !was_written {
+    for (slot_idx, &flags) in out.spill_flags.iter().enumerate() {
+        if flags.has(SpillFlags::READ) && !flags.has(SpillFlags::WRITTEN) {
             let rel = u32_of(slot_idx).unwrap_or(0).saturating_mul(8);
             return Err(MRaError::UninitializedSpillSlot {
                 off: opts.spill_base_off.saturating_add(rel),

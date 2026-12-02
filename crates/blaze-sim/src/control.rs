@@ -118,7 +118,7 @@ impl ControlsFailed {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn refusal(&self, at: usize) -> Option<Refusal> {
-        if at < self.plants { self.refusals[at] } else { None }
+        if at < self.plants { self.refusals.get(at).copied().flatten() } else { None }
     }
 
     /// Every plant was blocked by the clean run: the test proved nothing about any plant, which
@@ -129,7 +129,10 @@ impl ControlsFailed {
     #[blaze::nonblocking]
     pub fn blocked(&self) -> bool {
         self.plants > 0
-            && self.refusals[..self.plants].iter().all(|refusal| *refusal == Some(Refusal::Blocked))
+            && self
+                .refusals
+                .get(..self.plants)
+                .is_some_and(|slice| slice.iter().all(|refusal| *refusal == Some(Refusal::Blocked)))
     }
 
     /// Some plant was refused.

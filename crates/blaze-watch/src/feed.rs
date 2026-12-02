@@ -132,17 +132,21 @@ impl fmt::Display for FeedError {
 
 impl core::error::Error for FeedError {}
 
-impl From<WindowError> for FeedError {
-    fn from(error: WindowError) -> FeedError {
-        FeedError::Window(error)
-    }
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
 }
+pub(crate) use enum_from;
 
-impl From<ConnError> for FeedError {
-    fn from(error: ConnError) -> FeedError {
-        FeedError::Conn(error)
-    }
-}
+enum_from!(FeedError { Window(WindowError), Conn(ConnError) });
 
 /// A run's event stream: the window its subscribers read, and where each lane was drained to.
 pub struct Feed<A: Allocator> {

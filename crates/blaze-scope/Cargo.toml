@@ -86,6 +86,8 @@ blaze-fetch.workspace = true
 edition.workspace = true
 # examples/workspace.rs and crates.rs: a record's file name and a digest's short digits.
 blaze-hex.workspace = true
+# examples/workspace.rs: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

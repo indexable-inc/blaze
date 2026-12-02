@@ -48,7 +48,7 @@ impl Instant {
     /// The moment `by` after this one (std's `Instant + Duration`); `None` past the clock's
     /// range, never wrapped.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "core::time::Duration::checked_add returns None on overflow and never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn checked_add(self, by: Duration) -> Option<Instant> {
@@ -58,7 +58,7 @@ impl Instant {
     /// The moment `by` before this one (std's `Instant - Duration`); `None` before the
     /// driver began.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "core::time::Duration::checked_sub returns None on underflow and never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn checked_sub(self, by: Duration) -> Option<Instant> {
@@ -125,6 +125,7 @@ impl core::fmt::Display for ProcessStartUnknown {
 impl core::error::Error for ProcessStartUnknown {}
 
 /// Reads the driver's clock: from [`Io::clock`].
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Clock {
     io: Io,

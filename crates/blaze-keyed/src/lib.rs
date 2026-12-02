@@ -23,6 +23,8 @@
 //! - [`front`]: the seam the driver's host calls the front end through: key a unit, write a
 //!   surface or a body record; and [`front::Universe::answer`], the one lookup every side
 //!   answers a fact by.
+//! - [`tracked`]: tracked reads, grain-typed linear key proofs ([`tracked::KeyProof`]), explicit
+//!   coarse digests ([`tracked::CoarseDigest`]), and grain-gated store writes.
 //!
 //! Nothing here does IO, and nothing here depends on the daemon, the query engine or the old
 //! store.
@@ -47,6 +49,7 @@ pub mod program;
 pub mod proof;
 pub mod record;
 pub mod store;
+pub mod tracked;
 
 #[cfg(test)]
 mod tests;
