@@ -18,9 +18,10 @@ use blaze_report::{
 };
 
 use crate::{
-    ALT_SCREEN_QUIET_MS, Caps, Command, CrateProgress, DashboardFrame, DashboardSnapshot, LEAVE_ALT_EMERGENCY,
-    LayoutMode, LineBuf, PhaseProgress, PhaseState, RunStatus, RunStatusOpts, SlowItem, StatusFrame, Step,
-    ThroughputRing, WaitReason, WorkKind, WorkerLane, elapsed_heat_token, encode_status,
+    ALT_SCREEN_QUIET_MS, Caps, Command, CoreUtilization, CrateProgress, DashboardFrame, DashboardSnapshot,
+    LEAVE_ALT_EMERGENCY, LayoutMode, LineBuf, MAX_CORES, PhaseProgress, PhaseState, RunStatus, RunStatusOpts,
+    SlowItem, StatusFrame, Step, ThroughputRing, WaitReason, WorkKind, WorkerLane, elapsed_heat_token,
+    encode_status,
 };
 
 const ENCODED_CAP: usize = 65_536;
@@ -669,4 +670,202 @@ fn workers_step_progress_cap_and_live_timer_drift_work_together() {
     let plain = strip_escapes(raw.as_str());
     assert!(plain.as_str().contains("WORKERS (2/16)"), "missing Step::Workers count: {:?}", plain.as_str());
     assert!(plain.as_str().contains("1.3s"), "missing drifted worker timer: {:?}", plain.as_str());
+}
+
+#[test]
+fn breadcrumb_never_chops_stage_names_mid_word_and_header_separates_capped_pct() {
+    // Reproduces the exact 7-stage `blaze check` snapshot from the screenshot:
+    // `✓ units › ✓ scripts › ✓ outlines › ▶ names › ✓ heads › ◦ bodies › ◦ lints`
+    // with `7565/7760` items planned so far and `progress_cap = 70` (downstream stages pending).
+    let mut snap = DashboardSnapshot {
+        verb: "checking",
+        elapsed_ms: 8_400,
+        done: 7_565,
+        total: 7_760,
+        progress_cap: 70,
+        cached_count: 4_120,
+        active_workers: 13,
+        total_workers: 18,
+        rss_bytes: 980_000_000,
+        peak_rss_bytes: 1_120_000_000,
+        ..DashboardSnapshot::EMPTY
+    };
+    assert!(snap.push_phase(PhaseProgress::new("units", PhaseState::Done, 42, 42, 120)));
+    assert!(snap.push_phase(PhaseProgress::new("scripts", PhaseState::Done, 8, 8, 350)));
+    assert!(snap.push_phase(PhaseProgress::new("outlines", PhaseState::Done, 910, 910, 620)));
+    assert!(snap.push_phase(PhaseProgress::new("names", PhaseState::Active, 7_565, 7_760, 4_200)));
+    assert!(snap.push_phase(PhaseProgress::new("heads", PhaseState::Done, 480, 480, 900)));
+    assert!(snap.push_phase(PhaseProgress::new("bodies", PhaseState::Pending, 0, 0, 0)));
+    assert!(snap.push_phase(PhaseProgress::new("lints", PhaseState::Pending, 0, 0, 0)));
+
+    let loads_18: [u8; 18] = [95, 91, 82, 88, 70, 94, 80, 90, 86, 58, 79, 93, 89, 2, 14, 1, 92, 68];
+    snap.core_util = CoreUtilization::from_os_pct(&loads_18);
+
+    let term = truecolor_terminal(true, false);
+    for cols in [60u16, 70, 72, 80, 100, 140] {
+        for unicode in [true, false] {
+            let mut status = RunStatus::new(RunStatusOpts {
+                caps: Caps { live: true, cols, rows: 24, unicode },
+                command: Command::Check,
+            });
+            status.see(500, Step::Dashboard(&snap));
+            let frame = status.frame().expect("frame at 500ms");
+            let raw = encode_frame(&frame, &term);
+            let plain = strip_escapes(raw.as_str());
+            let text = plain.as_str();
+
+            // Width & ASCII invariants hold on every single row.
+            for (r_idx, row) in text.split("\r\n").enumerate() {
+                let w = blaze_unicode::str_width(row);
+                assert!(w < usize::from(cols), "cols={cols} row {r_idx} overflow {w}: {row:?}");
+                if !unicode {
+                    assert!(row.is_ascii(), "cols={cols} ASCII row {r_idx} non-ASCII: {row:?}");
+                }
+            }
+
+            // Bug 1: NEVER chop `"lints"` mid-word into `"lin"`!
+            let pipeline_row = text.split("\r\n").nth(4).expect("pipeline row");
+            assert!(
+                pipeline_row.contains("lints"),
+                "cols={cols} unicode={unicode} chopped 'lints': {pipeline_row:?}"
+            );
+            assert!(
+                pipeline_row.contains("names") && pipeline_row.contains("bodies"),
+                "cols={cols} unicode={unicode} missing core stages: {pipeline_row:?}"
+            );
+            if cols <= 72 {
+                let expected_collapsed = if unicode { "✓ ×3" } else { "ok x3" };
+                assert!(
+                    pipeline_row.contains(expected_collapsed),
+                    "cols={cols} unicode={unicode} should collapse completed prefix to {expected_collapsed:?}: {pipeline_row:?}"
+                );
+            }
+
+            // Bug 2: NEVER emit contradictory `7565/7760 (70%)`!
+            let progress_row = text.split("\r\n").nth(1).expect("progress row");
+            assert!(
+                !progress_row.contains("7565/7760 (70%)"),
+                "contradictory capped progress header at cols={cols}: {progress_row:?}"
+            );
+            assert!(
+                progress_row.contains("70%") && progress_row.contains("names 7565/7760"),
+                "expected honest separated progress header at cols={cols}: {progress_row:?}"
+            );
+            if cols >= 95 {
+                assert!(
+                    progress_row.contains("70% overall"),
+                    "expected explicit '70% overall' on wide cols={cols}: {progress_row:?}"
+                );
+            }
+
+            // Core meter row (row 2) appears with live cores strip and zero overflow.
+            let core_row = text.split("\r\n").nth(2).expect("core meter row");
+            assert!(
+                core_row.contains("cores [") && core_row.contains('%'),
+                "missing core meter strip at cols={cols}: {core_row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dashboard_with_core_meter_handles_1_8_18_64_128_cores_across_widths() {
+    let term = truecolor_terminal(true, false);
+    for core_count in [1usize, 8, 18, 64, 128] {
+        let mut snap = sample_18_worker_snapshot();
+        let mut samples = [0u8; MAX_CORES];
+        for (i, slot) in samples.iter_mut().take(core_count).enumerate() {
+            *slot = u8::try_from((i * 23 + 7) % 101).unwrap_or(50);
+        }
+        snap.core_util = CoreUtilization::from_os_pct(&samples[..core_count]);
+
+        for cols in [60u16, 80, 100, 140] {
+            let mut status = dash_status(cols, 30, true);
+            status.see(500, Step::Dashboard(&snap));
+            let frame = status.frame().expect("frame");
+            let raw = encode_frame(&frame, &term);
+            assert!(!raw.as_str().contains("\x1b[2J"));
+            let plain = strip_escapes(raw.as_str());
+            let mut rows = 0usize;
+            for (r_idx, row) in plain.as_str().split("\r\n").enumerate() {
+                let w = blaze_unicode::str_width(row);
+                assert!(
+                    w < usize::from(cols),
+                    "cores={core_count} cols={cols} row {r_idx} overflow {w}: {row:?}"
+                );
+                rows += 1;
+            }
+            assert_eq!(rows, 30);
+            let core_row = plain.as_str().split("\r\n").nth(2).expect("core row");
+            assert!(
+                core_row.contains("cores [") && core_row.contains('%'),
+                "cores={core_count} cols={cols} core row malformed: {core_row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn golden_blaze_check_header_with_18_core_meter_and_clean_breadcrumb() {
+    let mut snap = DashboardSnapshot {
+        verb: "checking",
+        elapsed_ms: 8_400,
+        done: 7_565,
+        total: 7_760,
+        progress_cap: 70,
+        cached_count: 4_120,
+        active_workers: 13,
+        total_workers: 18,
+        rss_bytes: 980_000_000,
+        peak_rss_bytes: 1_120_000_000,
+        ..DashboardSnapshot::EMPTY
+    };
+    assert!(snap.push_phase(PhaseProgress::new("units", PhaseState::Done, 42, 42, 120)));
+    assert!(snap.push_phase(PhaseProgress::new("scripts", PhaseState::Done, 8, 8, 350)));
+    assert!(snap.push_phase(PhaseProgress::new("outlines", PhaseState::Done, 910, 910, 620)));
+    assert!(snap.push_phase(PhaseProgress::new("names", PhaseState::Active, 7_565, 7_760, 4_200)));
+    assert!(snap.push_phase(PhaseProgress::new("heads", PhaseState::Done, 480, 480, 900)));
+    assert!(snap.push_phase(PhaseProgress::new("bodies", PhaseState::Pending, 0, 0, 0)));
+    assert!(snap.push_phase(PhaseProgress::new("lints", PhaseState::Pending, 0, 0, 0)));
+    // 18-core Apple Silicon load profile: 13 active cores, aggregate 74%.
+    let loads_18: [u8; 18] = [96, 94, 82, 92, 70, 95, 81, 90, 88, 60, 80, 94, 91, 2, 14, 1, 93, 72];
+    snap.core_util = CoreUtilization::from_os_pct(&loads_18);
+
+    // 1. Wide 110-col header: full stages + 70% overall · names 7565/7760 + 18-core bar + peak.
+    let mut wide = RunStatus::new(RunStatusOpts {
+        caps: Caps { live: true, cols: 110, rows: 24, unicode: true },
+        command: Command::Check,
+    });
+    wide.see(0, Step::Target("blaze"));
+    wide.see(8_400, Step::Dashboard(&snap));
+    let wide_frame = wide.frame().expect("wide frame");
+    let wide_raw = encode_frame(&wide_frame, &Terminal::PIPE);
+    let wide_plain = strip_escapes(wide_raw.as_str());
+    let wide_rows: [&str; 6] = {
+        let mut it = wide_plain.as_str().split("\r\n");
+        core::array::from_fn(|_| it.next().unwrap_or(""))
+    };
+    assert!(wide_rows[0].contains("blaze check blaze") && wide_rows[0].contains("13/18 cores"));
+    assert!(wide_rows[1].contains("70% overall · names 7565/7760") && wide_rows[1].contains("cache 54%"));
+    assert_eq!(wide_rows[2], " cores [██▇█▆█▇██▅▇██▁▂▁█▆] 72% · 16/18 active · peak 96%");
+    assert!(wide_rows[4].contains("✓ units") && wide_rows[4].contains("▶ names") && wide_rows[4].contains("◦ lints"));
+
+    // 2. Narrow 72-col header (exact width where `"lints"` previously chopped to `"lin"`):
+    //    collapses leading 3 completed stages to `✓ ×3` so every stage name stays whole.
+    let mut narrow = RunStatus::new(RunStatusOpts {
+        caps: Caps { live: true, cols: 72, rows: 24, unicode: true },
+        command: Command::Check,
+    });
+    narrow.see(0, Step::Target("blaze"));
+    narrow.see(8_400, Step::Dashboard(&snap));
+    let narrow_frame = narrow.frame().expect("narrow frame");
+    let narrow_raw = encode_frame(&narrow_frame, &Terminal::PIPE);
+    let narrow_plain = strip_escapes(narrow_raw.as_str());
+    let narrow_rows: [&str; 6] = {
+        let mut it = narrow_plain.as_str().split("\r\n");
+        core::array::from_fn(|_| it.next().unwrap_or(""))
+    };
+    assert!(narrow_rows[1].contains("70% · names 7565/7760"));
+    assert_eq!(narrow_rows[2], " cores [██▇█▆█▇██▅▇██▁▂▁█▆] 72% · 16/18 active");
+    assert_eq!(narrow_rows[4], " ✓ ×3 › ▶ names › ✓ heads › ◦ bodies › ◦ lints");
 }
