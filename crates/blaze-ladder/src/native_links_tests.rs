@@ -8,7 +8,7 @@
 //! `#[no_mangle] fn` is an export too.
 
 use blaze_hash::FixedState;
-use blaze_ids::producer::{Producers, Whole};
+use blaze_ids::producer::{Native, Producers};
 use blaze_native::Platform;
 use blaze_own::{AVec, Alloc, Bump};
 
@@ -103,7 +103,7 @@ fn a_program_with_no_c_input_gets_a_system_only_image() {
     let bump = erased.bump();
     let alloc = bump.alloc();
     let producers = Producers::for_tests(b"native_links");
-    let producer = producers.get::<Whole>();
+    let producer = producers.get::<Native>();
     let plain = "pub fn main() { let _ = 1 + 1; }\n";
     let table = table_of(plain, bump);
     let links = links_of(&table, alloc);
@@ -135,7 +135,7 @@ fn linux_arm64_no_c_input_writes_elf_so() {
     let bump = erased.bump();
     let alloc = bump.alloc();
     let producers = Producers::for_tests(b"native_links_linux");
-    let producer = producers.get::<Whole>();
+    let producer = producers.get::<Native>();
     let table = table_of("pub fn main() { let _ = 1 + 1; }\n", bump);
     let links = links_of(&table, alloc);
     let crates = [ProgramCrate { package: "app", outputs: None, links: &links }];

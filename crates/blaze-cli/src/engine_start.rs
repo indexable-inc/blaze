@@ -531,7 +531,7 @@ fn hash_scope(h: &mut blaze_ids::Hasher, scope: crate::engine_check::CheckScope<
 }
 
 /// CAS pointer name for the checkout+scope's most recent `RunIds` delta anchor, keyed by
-/// `(checkout, scope, toolchain, tools)` under [`SCOPED_IDS_CERT_DOMAIN`].
+/// `(checkout, scope, toolchain, TABLE_KINDS tools)` under [`SCOPED_IDS_CERT_DOMAIN`].
 fn body_ids_last_ptr(
     checkout: &str,
     scope: crate::engine_check::CheckScope<'_>,
@@ -544,8 +544,8 @@ fn body_ids_last_ptr(
     h.update(checkout.as_bytes());
     hash_scope(&mut h, scope);
     h.update(&toolchain.0);
-    for tool in tools {
-        h.id(&tool.0);
+    for kind in crate::run_ids::TABLE_KINDS {
+        h.id(&tools[kind.index()].0);
     }
     blaze_cas::Key(h.finish())
 }
@@ -575,8 +575,8 @@ pub(crate) fn workspace_anchor_id(list: &blaze_world::crate_list::CrateList<'_>,
 }
 
 /// Cross-worktree CAS pointer for the workspace+scope's most recent `RunIds` delta anchor, keyed
-/// by `(workspace_anchor, scope, toolchain, tools)` without any checkout path so a fresh worktree
-/// hits delta `BZRI` on its first edit after adopting a shared workspace base.
+/// by `(workspace_anchor, scope, toolchain, TABLE_KINDS tools)` without any checkout path so a
+/// fresh worktree hits delta `BZRI` on its first edit after adopting a shared workspace base.
 fn body_ids_workspace_ptr(
     workspace: ContentId,
     scope: crate::engine_check::CheckScope<'_>,
@@ -588,8 +588,8 @@ fn body_ids_workspace_ptr(
     h.id(&workspace);
     hash_scope(&mut h, scope);
     h.update(&toolchain.0);
-    for tool in tools {
-        h.id(&tool.0);
+    for kind in crate::run_ids::TABLE_KINDS {
+        h.id(&tools[kind.index()].0);
     }
     blaze_cas::Key(h.finish())
 }
@@ -1297,7 +1297,7 @@ struct MemoCrateInput<'a> {
 /// program or test unit without reading any `CrateScope` record payload (rule 21).
 fn native_image_memo_key(
     platform: blaze_ladder::native_links::Platform,
-    producer: &blaze_ids::producer::ProducerId<blaze_ids::producer::Whole>,
+    producer: &blaze_ids::producer::ProducerId<blaze_ids::producer::Native>,
     sdk: MemoSdk<'_>,
     clang_shelf_digest: Option<[u8; 32]>,
     program_root: &str,
@@ -1893,7 +1893,7 @@ pub(crate) fn start_facts<'f>(
         names: None,
         bodies: crate::body_types::Kept::default(),
         scripts: None,
-        producer: standing.producers.get::<blaze_ids::producer::Whole>(),
+        producer: standing.producers.get::<blaze_ids::producer::Native>(),
         lints: lints.rules,
     }
 }
@@ -2845,8 +2845,8 @@ mod tests {
             lent
         };
 
-        let producer_a = blaze_ids::producer::Producers::for_tests(b"prod-a").get::<blaze_ids::producer::Whole>();
-        let producer_b = blaze_ids::producer::Producers::for_tests(b"prod-b").get::<blaze_ids::producer::Whole>();
+        let producer_a = blaze_ids::producer::Producers::for_tests(b"prod-a").get::<blaze_ids::producer::Native>();
+        let producer_b = blaze_ids::producer::Producers::for_tests(b"prod-b").get::<blaze_ids::producer::Native>();
         let k0 = blaze_id::CrateItemKey(ContentId([1; 32]));
         let k1 = blaze_id::CrateItemKey(ContentId([2; 32]));
         let s0 = Key(ContentId([10; 32]));

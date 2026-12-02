@@ -48,7 +48,7 @@ use blaze_drive::record::Stored;
 use blaze_drive::{Input, Key, Kind, Name};
 use blaze_id::CrateItemKey;
 use blaze_ids::ContentId;
-use blaze_ids::producer::{ProducerId, Whole};
+use blaze_ids::producer::{Native, ProducerId};
 use blaze_ladder::native_links::{self, Asked, LibraryKind, Linked, Platform, ProgramCrate, Source, Table, TableError, TbdError};
 use blaze_own::{AVec, Vec};
 use blaze_world::crate_list::CrateGraph;
@@ -143,8 +143,8 @@ fn check_image_payload_header<'w>(key: Key, payload: &[u8]) -> Result<usize, Nat
 /// What the image needs beyond the check's records, handed down from the command's edge (R1 puts
 /// it in `Standing::native`).
 pub(crate) struct NativeAsk<'r> {
-    /// The producer's id (D105): `facts.producer` on the old path, `producers.get::<Whole>()`.
-    pub(crate) producer: ProducerId<Whole>,
+    /// The native linker producer's id (D105): `producers.get::<Native>()`.
+    pub(crate) producer: ProducerId<Native>,
     /// `HOME`, read at the edge: where a native script's stored archives are mapped from
     /// (scripts.rs `file_area`).
     pub(crate) home: Option<&'r str>,
@@ -748,7 +748,7 @@ fn platform_code(platform: Platform) -> u8 {
 /// tables and no build script so binaries/tests sharing a native closure share one store record
 /// and one dylib file (`v2/run/records/<key>`). `sdk`: the macOS SDK's identity (`None` on Linux),
 /// whose stubs state the libraries' install names.
-pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
+pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Native>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
     h.update(&[platform_code(platform)]).update(&producer.id().0);
     let contributing = crates.iter().filter(|c| contributes_native(c)).count();
@@ -1089,7 +1089,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         linked.push(ProgramCrate { package: c.package, outputs: output, links: table });
     }
     let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
-    let producer: &'s ProducerId<Whole> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
+    let producer: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
     let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
@@ -1433,7 +1433,7 @@ mod tests {
         io: Io,
         words: Frame,
         scratch: Frame,
-        producer: ProducerId<Whole>,
+        producer: ProducerId<Native>,
         platform: Platform,
         sdk: blaze_apple_sdk::Sdk<'static>,
     }
@@ -1488,7 +1488,7 @@ mod tests {
             io,
             words: Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("the words' frame"),
             scratch: Frame::with_reserve(256 << 20, bstd::mem::Tag::Other).expect("the image's frame"),
-            producer: Producers::for_tests(producer).get::<Whole>(),
+            producer: Producers::for_tests(producer).get::<Native>(),
             // The fixture constructs a simulated Apple SDK at `/sdk` (`SDK_STUBS`) and exercises
             // Mach-O image writing purely over simulated IO, so pin the target platform rather than
             // reading the host OS (otherwise Linux CI fails with `Write(NotMac)`).

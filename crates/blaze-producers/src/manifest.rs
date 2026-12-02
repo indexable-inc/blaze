@@ -229,7 +229,7 @@ fn row_excludes<'a>(
     for entry in table.children() {
         let row_name = entry.key();
         let row = match Row::named(row_name) {
-            Some(row) if row != Row::Whole => row,
+            Some(row) if crate::ROWS.contains(&row) => row,
             _ => return Err(Refused::UnknownRow { path: text(path, alloc), name: text(row_name, alloc) }),
         };
         let dep_keys = strings(
@@ -251,7 +251,7 @@ fn rows<'a>(path: &str, item: Option<Item<'_, '_, Alloc<'a>>>, alloc: Alloc<'a>)
     let mut bits = 0u8;
     for name in strings(path, item, "`[package.metadata.blaze] producer` as an array of strings", alloc)?.iter() {
         match Row::named(name.as_str()) {
-            Some(row) if row != Row::Whole => bits |= 1 << row.index(),
+            Some(row) if crate::ROWS.contains(&row) => bits |= 1 << row.index(),
             _ => return Err(Refused::UnknownRow { path: text(path, alloc), name: text(name, alloc) }),
         }
     }

@@ -30,12 +30,95 @@ const LOWERING_CFG_DOMAIN: &str = "blaze-cli lowering cfg 1";
 const BODY_CHECKER_CFG_DOMAIN: &str = "blaze-cli body-checker cfg 1";
 const NAMES_CFG_DOMAIN: &str = "blaze-cli names cfg 1";
 const CODE_BUILDER_CFG_DOMAIN: &str = "blaze-cli code-builder cfg 1";
+const FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli file-items cfg 1";
+const HEADS_CFG_DOMAIN: &str = "blaze-cli heads cfg 1";
+const UNITS_CFG_DOMAIN: &str = "blaze-cli units cfg 1";
+const SCRIPTS_CFG_DOMAIN: &str = "blaze-cli scripts cfg 1";
+const LINT_CFG_DOMAIN: &str = "blaze-cli lint cfg 1";
+const NATIVE_CFG_DOMAIN: &str = "blaze-cli native cfg 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 1";
 const PACK_FILE_ITEMS_ROOTS: [&str; 2] = ["blaze-file-items", "blaze-drive"];
 const PACK_FILE_ITEMS_CLI_FILES: [&str; 3] = [
     "crates/blaze-cli/src/engine_bodies.rs",
     "crates/blaze-cli/src/front_load.rs",
     "crates/blaze-cli/src/sweep.rs",
+];
+const FILE_ITEMS_ROOTS: [&str; 3] = ["blaze-file-items", "blaze-drive", "blaze-lex"];
+const FILE_ITEMS_CLI_FILES: [&str; 6] = [
+    "crates/blaze-cli/src/engine_bodies.rs",
+    "crates/blaze-cli/src/front_load.rs",
+    "crates/blaze-cli/src/sweep.rs",
+    "crates/blaze-cli/src/work.rs",
+    "crates/blaze-cli/src/data_include.rs",
+    "crates/blaze-cli/src/signature.rs",
+];
+const HEADS_CLI_FILES: [&str; 6] = [
+    "crates/blaze-cli/src/engine_heads.rs",
+    "crates/blaze-cli/src/engine_heads_once.rs",
+    "crates/blaze-cli/src/engine_head_consts.rs",
+    "crates/blaze-cli/src/engine_head_notes.rs",
+    "crates/blaze-cli/src/front_load.rs",
+    "crates/blaze-cli/src/signature.rs",
+];
+const UNITS_ROOTS: [&str; 8] = [
+    "blaze-unit-graph",
+    "blaze-manifest",
+    "blaze-fetch",
+    "blaze-drive",
+    "blaze-paths",
+    "blaze-toolchain",
+    "blaze-world",
+    "blaze-run",
+];
+const UNITS_CLI_FILES: [&str; 10] = [
+    "crates/blaze-cli/src/engine_units.rs",
+    "crates/blaze-cli/src/units.rs",
+    "crates/blaze-cli/src/graph.rs",
+    "crates/blaze-cli/src/graph_payload.rs",
+    "crates/blaze-cli/src/fetch.rs",
+    "crates/blaze-cli/src/engine_plan_cfg.rs",
+    "crates/blaze-cli/src/engine_check.rs",
+    "crates/blaze-cli/src/sweep.rs",
+    "crates/blaze-cli/src/test_args.rs",
+    "crates/blaze-cli/src/test_cache.rs",
+];
+const SCRIPTS_ROOTS: [&str; 5] = [
+    "blaze-proc-macro",
+    "blaze-build-script",
+    "blaze-drive",
+    "blaze-world",
+    "blaze-apple-sdk",
+];
+const SCRIPTS_CLI_FILES: [&str; 7] = [
+    "crates/blaze-cli/src/engine_scripts.rs",
+    "crates/blaze-cli/src/engine_script_reads.rs",
+    "crates/blaze-cli/src/macros.rs",
+    "crates/blaze-cli/src/script_modules.rs",
+    "crates/blaze-cli/src/scripts.rs",
+    "crates/blaze-cli/src/sdk.rs",
+    "crates/blaze-cli/src/native_module_compile.rs",
+];
+const LINT_ROOTS: [&str; 3] = ["blaze-lint", "blaze-effects", "blaze-drive"];
+const LINT_CLI_FILES: [&str; 2] = [
+    "crates/blaze-cli/src/lints.rs",
+    "crates/blaze-cli/src/engine_lints.rs",
+];
+const NATIVE_ROOTS: [&str; 8] = [
+    "blaze-native",
+    "blaze-export",
+    "blaze-apple-sdk",
+    "blaze-build-script",
+    "blaze-drive",
+    "blaze-scope",
+    "blaze-lower",
+    "blaze-file-items",
+];
+const NATIVE_EXTRA_FILES: [&str; 5] = [
+    "crates/blaze-ladder/src/natives.rs",
+    "crates/blaze-ladder/src/native_links.rs",
+    "crates/blaze-ladder/src/front2/links.rs",
+    "crates/blaze-cli/src/engine_native.rs",
+    "crates/blaze-cli/src/native_image.rs",
 ];
 
 const fn row_cfg_domain(row: Row) -> &'static str {
@@ -46,6 +129,12 @@ const fn row_cfg_domain(row: Row) -> &'static str {
         Row::Names => NAMES_CFG_DOMAIN,
         Row::CodeBuilder => CODE_BUILDER_CFG_DOMAIN,
         Row::Whole => "blaze-cli whole cfg 1",
+        Row::FileItems => FILE_ITEMS_CFG_DOMAIN,
+        Row::Heads => HEADS_CFG_DOMAIN,
+        Row::Units => UNITS_CFG_DOMAIN,
+        Row::Scripts => SCRIPTS_CFG_DOMAIN,
+        Row::Lint => LINT_CFG_DOMAIN,
+        Row::Native => NATIVE_CFG_DOMAIN,
     }
 }
 
@@ -57,6 +146,12 @@ const fn row_const_name(row: Row) -> &'static str {
         Row::Names => "NAMES_SOURCE",
         Row::CodeBuilder => "CODE_BUILDER_SOURCE",
         Row::Whole => "WHOLE_SOURCE",
+        Row::FileItems => "FILE_ITEMS_SOURCE",
+        Row::Heads => "HEADS_SOURCE",
+        Row::Units => "UNITS_SOURCE",
+        Row::Scripts => "SCRIPTS_SOURCE",
+        Row::Lint => "LINT_SOURCE",
+        Row::Native => "NATIVE_SOURCE",
     }
 }
 
@@ -179,6 +274,8 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
     }
     let mut stage_generated = blaze_own::String::new_in(alloc);
+    let mut body_checker_mixed = [0u8; 32];
+    let mut names_mixed = [0u8; 32];
     for (row, digest) in digests.rows {
         let row_digest = match digest {
             Digest::Source(bytes) => bytes,
@@ -192,12 +289,114 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             .part(env_name.as_bytes())
             .part(&[u8::from(debug_assertions)]);
         let mixed = hasher.finish().0;
+        if row == Row::BodyChecker {
+            body_checker_mixed = mixed;
+        } else if row == Row::Names {
+            names_mixed = mixed;
+        }
         let doc = format!(
             "/// Compile-time `ProducerId` digest for `{}` from `blaze-producers` + build cfg (Rule 21).\n",
             row.name()
         );
         append_const(&mut stage_generated, &doc, row_const_name(row), &mixed);
     }
+
+    let compute_crates_closure = |label: &str, domain: &str, roots: &[&str], extra_files: &[&str]| -> Result<[u8; 32], String> {
+        let mut walk = Walk::for_crates(roots, alloc).map_err(|why| format!("{why}"))?;
+        drive_walk(&mut walk)?;
+        let finished = walk.finish_crates(label).map_err(|why| format!("{why}"))?;
+        let closure_digest = match finished.digest {
+            Digest::Source(bytes) => bytes,
+            Digest::Refused(why) => return Err(format!("{label} closure refused: {why}")),
+        };
+        for rel in finished.watch.iter() {
+            cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
+        }
+        let mut hasher = Hasher::new(domain);
+        hasher.part(&closure_digest);
+        for &rel in extra_files {
+            let full = workspace_root.join(rel);
+            cargo_directive(format_args!("rerun-if-changed={}", full.display()));
+            let bytes = match read_opt(&full, rel)? {
+                Some(b) => b,
+                None => return Err(format!("missing {rel}")),
+            };
+            hasher.part(rel.as_bytes()).part(&bytes);
+        }
+        hasher
+            .part(arch.as_bytes())
+            .part(os.as_bytes())
+            .part(env_name.as_bytes())
+            .part(&[u8::from(debug_assertions)]);
+        Ok(hasher.finish().0)
+    };
+
+    // Dedicated CLI-stage rows (`FileItems`, `Heads`, `Units`, `Scripts`, `Lint`, `Native`),
+    // replacing `Row::Whole` (`LC_UUID`) across all `Kind`s while keeping every key Rule-21 sound.
+    let file_items_digest = compute_crates_closure("file-items", FILE_ITEMS_CFG_DOMAIN, &FILE_ITEMS_ROOTS, &FILE_ITEMS_CLI_FILES)?;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `file-items` (`FileItems`/`Surface`/`Owners`; Rule 21).\n",
+        row_const_name(Row::FileItems),
+        &file_items_digest,
+    );
+
+    let mut heads_hasher = Hasher::new(HEADS_CFG_DOMAIN);
+    heads_hasher.part(&body_checker_mixed).part(&names_mixed);
+    for &rel in &HEADS_CLI_FILES {
+        let full = workspace_root.join(rel);
+        cargo_directive(format_args!("rerun-if-changed={}", full.display()));
+        let bytes = match read_opt(&full, rel)? {
+            Some(b) => b,
+            None => return Err(format!("missing {rel}")),
+        };
+        heads_hasher.part(rel.as_bytes()).part(&bytes);
+    }
+    heads_hasher
+        .part(arch.as_bytes())
+        .part(os.as_bytes())
+        .part(env_name.as_bytes())
+        .part(&[u8::from(debug_assertions)]);
+    let heads_digest = heads_hasher.finish().0;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `heads` (`Signature`/`ImplBucket`; Rule 21).\n",
+        row_const_name(Row::Heads),
+        &heads_digest,
+    );
+
+    let units_digest = compute_crates_closure("units", UNITS_CFG_DOMAIN, &UNITS_ROOTS, &UNITS_CLI_FILES)?;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `units` (`Units`/`UnitGraph`/`Fetch`/`Given`/`Test`; Rule 21).\n",
+        row_const_name(Row::Units),
+        &units_digest,
+    );
+
+    let scripts_digest = compute_crates_closure("scripts", SCRIPTS_CFG_DOMAIN, &SCRIPTS_ROOTS, &SCRIPTS_CLI_FILES)?;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `scripts` (`MacroModule`/`Script`; Rule 21).\n",
+        row_const_name(Row::Scripts),
+        &scripts_digest,
+    );
+
+    let lint_digest = compute_crates_closure("lint", LINT_CFG_DOMAIN, &LINT_ROOTS, &LINT_CLI_FILES)?;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `lint` (`Lint`; Rule 21).\n",
+        row_const_name(Row::Lint),
+        &lint_digest,
+    );
+
+    let native_digest = compute_crates_closure("native", NATIVE_CFG_DOMAIN, &NATIVE_ROOTS, &NATIVE_EXTRA_FILES)?;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time `ProducerId` digest for `native` (`Links`/`Native`; Rule 21).\n",
+        row_const_name(Row::Native),
+        &native_digest,
+    );
+
     let _ = writeln!(stage_generated, "#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = \"{env_name}\";");
     write_if_changed("stage_producers.rs", stage_generated.as_bytes())?;
 
@@ -205,33 +404,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     // `blaze-drive`) plus the exact `blaze-cli` pack `FileItems` encode/decode/domain files
     // (`engine_bodies.rs`, `front_load.rs`, `sweep.rs`) and build cfg. Excludes codegen crates
     // (`blaze-emit`, `blaze-lir`, `blaze-ladder`, etc.) and unrelated CLI files (Rule 21, 52, 54).
-    let mut pfi_walk = Walk::for_crates(&PACK_FILE_ITEMS_ROOTS, alloc).map_err(|why| format!("{why}"))?;
-    drive_walk(&mut pfi_walk)?;
-    let pfi = pfi_walk.finish_crates("pack-file-items").map_err(|why| format!("{why}"))?;
-    let pfi_closure_digest = match pfi.digest {
-        Digest::Source(bytes) => bytes,
-        Digest::Refused(why) => return Err(format!("pack-file-items closure refused: {why}")),
-    };
-    for rel in pfi.watch.iter() {
-        cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
-    }
-    let mut pfi_hasher = Hasher::new(PACK_FILE_ITEMS_CFG_DOMAIN);
-    pfi_hasher.part(&pfi_closure_digest);
-    for rel in PACK_FILE_ITEMS_CLI_FILES {
-        let full = workspace_root.join(rel);
-        cargo_directive(format_args!("rerun-if-changed={}", full.display()));
-        let bytes = match read_opt(&full, rel)? {
-            Some(b) => b,
-            None => return Err(format!("missing {rel}")),
-        };
-        pfi_hasher.part(rel.as_bytes()).part(&bytes);
-    }
-    pfi_hasher
-        .part(arch.as_bytes())
-        .part(os.as_bytes())
-        .part(env_name.as_bytes())
-        .part(&[u8::from(debug_assertions)]);
-    let pfi_digest = pfi_hasher.finish().0;
+    let pfi_digest = compute_crates_closure("pack-file-items", PACK_FILE_ITEMS_CFG_DOMAIN, &PACK_FILE_ITEMS_ROOTS, &PACK_FILE_ITEMS_CLI_FILES)?;
     let mut pfi_generated = blaze_own::String::new_in(alloc);
     append_const(
         &mut pfi_generated,

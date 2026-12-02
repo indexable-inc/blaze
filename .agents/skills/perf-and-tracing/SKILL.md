@@ -70,15 +70,19 @@ See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md
 
 ## sharpen-your-tools (rule 88)
 
-Reach for `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`,
-`blaze codemod`, and `blaze prof` before grepping or paging large files. Whenever you are iterating
-on performance, codegen, debugging, or a multi-wave fix and still feel blind or slow — stripped
-binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing diff/regression
-harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit local Mach-O/ELF
-`N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean
-textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast single-function
-harnesses before grinding through blind iterations. Sharpening the tool pays for itself on iteration
-two and compounds across every agent that touches the tree.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target:
+**ms > seconds > minutes**. If verifying a single change takes minutes (e.g. a full AOT
+self-rebuild, cache-busting recompiles, or an end-to-end suite that fails only at the very end),
+STOP immediately and build a faster loop first — an isolated unit/DST repro (ms), targeted crate
+test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
+cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
+up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
+verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
 
 ## soa-for-parallel-vecs (rule 95)
 

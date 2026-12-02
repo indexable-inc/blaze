@@ -414,9 +414,9 @@ pub struct Facts<'f, S> {
     /// `Script` task after the first without trying again (each try held the graph record in
     /// the request's frame, which a failing setup filled on tempo, g054142).
     pub scripts: Option<Result<crate::scripts::Scripts<'f>, &'f str>>,
-    /// The whole tool's producer id (D105), which a `Native` task's image key holds
+    /// The native linker's producer id (D105), which a `Native` task's image key holds
     /// (native_image.rs).
-    pub producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Whole>,
+    pub producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Native>,
     /// The rules the command lints with (lints.rs `lints_of`: the step's and `lints-add`'s): the
     /// root manifest's for `check`, none (no `Lint` part) for every other command. Its id is in
     /// the `FileItems` and `Lint` kinds' tools (home.rs `tools`).

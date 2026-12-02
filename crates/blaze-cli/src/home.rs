@@ -96,31 +96,12 @@ pub fn row_of(kind: Kind) -> Row {
         Kind::BodyCheck => Row::BodyChecker,
         Kind::CrateScope | Kind::ModuleScope | Kind::Group => Row::Names,
         Kind::Code => Row::CodeBuilder,
-        // No row of their own: the binary's id under the whole row's name.
-        // `Signature` and `ImplBucket` are the checker's, placed when a test shows their records
-        // made by the body checker's code alone.
-        Kind::Units
-        | Kind::UnitGraph
-        | Kind::Fetch
-        | Kind::FileItems
-        | Kind::Surface
-        | Kind::Signature
-        | Kind::ImplBucket
-        | Kind::Test
-        | Kind::MacroModule
-        // Made by the request machine itself (blaze-drive owners.rs), never a task.
-        | Kind::Owners
-        // A script run is made by the sandbox runner, in no producer's row yet (D105 leg 2).
-        | Kind::Script
-        // A link table is copied from its scope's record, and the native image is made by
-        // blaze-ladder's native_links.rs: in no producer's row yet.
-        | Kind::Links
-        | Kind::Native
-        // The request machine's own answer from what the command gives: never a task's record.
-        | Kind::Given
-        // Made by blaze-lint's rules (lints.rs), in no producer's row yet: placed when blaze-lint
-        // is a producer of its own, so an edit elsewhere keeps the lint records.
-        | Kind::Lint => Row::Whole,
+        Kind::FileItems | Kind::Surface | Kind::Owners => Row::FileItems,
+        Kind::Signature | Kind::ImplBucket => Row::Heads,
+        Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Given | Kind::Test => Row::Units,
+        Kind::MacroModule | Kind::Script => Row::Scripts,
+        Kind::Lint => Row::Lint,
+        Kind::Links | Kind::Native => Row::Native,
     }
 }
 
@@ -161,23 +142,15 @@ mod tests {
         let rules = crate::lints::Lints::NONE.rules;
         let one = tools(&crate::producers::table(b"one build"), rules);
         let other = tools(&crate::producers::table(b"another build"), rules);
-        let decoupled = |k: Kind| !matches!(row_of(k), Row::Whole);
         for kind in Kind::ALL {
-            if decoupled(kind) {
-                assert_eq!(one[kind.index()], other[kind.index()], "{kind:?} stays stable across LC_UUID-only rebuilds");
-            } else {
-                assert_ne!(one[kind.index()], other[kind.index()], "{kind:?} keeps its tool across builds");
-            }
+            assert_ne!(row_of(kind), Row::Whole, "{kind:?} must map to a dedicated source-closure Row, never Row::Whole");
+            assert_eq!(one[kind.index()], other[kind.index()], "{kind:?} stays stable across LC_UUID-only rebuilds");
         }
         let (new_one, new_other) = (crate::engine_store::tools(&one), crate::engine_store::tools(&other));
         for kind in Kind::ALL {
-            if decoupled(kind) {
-                assert_eq!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool stays stable across LC_UUID-only rebuilds");
-            } else {
-                assert_ne!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} keeps its engine tool across builds");
-            }
+            assert_eq!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool stays stable across LC_UUID-only rebuilds");
         }
         assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
-        std::println!("home: another build moves Row::Whole kinds' tools and keeps all 5 decoupled producer rows stable");
+        std::println!("home: every kind maps to a source-closure row and stays stable across LC_UUID-only rebuilds");
     }
 }

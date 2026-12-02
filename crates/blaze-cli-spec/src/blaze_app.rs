@@ -229,6 +229,11 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "deny-stubs",
+        help: "Fail `blaze build --aot` right after walk if any unbuilt stub is emitted",
+        ..
+    },
+    FlagSpec {
         long: "release",
         short: Some('r'),
         help: "Deprecated: pass `--jit` (default/fastest) or `--aot` (standalone AOT)",
@@ -1566,11 +1571,12 @@ mod tests {
         assert_eq!(jit.opt("output"), Some("./app"));
 
         let Ok(ParseOutcome::Matched(aot)) =
-            parse_in(&BLAZE_APP, &["build", "--aot", "-r", "-o", "./app"], alloc)
+            parse_in(&BLAZE_APP, &["build", "--aot", "--deny-stubs", "-r", "-o", "./app"], alloc)
         else {
-            panic!("expected Matched for build --aot -r");
+            panic!("expected Matched for build --aot --deny-stubs -r");
         };
         assert!(aot.flag("aot"));
+        assert!(aot.flag("deny-stubs"));
         assert!(aot.flag("release"));
 
         assert!(matches!(
@@ -1583,6 +1589,7 @@ mod tests {
             .expect("render build help");
         assert!(help.as_str().contains("--jit"));
         assert!(help.as_str().contains("--aot"));
+        assert!(help.as_str().contains("--deny-stubs"));
         assert!(help.as_str().contains("--allow-unsafe"));
         assert!(help.as_str().contains("--grants <SPEC>"));
         assert!(help.as_str().contains("--grant <SPEC>"));

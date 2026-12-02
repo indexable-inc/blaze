@@ -367,12 +367,14 @@ pub(crate) fn test_suite_digests(
     SuiteDigests { suite_cert: suite_h.finish().0, closed_crates_digest }
 }
 
-/// Computes a deterministic 32-byte digest over all engine tool identities so `SuiteState` can
-/// prove that `RunIds::producers` (check-kind tools) is unchanged without re-hashing every fn.
+/// Computes a deterministic 32-byte digest over [`crate::run_ids::TABLE_KINDS`] tool identities
+/// (`CHECK_KINDS` + `Units`/`UnitGraph`/`FileItems`/`Surface`/`ImplBucket`; excluding `Lint`,
+/// `Test`, `Native`, and `Code` which `builder` covers separately) so `SuiteState` and
+/// `closed_crates_digest` stay warm across unrelated stage edits (rules 21, 30).
 pub(crate) fn tools_digest(tools: &[blaze_drive::Tool; blaze_drive::key::KINDS]) -> [u8; 32] {
     let mut h = Hasher::new(TOOLS_DIGEST_DOMAIN);
-    for tool in tools {
-        h.id(&tool.0);
+    for kind in crate::run_ids::TABLE_KINDS {
+        h.id(&tools[kind.index()].0);
     }
     h.finish().0
 }

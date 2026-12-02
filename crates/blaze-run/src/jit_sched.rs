@@ -331,7 +331,46 @@ pub enum JitEffect {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CompileStatus {
     Queued,
-    Running(JitWorkerId),
+    Running { worker: JitWorkerId, started_at: Nanos },
+}
+
+impl CompileStatus {
+    const fn started_at(self) -> Option<Nanos> {
+        match self {
+            CompileStatus::Queued => None,
+            CompileStatus::Running { started_at, .. } => Some(started_at),
+        }
+    }
+}
+
+/// Hard total wall-clock bound (queue wait + execution) for one demanded symbol:
+/// `1.5 * demand_bound` (saturating). With `DEMAND_BOUND = 180s`, total bound is `270s`
+/// (strictly below the child launcher's `ASK_BOUND = 300s`, Rule 18).
+const fn hard_total_bound(demand_bound: Nanos) -> Nanos {
+    Nanos(demand_bound.0.saturating_add(demand_bound.0 / 2))
+}
+
+/// Computes `(deadline, effective_bound)` for one trapped waiter:
+/// - While the compile job is still `Queued` (`started_at == None`), queue time under bursts does
+///   not falsely trip `demand_bound`; the hard total Rule-18 ceiling (`hard_total_bound`) still
+///   guarantees bounded progress.
+/// - Once a worker starts compiling (`started_at == Some(s)`), the worker gets up to `demand_bound`
+///   from `max(s, asked_at)`, capped by `asked_at + hard_total_bound`.
+fn waiter_deadline(started_at: Option<Nanos>, asked_at: Nanos, demand_bound: Nanos) -> (Nanos, Nanos) {
+    let total_bound = hard_total_bound(demand_bound);
+    let hard_dl = asked_at.after(total_bound);
+    match started_at {
+        Some(s) => {
+            let exec_anchor = if s.0 > asked_at.0 { s } else { asked_at };
+            let exec_dl = exec_anchor.after(demand_bound);
+            if exec_dl.0 <= hard_dl.0 {
+                (exec_dl, demand_bound)
+            } else {
+                (hard_dl, total_bound)
+            }
+        }
+        None => (hard_dl, total_bound),
+    }
 }
 
 struct CompileJobState<'a> {
@@ -383,6 +422,7 @@ pub struct JitScheduler<'a> {
     tier_up_queue: AVec<'a, JobKey>,
     tier_up_inflight: usize,
     next_seq: u64,
+    last_now: Nanos,
     #[cfg(test)]
     plant: JitPlant,
 }
@@ -444,6 +484,7 @@ impl<'a> JitScheduler<'a> {
             tier_up_queue: Vec::new_in(alloc),
             tier_up_inflight: 0,
             next_seq: 0,
+            last_now: Nanos(0),
             #[cfg(test)]
             plant: JitPlant::None,
         })
@@ -491,13 +532,14 @@ impl<'a> JitScheduler<'a> {
         self.compile_idle.len()
     }
 
-    /// Earliest `demand_bound` deadline across all waiting threads, if any.
+    /// Earliest `demand_bound` / hard-total deadline across all waiting threads, if any.
     pub fn next_deadline(&self) -> Option<Nanos> {
         let bound = self.config.demand_bound;
         let mut earliest: Option<Nanos> = None;
         for (_, job) in self.jobs.iter() {
+            let started_at = job.status.started_at();
             for waiter in job.waiters.iter() {
-                let dl = waiter.asked_at.after(bound);
+                let (dl, _) = waiter_deadline(started_at, waiter.asked_at, bound);
                 earliest = Some(match earliest {
                     Some(cur) if cur <= dl => cur,
                     _ => dl,
@@ -505,8 +547,12 @@ impl<'a> JitScheduler<'a> {
             }
         }
         for (_, blk) in self.blocked.iter() {
+            let dep_started = blk
+                .waiting_on
+                .and_then(|dep| self.jobs.get(&dep))
+                .and_then(|dep_job| dep_job.status.started_at());
             for waiter in blk.waiters.iter() {
-                let dl = waiter.asked_at.after(bound);
+                let (dl, _) = waiter_deadline(dep_started, waiter.asked_at, bound);
                 earliest = Some(match earliest {
                     Some(cur) if cur <= dl => cur,
                     _ => dl,
@@ -514,6 +560,12 @@ impl<'a> JitScheduler<'a> {
             }
         }
         earliest
+    }
+
+    fn observe_now(&mut self, now: Nanos) {
+        if now.0 > self.last_now.0 {
+            self.last_now = now;
+        }
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -531,24 +583,31 @@ impl<'a> JitScheduler<'a> {
     pub fn step(&mut self, event: JitEvent, out: &mut AVec<'_, JitEffect>) -> Result<(), JitSchedError> {
         match event {
             JitEvent::DemandTrap { run, symbol, waiter } => {
+                self.observe_now(waiter.asked_at);
                 self.on_demand_trap(JobKey { run, symbol }, waiter, out);
             }
             JitEvent::BlockDemandOn { run, symbol, dep, waiter, now } => {
+                self.observe_now(now);
                 self.on_block_demand_on(JobKey { run, symbol }, JobKey { run, symbol: dep }, waiter, now, out);
             }
-            JitEvent::EnqueueSpeculative { run, symbol, weight, now: _ } => {
+            JitEvent::EnqueueSpeculative { run, symbol, weight, now } => {
+                self.observe_now(now);
                 self.on_enqueue_speculative(JobKey { run, symbol }, weight, out);
             }
-            JitEvent::CompileFinished { worker, run, symbol, ok, now: _ } => {
+            JitEvent::CompileFinished { worker, run, symbol, ok, now } => {
+                self.observe_now(now);
                 self.on_compile_finished(worker, JobKey { run, symbol }, ok, out)?;
             }
-            JitEvent::RequestTierUp { run, slot, symbol, priority, proactive, now: _ } => {
+            JitEvent::RequestTierUp { run, slot, symbol, priority, proactive, now } => {
+                self.observe_now(now);
                 self.on_request_tier_up(JobKey { run, symbol }, slot, priority, proactive, out);
             }
-            JitEvent::TierUpFinished { worker, run, symbol, ok, now: _ } => {
+            JitEvent::TierUpFinished { worker, run, symbol, ok, now } => {
+                self.observe_now(now);
                 self.on_tier_up_finished(worker, JobKey { run, symbol }, ok, out)?;
             }
             JitEvent::Tick { now } => {
+                self.observe_now(now);
                 self.on_tick(now, out);
             }
             JitEvent::RunEnded { run } => {
@@ -611,7 +670,7 @@ impl<'a> JitScheduler<'a> {
                         remove_from_vec(&mut self.spec_queue, key);
                         self.demand_queue.push_back(key);
                     }
-                    CompileStatus::Running(_) => {
+                    CompileStatus::Running { .. } => {
                         self.busy_spec_count = self.busy_spec_count.saturating_sub(1);
                         self.busy_demand_count += 1;
                     }
@@ -634,10 +693,15 @@ impl<'a> JitScheduler<'a> {
     }
 
     fn on_demand_trap(&mut self, key: JobKey, waiter: Waiter, out: &mut AVec<'_, JitEffect>) {
+        #[cfg(test)]
+        let drop_extra_plant = self.is_plant(JitPlant::DropExtraWaiters);
+        #[cfg(test)]
+        let dup_compile_plant = self.is_plant(JitPlant::DuplicateCompile);
+
         // 1. Already blocked on a dependency: attach waiter to the blocked entry.
         if let Some(blk) = self.blocked.get_mut(&key) {
             #[cfg(test)]
-            if self.is_plant(JitPlant::DropExtraWaiters) && !blk.waiters.is_empty() {
+            if drop_extra_plant && !blk.waiters.is_empty() {
                 return;
             }
             blk.waiters.push(waiter);
@@ -647,7 +711,7 @@ impl<'a> JitScheduler<'a> {
         // 2. Already queued or running in Tier-0 pool: singleflight attach + Speculative->Demand upgrade!
         if let Some(job) = self.jobs.get_mut(&key) {
             #[cfg(test)]
-            if self.is_plant(JitPlant::DuplicateCompile)
+            if dup_compile_plant
                 && let Some(dup_worker) = self.compile_idle.pop()
             {
                 self.compile_busy[dup_worker.0 as usize] = Some(key);
@@ -663,7 +727,7 @@ impl<'a> JitScheduler<'a> {
             let was_spec = job.class == JobClass::Speculative;
             job.class = JobClass::Demand;
             #[cfg(test)]
-            let skip_waiter = self.is_plant(JitPlant::DropExtraWaiters) && !job.waiters.is_empty();
+            let skip_waiter = drop_extra_plant && !job.waiters.is_empty();
             #[cfg(not(test))]
             let skip_waiter = false;
             if !skip_waiter {
@@ -676,7 +740,7 @@ impl<'a> JitScheduler<'a> {
                         self.demand_queue.push_back(key);
                         self.dispatch_compile(out);
                     }
-                    CompileStatus::Running(_) => {
+                    CompileStatus::Running { .. } => {
                         self.busy_spec_count = self.busy_spec_count.saturating_sub(1);
                         self.busy_demand_count += 1;
                     }
@@ -721,11 +785,13 @@ impl<'a> JitScheduler<'a> {
         }
 
         // Ensure `symbol_key` exists in `blocked` and attach `waiter` (preserving any existing waiters).
+        #[cfg(test)]
+        let drop_extra_plant = self.is_plant(JitPlant::DropExtraWaiters);
         if let Some(blk) = self.blocked.get_mut(&symbol_key) {
             blk.waiting_on = Some(dep_key);
             if let Some(w) = waiter {
                 #[cfg(test)]
-                let drop_extra = self.is_plant(JitPlant::DropExtraWaiters) && !blk.waiters.is_empty();
+                let drop_extra = drop_extra_plant && !blk.waiters.is_empty();
                 #[cfg(not(test))]
                 let drop_extra = false;
                 if !drop_extra {
@@ -753,7 +819,7 @@ impl<'a> JitScheduler<'a> {
                         self.demand_queue.push_back(dep_key);
                         self.dispatch_compile(out);
                     }
-                    CompileStatus::Running(_) => {
+                    CompileStatus::Running { .. } => {
                         self.busy_spec_count = self.busy_spec_count.saturating_sub(1);
                         self.busy_demand_count += 1;
                     }
@@ -850,7 +916,7 @@ impl<'a> JitScheduler<'a> {
                 self.demand_queue.push_front(key);
                 break;
             };
-            job.status = CompileStatus::Running(worker);
+            job.status = CompileStatus::Running { worker, started_at: self.last_now };
             self.compile_busy[worker.0 as usize] = Some(key);
             self.busy_demand_count += 1;
             out.push(JitEffect::DispatchCompile {
@@ -898,7 +964,7 @@ impl<'a> JitScheduler<'a> {
                 break;
             };
             if let Some(job) = self.jobs.get_mut(&key) {
-                job.status = CompileStatus::Running(worker);
+                job.status = CompileStatus::Running { worker, started_at: self.last_now };
                 self.compile_busy[worker.0 as usize] = Some(key);
                 self.busy_spec_count += 1;
                 out.push(JitEffect::DispatchCompile {
@@ -1143,6 +1209,8 @@ impl<'a> JitScheduler<'a> {
         self.tier_up_idle.push(worker);
         let _ = key;
 
+        #[cfg(test)]
+        let leak_tier_up_plant = self.is_plant(JitPlant::LeakTierUpInflight);
         if let Some(entry) = self.tier_up_jobs.get_mut(&assigned) {
             if ok {
                 entry.status = TierUpStatus::Done;
@@ -1154,7 +1222,7 @@ impl<'a> JitScheduler<'a> {
                 });
             } else {
                 #[cfg(test)]
-                if self.is_plant(JitPlant::LeakTierUpInflight) {
+                if leak_tier_up_plant {
                     // Planted bug: leak `tier_up_inflight` and drop `EmitTierUpSkip`.
                     entry.status = TierUpStatus::Skipped;
                     self.dispatch_tier_up(out);
@@ -1180,17 +1248,19 @@ impl<'a> JitScheduler<'a> {
     fn on_tick(&mut self, now: Nanos, out: &mut AVec<'_, JitEffect>) {
         let bound = self.config.demand_bound;
         let mut cancel_queued: AVec<'_, JobKey> = Vec::new_in(self.alloc);
-        let mut expired_jobs: AVec<'_, (JobKey, Waiter)> = Vec::new_in(self.alloc);
+        let mut expired_jobs: AVec<'_, (JobKey, Waiter, Nanos)> = Vec::new_in(self.alloc);
 
         for (&key, job) in self.jobs.iter_mut() {
             if job.waiters.is_empty() {
                 continue;
             }
+            let started_at = job.status.started_at();
             let mut keep = 0usize;
             for i in 0..job.waiters.len() {
                 let w = job.waiters[i];
-                if now.0.saturating_sub(w.asked_at.0) >= bound.0 {
-                    expired_jobs.push((key, w));
+                let (dl, effective_bound) = waiter_deadline(started_at, w.asked_at, bound);
+                if now.0 >= dl.0 {
+                    expired_jobs.push((key, w, effective_bound));
                 } else {
                     job.waiters[keep] = w;
                     keep += 1;
@@ -1206,12 +1276,12 @@ impl<'a> JitScheduler<'a> {
             }
         }
 
-        for (key, waiter) in expired_jobs.iter().copied() {
+        for (key, waiter, effective_bound) in expired_jobs.iter().copied() {
             out.push(JitEffect::FailDemand {
                 run: key.run,
                 symbol: key.symbol,
                 waiter,
-                why: DemandFailWhy::Overran { bound },
+                why: DemandFailWhy::Overran { bound: effective_bound },
             });
         }
 
@@ -1222,13 +1292,18 @@ impl<'a> JitScheduler<'a> {
         }
 
         let mut empty_blocked: AVec<'_, JobKey> = Vec::new_in(self.alloc);
-        let mut expired_blocked: AVec<'_, (JobKey, Waiter)> = Vec::new_in(self.alloc);
+        let mut expired_blocked: AVec<'_, (JobKey, Waiter, Nanos)> = Vec::new_in(self.alloc);
         for (&key, blk) in self.blocked.iter_mut() {
+            let dep_started = blk
+                .waiting_on
+                .and_then(|dep| self.jobs.get(&dep))
+                .and_then(|dep_job| dep_job.status.started_at());
             let mut keep = 0usize;
             for i in 0..blk.waiters.len() {
                 let w = blk.waiters[i];
-                if now.0.saturating_sub(w.asked_at.0) >= bound.0 {
-                    expired_blocked.push((key, w));
+                let (dl, effective_bound) = waiter_deadline(dep_started, w.asked_at, bound);
+                if now.0 >= dl.0 {
+                    expired_blocked.push((key, w, effective_bound));
                 } else {
                     blk.waiters[keep] = w;
                     keep += 1;
@@ -1239,12 +1314,12 @@ impl<'a> JitScheduler<'a> {
                 empty_blocked.push(key);
             }
         }
-        for (key, waiter) in expired_blocked.iter().copied() {
+        for (key, waiter, effective_bound) in expired_blocked.iter().copied() {
             out.push(JitEffect::FailDemand {
                 run: key.run,
                 symbol: key.symbol,
                 waiter,
-                why: DemandFailWhy::Overran { bound },
+                why: DemandFailWhy::Overran { bound: effective_bound },
             });
         }
         for key in empty_blocked.iter().copied() {
@@ -1924,6 +1999,128 @@ mod tests {
                 symbol: sym(9),
                 waiter,
                 why: DemandFailWhy::Overran { bound: Nanos(100) },
+            }]
+        );
+    }
+
+    #[test]
+    fn jit_scheduler_demand_bound_queue_vs_execution_and_hard_cap() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = JitConfig {
+            compile_workers: 1,
+            tier_up_workers: 0,
+            reserve_demand_workers: 0,
+            max_speculative_queued: 4,
+            max_tier_up_inflight: 0,
+            demand_bound: Nanos(100),
+        };
+        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut out: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let run = RunId(0);
+
+        // 1. Burst at t=0 on 1 worker: sym(1) starts immediately (started_at=0),
+        //    sym(2) queues behind it, sym(3) stays queued behind sym(2).
+        let w1 = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(1)), asked_at: Nanos(0) };
+        let w2 = Waiter { run, thread: ThreadId(2), slot: Some(SlotId(2)), asked_at: Nanos(0) };
+        let w3 = Waiter { run, thread: ThreadId(3), slot: Some(SlotId(3)), asked_at: Nanos(0) };
+        sched.step(JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, &mut out).expect("w1");
+        out.clear();
+        sched.step(JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, &mut out).expect("w2");
+        assert!(out.is_empty(), "sym(2) must queue while worker 0 is busy");
+        sched.step(JitEvent::DemandTrap { run, symbol: sym(3), waiter: w3 }, &mut out).expect("w3");
+        assert!(out.is_empty(), "sym(3) must queue while worker 0 is busy");
+
+        // 2. At t=40, sym(1) completes -> worker 0 picks up sym(2) with started_at=40.
+        sched
+            .step(
+                JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(1), ok: true, now: Nanos(40) },
+                &mut out,
+            )
+            .expect("finish sym(1)");
+        assert!(out.contains(&JitEffect::DispatchCompile {
+            worker: JitWorkerId(0),
+            run,
+            symbol: sym(2),
+            class: JobClass::Demand,
+        }));
+        out.clear();
+
+        // sym(2) started at t=40 so its execution deadline is 40+100=140 (<= hard cap 150).
+        // sym(3) is still queued so its hard cap deadline is 0+150=150.
+        assert_eq!(sched.next_deadline(), Some(Nanos(140)));
+
+        // At t=100 (asked_at + demand_bound), NEITHER sym(2) nor queued sym(3) expires!
+        sched.step(JitEvent::Tick { now: Nanos(100) }, &mut out).expect("tick 100");
+        assert!(out.is_empty(), "queue time must not falsely trip demand_bound at t=100");
+
+        // At t=139 still alive; at t=140 sym(2) expires with execution bound 100, while sym(3) stays queued.
+        sched.step(JitEvent::Tick { now: Nanos(139) }, &mut out).expect("tick 139");
+        assert!(out.is_empty());
+        sched.step(JitEvent::Tick { now: Nanos(140) }, &mut out).expect("tick 140");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::FailDemand {
+                run,
+                symbol: sym(2),
+                waiter: w2,
+                why: DemandFailWhy::Overran { bound: Nanos(100) },
+            }]
+        );
+        out.clear();
+
+        // 3. Queued sym(3) still obeys the hard total Rule-18 bound at t=150 (1.5 * demand_bound).
+        assert_eq!(sched.next_deadline(), Some(Nanos(150)));
+        sched.step(JitEvent::Tick { now: Nanos(149) }, &mut out).expect("tick 149");
+        assert!(out.is_empty());
+        sched.step(JitEvent::Tick { now: Nanos(150) }, &mut out).expect("tick 150");
+        assert_eq!(
+            out.as_slice(),
+            &[
+                JitEffect::FailDemand {
+                    run,
+                    symbol: sym(3),
+                    waiter: w3,
+                    why: DemandFailWhy::Overran { bound: Nanos(150) },
+                },
+                JitEffect::AbandonQueued { run, symbol: sym(3) },
+            ]
+        );
+        out.clear();
+
+        // 4. Late pickup: if a queued job starts at t=260 after asking at t=160 (100ns queued),
+        //    its deadline is capped at asked_at + 150 = 310 (not 260 + 100 = 360).
+        sched
+            .step(
+                JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(2), ok: false, now: Nanos(160) },
+                &mut out,
+            )
+            .expect("finish sym(2)");
+        out.clear();
+        let w4 = Waiter { run, thread: ThreadId(4), slot: Some(SlotId(4)), asked_at: Nanos(160) };
+        let w5 = Waiter { run, thread: ThreadId(5), slot: Some(SlotId(5)), asked_at: Nanos(160) };
+        sched.step(JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, &mut out).expect("w4");
+        out.clear();
+        sched.step(JitEvent::DemandTrap { run, symbol: sym(5), waiter: w5 }, &mut out).expect("w5");
+        out.clear();
+        sched
+            .step(
+                JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(4), ok: true, now: Nanos(250) },
+                &mut out,
+            )
+            .expect("finish sym(4) at 250");
+        out.clear();
+        // sym(5) started at 250; exec_dl = 350 > hard_dl = 160 + 150 = 310 -> capped at 310!
+        assert_eq!(sched.next_deadline(), Some(Nanos(310)));
+        sched.step(JitEvent::Tick { now: Nanos(309) }, &mut out).expect("tick 309");
+        assert!(out.is_empty());
+        sched.step(JitEvent::Tick { now: Nanos(310) }, &mut out).expect("tick 310");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::FailDemand {
+                run,
+                symbol: sym(5),
+                waiter: w5,
+                why: DemandFailWhy::Overran { bound: Nanos(150) },
             }]
         );
     }

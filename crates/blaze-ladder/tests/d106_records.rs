@@ -3276,6 +3276,74 @@ fn a_coroutine_saved_local_needs_drop_fills_unmade_drop_impls() {
     println!("d106 async saved drop over names records: first {first}; again {again}");
 }
 
+/// Regression test for `lay_states.rs` `unchecked_owner_in` (`OpaqueOwnerUnchecked` /
+/// `ClosureOwnerUnchecked` / `CoroutineOwnerUnchecked`): a non-generic `async fn` holds a nested
+/// `impl Trait` opaque (`make_outer` -> `make_inner` wrapping a closure) across `.await`, where
+/// neither `make_outer` nor `make_inner` is called from `main`. On Walk 2 (fresh `Maker` with
+/// empty `core.checked`), `verify_instance` relays `with_saved_opaque` via `lay_states::relay`:
+/// `order_and_lay` / `lay_one` must surface `OpaqueOwnerUnchecked` as `Relaid::Unchecked(owner)`
+/// so `verify_instance` calls `core.ensure(owner)` and retries instead of failing verification.
+const ASYNC_SAVED_NESTED_OPAQUE: &str = "
+trait Step {
+    fn step(&mut self) -> u32;
+}
+
+struct Map<F> {
+    f: F,
+    x: u32,
+}
+
+impl<F: FnMut(u32) -> u32> Step for Map<F> {
+    fn step(&mut self) -> u32 {
+        (self.f)(self.x)
+    }
+}
+
+fn make_map<F: FnMut(u32) -> u32>(f: F, x: u32) -> Map<F> {
+    Map { f, x }
+}
+
+fn make_inner(bias: u32) -> impl Step {
+    make_map(move |x: u32| x + bias, 20)
+}
+
+struct Outer<T>(T);
+
+impl<T: Step> Step for Outer<T> {
+    fn step(&mut self) -> u32 {
+        self.0.step()
+    }
+}
+
+fn make_outer(bias: u32) -> impl Step {
+    Outer(make_inner(bias))
+}
+
+async fn with_saved_opaque() -> u32 {
+    let mut saved = make_outer(2);
+    let v = Twice { left: 1, value: 20 }.await;
+    v + saved.step()
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut polls = 0u32;
+    let mut wakes = 0u32;
+    if block_on(with_saved_opaque(), &mut polls, &mut wakes) == 42 { 42 } else { 1 }
+}
+";
+
+#[test]
+fn a_coroutine_holding_unchecked_nested_opaque_relays_during_verify() {
+    let (first, again) = walk_async(ASYNC_SAVED_NESTED_OPAQUE, &["with_saved_opaque"]);
+    assert_eq!(
+        (again.reached, again.found, again.make_calls()),
+        (first.reached, first.reached, 0),
+        "second walk must verify every cached entry through lay_states::relay with zero rebuilds: first {first}; again {again}",
+    );
+    println!("d106 async saved nested opaque: first {first}; again {again}");
+}
+
 /// A generic fn (`fuse_next<I>`) whose ground argument is an `impl Trait` opaque (`make_outer`)
 /// whose hidden type reveals ANOTHER `impl Trait` opaque (`make_inner`) whose hidden type holds a
 /// closure owned by `make_inner`. When `fuse_next` is built before `make_inner`, `held_owners`

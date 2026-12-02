@@ -153,6 +153,23 @@ const CONST_VALUE_DOMAIN: &str = "blaze-cli const value bzcv01 key 1";
 /// it is for a workspace body through its `BodyCheck` task key.
 const CHECK_KINDS: [Kind; 5] = [Kind::BodyCheck, Kind::Signature, Kind::CrateScope, Kind::Expansion, Kind::MacroModule];
 
+/// The producer kinds that affect a `RunIds` table (`BZRM`/`BZRC`), its delta anchors, and
+/// `closed_crates_digest`: `CHECK_KINDS` plus unit/outline/surface/impl-bucket producers,
+/// excluding `Lint`, `Native`, `Code`, and `Test` so edits to those stages never invalidate
+/// `RunIds` or delta anchors (Rule 21, Rule 30).
+pub(crate) const TABLE_KINDS: [Kind; 10] = [
+    Kind::Units,
+    Kind::UnitGraph,
+    Kind::FileItems,
+    Kind::Surface,
+    Kind::ImplBucket,
+    Kind::BodyCheck,
+    Kind::Signature,
+    Kind::CrateScope,
+    Kind::Expansion,
+    Kind::MacroModule,
+];
+
 /// The check's producers digest (`CHECK_KINDS`' tools), shared by `RunIds::build_scoped` and
 /// `RunIds::matches_build` (rule 30).
 fn producers_of(tools: &[Tool; blaze_drive::key::KINDS]) -> ContentId {
@@ -2881,12 +2898,12 @@ impl fmt::Display for TableError {
 
 /// The store key of the `BZRM` v6 manifest of the request whose certificate is `cert`: the
 /// certificate covers the tool, the command and every input's digest, and the toolchain and
-/// every kind's tool are folded in as well (rule 21).
+/// [`TABLE_KINDS`]' tools are folded in (excluding `Lint`/`Native`/`Code`/`Test`; rule 21).
 pub(crate) fn table_key(cert: Key, toolchain: ToolchainId, tools: &[Tool; blaze_drive::key::KINDS]) -> Key {
     let mut h = Hasher::new(TABLE_KEY_DOMAIN);
     h.id(&cert.0).update(&toolchain.0);
-    for tool in tools {
-        h.id(&tool.0);
+    for kind in TABLE_KINDS {
+        h.id(&tools[kind.index()].0);
     }
     Key(h.finish())
 }

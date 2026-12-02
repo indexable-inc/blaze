@@ -16,9 +16,9 @@ use blaze_ids::producer::{Producers, Row};
 include!(concat!(env!("OUT_DIR"), "/stage_producers.rs"));
 include!(concat!(env!("OUT_DIR"), "/pack_file_items_producer.rs"));
 
-/// The table: all 5 compiler-stage rows (`Expander`, `Lowering`, `Names`, `BodyChecker`,
-/// `CodeBuilder`) from their compile-time compiler-crate closure digests, and `Row::Whole` from
-/// the running binary's linker id.
+/// The table: all 11 source-keyed stage rows (`Expander`, `Lowering`, `Names`, `BodyChecker`,
+/// `CodeBuilder`, `FileItems`, `Heads`, `Units`, `Scripts`, `Lint`, `Native`) from their
+/// compile-time source-closure digests, and `Row::Whole` from the running binary's linker id.
 pub fn table(build_id: &[u8]) -> Producers {
     Producers::of_build_with_sources(
         build_id,
@@ -28,6 +28,12 @@ pub fn table(build_id: &[u8]) -> Producers {
             (Row::Names, NAMES_SOURCE),
             (Row::BodyChecker, BODY_CHECKER_SOURCE),
             (Row::CodeBuilder, CODE_BUILDER_SOURCE),
+            (Row::FileItems, FILE_ITEMS_SOURCE),
+            (Row::Heads, HEADS_SOURCE),
+            (Row::Units, UNITS_SOURCE),
+            (Row::Scripts, SCRIPTS_SOURCE),
+            (Row::Lint, LINT_SOURCE),
+            (Row::Native, NATIVE_SOURCE),
         ],
     )
 }
@@ -56,7 +62,10 @@ mod tests {
     use std::path::Path;
 
     use blaze_ids::Hasher;
-    use blaze_ids::producer::{BodyChecker, CodeBuilder, Expander, Lowering, Names, Row, Whole};
+    use blaze_ids::producer::{
+        BodyChecker, CodeBuilder, Expander, FileItems, Heads, Lint, Lowering, Names, Native, Row,
+        Scripts, Units, Whole,
+    };
     use blaze_producers::{Digest, Entry, Step, Walk};
 
     use super::*;
@@ -126,7 +135,7 @@ mod tests {
     fn walk_workspace_row(
         workspace_root: &Path,
         row: Row,
-        domain: &str,
+        domain: &'static str,
         override_file: Option<(&str, &[u8])>,
     ) -> [u8; 32] {
         let alloc = blaze_own::testing::heap().alloc();
@@ -184,28 +193,40 @@ mod tests {
     }
 
     #[test]
-    fn all_five_stage_producers_are_nonzero_deterministic_and_decoupled_from_build_id() {
+    fn all_eleven_stage_producers_are_nonzero_deterministic_and_decoupled_from_build_id() {
         for (name, digest) in [
             ("EXPANDER_SOURCE", EXPANDER_SOURCE),
             ("LOWERING_SOURCE", LOWERING_SOURCE),
             ("NAMES_SOURCE", NAMES_SOURCE),
             ("BODY_CHECKER_SOURCE", BODY_CHECKER_SOURCE),
             ("CODE_BUILDER_SOURCE", CODE_BUILDER_SOURCE),
+            ("FILE_ITEMS_SOURCE", FILE_ITEMS_SOURCE),
+            ("HEADS_SOURCE", HEADS_SOURCE),
+            ("UNITS_SOURCE", UNITS_SOURCE),
+            ("SCRIPTS_SOURCE", SCRIPTS_SOURCE),
+            ("LINT_SOURCE", LINT_SOURCE),
+            ("NATIVE_SOURCE", NATIVE_SOURCE),
         ] {
             assert_ne!(digest, [0u8; 32], "{name} must be non-zero");
         }
-        let t1 = table(b"mach-o-uuid-build-1");
-        let t2 = table(b"mach-o-uuid-build-2");
+        let t1 = table(b"build-a");
+        let t2 = table(b"build-b");
         assert_eq!(t1.get::<Expander>(), t2.get::<Expander>(), "Expander stays identical across LC_UUID rebuilds");
         assert_eq!(t1.get::<Lowering>(), t2.get::<Lowering>(), "Lowering stays identical across LC_UUID rebuilds");
         assert_eq!(t1.get::<Names>(), t2.get::<Names>(), "Names stays identical across LC_UUID rebuilds");
         assert_eq!(t1.get::<BodyChecker>(), t2.get::<BodyChecker>(), "BodyChecker stays identical across LC_UUID rebuilds");
         assert_eq!(t1.get::<CodeBuilder>(), t2.get::<CodeBuilder>(), "CodeBuilder stays identical across LC_UUID rebuilds");
-        assert_eq!(table(b"mach-o-uuid-build-1"), t1, "table must be deterministic");
+        assert_eq!(t1.get::<FileItems>(), t2.get::<FileItems>(), "FileItems stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Heads>(), t2.get::<Heads>(), "Heads stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Units>(), t2.get::<Units>(), "Units stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Scripts>(), t2.get::<Scripts>(), "Scripts stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Lint>(), t2.get::<Lint>(), "Lint stays identical across LC_UUID rebuilds");
+        assert_eq!(t1.get::<Native>(), t2.get::<Native>(), "Native stays identical across LC_UUID rebuilds");
+        assert_eq!(table(b"build-a"), t1, "table must be deterministic");
         assert_ne!(t1.get::<Whole>(), t2.get::<Whole>(), "Whole still tracks binary build id");
 
-        let c1 = table_from_code_ids(b"mach-o-uuid-build-1", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
-        let c2 = table_from_code_ids(b"mach-o-uuid-build-2", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
+        let c1 = table_from_code_ids(b"build-a", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
+        let c2 = table_from_code_ids(b"build-b", &[(Row::CodeBuilder, CODE_BUILDER_SOURCE)]);
         assert_eq!(c1.get::<CodeBuilder>(), c2.get::<CodeBuilder>());
         assert_ne!(c1.get::<CodeBuilder>(), t1.get::<CodeBuilder>(), "of_code is domain-separated from of_build_with_sources");
         assert_ne!(c1.get::<Whole>(), c2.get::<Whole>());
@@ -251,6 +272,28 @@ mod tests {
             with_export_edit, CODE_BUILDER_SOURCE,
             "editing blaze-export must keep ProducerId<CodeBuilder> stable"
         );
+
+        // Editing backend crates (`blaze-emit`, `blaze-lir`, `blaze-export`, `blaze-tier`,
+        // `blaze-code`, `blaze-native`) MUST NOT invalidate `ProducerId<BodyChecker>` (Rule 52).
+        for rel in [
+            "crates/blaze-emit/src/sota/mod.rs",
+            "crates/blaze-lir/src/lib.rs",
+            "crates/blaze-export/src/lib.rs",
+            "crates/blaze-tier/src/lib.rs",
+            "crates/blaze-code/src/lib.rs",
+            "crates/blaze-native/src/lib.rs",
+        ] {
+            let edited = walk_workspace_row(
+                &workspace_root,
+                Row::BodyChecker,
+                BODY_CHECKER_DOMAIN,
+                Some((rel, b"// simulated backend edit\n")),
+            );
+            assert_eq!(
+                edited, BODY_CHECKER_SOURCE,
+                "editing backend crate {rel} must NOT invalidate ProducerId<BodyChecker>"
+            );
+        }
     }
 
     /// Rule 21 / Rule 52 / Rule 54 proof for `PACK_FILE_ITEMS_SOURCE`:

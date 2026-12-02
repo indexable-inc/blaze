@@ -18,9 +18,25 @@ producer = ["body-checker", "code-builder"]
 
 [package.metadata.blaze.producer-exclude]
 # `blaze-ladder` depends on `blaze-export` only for `natives.rs` (`Kind::Native`, keyed by
-# `Row::Whole`), never for `CodeRecord` emission (`code_records.rs`, `run/make_one.rs`).
+# `Row::Native`), never for `CodeRecord` emission (`code_records.rs`, `run/make_one.rs`).
 # Guarded by `code_builder_never_calls_blaze_export`.
 code-builder = ["blaze-export"]
+# `front2` body checking (`BodyCheck`) uses `blaze-build` (layout/ground/consteval), never
+# the codegen/export/launcher/native backend crates. Guarded by `body_checker_ignores_backend_edits`.
+body-checker = [
+    "blaze-emit",
+    "blaze-lir",
+    "blaze-export",
+    "blaze-tier",
+    "blaze-code",
+    "blaze-run",
+    "blaze-launch",
+    "blaze-launch-rt",
+    "blaze-native",
+    "blaze-inproc",
+    "blaze-body-build",
+    "blaze-body-eval",
+]
 
 [lib]
 doctest = false

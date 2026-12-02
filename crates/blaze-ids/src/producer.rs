@@ -35,20 +35,63 @@ pub enum Row {
     CodeBuilder = 4,
     /// The whole binary: every value whose producer has no row of its own yet.
     Whole = 5,
+    /// The file outliner and surface/owners records (`FileItems`, `Surface`, `Owners`).
+    FileItems = 6,
+    /// Frozen signatures and impl buckets (`Signature`, `ImplBucket`).
+    Heads = 7,
+    /// Workspace layout, dependency graph, fetch, given facts, and test planning (`Units`,
+    /// `UnitGraph`, `Fetch`, `Given`, `Test`).
+    Units = 8,
+    /// Proc-macro and build-script compilation and execution (`MacroModule`, `Script`).
+    Scripts = 9,
+    /// Item-grained lints (`Lint`).
+    Lint = 10,
+    /// Native link tables and native library images (`Links`, `Native`).
+    Native = 11,
 }
 
 impl Row {
     /// How many rows there are.
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 12;
 
     /// Every row, in table order.
-    pub const ALL: [Row; Row::COUNT] =
-        [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder, Row::Whole];
+    pub const ALL: [Row; Row::COUNT] = [
+        Row::Expander,
+        Row::Lowering,
+        Row::BodyChecker,
+        Row::Names,
+        Row::CodeBuilder,
+        Row::Whole,
+        Row::FileItems,
+        Row::Heads,
+        Row::Units,
+        Row::Scripts,
+        Row::Lint,
+        Row::Native,
+    ];
+
+    /// How many manifest-walked rows ([`Row::FROM_SOURCE`]) there are.
+    pub const FROM_SOURCE_COUNT: usize = 5;
 
     /// The rows a crate's `[package.metadata.blaze] producer` list may name (blaze-producers):
-    /// all but [`Row::Whole`].
-    pub const FROM_SOURCE: [Row; Row::COUNT - 1] =
+    /// the 5 manifest-walked compiler-stage rows.
+    pub const FROM_SOURCE: [Row; Row::FROM_SOURCE_COUNT] =
         [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder];
+
+    /// All 11 source-keyed rows (every row except [`Row::Whole`]).
+    pub const SOURCE_KEYED: [Row; 11] = [
+        Row::Expander,
+        Row::Lowering,
+        Row::BodyChecker,
+        Row::Names,
+        Row::CodeBuilder,
+        Row::FileItems,
+        Row::Heads,
+        Row::Units,
+        Row::Scripts,
+        Row::Lint,
+        Row::Native,
+    ];
 
     /// The row's name: what a manifest's `[package.metadata.blaze] producer` list says.
     pub const fn name(self) -> &'static str {
@@ -59,6 +102,12 @@ impl Row {
             Row::Names => "names",
             Row::CodeBuilder => "code-builder",
             Row::Whole => "whole",
+            Row::FileItems => "file-items",
+            Row::Heads => "heads",
+            Row::Units => "units",
+            Row::Scripts => "scripts",
+            Row::Lint => "lint",
+            Row::Native => "native",
         }
     }
 
@@ -107,6 +156,18 @@ markers! {
     CodeBuilder => CodeBuilder;
     /// The whole binary's marker ([`Row::Whole`]).
     Whole => Whole;
+    /// The file outliner's marker ([`Row::FileItems`]).
+    FileItems => FileItems;
+    /// The heads/impl-bucket stage's marker ([`Row::Heads`]).
+    Heads => Heads;
+    /// The units/graph/fetch stage's marker ([`Row::Units`]).
+    Units => Units;
+    /// The scripts/proc-macros stage's marker ([`Row::Scripts`]).
+    Scripts => Scripts;
+    /// The lint stage's marker ([`Row::Lint`]).
+    Lint => Lint;
+    /// The native linker stage's marker ([`Row::Native`]).
+    Native => Native;
 }
 
 /// The id of producer `P`: the digest of its code, from [`Producers::get`] alone.
@@ -311,5 +372,42 @@ mod tests {
             "CODE_DOMAIN is distinct from SOURCE_DOMAIN"
         );
         assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
+    }
+
+    /// All 11 source-keyed rows stay identical across two different `build_id`s when overridden
+    /// via `Producers::of_build_with_sources`, while `Row::Whole` tracks `build_id` and moving
+    /// one source digest moves only that row (Rule 21, Rule 23).
+    #[test]
+    fn all_eleven_source_keyed_rows_decouple_from_build_id() {
+        let base_sources =
+            Row::SOURCE_KEYED.map(|row| (row, [u8::try_from(row.index() + 1).unwrap_or(1); 32]));
+        let a = Producers::of_build_with_sources(b"build-a", &base_sources);
+        let b = Producers::of_build_with_sources(b"build-b", &base_sources);
+
+        assert_eq!(a.get::<Expander>(), b.get::<Expander>());
+        assert_eq!(a.get::<Lowering>(), b.get::<Lowering>());
+        assert_eq!(a.get::<Names>(), b.get::<Names>());
+        assert_eq!(a.get::<BodyChecker>(), b.get::<BodyChecker>());
+        assert_eq!(a.get::<CodeBuilder>(), b.get::<CodeBuilder>());
+        assert_eq!(a.get::<FileItems>(), b.get::<FileItems>());
+        assert_eq!(a.get::<Heads>(), b.get::<Heads>());
+        assert_eq!(a.get::<Units>(), b.get::<Units>());
+        assert_eq!(a.get::<Scripts>(), b.get::<Scripts>());
+        assert_eq!(a.get::<Lint>(), b.get::<Lint>());
+        assert_eq!(a.get::<Native>(), b.get::<Native>());
+        assert_ne!(a.get::<Whole>(), b.get::<Whole>(), "Whole must still follow build_id");
+
+        for (i, &moved_row) in Row::SOURCE_KEYED.iter().enumerate() {
+            let mut moved_sources = base_sources;
+            moved_sources[i].1[0] ^= 0xff;
+            let moved = Producers::of_build_with_sources(b"build-a", &moved_sources);
+            for row in Row::SOURCE_KEYED {
+                assert_eq!(
+                    moved.row(row) == a.row(row),
+                    row != moved_row,
+                    "row {row:?} with {moved_row:?} moved"
+                );
+            }
+        }
     }
 }

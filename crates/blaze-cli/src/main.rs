@@ -517,6 +517,8 @@ pub(crate) struct Flags<'a> {
     pub(crate) aot: bool,
     /// `--opt-all`: optimize all functions with Sota in `blaze build --aot` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
+    /// `--deny-stubs`: fail `blaze build --aot` right after walk if any unbuilt stub is emitted.
+    pub(crate) deny_stubs: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
@@ -564,6 +566,7 @@ impl<'a> Flags<'a> {
             jit: false,
             aot: false,
             opt_all: false,
+            deny_stubs: false,
             allow_unsafe: false,
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
@@ -731,6 +734,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("opt-all") {
         flags.opt_all = true;
+    }
+    if parsed.flag("deny-stubs") {
+        flags.deny_stubs = true;
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;

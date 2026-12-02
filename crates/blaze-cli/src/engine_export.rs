@@ -513,6 +513,8 @@ pub enum ExportCliError {
     },
     /// Stepping an instance/static/TLS row in the reachability walk failed.
     Walk { symbol: [u8; 32], shown: AString<'static> },
+    /// One or more reached functions emitted unbuilt stubs while `--deny-stubs` was active.
+    UnbuiltStubs { count: usize },
     /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
     /// so the jobs queued to it would never finish: the export stops with its error.
     WorkerNames { worker: usize, why: run_names::NamesInError },
@@ -628,6 +630,7 @@ impl fmt::Display for ExportCliError {
                 Hex(symbol)
             ),
             ExportCliError::Walk { symbol, shown } => write!(f, "blaze build: compiling symbol {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::UnbuiltStubs { count } => write!(f, "blaze build: refused {count} unbuilt stub(s) (--deny-stubs)"),
             ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
             ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
             ExportCliError::WorkerHand { worker, row, stopped } => write!(f, "blaze build: code worker {worker}'s result for walk row {row} was not taken by the dispatcher: {stopped} (engine_export.rs `run_export_worker_epoch`)"),
@@ -756,6 +759,79 @@ where
     bump.alloc_str(buf.as_str())
 }
 
+/// Extracts the trimmed UTF-8 diagnostic reason embedded in an unbuilt stub's `CodeRecord` relro.
+fn unbuilt_stub_reason(bytes: &[u8]) -> &str {
+    CodeView::read(bytes)
+        .ok()
+        .and_then(|v| core::str::from_utf8(v.relro()).ok())
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<unreadable unbuilt stub>")
+}
+
+/// Immediately reports every [`RowOutcome::UnbuiltStub`] in `outcomes[start..]` on `err`,
+/// naming its walk row, formatted Rust symbol name, and exact stub reason from its relro payload.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "reports unbuilt stub rows with formatted symbol names over walk, maker, records, crate list, err stream, and heap")]
+fn report_unbuilt_stubs<'n, G, T>(
+    cx: &Cx,
+    walk: &Walk<'_>,
+    outcomes: &[RowOutcome],
+    start: usize,
+    maker: &Maker<'n, G, T>,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    err: &Out,
+    watch: &dyn blaze_screen::Watch,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError>
+where
+    G: blaze_ladder::body_ids::Grant,
+    T: Typing<RecordsProgram<'n>>,
+{
+    let Some(slice) = outcomes.get(start..) else {
+        return Ok(());
+    };
+    if !slice.iter().any(|o| matches!(o, RowOutcome::UnbuiltStub(_))) {
+        return Ok(());
+    }
+    watch.see(blaze_screen::Step::Says);
+    let crate_names = build_crate_name_map(list, heap.alloc());
+    let out_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let out_erased = Erased::new(&out_frame);
+    let out_bump = out_erased.bump();
+    let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+    let mut item_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
+    let mut lib_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
+    for (offset, outcome) in slice.iter().enumerate() {
+        let RowOutcome::UnbuiltStub(bytes) = outcome else {
+            continue;
+        };
+        let row = start + offset;
+        let reason = unbuilt_stub_reason(bytes.as_slice());
+        let name = format_symbol_name_fast(
+            walk.symbol(row),
+            walk.tabled(row),
+            walk.name(row),
+            maker,
+            records,
+            &crate_names,
+            &mut item_paths,
+            &mut lib_paths,
+            &mut sym_name_buf,
+            &mut sym_frame,
+            out_bump,
+        );
+        err.line(cx, format_args!("warning: unbuilt stub [row {row}] `{name}`: {reason}"))?;
+    }
+    Ok(())
+}
+
 fn owned_fmt(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
     let formatted = bstd::mem::format_in!(frame, "{args}");
     owned_str(formatted.as_str(), alloc)
@@ -796,6 +872,9 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     }
     if flags.opt_all && flags.jit {
         return Err(CliError::Usage("--opt-all requires --aot"));
+    }
+    if flags.deny_stubs && flags.jit {
+        return Err(CliError::Usage("--deny-stubs requires --aot"));
     }
     Ok(())
 }
@@ -957,7 +1036,7 @@ pub(crate) fn command(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, started_ns, phases, bg)?;
+                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.deny_stubs, started_ns, phases, bg)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -7632,6 +7711,7 @@ fn export_program<'f>(
     output_flag: Option<&str>,
     _target: BuildTarget,
     opt_all: bool,
+    deny_stubs: bool,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
@@ -7883,6 +7963,26 @@ fn export_program<'f>(
         heap,
     )?;
     phases.mark_cx(cx, "export_walk", frame);
+    let walk_outcomes_len = outcomes.len();
+    if counts.stubs > 0 {
+        report_unbuilt_stubs(
+            cx,
+            &walk,
+            outcomes.as_slice(),
+            0,
+            &maker,
+            names.records,
+            list,
+            standing.err,
+            watch,
+            heap,
+        )?;
+        if deny_stubs {
+            watch.see(blaze_screen::Step::Says);
+            end_procs(cx, &maker_procs, standing.err, "build")?;
+            return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
+        }
+    }
 
     let lto_began = phases.now();
     let lto_phase = run_export_lto_phase(
@@ -7938,6 +8038,24 @@ fn export_program<'f>(
         heap,
     )?;
     end_procs(cx, &maker_procs, standing.err, "build")?;
+    if counts.stubs > 0 {
+        report_unbuilt_stubs(
+            cx,
+            &walk,
+            outcomes.as_slice(),
+            walk_outcomes_len,
+            &maker,
+            names.records,
+            list,
+            standing.err,
+            watch,
+            heap,
+        )?;
+        if deny_stubs {
+            watch.see(blaze_screen::Step::Says);
+            return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
+        }
+    }
     let lto_ns = phases.since(lto_began);
     phases.mark_cx(cx, "export_lto", frame);
     let link_began = phases.now();
@@ -8785,6 +8903,22 @@ mod tests {
         ));
         let aot_opt_all = crate::Flags { aot: true, opt_all: true, ..crate::Flags::empty() };
         assert!(check_export_flags(&aot_opt_all).is_ok());
+    }
+
+    #[test]
+    fn check_export_flags_rejects_deny_stubs_with_jit_and_accepts_with_aot() {
+        let jit_deny = crate::Flags { jit: true, deny_stubs: true, ..crate::Flags::empty() };
+        assert!(matches!(
+            check_export_flags(&jit_deny),
+            Err(CliError::Usage("--deny-stubs requires --aot"))
+        ));
+        let aot_deny = crate::Flags { aot: true, deny_stubs: true, ..crate::Flags::empty() };
+        assert!(check_export_flags(&aot_deny).is_ok());
+
+        let err = ExportCliError::UnbuiltStubs { count: 3 };
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let rendered = bstd::mem::format_in!(&frame, "{err}");
+        assert_eq!(rendered.as_str(), "blaze build: refused 3 unbuilt stub(s) (--deny-stubs)");
     }
 
     #[test]
@@ -10764,6 +10898,9 @@ mod tests {
             let view = CodeView::read(bytes.as_slice()).expect("decode stub CodeView");
             assert_eq!(view.positions(), 0);
             assert_eq!(view.code().len(), 14 * 4);
+            let reason = unbuilt_stub_reason(bytes.as_slice());
+            let expected = bstd::mem::format_in!(&row_scratch, "blaze build: called unbuilt function #{i}");
+            assert_eq!(reason, expected.as_str());
             if i == 0 {
                 first_used = row_scratch.used();
             } else {
@@ -10771,6 +10908,7 @@ mod tests {
                 assert!(row_scratch.used() <= first_used.saturating_add(64));
             }
         }
+        assert_eq!(unbuilt_stub_reason(&[]), "<unreadable unbuilt stub>");
     }
 
     #[test]

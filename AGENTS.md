@@ -72,7 +72,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: spawn a subagent at once to trace & fix from first principles; quote per core.
 - **60. incremental-first**: Incremental+lints > remote/P2P > mem > cold > GC > disk; never design at crate granularity.
-- **88. sharpen-your-tools**: Use `blaze query`/`inspect`/`codemod`/`prof` first; if still slow or blind, build the tool first.
+- **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.

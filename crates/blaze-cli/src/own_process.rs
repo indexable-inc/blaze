@@ -85,7 +85,7 @@ use bstd::procs::{
     ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
     RunFault, RunSpec, Spawner, Started, Streams, Waited,
 };
-use bstd::sync::chan::{OwnedChan, RecvError, owned as owned_chan};
+use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned as owned_chan};
 
 use crate::boot_image::{FLAG_SOTA_PROMOTED, SotaOverride};
 use crate::code_store::HomeCodeStore;
@@ -2379,9 +2379,15 @@ struct SotaPromoted<'t> {
 /// compiles and Tier-1 SOTA promotions drain promptly with minimal latency.
 const ACTIVE_POLL_TICK: Duration = Duration::from_millis(2);
 
-/// Maximum wall-clock duration a trapped child thread may wait for a single Tier-0 compile before
-/// `JitScheduler` emits `DemandFailWhy::Overran` (Rule 18).
-const DEMAND_BOUND: Nanos = Nanos(60_000_000_000);
+/// Maximum wall-clock execution duration a trapped child thread may wait for a single Tier-0
+/// compile before `JitScheduler` emits `DemandFailWhy::Overran` (Rule 18). With
+/// `hard_total_bound = 1.5 * DEMAND_BOUND = 270s`, total wait stays strictly below the child
+/// launcher's `ASK_BOUND = 300s`.
+const DEMAND_BOUND: Nanos = Nanos(180_000_000_000);
+
+/// Maximum bounded wait for handing a compile job, tier-up job, or proc-macro runner reply
+/// across an in-process worker channel (Rule 18, matching `test_drive.rs::HAND_WAIT`).
+const HAND_WAIT: Duration = Duration::from_secs(5);
 
 /// Maximum wait for a worker thread awaiting the parent's `Procs` runner relay (Rule 18).
 const RUN_PROCS_WAIT: Duration = Duration::from_secs(60);
@@ -2452,6 +2458,22 @@ struct CompileDone {
     result: Result<CompileMade, run_parent::CodeRefusal>,
 }
 
+enum CompileReply {
+    Done(CompileDone),
+    WorkerInitFailed {
+        why: blaze_own::String<SharedAlloc<'static>>,
+    },
+}
+
+#[derive(Debug)]
+struct CompileWorkerInitError(blaze_own::String<SharedAlloc<'static>>);
+
+impl fmt::Display for CompileWorkerInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
 enum TierUpDispatch<'t> {
     FromCachedLir {
         slot: Slot,
@@ -2494,14 +2516,14 @@ struct TierUpDone<'t> {
 /// Worker-pool seam driven by [`drive_tiered`]: implemented by [`LiveTieredPool`] for real OS
 /// threads and by simulated pools in multi-thread `SimChild` DST tests.
 trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
-    fn serve_procs(&mut self);
+    fn serve_procs(&mut self) -> Result<(), LoopError>;
     fn dispatch_compile(
         &mut self,
         worker: JitWorkerId,
         job: run_parent::PooledJob,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     ) -> Result<(), LoopError>;
-    fn try_recv_compile(&mut self) -> Option<CompileDone>;
+    fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError>;
     fn dispatch_tier_up(
         &mut self,
         worker: TierUpWorkerId,
@@ -2511,22 +2533,31 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
     fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>>;
 }
 
-#[expect(clippy::too_many_arguments, reason = "Tier-0 JIT worker thread entry over per-worker channels and shared front")]
-fn run_compile_worker<'h, 't>(
+#[expect(clippy::too_many_arguments, reason = "Tier-0 JIT worker thread entry over shared MPMC inbox and front")]
+fn run_compile_worker<'h, 't, 'n>(
     wcx: &Cx,
     relay_slot: usize,
     inbox: &OwnedChan<CompileJob, ArenaLocal<'t>>,
-    done_ch: &OwnedChan<CompileDone, ArenaLocal<'t>>,
+    done_ch: &OwnedChan<CompileReply, ArenaLocal<'t>>,
+    procs_side: crate::test_drive::ProcsSide<'n>,
     procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
     procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
     pctx: run_parent::PrefetchContext<'h>,
-    machine: ExportLtoMachine,
     clock: blaze_core::wait::Monotonic,
-) -> Result<(), core::convert::Infallible> {
-    let Ok(frame) = Frame::new(bstd::mem::Tag::Other) else {
-        return Ok(());
-    };
+) -> Result<(), CompileWorkerInitError> {
     let shared = pctx.heap.shared();
+    let frame = match Frame::new(bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(why) => {
+            let msg = run_err_string(
+                format_args!("Tier-0 JIT compile worker {relay_slot} Frame::new failed: {why} (own_process.rs)"),
+                shared,
+            );
+            let copy = run_err_string(format_args!("{}", msg.as_str()), shared);
+            let _ = done_ch.send(wcx, CompileReply::WorkerInitFailed { why: copy });
+            return Err(CompileWorkerInitError(msg));
+        }
+    };
     let tables = pctx.heap.alloc();
     let seen = crate::body_types::TreesSeen::default();
     let worker_procs = RunWorkerProcs {
@@ -2538,16 +2569,30 @@ fn run_compile_worker<'h, 't>(
         procs_answer,
         got: core::cell::OnceCell::new(),
     };
-    let Ok(names) = crate::run_names::names_in(
+    let procs = match procs_side {
+        crate::test_drive::ProcsSide::None => crate::job_texts::Procs::None,
+        crate::test_drive::ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
+        crate::test_drive::ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&worker_procs),
+    };
+    let names = match crate::run_names::names_in(
         wcx,
         pctx.root,
         pctx.crates,
-        crate::job_texts::Procs::ByNeed(&worker_procs),
+        procs,
         &seen,
         pctx.impl_shelf,
         &frame,
-    ) else {
-        return Ok(());
+    ) {
+        Ok(names) => names,
+        Err(why) => {
+            let msg = run_err_string(
+                format_args!("Tier-0 JIT compile worker {relay_slot} names_in failed: {why} (own_process.rs)"),
+                shared,
+            );
+            let copy = run_err_string(format_args!("{}", msg.as_str()), shared);
+            let _ = done_ch.send(wcx, CompileReply::WorkerInitFailed { why: copy });
+            return Err(CompileWorkerInitError(msg));
+        }
     };
     let make_worker_maker = || {
         let reader = pctx.typed.reader(wcx, pctx.crates.snapshot(), tables);
@@ -2555,13 +2600,12 @@ fn run_compile_worker<'h, 't>(
             names,
             pctx.entry,
             pctx.maker_start,
-            blaze_ladder::run::make_one::ByKind::new(reader),
+            blaze_ladder::run::closure::SharedTyping::new(reader, &pctx.shared_front, tables),
             &pctx.builder,
             Some(blaze_ladder::run::make_one::MakeWatch::silent()),
             tables,
         );
         maker.share_front(pctx.shared_front.clone());
-        maker.enable_lto_lir_capture(machine, shared);
         maker
     };
     let mut maker = Some(make_worker_maker());
@@ -2588,15 +2632,11 @@ fn run_compile_worker<'h, 't>(
                     Ok(Ok(())) => {
                         let mut entry = Vec::with_capacity_in(entry_scratch.len(), shared);
                         entry.extend_from_slice(entry_scratch.as_slice());
-                        let (lir, sizes) = match maker.as_mut() {
-                            Some(m) => (m.take_captured_lir(), m.take_last_make()),
-                            None => (None, None),
-                        };
-                        Ok(CompileMade { entry, lir, make_ns, sizes })
+                        let sizes = maker.as_mut().and_then(|m| m.take_last_make());
+                        Ok(CompileMade { entry, lir: None, make_ns, sizes })
                     }
                     Ok(Err(walk_err)) => {
                         if let Some(m) = maker.as_mut() {
-                            let _ = m.take_captured_lir();
                             let _ = m.take_last_make();
                         }
                         Err(crate::test_drive::crossing(walk_err, shared))
@@ -2606,7 +2646,7 @@ fn run_compile_worker<'h, 't>(
                         Err(panicked_refusal(shared))
                     }
                 };
-                if done_ch.send(wcx, CompileDone { worker, symbol: job.symbol, result }).is_err() {
+                if done_ch.send(wcx, CompileReply::Done(CompileDone { worker, symbol: job.symbol, result })).is_err() {
                     break;
                 }
             }
@@ -2617,11 +2657,12 @@ fn run_compile_worker<'h, 't>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "background LIR lowering + SOTA emission inside Tier-1 worker")]
-fn lower_and_optimize_in_worker<'h, 't>(
+fn lower_and_optimize_in_worker<'h, 't, 'n>(
     wcx: &Cx,
     relay_slot: usize,
     job: &run_parent::BlzlirJob,
     pctx: &run_parent::PrefetchContext<'h>,
+    procs_side: crate::test_drive::ProcsSide<'n>,
     procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
     procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
     machine: ExportLtoMachine,
@@ -2643,11 +2684,16 @@ fn lower_and_optimize_in_worker<'h, 't>(
         procs_answer,
         got: core::cell::OnceCell::new(),
     };
+    let procs = match procs_side {
+        crate::test_drive::ProcsSide::None => crate::job_texts::Procs::None,
+        crate::test_drive::ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
+        crate::test_drive::ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&worker_procs),
+    };
     let Ok(names) = crate::run_names::names_in(
         wcx,
         pctx.root,
         pctx.crates,
-        crate::job_texts::Procs::ByNeed(&worker_procs),
+        procs,
         &seen,
         pctx.impl_shelf,
         &names_frame,
@@ -2659,7 +2705,7 @@ fn lower_and_optimize_in_worker<'h, 't>(
         names,
         pctx.entry,
         pctx.maker_start,
-        blaze_ladder::run::make_one::ByKind::new(reader),
+        blaze_ladder::run::closure::SharedTyping::new(reader, &pctx.shared_front, tables),
         &pctx.builder,
         Some(blaze_ladder::run::make_one::MakeWatch::silent()),
         tables,
@@ -2704,11 +2750,12 @@ fn lower_and_optimize_in_worker<'h, 't>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "Tier-1 background SOTA worker thread entry")]
-fn run_tier_up_worker<'h, 't>(
+fn run_tier_up_worker<'h, 't, 'n>(
     wcx: &Cx,
     relay_slot: usize,
     inbox: &OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
     done_ch: &OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
+    procs_side: crate::test_drive::ProcsSide<'n>,
     procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
     procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
     tier_arena: &'t Arena,
@@ -2744,6 +2791,7 @@ fn run_tier_up_worker<'h, 't>(
                                 relay_slot,
                                 &job,
                                 &pctx,
+                                procs_side,
                                 procs_asked,
                                 procs_answer,
                                 machine,
@@ -2775,9 +2823,9 @@ fn run_tier_up_worker<'h, 't>(
 /// Closes all worker inbox, completion, and proc-relay channels on drop so background workers
 /// never deadlock on early return or unwind before `scope.join`.
 struct ClosePoolOnDrop<'c, 'h, 't> {
-    compile_inboxes: &'c [OwnedChan<CompileJob, ArenaLocal<'t>>],
-    compile_done: &'c OwnedChan<CompileDone, ArenaLocal<'t>>,
-    tier_up_inboxes: &'c [OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>],
+    compile_inbox: &'c OwnedChan<CompileJob, ArenaLocal<'t>>,
+    compile_done: &'c OwnedChan<CompileReply, ArenaLocal<'t>>,
+    tier_up_inbox: &'c OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
     tier_up_done: &'c OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
     procs_asked: &'c OwnedChan<usize, SharedAlloc<'static>>,
     procs_answers: &'c [OwnedChan<RunProcsAnswer, SharedAlloc<'static>>],
@@ -2785,13 +2833,9 @@ struct ClosePoolOnDrop<'c, 'h, 't> {
 
 impl Drop for ClosePoolOnDrop<'_, '_, '_> {
     fn drop(&mut self) {
-        for ch in self.compile_inboxes {
-            ch.close();
-        }
+        self.compile_inbox.close();
         self.compile_done.close();
-        for ch in self.tier_up_inboxes {
-            ch.close();
-        }
+        self.tier_up_inbox.close();
         self.tier_up_done.close();
         self.procs_asked.close();
         for ch in self.procs_answers {
@@ -2801,23 +2845,55 @@ impl Drop for ClosePoolOnDrop<'_, '_, '_> {
 }
 
 struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 't, 'a> {
+    cx: &'s Cx,
     scope: &'s bstd::task::Scope<'p>,
-    compile_inboxes: &'s [OwnedChan<CompileJob, ArenaLocal<'t>>],
-    compile_done: &'s OwnedChan<CompileDone, ArenaLocal<'t>>,
-    tier_up_inboxes: &'s [OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>],
+    compile_inbox: &'s OwnedChan<CompileJob, ArenaLocal<'t>>,
+    compile_done: &'s OwnedChan<CompileReply, ArenaLocal<'t>>,
+    tier_up_inbox: &'s OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
     tier_up_done: &'s OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
     procs_asked: &'s OwnedChan<usize, SharedAlloc<'static>>,
     procs_answers: &'s [OwnedChan<RunProcsAnswer, SharedAlloc<'static>>],
     procs: crate::job_texts::Procs<'n>,
+    compile_workers: usize,
     shared: SharedAlloc<'static>,
-    machine: ExportLtoMachine,
     worker_clock: blaze_core::wait::Monotonic,
     pctx: Option<run_parent::PrefetchContext<'h>>,
     compile_handles: &'l mut AVec<'a, bstd::task::Task<'s, ()>>,
     tier_up_spawned: usize,
 }
 
-impl<'s, 'p, 'n, 'h, 't, 'a> LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a> {
+impl<'s, 'p, 'n, 'h, 't, 'a> LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a>
+where
+    'n: 's,
+{
+    fn send_error<T>(&self, symbol: [u8; 32], chan: &str, err: SendError<T>) -> LoopError {
+        let walk = match err {
+            SendError::Closed(_) => run_err_string(
+                format_args!("{chan}: channel closed before hand-off (own_process.rs)"),
+                self.shared,
+            ),
+            SendError::Full { .. } => run_err_string(
+                format_args!("{chan}: channel full on bounded send (own_process.rs)"),
+                self.shared,
+            ),
+            SendError::Stopped { stopped, .. } => run_err_string(
+                format_args!("{chan}: bounded send stopped after HAND_WAIT ({stopped}) (own_process.rs)"),
+                self.shared,
+            ),
+        };
+        LoopError::Parent(ParentError::CodeRefused {
+            symbol,
+            why: run_parent::CodeRefusal {
+                at: None,
+                cause: None,
+                walk,
+                instance: None,
+                site: None,
+                whole: true,
+            },
+        })
+    }
+
     fn ensure_pctx<'r, 'm, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
         &mut self,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
@@ -2838,26 +2914,44 @@ impl<'s, 'p, 'n, 'h, 't, 'a> LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a> {
         let Some(pctx) = self.ensure_pctx(lazy)? else {
             return Err(LoopError::Parent(ParentError::NothingAsked));
         };
-        for w in 0..self.compile_inboxes.len() {
-            let inbox = &self.compile_inboxes[w];
+        let procs_side = crate::test_drive::ProcsSide::of(self.procs);
+        for w in 0..self.compile_workers {
+            let inbox = self.compile_inbox;
             let done_ch = self.compile_done;
             let procs_asked = self.procs_asked;
             let procs_answer = &self.procs_answers[w];
             let pctx_clone = pctx.clone();
-            let machine = self.machine;
             let clock = self.worker_clock;
             if let Ok(handle) = self.scope.must_overlap(
                 "blaze run: Tier-0 JIT compile worker",
                 bstd::mem::TASK_FRAME,
                 move |wcx: &Cx| {
-                    run_compile_worker(wcx, w, inbox, done_ch, procs_asked, procs_answer, pctx_clone, machine, clock)
+                    run_compile_worker(wcx, w, inbox, done_ch, procs_side, procs_asked, procs_answer, pctx_clone, clock)
                 },
             ) {
                 self.compile_handles.push(handle);
             }
         }
         if self.compile_handles.is_empty() {
-            return Err(LoopError::Parent(ParentError::NothingAsked));
+            let walk = run_err_string(
+                format_args!(
+                    "Tier-0 JIT compile worker pool failed to spawn any worker (wanted {}, scope workers {}) (own_process.rs)",
+                    self.compile_workers,
+                    self.scope.workers(),
+                ),
+                self.shared,
+            );
+            return Err(LoopError::Parent(ParentError::CodeRefused {
+                symbol: [0; 32],
+                why: run_parent::CodeRefusal {
+                    at: None,
+                    cause: None,
+                    walk,
+                    instance: None,
+                    site: None,
+                    whole: true,
+                },
+            }));
         }
         Ok(())
     }
@@ -2865,21 +2959,51 @@ impl<'s, 'p, 'n, 'h, 't, 'a> LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a> {
 
 impl<'s, 'p, 'n, 'h, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>
     TieredPool<'r, 'a, 'm, 't, F, bstd::io::LentDriver> for LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a>
+where
+    'n: 's,
 {
-    fn serve_procs(&mut self) {
+    fn serve_procs(&mut self) -> Result<(), LoopError> {
         while let Ok(worker_slot) = self.procs_asked.try_recv() {
             let answer: RunProcsAnswer = match self.procs {
                 crate::job_texts::Procs::ByNeed(maker) => {
                     maker.procs().map_err(|why| run_err_string(format_args!("{why}"), self.shared))
                 }
-                crate::job_texts::Procs::Made(_) | crate::job_texts::Procs::None => {
+                crate::job_texts::Procs::Made(_) => Err(run_err_string(
+                    format_args!("proc-macro runner already handed directly to workers via ProcsSide::Made (own_process.rs)"),
+                    self.shared,
+                )),
+                crate::job_texts::Procs::None => {
                     Err(run_err_string(format_args!("no proc-macro runner configured (own_process.rs)"), self.shared))
                 }
             };
-            if let Some(ch) = self.procs_answers.get(worker_slot) {
-                let _ = ch.try_send(answer);
+            let Some(ch) = self.procs_answers.get(worker_slot) else {
+                let walk = run_err_string(
+                    format_args!(
+                        "blaze run: worker procs answer slot {worker_slot} out of range (len {}) (own_process.rs)",
+                        self.procs_answers.len(),
+                    ),
+                    self.shared,
+                );
+                return Err(LoopError::Parent(ParentError::CodeRefused {
+                    symbol: [0; 32],
+                    why: run_parent::CodeRefusal {
+                        at: None,
+                        cause: None,
+                        walk,
+                        instance: None,
+                        site: None,
+                        whole: true,
+                    },
+                }));
+            };
+            let now = blaze_core::wait::Clock::now(&self.worker_clock);
+            let by = self.cx.until(Deadline::after(now, HAND_WAIT));
+            let handing = by.span("blaze run: answer JIT worker proc-macro runner ask");
+            if let Err(err) = ch.send(&handing, answer) {
+                return Err(self.send_error([0; 32], ch.name(), err));
             }
         }
+        Ok(())
     }
 
     fn dispatch_compile(
@@ -2889,14 +3013,32 @@ impl<'s, 'p, 'n, 'h, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMak
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ) -> Result<(), LoopError> {
         self.ensure_compile_workers(lazy)?;
-        let spawned = self.compile_handles.len();
-        let idx = (worker.0 as usize) % spawned;
-        let _ = self.compile_inboxes[idx].try_send(CompileJob { worker, job });
+        let symbol = job.symbol;
+        let now = blaze_core::wait::Clock::now(&self.worker_clock);
+        let by = self.cx.until(Deadline::after(now, HAND_WAIT));
+        let handing = by.span("blaze run: hand Tier-0 compile job to worker pool");
+        if let Err(err) = self.compile_inbox.send(&handing, CompileJob { worker, job }) {
+            return Err(self.send_error(symbol, self.compile_inbox.name(), err));
+        }
         Ok(())
     }
 
-    fn try_recv_compile(&mut self) -> Option<CompileDone> {
-        self.compile_done.try_recv().ok()
+    fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
+        match self.compile_done.try_recv() {
+            Ok(CompileReply::Done(done)) => Ok(Some(done)),
+            Ok(CompileReply::WorkerInitFailed { why }) => Err(LoopError::Parent(ParentError::CodeRefused {
+                symbol: [0; 32],
+                why: run_parent::CodeRefusal {
+                    at: None,
+                    cause: None,
+                    walk: why,
+                    instance: None,
+                    site: None,
+                    whole: true,
+                },
+            })),
+            Err(_) => Ok(None),
+        }
     }
 
     fn dispatch_tier_up(
@@ -2908,19 +3050,25 @@ impl<'s, 'p, 'n, 'h, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMak
         if self.tier_up_spawned == 0 {
             return Ok(false);
         }
-        let idx = (worker.0 as usize) % self.tier_up_spawned;
-        let job = match dispatch {
-            TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
-                TierUpJob::FromCachedLir { worker, slot, symbol, base_key, blzlir_bytes }
-            }
+        let (symbol, job) = match dispatch {
+            TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => (
+                symbol,
+                TierUpJob::FromCachedLir { worker, slot, symbol, base_key, blzlir_bytes },
+            ),
             TierUpDispatch::LowerAndOptimize { slot, job } => {
                 let Some(pctx) = self.ensure_pctx(lazy)? else {
                     return Ok(false);
                 };
-                TierUpJob::LowerAndOptimize { worker, slot, job, pctx }
+                (job.symbol, TierUpJob::LowerAndOptimize { worker, slot, job, pctx })
             }
         };
-        Ok(self.tier_up_inboxes[idx].try_send(job).is_ok())
+        let now = blaze_core::wait::Clock::now(&self.worker_clock);
+        let by = self.cx.until(Deadline::after(now, HAND_WAIT));
+        let handing = by.span("blaze run: hand Tier-1 SOTA job to worker pool");
+        if let Err(err) = self.tier_up_inbox.send(&handing, job) {
+            return Err(self.send_error(symbol, self.tier_up_inbox.name(), err));
+        }
+        Ok(true)
     }
 
     fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>> {
@@ -3018,30 +3166,34 @@ where
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
-    let tier_up_workers: u32 = u32::try_from(host_cores.clamp(2, 4)).unwrap_or(2);
-    let compile_workers: u32 = u32::try_from(host_cores.saturating_sub(tier_up_workers as usize).max(1)).unwrap_or(1);
+    let avail_cores = host_cores.min(cx.workers() as usize);
+    let tier_up_workers: u32 = if avail_cores <= 2 {
+        0
+    } else {
+        u32::try_from((avail_cores / 4).clamp(1, 4)).unwrap_or(0)
+    };
+    let compile_workers: u32 = u32::try_from(
+        avail_cores.saturating_sub((tier_up_workers as usize).saturating_add(1)).max(1),
+    )
+    .unwrap_or(1);
     let total_workers = (compile_workers as usize).saturating_add(tier_up_workers as usize);
 
-    let compile_inbox_cap = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
+    let compile_inbox_cap = NonZeroUsize::new((compile_workers as usize).saturating_mul(4).max(16))
+        .unwrap_or(NonZeroUsize::MIN);
     let compile_done_cap =
         NonZeroUsize::new((compile_workers as usize).saturating_mul(4).saturating_add(run_parent::PREFETCH_LIMIT * 2).max(16))
             .unwrap_or(NonZeroUsize::MIN);
-    let tier_up_inbox_cap = NonZeroUsize::new(MAX_INFLIGHT_TIERUP.max(4)).unwrap_or(NonZeroUsize::MIN);
+    let tier_up_inbox_cap = NonZeroUsize::new(
+        MAX_INFLIGHT_TIERUP.max((tier_up_workers as usize).saturating_mul(4)).max(8),
+    )
+    .unwrap_or(NonZeroUsize::MIN);
     let tier_up_done_cap = NonZeroUsize::new(MAX_INFLIGHT_TIERUP.saturating_mul(2).max(8)).unwrap_or(NonZeroUsize::MIN);
     let procs_cap = NonZeroUsize::new(total_workers.max(1)).unwrap_or(NonZeroUsize::MIN);
 
-    let mut compile_inboxes: AVec<'a, OwnedChan<CompileJob, ArenaLocal<'t>>> =
-        Vec::with_capacity_in(compile_workers as usize, alloc);
-    for _ in 0..compile_workers {
-        compile_inboxes.push(owned_chan::<CompileJob, _>("blaze run: Tier-0 compile inbox", compile_inbox_cap, tier_arena.local()));
-    }
-    let compile_done_ch = owned_chan::<CompileDone, _>("blaze run: Tier-0 compile done", compile_done_cap, tier_arena.local());
+    let compile_inbox = owned_chan::<CompileJob, _>("blaze run: Tier-0 compile inbox", compile_inbox_cap, tier_arena.local());
+    let compile_done_ch = owned_chan::<CompileReply, _>("blaze run: Tier-0 compile done", compile_done_cap, tier_arena.local());
 
-    let mut tier_up_inboxes: AVec<'a, OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>> =
-        Vec::with_capacity_in(tier_up_workers as usize, alloc);
-    for _ in 0..tier_up_workers {
-        tier_up_inboxes.push(owned_chan::<TierUpJob<'h, 't>, _>("blaze run: Tier-1 SOTA inbox", tier_up_inbox_cap, tier_arena.local()));
-    }
+    let tier_up_inbox = owned_chan::<TierUpJob<'h, 't>, _>("blaze run: Tier-1 SOTA inbox", tier_up_inbox_cap, tier_arena.local());
     let tier_up_done_ch = owned_chan::<TierUpDone<'t>, _>("blaze run: Tier-1 SOTA done", tier_up_done_cap, tier_arena.local());
 
     let procs_asked = owned_chan::<usize, _>("blaze run: worker procs asks", procs_cap, shared);
@@ -3059,52 +3211,58 @@ where
     // workers spawned upfront; cold/incremental runs spawn the Tier-0 pool eagerly so startup
     // speculative jobs compile while the child boots.
     let initial_pctx = if !lazy.is_cold() { lazy.prefetch_context() } else { None };
+    let procs_side = crate::test_drive::ProcsSide::of(procs);
 
     let ran = {
-        let scope = cx.scope();
-        scope.narrow_workers(
-            NonZeroU32::MIN.saturating_add(compile_workers).saturating_add(tier_up_workers),
+        let compile_scope = cx.scope();
+        let tier_up_scope = cx.scope();
+        compile_scope.narrow_workers(
+            NonZeroU32::MIN.saturating_add(compile_workers),
+            bstd::task::Class::Foreground,
+        );
+        tier_up_scope.narrow_workers(
+            NonZeroU32::MIN.saturating_add(tier_up_workers),
             bstd::task::Class::Background,
         );
-
-        let mut tier_up_handles: AVec<'a, bstd::task::Task<'_, ()>> = Vec::with_capacity_in(tier_up_workers as usize, alloc);
-        for t in 0..tier_up_workers as usize {
-            let relay_slot = (compile_workers as usize).saturating_add(t);
-            let t_inbox = &tier_up_inboxes[t];
-            let t_done = &tier_up_done_ch;
-            let p_asked = &procs_asked;
-            let p_answer = &procs_answers[relay_slot];
-            if let Ok(handle) = scope.must_overlap(
-                "blaze run: background SOTA tier-up worker",
-                bstd::mem::TASK_FRAME,
-                move |wcx: &Cx| {
-                    run_tier_up_worker(wcx, relay_slot, t_inbox, t_done, p_asked, p_answer, tier_arena, machine, worker_clock)
-                },
-            ) {
-                tier_up_handles.push(handle);
-            }
-        }
-        let tier_up_spawned = tier_up_handles.len();
 
         let mut compile_handles: AVec<'a, bstd::task::Task<'_, ()>> = Vec::with_capacity_in(compile_workers as usize, alloc);
         if let Some(ref pctx) = initial_pctx {
             for w in 0..compile_workers as usize {
-                let c_inbox = &compile_inboxes[w];
+                let c_inbox = &compile_inbox;
                 let c_done = &compile_done_ch;
                 let p_asked = &procs_asked;
                 let p_answer = &procs_answers[w];
                 let pctx_clone = pctx.clone();
-                if let Ok(handle) = scope.must_overlap(
+                if let Ok(handle) = compile_scope.must_overlap(
                     "blaze run: Tier-0 JIT compile worker",
                     bstd::mem::TASK_FRAME,
                     move |wcx: &Cx| {
-                        run_compile_worker(wcx, w, c_inbox, c_done, p_asked, p_answer, pctx_clone, machine, worker_clock)
+                        run_compile_worker(wcx, w, c_inbox, c_done, procs_side, p_asked, p_answer, pctx_clone, worker_clock)
                     },
                 ) {
                     compile_handles.push(handle);
                 }
             }
         }
+
+        let mut tier_up_handles: AVec<'a, bstd::task::Task<'_, ()>> = Vec::with_capacity_in(tier_up_workers as usize, alloc);
+        for t in 0..tier_up_workers as usize {
+            let relay_slot = (compile_workers as usize).saturating_add(t);
+            let t_inbox = &tier_up_inbox;
+            let t_done = &tier_up_done_ch;
+            let p_asked = &procs_asked;
+            let p_answer = &procs_answers[relay_slot];
+            if let Ok(handle) = tier_up_scope.must_overlap(
+                "blaze run: background SOTA tier-up worker",
+                bstd::mem::TASK_FRAME,
+                move |wcx: &Cx| {
+                    run_tier_up_worker(wcx, relay_slot, t_inbox, t_done, procs_side, p_asked, p_answer, tier_arena, machine, worker_clock)
+                },
+            ) {
+                tier_up_handles.push(handle);
+            }
+        }
+        let tier_up_spawned = tier_up_handles.len();
 
         let effective_compile_workers = if initial_pctx.is_some() && !compile_handles.is_empty() {
             u32::try_from(compile_handles.len()).unwrap_or(1)
@@ -3122,9 +3280,9 @@ where
         };
 
         let close_guard = ClosePoolOnDrop {
-            compile_inboxes: compile_inboxes.as_slice(),
+            compile_inbox: &compile_inbox,
             compile_done: &compile_done_ch,
-            tier_up_inboxes: tier_up_inboxes.as_slice(),
+            tier_up_inbox: &tier_up_inbox,
             tier_up_done: &tier_up_done_ch,
             procs_asked: &procs_asked,
             procs_answers: procs_answers.as_slice(),
@@ -3132,16 +3290,17 @@ where
 
         let result = {
             let mut pool = LiveTieredPool {
-                scope: &scope,
-                compile_inboxes: compile_inboxes.as_slice(),
+                cx,
+                scope: &compile_scope,
+                compile_inbox: &compile_inbox,
                 compile_done: &compile_done_ch,
-                tier_up_inboxes: tier_up_inboxes.as_slice(),
+                tier_up_inbox: &tier_up_inbox,
                 tier_up_done: &tier_up_done_ch,
                 procs_asked: &procs_asked,
                 procs_answers: procs_answers.as_slice(),
                 procs,
+                compile_workers: compile_workers as usize,
                 shared,
-                machine,
                 worker_clock,
                 pctx: initial_pctx,
                 compile_handles: &mut compile_handles,
@@ -3179,7 +3338,8 @@ where
         for handle in tier_up_handles {
             let _ = handle.join(cx);
         }
-        let _ = scope.join(cx);
+        let _ = compile_scope.join(cx);
+        let _ = tier_up_scope.join(cx);
         result
     };
 
@@ -3440,6 +3600,71 @@ where
                                         lazy.prefetch_last_served(pgo_weights, shared, &mut new_spec_jobs);
                                         served = served.saturating_add(1);
                                         lazy.watch().see(Step::Answers);
+                                    } else {
+                                        // Never silently drop a waiter if `needs.answer` returned
+                                        // `Ok(false)` (`Resolved::Waiting`, Rule 3/18): re-probe
+                                        // `lazy` to re-queue/block the waiter, or fail explicitly.
+                                        match lazy
+                                            .begin_pooled_demand(&WireSymbol(symbol.0), shared)
+                                            .map_err(LoopError::Parent)?
+                                        {
+                                            run_parent::PooledLookup::Begun(dep_job) => {
+                                                let dep = dep_job.symbol;
+                                                pending_compile_jobs.insert(dep, dep_job);
+                                                if dep == symbol.0 {
+                                                    let _ = sched.step(
+                                                        JitEvent::DemandTrap {
+                                                            run: TIERED_RUN_ID,
+                                                            symbol,
+                                                            waiter,
+                                                        },
+                                                        &mut follow_effects,
+                                                    );
+                                                } else {
+                                                    settle_blocked.insert(symbol.0, dep);
+                                                    let _ = sched.step(
+                                                        JitEvent::BlockDemandOn {
+                                                            run: TIERED_RUN_ID,
+                                                            symbol,
+                                                            dep: RunSymbol(dep),
+                                                            waiter: Some(waiter),
+                                                            now: now_ns,
+                                                        },
+                                                        &mut follow_effects,
+                                                    );
+                                                }
+                                            }
+                                            run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                                if waiting_on == symbol.0 {
+                                                    let _ = sched.step(
+                                                        JitEvent::DemandTrap {
+                                                            run: TIERED_RUN_ID,
+                                                            symbol,
+                                                            waiter,
+                                                        },
+                                                        &mut follow_effects,
+                                                    );
+                                                } else {
+                                                    settle_blocked.insert(symbol.0, waiting_on);
+                                                    let _ = sched.step(
+                                                        JitEvent::BlockDemandOn {
+                                                            run: TIERED_RUN_ID,
+                                                            symbol,
+                                                            dep: RunSymbol(waiting_on),
+                                                            waiter: Some(waiter),
+                                                            now: now_ns,
+                                                        },
+                                                        &mut follow_effects,
+                                                    );
+                                                }
+                                            }
+                                            run_parent::PooledLookup::Ready
+                                            | run_parent::PooledLookup::Unknown => {
+                                                return Err(LoopError::Parent(ParentError::NotReady {
+                                                    symbol: symbol.0,
+                                                }));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3662,13 +3887,13 @@ where
 
     loop {
         // 1. Relay any pending proc-macro runner requests from Tier-0 / Tier-1 worker threads.
-        pool.serve_procs();
+        pool.serve_procs()?;
 
         let now = child.now();
         let now_ns = nanos_of(now);
 
         // 2. Drain ALL completed Tier-0 compiles non-blockingly and feed `JitScheduler`.
-        while let Some(done) = pool.try_recv_compile() {
+        while let Some(done) = pool.try_recv_compile()? {
             let mut fatal_demand: Option<ParentError> = None;
             let ok = match done.result {
                 Ok(made) => {
@@ -3969,6 +4194,10 @@ where
                                                             );
                                                             served = served.saturating_add(1);
                                                             lazy.watch().see(Step::Answers);
+                                                        } else {
+                                                            return Err(LoopError::Parent(ParentError::NotReady {
+                                                                symbol: sym.0,
+                                                            }));
                                                         }
                                                     }
                                                     run_parent::PooledLookup::Begun(job) => {
@@ -4855,7 +5084,9 @@ mod tests {
         }
 
         impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, DstFront, StoreD> for SimPool<'a, 't> {
-            fn serve_procs(&mut self) {}
+            fn serve_procs(&mut self) -> Result<(), LoopError> {
+                Ok(())
+            }
 
             fn dispatch_compile(
                 &mut self,
@@ -4874,7 +5105,7 @@ mod tests {
                 Ok(())
             }
 
-            fn try_recv_compile(&mut self) -> Option<CompileDone> {
+            fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
                 for i in 0..self.in_flight_compiles.len() {
                     if self.in_flight_compiles[i].2 > 0 {
                         self.in_flight_compiles[i].2 -= 1;
@@ -4888,14 +5119,14 @@ mod tests {
                             v.extend_from_slice(self.leaf_blzlir);
                             v
                         });
-                        return Some(CompileDone {
+                        return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
                             result: Ok(CompileMade { entry, lir, make_ns: 100, sizes: None }),
-                        });
+                        }));
                     }
                 }
-                None
+                Ok(None)
             }
 
             fn dispatch_tier_up(
@@ -5225,5 +5456,61 @@ mod tests {
         assert_eq!(pgo_child.answers(), 1, "proactive PGO must deliver TierUpDown::Ready without child request");
         assert!(promoted_sota.contains_key(&a_sym), "hot PGO symbol must be proactively promoted to SOTA");
         assert_eq!(pool.tier_up_dispatches, 1);
+    }
+
+    /// Stress-tests bounded `OwnedChan::send` with `HAND_WAIT` across 4 concurrent OS worker
+    /// threads pulling from one shared MPMC inbox: 1,000 rapid back-to-back jobs must deliver
+    /// with 0 dropped jobs even under tight `recv`/`send` queue-lock contention (regression guard
+    /// for the old `let _ = ...try_send(...)` silent-drop hang).
+    #[test]
+    fn bounded_owned_chan_delivers_1000_jobs_under_recv_send_contention() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        const WORKERS: usize = 4;
+        const JOBS: u64 = 1_000;
+
+        let shared = blaze_own::testing::heap().shared();
+        let inbox_cap = NonZeroUsize::new(WORKERS * 4).expect("nonzero");
+        let done_cap = NonZeroUsize::new(WORKERS * 4).expect("nonzero");
+        let inbox = owned_chan::<u64, _>("test: Tier-0 MPMC compile inbox", inbox_cap, shared);
+        let done = owned_chan::<u64, _>("test: Tier-0 compile done", done_cap, shared);
+        let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("parent cx");
+        let clock = blaze_core::wait::Monotonic::new();
+
+        std::thread::scope(|s| {
+            for _ in 0..WORKERS {
+                let worker_io = io.clone();
+                let inbox_ref = &inbox;
+                let done_ref = &done;
+                s.spawn(move || {
+                    let wcx = worker_io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("worker cx");
+                    while let Ok(job_id) = inbox_ref.recv(&wcx) {
+                        done_ref.send(&wcx, job_id).expect("worker done send");
+                    }
+                });
+            }
+
+            let mut sent = 0u64;
+            let mut received = 0u64;
+            let mut sum = 0u64;
+            while received < JOBS {
+                while sent < JOBS && sent.saturating_sub(received) < (WORKERS as u64) * 2 {
+                    let now = blaze_core::wait::Clock::now(&clock);
+                    let by = cx.until(Deadline::after(now, HAND_WAIT));
+                    let handing = by.span("test: hand rapid compile job");
+                    inbox.send(&handing, sent).expect("bounded OwnedChan::send must never drop a job");
+                    sent += 1;
+                }
+                let job_id = done.recv(&cx).expect("receive completed job");
+                sum += job_id;
+                received += 1;
+            }
+            inbox.close();
+            done.close();
+            assert_eq!(sent, JOBS);
+            assert_eq!(received, JOBS);
+            assert_eq!(sum, (0..JOBS).sum::<u64>(), "every job 0..1000 must complete exactly once");
+        });
     }
 }
