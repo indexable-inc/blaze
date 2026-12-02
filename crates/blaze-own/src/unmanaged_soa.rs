@@ -417,6 +417,7 @@ impl<C: Columns> RawSoa<C> {
 /// [`UnmanagedSoa::free`], [`UnmanagedSoa::free_rows_with`], or [`DropWith::drop_with`] with the
 /// matching `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
+#[cfg_attr(blaze, lang = "blaze_unmanaged_soa")]
 pub struct UnmanagedSoa<'id, C: Columns> {
     raw: RawSoa<C>,
     _brand: PhantomData<Brand<'id>>,

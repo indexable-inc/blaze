@@ -925,13 +925,36 @@ impl LenRefinedIdx {
 
     /// Interns `base is 0..bound` into `cx.tys` as a first-class `TyKind::Pat(base, [sym_len])`.
     ///
-    /// Uses `Ty::UNIT` as the domain-separating const type of the symbolic length token so it
-    /// never collides with concrete [`IntPatTy`] ranges (whose const args have integer `base`) or
-    /// [`ConstSetPatTy`] sets.
+    /// Uses a 1-element list holding `ConstValue(Ty::U32, bound.0)` (scalar `u32`, matching
+    /// `InferCtx::mk`'s scalar `ConstValue` invariant) so it never collides with concrete
+    /// [`IntPatTy`] ranges (even length `>= 2`) or [`ConstSetPatTy`] sets (leading `Never` tag,
+    /// length `>= 2`).
     pub fn intern_into(&self, cx: &mut TyCx<'_>) -> Ty {
-        let sym_const = cx.tys.const_value(Ty::UNIT, u128::from(self.bound.0)).arg();
+        let sym_const = cx.tys.const_value(IdxIntTy::U32.to_ty(), u128::from(self.bound.0)).arg();
         let list = cx.tys.mk_list(&[sym_const]);
         cx.tys.pat(self.base.to_ty(), list)
+    }
+
+    /// Decodes a `TyKind::Pat(base, [ConstValue { ty: u32, bits }])` interned by
+    /// [`Self::intern_into`] back into a [`LenRefinedIdx`].
+    pub fn decode_from_ty(cx: &TyCx<'_>, ty: Ty) -> Option<Self> {
+        let crate::tys::TyKind::Pat(base_ty, list) = cx.tys.ty_kind(ty) else {
+            return None;
+        };
+        let base = IdxIntTy::from_ty(base_ty)?;
+        let args = cx.tys.list(list);
+        if args.len() != 1 {
+            return None;
+        }
+        let ct = args[0].konst()?;
+        let crate::tys::ConstKind::Value(ct_ty, bits) = cx.tys.const_kind(ct) else {
+            return None;
+        };
+        if ct_ty != IdxIntTy::U32.to_ty() {
+            return None;
+        }
+        let sym = u32::try_from(bits).ok()?;
+        Some(Self { base, bound: SymLen(sym) })
     }
 }
 
@@ -1353,6 +1376,9 @@ mod tests {
         assert_eq!(ty_soa_1, ty_soa_2);
         assert_ne!(ty_soa_1, ty_other);
         assert!(matches!(cx.tys.ty_kind(ty_soa_1), TyKind::Pat(base, _) if base == u32_ty));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, ty_soa_1), Some(idx));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, ty_other), Some(other_idx));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, u32_ty), None);
 
         // Layout validation refuses empty layouts and duplicate column names.
         assert_eq!(

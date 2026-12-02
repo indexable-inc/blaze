@@ -240,6 +240,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.in_device_body {
                 self.record_pat_uniformity(p, t, None)?;
             }
+            self.register_soa_binding(p, t, None)?;
             self.push_pat(p, t, 0)?;
         }
         Ok(output)
@@ -437,12 +438,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let cond_u = self.uniformity.expr_uniformity(cond);
                     self.uniformity.enter_branch(cond_u, cond);
                 }
+                let soa_scope = self.soa_len_env.push_scope();
+                self.soa_if_scopes.push(soa_scope);
+                self.narrow_if_cond_for_soa(cond)?;
                 f.expect = self.adjust_for_branches(f.expect);
                 self.resume(f, 2)?;
                 self.push_expr(then, f.expect, Then::Nothing)?;
                 Ok(Flow::Wait)
             }
             2 => {
+                if let Some(soa_scope) = self.soa_if_scopes.pop() {
+                    self.soa_len_env.pop_scope(soa_scope);
+                }
                 let then_ty = self.ret;
                 f.b |= u32::from(self.diverges) << 1;
                 self.diverges = false;
@@ -754,10 +761,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.in_device_body {
                 self.uniformity.enter_loop();
             }
+            self.enter_for_indices_loop(e)?;
             self.resume(f, 1)?;
             self.push_has_type(body, self.common.unit)?;
             return Ok(Flow::Wait);
         }
+        self.exit_for_indices_loop(e);
         if self.in_device_body {
             self.uniformity.leave_scope();
         }

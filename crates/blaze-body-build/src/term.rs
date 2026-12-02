@@ -103,7 +103,8 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
             | StmtKind::Deinit(_)
-            | StmtKind::Defer(_) => Err(self.malformed("a statement as a block's terminator")),
+            | StmtKind::Defer(_)
+            | StmtKind::Assume(_) => Err(self.malformed("a statement as a block's terminator")),
         }
     }
 

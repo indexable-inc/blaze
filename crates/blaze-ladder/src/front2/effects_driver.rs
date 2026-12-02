@@ -1979,6 +1979,8 @@ bb1:
             record_expr_schemas: &[],
             closure_param_regions: &[],
             loop_marks: &[],
+            for_indices_loops: &[],
+            mut_method_bases: &[],
         }
     }
 
@@ -2022,6 +2024,7 @@ bb1:
             fru_fields: Soa::new_in(alloc),
             default_fields: Soa::new_in(alloc),
             index_mut: Vec::new_in(alloc),
+            bounds_elided: Vec::new_in(alloc),
             findings: Vec::new_in(alloc),
             undecided: Vec::new_in(alloc),
             inferred_output: None,

@@ -1228,6 +1228,10 @@ pub struct Bb {
     pat_editions: Vec<(PatId, Edition)>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`), sorted by `ExprId`.
     loop_marks: Vec<(ExprId, crate::body::LoopCost)>,
+    /// `for pat in col_root.indices()` loop descriptors, sorted by `loop_expr`.
+    for_indices_loops: Vec<crate::body::ForIndicesLoop>,
+    /// `<field>_mut` method call base names, sorted by `ExprId`.
+    mut_method_bases: Vec<(ExprId, Name)>,
     /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
     record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
     pub t: PortableTys<'static>,
@@ -1264,6 +1268,8 @@ impl Bb {
             pat_marks: Vec::new(),
             pat_editions: Vec::new(),
             loop_marks: Vec::new(),
+            for_indices_loops: Vec::new(),
+            mut_method_bases: Vec::new(),
             record_expr_schemas: Vec::new(),
             t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
         }
@@ -1294,6 +1300,15 @@ impl Bb {
         match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
             Ok(i) => self.loop_marks[i].1 = cost,
             Err(i) => self.loop_marks.insert(i, (e, cost)),
+        }
+    }
+
+    /// Marks loop expression `loop_expr` as `for pat in col_root.indices()` (`BodyView::for_indices_loops`).
+    pub fn mark_for_indices(&mut self, loop_expr: ExprId, pat: PatId, col_root: PatId) {
+        let entry = crate::body::ForIndicesLoop { loop_expr, pat, col_root };
+        match self.for_indices_loops.binary_search_by_key(&loop_expr, |r| r.loop_expr) {
+            Ok(i) => self.for_indices_loops[i] = entry,
+            Err(i) => self.for_indices_loops.insert(i, entry),
         }
     }
 
@@ -1563,11 +1578,31 @@ impl Bb {
 
     pub fn method(&mut self, receiver: ExprId, name: &str, args: &[ExprId]) -> ExprId {
         let args = self.exprs_list(args);
-        self.e(Expr::MethodCall { receiver, name: Name::of(name), generic_args: List::EMPTY, args, scope: ScopeId(0) })
+        let e = self.e(Expr::MethodCall { receiver, name: Name::of(name), generic_args: List::EMPTY, args, scope: ScopeId(0) });
+        if let Some(base) = name.strip_suffix("_mut") && !base.is_empty() {
+            self.mut_method_bases.push((e, Name::of(base)));
+        }
+        e
     }
 
     pub fn borrow(&mut self, mutbl: Mutbl, operand: ExprId) -> ExprId {
         self.e(Expr::Ref { mutbl, operand })
+    }
+
+    pub fn index(&mut self, base: ExprId, index: ExprId) -> ExprId {
+        self.e(Expr::Index { base, index })
+    }
+
+    pub fn bin(&mut self, op: crate::body::BinOp, lhs: ExprId, rhs: ExprId) -> ExprId {
+        self.e(Expr::Binary { op, lhs, rhs })
+    }
+
+    pub fn if_(&mut self, cond: ExprId, then: ExprId, else_: Option<ExprId>) -> ExprId {
+        self.e(Expr::If { cond, then, else_ })
+    }
+
+    pub fn loop_(&mut self, body: ExprId) -> ExprId {
+        self.e(Expr::Loop { body })
     }
 
     pub fn array(&mut self, elems: &[ExprId]) -> ExprId {
@@ -1700,6 +1735,8 @@ impl Bb {
             record_expr_schemas: &self.record_expr_schemas,
             closure_param_regions: &[],
             loop_marks: &self.loop_marks,
+            for_indices_loops: &self.for_indices_loops,
+            mut_method_bases: &self.mut_method_bases,
         }
     }
 

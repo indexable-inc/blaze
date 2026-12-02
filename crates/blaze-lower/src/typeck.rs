@@ -525,6 +525,13 @@ pub struct TypeckBody<'a> {
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// ascending by [`ExprId`] (`BodyView::loop_marks`, blaze-typeck rules/cost.rs).
     pub loop_marks: AVec<'a, (ExprId, tc::LoopCost)>,
+    /// `for pat in col_root.indices()` loop descriptors, ascending by `loop_expr`
+    /// (`BodyView::for_indices_loops`, blaze-typeck rules/control.rs & rules/soa_bounds.rs).
+    pub for_indices_loops: AVec<'a, tc::ForIndicesLoop>,
+    /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (ascending by
+    /// `ExprId`) so `blaze-typeck` synthesizes `.col_name_mut(&mut self) -> &mut [ColTy]` on
+    /// compiler-planned `Soa<T>` / `UnmanagedSoa<'id, T>`.
+    pub mut_method_bases: AVec<'a, (ExprId, Name)>,
     /// Unexpanded `inline for pat in iter { body }` sites lowered in this body (ascending by
     /// [`ExprId`]); `front2` uses each site's checked `iter` type to unroll the body before
     /// final checking and codegen.
@@ -598,6 +605,8 @@ impl<'a> TypeckBody<'a> {
             record_expr_schemas: &self.record_expr_schemas,
             closure_param_regions: &self.closure_param_regions,
             loop_marks: &self.loop_marks,
+            for_indices_loops: &self.for_indices_loops,
+            mut_method_bases: &self.mut_method_bases,
         }
     }
 }
@@ -1530,9 +1539,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 tc::Expr::Match { scrutinee, arms: List { start, len: arms.len } }
             }
-            Expr::Loop { body, cost, .. } => {
+            Expr::Loop { body, source, cost } => {
                 if cost != tc::LoopCost::Normal {
                     self.out.loop_marks.push((e, cost));
+                }
+                if let LoopSource::ForIndices { pat, col_root } = source {
+                    self.out.for_indices_loops.push(tc::ForIndicesLoop { loop_expr: e, pat, col_root });
                 }
                 tc::Expr::Loop { body }
             }
@@ -1554,6 +1566,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // Ascending: expressions are converted in id order (`to_typeck`). An entry out of
                 // order is never misread: blaze-typeck's binary search returns only `e`'s own.
                 self.out.method_name_ranges.push((e, range(self.v.site(self.v.name_range(m.name)?)?)));
+                if let Ok(raw) = self.v.name_text(m.name) {
+                    let text = raw.strip_prefix("r#").unwrap_or(raw);
+                    if let Some(base) = text.strip_suffix("_mut") && !base.is_empty() {
+                        self.out.mut_method_bases.push((e, Name::of(base)));
+                    }
+                }
                 tc::Expr::MethodCall {
                     receiver: m.receiver,
                     name: self.name(m.name)?,
@@ -2070,6 +2088,8 @@ pub fn to_typeck<'a>(
         record_expr_schemas: Vec::new_in(alloc),
         closure_param_regions: Vec::new_in(alloc),
         loop_marks: Vec::new_in(alloc),
+        for_indices_loops: Vec::new_in(alloc),
+        mut_method_bases: Vec::new_in(alloc),
         inline_fors: Vec::new_in(alloc),
     };
     let mut slice_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(view.pats.len(), alloc);

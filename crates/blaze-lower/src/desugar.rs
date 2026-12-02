@@ -110,9 +110,51 @@ impl Machine<'_, '_, '_, '_> {
         self.put_expr(Expr::Block { stmts: List { start, len: idx(stmts.len()) }, tail, scope, kind }, r)
     }
 
+    /// Recognizes `for pat in col_root.indices() { .. }` where `pat` is a binding pattern and
+    /// `head` is a zero-arg `.indices()` call on a local container `col_root`.
+    fn detect_for_indices(&self, pat: PatId, head: ExprId) -> Option<PatId> {
+        let pat_node = self.out.pats.get(pat.0 as usize).copied()?;
+        if !matches!(Pat::decode(pat_node), Ok(Pat::Bind { .. })) {
+            return None;
+        }
+        let indices_name = blaze_typeck::Name::of("indices").0;
+        let mut cur = head;
+        for _ in 0..8 {
+            let expr = Expr::decode(self.out.exprs.get(cur.0 as usize).copied()?).ok()?;
+            match expr {
+                Expr::Paren(inner) => cur = inner,
+                Expr::MethodCall { row, .. } => {
+                    let m = MethodCall::decode(self.out.rows.get(row.0 as usize).copied()?).ok()?;
+                    if m.args.len != 0 {
+                        return None;
+                    }
+                    if self.out.names.get(m.name.0 as usize).copied() != Some(indices_name) {
+                        return None;
+                    }
+                    let mut recv = m.receiver;
+                    for _ in 0..8 {
+                        let r_expr = Expr::decode(self.out.exprs.get(recv.0 as usize).copied()?).ok()?;
+                        match r_expr {
+                            Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => recv = inner,
+                            Expr::Local { pat: col_root, .. } => return Some(col_root),
+                            _ => return None,
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// `for PAT in HEAD BODY`; the user's `break`s and `continue`s target `inner_loop`.
     pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ForParts {
         let head_r = self.out.expr_ranges[head.0 as usize];
+        let loop_source = match self.detect_for_indices(pat, head) {
+            Some(col_root) => LoopSource::ForIndices { pat, col_root },
+            None => LoopSource::ForLoop,
+        };
         // `None => break`
         let break_ = if plant_for_drops_break() {
             self.put_expr(Expr::Tuple { elems: List { start: 0, len: 0 } }, r)
@@ -133,7 +175,7 @@ impl Machine<'_, '_, '_, '_> {
         let inner = self.put_expr(Expr::Match { scrutinee: next, arms, source: MatchSource::ForLoop }, head_r);
         let stmt = self.put_stmt(Stmt::Expr { expr: inner, semi: false });
         let loop_body = self.block_of(&[stmt], None, BlockKind::Plain, r);
-        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: LoopSource::ForLoop, cost }, r);
+        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: loop_source, cost }, r);
         if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.exprs[break_.0 as usize]) {
             self.out.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
         }

@@ -385,6 +385,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
                 LoopSource::Loop => "loop",
                 LoopSource::While => "loop/while",
                 LoopSource::ForLoop => "loop/for",
+                LoopSource::ForIndices { .. } => "loop/for-indices",
             };
             p.open(head)?;
             p.atom_fmt(format_args!("e{}", e.0))?;

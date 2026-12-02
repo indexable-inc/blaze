@@ -739,6 +739,7 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                 | StmtKind::SetDiscriminant { .. }
                 | StmtKind::Deinit(_)
                 | StmtKind::Defer(_)
+                | StmtKind::Assume(_)
                 | StmtKind::Goto(_)
                 | StmtKind::Cancelled
                 | StmtKind::Return

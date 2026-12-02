@@ -553,6 +553,27 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub in_device_body: bool,
     /// Control-flow and value uniformity tracker (used only when `in_device_body` is `true`).
     pub uniformity: crate::rules::uniformity::UniformityTracker<'a>,
+    /// Flow-sensitive `Soa<T>` / `UnmanagedSoa<'id, T>` shared-length & bounds-elision environment.
+    pub soa_len_env: crate::rules::soa_bounds::SoaLenEnv<'a>,
+    /// Locals typed as `Soa<T, A>` or `UnmanagedSoa<'id, T>`, mapping `PatId -> (row_adt_key, row_adt_args)`.
+    pub soa_locals: Vec<(PatId, ItemKey, TyList), Alloc<'a>>,
+    /// Synthesized column-slice expressions (`soa.col()` / `soa.col_mut()`), mapping
+    /// `ExprId -> (soa_pat, field_name, field_id, is_mut)`.
+    pub soa_col_exprs: Vec<(ExprId, PatId, Name, u16, bool), Alloc<'a>>,
+    /// Local slice variables bound from a `Soa` column (`let c = soa.col()` / `soa.col_mut()`),
+    /// mapping `slice_pat -> (soa_pat, field_name, field_id, is_mut)`.
+    pub soa_slice_locals: Vec<(PatId, PatId, Name, u16, bool), Alloc<'a>>,
+    /// Simultaneous column borrows live within the current expression/statement, cleared between statements.
+    pub soa_stmt_borrows: Vec<(PatId, crate::rules::soa_bounds::SoaColumnAccess), Alloc<'a>>,
+    /// Lexical column borrows held by `let`-bound slices/references in enclosing blocks:
+    /// `(soa_pat, owner_local, access)`.
+    pub soa_let_borrows: Vec<(PatId, Option<PatId>, crate::rules::soa_bounds::SoaColumnAccess), Alloc<'a>>,
+    /// Stack of `soa_let_borrows` lengths saved at block entry (`expr_block`).
+    pub soa_block_borrow_marks: Vec<usize, Alloc<'a>>,
+    /// Stack of `SoaLenEnv` scope marks pushed for `if` branches (`expr_if`).
+    pub soa_if_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
+    /// Stack of `SoaLenEnv` scope marks pushed for `for i in col.indices()` loops (`expr_loop`).
+    pub soa_loop_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -772,6 +793,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             suspends: false,
             in_device_body: false,
             uniformity: crate::rules::uniformity::UniformityTracker::new_in(alloc),
+            soa_len_env: crate::rules::soa_bounds::SoaLenEnv::new_in(alloc),
+            soa_locals: Vec::new_in(alloc),
+            soa_col_exprs: Vec::new_in(alloc),
+            soa_slice_locals: Vec::new_in(alloc),
+            soa_stmt_borrows: Vec::new_in(alloc),
+            soa_let_borrows: Vec::new_in(alloc),
+            soa_block_borrow_marks: Vec::new_in(alloc),
+            soa_if_scopes: Vec::new_in(alloc),
+            soa_loop_scopes: Vec::new_in(alloc),
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,

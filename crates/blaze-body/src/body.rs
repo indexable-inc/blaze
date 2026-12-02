@@ -428,6 +428,9 @@ pub enum StmtKind {
     Deinit(Place),
     /// Registers a lexical `defer { body }` cleanup block on the current scope.
     Defer(Block),
+    /// Static proof hint (`cond == true`), lowered to LIR `Op::Assume` (zero runtime check,
+    /// e.g. for `SoaLenEnv`-verified bounds-check elision).
+    Assume(Operand),
     /// Terminator: go to a block.
     Goto(Block),
     /// Terminator: on `on`'s value, go to the case's block (a range of the case table,
@@ -545,6 +548,7 @@ impl StmtKind {
                 | StmtKind::SetDiscriminant { .. }
                 | StmtKind::Deinit(_)
                 | StmtKind::Defer(_)
+                | StmtKind::Assume(_)
         )
     }
 }
@@ -1150,7 +1154,8 @@ impl<'b> BodyRef<'b> {
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
             | StmtKind::Deinit(_)
-            | StmtKind::Defer(_) => {}
+            | StmtKind::Defer(_)
+            | StmtKind::Assume(_) => {}
         }
         Ok(())
     }

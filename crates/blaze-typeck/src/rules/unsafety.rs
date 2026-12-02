@@ -787,6 +787,8 @@ mod tests {
                 record_expr_schemas: &[],
                 closure_param_regions: &[],
                 loop_marks: &[],
+                for_indices_loops: &[],
+                mut_method_bases: &[],
             }
         }
 

@@ -760,8 +760,12 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let at = At::Expr(e);
         let bt = self.adjusted_ty(base)?;
         let it = self.adjusted_ty(index)?;
-        let builtin = matches!(self.node(bt, At::Expr(base))?, PNode::Array(..) | PNode::Slice(_))
-            && matches!(self.node(it, At::Expr(index))?, PNode::Uint(UintTy::Usize));
+        let idx_is_usize = match self.node(it, At::Expr(index))? {
+            PNode::Uint(UintTy::Usize) => true,
+            PNode::Pat(inner, _) => matches!(self.node(inner, At::Expr(index))?, PNode::Uint(UintTy::Usize)),
+            _ => false,
+        };
+        let builtin = matches!(self.node(bt, At::Expr(base))?, PNode::Array(..) | PNode::Slice(_)) && idx_is_usize;
         if builtin {
             let bp = if !self.ck.index_is_mut(e) && self.is_promoted(e) {
                 let ref_ty = self.find_ty(PNode::Ref(Mutbl::Not, bt), at)?;
@@ -780,7 +784,11 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             let bool_ty = self.bool_ty(at)?;
             let lt = self.scratch(e, bool_ty);
             self.b.assign(lt, Value::Binary { op: BBin::Lt, lhs: Operand::Copy(ip), rhs: Operand::Copy(len) }, span);
-            self.assert(Operand::Move(lt), true, AssertKind::Bounds, &[Operand::Copy(len), Operand::Copy(ip)], span);
+            if self.ck.is_bounds_elided(e) {
+                self.b.push(StmtKind::Assume(Operand::Move(lt)), span);
+            } else {
+                self.assert(Operand::Move(lt), true, AssertKind::Bounds, &[Operand::Copy(len), Operand::Copy(ip)], span);
+            }
             return Ok(self.b.project(bp, Proj::Index(il)));
         }
         let mutbl = if self.ck.index_is_mut(e) { Mutbl::Mut } else { Mutbl::Not };

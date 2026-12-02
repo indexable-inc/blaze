@@ -441,6 +441,21 @@ pub struct BodyView<'b> {
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// sorted ascending by [`ExprId`] (rules/cost.rs). Unlisted loops are [`LoopCost::Normal`].
     pub loop_marks: &'b [(ExprId, LoopCost)],
+    /// `for pat in col_root.indices()` loop descriptors lowered from `LoopSource::ForIndices`,
+    /// sorted ascending by `loop_expr` (rules/control.rs & rules/soa_bounds.rs).
+    pub for_indices_loops: &'b [ForIndicesLoop],
+    /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
+    /// ascending by `ExprId`) so `Soa`/`UnmanagedSoa` virtual mutable column accessors resolve.
+    pub mut_method_bases: &'b [(ExprId, Name)],
+}
+
+/// A `for pat in col_root.indices() { .. }` loop descriptor preserved by `blaze-lower` so
+/// `blaze-typeck` binds `pat: Idx<col_root>` directly in lexical scope without rank-2 closures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ForIndicesLoop {
+    pub loop_expr: ExprId,
+    pub pat: PatId,
+    pub col_root: PatId,
 }
 
 /// Cost mark on a loop expression (`#[blaze::cost(..)]`), controlling how the loop compounds
@@ -659,6 +674,18 @@ impl<'b> BodyView<'b> {
             Ok(i) => self.loop_marks[i].1,
             Err(_) => LoopCost::Normal,
         }
+    }
+
+    /// Returns the [`ForIndicesLoop`] descriptor if loop `e` was lowered from `for pat in col_root.indices()`.
+    pub(crate) fn for_indices_of(&self, e: ExprId) -> Option<ForIndicesLoop> {
+        let i = self.for_indices_loops.binary_search_by_key(&e, |r| r.loop_expr).ok()?;
+        self.for_indices_loops.get(i).copied()
+    }
+
+    /// Returns `Name::of("<field>")` if method call `e` was written as `<field>_mut`.
+    pub(crate) fn mut_method_base(&self, e: ExprId) -> Option<Name> {
+        let i = self.mut_method_bases.binary_search_by_key(&e, |&(x, _)| x).ok()?;
+        self.mut_method_bases.get(i).map(|&(_, base)| base)
     }
 
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):

@@ -151,7 +151,7 @@ fn the_record_refuses_by_name() {
     }
     let bytes = bytes_of(&a_call());
     let mut other = bytes[..].to_vec();
-    other[7] = b'9';
+    other[7] = b'0';
     assert_eq!(decode(&other, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Magic));
     let cut = &bytes[..bytes.len() - 1];
     assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
@@ -227,7 +227,7 @@ fn every_lang_tag_decodes_to_its_item() {
         assert_eq!(LangItem::of_tag(i as u8), Some(l));
         seen = format!("{l:?}");
     }
-    assert_eq!(seen, "GpuVarying", "the list ends at the last variant");
+    assert_eq!(seen, "UnmanagedSoa", "the list ends at the last variant");
     assert_eq!(LangItem::of_tag(LangItem::ALL.len() as u8), None, "control: a tag past the list");
 }
 

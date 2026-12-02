@@ -504,6 +504,8 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             record_expr_schemas: &[],
             closure_param_regions: &[],
             loop_marks: &[],
+            for_indices_loops: &[],
+            mut_method_bases: &[],
         };
         let asked = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
         let asked_gaps = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));

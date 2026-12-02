@@ -75,6 +75,7 @@ impl Adts for World {
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
         match name {
             "panic_cannot_unwind" => Some(CANNOT_UNWIND),
+            "panic_bounds_check" => Some(PANIC),
             n if blaze_build::PanicConst::ALL.iter().any(|p| p.lang() == n) => Some(PANIC),
             _ => None,
         }
@@ -470,6 +471,7 @@ impl Adts for RichWorld<'_> {
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
         match name {
             "panic_cannot_unwind" => Some(CANNOT_UNWIND),
+            "panic_bounds_check" => Some(PANIC),
             n if blaze_build::PanicConst::ALL.iter().any(|p| p.lang() == n) => Some(PANIC),
             _ => None,
         }
@@ -2752,6 +2754,117 @@ fn build_unified_bzir01_offset_of_and_cstr_zero_copy() {
     let vals = returned(out);
     assert_eq!(vals.len(), 1);
     assert_eq!(vals[0], Val::Int(8), "offset_of!((u8, u64), 1) must be 8");
+}
+
+/// End-to-end LIR oracle proof for `StmtKind::Assume` (zero runtime bounds checks!):
+///
+/// 1. An elided slice index (`for i in col.indices()` lowered with `StmtKind::Assume(lt)` instead
+///    of `AssertKind::Bounds`) lowers into LIR with:
+///    - **0 `panic_bounds_check` calls** (`built.refs` contains no bounds panic callee),
+///    - **0 `BlockKind::Cold` panic blocks / 0 `Op::Br` bounds branches**,
+///    - **>= 1 `Op::Assume` instruction**, verified cleanly by `blaze_lir::verify`!
+/// 2. Control (Rule 23): the exact same slice index with `AssertKind::Bounds` emits a `BlockKind::Cold`
+///    panic block, an `Op::Br` bounds branch, and a `panic_bounds_check` call!
+#[test]
+fn lir_oracle_elided_slice_index_has_zero_bounds_checks_and_emits_op_assume() {
+    use blaze_body::{
+        AssertKind, BinOp, BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand,
+        Proj, Role, Span, StmtKind, Unwind, Value,
+    };
+    use blaze_lir::Op;
+    use blaze_typeck::{ExprId, Mutbl, PNode, PortableTys, UintTy};
+
+    let build_slice_index = |elided: bool| -> Built<Alloc<'static>> {
+        let mut from = PortableTys::new_in(heap());
+        let u64_ty = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let usize_ty = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let bool_ty = from.intern(PNode::Bool).unwrap();
+        let slice_u64 = from.intern(PNode::Slice(u64_ty)).unwrap();
+        let ref_slice = from.intern(PNode::Ref(Mutbl::Not, slice_u64)).unwrap();
+
+        let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+        let ret = bb.new_local(LocalDecl { ty: u64_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let slice_arg = bb.new_local(LocalDecl { ty: ref_slice, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let idx_arg = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let len_tmp = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+        let lt_tmp = bb.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Temp(ExprId(1), Role::Value), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let slice_p = bb.local_place(slice_arg);
+        let deref_p = bb.project(slice_p, Proj::Deref);
+        let idx_p = bb.local_place(idx_arg);
+        let len_p = bb.local_place(len_tmp);
+        let lt_p = bb.local_place(lt_tmp);
+        let ret_p = bb.local_place(ret);
+
+        bb.assign(len_p, Value::Len(deref_p), Span::default());
+        bb.assign(lt_p, Value::Binary { op: BinOp::Lt, lhs: Operand::Copy(idx_p), rhs: Operand::Copy(len_p) }, Span::default());
+
+        if elided {
+            bb.push(StmtKind::Assume(Operand::Move(lt_p)), Span::default());
+            let elem_p = bb.project(deref_p, Proj::Index(idx_arg));
+            bb.assign(ret_p, Value::Use(Operand::Copy(elem_p)), Span::default());
+            bb.terminate(StmtKind::Return, Span::default());
+        } else {
+            let ok_bb = bb.new_block(BodyBlockKind::Normal);
+            let msg = bb.operands(&[Operand::Copy(len_p), Operand::Copy(idx_p)]);
+            bb.terminate(
+                StmtKind::Assert {
+                    cond: Operand::Move(lt_p),
+                    expected: true,
+                    kind: AssertKind::Bounds,
+                    msg,
+                    target: ok_bb,
+                    unwind: Unwind::Continue,
+                },
+                Span::default(),
+            );
+            bb.start(ok_bb);
+            let elem_p = bb.project(deref_p, Proj::Index(idx_arg));
+            bb.assign(ret_p, Value::Use(Operand::Copy(elem_p)), Span::default());
+            bb.terminate(StmtKind::Return, Span::default());
+        }
+
+        let body = bb.finish().expect("valid body");
+        let verified = blaze_body::verify(&body).expect("body verifies");
+
+        let mut g = PortableTys::new_in(heap());
+        let world = World { panic: Panic::Abort };
+        let built = build(
+            verified,
+            from.view(),
+            ITEM,
+            &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+            &world,
+            heap(),
+        )
+        .expect("builds cleanly into LIR");
+        blaze_lir::verify(built.func.view()).expect("LIR verifies cleanly");
+        built
+    };
+
+    // 1. Elided path: ZERO bounds-check branches, ZERO cold panic blocks, ZERO panic calls, +1 Op::Assume!
+    let elided = build_slice_index(true);
+    let ev = elided.func.view();
+    let assume_count = (0..ev.len()).filter(|&i| ev.op(i) == Op::Assume).count();
+    let br_count = (0..ev.len()).filter(|&i| ev.op(i) == Op::Br).count();
+    let call_count = (0..ev.len()).filter(|&i| matches!(ev.op(i), Op::Call | Op::Invoke | Op::CallIndirect)).count();
+    let cold_blocks = (0..ev.blocks()).filter(|&b| ev.block_kind(blaze_lir::Block(b as u32)) == BlockKind::Cold).count();
+
+    // 2. Control (Rule 23): unelided AssertKind::Bounds DOES emit a branch, cold block, and panic call!
+    let unelided = build_slice_index(false);
+    let uv = unelided.func.view();
+    let u_assume_count = (0..uv.len()).filter(|&i| uv.op(i) == Op::Assume).count();
+    let u_br_count = (0..uv.len()).filter(|&i| uv.op(i) == Op::Br).count();
+    let u_cold_blocks = (0..uv.blocks()).filter(|&b| uv.block_kind(blaze_lir::Block(b as u32)) == BlockKind::Cold).count();
+
+    assert_eq!(br_count, 0, "elided slice index must emit 0 bounds-check Op::Br branches");
+    assert_eq!(call_count, 0, "elided slice index must emit 0 panic_bounds_check calls");
+    assert_eq!(cold_blocks, 0, "elided slice index must emit 0 cold panic blocks");
+    assert_eq!(assume_count, u_assume_count + 1, "elided slice index must emit exactly 1 extra Op::Assume over control");
+    assert_eq!(u_br_count, 1, "control: unelided slice index must emit 1 bounds-check Op::Br");
+    assert_eq!(u_cold_blocks, 1, "control: unelided slice index must emit 1 cold panic block");
 }
 
 mod become_refusals;
