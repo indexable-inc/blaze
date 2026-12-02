@@ -44,3 +44,45 @@ fn a_read_of_never_coerced_ends_the_block() {
     let text = blaze_lir::print(built.func.view());
     assert!(text.contains("unreachable"), "the read of a `!` place ends its block:\n{text}");
 }
+
+/// Issue #2895: reborrowing a wide reference (`&str`) in unreachable code (`!self.live`, after an
+/// early `return` or inside an unreachable match arm) produces `V::None` from the dead `if`/`match`
+/// join. `Task::DerefPlace` and `Task::Ref` must preserve `V::None` instead of turning it into a
+/// thin `V::Scalar` that fails `self.place(..., Repr::Agg)` with "a scalar where a place was
+/// expected".
+#[test]
+fn dead_wide_ref_reborrow_preserves_none_instead_of_thin_scalar() {
+    let mut w = TestWorld::new();
+    w.func(1, "dead_wide_reborrow", &[PNode::Bool], I32);
+    let mut b = BodyBuf::new();
+    let c = b.bind("c");
+    b.params.push(c);
+
+    // `return 7;`
+    let seven = b.int(7, Some(IntSuffix::Int(IntTy::I32)));
+    let ret7 = b.e(Expr::Return { value: Some(seven) });
+    let s1 = Stmt::Expr { expr: ret7, semi: true };
+
+    // Dead code: `let s: &str = if c { "hi" } else { return 0 };`
+    let c_e = b.local(c);
+    let hi = b.e(Expr::Lit(Lit::Str));
+    b.strs.push((hi, "hi"));
+    let zero = b.int(0, Some(IntSuffix::Int(IntTy::I32)));
+    let ret0 = b.e(Expr::Return { value: Some(zero) });
+    let if_expr = b.e(Expr::If { cond: c_e, then: hi, else_: Some(ret0) });
+    let str_ty = b.types.intern(PNode::Str).expect("str");
+    let ref_str = b.types.intern(PNode::Ref(Mutbl::Not, str_ty)).expect("&str");
+    let s_pat = b.bind("s");
+    let s2 = Stmt::Let { pat: s_pat, ty: Some(ref_str), init: Some(if_expr), else_: None };
+
+    // Also test explicit `&*s` in dead code (`Task::DerefPlace` + `Task::Ref`).
+    let s_e = b.local(s_pat);
+    let deref_s = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: s_e });
+    let reborrow_s = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: deref_s });
+    let s3 = Stmt::Let { pat: b.pat(Pat::Wild), ty: Some(ref_str), init: Some(reborrow_s), else_: None };
+
+    let tail = b.int(0, Some(IntSuffix::Int(IntTy::I32)));
+    let root = b.block(&[s1, s2, s3], Some(tail));
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("dead wide-ref reborrow failed to build: {e}"));
+    assert_eq!(one(&built, &[Val::Int(1)]), 7);
+}

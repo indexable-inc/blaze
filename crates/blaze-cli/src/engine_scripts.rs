@@ -765,7 +765,7 @@ fn scoped_module_sets<'f>(
         }
     }
     while let Some(script) = stack.pop() {
-        if let Some(module) = world.script_readers(script).next().and_then(|at| world.script_module_of(at)) {
+        if let Some(module) = world.script_module_for_run(script) {
             script_modules.push(module.subject);
         }
         if let Some(run) = world.script_run(script.subject) {
@@ -1438,7 +1438,7 @@ impl<'f> ScriptsStage<'f> {
                 }
             }
             while let Some(script) = stack.pop() {
-                if let Some(module) = names.script_readers(script).next().and_then(|at| names.script_module_of(at)) {
+                if let Some(module) = names.script_module_for_run(script) {
                     allowed_script_modules.insert(module.subject);
                 }
                 if let Some(run) = names.script_run(script.subject) {
@@ -1524,7 +1524,7 @@ impl<'f> ScriptsStage<'f> {
             let mut reads = reads_only(&[unit_graph]);
             if let Some(run) = names.script_run(name.subject) {
                 // Its module's lookup: the one its reading crate names (scripts.rs `job`).
-                if let Some(module) = names.script_readers(name).next().and_then(|at| names.script_module_of(at)) {
+                if let Some(module) = names.script_module_for_run(name) {
                     reads.push(crate::script_modules::name(module.subject));
                 }
                 for producer in run.producers() {

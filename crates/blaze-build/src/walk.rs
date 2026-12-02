@@ -5184,6 +5184,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::Field(e) | Task::FieldPlace(e) if matches!(self.vals.last(), Some(V::Unsized(..))) => {
                 self.unsized_field(e, matches!(task, Task::FieldPlace(_)))?;
             }
+            Task::Field(_) | Task::FieldPlace(_) if !self.live && matches!(self.vals.last(), Some(V::None)) => {
+                let _ = self.pop()?;
+                self.push_val(V::None, None);
+            }
             Task::Field(e) | Task::FieldPlace(e) => {
                 let (field_off, repr) = self.field(e)?;
                 let src = self.pop()?;
@@ -5202,6 +5206,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::IndexCall(e) => self.index_call(e)?,
             Task::LoadPlace(e) => {
                 let src = self.pop()?;
+                if !self.live && matches!(src, V::None) {
+                    self.push_val(V::None, None);
+                    return Ok(());
+                }
                 let at = self.place_any(src)?;
                 let repr = self.expr_repr(e)?;
                 if self.repr_needs_drop(repr) {
@@ -5214,8 +5222,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::DerefPlace => {
                 // A thin pointer is a scalar (`repr`); a wide one is an aggregate whose
                 // dereference is an unsized place, kept as the pointer's own memory.
+                // In unreachable code (`!self.live`), a diverged pointer value is `V::None`
+                // without carrying thin vs wide; keep `V::None` so a following `Task::Ref`
+                // (reborrow) does not turn a dead wide reference into a thin `V::Scalar`.
                 let v = match self.pop()? {
                     V::Place(p, off) => V::Unsized(p, off),
+                    V::None if !self.live => V::None,
                     v => V::Place(self.scalar(v, Ty::PTR)?, 0),
                 };
                 self.push_val(v, None);
@@ -5273,6 +5285,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let v = match self.pop()? {
                     // A borrow of an unsized place is the wide pointer that reached it.
                     V::Unsized(p, off) => V::Place(p, off),
+                    // In unreachable code (`!self.live`), a dead place expression (`V::None`) may
+                    // be sized or unsized; preserve `V::None` so consumers materialize it at their
+                    // expected `Repr` (`scalar` vs `place`) instead of producing a thin `V::Scalar`
+                    // where a wide `V::Place` is expected.
+                    V::None if !self.live => V::None,
                     v => {
                         let at = self.place_any(v)?;
                         V::Scalar(self.address(at))
