@@ -1069,6 +1069,7 @@ fn release_session_parked(
 struct RealBackend<'r, 'a, 'h, 'm, 'p, 's, 'n> {
     bins: &'r [BinRuntime<'a, 'h, 'm>],
     cx: &'r Cx,
+    lent: &'m CommandLent,
     clock: PoolClock<'r>,
     ids: &'r ReadableRunIds<'h>,
     watch: &'r dyn Watch,
@@ -1392,6 +1393,7 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
     /// and gives each owner its NOT RUN while every other peer goes on being served.
     not_served: AVec<'a, BinServeError>,
+    lent: &'m CommandLent,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -1604,6 +1606,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
             pollfds: Vec::new_in(alloc),
             not_served: Vec::new_in(alloc),
+            lent,
             tables,
             alloc,
         })
@@ -1925,6 +1928,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let mut backend = RealBackend {
             bins: self.bins.as_slice(),
             cx,
+            lent: self.lent,
             clock,
             ids,
             watch,
@@ -2220,6 +2224,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             let mut backend = RealBackend {
                 bins: self.bins.as_slice(),
                 cx,
+                lent: self.lent,
                 clock,
                 ids,
                 watch,
@@ -2355,7 +2360,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
             for &reaped_id in reaped_bins.iter() {
                 if !self.proto.is_unservable(reaped_id) {
-                    self.maybe_build_boot_image(cx, reaped_id, lent)?;
+                    self.maybe_build_boot_image(cx, reaped_id, self.lent)?;
                 }
             }
             if burst_progress {
