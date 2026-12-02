@@ -6,12 +6,12 @@
 //!   the oracle (Rule 43).
 //! - Irreducible CFG loud refusal naming block + retreating predecessor (Rule 3).
 //! - Zero-stored-allocator leak proofs via `blaze_own::testing::Counting::assert_empty()` on
-//!   structurization, MSL 3.1, SPIR-V 1.6 (+ validator), and WGSL emission.
+//!   structurization, Metal 4 / MSL 4.1, SPIR-V 1.6 (+ validator), and WGSL emission.
 //! - End-to-end Vertex, Fragment (`GpuDeriv` + `TexSample` + `GpuDiscard`), Compute
 //!   (`WorkgroupShared` + `GpuBarrier` + `SubgroupOp` + loops), and Ray-Query (`TLAS` + `RayQuery`)
-//!   emission to MSL 3.1, SPIR-V 1.6 (validated structurally + dominance), and WGSL.
-//! - On macOS, live syntax + type verification of generated MSL 3.1 via `xcrun -sdk macosx metal`
-//!   when Metal toolchain is available.
+//!   emission to Metal 4 / MSL 4.1, SPIR-V 1.6 (validated structurally + dominance), and WGSL.
+//! - On macOS (when the Metal 4 Toolchain cryptex is accessible), live syntax + type verification
+//!   of generated MSL 4.1 via `metal -std=metal4.1`.
 
 use std::vec::Vec as StdVec;
 
@@ -697,25 +697,40 @@ fn irreducible_cfg_is_refused_loudly_with_zero_leaks() {
 }
 
 // =================================================================================================
-// 3. End-to-End Shader Emission Tests (Vertex, Fragment, Compute, RayQuery) -> MSL 3.1, SPIR-V 1.6, WGSL
+// 3. End-to-End Shader Emission Tests (Vertex, Fragment, Compute, RayQuery) -> MSL 4.1, SPIR-V 1.6, WGSL
 // =================================================================================================
 
 fn maybe_metal_syntax_check(msl: &str, label: &str) {
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
+        use std::path::PathBuf;
         use std::process::{Command, Stdio};
 
-        let probe = Command::new("xcrun")
-            .args(["-sdk", "macosx", "-find", "metal"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !matches!(probe, Ok(s) if s.success()) {
+        // Locate Apple's Metal 4 Toolchain directly inside the cryptex mount instead of spawning
+        // `xcrun` (which stalls on mobileassetd XPC under sandboxed `blaze test`), and pass
+        // `-fno-modules` so Clang never attempts to write `.pcm` files into read-only
+        // `~/.cache/clang/ModuleCache` inside the test sandbox.
+        let Ok(entries) = std::fs::read_dir("/var/run/com.apple.security.cryptexd/mnt") else {
             return;
+        };
+        let mut metal_bin: Option<PathBuf> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("com.apple.MobileAsset.MetalToolchain") {
+                let candidate = entry.path().join("Metal.xctoolchain/usr/bin/metal");
+                if candidate.is_file() {
+                    metal_bin = Some(candidate);
+                    break;
+                }
+            }
         }
-        let mut child = match Command::new("xcrun")
-            .args(["-sdk", "macosx", "metal", "-std=metal3.1", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+        let Some(metal_bin) = metal_bin else {
+            return;
+        };
+
+        let mut child = match Command::new(&metal_bin)
+            .args([crate::MSL_STD_FLAG, "-fno-modules", "-x", "metal", "-c", "-", "-o", "/dev/null"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -730,7 +745,8 @@ fn maybe_metal_syntax_check(msl: &str, label: &str) {
         if let Ok(output) = child.wait_with_output() {
             assert!(
                 output.status.success(),
-                "xcrun metal -std=metal3.1 failed on {label}:\n{}\n--- MSL ---\n{msl}",
+                "metal {} failed on {label}:\n{}\n--- MSL ---\n{msl}",
+                crate::MSL_STD_FLAG,
                 std::string::String::from_utf8_lossy(&output.stderr)
             );
         }
@@ -1088,7 +1104,7 @@ fn zero_stored_allocator_layout_and_multilevel_structured_emission() {
     assert_eq!(core::mem::size_of::<crate::SpirvModule<'_>>(), 16);
     assert_eq!(core::mem::size_of::<Option<crate::SpirvModule<'_>>>(), 16);
 
-    // Emit a multi-level-break + nested-loop + switch device function across MSL 3.1,
+    // Emit a multi-level-break + nested-loop + switch device function across MSL 4.1,
     // SPIR-V 1.6 (validated), and WGSL — including live `xcrun metal` compilation on macOS!
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(

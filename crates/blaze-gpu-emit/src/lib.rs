@@ -1,7 +1,7 @@
 //! Blaze-native SOTA GPU code generation (`blaze-gpu-emit`):
 //! - Ramsey "Beyond Relooper" CFG structurizer ([`structurize`]) over [`blaze_lir::Verified`] LIR
 //!   reusing [`blaze_lir::cfg::CfgAnalysis`] & [`blaze_lir::cfg::LoopAnalysis`] directly.
-//! - Direct **MSL 3.1** emitter ([`msl`]).
+//! - Direct **Metal 4 / MSL 4.1** emitter ([`msl`]).
 //! - Direct **SPIR-V 1.6** binary emitter + built-in structural/dominance validator ([`spirv`]).
 //! - Direct **WGSL** emitter ([`wgsl`]).
 //!
@@ -34,7 +34,7 @@ pub mod wgsl;
 mod tests;
 
 pub use error::EmitError;
-pub use msl::{MslOpts, emit_msl};
+pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl};
 pub use plant::StructurizePlant;
 pub use spirv::{
     BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvOpts, SpirvStats,

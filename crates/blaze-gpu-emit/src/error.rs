@@ -8,7 +8,7 @@ use blaze_own::{BrandedAlloc, UnmanagedString};
 
 use crate::structurize::StructurizeError;
 
-/// Typed emission error returned by the MSL 3.1, SPIR-V 1.6, and WGSL backends (Rule 3: never
+/// Typed emission error returned by the Metal 4 / MSL 4.1, SPIR-V 1.6, and WGSL backends (Rule 3: never
 /// silently fall back or ignore an unsupported construct).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmitError {

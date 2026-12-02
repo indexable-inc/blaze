@@ -1,6 +1,6 @@
 [package]
 name = "blaze-gpu-emit"
-description = "Blaze-native SOTA GPU backends: zero-stored-allocator Ramsey Beyond-Relooper structurizer and direct MSL 3.1, SPIR-V 1.6 binary, and WGSL emitters over Verified LIR"
+description = "Blaze-native SOTA GPU backends: zero-stored-allocator Ramsey Beyond-Relooper structurizer and direct Metal 4 / MSL 4.1, SPIR-V 1.6 (Vulkan 1.4) binary, and WGSL emitters over Verified LIR"
 publish = false
 
 version.workspace = true
