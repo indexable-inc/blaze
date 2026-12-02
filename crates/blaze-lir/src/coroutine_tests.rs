@@ -951,8 +951,8 @@ fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
     assert_eq!(
         &layout.fields[..],
         &[
-            StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 },
-            StateField { what: Saved::Value(sum), offset: 24, size: 8, align: 3 },
+            StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE },
+            StateField { what: Saved::Value(sum), offset: 24, size: 8, align: 3, ty: Ty::I64 },
         ]
     );
     assert_eq!((split.poll.slots.len(), split.drop.slots.len()), (1, 1));

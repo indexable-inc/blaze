@@ -27,11 +27,176 @@ use core::fmt;
 use blaze_own::Vec;
 
 use crate::{
-    Block, Func, Op, Ty, View,
-    coroutine::{CoroutineError, Panics, Plant, Shape, StateLayout},
+    Block, Func, Op, Scalar, Ty, Value, View,
+    coroutine::{CoroutineError, Panics, Plant, Saved, Shape, StateLayout, SuspendPointId},
     func::{NONE, SlotId},
     op::{Field, Layout, Word, walk},
 };
+
+pub use crate::coroutine::SuspendPointId as DurableSuspendPointId;
+
+/// Proof that a lowered `.do` coroutine [`StateLayout`] is safe to hibernate and resume across
+/// process restarts / scale-to-zero (rule 74 `verify-once`):
+///
+/// 1. Zero pinned stack slots (`Saved::Slot`) in the state layout.
+/// 2. Zero raw pointer (`Ty::PTR`, address-spaced pointers, or pointer vectors) or opaque GPU
+///    resource handle SSA values live across any suspension point.
+/// 3. Zero ephemeral `Handle<'io, K>` values crossing suspension boundaries.
+/// 4. Every suspend point `0..points` carries a unique deterministic [`SuspendPointId`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DurableFrameProof {
+    state_bytes: u32,
+    points: u32,
+    fields_checked: u32,
+    layout_digest: blaze_ids::ContentId,
+}
+
+impl DurableFrameProof {
+    /// Total serialized byte size of the suspended state frame.
+    #[inline]
+    pub const fn state_bytes(self) -> u32 {
+        self.state_bytes
+    }
+
+    /// Number of verified suspend points in this state frame.
+    #[inline]
+    pub const fn points(self) -> u32 {
+        self.points
+    }
+
+    /// Number of spilled state fields inspected.
+    #[inline]
+    pub const fn fields_checked(self) -> u32 {
+        self.fields_checked
+    }
+
+    /// Deterministic BLAKE3 digest of the verified state layout.
+    #[inline]
+    pub const fn layout_digest(self) -> blaze_ids::ContentId {
+        self.layout_digest
+    }
+}
+
+/// Typed refusal returned by [`check_durable_frame`] when a suspended state layout cannot be
+/// safely hibernated/relocated across restarts (rule 3 `no-fallback`, rule 19 `errors-name-the-thing`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DurableViolation {
+    /// A pinned stack slot (`Saved::Slot`) is present in the state layout (address escaped across
+    /// `Op::Suspend`).
+    PinnedSlotInState { slot: SlotId, offset: u32, size: u32 },
+    /// A raw pointer-typed SSA value (`ptr` or `<n x ptr>`) is spilled across a suspend boundary.
+    RawPointerAcrossSuspend { value: Value, offset: u32, ty: Ty },
+    /// An opaque non-serializable resource handle (`tex2d`, `sampler`, `tlas`) crosses suspend.
+    OpaqueHandleAcrossSuspend { value: Value, offset: u32, ty: Ty },
+    /// One or more ephemeral `Handle<'io, K>` values cross a suspend boundary.
+    EphemeralHandleAcrossSuspend { count: u32 },
+    /// Suspend point `point` has no stamped deterministic [`SuspendPointId`].
+    MissingSuspendPointId { point: u32 },
+    /// Two suspend points share the same [`SuspendPointId`].
+    DuplicateSuspendPointId { point: u32, id: SuspendPointId },
+}
+
+impl fmt::Display for DurableViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DurableViolation::PinnedSlotInState { slot, offset, size } => write!(
+                f,
+                "durable frame contains pinned stack slot {slot} at offset {offset} ({size} bytes): cannot relocate across scale-to-zero"
+            ),
+            DurableViolation::RawPointerAcrossSuspend { value, offset, ty } => write!(
+                f,
+                "durable frame spills raw pointer {value} ({ty}) at offset {offset} across suspend boundary"
+            ),
+            DurableViolation::OpaqueHandleAcrossSuspend { value, offset, ty } => write!(
+                f,
+                "durable frame spills non-serializable opaque handle {value} ({ty}) at offset {offset} across suspend boundary"
+            ),
+            DurableViolation::EphemeralHandleAcrossSuspend { count } => write!(
+                f,
+                "durable frame carries {count} ephemeral Handle<'io, K> value(s) across suspend boundary"
+            ),
+            DurableViolation::MissingSuspendPointId { point } => write!(
+                f,
+                "suspend point {point} is missing its deterministic SuspendPointId stamp"
+            ),
+            DurableViolation::DuplicateSuspendPointId { point, id } => write!(
+                f,
+                "suspend point {point} shares duplicate SuspendPointId {id}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for DurableViolation {}
+
+/// Verifies that `layout` contains zero pinned stack slots, zero raw/ephemeral pointer SSA
+/// values, and unique deterministic [`SuspendPointId`] stamps for every suspend point `0..points`.
+pub fn check_durable_frame<A: Allocator>(
+    layout: &StateLayout<A>,
+) -> Result<DurableFrameProof, DurableViolation> {
+    check_durable_frame_with_handles(layout, 0)
+}
+
+/// [`check_durable_frame`] additionally enforcing that `ephemeral_handles_across_suspend == 0`
+/// (from front-end `Handle<'io, K>` liveness analysis).
+pub fn check_durable_frame_with_handles<A: Allocator>(
+    layout: &StateLayout<A>,
+    ephemeral_handles_across_suspend: u32,
+) -> Result<DurableFrameProof, DurableViolation> {
+    if ephemeral_handles_across_suspend != 0 {
+        return Err(DurableViolation::EphemeralHandleAcrossSuspend {
+            count: ephemeral_handles_across_suspend,
+        });
+    }
+    for field in layout.fields.iter() {
+        match field.what {
+            Saved::Slot(slot) => {
+                return Err(DurableViolation::PinnedSlotInState {
+                    slot,
+                    offset: field.offset,
+                    size: field.size,
+                });
+            }
+            Saved::Value(value) => {
+                if field.ty.is_ptr() {
+                    return Err(DurableViolation::RawPointerAcrossSuspend {
+                        value,
+                        offset: field.offset,
+                        ty: field.ty,
+                    });
+                }
+                if matches!(field.ty.elem(), Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas) {
+                    return Err(DurableViolation::OpaqueHandleAcrossSuspend {
+                        value,
+                        offset: field.offset,
+                        ty: field.ty,
+                    });
+                }
+            }
+        }
+    }
+    let points = layout.points as usize;
+    if layout.suspend_point_ids.len() < points {
+        return Err(DurableViolation::MissingSuspendPointId {
+            point: u32::try_from(layout.suspend_point_ids.len()).unwrap_or(u32::MAX),
+        });
+    }
+    for i in 0..points {
+        let id = layout.suspend_point_ids[i];
+        if layout.suspend_point_ids[..i].contains(&id) {
+            return Err(DurableViolation::DuplicateSuspendPointId {
+                point: u32::try_from(i).unwrap_or(u32::MAX),
+                id,
+            });
+        }
+    }
+    Ok(DurableFrameProof {
+        state_bytes: layout.size,
+        points: layout.points,
+        fields_checked: u32::try_from(layout.fields.len()).unwrap_or(u32::MAX),
+        layout_digest: layout.layout_digest(),
+    })
+}
 
 /// ABI metadata for lowering a one-shot lexical `.do` coroutine body into a zero-`Pin` machine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,6 +388,21 @@ pub fn split_machine_bounded<A: Allocator + Copy>(
             largest_field_size,
         });
     }
+    Ok(split)
+}
+
+/// Lowers `body` into a verified zero-`Pin` sans-IO machine while enforcing `budget` and stamping
+/// deterministic [`SuspendPointId`]s from an explicit item-relative `fn_identity`.
+pub fn split_machine_stamped<A: Allocator + Copy>(
+    body: View<'_>,
+    shape: MachineShape,
+    budget: MachineBudget,
+    fn_identity: blaze_ids::ContentId,
+    plant: MachinePlant,
+    alloc: A,
+) -> Result<MachineSplit<A>, MachineError> {
+    let mut split = split_machine_bounded(body, shape, budget, plant, alloc)?;
+    split.layout.stamp_suspend_point_ids(fn_identity);
     Ok(split)
 }
 

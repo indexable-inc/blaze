@@ -81,6 +81,8 @@ pub mod coroutine_machine;
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
 pub mod flags;
+/// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
+pub mod fuel;
 pub mod func;
 /// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
 /// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
@@ -110,6 +112,8 @@ pub mod quant;
 pub mod simplify;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.
 pub mod summary;
+/// Proof-Carrying Native Serverless isolation gate (`TenantCert`, fuel cycle coverage, SLH).
+pub mod tenant_cert;
 pub mod ty;
 pub mod verify;
 
