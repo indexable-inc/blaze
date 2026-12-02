@@ -35,6 +35,22 @@ const PARALLEL_BUCKETS: u8 = 0;
 
 const VEC_TYPES: &[&str] = &["Vec", "AVec", "UnmanagedVec", "FrameVec", "SVec"];
 
+/// Fused single-pass entry point called on `struct` when `SAW_BUCKET_VEC` is set.
+#[inline]
+pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    let (span, open, close, braced) = scan_struct_header(view, i)?;
+    let mut collector = TypeGroupCollector::new();
+    for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
+        if let Some(elem) = extract_container_first_type_arg(view, ty_from, ty_to, VEC_TYPES) {
+            collector.push(view, elem.0, elem.1);
+        }
+    });
+    if collector.has_parallel_group(view, MIN_PARALLEL) {
+        sink.report(span, PARALLEL_BUCKETS);
+    }
+    Some(close + 1)
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = view.len();
     let mut i = 0;

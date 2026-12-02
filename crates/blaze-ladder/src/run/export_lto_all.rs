@@ -40,7 +40,7 @@ use blaze_lir::{
     },
     verify,
 };
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, SharedAlloc, Vec, with_brand};
 use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
 use blaze_typeck::ItemKey;
 
@@ -976,8 +976,9 @@ impl NodeFlags {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Single-slab per-node table for whole-program export LTO (collapses 12 per-node `AVec`s,
-    /// including 7 `AVec<bool>`s packed into [`NodeFlags`], into one 6-column `Soa`).
+    /// including 7 `AVec<bool>`s packed into [`NodeFlags`], into one 6-column `UnmanagedSoa`).
     #[derive(Clone, Copy)]
     struct NodeRow, NodeTable, NodeRowRef {
         symbol: Symbol => symbols / symbols_mut,
@@ -1143,8 +1144,8 @@ impl<'a> PgoLog<'a> {
 
 /// Computes deterministic bottom-up Merkle `lto_key`s for every SCC in `sccs` (Rule 21, Rule 25).
 #[expect(clippy::too_many_arguments, reason = "bottom-up Merkle key computation over SCC graph, node table, options, routines, and persisted PGO")]
-fn compute_scc_lto_keys<'a, A: core::alloc::Allocator>(
-    nodes: &NodeTable<A>,
+fn compute_scc_lto_keys<'a>(
+    nodes: &NodeTable<'_>,
     adj_offsets: &[u32],
     adj: &[u32],
     sccs: &blaze_lir::lto::SccOrder<Alloc<'a>>,
@@ -3016,11 +3017,16 @@ where
         });
     }
 
+    with_brand(|brand| -> Result<ExportAllLtoOut<'a>, ExportLtoError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let t_graph = cache.now_ns();
     // 1. Index eligible rows into ONE single-slab `NodeTable` SoA, extract zero-copy direct-call
     //    graph in parallel, run Tarjan SCCs, and partition SCCs into reverse-topological wavefront
     //    levels.
-    let mut nodes: NodeTable<Alloc<'a>> = NodeTable::with_capacity_in(num_nodes, alloc);
+    let mut nodes = LinearGuard::new(
+        NodeTable::with_capacity_in(&balloc, num_nodes),
+        move |t| t.free(&balloc),
+    );
     let mut node_by_sym: SymIndexMap =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(num_nodes) });
 
@@ -3037,7 +3043,7 @@ where
         if is_lir_only(row) {
             flags.set(NodeFlags::LIR_ONLY);
         }
-        nodes.push(NodeRow {
+        nodes.push(&balloc, NodeRow {
             symbol: sym,
             lir_key: cache.lir_key(row, opts.machine),
             clobbers: CallClobbers::C_ABI_ARM64,
@@ -3260,8 +3266,8 @@ where
     let mut batch_nodes: AVec<'a, usize> = Vec::new_in(alloc);
     let mut batch_sccs: AVec<'a, usize> = Vec::new_in(alloc);
 
-    struct CachedHitSink<'w, 'wa, 'a, 'm> {
-        nodes: &'m mut NodeTable<Alloc<'a>>,
+    struct CachedHitSink<'w, 'wa, 'a, 'm, 'id> {
+        nodes: &'m mut NodeTable<'id>,
         optimized_bodies: &'m mut usize,
         total_inlined: &'m mut usize,
         pgo: &'m mut PgoLog<'a>,
@@ -3269,7 +3275,7 @@ where
         out_rows: &'m mut Vec<LtoRowResult, SharedAlloc<'static>>,
     }
 
-    impl CachedHitSink<'_, '_, '_, '_> {
+    impl CachedHitSink<'_, '_, '_, '_, '_> {
         fn absorb(
             &mut self,
             u: usize,
@@ -3342,7 +3348,7 @@ where
         let mut scc_hit_keys: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
         {
             let mut hit_sink = CachedHitSink {
-                nodes: &mut nodes,
+                nodes: &mut *nodes,
                 optimized_bodies: &mut optimized_bodies,
                 total_inlined: &mut total_inlined,
                 pgo: &mut pgo_log,
@@ -4930,6 +4936,7 @@ where
         rebuilt_sccs,
         times,
     })
+    })
 }
 
 /// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission over
@@ -5176,8 +5183,13 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
+        with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
         let make_nodes = |lirs: [Option<[u8; 32]>; 3], ext: [bool; 3]| {
-            let mut tbl = NodeTable::with_capacity_in(3, alloc);
+            let mut tbl = LinearGuard::new(
+                NodeTable::with_capacity_in(&balloc, 3),
+                move |t| t.free(&balloc),
+            );
             for i in 0..3 {
                 let mut flags = NodeFlags::EMPTY;
                 if is_ws[i] {
@@ -5189,7 +5201,7 @@ mod tests {
                 if ext[i] {
                     flags.set(NodeFlags::EXTERNAL_REF);
                 }
-                tbl.push(NodeRow {
+                tbl.push(&balloc, NodeRow {
                     symbol: syms[i],
                     lir_key: lirs[i],
                     clobbers: CallClobbers::C_ABI_ARM64,
@@ -5252,6 +5264,7 @@ mod tests {
         assert_ne!(k0[1], k_abi[1], "ABI external-ref flip must invalidate callee SCC");
         assert_ne!(k0[0], k_abi[0], "caller SCC must invalidate when callee ABI changes");
         assert_eq!(k0[2], k_abi[2], "unrelated SCC must stay cached on callee ABI flip");
+        });
     }
 
     #[test]
@@ -6036,12 +6049,17 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        let mut nodes = NodeTable::with_capacity_in(2, alloc);
+        with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut nodes = LinearGuard::new(
+            NodeTable::with_capacity_in(&balloc, 2),
+            move |t| t.free(&balloc),
+        );
         for i in 0..2 {
             let mut flags = NodeFlags::EMPTY;
             flags.set(NodeFlags::WORKSPACE);
             flags.set(NodeFlags::EXTERNAL_REF);
-            nodes.push(NodeRow {
+            nodes.push(&balloc, NodeRow {
                 symbol: syms[i],
                 lir_key: Some([0xA0 + i as u8; 32]),
                 clobbers: CallClobbers::C_ABI_ARM64,
@@ -6088,6 +6106,7 @@ mod tests {
             assert_ne!(k_gated[idx], k_pgo_flag[idx], "pgo_bytes presence bit must isolate SCC key");
             assert_ne!(k_opt_all[idx], k_thresh[idx]);
         }
+        });
     }
 
     #[test]

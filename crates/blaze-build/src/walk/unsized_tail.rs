@@ -46,7 +46,7 @@ pub(super) const UNSIZED_BY_VALUE: &str = "a struct or tuple whose last field is
                                            value: the Reference, \"Dynamically Sized Types\": it exists only behind a \
                                            pointer";
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether ground type `g` is dynamically sized with pointer metadata (a slice `[T]`, `str`,
     /// `dyn Trait`, or a struct/tuple/record whose last field is unsized): a reference to `g` is a
     /// 16-byte wide pointer `(data_ptr, meta)`, and an unsized place of `g` is held as that wide

@@ -50,7 +50,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, Bump, Rc};
+use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, BrandedAlloc, Bump, LinearGuard, Rc, with_brand};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
 
 use crate::package_path::{NotPackagePath, PackagePath};
@@ -109,7 +109,8 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// 21: D189 persists each macro row's `MacroEffect` (`0..=3`: bit 0 = `emits_surface`, bit 1 =
 /// `binds_at_top`) in byte 67 of `MACRO_ROW` (zero row growth); a version-20 record is refused
 /// the same way.
-const VERSION: u32 = 21;
+/// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
+const VERSION: u32 = 22;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -1323,36 +1324,43 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
         for _ in 0..9 {
             put32(&mut impl_rows, 0);
         }
-        let mut buf = cols::ImplColsBuf::with_capacity_in(impls.len(), alloc);
-        for (at, i) in impls.iter().enumerate() {
-            impl_row_of.insert(i.key, u32_of(at, "a crate's impls")?);
-            let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
-            let (head, arity) = i.head.byte();
-            let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
-            debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
-            impl_rows.extend_from_slice(&i.key.0.0[8..]);
-            buf.push(cols::ImplCol {
-                module: u64::from(module_at(i.module)?),
-                trait_at: u64::from(trait_path.0),
-                trait_len: u64::from(trait_path.1),
-                self_at: u64::from(self_path.0),
-                self_len: u64::from(self_path.1),
-                meta: u64::from(i.flags) | (u64::from(head) << 32) | (u64::from(i.marks) << 40) | (u64::from(arity) << 48),
-                roots: u64::from(roots),
-                trait_root: i.trait_root.map_or([0; 32], |k| k.0.0),
-                self_root: i.self_root.map_or([0; 32], |k| k.0.0),
-            });
-        }
-        let l0 = cols::encode_opt_u64(buf.modules(), 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l1 = cols::encode_opt_u64(buf.trait_ats(), 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l2 = cols::encode_opt_u64(buf.trait_lens(), 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l3 = cols::encode_opt_u64(buf.self_ats(), 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l4 = cols::encode_opt_u64(buf.self_lens(), 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l5 = cols::encode_opt_u64(buf.metas(), 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l6 = cols::encode_opt_u64(buf.roots(), 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l7 = cols::encode_opt_id(buf.trait_roots(), "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l8 = cols::encode_opt_id(buf.self_roots(), "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut buf = LinearGuard::new(
+                cols::ImplColsBuf::with_capacity_in(&balloc, impls.len()),
+                move |b| b.free(&balloc),
+            );
+            for (at, i) in impls.iter().enumerate() {
+                impl_row_of.insert(i.key, u32_of(at, "a crate's impls")?);
+                let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
+                let (head, arity) = i.head.byte();
+                let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
+                debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
+                impl_rows.extend_from_slice(&i.key.0.0[8..]);
+                buf.push(&balloc, cols::ImplCol {
+                    module: u64::from(module_at(i.module)?),
+                    trait_at: u64::from(trait_path.0),
+                    trait_len: u64::from(trait_path.1),
+                    self_at: u64::from(self_path.0),
+                    self_len: u64::from(self_path.1),
+                    meta: u64::from(i.flags) | (u64::from(head) << 32) | (u64::from(i.marks) << 40) | (u64::from(arity) << 48),
+                    roots: u64::from(roots),
+                    trait_root: i.trait_root.map_or([0; 32], |k| k.0.0),
+                    self_root: i.self_root.map_or([0; 32], |k| k.0.0),
+                });
+            }
+            let l0 = cols::encode_opt_u64(buf.modules(), 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l1 = cols::encode_opt_u64(buf.trait_ats(), 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l2 = cols::encode_opt_u64(buf.trait_lens(), 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l3 = cols::encode_opt_u64(buf.self_ats(), 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l4 = cols::encode_opt_u64(buf.self_lens(), 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l5 = cols::encode_opt_u64(buf.metas(), 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l6 = cols::encode_opt_u64(buf.roots(), 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l7 = cols::encode_opt_id(buf.trait_roots(), "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l8 = cols::encode_opt_id(buf.self_roots(), "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+            Ok(())
+        })?;
     }
 
     // The items, by key (columnar, single-allocation SoA buffer).
@@ -1377,7 +1385,12 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
         for _ in 0..13 {
             put32(&mut item_rows, 0);
         }
-        let mut buf = cols::ItemColsBuf::with_capacity_in(items.len(), alloc);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut buf = LinearGuard::new(
+            cols::ItemColsBuf::with_capacity_in(&balloc, items.len()),
+            move |b| b.free(&balloc),
+        );
         let mut file_counts: AVec<'b, u32> = AVec::with_capacity_in(names.files.len(), alloc);
         file_counts.resize(names.files.len(), 0);
         for key in items.iter() {
@@ -1442,7 +1455,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             let lifetimes = lifetimes_field(*key, detail, it.text, names.edition)?;
             debug_assert_eq!(key.0.0[..8], names.key.prefix());
             item_rows.extend_from_slice(&key.0.0[8..]);
-            buf.push(cols::ItemCol {
+            buf.push(&balloc, cols::ItemCol {
                 module: u64::from(module_at(it.module)?),
                 code: u64::from(code),
                 outline: u64::from(it.item.0),
@@ -1511,6 +1524,8 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             0
         };
         cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12]);
+        Ok(())
+        })?;
     }
 
     // Each trait's and impl's members, in declaration order (columnar, single-allocation SoA buffer).
@@ -1530,11 +1545,16 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             put32(&mut member_rows, 0);
         }
     }
-    let mut member_buf = cols::MemberColsBuf::with_capacity_in(total_members, alloc);
     let mut members = 0usize;
     // Each named member's key, its owner's row and its own row: the member owners section
     // ([`owners`]), written after everything else.
     let mut owned: AVec<'b, (ItemKey, u32, u32)> = AVec::with_capacity_in(total_members, alloc);
+    with_brand(|brand| -> Result<(), ItemsRecordError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut member_buf = LinearGuard::new(
+        cols::MemberColsBuf::with_capacity_in(&balloc, total_members),
+        move |b| b.free(&balloc),
+    );
     #[cfg(test)]
     let mut cut = plant::is(plant::Plant::ShortMembers);
     for (owner_idx, owner) in owners.iter().enumerate() {
@@ -1571,7 +1591,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             let lifetimes = lifetimes_field(m.key, m.detail, m.text, names.edition)?;
             debug_assert_eq!(m.key.0.0[..8], names.key.prefix());
             member_rows.extend_from_slice(&m.key.0.0[8..]);
-            member_buf.push(cols::MemberCol {
+            member_buf.push(&balloc, cols::MemberCol {
                 code: u64::from(code),
                 outline: u64::from(m.item.0),
                 name_at: u64::from(name.0),
@@ -1599,6 +1619,8 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     } else {
         member_rows.clear();
     }
+    Ok(())
+    })?;
 
     // Lang items by (name, key).
     let mut lang_rows = RecordBytes::with_capacity_in(langs.len().saturating_mul(LANG_ROW).next_multiple_of(ALIGN), alloc);

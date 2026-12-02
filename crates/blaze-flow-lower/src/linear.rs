@@ -72,12 +72,17 @@
 //! rows (local, parent, projection, the bits its type gives) and, per statement of the last
 //! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
 
-use blaze_flow::{Block, Flow, Local, Operand, Place, Proj, Stmt, StmtKind, Value};
+use blaze_flow::{Block, Flow, Local, LocalBorrowState, Operand, Place, Proj, Stmt, StmtKind, Value};
 use blaze_own::Vec;
-use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys, Pat, PatId};
+use blaze_typeck::drop_with::{
+    BindingForm, BorrowState, ContextNeed, DropWithResolveError, ScopeBinding, TyId,
+    resolve_drop_with_context,
+};
+use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, Pat, PatId};
 use core::alloc::Allocator;
 use core::fmt::Write as _;
 
+use crate::identity::Identity;
 use crate::{Facts, Form, Refusal};
 
 /// The two kinds of marked value, as bits.
@@ -163,6 +168,17 @@ pub enum Callee {
     Discriminates { on_true: u32, on_false: u32 },
 }
 
+/// Context passing shape demanded by a `#[blaze::linear]` type's `DropWith<C>` impl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DropWithNeedKind {
+    /// `C = &X` (satisfied by owned `X`, `&X`, or `&mut X`).
+    Shared,
+    /// `C = &mut X` / `&uniq X` (satisfied by owned `X` or `&mut X`).
+    Exclusive,
+    /// `C = X` (satisfied by owned `Copy` `X`).
+    ByValue,
+}
+
 /// The check's questions (front2 borrow_linear.rs answers them from the head records). `None`:
 /// not read, and the body is not checked ([`NotChecked::Fact`]), never taken as unmarked.
 pub trait LinearFacts {
@@ -181,6 +197,16 @@ pub trait LinearFacts {
     /// carrying `#[blaze::consumes]`.
     fn owner_consumes_params(&self) -> u64 {
         0
+    }
+    /// If `self_ty` (in `tys`) implements `DropWith<C>`, returns the context passing shape `C`
+    /// demands (`Shared`, `Exclusive`, or `ByValue`); `None` if `self_ty` has no `DropWith` impl.
+    fn drop_with_context_kind(&self, _tys: PTys<'_>, _self_ty: PTy) -> Option<DropWithNeedKind> {
+        None
+    }
+    /// Returns `true` iff a live lexical binding whose peeled base type is `binding_base_ty` (in
+    /// `tys`) matches the context type `X` required by `self_ty: DropWith<C>`.
+    fn drop_with_binding_matches(&self, _tys: PTys<'_>, _self_ty: PTy, _binding_base_ty: PTy) -> bool {
+        false
     }
 }
 
@@ -215,6 +241,14 @@ pub enum LinearKind {
     /// A marked type that is `Copy` (linear.md "Copy"): every read of it makes a second value
     /// that must be ended, where no move is, so "ended once" means nothing for it.
     CopyMarked,
+    /// A `#[blaze::linear]` `DropWith<C>` value dropped with 0 matching live context bindings in scope.
+    DropWithMissing,
+    /// A `#[blaze::linear]` `DropWith<C>` value dropped with 2+ matching live context bindings in scope.
+    DropWithAmbiguous,
+    /// A `#[blaze::linear]` `DropWith<C>` value dropped while its sole matching context binding is blocked by an active borrow.
+    DropWithBlockedByBorrow,
+    /// A `#[blaze::linear]` `DropWith<C>` value dropped while its sole matching context binding is uninitialized or moved out.
+    DropWithUninitialized,
 }
 
 /// One finding, at an item-relative range.
@@ -917,6 +951,146 @@ enum EdgeFact {
     Variant { at: Place, v: u32 },
 }
 
+/// Lazily computed move-init, active-loan, and lexical-scope-liveness facts for `DropWith<C>`
+/// context resolution inside [`Pass`]. Allocated only when a body actually drops a `DropWith<C>`
+/// linear value.
+struct DropWithFlowEnv<A: Allocator> {
+    loan_facts: blaze_flow::loans::Facts<A>,
+    /// Per block: bitset (`words` u64s) of locals lexically in scope at block entry.
+    live_in: Vec<Vec<u64, A>, A>,
+    /// Whether each block was reached during the forward scope-liveness dataflow.
+    reached: Vec<bool, A>,
+    words: usize,
+}
+
+impl<A: Allocator + Copy> DropWithFlowEnv<A> {
+    fn build(flow: &Flow<A>, identity: &[Identity], alloc: A) -> Option<Self> {
+        let loan_facts = blaze_flow::loans::facts(flow, alloc).ok()?;
+        let nb = flow.blocks.len();
+        let n_locals = flow.locals as usize;
+        let words = n_locals.div_ceil(64);
+        let mut live_in: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(nb, alloc);
+        for _ in 0..nb {
+            let mut row = Vec::with_capacity_in(words, alloc);
+            row.resize(words, 0u64);
+            live_in.push(row);
+        }
+        let mut reached = Vec::with_capacity_in(nb, alloc);
+        reached.resize(nb, false);
+        if nb == 0 {
+            return Some(Self { loan_facts, live_in, reached, words });
+        }
+        // Entry block: all argument locals (`1..=flow.args`, including params renamed to
+        // `Identity::Binding(p)` without an explicit `StorageLive`) are lexically in scope at entry.
+        let entry_b = flow.stmt_block.get(flow.entry().index()).copied().unwrap_or(Block(0)).index();
+        if entry_b < nb {
+            let arg_end = (flow.args as usize).min(n_locals.saturating_sub(1));
+            for l in 1..=arg_end {
+                live_in[entry_b][l / 64] |= 1u64 << (l % 64);
+            }
+            for (l, id) in identity.iter().enumerate().take(n_locals) {
+                if matches!(id, Identity::Arg(_)) {
+                    live_in[entry_b][l / 64] |= 1u64 << (l % 64);
+                }
+            }
+            reached[entry_b] = true;
+        }
+        let mut work = Vec::with_capacity_in(nb, alloc);
+        if entry_b < nb {
+            work.push(entry_b);
+        }
+        let mut cur = Vec::with_capacity_in(words, alloc);
+        cur.resize(words, 0u64);
+        let max_steps = nb.saturating_mul(n_locals.saturating_add(4)).saturating_add(16);
+        let mut steps = 0usize;
+        while let Some(b) = work.pop() {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
+            cur.copy_from_slice(live_in[b].as_slice());
+            let range = flow.blocks[b];
+            for s_idx in range.start..range.end {
+                match flow.stmt(Stmt(s_idx)).kind {
+                    StmtKind::StorageLive(l) => {
+                        let li = l.index();
+                        if li < n_locals {
+                            cur[li / 64] |= 1u64 << (li % 64);
+                        }
+                    }
+                    StmtKind::StorageDead(l) => {
+                        let li = l.index();
+                        if li < n_locals {
+                            cur[li / 64] &= !(1u64 << (li % 64));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if range.end > range.start {
+                let last = Stmt(range.end - 1);
+                flow.for_each_succ(last, |succ_stmt| {
+                    let sb = flow.stmt_block[succ_stmt.index()].index();
+                    if sb >= nb {
+                        return;
+                    }
+                    if !reached[sb] {
+                        reached[sb] = true;
+                        live_in[sb].copy_from_slice(cur.as_slice());
+                        work.push(sb);
+                    } else {
+                        let mut changed = false;
+                        for w in 0..words {
+                            let next = live_in[sb][w] & cur[w];
+                            if next != live_in[sb][w] {
+                                live_in[sb][w] = next;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            work.push(sb);
+                        }
+                    }
+                });
+            }
+        }
+        Some(Self { loan_facts, live_in, reached, words })
+    }
+
+    /// Computes the bitset of locals lexically in scope at the entry of statement `s`.
+    fn live_at(&self, flow: &Flow<A>, s: Stmt, out: &mut Vec<u64, A>) {
+        out.clear();
+        out.resize(self.words, 0u64);
+        let Some(&blk) = flow.stmt_block.get(s.index()) else {
+            return;
+        };
+        let b = blk.index();
+        if !self.reached.get(b).copied().unwrap_or(false) {
+            return;
+        }
+        out.copy_from_slice(self.live_in[b].as_slice());
+        let range = flow.blocks[b];
+        let n_locals = flow.locals as usize;
+        for s_idx in range.start..s.0 {
+            match flow.stmt(Stmt(s_idx)).kind {
+                StmtKind::StorageLive(l) => {
+                    let li = l.index();
+                    if li < n_locals {
+                        out[li / 64] |= 1u64 << (li % 64);
+                    }
+                }
+                StmtKind::StorageDead(l) => {
+                    let li = l.index();
+                    if li < n_locals {
+                        out[li / 64] &= !(1u64 << (li % 64));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     flow: &'p Flow<A>,
     lower: &'p crate::Lower<'b, 'c, F, A, crate::one_call::Production>,
@@ -967,6 +1141,8 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// [`Pass::find_reach`]), sorted; a lone `(stmt, u32::MAX)`: every local (past
     /// [`MOST_TOUCHED`]).
     touched: Vec<(u32, u32), A>,
+    /// Lazily initialized move-init + active-loan + scope-liveness environment for `DropWith<C>`.
+    drop_with_env: Option<Option<DropWithFlowEnv<A>>>,
     alloc: A,
 }
 
@@ -1016,6 +1192,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             unique: Vec::new_in(alloc),
             exact: Vec::new_in(alloc),
             touched: Vec::new_in(alloc),
+            drop_with_env: None,
             alloc,
         };
         for _ in 0..flow.locals {
@@ -1960,6 +2137,152 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         out.push(LinearFinding { lo: s.lo, hi: s.hi, kind, must_handle: bits & L == 0 });
     }
 
+    /// Collects placeholder origins reachable from `local`'s declared origins over `flow.subsets`.
+    fn local_placeholders(&self, local: Local) -> Vec<blaze_flow::Origin, A> {
+        let mut out: Vec<blaze_flow::Origin, A> = Vec::new_in(self.alloc);
+        let o_count = self.flow.origins as usize;
+        if o_count == 0 {
+            return out;
+        }
+        let mut seen: Vec<bool, A> = Vec::with_capacity_in(o_count, self.alloc);
+        seen.resize(o_count, false);
+        let mut stack: Vec<blaze_flow::Origin, A> = Vec::new_in(self.alloc);
+        for &(l, o) in self.flow.local_origins.iter() {
+            if l == local && o.index() < o_count && !seen[o.index()] {
+                seen[o.index()] = true;
+                stack.push(o);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if self.flow.placeholder.get(cur.index()).copied().unwrap_or(false) {
+                out.push(cur);
+            }
+            for &(_, a, b) in self.flow.subsets.iter() {
+                if a == cur && b.index() < o_count && !seen[b.index()] {
+                    seen[b.index()] = true;
+                    stack.push(b);
+                } else if b == cur && a.index() < o_count && !seen[a.index()] {
+                    seen[a.index()] = true;
+                    stack.push(a);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `cand` is brand-compatible with `dropped`: if both carry invariant placeholder
+    /// origins (e.g. distinct `with_brand` scopes `'id1` vs `'id2`), they must share one.
+    fn brand_compatible(&self, dropped: Local, cand: Local) -> bool {
+        let dp = self.local_placeholders(dropped);
+        if dp.is_empty() {
+            return true;
+        }
+        let cp = self.local_placeholders(cand);
+        if cp.is_empty() {
+            return true;
+        }
+        dp.iter().any(|o| cp.contains(o))
+    }
+
+    /// Attempts automatic `DropWith<C>` unique-binding resolution for a pure-linear (`c & M == 0`)
+    /// place `p` dropped or overwritten at statement `s`.
+    ///
+    /// - `None`: `p`'s type does not implement `DropWith<C>` (caller emits normal `Dropped`/`Overwritten`).
+    /// - `Some(Ok(()))`: resolved uniquely to a live, initialized, unborrowed context binding.
+    /// - `Some(Err(kind))`: `DropWith<C>` applies, but resolution failed (`Missing`, `Ambiguous`,
+    ///   `BlockedByBorrow`, or `Uninitialized`).
+    fn try_resolve_drop_with(&mut self, p: Place, s: Stmt) -> Option<Result<(), LinearKind>> {
+        let p_ty = self.ty.get(p.index()).copied().flatten()?;
+        let need_kind = self.types.lin.drop_with_context_kind(self.types.tys, p_ty)?;
+        let dropped_local = self.flow.places[p.index()].local;
+        let is_return = matches!(self.flow.stmt(s).kind, StmtKind::Return);
+        let is_arg_local = |loc: Local| {
+            (loc.0 >= 1 && loc.0 <= self.flow.args)
+                || matches!(self.lower.identity.get(loc.index()), Some(Identity::Arg(_)))
+        };
+        let dropped_is_arg = is_arg_local(dropped_local);
+
+        if self.drop_with_env.is_none() {
+            self.drop_with_env = Some(DropWithFlowEnv::build(self.flow, &self.lower.identity, self.alloc));
+        }
+        let Some(env) = self.drop_with_env.as_ref().and_then(|o| o.as_ref()) else {
+            return Some(Err(LinearKind::DropWithMissing));
+        };
+
+        let mut live_bits: Vec<u64, A> = Vec::new_in(self.alloc);
+        env.live_at(self.flow, s, &mut live_bits);
+
+        const MATCH_TY: TyId = TyId(1);
+        const OTHER_TY: TyId = TyId(0);
+        let need = match need_kind {
+            DropWithNeedKind::Shared => ContextNeed::Shared(MATCH_TY),
+            DropWithNeedKind::Exclusive => ContextNeed::Exclusive(MATCH_TY),
+            DropWithNeedKind::ByValue => ContextNeed::ByValue(MATCH_TY),
+        };
+
+        let blk = *self.flow.stmt_block.get(s.index())?;
+        let mut bindings: Vec<ScopeBinding, A> = Vec::new_in(self.alloc);
+        for l_idx in 1..self.flow.locals {
+            let l = Local(l_idx);
+            if l == dropped_local {
+                continue;
+            }
+            let is_arg = is_arg_local(l);
+            if !is_arg {
+                let Some(id) = self.lower.identity.get(l.index()).copied() else {
+                    continue;
+                };
+                if !matches!(id, Identity::Arg(_) | Identity::Binding(_)) {
+                    continue;
+                }
+            }
+            // At `Return`, parameters drop in reverse declaration order: a later parameter drops
+            // before an earlier one and is no longer live when the earlier parameter drops.
+            if is_return && dropped_is_arg && is_arg && l.0 > dropped_local.0 {
+                continue;
+            }
+            let word = l.index() / 64;
+            let bit = 1u64 << (l.index() % 64);
+            if live_bits.get(word).copied().unwrap_or(0) & bit == 0 {
+                continue;
+            }
+            let lp = self.flow.local_place(l);
+            let Some(l_ty) = self.ty.get(lp.index()).copied().flatten() else {
+                continue;
+            };
+            let (base_ty, form) = match self.types.tys.node(l_ty) {
+                Ok(PNode::Ref(Mutbl::Not, inner)) => (inner, BindingForm::SharedRef),
+                Ok(PNode::Ref(Mutbl::Mut, inner)) => (inner, BindingForm::MutRef),
+                _ => (l_ty, BindingForm::Owned),
+            };
+            let matches = self.types.lin.drop_with_binding_matches(self.types.tys, p_ty, base_ty)
+                && self.brand_compatible(dropped_local, l);
+            let (init, uninit) = env.loan_facts.init.place_state_at(self.flow, blk, s, lp);
+            let initialized = init && !uninit;
+            let borrow = match blaze_flow::local_borrow_state(self.flow, &env.loan_facts, s, l, self.alloc) {
+                LocalBorrowState::Unborrowed => BorrowState::Unborrowed,
+                LocalBorrowState::SharedBorrowed => BorrowState::SharedBorrowed,
+                LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
+            };
+            bindings.push(ScopeBinding {
+                local: l.0,
+                ty: if matches { MATCH_TY } else { OTHER_TY },
+                form,
+                initialized,
+                borrow,
+                depth: 0,
+            });
+        }
+
+        match resolve_drop_with_context(&bindings, need) {
+            Ok(_) => Some(Ok(())),
+            Err(DropWithResolveError::Missing { .. }) => Some(Err(LinearKind::DropWithMissing)),
+            Err(DropWithResolveError::Ambiguous { .. }) => Some(Err(LinearKind::DropWithAmbiguous)),
+            Err(DropWithResolveError::BlockedByBorrow { .. }) => Some(Err(LinearKind::DropWithBlockedByBorrow)),
+            Err(DropWithResolveError::Uninitialized { .. }) => Some(Err(LinearKind::DropWithUninitialized)),
+        }
+    }
+
     /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.
     /// If any live row in `p`'s subtree came from a partial `{ .. }` match-arm pattern
     /// (`origins`), reports that exact pattern span instead of the enclosing scope's `{`.
@@ -1988,7 +2311,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     break;
                 }
             }
-            Self::found(out, span, LinearKind::Dropped, c);
+            if c & M == 0
+                && let Some(dw) = self.try_resolve_drop_with(p, s)
+            {
+                if let Err(kind) = dw {
+                    Self::found(out, span, kind, c);
+                }
+            } else {
+                Self::found(out, span, LinearKind::Dropped, c);
+            }
         }
         self.zero(st, origins, p);
     }
@@ -2154,7 +2485,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         if c != 0
             && let Some(out) = out
         {
-            Self::found(out, span, LinearKind::Overwritten, c);
+            if c & M == 0
+                && let Some(dw) = self.try_resolve_drop_with(dest, s)
+            {
+                if let Err(kind) = dw {
+                    Self::found(out, span, kind, c);
+                }
+            } else {
+                Self::found(out, span, LinearKind::Overwritten, c);
+            }
         }
     }
 

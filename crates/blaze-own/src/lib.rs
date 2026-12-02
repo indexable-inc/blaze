@@ -36,7 +36,7 @@
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`] | std's `Clone`, `Default`, `From`, `Into` and `FromStr` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Cow`] | borrowed or owned, copied into the allocator the caller names when it must own |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
-//! | [`BitCol`], [`SmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
+//! | [`UnmanagedBitCol`], [`FrameBitCol`], [`UnmanagedSmallTagCol`], [`FrameSmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | zero-stored-allocator bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
 //! | [`Lists`] | ragged rows (CSR) in two flat arrays: `items: Vec<T, A>` + `ends: Vec<u32, A>` (4 bytes per row) |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
@@ -211,7 +211,7 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ALists, APaths, ARc, ASoa, ASortedMap, ASortedSet, AString, ATexts,
+    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ALists, APaths, ARc, ASortedMap, ASortedSet, AString, ATexts,
     AThinArc, AThinArcSlice, AThinStr, AThinVec, AVec, Alloc, BBox, BString, BVec, Bump, BumpAlloc, Erased, ExtendTop,
     Extension, Headed, Header, SharedAlloc,
 };
@@ -226,8 +226,7 @@ pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use bit_col::{
-    BitCol, FrameBitCol, FrameSmallTagCol, OnesIter, SmallTagCol, UnmanagedBitCol,
-    UnmanagedSmallTagCol,
+    FrameBitCol, FrameSmallTagCol, OnesIter, UnmanagedBitCol, UnmanagedSmallTagCol,
 };
 pub use buckets::{
     BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets,

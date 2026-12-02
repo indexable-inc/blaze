@@ -37,7 +37,7 @@ use crate::{Abi, BecomeRefusal, BuildError, Instance};
 /// Most parentheses `become` looks through for its call.
 const MOST_BECOME_PARENS: u32 = 16;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Evaluates `become value` (RFC 3407 explicit tail call): schedules `Task::BecomeCall` for
     /// the shapes the module doc lists, and refuses every other by name at `value`.
     pub(super) fn eval_become(&mut self, value: ExprId) -> Result<(), BuildError> {

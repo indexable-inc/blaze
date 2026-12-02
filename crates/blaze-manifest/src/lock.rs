@@ -22,7 +22,7 @@ use core::fmt;
 
 use blaze_own::{Alloc, String, Vec};
 use blaze_semver::Version;
-use blaze_toml::{Document, Item, Limits};
+use blaze_toml::{Document, Limits};
 
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
@@ -162,8 +162,6 @@ impl fmt::Display for LockRefused<'_> {
 
 impl core::error::Error for LockRefused<'_> {}
 
-type It<'d, 't, 'a> = Item<'d, 't, Alloc<'a>>;
-
 impl<'a> Lock<'a> {
     /// `bytes` read as a `Cargo.lock`, every owner in `alloc`.
     pub fn read(bytes: &[u8], alloc: Alloc<'a>) -> Result<Lock<'a>, LockRefused<'a>> {
@@ -174,104 +172,106 @@ impl<'a> Lock<'a> {
             Ok(text) => text,
             Err(error) => return Err(LockRefused::NotUtf8 { at: error.valid_up_to() }),
         };
-        let doc = Document::parse_in(text, Limits::CARGO, alloc).map_err(LockRefused::NotToml)?;
-        let root = doc.root();
-        let format = LockFormat(root.get("version").and_then(|it| it.as_integer()).and_then(|it| u32::try_from(it).ok()));
-        let listed = root.get("package");
-        let count = listed.map_or(0, |it| it.len());
-        if count > MOST_PACKAGES {
-            return Err(LockRefused::TooMany { packages: count });
-        }
-        let text_in = |s: &str| String::from_str_in(s, alloc);
-        let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
-        // Each package's dependency entries, as written, read once the packages are all known.
-        let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
-        if let Some(listed) = listed {
-            if !listed.is_array() {
-                let (line, _) = listed.line_col();
-                return Err(bad(line, "", "`package` is not an array of tables", "", alloc));
+        Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+            let root = doc.root();
+            let format = LockFormat(root.get("version").and_then(|it| it.as_integer()).and_then(|it| u32::try_from(it).ok()));
+            let listed = root.get("package");
+            let count = listed.map_or(0, |it| it.len());
+            if count > MOST_PACKAGES {
+                return Err(LockRefused::TooMany { packages: count });
             }
-            // Lines counted forward from the last table, never from the file's start: the
-            // tables come in the text's order, so the whole count is one walk of the text (a
-            // `line_col` per table was quadratic: 32 ms of tempo's 34 ms read).
-            let mut lines = Lines { at: 0, line: 1 };
-            for table in listed.children() {
-                let line = lines.at(text, table.span().start);
-                if !table.is_table() {
-                    return Err(bad(line, "", "is not a table", "", alloc));
+            let text_in = |s: &str| String::from_str_in(s, alloc);
+            let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
+            // Each package's dependency entries, as written, read once the packages are all known.
+            let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
+            if let Some(listed) = listed {
+                if !listed.is_array() {
+                    let (line, _) = listed.line_col();
+                    return Err(bad(line, "", "`package` is not an array of tables", "", alloc));
                 }
-                let field = |key: &str| table.get(key).and_then(|it| it.as_str());
-                let Some(name) = field("name") else { return Err(bad(line, "", "has no `name`", "", alloc)) };
-                let Some(version) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
-                let version = match Version::parse_in(version, blaze_semver::Limits::CARGO, alloc) {
-                    Ok(version) => version,
-                    Err(_) => return Err(bad(line, name, "has a version that is not semver", version, alloc)),
-                };
-                let source_text = field("source").unwrap_or("");
-                let source = source_of(source_text, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
-                let checksum = match field("checksum") {
-                    Some(sum) => Checksum::Sha256(text_in(sum)),
-                    None => Checksum::Absent,
-                };
-                let mut deps = Vec::new_in(alloc);
-                if let Some(list) = table.get("dependencies") {
-                    if !list.is_array() {
-                        return Err(bad(line, name, "has `dependencies` that is not an array", "", alloc));
+                // Lines counted forward from the last table, never from the file's start: the
+                // tables come in the text's order, so the whole count is one walk of the text (a
+                // `line_col` per table was quadratic: 32 ms of tempo's 34 ms read).
+                let mut lines = Lines { at: 0, line: 1 };
+                for table in listed.children() {
+                    let line = lines.at(text, table.span().start);
+                    if !table.is_table() {
+                        return Err(bad(line, "", "is not a table", "", alloc));
                     }
-                    for dep in list.children() {
-                        match dep.as_str() {
-                            Some(dep) => deps.push(dep),
-                            None => return Err(bad(line, name, "has a dependency that is not a string", "", alloc)),
+                    let field = |key: &str| table.get(key).and_then(|it| it.as_str());
+                    let Some(name) = field("name") else { return Err(bad(line, "", "has no `name`", "", alloc)) };
+                    let Some(version) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
+                    let version = match Version::parse_in(version, blaze_semver::Limits::CARGO, alloc) {
+                        Ok(version) => version,
+                        Err(_) => return Err(bad(line, name, "has a version that is not semver", version, alloc)),
+                    };
+                    let source_text = field("source").unwrap_or("");
+                    let source = source_of(source_text, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
+                    let checksum = match field("checksum") {
+                        Some(sum) => Checksum::Sha256(text_in(sum)),
+                        None => Checksum::Absent,
+                    };
+                    let mut deps = Vec::new_in(alloc);
+                    if let Some(list) = table.get("dependencies") {
+                        if !list.is_array() {
+                            return Err(bad(line, name, "has `dependencies` that is not an array", "", alloc));
+                        }
+                        for dep in list.children() {
+                            match dep.as_str() {
+                                Some(dep) => deps.push(dep),
+                                None => return Err(bad(line, name, "has a dependency that is not a string", "", alloc)),
+                            }
+                        }
+                    }
+                    packages.push(LockPackage {
+                        name: text_in(name),
+                        version,
+                        source,
+                        source_text: text_in(source_text),
+                        checksum,
+                        deps: Vec::new_in(alloc),
+                        line: narrow(line),
+                    });
+                    wanted.push(deps);
+                }
+            }
+            // Format 1 and 2 keep checksums in `[metadata]`: `"checksum NAME VERSION (SOURCE)"`.
+            if let Some(metadata) = root.get("metadata") {
+                for entry in metadata.children() {
+                    let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
+                    let Some(sum) = entry.as_str() else { continue };
+                    if sum == "<none>" {
+                        continue;
+                    }
+                    if let Some(at) = find_entry(&packages, rest) {
+                        packages[at].checksum = Checksum::Sha256(text_in(sum));
+                    }
+                }
+            }
+            let mut by_name = Vec::with_capacity_in(packages.len(), alloc);
+            for at in 0..packages.len() {
+                by_name.push(LockId(narrow(at)));
+            }
+            by_name.sort_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()));
+            let mut lock = Lock { format, packages, by_name };
+            for (at, entries) in wanted.iter().enumerate() {
+                let mut found = Vec::with_capacity_in(entries.len(), alloc);
+                for entry in entries.iter() {
+                    match lock.entry(entry) {
+                        Some(id) => found.push(id),
+                        None => {
+                            let package = &lock.packages[at];
+                            return Err(LockRefused::Dangling { line: package.line, package: package.name.clone_in(alloc), dep: text_in(entry) });
                         }
                     }
                 }
-                packages.push(LockPackage {
-                    name: text_in(name),
-                    version,
-                    source,
-                    source_text: text_in(source_text),
-                    checksum,
-                    deps: Vec::new_in(alloc),
-                    line: narrow(line),
-                });
-                wanted.push(deps);
+                found.sort_unstable();
+                found.dedup();
+                lock.packages[at].deps = found;
             }
-        }
-        // Format 1 and 2 keep checksums in `[metadata]`: `"checksum NAME VERSION (SOURCE)"`.
-        if let Some(metadata) = root.get("metadata") {
-            for entry in metadata.children() {
-                let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
-                let Some(sum) = entry.as_str() else { continue };
-                if sum == "<none>" {
-                    continue;
-                }
-                if let Some(at) = find_entry(&packages, rest) {
-                    packages[at].checksum = Checksum::Sha256(text_in(sum));
-                }
-            }
-        }
-        let mut by_name = Vec::with_capacity_in(packages.len(), alloc);
-        for at in 0..packages.len() {
-            by_name.push(LockId(narrow(at)));
-        }
-        by_name.sort_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()));
-        let mut lock = Lock { format, packages, by_name };
-        for (at, entries) in wanted.iter().enumerate() {
-            let mut found = Vec::with_capacity_in(entries.len(), alloc);
-            for entry in entries.iter() {
-                match lock.entry(entry) {
-                    Some(id) => found.push(id),
-                    None => {
-                        let package = &lock.packages[at];
-                        return Err(LockRefused::Dangling { line: package.line, package: package.name.clone_in(alloc), dep: text_in(entry) });
-                    }
-                }
-            }
-            found.sort_unstable();
-            found.dedup();
-            lock.packages[at].deps = found;
-        }
-        Ok(lock)
+            Ok(lock)
+        })
+        .map_err(LockRefused::NotToml)?
     }
 
     /// Every package named `name`, in the file's order.

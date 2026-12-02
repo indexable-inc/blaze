@@ -224,7 +224,14 @@ pub fn run_bgit_to_writers<'a>(
     let outcome = match parse_in(&cli::BGIT_CLI, args, alloc) {
         Ok(o) => o,
         Err(parse_err) => {
-            let _ = writeln!(io.err, "bgit error: {parse_err}");
+            let opts = if use_color {
+                bstd::cli::ErrorRenderOpts::RICH
+            } else {
+                bstd::cli::ErrorRenderOpts::PLAIN
+            };
+            let mut rendered = OwnString::new_in(alloc);
+            let _ = bstd::cli::format_error_into(&cli::BGIT_CLI, args, &parse_err, opts, &mut rendered);
+            let _ = io.err.write_all(rendered.as_bytes());
             return 1;
         }
     };

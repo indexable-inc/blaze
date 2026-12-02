@@ -13,9 +13,14 @@
 //! - `overwrite` (refused): `t = Txn::open();` drops the old value / `reassign_after_consume`
 //!   (accepted): `t.commit();` before the assignment.
 //! - `forget` (refused): `core::mem::forget(t)` / `consumes`.
-//! - `drop_with_one`, `drop_with_two`, `drop_with_none` (all refused: the implicit `DropWith`
-//!   elaboration is not built, so a linear value at its scope's end is refused whatever is in
-//!   scope; drop-with.md) / `drop_with_explicit` (accepted): `b.drop_with(&cx);`.
+//! - `drop_with_one` (accepted: unique `Cx` in scope elaborates `b.drop_with(&cx)`),
+//!   `drop_with_two` (refused: ambiguous `Cx` bindings), `drop_with_none` (refused: missing `Cx`),
+//!   `drop_with_blocked_by_borrow` (refused: active `&mut` borrow on `cx`),
+//!   `drop_with_uninitialized` (refused: `cx` moved out before `b` drops),
+//!   `drop_with_q_edge`, `drop_with_early_return`, `drop_with_overwrite`, `drop_with_cond_move`,
+//!   `drop_with_ref_param`, `drop_with_mut_ref_param`, `drop_with_mut_one`,
+//!   `drop_with_mut_blocked_by_shared`, `drop_with_mut_from_shared_ref`,
+//!   and `drop_with_explicit` (accepted): `b.drop_with(&cx);`.
 //! - must-handle: `let_discard` (`let _ = f();`, refused), `ok_discard` (`f().ok();`, refused),
 //!   `match_variants` (every `Err` handled by variant or passed up, accepted), `question`
 //!   (`f()?`, accepted).
@@ -121,6 +126,21 @@ impl<'a> DropWith<&'a Cx> for Buf {
     }
 }
 
+#[blaze::linear]
+pub struct MutBuf {
+    pub len: u32,
+}
+
+impl<'a> DropWith<&'a mut Cx> for MutBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a mut Cx) {
+        let MutBuf { len } = self;
+        cx.n += len;
+    }
+}
+
+fn take_cx(_: Cx) {}
+
 #[blaze::must_handle]
 pub enum E {
     NotFound,
@@ -204,6 +224,80 @@ fn drop_with_explicit() {
     let cx = Cx { n: 0 };
     let b = Buf { len: cx.n };
     b.drop_with(&cx);
+}
+
+fn drop_with_q_edge(x: Result<u8, u8>) -> Result<u8, u8> {
+    let cx = Cx { n: 0 };
+    let _b = Buf { len: cx.n };
+    let v = x?;
+    Ok(v)
+}
+
+fn drop_with_early_return(flag: bool) -> u32 {
+    let cx = Cx { n: 0 };
+    let b = Buf { len: cx.n };
+    if flag {
+        return 1;
+    }
+    b.drop_with(&cx);
+    2
+}
+
+fn drop_with_overwrite() {
+    let cx = Cx { n: 0 };
+    let mut b = Buf { len: cx.n };
+    b = Buf { len: 1 };
+    let _ = b.len;
+}
+
+fn drop_with_cond_move(cond: bool) {
+    let cx = Cx { n: 0 };
+    let b = Buf { len: cx.n };
+    if cond {
+        b.drop_with(&cx);
+    }
+}
+
+fn drop_with_ref_param(cx: &Cx) {
+    let _b = Buf { len: cx.n };
+}
+
+fn drop_with_mut_ref_param(cx: &mut Cx) {
+    let _b = Buf { len: cx.n };
+}
+
+fn drop_with_blocked_by_borrow() {
+    let mut cx = Cx { n: 0 };
+    let r = &mut cx.n;
+    {
+        let _b = Buf { len: 1 };
+    }
+    *r += 1;
+}
+
+fn drop_with_uninitialized() {
+    let cx = Cx { n: 0 };
+    take_cx(cx);
+    let _b = Buf { len: 1 };
+}
+
+fn drop_with_mut_one() {
+    let mut cx = Cx { n: 0 };
+    let _b = MutBuf { len: 1 };
+    let _ = cx.n;
+}
+
+fn drop_with_mut_blocked_by_shared() {
+    let mut cx = Cx { n: 0 };
+    let r = &cx.n;
+    {
+        let _b = MutBuf { len: 1 };
+    }
+    let _ = *r;
+}
+
+fn drop_with_mut_from_shared_ref(cx: &Cx) {
+    let _b = MutBuf { len: cx.n };
 }
 
 fn let_discard() {
@@ -1140,10 +1234,10 @@ fn of<'r>(rows: &'r [(String, Verdict)], n: &str) -> &'r Verdict {
 }
 
 fn accepted(rows: &[(String, Verdict)], n: &str) {
-    let (codes, refused, _) = of(rows, n);
+    let (codes, refused, texts) = of(rows, n);
     assert!(
         !codes.contains(&"linear") && !codes.contains(&"must_handle") && refused.is_none(),
-        "ACCEPTED `{n}`: no linearity finding and checked to its end: {codes:?} {refused:?}"
+        "ACCEPTED `{n}`: no linearity finding and checked to its end: {codes:?} {refused:?} {texts:?}"
     );
 }
 
@@ -1176,13 +1270,57 @@ fn linear_values_are_consumed_or_returned() {
         "drop_with_two",
         "drop_with_none",
         "drop_with_explicit",
+        "drop_with_q_edge",
+        "drop_with_early_return",
+        "drop_with_overwrite",
+        "drop_with_cond_move",
+        "drop_with_ref_param",
+        "drop_with_mut_ref_param",
+        "drop_with_blocked_by_borrow",
+        "drop_with_uninitialized",
+        "drop_with_mut_one",
+        "drop_with_mut_blocked_by_shared",
+        "drop_with_mut_from_shared_ref",
     ]);
-    for n in ["consumes", "into_struct_returned", "returned", "q_consumed_first", "reassign_after_consume", "drop_with_explicit"] {
+    for n in [
+        "consumes",
+        "into_struct_returned",
+        "returned",
+        "q_consumed_first",
+        "reassign_after_consume",
+        "drop_with_one",
+        "drop_with_explicit",
+        "drop_with_q_edge",
+        "drop_with_early_return",
+        "drop_with_overwrite",
+        "drop_with_cond_move",
+        "drop_with_ref_param",
+        "drop_with_mut_ref_param",
+        "drop_with_mut_one",
+    ] {
         accepted(&rows, n);
     }
-    for n in ["scope_end", "into_struct", "q_edge", "overwrite", "forget", "drop_with_one", "drop_with_two", "drop_with_none"] {
+    for n in [
+        "scope_end",
+        "into_struct",
+        "q_edge",
+        "overwrite",
+        "forget",
+        "drop_with_two",
+        "drop_with_none",
+        "drop_with_blocked_by_borrow",
+        "drop_with_uninitialized",
+        "drop_with_mut_blocked_by_shared",
+        "drop_with_mut_from_shared_ref",
+    ] {
         refused_by(&rows, n, "linear");
     }
+    found_saying(&rows, "drop_with_none", "missing");
+    found_saying(&rows, "drop_with_two", "ambiguous");
+    found_saying(&rows, "drop_with_blocked_by_borrow", "blocked by an active borrow");
+    found_saying(&rows, "drop_with_uninitialized", "uninitialized");
+    found_saying(&rows, "drop_with_mut_blocked_by_shared", "blocked by an active borrow");
+    found_saying(&rows, "drop_with_mut_from_shared_ref", "missing");
 }
 
 #[test]

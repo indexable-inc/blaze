@@ -582,7 +582,7 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::anon_tuple_return", Allow, "detects a function returning an anonymous tuple carrying unnamed state (e.g. `(Option<T>, bool)`, `(T, bool)`, or 3+ elements) where a named struct should name each field")
         .externally_loaded(),
     // 3+ adjacent Vec/AVec declarations or struct fields, checked by blaze-lint's `parallel-vecs` rule.
-    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::Soa` / `blaze_own::soa!` should share one length, capacity and backing block")
+    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!` should share one length, capacity and backing block")
         .externally_loaded(),
     // Opt-in checked complexity cost contracts (`#[blaze::cost(...)]`), checked by blaze-typeck's `cost-contract` rule.
     l("blaze::cost_contract", Deny, "detects a violation of an opt-in `#[blaze::cost(...)]` time, space, or synchronization contract (loop depth, callee complexity, direct recursion, lock in loop, or malformed cost attribute)")

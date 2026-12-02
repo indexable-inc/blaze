@@ -985,10 +985,10 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
             std::fs::read_to_string(&root_manifest_path).map_err(io_error(Doing::Read, &root_manifest_path))?;
         // The root manifest may not be valid; inheriting its workspace's keys is a best effort
         // that blocks nothing, and `check_workspace` below says why it does not read.
-        if let Ok(workspace_document) = Document::parse_in(&root_manifest, Limits::CARGO, Global) {
+        if let Ok(result) = Document::with_parsed(&root_manifest, Limits::CARGO, Global, |workspace_document| -> Result<(), NewError> {
             let display_path = get_display_path(&root_manifest_path, path)?;
             let workspace = workspace_document.root().get("workspace");
-            let can_be_a_member = can_be_workspace_member(&display_path, &workspace_document)?;
+            let can_be_a_member = can_be_workspace_member(&display_path, workspace_document)?;
             if can_be_a_member {
                 // toml_edit's `as_table`: a `[workspace.package]` or dotted table, not an
                 // inline one.
@@ -1001,7 +1001,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
                 if workspace.and_then(|workspace| workspace.get("lints")).is_some() {
                     manifest.lints = true;
                 }
-                if update_manifest_with_new_member(&root_manifest_path, &workspace_document, &display_path)? {
+                if update_manifest_with_new_member(&root_manifest_path, workspace_document, &display_path)? {
                     let member = Path::new(&display_path).file_name().and_then(|it| it.to_str());
                     let root = root_manifest_path.parent().unwrap_or(Path::new(""));
                     shell.status(
@@ -1014,6 +1014,9 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
                     );
                 }
             }
+            Ok(())
+        }) {
+            result?;
         }
     }
 
@@ -1112,7 +1115,7 @@ impl<'a> NewManifest<'a> {
 
     /// Each key of the workspace's `[workspace.package]` inherited, but an edition or registry
     /// the command line names.
-    fn inherit(&mut self, opts: &MkOptions<'_>, workspace_package_keys: Item<'_, '_, Global>) {
+    fn inherit(&mut self, opts: &MkOptions<'_>, workspace_package_keys: Item<'_, '_, '_>) {
         for key in workspace_package_keys.children().map(|it| it.key()) {
             if key == "edition" && opts.edition.is_some() {
                 continue;
@@ -1177,7 +1180,7 @@ fn text_value(text: &str) -> Value<Global> {
 }
 
 /// The text of `item` as `doc` writes it, for a message.
-fn written(doc: &Document<'_, Global>, item: Item<'_, '_, Global>) -> String {
+fn written(doc: &Document<'_, '_>, item: Item<'_, '_, '_>) -> String {
     doc.text()[item.span()].to_owned()
 }
 
@@ -1185,7 +1188,7 @@ fn written(doc: &Document<'_, Global>, item: Item<'_, '_, Global>) -> String {
 /// with no `members`, makes them. Whether the root manifest was written.
 fn update_manifest_with_new_member(
     root_manifest_path: &Path,
-    workspace_document: &Document<'_, Global>,
+    workspace_document: &Document<'_, '_>,
     display_path: &str,
 ) -> Result<bool, NewError> {
     let Some(workspace) = workspace_document.root().get("workspace") else {
@@ -1319,7 +1322,7 @@ fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `[workspace.exclude]` leaves the package out.
-fn can_be_workspace_member(display_path: &str, workspace_document: &Document<'_, Global>) -> Result<bool, NewError> {
+fn can_be_workspace_member(display_path: &str, workspace_document: &Document<'_, '_>) -> Result<bool, NewError> {
     // toml_edit's `as_array`: an array written `[ ]`, not one of tables.
     if let Some(exclude) = workspace_document
         .root()

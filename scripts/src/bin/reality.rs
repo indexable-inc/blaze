@@ -290,7 +290,7 @@ fn count_ledger_rows(root: &Path, rel: &str) -> Result<usize, String> {
 
 fn collect_toml_string_array(
     file: &str,
-    table: toml::Node<'_, '_>,
+    table: toml::Node<'_, '_, '_>,
     key: &str,
     out: &mut BTreeSet<String>,
 ) -> Result<(), String> {
@@ -317,7 +317,7 @@ fn collect_toml_string_array(
 
 fn collect_std_hygiene(
     file: &str,
-    root_node: toml::Node<'_, '_>,
+    root_node: toml::Node<'_, '_, '_>,
     allow_rust: &mut BTreeSet<String>,
     vendored: &mut BTreeSet<String>,
 ) -> Result<(), String> {
@@ -334,27 +334,31 @@ fn collect_std_hygiene(
 
 fn collect_inventory(root: &Path) -> Result<Inventory, String> {
     let root_text = read_utf8(root, "Cargo.toml")?;
-    let doc = toml::read(&root_text).map_err(|e| {
-        let (line, col) = e.line_col(&root_text);
-        format!("Cargo.toml:{line}:{col}: {}", e.what)
-    })?;
     let w1_dirs = expand_member_dirs(root, "", &root_text)?;
     let w1_members = w1_dirs.len();
     let mut dirs = w1_dirs;
     let mut allow_rust = BTreeSet::new();
     let mut vendored = BTreeSet::new();
-    collect_std_hygiene("Cargo.toml", doc.root(), &mut allow_rust, &mut vendored)?;
+    toml::with_read(&root_text, |doc| {
+        collect_std_hygiene("Cargo.toml", doc.root(), &mut allow_rust, &mut vendored)
+    })
+    .map_err(|e| {
+        let (line, col) = e.line_col(&root_text);
+        format!("Cargo.toml:{line}:{col}: {}", e.what)
+    })??;
 
     let w2_members = if root.join(APPS_MANIFEST).is_file() {
         let apps_text = read_utf8(root, APPS_MANIFEST)?;
-        let apps_doc = toml::read(&apps_text).map_err(|e| {
-            let (line, col) = e.line_col(&apps_text);
-            format!("{APPS_MANIFEST}:{line}:{col}: {}", e.what)
-        })?;
         let w2_dirs = expand_member_dirs(root, "apps", &apps_text)?;
         let count = w2_dirs.len();
         dirs.extend(w2_dirs);
-        collect_std_hygiene(APPS_MANIFEST, apps_doc.root(), &mut allow_rust, &mut vendored)?;
+        toml::with_read(&apps_text, |apps_doc| {
+            collect_std_hygiene(APPS_MANIFEST, apps_doc.root(), &mut allow_rust, &mut vendored)
+        })
+        .map_err(|e| {
+            let (line, col) = e.line_col(&apps_text);
+            format!("{APPS_MANIFEST}:{line}:{col}: {}", e.what)
+        })??;
         Some(count)
     } else {
         None

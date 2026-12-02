@@ -40,7 +40,7 @@
 use core::cmp::Reverse;
 
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
-use blaze_own::{Alloc, Vec, soa};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 
 /// Maximum hot block count for full Newell–Pupyrev Ext-TSP chain merging; mega-functions above
 /// this bound use the `O(V log V + E)` weighted-greedy trace fallback (Rule 18).
@@ -254,7 +254,12 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
     }
 
     // Stage 1: Exact RPO, cold/exit classification, natural loop headers & depths.
-    let mut cfg = analyze_cfg(view, alloc);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut cfg = LinearGuard::new(
+        analyze_cfg(view, &balloc, alloc),
+        |c| c.data.free(&balloc),
+    );
 
     // Stage 2: Principled BlockFreq & flat CSR edge-weight solver.
     let freq = solve_frequencies_and_edges(view, &cfg, branch_weights, alloc);
@@ -300,6 +305,7 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
         edge_dst: freq.edge_dst,
         edge_weight: freq.edge_weight,
     }
+    })
 }
 
 #[inline]
@@ -481,6 +487,7 @@ const CFG_HAS_FORWARD_SUCC: u8 = 1 << 6;
 const CFG_LATCH_INELIGIBLE: u8 = 1 << 7;
 
 soa! {
+    unmanaged
     /// Per-block Stage-1 CFG, loop-nest, cold/exit, and block-size columns in a single slab.
     #[derive(Clone, Copy)]
     struct CfgBlockRow, CfgBlocks, CfgBlockRef {
@@ -508,14 +515,14 @@ soa! {
 }
 
 /// Stage-1 CFG, loop-nest, cold/exit, and block-size analysis results (single-slab SoA).
-struct CfgInfo<'a> {
+struct CfgInfo<'id, 'a> {
     blocks: usize,
     hot_reachable_count: usize,
     rpo: Vec<usize, Alloc<'a>>,
-    data: CfgBlocks<Alloc<'a>>,
+    data: CfgBlocks<'id>,
 }
 
-impl<'a> CfgInfo<'a> {
+impl CfgInfo<'_, '_> {
     #[inline]
     fn flag(&self, b: usize, bit: u8) -> bool {
         has_flag(self.data.flags(), b, bit)
@@ -610,7 +617,11 @@ impl<'a> CfgInfo<'a> {
 /// Stage 1: Computes iterative-DFS RPO, cold/exit classification, exact natural loop headers &
 /// nesting depths via `blaze_lir::cfg::CfgAnalysis`, forward `eff_depth` / `entry_depth`,
 /// estimated block byte sizes, and rotatable multi-pred latch metadata.
-fn analyze_cfg<'a>(view: &View<'_>, alloc: Alloc<'a>) -> CfgInfo<'a> {
+fn analyze_cfg<'id, 'a>(
+    view: &View<'_>,
+    balloc: &BrandedAlloc<'id, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> CfgInfo<'id, 'a> {
     let blocks = view.blocks();
 
     // 1. Canonical flat CSR CFG, iterative-DFS RPO, and reachability (entry `0` first; unreachable appended).
@@ -620,23 +631,26 @@ fn analyze_cfg<'a>(view: &View<'_>, alloc: Alloc<'a>) -> CfgInfo<'a> {
         rpo.push(to_idx(b));
     }
 
-    let mut data = CfgBlocks::from_elem_in(
-        CfgBlockRow {
-            flags: 0,
-            entry_dist: 0,
-            rpo_rank: 0,
-            loop_depth: 0,
-            eff_depth: 0,
-            entry_depth: 0,
-            guard_bypass: usize::MAX,
-            guard_deep_depth: 0,
-            size_bytes: 0,
-            distinct_preds: 0,
-            jump_target: usize::MAX,
-            rotatable_latch_hdr: usize::MAX,
-        },
-        blocks,
-        alloc,
+    let mut data = LinearGuard::new(
+        CfgBlocks::from_elem_in(
+            balloc,
+            CfgBlockRow {
+                flags: 0,
+                entry_dist: 0,
+                rpo_rank: 0,
+                loop_depth: 0,
+                eff_depth: 0,
+                entry_depth: 0,
+                guard_bypass: usize::MAX,
+                guard_deep_depth: 0,
+                size_bytes: 0,
+                distinct_preds: 0,
+                jump_target: usize::MAX,
+                rotatable_latch_hdr: usize::MAX,
+            },
+            blocks,
+        ),
+        |v| v.free(balloc),
     );
 
     {
@@ -942,7 +956,7 @@ fn analyze_cfg<'a>(view: &View<'_>, alloc: Alloc<'a>) -> CfgInfo<'a> {
         }
     }
 
-    CfgInfo { blocks, hot_reachable_count, rpo, data }
+    CfgInfo { blocks, hot_reachable_count, rpo, data: LinearGuard::dismiss(data) }
 }
 
 /// Stage-2 solved block frequencies and flat CSR edge weights.
@@ -955,7 +969,7 @@ struct FreqInfo<'a> {
 
 /// Computes scaled `(then_prob, else_prob)` summing to [`PROB_SCALE`] for an `Op::Br` at block `b`.
 fn branch_probs(
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     b: usize,
     fl: Flags,
     t: usize,
@@ -1165,7 +1179,7 @@ fn branch_probs(
 /// first-seen order), using `edge_slot` as an O(out_degree) deduplication scratch table.
 fn collect_block_edge_probs<'a>(
     view: &View<'_>,
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     block: usize,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     edge_slot: &mut [usize],
@@ -1329,7 +1343,7 @@ fn collect_block_edge_probs<'a>(
 /// the flat CSR of outgoing edge weights `(edge_off, edge_dst, edge_weight)`.
 fn solve_frequencies_and_edges<'a>(
     view: &View<'_>,
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     alloc: Alloc<'a>,
 ) -> FreqInfo<'a> {
@@ -1586,7 +1600,7 @@ fn build_merge_cand<'a>(
 /// using reusable scratch arrays `block_pos` (restored to `usize::MAX` on exit) and `block_off`.
 fn score_sequence(
     seq: &[usize],
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     freq: &FreqInfo<'_>,
     block_pos: &mut [usize],
     block_off: &mut [u64],
@@ -1664,7 +1678,7 @@ fn evaluate_edge_merge<'a>(
     split_x: usize,
     split_y: usize,
     base_score: u128,
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     freq: &FreqInfo<'_>,
     cand: &mut Vec<usize, Alloc<'a>>,
     block_pos: &mut [usize],
@@ -1699,6 +1713,7 @@ const CHAIN_ALL_TERM_EXIT: u8 = 1 << 0;
 const CHAIN_PLACED: u8 = 1 << 1;
 
 soa! {
+    unmanaged
     /// Per-block Ext-TSP intrusive chain state and scoring scratch in a single slab.
     #[derive(Clone, Copy)]
     struct ExtTspRow, ExtTspBlocks, ExtTspRef {
@@ -1719,29 +1734,34 @@ soa! {
 /// Stage 3 (primary): Newell–Pupyrev Ext-TSP basic-block chain merging for functions with at most
 /// [`MAX_EXT_TSP_BLOCKS`] hot reachable blocks.
 fn ext_tsp_order<'a>(
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     freq: &FreqInfo<'_>,
     alloc: Alloc<'a>,
 ) -> Vec<usize, Alloc<'a>> {
     let blocks = cfg.blocks;
 
     // Initialize flat single-slab SoA intrusive singleton chains + scoring scratch for every block.
-    let mut tsp = ExtTspBlocks::from_elem_in(
-        ExtTspRow {
-            chain_head: usize::MAX,
-            next_blk: usize::MAX,
-            chain_of: usize::MAX,
-            pos_in_chain: 0,
-            chain_ver: 1,
-            chain_score: 0,
-            chain_min_rpo: usize::MAX,
-            chain_max_freq: 0,
-            block_pos: usize::MAX,
-            block_off: 0,
-            flags: 0,
-        },
-        blocks,
-        alloc,
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut tsp = LinearGuard::new(
+        ExtTspBlocks::from_elem_in(
+            &balloc,
+            ExtTspRow {
+                chain_head: usize::MAX,
+                next_blk: usize::MAX,
+                chain_of: usize::MAX,
+                pos_in_chain: 0,
+                chain_ver: 1,
+                chain_score: 0,
+                chain_min_rpo: usize::MAX,
+                chain_max_freq: 0,
+                block_pos: usize::MAX,
+                block_off: 0,
+                flags: 0,
+            },
+            blocks,
+        ),
+        |v| v.free(&balloc),
     );
     let (
         chain_head,
@@ -1987,12 +2007,13 @@ fn ext_tsp_order<'a>(
     }
 
     order
+    })
 }
 
 /// Stage 3 (mega-function fallback for `hot_reachable_count > MAX_EXT_TSP_BLOCKS`): deterministic
 /// `O(V log V + E)` frequency-weighted greedy trace layout.
 fn greedy_trace_order<'a>(
-    cfg: &CfgInfo<'_>,
+    cfg: &CfgInfo<'_, '_>,
     freq: &FreqInfo<'_>,
     alloc: Alloc<'a>,
 ) -> Vec<usize, Alloc<'a>> {
@@ -2086,7 +2107,7 @@ fn greedy_trace_order<'a>(
 /// Post-condition: if Ext-TSP rotated a multi-pred (`>= 3` preds) bottom-tested `Op::Br` loop
 /// latch `l` immediately before its loop header `h` (`pos(l) + 1 == pos(h)` and `prev(l)` has
 /// strictly shallower loop depth), mark `is_loop_hdr[l] = true` so `isel` 16B-aligns `l`.
-fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_>) {
+fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_, '_>) {
     if order.len() < 3 {
         return;
     }

@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Soa, Vec, soa};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 
 use crate::{
     Block, Ty, View,
@@ -103,17 +103,6 @@ pub fn for_each_succ(view: &View<'_>, block: u32, mut f: impl FnMut(u32)) {
 const LOOP_HEADER: u8 = 1 << 0;
 const LOOP_IRREDUCIBLE: u8 = 1 << 1;
 
-soa! {
-    /// Per-block RPO and dominator-tree columns stored in one single-slab SoA allocation.
-    #[derive(Clone, Copy, Debug)]
-    struct BlockDomRow, BlockDomCols, BlockDomRef {
-        rpo_num: u32 => rpo_nums / rpo_nums_mut,
-        dom_level: u32 => dom_levels / dom_levels_mut,
-        dom_tin: u32 => dom_tins / dom_tins_mut,
-        dom_tout: u32 => dom_touts / dom_touts_mut,
-    }
-}
-
 /// Loop header, irreducibility, and nesting-depth analysis derived from [`CfgAnalysis`].
 pub struct LoopAnalysis<A: Allocator> {
     /// Bit-packed per-block loop flags ([`LOOP_HEADER`] | [`LOOP_IRREDUCIBLE`]).
@@ -157,8 +146,9 @@ pub struct CfgAnalysis<A: Allocator> {
     pub blocks: usize,
     /// Reachable blocks in Reverse Post-Order from the root.
     pub rpo: Vec<u32, A>,
-    /// Per-block `rpo_num`, `dom_level`, `dom_tin`, and `dom_tout` packed in one SoA slab.
-    dom: BlockDomCols<A>,
+    /// Per-block `rpo_num`, `dom_level`, `dom_tin`, and `dom_tout` packed as 4 contiguous
+    /// `blocks`-length slices in one flat single-slab allocation.
+    dom_slab: Vec<u32, A>,
     /// Flat deduplicated CSR successor offsets (`succ_off.len() == blocks + 1`).
     pub succ_off: Vec<u32, A>,
     /// Flat deduplicated CSR successor block indices.
@@ -198,54 +188,61 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     where
         F: FnMut(u32, &mut dyn FnMut(u32)),
     {
-        // Pass 1: count deduplicated outgoing edges per block via O(1) per-block stamp.
-        let mut scratch: Soa<(u32, u32), A> = Soa::from_elem_in((NONE, 0u32), blocks, alloc);
-        let (last_seen, succ_deg) = scratch.columns_mut();
-        let mut total_succ_edges: usize = 0;
+        let (succ_off, succ_data) = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            // Pass 1: count deduplicated outgoing edges per block via O(1) per-block stamp.
+            let mut scratch = LinearGuard::new(
+                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (NONE, 0u32), blocks),
+                |s| s.free(&balloc),
+            );
+            let (last_seen, succ_deg) = scratch.columns_mut();
+            let mut total_succ_edges: usize = 0;
 
-        for b in 0..blocks {
-            let b_u32 = usize_u32(b);
-            for_each_succ(b_u32, &mut |to_u32| {
-                let to = u32_ix(to_u32);
-                if to < blocks && get_u32(last_seen, to) != b_u32 {
-                    set_at(last_seen, to, b_u32);
-                    if let Some(d) = succ_deg.get_mut(b) {
-                        *d = d.saturating_add(1);
+            for b in 0..blocks {
+                let b_u32 = usize_u32(b);
+                for_each_succ(b_u32, &mut |to_u32| {
+                    let to = u32_ix(to_u32);
+                    if to < blocks && get_u32(last_seen, to) != b_u32 {
+                        set_at(last_seen, to, b_u32);
+                        if let Some(d) = succ_deg.get_mut(b) {
+                            *d = d.saturating_add(1);
+                        }
+                        total_succ_edges = total_succ_edges.saturating_add(1);
                     }
-                    total_succ_edges = total_succ_edges.saturating_add(1);
-                }
-            });
-        }
+                });
+            }
 
-        // Prefix sums for flat CSR `succs`, turning `succ_deg` into in-place `succ_cur`.
-        let mut succ_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-        let mut s_acc = 0u32;
-        succ_off.push(0);
-        for d in succ_deg.iter_mut() {
-            let deg = *d;
-            *d = s_acc;
-            s_acc = s_acc.saturating_add(deg);
-            succ_off.push(s_acc);
-        }
-        let succ_cur = succ_deg;
+            // Prefix sums for flat CSR `succs`, turning `succ_deg` into in-place `succ_cur`.
+            let mut succ_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
+            let mut s_acc = 0u32;
+            succ_off.push(0);
+            for d in succ_deg.iter_mut() {
+                let deg = *d;
+                *d = s_acc;
+                s_acc = s_acc.saturating_add(deg);
+                succ_off.push(s_acc);
+            }
+            let succ_cur = succ_deg;
 
-        // Pass 2: populate flat deduplicated CSR `succ_data`.
-        last_seen.fill(NONE);
-        let mut succ_data = Vec::from_elem_in(NONE, total_succ_edges, alloc);
-        for b in 0..blocks {
-            let b_u32 = usize_u32(b);
-            for_each_succ(b_u32, &mut |to_u32| {
-                let to = u32_ix(to_u32);
-                if to < blocks && get_u32(last_seen, to) != b_u32 {
-                    set_at(last_seen, to, b_u32);
-                    if let Some(sc) = succ_cur.get_mut(b) {
-                        let pos = u32_ix(*sc);
-                        *sc = sc.saturating_add(1);
-                        set_at(&mut succ_data, pos, to_u32);
+            // Pass 2: populate flat deduplicated CSR `succ_data`.
+            last_seen.fill(NONE);
+            let mut succ_data = Vec::from_elem_in(NONE, total_succ_edges, alloc);
+            for b in 0..blocks {
+                let b_u32 = usize_u32(b);
+                for_each_succ(b_u32, &mut |to_u32| {
+                    let to = u32_ix(to_u32);
+                    if to < blocks && get_u32(last_seen, to) != b_u32 {
+                        set_at(last_seen, to, b_u32);
+                        if let Some(sc) = succ_cur.get_mut(b) {
+                            let pos = u32_ix(*sc);
+                            *sc = sc.saturating_add(1);
+                            set_at(&mut succ_data, pos, to_u32);
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+            (succ_off, succ_data)
+        });
 
         Self::finish_from_succ_csr(blocks, root, succ_off, succ_data, alloc)
     }
@@ -270,74 +267,82 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         let total_nodes = orig_blocks.saturating_add(1);
         let virtual_exit = usize_u32(orig_blocks);
 
-        // Pass 1: count reversed deduplicated edges per target node and count exits.
-        let mut scratch: Soa<(u32, u32), A> = Soa::from_elem_in((NONE, 0u32), total_nodes, alloc);
-        let (last_seen, rev_deg) = scratch.columns_mut();
-        let mut total_rev_edges: usize = 0;
+        let (succ_off, succ_data) = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            // Pass 1: count reversed deduplicated edges per target node and count exits.
+            let mut scratch = LinearGuard::new(
+                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (NONE, 0u32), total_nodes),
+                |s| s.free(&balloc),
+            );
+            let (last_seen, rev_deg) = scratch.columns_mut();
+            let mut total_rev_edges: usize = 0;
 
-        for b in 0..orig_blocks {
-            let b_u32 = usize_u32(b);
-            let mut has_succ = false;
-            for_each_succ(view, b_u32, |to_u32| {
-                let to = u32_ix(to_u32);
-                if to < orig_blocks {
-                    has_succ = true;
-                    if get_u32(last_seen, to) != b_u32 {
-                        set_at(last_seen, to, b_u32);
-                        if let Some(d) = rev_deg.get_mut(to) {
-                            *d = d.saturating_add(1);
-                        }
-                        total_rev_edges = total_rev_edges.saturating_add(1);
-                    }
-                }
-            });
-            if !has_succ {
-                if let Some(d) = rev_deg.get_mut(orig_blocks) {
-                    *d = d.saturating_add(1);
-                }
-                total_rev_edges = total_rev_edges.saturating_add(1);
-            }
-        }
-
-        let mut succ_off: Vec<u32, A> = Vec::with_capacity_in(total_nodes.saturating_add(1), alloc);
-        let mut acc = 0u32;
-        succ_off.push(0);
-        for d in rev_deg.iter_mut() {
-            let deg = *d;
-            *d = acc;
-            acc = acc.saturating_add(deg);
-            succ_off.push(acc);
-        }
-        let succ_cur = rev_deg;
-
-        // Pass 2: fill reversed CSR edges (`to -> b` and `virtual_exit -> exit_b`).
-        last_seen.fill(NONE);
-        let mut succ_data = Vec::from_elem_in(NONE, total_rev_edges, alloc);
-        for b in 0..orig_blocks {
-            let b_u32 = usize_u32(b);
-            let mut has_succ = false;
-            for_each_succ(view, b_u32, |to_u32| {
-                let to = u32_ix(to_u32);
-                if to < orig_blocks {
-                    has_succ = true;
-                    if get_u32(last_seen, to) != b_u32 {
-                        set_at(last_seen, to, b_u32);
-                        if let Some(sc) = succ_cur.get_mut(to) {
-                            let pos = u32_ix(*sc);
-                            *sc = sc.saturating_add(1);
-                            set_at(&mut succ_data, pos, b_u32);
+            for b in 0..orig_blocks {
+                let b_u32 = usize_u32(b);
+                let mut has_succ = false;
+                for_each_succ(view, b_u32, |to_u32| {
+                    let to = u32_ix(to_u32);
+                    if to < orig_blocks {
+                        has_succ = true;
+                        if get_u32(last_seen, to) != b_u32 {
+                            set_at(last_seen, to, b_u32);
+                            if let Some(d) = rev_deg.get_mut(to) {
+                                *d = d.saturating_add(1);
+                            }
+                            total_rev_edges = total_rev_edges.saturating_add(1);
                         }
                     }
+                });
+                if !has_succ {
+                    if let Some(d) = rev_deg.get_mut(orig_blocks) {
+                        *d = d.saturating_add(1);
+                    }
+                    total_rev_edges = total_rev_edges.saturating_add(1);
                 }
-            });
-            if !has_succ
-                && let Some(sc) = succ_cur.get_mut(orig_blocks)
-            {
-                let pos = u32_ix(*sc);
-                *sc = sc.saturating_add(1);
-                set_at(&mut succ_data, pos, b_u32);
             }
-        }
+
+            let mut succ_off: Vec<u32, A> =
+                Vec::with_capacity_in(total_nodes.saturating_add(1), alloc);
+            let mut acc = 0u32;
+            succ_off.push(0);
+            for d in rev_deg.iter_mut() {
+                let deg = *d;
+                *d = acc;
+                acc = acc.saturating_add(deg);
+                succ_off.push(acc);
+            }
+            let succ_cur = rev_deg;
+
+            // Pass 2: fill reversed CSR edges (`to -> b` and `virtual_exit -> exit_b`).
+            last_seen.fill(NONE);
+            let mut succ_data = Vec::from_elem_in(NONE, total_rev_edges, alloc);
+            for b in 0..orig_blocks {
+                let b_u32 = usize_u32(b);
+                let mut has_succ = false;
+                for_each_succ(view, b_u32, |to_u32| {
+                    let to = u32_ix(to_u32);
+                    if to < orig_blocks {
+                        has_succ = true;
+                        if get_u32(last_seen, to) != b_u32 {
+                            set_at(last_seen, to, b_u32);
+                            if let Some(sc) = succ_cur.get_mut(to) {
+                                let pos = u32_ix(*sc);
+                                *sc = sc.saturating_add(1);
+                                set_at(&mut succ_data, pos, b_u32);
+                            }
+                        }
+                    }
+                });
+                if !has_succ
+                    && let Some(sc) = succ_cur.get_mut(orig_blocks)
+                {
+                    let pos = u32_ix(*sc);
+                    *sc = sc.saturating_add(1);
+                    set_at(&mut succ_data, pos, b_u32);
+                }
+            }
+            (succ_off, succ_data)
+        });
 
         Self::finish_from_succ_csr(total_nodes, virtual_exit, succ_off, succ_data, alloc)
     }
@@ -376,13 +381,11 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         }
         rpo.reverse();
 
-        let mut dom = BlockDomCols::from_elem_in(
-            BlockDomRow { rpo_num: NONE, dom_level: 0, dom_tin: NONE, dom_tout: NONE },
-            blocks,
-            alloc,
-        );
-        {
-            let rpo_nums = dom.rpo_nums_mut();
+        let mut dom_slab = Vec::from_elem_in(NONE, blocks.saturating_mul(4), alloc);
+        if let Some(dom_levels) = dom_slab.get_mut(blocks..blocks.saturating_mul(2)) {
+            dom_levels.fill(0);
+        }
+        if let Some(rpo_nums) = dom_slab.get_mut(0..blocks) {
             for (rank, &b) in rpo.iter().enumerate() {
                 set_at(rpo_nums, u32_ix(b), usize_u32(rank));
             }
@@ -457,7 +460,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
 
         let max_iters = blocks.saturating_mul(2).saturating_add(4);
         let mut dom_settled = false;
-        let rpo_nums = dom.rpo_nums();
+        let rpo_nums = dom_slab.get(0..blocks).unwrap_or(&[]);
         for _ in 0..max_iters {
             let mut changed = false;
             for &b in rpo.iter().skip(1) {
@@ -526,7 +529,9 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
 
         // Iterative dominator-tree DFS for `dom_level`, `dom_tin`, `dom_tout` -> O(1) `dominates`.
         if !rpo.is_empty() {
-            let (_, dom_level, dom_tin, dom_tout) = dom.columns_mut();
+            let (_, rest) = dom_slab.split_at_mut(blocks);
+            let (dom_level, rest) = rest.split_at_mut(blocks);
+            let (dom_tin, dom_tout) = rest.split_at_mut(blocks);
             let mut timer: u32 = 0;
             stack.clear();
             set_at(dom_level, root_ix, 0);
@@ -553,7 +558,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         Self {
             blocks,
             rpo,
-            dom,
+            dom_slab,
             succ_off,
             succ_data,
             pred_off,
@@ -693,10 +698,22 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
 }
 
 impl<A: Allocator> CfgAnalysis<A> {
+    #[inline]
+    fn rpo_nums(&self) -> &[u32] {
+        self.dom_slab.get(0..self.blocks).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn dom_levels(&self) -> &[u32] {
+        let start = self.blocks;
+        let end = start.saturating_add(self.blocks);
+        self.dom_slab.get(start..end).unwrap_or(&[])
+    }
+
     /// Returns `true` iff block `b` is reachable from the root.
     #[inline]
     pub fn is_reachable(&self, b: u32) -> bool {
-        get_u32(self.dom.rpo_nums(), u32_ix(b)) != NONE
+        get_u32(self.rpo_nums(), u32_ix(b)) != NONE
     }
 
     /// Deduplicated CFG successors of block `b` in terminator operand order.
@@ -726,37 +743,41 @@ impl<A: Allocator> CfgAnalysis<A> {
     /// Depth of `b` in the dominator tree (`0` for the root).
     #[inline]
     pub fn dom_level(&self, b: u32) -> u32 {
-        self.dom.dom_levels().get(u32_ix(b)).copied().unwrap_or(0)
+        self.dom_levels().get(u32_ix(b)).copied().unwrap_or(0)
     }
 
     /// Reverse Post-Order index of `b`, or [`NONE`] if unreachable.
     #[inline]
     pub fn rpo_num(&self, b: u32) -> u32 {
-        get_u32(self.dom.rpo_nums(), u32_ix(b))
+        get_u32(self.rpo_nums(), u32_ix(b))
     }
 
     /// Dominator-tree DFS entry timestamp of `b` ([`NONE`] if unreachable).
     #[inline]
     pub fn dom_tin(&self, b: u32) -> u32 {
-        get_u32(self.dom.dom_tins(), u32_ix(b))
+        get_u32(self.dom_tins(), u32_ix(b))
     }
 
     /// Dominator-tree DFS exit timestamp of `b` ([`NONE`] if unreachable).
     #[inline]
     pub fn dom_tout(&self, b: u32) -> u32 {
-        get_u32(self.dom.dom_touts(), u32_ix(b))
+        get_u32(self.dom_touts(), u32_ix(b))
     }
 
     /// Slice of per-block dominator-tree DFS entry timestamps.
     #[inline]
     pub fn dom_tins(&self) -> &[u32] {
-        self.dom.dom_tins()
+        let start = self.blocks.saturating_mul(2);
+        let end = start.saturating_add(self.blocks);
+        self.dom_slab.get(start..end).unwrap_or(&[])
     }
 
     /// Slice of per-block dominator-tree DFS exit timestamps.
     #[inline]
     pub fn dom_touts(&self) -> &[u32] {
-        self.dom.dom_touts()
+        let start = self.blocks.saturating_mul(3);
+        let end = start.saturating_add(self.blocks);
+        self.dom_slab.get(start..end).unwrap_or(&[])
     }
 
     /// O(1) dominance query: returns `true` iff reachable block `a` dominates reachable block `b`.
@@ -764,8 +785,8 @@ impl<A: Allocator> CfgAnalysis<A> {
     pub fn dominates(&self, a: u32, b: u32) -> bool {
         let ai = u32_ix(a);
         let bi = u32_ix(b);
-        let tins = self.dom.dom_tins();
-        let touts = self.dom.dom_touts();
+        let tins = self.dom_tins();
+        let touts = self.dom_touts();
         let ta = get_u32(tins, ai);
         let tb = get_u32(tins, bi);
         if ta == NONE || tb == NONE {

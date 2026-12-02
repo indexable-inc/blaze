@@ -13,14 +13,25 @@
 //!   terminator / passthrough separation, `rest_until_flag` multi-token collectors,
 //!   `possible_values` validation, iterative arbitrarily nested subcommand dispatch, built-in
 //!   `--help` / `-h`, `help [subcommand...]`, and `--version` / `-V`.
-//! - Typo suggestions for unknown `--long` flags/options and unknown subcommands powered by
-//!   [`crate::diff::edit_distance`].
+//! - Zero-allocation Damerau-Levenshtein + unambiguous-prefix typo suggestions for unknown
+//!   `--long` flags/options, unknown `-short` flags, and unknown subcommands
+//!   ([`damerau_levenshtein`], [`suggest_subcommand`], [`suggest_long_option`],
+//!   [`suggest_short_option`]), with full command-line preservation
+//!   ([`suggest_command_line_into`]) and TTY-aware `╭─ fix ──╮` error rendering
+//!   ([`format_error_into`], [`format_error_in`], [`write_error`]).
 //! - Zero-allocation `--help` renderer ([`format_help_into`], [`format_help_in`]) with optional
 //!   ANSI styling via [`crate::ansi::Style`].
 
 pub mod cache;
 pub mod complete;
+pub mod error;
 pub mod man;
+
+pub use error::{
+    ErrorRenderOpts, MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein, format_error_in,
+    format_error_into, suggest_command_line_into, suggest_long_option, suggest_short_option,
+    suggest_subcommand, write_error,
+};
 
 use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
@@ -29,16 +40,9 @@ use core::str::FromStr;
 use blaze_own::{AllocFailure, String, Vec};
 
 use crate::ansi::{Color, Style};
-use crate::diff::{DiffError, edit_distance};
 
 /// Maximum nested subcommand depth walked during parsing, man-page generation, and completions.
 pub const MAX_SUBCOMMAND_DEPTH: usize = 16;
-
-/// Maximum Myers edit distance for typo suggestions.
-const MAX_SUGGESTION_DISTANCE: usize = 2;
-
-/// Search step budget passed to [`crate::diff::edit_distance`] for typo matching.
-const SUGGESTION_DIFF_BUDGET: usize = 64;
 
 /// Semantic hint describing what kind of value an option or positional expects.
 ///
@@ -236,7 +240,7 @@ pub enum CliError<'a> {
     /// An unrecognized `--<flag>` option was supplied.
     UnknownFlag { flag: &'a str, suggestion: Option<&'a str> },
     /// An unrecognized `-<c>` short flag was supplied.
-    UnknownShort { flag: char },
+    UnknownShort { flag: char, suggestion: Option<&'a str> },
     /// An unrecognized subcommand was supplied.
     UnknownSubcommand { name: &'a str, suggestion: Option<&'a str> },
     /// A removed or renamed subcommand was supplied.
@@ -267,49 +271,52 @@ impl fmt::Display for CliError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CliError::UnknownFlag { flag, suggestion: Some(suggest) } => {
-                write!(f, "bstd::cli: unknown option `--{flag}`; did you mean `--{suggest}`?")
+                write!(f, "unknown option `--{flag}`; did you mean `--{suggest}`?")
             }
             CliError::UnknownFlag { flag, suggestion: None } => {
-                write!(f, "bstd::cli: unknown option `--{flag}`")
+                write!(f, "unknown option `--{flag}`")
             }
-            CliError::UnknownShort { flag } => {
-                write!(f, "bstd::cli: unknown short flag `-{flag}`")
+            CliError::UnknownShort { flag, suggestion: Some(suggest) } => {
+                write!(f, "unknown short flag `-{flag}`; did you mean `--{suggest}`?")
+            }
+            CliError::UnknownShort { flag, suggestion: None } => {
+                write!(f, "unknown short flag `-{flag}`")
             }
             CliError::UnknownSubcommand { name, suggestion: Some(suggest) } => {
-                write!(f, "bstd::cli: unknown subcommand '{name}'; did you mean '{suggest}'?")
+                write!(f, "unknown command '{name}'; did you mean '{suggest}'?")
             }
             CliError::UnknownSubcommand { name, suggestion: None } => {
-                write!(f, "bstd::cli: unknown subcommand '{name}'")
+                write!(f, "unknown command '{name}'")
             }
             CliError::RenamedCommand { old, instead } => {
-                write!(f, "bstd::cli: no `{old}` command: {instead}")
+                write!(f, "no `{old}` command: {instead}")
             }
             CliError::PassthroughNotAllowed { command } => {
-                write!(f, "bstd::cli: `{command}` does not accept `--` passthrough arguments")
+                write!(f, "`{command}` does not accept `--` passthrough arguments")
             }
             CliError::MissingValue { opt } => {
-                write!(f, "bstd::cli: option `--{opt}` requires a value")
+                write!(f, "option `--{opt}` requires a value")
             }
             CliError::MissingRequiredOpt { opt } => {
-                write!(f, "bstd::cli: missing required option `--{opt}`")
+                write!(f, "missing required option `--{opt}`")
             }
             CliError::MissingRequiredPositional { name } => {
-                write!(f, "bstd::cli: missing required argument `<{name}>`")
+                write!(f, "missing required argument `<{name}>`")
             }
             CliError::DuplicateOpt { opt } => {
-                write!(f, "bstd::cli: option `--{opt}` may only be passed once")
+                write!(f, "option `--{opt}` may only be passed once")
             }
             CliError::UnexpectedValue { flag } => {
-                write!(f, "bstd::cli: flag `--{flag}` does not take a value")
+                write!(f, "flag `--{flag}` does not take a value")
             }
             CliError::UnexpectedPositional { value } => {
-                write!(f, "bstd::cli: unexpected argument '{value}'")
+                write!(f, "unexpected argument '{value}'")
             }
             CliError::InvalidValue { opt, value } => {
-                write!(f, "bstd::cli: invalid value '{value}' for option `--{opt}`")
+                write!(f, "invalid value '{value}' for option `--{opt}`")
             }
             CliError::InvalidPossibleValue { opt, value, allowed } => {
-                write!(f, "bstd::cli: invalid value '{value}' for `{opt}` (possible values: ")?;
+                write!(f, "invalid value '{value}' for `{opt}` (possible values: ")?;
                 let mut first = true;
                 for pv in allowed {
                     if pv.hidden {
@@ -323,7 +330,7 @@ impl fmt::Display for CliError<'_> {
                 }
                 f.write_char(')')
             }
-            CliError::Alloc(err) => write!(f, "bstd::cli: allocation failed ({err})"),
+            CliError::Alloc(err) => write!(f, "allocation failed ({err})"),
         }
     }
 }
@@ -717,7 +724,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                 idx += 1;
                 continue;
             }
-            let suggestion = suggest_long_option(active, name, alloc)?;
+            let suggestion = suggest_long_option(active, name);
             return Err(CliError::UnknownFlag { flag: name, suggestion });
         }
 
@@ -796,7 +803,8 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     record_opt(&mut opts, opt_spec, value)?;
                     break;
                 }
-                return Err(CliError::UnknownShort { flag: ch });
+                let suggestion = suggest_short_option(active, ch);
+                return Err(CliError::UnknownShort { flag: ch, suggestion });
             }
             idx += 1;
             continue;
@@ -830,14 +838,14 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                                 if !ren.message.is_empty() { ren.message } else { ren.new_cmd };
                             return Err(CliError::RenamedCommand { old: ren.old, instead });
                         } else {
-                            let suggestion = suggest_subcommand(target, tok, alloc)?;
+                            let suggestion = suggest_subcommand(target, tok);
                             return Err(CliError::UnknownSubcommand { name: tok, suggestion });
                         }
                     }
                     return Ok(ParseOutcome::Help { command: target, path: command_path });
                 }
                 if active.positionals.is_empty() {
-                    let suggestion = suggest_subcommand(active, arg, alloc)?;
+                    let suggestion = suggest_subcommand(active, arg);
                     return Err(CliError::UnknownSubcommand { name: arg, suggestion });
                 }
             } else if let Some(ren) = find_renamed(active, arg) {
@@ -922,7 +930,7 @@ pub(crate) fn find_subcommand<'a>(
     None
 }
 
-fn find_renamed<'a>(spec: &'a CommandSpec<'a>, name: &str) -> Option<&'a RenamedSpec<'a>> {
+pub(crate) fn find_renamed<'a>(spec: &'a CommandSpec<'a>, name: &str) -> Option<&'a RenamedSpec<'a>> {
     for ren in spec.renamed {
         if ren.old == name {
             return Some(ren);
@@ -1018,69 +1026,6 @@ fn validate_required_opts<'a>(
         }
     }
     Ok(())
-}
-
-fn consider_candidate<'a, A: Allocator + Copy>(
-    query: &str,
-    candidate: &'a str,
-    best: &mut Option<(&'a str, usize)>,
-    alloc: A,
-) -> Result<(), CliError<'a>> {
-    if query.is_empty() || candidate.is_empty() {
-        return Ok(());
-    }
-    if query.len().abs_diff(candidate.len()) > MAX_SUGGESTION_DISTANCE {
-        return Ok(());
-    }
-    let dist =
-        match edit_distance(query.as_bytes(), candidate.as_bytes(), SUGGESTION_DIFF_BUDGET, alloc) {
-            Ok(d) => d,
-            Err(DiffError::BudgetExceeded { .. }) => return Ok(()),
-            Err(DiffError::Alloc(err)) => return Err(CliError::Alloc(err)),
-        };
-    if dist <= MAX_SUGGESTION_DISTANCE {
-        let is_better = match *best {
-            None => true,
-            Some((_, prev)) => dist < prev,
-        };
-        if is_better {
-            *best = Some((candidate, dist));
-        }
-    }
-    Ok(())
-}
-
-fn suggest_long_option<'a, A: Allocator + Copy>(
-    spec: &'a CommandSpec<'a>,
-    query: &str,
-    alloc: A,
-) -> Result<Option<&'a str>, CliError<'a>> {
-    let mut best: Option<(&'a str, usize)> = None;
-    for f in spec.flags {
-        if !f.hidden {
-            consider_candidate(query, f.long, &mut best, alloc)?;
-        }
-    }
-    for o in spec.opts {
-        if !o.hidden {
-            consider_candidate(query, o.long, &mut best, alloc)?;
-        }
-    }
-    Ok(best.map(|(name, _)| name))
-}
-
-fn suggest_subcommand<'a, A: Allocator + Copy>(
-    spec: &'a CommandSpec<'a>,
-    query: &str,
-    alloc: A,
-) -> Result<Option<&'a str>, CliError<'a>> {
-    let mut best: Option<(&'a str, usize)> = None;
-    for sub in spec.subcommands {
-        if !sub.hidden {
-            consider_candidate(query, sub.name, &mut best, alloc)?;
-        }
-    }
-    Ok(best.map(|(name, _)| name))
 }
 
 /// Format a `--help` page for `spec` into `out`, with optional ANSI coloring.
@@ -2164,5 +2109,265 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    const UX_CHECK_SPEC: CommandSpec<'static> = CommandSpec {
+        name: "check",
+        about: "Check workspace",
+        flags: &[
+            FlagSpec { long: "verbose", help: "Verbose diagnostics", .. },
+            FlagSpec { long: "allow-unsafe", help: "Allow unsafe code", .. },
+        ],
+        opts: &[OptSpec {
+            long: "allow-unsafe-script",
+            value_name: "PKG",
+            multiple: true,
+            help: "Allow unsafe in a build script or proc-macro",
+            ..
+        }],
+        positionals: &[PositionalSpec { name: "DIR", .. }],
+        ..
+    };
+
+    const UX_RUN_SPEC: CommandSpec<'static> = CommandSpec {
+        name: "run",
+        about: "Run a binary",
+        flags: &[FlagSpec { long: "verbose", short: Some('v'), help: "Verbose logs", .. }],
+        positionals: &[PositionalSpec { name: "DIR", .. }],
+        ..
+    };
+
+    const UX_CLEAN_SPEC: CommandSpec<'static> = CommandSpec {
+        name: "clean",
+        about: "Clean build state",
+        ..
+    };
+
+    const UX_COMPLETIONS_SPEC: CommandSpec<'static> = CommandSpec {
+        name: "completions",
+        about: "Generate shell completions",
+        ..
+    };
+
+    const UX_APP: CommandSpec<'static> = CommandSpec {
+        name: "blaze",
+        about: "Fast incremental Rust compiler",
+        version: Some("0.1.0"),
+        subcommands: &[
+            SubcommandSpec { name: "check", about: "Check workspace", spec: &UX_CHECK_SPEC, .. },
+            SubcommandSpec { name: "run", about: "Run a binary", spec: &UX_RUN_SPEC, .. },
+            SubcommandSpec { name: "clean", about: "Clean build state", spec: &UX_CLEAN_SPEC, .. },
+            SubcommandSpec {
+                name: "completions",
+                about: "Generate shell completions",
+                spec: &UX_COMPLETIONS_SPEC,
+                ..
+            },
+        ],
+        ..
+    };
+
+    #[test]
+    fn damerau_levenshtein_matches_typos_transpositions_and_bounds() {
+        use super::{MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein};
+
+        assert_eq!(damerau_levenshtein("tun", "run"), Some(1));
+        assert_eq!(damerau_levenshtein("chek", "check"), Some(1));
+        assert_eq!(damerau_levenshtein("clena", "clean"), Some(1));
+        assert_eq!(damerau_levenshtein("biuld", "build"), Some(1));
+        assert_eq!(damerau_levenshtein("RUN", "run"), Some(0));
+        assert_eq!(damerau_levenshtein("cehk", "check"), Some(2));
+        assert_eq!(damerau_levenshtein("alow-unsafe", "allow-unsafe"), Some(1));
+        assert_eq!(damerau_levenshtein("alow-unsafe-script", "allow-unsafe-script"), Some(1));
+        assert_eq!(damerau_levenshtein("verbos", "verbose"), Some(1));
+        assert_eq!(damerau_levenshtein("zzzzzz", "run"), None);
+        assert_eq!(damerau_levenshtein("", "run"), None);
+
+        // Strings exceeding MAX_SUGGEST_TOKEN_LEN (63) are bounded with zero heap allocation.
+        let over = "a".repeat(MAX_SUGGEST_TOKEN_LEN + 1);
+        assert_eq!(damerau_levenshtein(&over, &over), None);
+    }
+
+    #[test]
+    fn fuzzy_suggestions_cover_subcommands_flags_prefixes_and_gibberish() {
+        let h = heap();
+
+        // Unknown subcommands: substitution, insertion, transposition, unambiguous prefix.
+        assert_eq!(
+            parse_in(&UX_APP, &["tun", "--", "seize"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "tun", suggestion: Some("run") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["chek"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "chek", suggestion: Some("check") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["clena"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "clena", suggestion: Some("clean") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["comp"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "comp", suggestion: Some("completions") })
+        );
+        // Ambiguous prefix (`c` matches check, clean, completions) and gibberish omit suggestion.
+        assert_eq!(
+            parse_in(&UX_APP, &["c"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "c", suggestion: None })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["zzzzzz"], h.alloc()),
+            Err(CliError::UnknownSubcommand { name: "zzzzzz", suggestion: None })
+        );
+
+        // Unknown flags: edit distance, unambiguous prefix, short `-v` -> `--verbose`, `--v` -> `--verbose`.
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--alow-unsafe"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--alow-unsafe-script=cc"], h.alloc()),
+            Err(CliError::UnknownFlag {
+                flag: "alow-unsafe-script",
+                suggestion: Some("allow-unsafe-script"),
+            })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--verbos"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--verb"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "verb", suggestion: Some("verbose") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "-v"], h.alloc()),
+            Err(CliError::UnknownShort { flag: 'v', suggestion: Some("verbose") })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["run", "--v"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "v", suggestion: Some("verbose") })
+        );
+        // Ambiguous `--allow` matches both `allow-unsafe` and `allow-unsafe-script` -> None.
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--allow"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "allow", suggestion: None })
+        );
+        assert_eq!(
+            parse_in(&UX_APP, &["check", "--zzzzzz"], h.alloc()),
+            Err(CliError::UnknownFlag { flag: "zzzzzz", suggestion: None })
+        );
+    }
+
+    #[test]
+    fn error_rendering_tty_fix_box_vs_plain_non_tty_and_no_match() {
+        use super::{ErrorRenderOpts, format_error_in, suggest_command_line_into};
+        use blaze_own::String as OwnString;
+
+        let h = heap();
+
+        // 1. `blaze tun -- seize` preserves full command line in both TTY and plain modes.
+        let args = &["tun", "--", "seize"];
+        let err = parse_in(&UX_APP, args, h.alloc()).expect_err("unknown subcommand");
+
+        let mut cmd = OwnString::new_in(h.alloc());
+        assert!(suggest_command_line_into(&UX_APP, args, &err, &mut cmd).expect("cmd"));
+        assert_eq!(cmd.as_str(), "blaze run -- seize");
+        // Test-parse the rendered suggestion right back into `parse_in` (`design-ux` rule).
+        let reparsed = parse_in(&UX_APP, &["run", "--", "seize"], h.alloc());
+        assert!(matches!(reparsed, Ok(ParseOutcome::Matched(_))), "{reparsed:?}");
+
+        // Colored TTY mode: rounded emerald/teal `╭─ fix ──╮` box, no raw `bstd::cli:`, no raw backticks.
+        let rich = format_error_in(&UX_APP, args, &err, ErrorRenderOpts::RICH, h.alloc()).expect("rich");
+        let r = rich.as_str();
+        assert!(crate::ansi::has_ansi(r), "TTY mode must emit ANSI styling:\n{r}");
+        let r_plain = crate::ansi::strip_in(r, h.alloc()).expect("strip");
+        let rp = r_plain.as_str();
+        assert!(!rp.contains("bstd::cli:"), "must not leak internal prefix:\n{rp}");
+        assert!(!rp.contains('`'), "colored TTY output must have zero literal backticks:\n{rp}");
+        assert!(rp.contains("error  unknown command tun"), "\n{rp}");
+        assert!(rp.contains("╭─ fix ─"), "\n{rp}");
+        assert!(rp.contains("Did you mean   blaze run -- seize"), "\n{rp}");
+        assert!(rp.contains("╰─"), "\n{rp}");
+        assert!(rp.contains("commands: check, run, clean, completions"), "\n{rp}");
+        assert!(rp.contains("run blaze --help for full usage"), "\n{rp}");
+        // Every box row has identical visible width when the command fits.
+        let box_lines: OwnVec<&str, _> = {
+            let mut v = OwnVec::new_in(h.alloc());
+            for line in rp.lines() {
+                let t = line.trim_start();
+                if t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰') {
+                    v.push(line);
+                }
+            }
+            v
+        };
+        assert_eq!(box_lines.len(), 3, "expected 3 box lines:\n{rp}");
+        let w0 = crate::ansi::visible_width(box_lines[0]);
+        for line in box_lines.as_slice() {
+            assert_eq!(crate::ansi::visible_width(line), w0, "box widths must align:\n{rp}");
+        }
+
+        // Plain non-TTY / NO_COLOR mode: zero ANSI escapes, zero box-drawing chars.
+        let plain =
+            format_error_in(&UX_APP, args, &err, ErrorRenderOpts::PLAIN, h.alloc()).expect("plain");
+        let p = plain.as_str();
+        assert!(!crate::ansi::has_ansi(p), "plain mode must emit zero ANSI:\n{p}");
+        assert!(
+            !p.contains('╭') && !p.contains('│') && !p.contains('╰') && !p.contains("+-"),
+            "plain mode must emit zero box chrome:\n{p}"
+        );
+        assert!(!p.contains("bstd::cli:"), "plain mode must not leak internal prefix:\n{p}");
+        assert!(p.contains("error: unknown command `tun`"), "\n{p}");
+        assert!(p.contains("fix: Did you mean `blaze run -- seize`"), "\n{p}");
+        assert!(p.contains("commands: check, run, clean, completions"), "\n{p}");
+        assert!(p.contains("run `blaze --help` for full usage"), "\n{p}");
+
+        // 2. Flag typo with inline value preserves `=cc` and surrounding args.
+        let flag_args = &["check", "--alow-unsafe-script=cc", "src"];
+        let flag_err = parse_in(&UX_APP, flag_args, h.alloc()).expect_err("unknown flag");
+        let flag_rich =
+            format_error_in(&UX_APP, flag_args, &flag_err, ErrorRenderOpts::RICH, h.alloc())
+                .expect("flag rich");
+        let frp = crate::ansi::strip_in(flag_rich.as_str(), h.alloc()).expect("strip");
+        assert!(
+            frp.as_str().contains("Did you mean   blaze check --allow-unsafe-script=cc src"),
+            "\n{}",
+            frp.as_str()
+        );
+        assert!(frp.as_str().contains("run blaze check --help for full usage"), "\n{}", frp.as_str());
+        assert!(!frp.as_str().contains('`'), "\n{}", frp.as_str());
+
+        // 3. Gibberish (`zzzzzz`) omits `Did you mean` and `╭─ fix` in BOTH TTY and plain modes.
+        let gib_args = &["zzzzzz"];
+        let gib_err = parse_in(&UX_APP, gib_args, h.alloc()).expect_err("gibberish");
+        let gib_rich =
+            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::RICH, h.alloc())
+                .expect("gib rich");
+        let grp = crate::ansi::strip_in(gib_rich.as_str(), h.alloc()).expect("strip");
+        assert!(!grp.as_str().contains("Did you mean"), "\n{}", grp.as_str());
+        assert!(!grp.as_str().contains("╭─ fix"), "\n{}", grp.as_str());
+        assert!(grp.as_str().contains("commands: check, run, clean, completions"), "\n{}", grp.as_str());
+
+        let gib_plain =
+            format_error_in(&UX_APP, gib_args, &gib_err, ErrorRenderOpts::PLAIN, h.alloc())
+                .expect("gib plain");
+        assert!(!gib_plain.as_str().contains("Did you mean"), "\n{}", gib_plain.as_str());
+        assert!(!gib_plain.as_str().contains("fix:"), "\n{}", gib_plain.as_str());
+
+        // 4. `ErrorRenderOpts::detect_with` honors pipe, NO_COLOR, CI, and TTY.
+        let no_env = |_: &str| None;
+        assert_eq!(ErrorRenderOpts::detect_with(&no_env, false, Some(100)), ErrorRenderOpts::PLAIN);
+        let no_color = |k: &str| (k == "NO_COLOR").then_some("1");
+        assert_eq!(ErrorRenderOpts::detect_with(&no_color, true, Some(100)), ErrorRenderOpts::PLAIN);
+        let ci_env = |k: &str| (k == "CI").then_some("1");
+        assert_eq!(ErrorRenderOpts::detect_with(&ci_env, true, Some(100)), ErrorRenderOpts::PLAIN);
+        let rich_env = |k: &str| match k {
+            "COLORTERM" => Some("truecolor"),
+            "LANG" => Some("en_US.UTF-8"),
+            _ => None,
+        };
+        let detected = ErrorRenderOpts::detect_with(&rich_env, true, Some(100));
+        assert!(detected.color && detected.truecolor && detected.unicode && detected.box_chrome);
+        assert_eq!(detected.width, 100);
     }
 }

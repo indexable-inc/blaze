@@ -91,8 +91,8 @@ struct Splice<B: Allocator> {
 }
 
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
-pub struct Edit<'d, 't, A: Allocator, B: Allocator + Clone> {
-    doc: &'d Document<'t, A>,
+pub struct Edit<'d, 't, 'id, B: Allocator + Clone> {
+    doc: &'d Document<'t, 'id>,
     splices: Vec<Splice<B>, B>,
     alloc: B,
 }
@@ -101,13 +101,13 @@ fn blank(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
+impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// No edits yet to `doc`; the edits' texts and the result in `alloc`.
-    pub fn new_in(doc: &'d Document<'t, A>, alloc: B) -> Edit<'d, 't, A, B> {
+    pub fn new_in(doc: &'d Document<'t, 'id>, alloc: B) -> Edit<'d, 't, 'id, B> {
         Edit { doc, splices: Vec::new_in(alloc.clone()), alloc }
     }
 
-    fn mine(&self, item: &Item<'_, '_, A>) -> Result<(), EditError<B>> {
+    fn mine(&self, item: &Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         match core::ptr::eq(item.doc, self.doc) {
             true => Ok(()),
             false => Err(EditError { at: item.span().start, what: EditWhat::OtherDocument }),
@@ -127,7 +127,7 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
 
     /// The value at `item` becomes `value`; `item` must be a value, an inline table or a
     /// `[ ]` array.
-    pub fn replace<V: Allocator>(&mut self, item: Item<'_, '_, A>, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn replace<V: Allocator>(&mut self, item: Item<'_, '_, 'id>, value: &Value<V>) -> Result<(), EditError<B>> {
         self.mine(&item)?;
         let span = item.span();
         match item.origin() {
@@ -141,7 +141,7 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
 
     /// `key = value` in `table`: the old value replaced if there is one, else a new entry by
     /// the rule in this module's docs.
-    pub fn set<V: Allocator>(&mut self, table: Item<'_, '_, A>, key: &str, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn set<V: Allocator>(&mut self, table: Item<'_, '_, 'id>, key: &str, value: &Value<V>) -> Result<(), EditError<B>> {
         self.mine(&table)?;
         let span = table.span();
         if !table.is_table() {
@@ -193,13 +193,13 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
     }
 
     /// `value` appended to `array`.
-    pub fn push<V: Allocator>(&mut self, array: Item<'_, '_, A>, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn push<V: Allocator>(&mut self, array: Item<'_, '_, 'id>, value: &Value<V>) -> Result<(), EditError<B>> {
         let len = array.len();
         self.insert(array, len, value)
     }
 
     /// `value` put into `array` before element `index` (at `len`, appended).
-    pub fn insert<V: Allocator>(&mut self, array: Item<'_, '_, A>, index: usize, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn insert<V: Allocator>(&mut self, array: Item<'_, '_, 'id>, index: usize, value: &Value<V>) -> Result<(), EditError<B>> {
         self.mine(&array)?;
         let span = array.span();
         if !array.is_array() {
@@ -285,7 +285,7 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
     ///
     /// Refused: the root, an array's element, and a table made by dotted keys inside an inline
     /// table, or a key under one (`x.y` of `{ x.y = 1 }`), whose entries need not be together.
-    pub fn remove(&mut self, item: Item<'_, '_, A>) -> Result<(), EditError<B>> {
+    pub fn remove(&mut self, item: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         self.mine(&item)?;
         let at = item.span().start;
         let Some(parent) = item.parent() else {
@@ -317,7 +317,7 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
     }
 
     /// An inline table's entry and a comma beside it.
-    fn remove_inline_entry(&mut self, item: Item<'_, '_, A>, table: Item<'_, '_, A>) {
+    fn remove_inline_entry(&mut self, item: Item<'_, '_, 'id>, table: Item<'_, '_, 'id>) {
         let nodes = &self.doc.nodes;
         let bytes = self.doc.text().as_bytes();
         let start = item.key_span().start;
@@ -345,7 +345,7 @@ impl<'d, 't, A: Allocator, B: Allocator + Clone> Edit<'d, 't, A, B> {
     /// The section of every header table at or under `item` and the line of every key/value
     /// at or under it, walked by the node columns without recursion; a line inside a removed
     /// section goes with the section.
-    fn remove_lines(&mut self, item: Item<'_, '_, A>) {
+    fn remove_lines(&mut self, item: Item<'_, '_, 'id>) {
         let nodes = &self.doc.nodes;
         let bytes = self.doc.text().as_bytes();
         let top = item.id;

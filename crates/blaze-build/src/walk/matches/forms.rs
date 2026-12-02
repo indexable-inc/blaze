@@ -75,7 +75,7 @@ fn local_pointee(p: PatId, record: &dyn DataRead, alloc: usize, off: u32) -> Res
     Ok(idx)
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The tests that the value at `at` equals the constant path pattern `p` names, from the
     /// current block: to `ok` when it does, else to `fail`. `false` (nothing emitted) when `p`
     /// names no constant (a struct or a variant: walk/matches.rs `variant_test`).

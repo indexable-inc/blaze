@@ -36,11 +36,15 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
-use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear};
+use blaze_flow_lower::linear::{
+    Callee, DropWithNeedKind, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
+    LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
+};
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
+use super::super::drop_with::{self, ImplPattern};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
@@ -48,7 +52,10 @@ use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowR
 
 /// The `detail` of an ADT's linearity summary read.
 pub const LINEAR_DETAIL: u64 = 18;
+/// The `detail` of an ADT's `DropWith<C>` impl presence read (Rule 21).
+pub const DROP_WITH_DETAIL: u64 = 19;
 const LINEAR_DOMAIN: &str = "blaze-ladder front2 borrow linear adt v1";
+const DROP_WITH_DOMAIN: &str = "blaze-ladder front2 borrow linear drop_with v1";
 
 /// The most ADTs one body's summaries reach (rule 18).
 const MOST_ADTS: usize = 4096;
@@ -75,6 +82,9 @@ struct Summaries<'a> {
     /// Per field, its type (in the store's table) and what it holds.
     fields: AVec<'a, (tc::PTy, Holds)>,
     callees: AVec<'a, (tc::ItemKey, Callee)>,
+    /// `(shape, start, len)` into `drop_with_patterns`, sorted by `shape`.
+    drop_with_impls: AVec<'a, (tc::Shape, u32, u32)>,
+    drop_with_patterns: AVec<'a, ImplPattern>,
     consumes: bool,
     linear_params: u64,
     consumes_params: u64,
@@ -93,43 +103,76 @@ impl Summaries<'_> {
         }
         self.variants.get((start + v) as usize).copied()
     }
+
+    fn drop_with_for(&self, shape: tc::Shape) -> &[ImplPattern] {
+        match self.drop_with_impls.binary_search_by_key(&shape, |&(sh, _, _)| sh) {
+            Ok(i) => {
+                let (_, start, len) = self.drop_with_impls[i];
+                let s = start as usize;
+                let e = s.saturating_add(len as usize);
+                self.drop_with_patterns.get(s..e).unwrap_or(&[])
+            }
+            Err(_) => &[],
+        }
+    }
 }
 
-impl LinearFacts for Summaries<'_> {
+/// View of [`Summaries`] paired with the head store's type table so [`LinearFacts`] can match
+/// `DropWith<C>` impl patterns without copying types.
+struct LinearView<'a, 's> {
+    s: &'a Summaries<'a>,
+    store_tys: tc::PTys<'s>,
+}
+
+impl LinearFacts for LinearView<'_, '_> {
     fn adt(&self, adt: tc::ItemKey) -> Option<LinearAdt> {
-        let n = self.node(adt)?;
+        let n = self.s.node(adt)?;
         n.variants.map(|_| n.adt)
     }
 
     fn field(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<Holds> {
-        let (start, n) = self.variant(adt, variant)?;
+        let (start, n) = self.s.variant(adt, variant)?;
         if field >= n {
             return None;
         }
-        self.fields.get((start + field) as usize).map(|&(_, h)| h)
+        self.s.fields.get((start + field) as usize).map(|&(_, h)| h)
     }
 
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
-        self.variant(adt, variant).map(|(_, n)| n)
+        self.s.variant(adt, variant).map(|(_, n)| n)
     }
 
     fn callee(&self, callee: tc::ItemKey) -> Callee {
-        match self.callees.binary_search_by_key(&callee, |&(k, _)| k) {
-            Ok(i) => self.callees[i].1,
+        match self.s.callees.binary_search_by_key(&callee, |&(k, _)| k) {
+            Ok(i) => self.s.callees[i].1,
             Err(_) => Callee::Plain,
         }
     }
 
     fn owner_consumes(&self) -> bool {
-        self.consumes
+        self.s.consumes
     }
 
     fn owner_linear_params(&self) -> u64 {
-        self.linear_params
+        self.s.linear_params
     }
 
     fn owner_consumes_params(&self) -> u64 {
-        self.consumes_params
+        self.s.consumes_params
+    }
+
+    fn drop_with_context_kind(&self, tys: tc::PTys<'_>, self_ty: tc::PTy) -> Option<DropWithNeedKind> {
+        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
+        let matched = drop_with::resolve_need(&lookup, self.store_tys, tys, self_ty)?;
+        Some(matched.kind.to_linear_kind())
+    }
+
+    fn drop_with_binding_matches(&self, tys: tc::PTys<'_>, self_ty: tc::PTy, binding_base_ty: tc::PTy) -> bool {
+        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
+        let Some(matched) = drop_with::resolve_need(&lookup, self.store_tys, tys, self_ty) else {
+            return false;
+        };
+        drop_with::binding_matches(&matched, self.store_tys, tys, binding_base_ty)
     }
 }
 
@@ -236,6 +279,8 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
             variants: AVec::new_in(alloc),
             fields: AVec::new_in(alloc),
             callees: AVec::new_in(alloc),
+            drop_with_impls: AVec::new_in(alloc),
+            drop_with_patterns: AVec::new_in(alloc),
             consumes: owner_consumes,
             linear_params: owner_linear_params,
             consumes_params: owner_consumes_params,
@@ -290,6 +335,45 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     }
     g.make(r, langs)?;
     g.solve(r.store.tys.view())?;
+    // Gather `DropWith<C>` impl patterns for every reached ADT and 2-tuple so `check_linear` can
+    // resolve contextual teardown via `blaze_typeck::rules::drop_with::resolve_drop_with_context`.
+    if let Some(dw_tr) = langs.drop_with {
+        let mut shapes: AVec<'a, tc::Shape> = AVec::with_capacity_in(g.s.nodes.len() + 1, alloc);
+        for n in g.s.nodes.iter() {
+            shapes.push(tc::Shape::Adt(n.key));
+        }
+        shapes.push(tc::Shape::Tuple(2));
+        shapes.sort_unstable();
+        shapes.dedup();
+        for &shape in shapes.iter() {
+            if let Some(impl_keys) = super::answer_impls(r, dw_tr, shape) {
+                let start = g.s.drop_with_patterns.len() as u32;
+                let store_tys = r.store.tys.view();
+                for &imp in impl_keys.iter() {
+                    if let Some(h) = r.store.impls.get(&imp)
+                        && h.trait_ == Some(dw_tr)
+                    {
+                        let clauses = r.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                        if let Some(pat) = drop_with::extract_pattern(
+                            dw_tr,
+                            store_tys,
+                            h.generics,
+                            h.self_ty,
+                            h.trait_args,
+                            clauses,
+                        ) {
+                            g.s.drop_with_patterns.push(pat);
+                        }
+                    }
+                }
+                let count = (g.s.drop_with_patterns.len() as u32) - start;
+                if count > 0 {
+                    g.s.drop_with_impls.push((shape, start, count));
+                }
+            }
+        }
+        g.s.drop_with_impls.sort_unstable_by_key(|&(sh, _, _)| sh);
+    }
     file_reads(&g.s, reads);
     let some_variant = r.index.lang("Some").map(checker_of);
     let mut desugar_containers: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
@@ -615,6 +699,18 @@ fn file_reads(s: &Summaries<'_>, reads: &mut AVec<'_, Read>) {
             }
         }
         reads.push(Read { fact, answer: Some(h.finish()) });
+        let dw_pats = s.drop_with_for(tc::Shape::Adt(n.key));
+        let mut dh = StableHasher::new(DROP_WITH_DOMAIN);
+        dh.u32(dw_pats.len() as u32);
+        for p in dw_pats {
+            dh.u32(p.generics);
+            dh.u32(p.self_ty.0);
+            dh.u32(p.ctx_ty.0);
+        }
+        reads.push(Read {
+            fact: Fact { kind: FactKind::BorrowAdt, key: n.key.0, detail: DROP_WITH_DETAIL },
+            answer: Some(dh.finish()),
+        });
     }
 }
 
@@ -774,7 +870,7 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
 fn words(kind: LinearKind, must_handle: bool) -> &'static str {
     match (kind, must_handle) {
         (LinearKind::Dropped, false) => {
-            "a linear value is dropped here (its scope, a temporary, an overwrite's old value or an early exit such as `?` ends while it is live); it must be consumed (a `#[blaze::consumes]` method of its type) or returned; a `DropWith` type needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built"
+            "a linear value is dropped here (its scope, a temporary, an overwrite's old value or an early exit such as `?` ends while it is live); it must be consumed (a `#[blaze::consumes]` method of its type), returned, or implement `DropWith<C>` with a unique live context binding in scope"
         }
         (LinearKind::Dropped, true) => {
             "a must-handle error is dropped here; propagate it (`?`, `return Err(e)`), match it by variant, or give it to `bstd::error::ignored`"
@@ -805,6 +901,18 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear or must-handle value is named in an `async` closure: its body is not checked for linearity yet, so this is refused (an `async` block is checked as its own flow)"
         }
         (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`, or made by an inline `const { .. }` block: each evaluation is a new value no code consumes",
+        (LinearKind::DropWithMissing, _) => {
+            "a linear `DropWith` value is dropped here with no matching live lexical context binding in scope (missing); bring a unique context binding into scope or consume it explicitly"
+        }
+        (LinearKind::DropWithAmbiguous, _) => {
+            "a linear `DropWith` value is dropped here with multiple matching live lexical context bindings in scope (ambiguous); use distinct lifetime brands or consume it explicitly"
+        }
+        (LinearKind::DropWithBlockedByBorrow, _) => {
+            "a linear `DropWith` value is dropped here, but its sole matching context binding is blocked by an active borrow; end the borrow before the value drops or consume it explicitly"
+        }
+        (LinearKind::DropWithUninitialized, _) => {
+            "a linear `DropWith` value is dropped here, but its sole matching context binding is uninitialized or moved out; keep the context initialized until after the value drops or consume it explicitly"
+        }
     }
 }
 
@@ -862,7 +970,8 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
-    let refused = match check_linear(&view, done, &lowering, &s, show, alloc) {
+    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view() };
+    let refused = match check_linear(&view, done, &lowering, &linear_view, show, alloc) {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {

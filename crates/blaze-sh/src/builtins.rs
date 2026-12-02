@@ -1037,13 +1037,14 @@ pub(crate) fn from_toml_str<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<Value<'a>, ShellError<'a>> {
-    let doc =
-        blaze_toml::Document::parse_in(text, blaze_toml::Limits::SHIPPED, alloc).map_err(|e| {
-            let mut msg = AString::new_in(alloc);
-            let _ = write!(msg, "invalid TOML at byte {}: {}", e.at, e.what);
-            ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
-        })?;
-    let data = doc.to_value_in(alloc);
+    let data = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+        doc.to_value_in(alloc)
+    })
+    .map_err(|e| {
+        let mut msg = AString::new_in(alloc);
+        let _ = write!(msg, "invalid TOML at byte {}: {}", e.at, e.what);
+        ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
+    })?;
     Ok(Value::from_blaze_data(&data, alloc))
 }
 

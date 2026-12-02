@@ -3122,6 +3122,9 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
 }
 
 impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts<'_, P> {
+    fn adt_is_linear(&self, adt: blaze_typeck::ItemKey) -> bool {
+        self.program.adt_is_linear(adt)
+    }
     fn int_lit(&self, e: blaze_typeck::ExprId) -> Option<u128> {
         self.program.int_lit(self.owner, e)
     }
@@ -3744,12 +3747,13 @@ mod kept_body_tests {
     }
 
     /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
-    /// supporting full structural (struct/tuple) and enum-variant partial drops.
+    /// supporting full structural (struct/tuple), enum-variant partial drops, and `DropWith<C>`.
     struct FlowDropFacts<'a, P> {
         program: &'a P,
         body: blaze_body::Verified<'a>,
         tys: blaze_typeck::PTys<'a>,
         plans: AVec<'a, (blaze_body::Stmt, PreDrop<'a>)>,
+        drop_with_plans: AVec<'a, (blaze_body::Stmt, blaze_body_drops::DropWithPlan)>,
         bool_ty: blaze_typeck::PTy,
         alloc: Alloc<'a>,
     }
@@ -3757,6 +3761,7 @@ mod kept_body_tests {
     impl<'a, P: crate::seam::FrontEnd> FlowDropFacts<'a, P> {
         fn build(
             program: &'a P,
+            fn_index: usize,
             body: blaze_body::Verified<'a>,
             tys: blaze_typeck::PTys<'a>,
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
@@ -3764,6 +3769,10 @@ mod kept_body_tests {
             arena: &'a blaze_mem::Frame,
         ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
+            let drop_with_plans = crate::front2::drop_with::compute_body_drop_with_plans(
+                program, fn_index, body, tys, proj, alloc,
+            )
+            .unwrap_or_else(|_| AVec::new_in(alloc));
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
                     if *n == want {
@@ -3912,7 +3921,8 @@ mod kept_body_tests {
                 let stmt = blaze_body::Stmt(s);
                 let blaze_body::StmtKind::Drop { place, .. } = body.stmt(stmt).kind else { continue };
                 let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
-                    plans.push((stmt, PreDrop::Init));
+                    let is_dw = drop_with_plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0).is_ok();
+                    plans.push((stmt, if is_dw { PreDrop::Maybe } else { PreDrop::Init }));
                     continue;
                 };
                 let dk = blaze_flow::moves::drop_kind(&proj.flow, &st, fs, fp);
@@ -4027,7 +4037,7 @@ mod kept_body_tests {
                 };
                 plans.push((stmt, plan));
             }
-            Ok(Self { program, body, tys, plans, bool_ty, alloc })
+            Ok(Self { program, body, tys, plans, drop_with_plans, bool_ty, alloc })
         }
 
         fn ty_node(&self, t: blaze_typeck::PTy) -> Option<blaze_typeck::PNode> {
@@ -4127,6 +4137,10 @@ mod kept_body_tests {
             self.bool_ty
         }
 
+        fn type_table(&self) -> Option<blaze_typeck::PTys<'_>> {
+            Some(self.tys)
+        }
+
         fn project_ty(&self, ty: blaze_typeck::PTy, proj: blaze_body::Proj) -> Option<blaze_typeck::PTy> {
             use blaze_body::Proj;
             use blaze_typeck::PNode;
@@ -4138,6 +4152,13 @@ mod kept_body_tests {
                 (Proj::Subslice { .. }, PNode::Slice(_)) => Some(ty),
                 (Proj::Downcast(_), _) => Some(ty),
                 _ => None,
+            }
+        }
+
+        fn drop_with(&self, drop: blaze_body::Stmt) -> blaze_body_drops::DropWithPlan {
+            match self.drop_with_plans.binary_search_by_key(&drop.0, |&(s, _)| s.0) {
+                Ok(idx) => self.drop_with_plans[idx].1,
+                Err(_) => blaze_body_drops::DropWithPlan::Normal,
             }
         }
     }
@@ -4535,7 +4556,7 @@ mod kept_body_tests {
                                         (false, s)
                                     })?;
                                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                    let df = FlowDropFacts::build(&*program, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                    let df = FlowDropFacts::build(&*program, i, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
                                         let mut s = AString::new_in(out_alloc);
                                         let _ = write!(s, "drop_facts closure `{}`#{}: {e:?}", function.path, of.ordinal);
                                         (false, s)
@@ -4659,7 +4680,7 @@ mod kept_body_tests {
                                     (false, s)
                                 })?;
                                 let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                let df = FlowDropFacts::build(&*program, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                let df = FlowDropFacts::build(&*program, i, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
                                     let mut s = AString::new_in(out_alloc);
                                     let _ = write!(s, "drop_facts `{}`: {e:?}", function.path);
                                     (false, s)
@@ -4929,7 +4950,7 @@ mod kept_body_tests {
                     proj_ok += 1;
 
                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                    let df = match FlowDropFacts::build(program, kept.verified(), kept.tys(), &proj, alloc, &drop_frame) {
+                    let df = match FlowDropFacts::build(program, i, kept.verified(), kept.tys(), &proj, alloc, &drop_frame) {
                         Ok(df) => df,
                         Err(e) => {
                             let _ = writeln!(report, "  MOVES_ERR {}::{}: {:?}", rung.name, function.path, e);

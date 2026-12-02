@@ -42,7 +42,7 @@ use super::super::{Held, Repr, V, Walk, malformed};
 use super::At;
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether `pat` contains an explicit `ref` or `ref mut` binding anywhere in its irrefutable
     /// structure.
     pub(in crate::walk) fn pat_has_ref_bind(&self, pat: PatId) -> Result<bool, BuildError> {

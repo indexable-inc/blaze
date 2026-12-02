@@ -147,16 +147,20 @@ impl Input for Args {
 // ---------------------------------------------------------------------------------------------
 // TOML: blaze-toml, through blaze-script.
 
-/// The TOML text `text` of the file `file` (named in errors), as a document.
-fn read_toml<'t>(file: &str, text: &'t str) -> Result<toml::Doc<'t>, DepsError> {
-    toml::read(text).map_err(|e| {
+/// The TOML text `text` of the file `file` (named in errors), parsed and passed to `f`.
+fn with_toml<'t, R>(
+    file: &str,
+    text: &'t str,
+    f: impl for<'id> FnOnce(&toml::Doc<'t, 'id>) -> Result<R, DepsError>,
+) -> Result<R, DepsError> {
+    toml::with_read(text, f).map_err(|e| {
         let (line, col) = e.line_col(text);
         DepsError::Toml { at: Place { file: file.to_owned(), line }, col, what: e.what }
-    })
+    })?
 }
 
 /// The line (from 1) a key, table or value of a document starts at.
-fn line_of(item: toml::Node<'_, '_>) -> usize {
+fn line_of(item: toml::Node<'_, '_, '_>) -> usize {
     item.line_col().0
 }
 
@@ -478,21 +482,21 @@ fn manifest_path(dir: &str) -> String {
 }
 
 /// The key `key` of `table` is not `want`: refused at its line.
-fn shape(item: toml::Node<'_, '_>, key: &str, file: &str, want: &'static str) -> DepsError {
+fn shape(item: toml::Node<'_, '_, '_>, key: &str, file: &str, want: &'static str) -> DepsError {
     DepsError::Shape { at: Place { file: file.to_owned(), line: line_of(item) }, key: key.to_owned(), want }
 }
 
-fn get_str(table: toml::Node<'_, '_>, key: &str, file: &str) -> Result<Option<String>, DepsError> {
+fn get_str(table: toml::Node<'_, '_, '_>, key: &str, file: &str) -> Result<Option<String>, DepsError> {
     let Some(item) = table.get(key) else { return Ok(None) };
     item.as_str().map(|it| Some(it.to_owned())).ok_or_else(|| shape(item, key, file, "a string"))
 }
 
-fn get_bool(table: toml::Node<'_, '_>, key: &str, file: &str) -> Result<Option<bool>, DepsError> {
+fn get_bool(table: toml::Node<'_, '_, '_>, key: &str, file: &str) -> Result<Option<bool>, DepsError> {
     let Some(item) = table.get(key) else { return Ok(None) };
     item.as_bool().map(Some).ok_or_else(|| shape(item, key, file, "a boolean"))
 }
 
-fn get_table<'d, 't>(table: toml::Node<'d, 't>, key: &str, file: &str) -> Result<Option<toml::Node<'d, 't>>, DepsError> {
+fn get_table<'d, 't, 'id>(table: toml::Node<'d, 't, 'id>, key: &str, file: &str) -> Result<Option<toml::Node<'d, 't, 'id>>, DepsError> {
     match table.get(key) {
         None => Ok(None),
         Some(item) if item.is_table() => Ok(Some(item)),
@@ -501,7 +505,7 @@ fn get_table<'d, 't>(table: toml::Node<'d, 't>, key: &str, file: &str) -> Result
 }
 
 /// An array of strings, with the line of its key.
-fn get_strs(table: toml::Node<'_, '_>, key: &str, file: &str) -> Result<Option<(usize, Vec<String>)>, DepsError> {
+fn get_strs(table: toml::Node<'_, '_, '_>, key: &str, file: &str) -> Result<Option<(usize, Vec<String>)>, DepsError> {
     let Some(item) = table.get(key) else { return Ok(None) };
     let refused = || shape(item, key, file, "an array of strings");
     if !item.is_array() {
@@ -551,7 +555,7 @@ struct Dep {
 
 /// The dependency `key = value` at `at` of a manifest in `dir`; `root_deps` the root's
 /// `[workspace.dependencies]`, which `workspace = true` reads (its paths from the root).
-fn dep_of(key: &str, value: toml::Node<'_, '_>, kind: DepKind, at: &Place, dir: &str, root_deps: Option<toml::Node<'_, '_>>) -> Result<Dep, DepsError> {
+fn dep_of(key: &str, value: toml::Node<'_, '_, '_>, kind: DepKind, at: &Place, dir: &str, root_deps: Option<toml::Node<'_, '_, '_>>) -> Result<Dep, DepsError> {
     let mut dep = Dep { key: key.to_owned(), package: key.to_owned(), path: None, version: None, optional: false, kind, at: at.clone() };
     let shape = |want: &'static str| DepsError::Shape { at: at.clone(), key: key.to_owned(), want };
     let file = at.file.as_str();
@@ -588,8 +592,8 @@ fn dep_of(key: &str, value: toml::Node<'_, '_>, kind: DepKind, at: &Place, dir: 
 }
 
 /// Every dependency the manifest `table` (the file `file`, in `dir`) names, in line order.
-fn deps_of(file: &str, dir: &str, table: toml::Node<'_, '_>, root_deps: Option<toml::Node<'_, '_>>) -> Result<Vec<Dep>, DepsError> {
-    let mut tables: Vec<(toml::Node<'_, '_>, DepKind)> = Vec::new();
+fn deps_of(file: &str, dir: &str, table: toml::Node<'_, '_, '_>, root_deps: Option<toml::Node<'_, '_, '_>>) -> Result<Vec<Dep>, DepsError> {
+    let mut tables: Vec<(toml::Node<'_, '_, '_>, DepKind)> = Vec::new();
     for (name, kind) in DEP_TABLES {
         if let Some(it) = get_table(table, name, file)? {
             tables.push((it, kind));
@@ -631,7 +635,7 @@ struct Manifest {
 }
 
 /// Whether the `[package]` table `package` says `[package.metadata.blaze] ours = true`.
-fn fork_is_ours(package: toml::Node<'_, '_>, file: &str) -> Result<bool, DepsError> {
+fn fork_is_ours(package: toml::Node<'_, '_, '_>, file: &str) -> Result<bool, DepsError> {
     let Some(metadata) = get_table(package, "metadata", file)? else { return Ok(false) };
     let Some(blaze) = get_table(metadata, "blaze", file)? else { return Ok(false) };
     Ok(get_bool(blaze, OURS, file)? == Some(true))
@@ -641,34 +645,35 @@ fn fork_is_ours(package: toml::Node<'_, '_>, file: &str) -> Result<bool, DepsErr
 /// members, and what their `path` dependencies and the root's `[patch]`es reach.
 fn workspace(tree: &dyn Tree) -> Result<BTreeMap<String, Manifest>, DepsError> {
     let Some(text) = tree.read(ROOT)? else { return Err(DepsError::Missing { path: ROOT.to_owned(), what: "the root manifest".to_owned() }) };
-    let root_doc = read_toml(ROOT, &text)?;
-    let root = root_doc.root();
-    let Some(ws) = get_table(root, "workspace", ROOT)? else {
-        return Err(DepsError::Shape { at: Place { file: ROOT.to_owned(), line: 1 }, key: "workspace".to_owned(), want: "a table: the root is no workspace" });
-    };
-    let root_deps = get_table(ws, "dependencies", ROOT)?;
-    let members = members_of(tree, root, ws)?;
-    // Each directory to read, and the line that named it (none for a member).
-    let mut todo: Vec<(String, Option<Place>)> = members.iter().rev().map(|dir| (dir.clone(), None)).collect();
-    if let Some(patches) = get_table(root, "patch", ROOT)? {
-        for patch in patches.children() {
-            if !patch.is_table() {
-                return Err(shape(patch, &format!("patch.{}", patch.key()), ROOT, "a table"));
-            }
-            for value in patch.children() {
-                let at = Place { file: ROOT.to_owned(), line: line_of(value) };
-                if let Some(path) = dep_of(value.key(), value, DepKind::Normal, &at, "", None)?.path {
-                    todo.push((path, Some(at)));
+    with_toml(ROOT, &text, |root_doc| {
+        let root = root_doc.root();
+        let Some(ws) = get_table(root, "workspace", ROOT)? else {
+            return Err(DepsError::Shape { at: Place { file: ROOT.to_owned(), line: 1 }, key: "workspace".to_owned(), want: "a table: the root is no workspace" });
+        };
+        let root_deps = get_table(ws, "dependencies", ROOT)?;
+        let members = members_of(tree, root, ws)?;
+        // Each directory to read, and the line that named it (none for a member).
+        let mut todo: Vec<(String, Option<Place>)> = members.iter().rev().map(|dir| (dir.clone(), None)).collect();
+        if let Some(patches) = get_table(root, "patch", ROOT)? {
+            for patch in patches.children() {
+                if !patch.is_table() {
+                    return Err(shape(patch, &format!("patch.{}", patch.key()), ROOT, "a table"));
+                }
+                for value in patch.children() {
+                    let at = Place { file: ROOT.to_owned(), line: line_of(value) };
+                    if let Some(path) = dep_of(value.key(), value, DepKind::Normal, &at, "", None)?.path {
+                        todo.push((path, Some(at)));
+                    }
                 }
             }
         }
-    }
-    workspace_from(tree, root, root_deps, &members, todo)
+        workspace_from(tree, root, root_deps, &members, todo)
+    })
 }
 
 /// The members' directories, from the root (`""` for a root package): `[workspace] members`, each
 /// a path or multi-segment `*` glob (every matching directory with a Cargo.toml), less `exclude`.
-fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_>, ws: toml::Node<'_, '_>) -> Result<BTreeSet<String>, DepsError> {
+fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_, '_>, ws: toml::Node<'_, '_, '_>) -> Result<BTreeSet<String>, DepsError> {
     let excluded: BTreeSet<String> = get_strs(ws, "exclude", ROOT)?
         .map_or_else(Vec::new, |(_, them)| them)
         .iter()
@@ -692,11 +697,34 @@ fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_>, ws: toml::Node<'_, '_>)
     Ok(members)
 }
 
+fn read_manifest_table(
+    dir: String,
+    file: String,
+    table: toml::Node<'_, '_, '_>,
+    root_deps: Option<toml::Node<'_, '_, '_>>,
+    members: &BTreeSet<String>,
+) -> Result<Manifest, DepsError> {
+    let Some(package) = get_table(table, "package", &file)? else {
+        return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package".to_owned(), want: "a table: the manifest has no `[package]`" });
+    };
+    let Some(name) = get_str(package, "name", &file)? else {
+        return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package.name".to_owned(), want: "a string: the package has no name" });
+    };
+    let member = members.contains(&dir);
+    let vendored = dir == VENDOR || dir.starts_with("vendor/");
+    let ours = !vendored || fork_is_ours(package, &file)?;
+    let mut deps = deps_of(&file, &dir, table, root_deps)?;
+    if !member {
+        deps.retain(|it| it.kind != DepKind::Dev);
+    }
+    Ok(Manifest { dir, file, name, ours, deps })
+}
+
 /// [`workspace`] from its members and the directories `todo` to read.
 fn workspace_from(
     tree: &dyn Tree,
-    root: toml::Node<'_, '_>,
-    root_deps: Option<toml::Node<'_, '_>>,
+    root: toml::Node<'_, '_, '_>,
+    root_deps: Option<toml::Node<'_, '_, '_>>,
     members: &BTreeSet<String>,
     mut todo: Vec<(String, Option<Place>)>,
 ) -> Result<BTreeMap<String, Manifest>, DepsError> {
@@ -708,11 +736,8 @@ fn workspace_from(
             continue;
         }
         let file = manifest_path(&dir);
-        // A member's text and document, read here and done with by the end of the turn.
-        let member_text: String;
-        let doc: toml::Doc<'_>;
-        let table = if dir.is_empty() {
-            root
+        let manifest = if dir.is_empty() {
+            read_manifest_table(dir, file, root, root_deps, members)?
         } else {
             let Some(read) = tree.read(&file)? else {
                 let what = match &by {
@@ -721,32 +746,17 @@ fn workspace_from(
                 };
                 return Err(DepsError::Missing { path: file, what });
             };
-            member_text = read;
-            doc = read_toml(&file, &member_text)?;
-            doc.root()
+            with_toml(&file, &read, |doc| read_manifest_table(dir.clone(), file.clone(), doc.root(), root_deps, members))?
         };
-        let Some(package) = get_table(table, "package", &file)? else {
-            return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package".to_owned(), want: "a table: the manifest has no `[package]`" });
-        };
-        let Some(name) = get_str(package, "name", &file)? else {
-            return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package.name".to_owned(), want: "a string: the package has no name" });
-        };
-        let member = members.contains(&dir);
-        let vendored = dir == VENDOR || dir.starts_with("vendor/");
-        let ours = !vendored || fork_is_ours(package, &file)?;
-        let mut deps = deps_of(&file, &dir, table, root_deps)?;
-        if !member {
-            deps.retain(|it| it.kind != DepKind::Dev);
-        }
-        for dep in &deps {
+        for dep in &manifest.deps {
             if let Some(path) = &dep.path {
                 todo.push((path.clone(), Some(dep.at.clone())));
             }
         }
-        if let Some(first) = out.get(&name) {
-            return Err(DepsError::TwoPackages { name, first: first.file.clone(), second: file });
+        if let Some(first) = out.get(&manifest.name) {
+            return Err(DepsError::TwoPackages { name: manifest.name, first: first.file.clone(), second: manifest.file });
         }
-        out.insert(name.clone(), Manifest { dir, file, name, ours, deps });
+        out.insert(manifest.name.clone(), manifest);
     }
     Ok(out)
 }
@@ -767,27 +777,28 @@ struct Locked {
 
 fn read_lock(tree: &dyn Tree) -> Result<Vec<Locked>, DepsError> {
     let Some(text) = tree.read(LOCK)? else { return Err(DepsError::Missing { path: LOCK.to_owned(), what: "the lock".to_owned() }) };
-    let doc = read_toml(LOCK, &text)?;
-    let want = "an array of tables, `[[package]]`";
-    let packages = match doc.root().get("package") {
-        None => return Ok(Vec::new()),
-        Some(them) if them.is_array() => them,
-        Some(it) => return Err(shape(it, "package", LOCK, want)),
-    };
-    let mut out = Vec::new();
-    for package in packages.children() {
-        if !package.is_table() {
-            return Err(shape(package, "package", LOCK, want));
+    with_toml(LOCK, &text, |doc| {
+        let want = "an array of tables, `[[package]]`";
+        let packages = match doc.root().get("package") {
+            None => return Ok(Vec::new()),
+            Some(them) if them.is_array() => them,
+            Some(it) => return Err(shape(it, "package", LOCK, want)),
+        };
+        let mut out = Vec::new();
+        for package in packages.children() {
+            if !package.is_table() {
+                return Err(shape(package, "package", LOCK, want));
+            }
+            let line = line_of(package);
+            let need = |key: &str| DepsError::Shape { at: Place { file: LOCK.to_owned(), line }, key: key.to_owned(), want: "a string, which every package has" };
+            let Some(name) = get_str(package, "name", LOCK)? else { return Err(need("name")) };
+            let Some(version) = get_str(package, "version", LOCK)? else { return Err(need("version")) };
+            let source = get_str(package, "source", LOCK)?;
+            let deps = get_strs(package, "dependencies", LOCK)?.map_or_else(Vec::new, |(_, them)| them);
+            out.push(Locked { name, version, source, deps });
         }
-        let line = line_of(package);
-        let need = |key: &str| DepsError::Shape { at: Place { file: LOCK.to_owned(), line }, key: key.to_owned(), want: "a string, which every package has" };
-        let Some(name) = get_str(package, "name", LOCK)? else { return Err(need("name")) };
-        let Some(version) = get_str(package, "version", LOCK)? else { return Err(need("version")) };
-        let source = get_str(package, "source", LOCK)?;
-        let deps = get_strs(package, "dependencies", LOCK)?.map_or_else(Vec::new, |(_, them)| them);
-        out.push(Locked { name, version, source, deps });
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// The entry of `lock` that the dependency `text` of the package `of` names: `name`, `name
@@ -1659,23 +1670,23 @@ fn selftest() {
     expect(text.starts_with(REACHED_HEADER) && text.contains("\ntools/t\t1\tcrates/a\n"), &format!("the reached list: {text}"));
     // TOML, read by blaze-toml (whose own tests hold the language): a refusal names the file
     // and line, and a key of the wrong shape its line.
-    let twice = read_toml("t.toml", "x = 1\na = 1\na = 2\n").err();
+    let twice = with_toml("t.toml", "x = 1\na = 1\na = 2\n", |_| Ok(())).err();
     expect(
         matches!(&twice, Some(DepsError::Toml { at, what: toml::What::Duplicate { .. }, .. }) if *at == place("t.toml", 3)),
         &format!("a key written twice is refused at its line: {twice:?}"),
     );
     let text = "[t]\nname = 1\ndeps = [\n  \"a\",\n  2,\n]\n";
-    match read_toml("t.toml", text) {
-        Ok(doc) => {
-            let t = get_table(doc.root(), "t", "t.toml").ok().flatten();
-            let name = t.map(|it| get_str(it, "name", "t.toml"));
-            let want = DepsError::Shape { at: place("t.toml", 2), key: "name".to_owned(), want: "a string" };
-            expect(name == Some(Err(want)), &format!("a number where a string must be, at its line: {name:?}"));
-            let deps = t.map(|it| get_strs(it, "deps", "t.toml"));
-            let want = DepsError::Shape { at: place("t.toml", 3), key: "deps".to_owned(), want: "an array of strings" };
-            expect(deps == Some(Err(want)), &format!("a number in an array of strings, at the array's line: {deps:?}"));
-        }
-        Err(e) => expect(false, &format!("blaze-toml reads {text:?}: {e}")),
+    if let Err(e) = with_toml("t.toml", text, |doc| {
+        let t = get_table(doc.root(), "t", "t.toml").ok().flatten();
+        let name = t.map(|it| get_str(it, "name", "t.toml"));
+        let want = DepsError::Shape { at: place("t.toml", 2), key: "name".to_owned(), want: "a string" };
+        expect(name == Some(Err(want)), &format!("a number where a string must be, at its line: {name:?}"));
+        let deps = t.map(|it| get_strs(it, "deps", "t.toml"));
+        let want = DepsError::Shape { at: place("t.toml", 3), key: "deps".to_owned(), want: "an array of strings" };
+        expect(deps == Some(Err(want)), &format!("a number in an array of strings, at the array's line: {deps:?}"));
+        Ok(())
+    }) {
+        expect(false, &format!("blaze-toml reads {text:?}: {e}"));
     }
 
     // The pieces: paths, the lock's dependency forms, version requirements.
@@ -1750,8 +1761,11 @@ fn selftest() {
         .ok()
         .flatten()
         .and_then(|text| {
-            let doc = read_toml(b_toml, &text).ok()?;
-            get_table(doc.root(), "package", b_toml).ok().flatten().and_then(|it| get_str(it, "description", b_toml).ok().flatten())
+            with_toml(b_toml, &text, |doc| {
+                Ok(get_table(doc.root(), "package", b_toml).ok().flatten().and_then(|it| get_str(it, "description", b_toml).ok().flatten()))
+            })
+            .ok()
+            .flatten()
         });
     expect(description.as_deref() == Some("One line, then the next: \u{e9}."), &format!("a multi-line string's line-ending backslash: {description:?}"));
     expect(row_of(&now, TOTAL) == [7, 1, 8], &format!("the total, each package once: {:?}", row_of(&now, TOTAL)));

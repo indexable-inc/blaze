@@ -433,40 +433,42 @@ fn root_dir_of<'a>(units: &'a Units<'_>) -> &'a str {
 fn for_defaults<'u, 'a>(
     root_dir: &str, root_text: &str, members: &'u [Member<'a>], frame: &Frame, mut visit: impl FnMut(&'u Member<'a>),
 ) -> Result<DefaultPaths, PickError> {
-    let doc = blaze_toml::Document::parse_in(root_text, blaze_toml::Limits::CARGO, frame).map_err(PickError::RootToml)?;
-    let Some(item) = doc.root().get("workspace").and_then(|workspace| workspace.get("default-members")) else { return Ok(DefaultPaths::Absent) };
-    let (line, column) = item.line_col();
-    if !item.is_array() {
-        return Err(PickError::DefaultMembers { line, column });
-    }
-    let mut paths = DefaultPaths::Empty;
-    for entry in item.children() {
-        let Some(path) = entry.as_str() else {
-            let (line, column) = entry.line_col();
+    blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let Some(item) = doc.root().get("workspace").and_then(|workspace| workspace.get("default-members")) else { return Ok(DefaultPaths::Absent) };
+        let (line, column) = item.line_col();
+        if !item.is_array() {
             return Err(PickError::DefaultMembers { line, column });
-        };
-        let mut path = path.trim_end_matches('/');
-        while let Some(rest) = path.strip_prefix("./") {
-            path = rest;
         }
-        let path = if path == "." { "" } else { path };
-        let mut joined = blaze_own::String::new_in(frame);
-        let full_path = if root_dir.is_empty() {
-            path
-        } else if path.is_empty() {
-            root_dir
-        } else {
-            joined.push_str(root_dir);
-            joined.push('/');
-            joined.push_str(path);
-            joined.as_str()
-        };
-        let member = members.iter().find(|member| member.dir.as_str() == full_path)
-            .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
-        visit(member);
-        paths = DefaultPaths::Listed;
-    }
-    Ok(paths)
+        let mut paths = DefaultPaths::Empty;
+        for entry in item.children() {
+            let Some(path) = entry.as_str() else {
+                let (line, column) = entry.line_col();
+                return Err(PickError::DefaultMembers { line, column });
+            };
+            let mut path = path.trim_end_matches('/');
+            while let Some(rest) = path.strip_prefix("./") {
+                path = rest;
+            }
+            let path = if path == "." { "" } else { path };
+            let mut joined = blaze_own::String::new_in(frame);
+            let full_path = if root_dir.is_empty() {
+                path
+            } else if path.is_empty() {
+                root_dir
+            } else {
+                joined.push_str(root_dir);
+                joined.push('/');
+                joined.push_str(path);
+                joined.as_str()
+            };
+            let member = members.iter().find(|member| member.dir.as_str() == full_path)
+                .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
+            visit(member);
+            paths = DefaultPaths::Listed;
+        }
+        Ok(paths)
+    })
+    .map_err(PickError::RootToml)?
 }
 
 /// The workspace the command was given (`checkout`: the start folder, or a folder beneath it),
@@ -516,8 +518,9 @@ pub(crate) fn locate_with_manifest<'f>(
             return Ok(Located { root: anchor_dir, at, member: "" });
         }
         if let Ok(text_str) = core::str::from_utf8(text.as_slice())
-            && let Ok(doc) = blaze_toml::Document::parse_in(text_str, blaze_toml::Limits::CARGO, frame)
-            && doc.root().get("workspace").is_some()
+            && blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
+                doc.root().get("workspace").is_some()
+            }) == Ok(true)
         {
             return Ok(Located { root: anchor_dir, at, member: "" });
         }
@@ -587,23 +590,29 @@ pub(crate) fn locate_with_manifest<'f>(
     }
     let mut checked_above_none = false;
     if let Ok(text_str) = core::str::from_utf8(text.as_slice())
-        && let Ok(doc) = blaze_toml::Document::parse_in(text_str, blaze_toml::Limits::CARGO, frame)
+        && let Ok((has_workspace, has_pkg, pkg_workspace, inherits)) =
+            blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
+                let has_workspace = doc.root().get("workspace").is_some();
+                let pkg = doc.root().get("package");
+                let has_pkg = pkg.is_some();
+                let pkg_workspace = pkg.and_then(|pkg| pkg.get("workspace")).is_some();
+                let inherits = !has_workspace && !pkg_workspace && has_pkg && uses_workspace_inheritance(doc);
+                (has_workspace, has_pkg, pkg_workspace, inherits)
+            })
     {
-        if doc.root().get("workspace").is_some() {
+        if has_workspace {
             let root_dir = match package {
                 "" => here,
                 at => fs.open_dir(&cx, &Path::new(at)?)?,
             };
             return Ok(Located { root: root_dir, at: package, member: "" });
         }
-        let pkg = doc.root().get("package");
-        let pkg_workspace = pkg.as_ref().and_then(|pkg| pkg.get("workspace")).is_some();
         if !pkg_workspace && (package.is_empty() || !workspace_beneath(&cx, &here, package, frame)?) {
             if let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)? {
                 return Err(picked(PickError::RootAboveStart { manifest, package: owned(shown_dir(package)) }));
             }
             checked_above_none = true;
-            if pkg.is_some() && !uses_workspace_inheritance(&doc) {
+            if has_pkg && !inherits {
                 let root_dir = match package {
                     "" => here,
                     at => fs.open_dir(&cx, &Path::new(at)?)?,
@@ -751,19 +760,21 @@ fn shown_above(up: u8, frame: &Frame) -> Owned {
 /// Whether `text` (a manifest) has the key at `path` (`["workspace"]`, `["package",
 /// "workspace"]`).
 fn has(text: &str, path: &[&str], frame: &Frame) -> Result<bool, PickError> {
-    let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame).map_err(PickError::RootToml)?;
-    let mut item = Some(doc.root());
-    for key in path {
-        item = item.and_then(|item| item.get(key));
-    }
-    Ok(item.is_some())
+    blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let mut item = Some(doc.root());
+        for key in path {
+            item = item.and_then(|item| item.get(key));
+        }
+        item.is_some()
+    })
+    .map_err(PickError::RootToml)
 }
 
 /// Whether `doc` contains any Cargo workspace-inheritance entry (`*.workspace = true` under
 /// `[package]`, `[lints]`, or any dependency table including `[target.<cfg>.*-dependencies]`).
 /// When true, a standalone package without a workspace root falls through to `Layout` so the
 /// missing inheritance is refused with its manifest span.
-fn uses_workspace_inheritance(doc: &blaze_toml::Document<'_, &Frame>) -> bool {
+fn uses_workspace_inheritance(doc: &blaze_toml::Document<'_, '_>) -> bool {
     let root = doc.root();
     if let Some(pkg) = root.get("package")
         && pkg.children().any(|child| child.is_table() && child.get("workspace").is_some())
@@ -773,7 +784,7 @@ fn uses_workspace_inheritance(doc: &blaze_toml::Document<'_, &Frame>) -> bool {
     if root.get("lints").is_some_and(|lints| lints.get("workspace").is_some()) {
         return true;
     }
-    let dep_table_inherits = |table: blaze_toml::Item<'_, '_, &Frame>| {
+    let dep_table_inherits = |table: blaze_toml::Item<'_, '_, '_>| {
         table.children().any(|dep| dep.is_table() && dep.get("workspace").is_some())
     };
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -885,24 +896,26 @@ fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<O
             }
         }
         let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "a manifest above the start folder is not UTF-8 (run_package.rs)" })?;
-        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame)
-            .map_err(|error| CliError::RunPackage(PickError::AboveToml { manifest: shown_above(ancestor.up(), frame), error }))?;
-        let Some(workspace) = doc.root().get("workspace") else { continue };
-        // The package's path beneath this folder: the folders on the way down to the start
-        // folder, then `package`.
-        let mut path: Vec<u8, &Frame> = Vec::new_in(frame);
-        for lower in ancestors[..=at].iter().rev() {
-            if !path.is_empty() {
-                path.push(b'/');
+        let matches = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| -> Result<bool, CliError> {
+            let Some(workspace) = doc.root().get("workspace") else { return Ok(false) };
+            // The package's path beneath this folder: the folders on the way down to the start
+            // folder, then `package`.
+            let mut path: Vec<u8, &Frame> = Vec::new_in(frame);
+            for lower in ancestors[..=at].iter().rev() {
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(lower.toward().as_bytes());
             }
-            path.extend_from_slice(lower.toward().as_bytes());
-        }
-        if !package.is_empty() {
-            path.push(b'/');
-            path.extend_from_slice(package.as_bytes());
-        }
-        let path = core::str::from_utf8(path.as_slice()).map_err(|_| CliError::Text { what: "folder names joined by `/` are UTF-8 (run_package.rs)" })?;
-        if !left_out(&workspace, path) {
+            if !package.is_empty() {
+                path.push(b'/');
+                path.extend_from_slice(package.as_bytes());
+            }
+            let path = core::str::from_utf8(path.as_slice()).map_err(|_| CliError::Text { what: "folder names joined by `/` are UTF-8 (run_package.rs)" })?;
+            Ok(!left_out(&workspace, path))
+        })
+        .map_err(|error| CliError::RunPackage(PickError::AboveToml { manifest: shown_above(ancestor.up(), frame), error }))??;
+        if matches {
             return Ok(Some(shown_above(ancestor.up(), frame)));
         }
     }
@@ -912,7 +925,7 @@ fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<O
 /// cargo's `is_excluded` (layout.rs `excluded`) for a root above the start folder: `path` (the
 /// package's folder from the root) is under an `exclude` entry and under no `members` entry,
 /// each read as a path, not a glob.
-fn left_out(workspace: &blaze_toml::Item<'_, '_, &Frame>, path: &str) -> bool {
+fn left_out(workspace: &blaze_toml::Item<'_, '_, '_>, path: &str) -> bool {
     let under = |key: &str| workspace.get(key).is_some_and(|list| list.children().any(|entry| entry.as_str().is_some_and(|entry| beneath(path, entry))));
     under("exclude") && !under("members")
 }
@@ -1010,39 +1023,41 @@ pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Se
     let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
         return Ok(FastTestSelection::NeedsMembers);
     };
-    let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, frame) else {
+    let Ok(selection) = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let root_table = doc.root();
+        match (root_table.get("workspace"), root_table.get("package")) {
+            (None, Some(pkg)) => {
+                if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
+                    && !name.is_empty()
+                    && !uses_workspace_inheritance(doc)
+                {
+                    return Ok(FastTestSelection::Standalone(kept(name, frame)?));
+                }
+                Ok(FastTestSelection::NeedsMembers)
+            }
+            (Some(ws), None) => {
+                if ws.get("default-members").is_some() {
+                    return Ok(FastTestSelection::NeedsMembers);
+                }
+                Ok(FastTestSelection::AllWorkspaceMembers)
+            }
+            (Some(ws), Some(pkg)) => {
+                if ws.get("default-members").is_some() {
+                    return Ok(FastTestSelection::NeedsMembers);
+                }
+                if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
+                    && !name.is_empty()
+                {
+                    return Ok(FastTestSelection::RootPackage(kept(name, frame)?));
+                }
+                Ok(FastTestSelection::NeedsMembers)
+            }
+            (None, None) => Ok(FastTestSelection::NeedsMembers),
+        }
+    }) else {
         return Ok(FastTestSelection::NeedsMembers);
     };
-    let root_table = doc.root();
-    match (root_table.get("workspace"), root_table.get("package")) {
-        (None, Some(pkg)) => {
-            if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
-                && !name.is_empty()
-                && !uses_workspace_inheritance(&doc)
-            {
-                return Ok(FastTestSelection::Standalone(kept(name, frame)?));
-            }
-            Ok(FastTestSelection::NeedsMembers)
-        }
-        (Some(ws), None) => {
-            if ws.get("default-members").is_some() {
-                return Ok(FastTestSelection::NeedsMembers);
-            }
-            Ok(FastTestSelection::AllWorkspaceMembers)
-        }
-        (Some(ws), Some(pkg)) => {
-            if ws.get("default-members").is_some() {
-                return Ok(FastTestSelection::NeedsMembers);
-            }
-            if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
-                && !name.is_empty()
-            {
-                return Ok(FastTestSelection::RootPackage(kept(name, frame)?));
-            }
-            Ok(FastTestSelection::NeedsMembers)
-        }
-        (None, None) => Ok(FastTestSelection::NeedsMembers),
-    }
+    selection
 }
 
 /// What `blaze test` selected in the workspace: the sorted, deduplicated package names, any

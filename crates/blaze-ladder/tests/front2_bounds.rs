@@ -411,11 +411,12 @@ fn bounds_through_front2() {
     assert!(langs::ALL.windows(2).all(|w| w[0] < w[1]), "langs::ALL is in declaration order, each once");
     let mut unanswered = Vec::new();
     for l in langs::ALL {
-        // `LangItem::Request` is declared in `blaze-machine`, and `Gpu*` uniformity wrappers in
-        // `gpu`, not `library/core`.
+        // `LangItem::Request` is declared in `blaze-machine`, `LangItem::DropWith` in
+        // `blaze-own`, and `Gpu*` uniformity wrappers in `gpu`, not `library/core`.
         if matches!(
             l,
             LangItem::Request
+                | LangItem::DropWith
                 | LangItem::GpuUniform
                 | LangItem::GpuSubgroupUniform
                 | LangItem::GpuVarying

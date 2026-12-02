@@ -94,18 +94,20 @@ impl<'a> RustflagsConfig<'a> {
     /// merges before the file itself (an included file is of lower precedence). An entry is a
     /// string, or a table with `path` and `optional`.
     pub fn includes(file: &str, text: &str, alloc: Alloc<'a>) -> Result<Vec<Include<'a>, Alloc<'a>>, RustflagsError<'a>> {
-        let doc = Document::parse_in(text, Limits::CARGO, alloc).map_err(|error| RustflagsError::Toml { file: String::from_str_in(file, alloc), error })?;
-        let mut out = Vec::new_in(alloc);
-        let Some(include) = doc.root().get("include") else { return Ok(out) };
-        match include.kind() {
-            Kind::Array => {
-                for entry in include.children() {
-                    out.push(include_entry(file, entry, alloc)?);
+        Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+            let mut out = Vec::new_in(alloc);
+            let Some(include) = doc.root().get("include") else { return Ok(out) };
+            match include.kind() {
+                Kind::Array => {
+                    for entry in include.children() {
+                        out.push(include_entry(file, entry, alloc)?);
+                    }
                 }
+                _ => out.push(include_entry(file, include, alloc)?),
             }
-            _ => out.push(include_entry(file, include, alloc)?),
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .map_err(|error| RustflagsError::Toml { file: String::from_str_in(file, alloc), error })?
     }
 
     /// The file `file` (`text`) merged over what was read before it (it is of higher
@@ -113,29 +115,31 @@ impl<'a> RustflagsConfig<'a> {
     /// over a string (or the reverse) is refused, as cargo's merge refuses it.
     pub fn read(&mut self, file: &str, text: &str) -> Result<(), RustflagsError<'a>> {
         let alloc = self.alloc;
-        let doc = Document::parse_in(text, Limits::CARGO, alloc).map_err(|error| RustflagsError::Toml { file: String::from_str_in(file, alloc), error })?;
-        let root = doc.root();
-        if let Some(flags) = root.get("build").and_then(|build| build.get("rustflags")) {
-            let value = value_of(file, "build.rustflags", flags, alloc)?;
-            merge(&mut self.build, value, "build.rustflags", alloc)?;
-        }
-        if let Some(target) = root.get("target") {
-            for table in target.children() {
-                let Some(flags) = table.get("rustflags") else { continue };
-                let key = table.key();
-                let value = value_of(file, key, flags, alloc)?;
-                match self.tables.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
-                    Ok(at) => merge_into(&mut self.tables[at].1, value, key, alloc)?,
-                    Err(at) => self.tables.insert_shift(at, (String::from_str_in(key, alloc), value)),
+        Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+            let root = doc.root();
+            if let Some(flags) = root.get("build").and_then(|build| build.get("rustflags")) {
+                let value = value_of(file, "build.rustflags", flags, alloc)?;
+                merge(&mut self.build, value, "build.rustflags", alloc)?;
+            }
+            if let Some(target) = root.get("target") {
+                for table in target.children() {
+                    let Some(flags) = table.get("rustflags") else { continue };
+                    let key = table.key();
+                    let value = value_of(file, key, flags, alloc)?;
+                    match self.tables.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+                        Ok(at) => merge_into(&mut self.tables[at].1, value, key, alloc)?,
+                        Err(at) => self.tables.insert_shift(at, (String::from_str_in(key, alloc), value)),
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .map_err(|error| RustflagsError::Toml { file: String::from_str_in(file, alloc), error })?
     }
 }
 
 /// One `include` entry: a path string, or a table with a `path` string and an `optional` bool.
-fn include_entry<'a>(file: &str, entry: blaze_toml::Item<'_, '_, Alloc<'a>>, alloc: Alloc<'a>) -> Result<Include<'a>, RustflagsError<'a>> {
+fn include_entry<'a>(file: &str, entry: blaze_toml::Item<'_, '_, '_>, alloc: Alloc<'a>) -> Result<Include<'a>, RustflagsError<'a>> {
     let bad = |at: usize| RustflagsError::Include { file: String::from_str_in(file, alloc), at };
     if let Some(path) = entry.as_str() {
         return Ok(Include { path: String::from_str_in(path, alloc), optional: false });
@@ -149,7 +153,7 @@ fn include_entry<'a>(file: &str, entry: blaze_toml::Item<'_, '_, Alloc<'a>>, all
 }
 
 /// A `rustflags` item: a string split on whitespace, or an array of strings.
-fn value_of<'a>(file: &str, key: &str, item: blaze_toml::Item<'_, '_, Alloc<'a>>, alloc: Alloc<'a>) -> Result<Value<'a>, RustflagsError<'a>> {
+fn value_of<'a>(file: &str, key: &str, item: blaze_toml::Item<'_, '_, '_>, alloc: Alloc<'a>) -> Result<Value<'a>, RustflagsError<'a>> {
     let not = || RustflagsError::NotFlags { file: String::from_str_in(file, alloc), key: String::from_str_in(key, alloc), at: item.span().start };
     let mut list = Vec::new_in(alloc);
     if let Some(text) = item.as_str() {

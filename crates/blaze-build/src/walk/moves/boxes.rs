@@ -86,7 +86,7 @@ pub(in crate::walk) fn from_ty(error: TyErr) -> BuildError {
     }
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The contents type `T` when ground type `g` is a `Box<T, ..>` (the `owned_box` lang
     /// item), else `None`.
     pub(in crate::walk) fn box_arg(&self, g: PTy) -> Result<Option<PTy>, TyErr> {

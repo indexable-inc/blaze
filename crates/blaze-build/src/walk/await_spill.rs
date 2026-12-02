@@ -62,7 +62,7 @@ enum Form {
     Unsized(i32),
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether `x` is made again after a resume (blaze-lir coroutine.rs `can_remat`).
     fn remade(&self, x: Value) -> bool {
         const MAX_DEPTH: u8 = 16;

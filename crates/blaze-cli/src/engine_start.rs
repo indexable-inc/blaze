@@ -2096,79 +2096,78 @@ fn parse_dev_profile_settings(
         end: u32::try_from(r.end).unwrap_or(u32::MAX),
     };
     let manifest = || blaze_own::String::from_str_in(ROOT_MANIFEST, alloc);
-    let doc = match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => doc,
-        Err(error) => return Err(refused(&LayoutError::Toml { manifest: manifest(), error })),
-    };
-    let default_overflow = if profile.default_overflow_checks() {
-        blaze_ladder::run::OverflowChecks::On
-    } else {
-        blaze_ladder::run::OverflowChecks::Off
-    };
-    let Some(profiles) = doc.root().get("profile") else {
-        return Ok((ProfilePanic::Unwind, default_overflow));
-    };
-    if profiles.kind() != Kind::Table {
-        return Err(refused(&LayoutError::Expected { at: span_of(profiles.span()), key: "profile", kind: "a table" }));
-    }
-    let Some(table) = profiles.get(name) else {
-        return Ok((ProfilePanic::Unwind, default_overflow));
-    };
-    if table.kind() != Kind::Table {
-        return Err(refused(&LayoutError::Expected { at: span_of(table.span()), key: "profile.<name>", kind: "a table" }));
-    }
-    if let Some(inherits) = table.get("inherits") {
-        return Err(refused(&PanicError::InheritsInRoot { manifest: manifest(), profile: name, at: span_of(inherits.span()) }));
-    }
-    if let Some(packages) = table.get("package") {
-        if packages.kind() != Kind::Table {
-            return Err(refused(&LayoutError::Expected { at: span_of(packages.span()), key: "profile.<name>.package", kind: "a table" }));
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let default_overflow = if profile.default_overflow_checks() {
+            blaze_ladder::run::OverflowChecks::On
+        } else {
+            blaze_ladder::run::OverflowChecks::Off
+        };
+        let Some(profiles) = doc.root().get("profile") else {
+            return Ok((ProfilePanic::Unwind, default_overflow));
+        };
+        if profiles.kind() != Kind::Table {
+            return Err(refused(&LayoutError::Expected { at: span_of(profiles.span()), key: "profile", kind: "a table" }));
         }
-        for package in packages.children() {
-            if let Some(panic) = package.get("panic") {
-                return Err(refused(&PanicError::InPackageOverride {
-                    manifest: manifest(),
-                    profile: name,
-                    package: blaze_own::String::from_str_in(package.key(), alloc),
-                    at: span_of(panic.span()),
-                }));
+        let Some(table) = profiles.get(name) else {
+            return Ok((ProfilePanic::Unwind, default_overflow));
+        };
+        if table.kind() != Kind::Table {
+            return Err(refused(&LayoutError::Expected { at: span_of(table.span()), key: "profile.<name>", kind: "a table" }));
+        }
+        if let Some(inherits) = table.get("inherits") {
+            return Err(refused(&PanicError::InheritsInRoot { manifest: manifest(), profile: name, at: span_of(inherits.span()) }));
+        }
+        if let Some(packages) = table.get("package") {
+            if packages.kind() != Kind::Table {
+                return Err(refused(&LayoutError::Expected { at: span_of(packages.span()), key: "profile.<name>.package", kind: "a table" }));
+            }
+            for package in packages.children() {
+                if let Some(panic) = package.get("panic") {
+                    return Err(refused(&PanicError::InPackageOverride {
+                        manifest: manifest(),
+                        profile: name,
+                        package: blaze_own::String::from_str_in(package.key(), alloc),
+                        at: span_of(panic.span()),
+                    }));
+                }
             }
         }
-    }
-    let panic = match table.get("panic") {
-        None => ProfilePanic::Unwind,
-        Some(item) => match item.as_str() {
-            Some("unwind") => ProfilePanic::Unwind,
-            Some("abort") => ProfilePanic::Abort,
-            Some("immediate-abort") => {
-                return Err(refused(&PanicError::ImmediateAbort { manifest: manifest(), profile: name, at: span_of(item.span()) }));
-            }
-            Some(written) => {
-                return Err(refused(&PanicError::Unknown {
-                    manifest: manifest(),
-                    profile: name,
-                    written: blaze_own::String::from_str_in(written, alloc),
-                    at: span_of(item.span()),
-                }));
-            }
-            None => return Err(refused(&LayoutError::Expected { at: span_of(item.span()), key: "profile.<name>.panic", kind: "a string" })),
-        },
-    };
-    let overflow_on = match table.get("overflow-checks") {
-        None => profile.default_overflow_checks(),
-        Some(item) => match item.as_bool() {
-            Some(on) => on,
-            None => {
-                return Err(refused(&LayoutError::Expected {
-                    at: span_of(item.span()),
-                    key: "profile.<name>.overflow-checks",
-                    kind: "a bool",
-                }));
-            }
-        },
-    };
-    let overflow = if overflow_on { blaze_ladder::run::OverflowChecks::On } else { blaze_ladder::run::OverflowChecks::Off };
-    Ok((panic, overflow))
+        let panic = match table.get("panic") {
+            None => ProfilePanic::Unwind,
+            Some(item) => match item.as_str() {
+                Some("unwind") => ProfilePanic::Unwind,
+                Some("abort") => ProfilePanic::Abort,
+                Some("immediate-abort") => {
+                    return Err(refused(&PanicError::ImmediateAbort { manifest: manifest(), profile: name, at: span_of(item.span()) }));
+                }
+                Some(written) => {
+                    return Err(refused(&PanicError::Unknown {
+                        manifest: manifest(),
+                        profile: name,
+                        written: blaze_own::String::from_str_in(written, alloc),
+                        at: span_of(item.span()),
+                    }));
+                }
+                None => return Err(refused(&LayoutError::Expected { at: span_of(item.span()), key: "profile.<name>.panic", kind: "a string" })),
+            },
+        };
+        let overflow_on = match table.get("overflow-checks") {
+            None => profile.default_overflow_checks(),
+            Some(item) => match item.as_bool() {
+                Some(on) => on,
+                None => {
+                    return Err(refused(&LayoutError::Expected {
+                        at: span_of(item.span()),
+                        key: "profile.<name>.overflow-checks",
+                        kind: "a bool",
+                    }));
+                }
+            },
+        };
+        let overflow = if overflow_on { blaze_ladder::run::OverflowChecks::On } else { blaze_ladder::run::OverflowChecks::Off };
+        Ok((panic, overflow))
+    })
+    .map_err(|error| refused(&LayoutError::Toml { manifest: manifest(), error }))?
 }
 
 /// Reads both `[profile.dev]` `panic` and `overflow-checks` from the root `Cargo.toml` in a

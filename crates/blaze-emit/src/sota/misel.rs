@@ -2501,6 +2501,7 @@ fn set_flag(flags: &mut [SelInstFlags], i: usize, bit: u8) {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Per-LIR-instruction analysis & pattern-matching state (shared with [`match_patterns`]).
     #[derive(Clone, Copy)]
     struct InstSelRow, InstSelSoa, InstSelRef {
@@ -2513,6 +2514,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Per-LIR-instruction lowering values, wide constants, pairs, and metadata.
     #[derive(Clone, Copy)]
     struct InstLowerRow, InstLowerSoa, InstLowerRef {
@@ -2527,6 +2529,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Per-LIR-block entry `MBlock` and cleanup reachability flag.
     #[derive(Clone, Copy)]
     struct BlockSelRow, BlockSelSoa, BlockSelRef {
@@ -2535,7 +2538,7 @@ blaze_own::soa! {
     }
 }
 
-struct Selector<'a, 'v> {
+struct Selector<'a, 'v, 's, 'id> {
     view: &'v View<'v>,
     names: &'v dyn Names,
     opts: MIseOpts<'v>,
@@ -2552,11 +2555,11 @@ struct Selector<'a, 'v> {
     block_weights: Vec<u32, Alloc<'a>>,
     incoming_stack_params: Vec<IncomingStackParam, Alloc<'a>>,
     /// Per LIR block: entry `MBlock` and cleanup-reachability flag.
-    block_sel: BlockSelSoa<Alloc<'a>>,
+    block_sel: &'s mut BlockSelSoa<'id>,
     /// Per LIR instruction: owning block, <=64-bit const, use count, packed flags, and pattern.
-    inst_sel: InstSelSoa<Alloc<'a>>,
+    inst_sel: &'s mut InstSelSoa<'id>,
     /// Per LIR instruction: wide/fp consts, assigned SSA `VReg`s/pairs, call ret offsets, unreach ord.
-    inst_lower: InstLowerSoa<Alloc<'a>>,
+    inst_lower: &'s mut InstLowerSoa<'id>,
     /// Flat SSA `VReg` ids for multi-return call/invoke results (indexed by `call_ret_off[inst] + field`).
     call_ret_vregs: Vec<u32, Alloc<'a>>,
     /// Per LIR stack slot: byte offset from `SP` (final before `mra`).
@@ -2589,7 +2592,7 @@ struct Selector<'a, 'v> {
     has_landing_blocks: bool,
 }
 
-impl<'a, 'v> Selector<'a, 'v> {
+impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     #[inline]
     fn alloc_vflag(&mut self) -> u32 {
         let id = self.next_vflag;
@@ -10126,6 +10129,7 @@ fn compute_use_counts(view: &View<'_>, uses: &mut [u32]) {
 const MAX_ADDR_FOLD_USES: usize = 4;
 
 blaze_own::soa! {
+    unmanaged
     /// Single-slab scratch for [`match_patterns`] (reuses `peel_child` across Passes A1/A2 and
     /// `aux_count` across Passes A1 `fused_cmp_uses` / B1 `slot_folded`).
     #[derive(Clone, Copy)]
@@ -10140,26 +10144,29 @@ blaze_own::soa! {
 /// Scans same-block instruction patterns (`Madd`, `Msub`, shifted ALU, `AddExt`/`SubExt`,
 /// `LogicalNot`, `Ubfx`, `BaseOff`/`ScaledIdx`/`SlotAddr` addressing modes, fused `Icmp`/`Fcmp`,
 /// boolean condition wrapper peeling, and hardware-masked shift-amount mask elision).
-fn match_patterns(
+fn match_patterns<'id>(
     view: &View<'_>,
-    inst_sel: &mut InstSelSoa<Alloc<'_>>,
+    inst_sel: &mut InstSelSoa<'_>,
     slot_off: &[u32],
-    alloc: Alloc<'_>,
+    balloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
 ) {
     let n = view.len();
     let (inst_block, const_u64, use_count, flags, pattern) = inst_sel.columns_mut();
     let inst_block: &[u32] = inst_block;
     let const_u64: &[Option<u64>] = const_u64;
 
-    let mut scratch = PatternScratchSoa::from_elem_in(
-        PatternScratchRow {
-            peel_child: NONE_U32,
-            aux_count: 0,
-            ptr_use_len: 0,
-            ptr_uses: [NONE_U32; MAX_ADDR_FOLD_USES],
-        },
-        n,
-        alloc,
+    let mut scratch = blaze_own::LinearGuard::new(
+        PatternScratchSoa::from_elem_in(
+            balloc,
+            PatternScratchRow {
+                peel_child: NONE_U32,
+                aux_count: 0,
+                ptr_use_len: 0,
+                ptr_uses: [NONE_U32; MAX_ADDR_FOLD_USES],
+            },
+            n,
+        ),
+        |v| v.free(balloc),
     );
     let (peel_child, aux_count, ptr_use_len, ptr_uses) = scratch.columns_mut();
 
@@ -10986,30 +10993,39 @@ fn select_mfunc_ssa<'a>(
     // No cap on the frame below `u32`: every `SP`-relative address and adjustment takes
     // `super::FrameOffForm`, which reaches any `u32` offset.
 
+    blaze_own::with_brand(|brand| -> Result<SelectOut<'a>, TierError> {
+    let balloc = blaze_own::BrandedAlloc::new(alloc, brand);
+
     // 3. Populate per-instruction metadata (`inst_sel`, `inst_lower`) in two single-slab SoAs.
-    let mut inst_sel = InstSelSoa::from_elem_in(
-        InstSelRow {
-            inst_block: 0,
-            const_u64: None,
-            use_count: 0,
-            flags: SelInstFlags::NONE,
-            pattern: SelPattern::None,
-        },
-        n_insts,
-        alloc,
+    let mut inst_sel = blaze_own::LinearGuard::new(
+        InstSelSoa::from_elem_in(
+            &balloc,
+            InstSelRow {
+                inst_block: 0,
+                const_u64: None,
+                use_count: 0,
+                flags: SelInstFlags::NONE,
+                pattern: SelPattern::None,
+            },
+            n_insts,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut inst_lower = InstLowerSoa::from_elem_in(
-        InstLowerRow {
-            const_i128: None,
-            const_fp_bits: None,
-            val_vreg: NONE_U32,
-            i128_pair: (NONE_U32, NONE_U32),
-            ovf_pair: (NONE_U32, NONE_U32),
-            call_ret_off: NONE_U32,
-            unreach_ord: NONE_U32,
-        },
-        n_insts,
-        alloc,
+    let mut inst_lower = blaze_own::LinearGuard::new(
+        InstLowerSoa::from_elem_in(
+            &balloc,
+            InstLowerRow {
+                const_i128: None,
+                const_fp_bits: None,
+                val_vreg: NONE_U32,
+                i128_pair: (NONE_U32, NONE_U32),
+                ovf_pair: (NONE_U32, NONE_U32),
+                call_ret_off: NONE_U32,
+                unreach_ord: NONE_U32,
+            },
+            n_insts,
+        ),
+        |v| v.free(&balloc),
     );
     {
         let (inst_block, const_u64, use_count, flags, _pattern) = inst_sel.columns_mut();
@@ -11086,7 +11102,7 @@ fn select_mfunc_ssa<'a>(
         compute_use_counts(view, use_count);
     }
 
-    match_patterns(view, &mut inst_sel, &slot_off, alloc);
+    match_patterns(view, &mut *inst_sel, &slot_off, &balloc);
 
     // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
     let fn_sig = view.sig(SigId(view.head.sig));
@@ -11117,10 +11133,13 @@ fn select_mfunc_ssa<'a>(
     // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
     // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
     let mut has_landing_blocks = false;
-    let mut block_sel = BlockSelSoa::from_elem_in(
-        BlockSelRow { mblock: MBlock(0), is_cleanup: false },
-        n_blocks,
-        alloc,
+    let mut block_sel = blaze_own::LinearGuard::new(
+        BlockSelSoa::from_elem_in(
+            &balloc,
+            BlockSelRow { mblock: MBlock(0), is_cleanup: false },
+            n_blocks,
+        ),
+        |v| v.free(&balloc),
     );
     {
         let is_cleanup_block = block_sel.is_cleanups_mut();
@@ -11238,9 +11257,9 @@ fn select_mfunc_ssa<'a>(
         sole_switch_default: crate::pass::frame::sole_switch_defaults(*view, alloc),
         block_weights: Vec::with_capacity_in(n_blocks * 2, alloc),
         incoming_stack_params: Vec::new_in(alloc),
-        block_sel,
-        inst_sel,
-        inst_lower,
+        block_sel: &mut *block_sel,
+        inst_sel: &mut *inst_sel,
+        inst_lower: &mut *inst_lower,
         call_ret_vregs: Vec::new_in(alloc),
         slot_off,
         byval_base_off,
@@ -11484,6 +11503,7 @@ fn select_mfunc_ssa<'a>(
         uses_fp: most_slot_align > 16,
         ret_gpr_mask,
         ret_fp_mask,
+    })
     })
 }
 

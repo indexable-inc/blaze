@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{AVec, Vec as Own};
+use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -129,80 +129,86 @@ impl World {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let functions = functions();
-    let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
-    let mut parent = Parent::new(&functions, config, blaze_own::testing::heap().alloc()).map_err(harness)?;
-    parent.plant = plant;
-    let failing = tape.coin("a failure").then(|| SlotId(tape.below(u64::from(FUNCTIONS), "failing") as u32));
-    let mut store: BTreeSet<SlotId> = (0..FUNCTIONS).filter(|_| tape.coin("in the store")).map(SlotId).collect();
-    if let Some(failing) = failing {
-        store.remove(&failing);
-    }
-    // What each function's compile reads that may not be made yet: shared, so makes coalesce.
-    let lacks: Vec<Vec<RecordKey>> = (0..FUNCTIONS)
-        .map(|_| (0..KEYS).filter(|_| tape.one_in(3, "lacks")).map(|n| RecordKey(key(50 + n))).collect())
-        .collect();
-    let mut world = World::default();
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    let mut now = Nanos(0);
-    let history: Vec<SlotId> = (0..FUNCTIONS).filter(|_| tape.one_in(3, "ran last time")).map(SlotId).collect();
-    parent.start(&[SlotId(0)], &history, now, &mut out).map_err(harness)?;
-    world.see(&mut out, failing)?;
-    let steps = tape.range(1..120, "steps");
-    let mut step = 0;
-    // Past the drawn steps only deliveries, until nothing is out.
-    while step < steps || !world.lookups.is_empty() || !world.compiles.is_empty() || !world.makes.is_empty() {
-        step += 1;
-        now = Nanos(now.0 + 1);
-        let action = if step < steps { tape.below(5, "action") } else { 1 + step % 3 };
-        match action {
-            0 => {
-                let thread = ThreadId(tape.below(THREADS, "thread"));
-                if world.waiting.contains_key(&thread) {
-                    continue;
-                }
-                let slot = SlotId(tape.below(u64::from(FUNCTIONS), "needed") as u32);
-                world.waiting.insert(thread, slot);
-                parent.need(thread, slot, now, &mut out).map_err(harness)?;
-            }
-            1 if !world.lookups.is_empty() => {
-                let slot = world.lookups.remove(tape.index(world.lookups.len(), "lookup"));
-                let callees = callees_of(slot);
-                let found = store.contains(&slot).then(|| Found { fast: code_of(slot), callees: &callees, optimized: None });
-                parent.looked(slot, found, &mut out).map_err(harness)?;
-            }
-            2 if !world.compiles.is_empty() => {
-                let slot = world.compiles.remove(tape.index(world.compiles.len(), "compile"));
-                let mut callees = Own::new_in(blaze_own::testing::heap().alloc());
-                callees.extend_from_slice(&callees_of(slot));
-                let record = FastRecord { code: code_of(slot), callees, reads: Own::new_in(blaze_own::testing::heap().alloc()) };
-                let missing: Vec<RecordKey> =
-                    lacks[slot.index()].iter().filter(|it| !world.made.contains(*it)).copied().collect();
-                let ended = if failing == Some(slot) {
-                    Compiled::Failed(Why::Refused(FindingsRef(key(7))))
-                } else if !missing.is_empty() {
-                    world.blocked.insert(slot, missing.clone());
-                    Compiled::Need(&missing)
-                } else {
-                    store.insert(slot);
-                    Compiled::Record(&record)
-                };
-                parent.compiled(slot, ended, now, &mut out).map_err(harness)?;
-            }
-            3 if !world.makes.is_empty() => {
-                let made = world.makes.remove(tape.index(world.makes.len(), "made"));
-                world.made.insert(made);
-                parent.made(made, Ok(()), &mut out).map_err(harness)?;
-            }
-            _ => continue,
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let functions = functions();
+        let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
+        let mut parent = LinearGuard::new(
+            Parent::new(&functions, config, &alloc).map_err(harness)?,
+            |p| p.free(&alloc),
+        );
+        parent.plant = plant;
+        let failing = tape.coin("a failure").then(|| SlotId(tape.below(u64::from(FUNCTIONS), "failing") as u32));
+        let mut store: BTreeSet<SlotId> = (0..FUNCTIONS).filter(|_| tape.coin("in the store")).map(SlotId).collect();
+        if let Some(failing) = failing {
+            store.remove(&failing);
         }
+        // What each function's compile reads that may not be made yet: shared, so makes coalesce.
+        let lacks: Vec<Vec<RecordKey>> = (0..FUNCTIONS)
+            .map(|_| (0..KEYS).filter(|_| tape.one_in(3, "lacks")).map(|n| RecordKey(key(50 + n))).collect())
+            .collect();
+        let mut world = World::default();
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut now = Nanos(0);
+        let history: Vec<SlotId> = (0..FUNCTIONS).filter(|_| tape.one_in(3, "ran last time")).map(SlotId).collect();
+        parent.start(&[SlotId(0)], &history, now, &mut out).map_err(harness)?;
         world.see(&mut out, failing)?;
-        world.never_starved()?;
-    }
-    oracle(world.waiting.is_empty(), || {
-        format!("{} threads were never answered: {:?}", world.waiting.len(), world.waiting)
-    })?;
-    oracle(world.starts == 1, || format!("the start was answered {} times", world.starts))
+        let steps = tape.range(1..120, "steps");
+        let mut step = 0;
+        // Past the drawn steps only deliveries, until nothing is out.
+        while step < steps || !world.lookups.is_empty() || !world.compiles.is_empty() || !world.makes.is_empty() {
+            step += 1;
+            now = Nanos(now.0 + 1);
+            let action = if step < steps { tape.below(5, "action") } else { 1 + step % 3 };
+            match action {
+                0 => {
+                    let thread = ThreadId(tape.below(THREADS, "thread"));
+                    if world.waiting.contains_key(&thread) {
+                        continue;
+                    }
+                    let slot = SlotId(tape.below(u64::from(FUNCTIONS), "needed") as u32);
+                    world.waiting.insert(thread, slot);
+                    parent.need(thread, slot, now, &mut out).map_err(harness)?;
+                }
+                1 if !world.lookups.is_empty() => {
+                    let slot = world.lookups.remove(tape.index(world.lookups.len(), "lookup"));
+                    let callees = callees_of(slot);
+                    let found = store.contains(&slot).then(|| Found { fast: code_of(slot), callees: &callees, optimized: None });
+                    parent.looked(slot, found, &mut out).map_err(harness)?;
+                }
+                2 if !world.compiles.is_empty() => {
+                    let slot = world.compiles.remove(tape.index(world.compiles.len(), "compile"));
+                    let mut callees = Own::new_in(blaze_own::testing::heap().alloc());
+                    callees.extend_from_slice(&callees_of(slot));
+                    let record = FastRecord { code: code_of(slot), callees, reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+                    let missing: Vec<RecordKey> =
+                        lacks[slot.index()].iter().filter(|it| !world.made.contains(*it)).copied().collect();
+                    let ended = if failing == Some(slot) {
+                        Compiled::Failed(Why::Refused(FindingsRef(key(7))))
+                    } else if !missing.is_empty() {
+                        world.blocked.insert(slot, missing.clone());
+                        Compiled::Need(&missing)
+                    } else {
+                        store.insert(slot);
+                        Compiled::Record(&record)
+                    };
+                    parent.compiled(slot, ended, now, &mut out).map_err(harness)?;
+                }
+                3 if !world.makes.is_empty() => {
+                    let made = world.makes.remove(tape.index(world.makes.len(), "made"));
+                    world.made.insert(made);
+                    parent.made(made, Ok(()), &mut out).map_err(harness)?;
+                }
+                _ => continue,
+            }
+            world.see(&mut out, failing)?;
+            world.never_starved()?;
+        }
+        oracle(world.waiting.is_empty(), || {
+            format!("{} threads were never answered: {:?}", world.waiting.len(), world.waiting)
+        })?;
+        oracle(world.starts == 1, || format!("the start was answered {} times", world.starts))
+    })
 }
 
 /// The invariant: at most one compile per function is in flight, a compile resumes only after all lacking records are ready, and a single compile failure fails only its own callers.
@@ -236,44 +242,50 @@ struct Started {
 }
 
 fn start_once(tape: &Tape, needed: &[SlotId], image: Option<&[Placement]>) -> Result<Started, Broke> {
-    let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
-    let mut parent = Parent::new(&functions(), config, blaze_own::testing::heap().alloc()).map_err(harness)?;
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    let mut lookups = Vec::new();
-    let mut pending = Vec::new();
-    let see = |out: &mut AVec<'static, Effect>, lookups: &mut Vec<SlotId>, pending: &mut Vec<SlotId>| {
-        for effect in out.drain(..) {
-            match effect {
-                Effect::Lookup { slot, .. } => {
-                    lookups.push(slot);
-                    pending.push(slot);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
+        let mut parent = LinearGuard::new(
+            Parent::new(&functions(), config, &alloc).map_err(harness)?,
+            |p| p.free(&alloc),
+        );
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut lookups = Vec::new();
+        let mut pending = Vec::new();
+        let see = |out: &mut AVec<'static, Effect>, lookups: &mut Vec<SlotId>, pending: &mut Vec<SlotId>| {
+            for effect in out.drain(..) {
+                match effect {
+                    Effect::Lookup { slot, .. } => {
+                        lookups.push(slot);
+                        pending.push(slot);
+                    }
+                    Effect::Compile { slot, .. } => return Err(Broke::Harness(format!("slot {} compiled with every record stored", slot.0))),
+                    _ => {}
                 }
-                Effect::Compile { slot, .. } => return Err(Broke::Harness(format!("slot {} compiled with every record stored", slot.0))),
-                _ => {}
             }
-        }
-        Ok(())
-    };
-    parent.warm(image, &mut out).map_err(harness)?;
-    oracle(out.iter().all(|effect| matches!(effect, Effect::Lookup { .. })), || format!("warm did more than look up: {out:?}"))?;
-    see(&mut out, &mut lookups, &mut pending)?;
-    let warmed = lookups.len();
-    parent.start(needed, &[], Nanos(0), &mut out).map_err(harness)?;
-    see(&mut out, &mut lookups, &mut pending)?;
-    let mut answered = 0;
-    while !pending.is_empty() {
-        // A warm run's first lookups are answered in the one pass's order; any order else.
-        let at = if answered < warmed { 0 } else { tape.index(pending.len(), "answered") };
-        answered += 1;
-        let slot = pending.remove(at);
-        let callees = callees_of(slot);
-        let found = Found { fast: code_of(slot), callees: &callees, optimized: None };
-        parent.looked(slot, Some(found), &mut out).map_err(harness)?;
+            Ok(())
+        };
+        parent.warm(image, &mut out).map_err(harness)?;
+        oracle(out.iter().all(|effect| matches!(effect, Effect::Lookup { .. })), || format!("warm did more than look up: {out:?}"))?;
         see(&mut out, &mut lookups, &mut pending)?;
-    }
-    parent.ended(&mut out);
-    let wrote = out.iter().any(|effect| matches!(effect, Effect::WriteImage));
-    Ok(Started { lookups, warmed, image: parent.image().to_vec(), wrote })
+        let warmed = lookups.len();
+        parent.start(needed, &[], Nanos(0), &mut out).map_err(harness)?;
+        see(&mut out, &mut lookups, &mut pending)?;
+        let mut answered = 0;
+        while !pending.is_empty() {
+            // A warm run's first lookups are answered in the one pass's order; any order else.
+            let at = if answered < warmed { 0 } else { tape.index(pending.len(), "answered") };
+            answered += 1;
+            let slot = pending.remove(at);
+            let callees = callees_of(slot);
+            let found = Found { fast: code_of(slot), callees: &callees, optimized: None };
+            parent.looked(slot, Some(found), &mut out).map_err(harness)?;
+            see(&mut out, &mut lookups, &mut pending)?;
+        }
+        parent.ended(&mut out);
+        let wrote = out.iter().any(|effect| matches!(effect, Effect::WriteImage));
+        Ok(Started { lookups, warmed, image: parent.image().to_vec(), wrote })
+    })
 }
 
 /// A run from the startup image asks for exactly the records a run without one does, each once,
@@ -305,26 +317,32 @@ fn a_run_with_an_image_asks_for_the_same_records_only_earlier_and_in_one_pass() 
 /// next caller.
 #[test]
 fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
-    let functions = [Function { instance: InstanceKey(key(0)), code: CodeId(key(100)) }];
-    let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 8 };
-    let mut parent = Parent::new(&functions, config, blaze_own::testing::heap().alloc()).expect("a parent");
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    parent.start(&[], &[], Nanos(0), &mut out).expect("started");
-    out.clear();
-    parent.need(ThreadId(1), SlotId(0), Nanos(0), &mut out).expect("needed");
-    parent.looked(SlotId(0), None, &mut out).expect("looked");
-    out.clear();
-    parent.tick(Nanos(11), &mut out);
-    let failed = out.iter().any(|effect| {
-        matches!(effect, Effect::Answer { answer: Answer::Failed(error), .. }
-            if matches!(error.why, Why::Overran { .. }))
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let functions = [Function { instance: InstanceKey(key(0)), code: CodeId(key(100)) }];
+        let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 8 };
+        let mut parent = LinearGuard::new(
+            Parent::new(&functions, config, &alloc).expect("a parent"),
+            |p| p.free(&alloc),
+        );
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        parent.start(&[], &[], Nanos(0), &mut out).expect("started");
+        out.clear();
+        parent.need(ThreadId(1), SlotId(0), Nanos(0), &mut out).expect("needed");
+        parent.looked(SlotId(0), None, &mut out).expect("looked");
+        out.clear();
+        parent.tick(Nanos(11), &mut out);
+        let failed = out.iter().any(|effect| {
+            matches!(effect, Effect::Answer { answer: Answer::Failed(error), .. }
+                if matches!(error.why, Why::Overran { .. }))
+        });
+        assert!(failed, "the asker was not failed past the bound: {out:?}");
+        out.clear();
+        let record = FastRecord { code: CodeRef(key(5)), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+        parent.compiled(SlotId(0), Compiled::Record(&record), Nanos(12), &mut out).expect("a late end");
+        assert!(out.iter().any(|effect| matches!(effect, Effect::Publish { .. })), "{out:?}");
+        out.clear();
+        parent.need(ThreadId(2), SlotId(0), Nanos(13), &mut out).expect("needed again");
+        assert!(matches!(out.as_slice(), [Effect::Answer { answer: Answer::Code { .. }, .. }]), "{out:?}");
     });
-    assert!(failed, "the asker was not failed past the bound: {out:?}");
-    out.clear();
-    let record = FastRecord { code: CodeRef(key(5)), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
-    parent.compiled(SlotId(0), Compiled::Record(&record), Nanos(12), &mut out).expect("a late end");
-    assert!(out.iter().any(|effect| matches!(effect, Effect::Publish { .. })), "{out:?}");
-    out.clear();
-    parent.need(ThreadId(2), SlotId(0), Nanos(13), &mut out).expect("needed again");
-    assert!(matches!(out.as_slice(), [Effect::Answer { answer: Answer::Code { .. }, .. }]), "{out:?}");
 }

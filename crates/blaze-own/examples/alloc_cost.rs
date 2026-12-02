@@ -25,7 +25,10 @@ use std::{
     time::Instant,
 };
 
-use blaze_own::{Alloc, AllocFailure, Box, CloneIn, CollectIn, Erased, Soa, Vec, VecDeque};
+use blaze_own::{
+    Alloc, AllocFailure, Box, BrandedAlloc, CloneIn, CollectIn, Erased, UnmanagedSoa, Vec,
+    VecDeque, with_brand,
+};
 
 /// A bump allocator over one buffer, like a task's frame: the newest block is freed, grown and
 /// shrunk in place; older frees wait for `reset`.
@@ -207,12 +210,6 @@ fn fast_paths() {
     let plain_vec = Vec::from_slice_in(&plain_words, Global);
     let byte_vec = Vec::from_slice_in(&bytes, Global);
     let plain_byte_vec = Vec::from_slice_in(&plain_bytes, Global);
-    let mut fast_rows: Soa<(u8, u32), Global> = Soa::new_in(Global);
-    let mut plain_rows: Soa<(Plain<u8>, u32), Global> = Soa::new_in(Global);
-    for k in 0..VALUES {
-        fast_rows.push((k as u8, k as u32));
-        plain_rows.push((Plain(k as u8), k as u32));
-    }
 
     println!();
     println!("ns per value, fast path against the generic way ({VALUES} values a call, Global)");
@@ -281,11 +278,30 @@ fn fast_paths() {
         best(|| per_value(|| drop(black_box(black_box(&byte_vec).scan_for(&3))))),
         best(|| per_value(|| drop(black_box(black_box(&plain_byte_vec).scan_for(&Plain(3)))))),
     );
-    row(
-        "Soa<(u8, u32)> clone_in",
-        best(|| per_value(|| drop(black_box(black_box(&fast_rows).clone_in(Global))))),
-        best(|| per_value(|| drop(black_box(black_box(&plain_rows).clone_in(Global))))),
-    );
+    with_brand(|brand| {
+        let global = BrandedAlloc::new(Global, brand);
+        let mut fast_rows: UnmanagedSoa<'_, (u8, u32)> = UnmanagedSoa::new();
+        let mut plain_rows: UnmanagedSoa<'_, (Plain<u8>, u32)> = UnmanagedSoa::new();
+        for k in 0..VALUES {
+            fast_rows.push(&global, (k as u8, k as u32));
+            plain_rows.push(&global, (Plain(k as u8), k as u32));
+        }
+        row(
+            "UnmanagedSoa<(u8, u32)> clone_in",
+            best(|| per_value(|| {
+                let copy = black_box(&fast_rows).clone_in(&global);
+                black_box(&copy);
+                copy.free(&global);
+            })),
+            best(|| per_value(|| {
+                let copy = black_box(&plain_rows).clone_in(&global);
+                black_box(&copy);
+                copy.free(&global);
+            })),
+        );
+        fast_rows.free(&global);
+        plain_rows.free(&global);
+    });
     let ring = std::cell::RefCell::new((VecDeque::with_capacity_in(VALUES, Global), VecDeque::with_capacity_in(VALUES, Global)));
     ring.borrow_mut().0.extend(words.iter().copied());
     row(

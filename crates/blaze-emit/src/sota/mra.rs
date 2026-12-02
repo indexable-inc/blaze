@@ -33,7 +33,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
@@ -3008,6 +3008,7 @@ impl BlockRaFlags {
 }
 
 blaze_own::soa! {
+    unmanaged
     #[derive(Clone, Copy)]
     struct BlockRaRow, BlockRaSoa, BlockRaRef {
         lin_range: (u32, u32) => lin_ranges / lin_ranges_mut,
@@ -3018,6 +3019,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     #[derive(Clone, Copy)]
     struct BlockPhysRow, BlockPhysSoa, BlockPhysRef {
         col0: u64 => col0 / col0_mut,
@@ -3028,6 +3030,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     #[derive(Clone, Copy)]
     struct VRegRaRow, VRegRaSoa, VRegRaRef {
         def_stamp: u32 => def_stamps / def_stamps_mut,
@@ -3080,13 +3083,19 @@ pub fn allocate_mfunc<'a>(
         func.rebuild_cfg(alloc);
     }
 
+    with_brand(|brand| -> Result<MRaOut, MRaError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+
     // -------------------------------------------------------------------------
     // Phase 1: Linearize instructions in `block_order` & inspect calls / SP / FP
     // -------------------------------------------------------------------------
-    let mut block_ra: BlockRaSoa<Alloc<'a>> = BlockRaSoa::from_elem_in(
-        BlockRaRow { lin_range: (0, 0), ord_pos: NONE_U32, flags: BlockRaFlags::NONE, is_hot: false },
-        n_blocks,
-        alloc,
+    let mut block_ra = LinearGuard::new(
+        BlockRaSoa::from_elem_in(
+            &balloc,
+            BlockRaRow { lin_range: (0, 0), ord_pos: NONE_U32, flags: BlockRaFlags::NONE, is_hot: false },
+            n_blocks,
+        ),
+        |v| v.free(&balloc),
     );
     let (block_lin_range, block_ord_pos, block_flags, block_is_hot) = block_ra.columns_mut();
 
@@ -3165,10 +3174,13 @@ pub fn allocate_mfunc<'a>(
     // -------------------------------------------------------------------------
     // Phase 2: Forward `phys_def_reach` + Bounded Backward Liveness (`VReg` & `PReg`)
     // -------------------------------------------------------------------------
-    let mut block_phys: BlockPhysSoa<Alloc<'a>> = BlockPhysSoa::from_elem_in(
-        BlockPhysRow { col0: 0, col1: 0, col2: 0, col3: 0 },
-        n_blocks,
-        alloc,
+    let mut block_phys = LinearGuard::new(
+        BlockPhysSoa::from_elem_in(
+            &balloc,
+            BlockPhysRow { col0: 0, col1: 0, col2: 0, col3: 0 },
+            n_blocks,
+        ),
+        |v| v.free(&balloc),
     );
     let (phys_reach_in, phys_reach_out, block_phys_gen, block_phys_kill) = block_phys.columns_mut();
 
@@ -3267,18 +3279,24 @@ pub fn allocate_mfunc<'a>(
     // Prune liveness to upward-exposed (cross-block) `VReg`s and compute per-block `PReg` use/def
     // masks in one pass. A `VReg` never upward-exposed in any block is strictly block-local and
     // can never appear in `live_in` or `live_out` of any block.
-    let mut vreg_ra: VRegRaSoa<Alloc<'a>> = VRegRaSoa::with_capacity_in(n_vregs, alloc);
+    let mut vreg_ra = LinearGuard::new(
+        VRegRaSoa::with_capacity_in(&balloc, n_vregs),
+        |v| v.free(&balloc),
+    );
     for &cls in func.vreg_class.iter() {
-        vreg_ra.push(VRegRaRow {
-            def_stamp: 0,
-            use_stamp: 0,
-            to_global: NONE_U32,
-            meta: VRegMeta::new(cls),
-            range_head: NONE_U32,
-            alloc_loc: AllocLoc::Unassigned,
-            copy_cursor: 0,
-            copy_edge_len: 0,
-        });
+        vreg_ra.push(
+            &balloc,
+            VRegRaRow {
+                def_stamp: 0,
+                use_stamp: 0,
+                to_global: NONE_U32,
+                meta: VRegMeta::new(cls),
+                range_head: NONE_U32,
+                alloc_loc: AllocLoc::Unassigned,
+                copy_cursor: 0,
+                copy_edge_len: 0,
+            },
+        );
     }
     let (
         def_stamp,
@@ -4805,6 +4823,7 @@ pub fn allocate_mfunc<'a>(
         used_callee_saved_fps,
         spill_bytes,
         stats,
+    })
     })
 }
 

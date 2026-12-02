@@ -45,6 +45,7 @@ pub(super) fn id_col_bound(rows: usize) -> usize {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Columnar write buffer for `ItemsRecord`'s item metadata (12 fields, 1 allocation).
     pub(super) struct ItemCol, ItemColsBuf, ItemColRef {
         pub module: u64 => modules / modules_mut,
@@ -63,6 +64,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Columnar write buffer for `ItemsRecord`'s member metadata (6 fields, 1 allocation).
     pub(super) struct MemberCol, MemberColsBuf, MemberColRef {
         pub code: u64 => codes / codes_mut,
@@ -75,6 +77,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Columnar write buffer for `ItemsRecord`'s impl metadata (9 fields, 1 allocation).
     pub(super) struct ImplCol, ImplColsBuf, ImplColRef {
         pub module: u64 => modules / modules_mut,
@@ -90,6 +93,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Columnar write buffer for `ItemsRecord`'s impl bucket index (4 fields, 1 allocation).
     pub(super) struct BucketCol, BucketColsBuf, BucketColRef {
         pub meta: u64 => metas / metas_mut,
@@ -100,6 +104,7 @@ blaze_own::soa! {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Columnar write buffer for `ItemsRecord`'s variant table (2 fields, 1 allocation).
     pub(super) struct VariantCol, VariantColsBuf, VariantColRef {
         pub owner: [u8; 32] => owners / owners_mut,

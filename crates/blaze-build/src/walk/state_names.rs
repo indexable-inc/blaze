@@ -177,7 +177,7 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
     }
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Before task `t` runs: its expression is the one the slots and values it makes come from.
     pub(super) fn note_task(&mut self, t: &Task) {
         let Some(x) = task_expr(t) else { return };

@@ -229,6 +229,31 @@ pub trait FrontEnd {
     fn fn_lang(&self, l: FnLang) -> Option<ItemKey>;
     /// The `drop` lang trait and its `drop` fn.
     fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)>;
+    /// The `#[blaze::drop_with]` lang trait and its `drop_with` fn.
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        None
+    }
+    /// Whether ADT `adt` carries `#[blaze::linear]`.
+    fn adt_is_linear(&self, _adt: ItemKey) -> bool {
+        false
+    }
+    /// The type table holding [`Self::drop_with_impls`] pattern `PTy`s (may be live `store.tys`
+    /// after `make_asked` fills impl headers on demand).
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.types()
+    }
+    /// Returns all `DropWith<C>` impl patterns registered for `shape` (all pattern `PTy`s in
+    /// [`Self::drop_with_types`]). Returns `Err(ResolveError::Missing(_))` when impls for `shape`
+    /// have not been loaded yet (so the caller can invoke [`Self::make_asked`] and retry).
+    fn drop_with_impls<'a>(
+        &self,
+        _i: usize,
+        _drop_with_trait: ItemKey,
+        _shape: blaze_typeck::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        Ok(blaze_own::Vec::new_in(alloc))
+    }
     /// The item core marks as `item`: `Ok(None)` where the program's crates mark none; a
     /// marked item the front end cannot read is a refusal naming it, never a panic.
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal>;

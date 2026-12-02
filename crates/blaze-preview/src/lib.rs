@@ -387,8 +387,7 @@ fn preview_toml<'a>(
     limits: PreviewLimits,
     alloc: Alloc<'a>,
 ) -> Option<PreviewBody<'a>> {
-    let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::SHIPPED, alloc).ok()?;
-    let val = doc.to_value_in(alloc);
+    let val = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| doc.to_value_in(alloc)).ok()?;
     preview_data_value(label, &val, limits, alloc)
 }
 

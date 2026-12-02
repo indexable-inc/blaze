@@ -912,7 +912,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             inner_inbounds: acc.inner_inbounds,
         };
         let accesses_disjoint = |a: &IndexedAccess, b: &IndexedAccess| -> bool {
-            provably_noalias_loop_accesses_with_escape::<A>(
+            provably_noalias_loop_accesses_with_escape(
                 view,
                 to_loop_acc(a),
                 to_loop_acc(b),

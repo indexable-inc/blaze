@@ -25,7 +25,6 @@
 //! (rule 21). Fetching, verifying and unpacking the archive is blaze-fetch's `native`. Pure:
 //! text in, a table or a refusal out.
 
-use core::alloc::Allocator;
 use core::fmt;
 use core::ops::Range;
 
@@ -126,14 +125,14 @@ impl core::error::Error for NativeRefused<'_> {}
 impl<'a> NativeInputs<'a> {
     /// The native inputs `manifest` (the workspace root's, already read) declares; none when it
     /// has no `[workspace.metadata.blaze.native]`.
-    pub fn read<A: Allocator>(manifest: &Document<'_, A>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
+    pub fn read(manifest: &Document<'_, '_>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
         let mut inputs = Vec::new_in(alloc);
         let root = manifest.root();
         let Some(table) = root.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("blaze")).and_then(|b| b.get("native")) else {
             return Ok(NativeInputs { inputs });
         };
         let value = table.to_value_in(alloc);
-        let refuse = |at: &blaze_toml::Item<'_, '_, A>, error: ShapeError<Alloc<'a>>| {
+        let refuse = |at: &blaze_toml::Item<'_, '_, '_>, error: ShapeError<Alloc<'a>>| {
             let (line, column) = at.line_col();
             NativeRefused { line, column, span: at.span(), error }
         };

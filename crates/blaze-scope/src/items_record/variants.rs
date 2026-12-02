@@ -17,7 +17,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, with_brand};
 use blaze_surface::RecordBytes;
 
 use super::cols::{OptId, OptInt, VariantCol, VariantColsBuf, encode_opt_id, encode_opt_u64, id_col_bound, int_col_bound, patch_dir, read_dir};
@@ -90,15 +90,22 @@ pub(super) fn append<'a>(out: &mut RecordBytes<'_>, enums: &HashMap<ItemKey, AVe
         let dir_at = out.len();
         put32(out, 0);
         put32(out, 0);
-        let mut buf = VariantColsBuf::with_capacity_in(rows.len(), alloc);
-        for (variant, owner, index) in rows.iter() {
-            out.extend_from_slice(&variant.0.0);
-            buf.push(VariantCol { owner: owner.0.0, index: u64::from(*index) });
-        }
-        let mut scratch = AVec::with_capacity_in(id_col_bound(rows.len()), alloc);
-        let enum_len = encode_opt_id(buf.owners(), "the variant table's enum keys", alloc, &mut scratch, out)?;
-        let idx_len = encode_opt_u64(buf.indices(), 0, "the variant table's indices", alloc, &mut scratch, out)?;
-        patch_dir(out, dir_at, [enum_len, idx_len]);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut buf = LinearGuard::new(
+                VariantColsBuf::with_capacity_in(&balloc, rows.len()),
+                move |b| b.free(&balloc),
+            );
+            for (variant, owner, index) in rows.iter() {
+                out.extend_from_slice(&variant.0.0);
+                buf.push(&balloc, VariantCol { owner: owner.0.0, index: u64::from(*index) });
+            }
+            let mut scratch = AVec::with_capacity_in(id_col_bound(rows.len()), alloc);
+            let enum_len = encode_opt_id(buf.owners(), "the variant table's enum keys", alloc, &mut scratch, out)?;
+            let idx_len = encode_opt_u64(buf.indices(), 0, "the variant table's indices", alloc, &mut scratch, out)?;
+            patch_dir(out, dir_at, [enum_len, idx_len]);
+            Ok(())
+        })?;
     }
     let field = 8 + 4 * F_VARIANTS_COUNT;
     out[field..field + 4].copy_from_slice(&count.to_le_bytes());

@@ -31,7 +31,7 @@ use blaze_lir::{
     lto::tarjan_sccs,
     ty::Form,
 };
-use blaze_own::{Soa, Vec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 /// AAPCS64 C-ABI argument GPR cap (`x0..x7`).
@@ -292,7 +292,12 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     let max_fast_ret = opts.max_fast_returns.min(MAX_HW_FAST_RETS);
 
     // Single-slab per-function table (`n + 1` rows so CSR offset columns have length `n + 1`).
-    let mut fn_abi: Soa<FnAbiRow<A>, A> = Soa::with_capacity_in(n + 1, alloc);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut fn_abi = LinearGuard::new(
+        UnmanagedSoa::<FnAbiRow<A>>::with_capacity_in(&balloc, n + 1),
+        |v| v.free(&balloc),
+    );
 
     // Phase 1: Classify baseline convention per function (Rule 1 ABI safety + Rule 2 ColdPreserveAll).
     for input in fns {
@@ -306,8 +311,24 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         } else {
             CallConvKind::InternalFast
         };
-        fn_abi.push((
-            conv,
+        fn_abi.push(
+            &balloc,
+            (
+                conv,
+                0,
+                0,
+                0,
+                0,
+                Vec::new_in(alloc),
+                DEFAULT_SCRATCH_GPR_ORDER,
+                DEFAULT_SCRATCH_FP_ORDER,
+            ),
+        );
+    }
+    fn_abi.push(
+        &balloc,
+        (
+            CallConvKind::CAbi,
             0,
             0,
             0,
@@ -315,18 +336,8 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             Vec::new_in(alloc),
             DEFAULT_SCRATCH_GPR_ORDER,
             DEFAULT_SCRATCH_FP_ORDER,
-        ));
-    }
-    fn_abi.push((
-        CallConvKind::CAbi,
-        0,
-        0,
-        0,
-        0,
-        Vec::new_in(alloc),
-        DEFAULT_SCRATCH_GPR_ORDER,
-        DEFAULT_SCRATCH_FP_ORDER,
-    ));
+        ),
+    );
 
     // Phase 2: Build deterministic CSR forward call graph, reverse caller lists, and Tarjan SCCs.
     let mut adj: Vec<u32, A> = Vec::with_capacity_in(n.saturating_mul(2), alloc);
@@ -500,6 +511,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     }
 
     ModuleAbiPlan { plans, stats }
+    })
 }
 
 /// Deduplicates `adj[edge_start..]` in ascending order in place.
@@ -1328,6 +1340,7 @@ impl PinFlags {
 }
 
 blaze_own::soa! {
+    unmanaged
     #[derive(Clone, Copy)]
     struct PinNodeRow, PinNodeSoa, PinNodeRef {
         parent: usize => parents / parents_mut,
@@ -1387,10 +1400,15 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     };
 
     // Single-slab per-node table: union-find parent, normalized root, and 6 packed boolean flags.
-    let mut pin_nodes = PinNodeSoa::from_elem_in(
-        PinNodeRow { parent: 0, comp_root: 0, flags: PinFlags(PinFlags::VALID) },
-        node_count,
-        alloc,
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut pin_nodes = LinearGuard::new(
+        PinNodeSoa::from_elem_in(
+            &balloc,
+            PinNodeRow { parent: 0, comp_root: 0, flags: PinFlags(PinFlags::VALID) },
+            node_count,
+        ),
+        |v| v.free(&balloc),
     );
     let (parents, comp_roots, flags) = pin_nodes.columns_mut();
     for (i, slot) in parents.iter_mut().enumerate() {
@@ -1565,6 +1583,7 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     }
 
     total_pinned
+    })
 }
 
 #[cfg(test)]

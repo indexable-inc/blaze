@@ -50,7 +50,7 @@ use super::super::{Shape, V, Walk, malformed};
 use super::At;
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Binds `v`, the binder's own value of pattern `root`'s type, to irrefutable pattern
     /// `root`, by a work list. Every form outside "Refutability"'s irrefutable ones, and every
     /// irrefutable one not built here, is refused by name.

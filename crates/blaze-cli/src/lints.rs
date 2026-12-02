@@ -191,33 +191,35 @@ impl Lints {
 /// none named is [`Step::Rust`]) and the rules `lints-add` adds to it (absent: none). A bad value
 /// or an unknown name is refused by name, never read as the default or skipped (rule 3).
 pub fn lints_of(manifest: &str) -> Result<Lints, StepError> {
-    let doc = blaze_toml::Document::parse_in(manifest, blaze_toml::Limits::CARGO, Global).map_err(|_| StepError::Manifest)?;
-    let blaze = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze"));
-    let step = match blaze.and_then(|it| it.get("lints")) {
-        None => Step::Rust,
-        Some(item) => {
-            let (line, column) = item.line_col();
-            let name = item.as_str().ok_or(StepError::NotAString { line, column })?;
-            Step::from_name(name).ok_or(StepError::NoSuchStep { line, column })?
-        }
-    };
-    let mut rules = step.rules();
-    if let Some(added) = blaze.and_then(|it| it.get("lints-add")) {
-        let (line, column) = added.line_col();
-        if !added.is_array() {
-            return Err(StepError::AddNotAnArray { line, column });
-        }
-        for entry in added.children() {
-            let (line, column) = entry.line_col();
-            let word = entry.as_str().ok_or(StepError::AddNotAString { line, column })?;
-            let rule = Rule::from_name(word).ok_or_else(|| StepError::NoSuchRule { line, column, word: blaze_own::String::from_str_in(word, Global) })?;
-            if rule.typed() {
-                return Err(StepError::TypedRule { line, column, rule });
+    blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, Global, |doc| {
+        let blaze = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze"));
+        let step = match blaze.and_then(|it| it.get("lints")) {
+            None => Step::Rust,
+            Some(item) => {
+                let (line, column) = item.line_col();
+                let name = item.as_str().ok_or(StepError::NotAString { line, column })?;
+                Step::from_name(name).ok_or(StepError::NoSuchStep { line, column })?
             }
-            rules = rules.with(rule);
+        };
+        let mut rules = step.rules();
+        if let Some(added) = blaze.and_then(|it| it.get("lints-add")) {
+            let (line, column) = added.line_col();
+            if !added.is_array() {
+                return Err(StepError::AddNotAnArray { line, column });
+            }
+            for entry in added.children() {
+                let (line, column) = entry.line_col();
+                let word = entry.as_str().ok_or(StepError::AddNotAString { line, column })?;
+                let rule = Rule::from_name(word).ok_or_else(|| StepError::NoSuchRule { line, column, word: blaze_own::String::from_str_in(word, Global) })?;
+                if rule.typed() {
+                    return Err(StepError::TypedRule { line, column, rule });
+                }
+                rules = rules.with(rule);
+            }
         }
-    }
-    Ok(Lints { step, rules })
+        Ok(Lints { step, rules })
+    })
+    .map_err(|_| StepError::Manifest)?
 }
 
 /// What the checkout at `root` lints with: its root `Cargo.toml` read (in `frame`) and

@@ -76,7 +76,7 @@ fn offset_by((p, off): (Value, i32), by: u32) -> Result<(Value, i32), BuildError
     Ok((p, off))
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Adjustment `n` of `e`, an unsizing of the value on top (a thin or wide pointer, or a
     /// struct holding one, any depth): the target value is built in a fresh temporary: the
     /// other fields moved to their offsets in the target, then the pointer's two words.

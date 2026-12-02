@@ -25,7 +25,7 @@ use super::{NO_EXPR, Shape, Task, Walk, malformed};
 use crate::BuildError;
 use crate::layout::Variants;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Marks every pattern declared inside closure or coroutine `owner` (its own parameters, its
     /// local bindings, and any nested closures'/blocks' parameters and locals), matching
     /// `blaze-typeck/src/capture_places.rs` `mark_owner_bound`.

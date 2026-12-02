@@ -413,6 +413,9 @@ pub enum LangItem {
     Soa,
     /// `blaze_own::UnmanagedSoa<'id, C>` (`#[lang = "blaze_unmanaged_soa"]`): zero-stored-allocator SoA container.
     UnmanagedSoa,
+    /// `blaze_own::DropWith<C>` (`#[blaze::drop_with]` / `#[lang = "blaze_drop_with"]`): contextual
+    /// teardown trait for `#[blaze::linear]` types. Last, so earlier items keep their content hashes.
+    DropWith,
 }
 
 impl LangItem {
@@ -448,7 +451,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 109] = {
+    pub const ALL: [LangItem; 110] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -461,7 +464,7 @@ impl LangItem {
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
             GpuUniform, GpuSubgroupUniform, GpuVarying,
-            Soa, UnmanagedSoa,
+            Soa, UnmanagedSoa, DropWith,
         ]
     };
 

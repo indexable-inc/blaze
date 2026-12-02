@@ -376,10 +376,7 @@ impl fmt::Display for CliError {
                 blaze_cli_spec::blaze_app::render_usage(f)?;
                 write!(f, ": {what}")
             }
-            CliError::UsageText(what) => {
-                blaze_cli_spec::blaze_app::render_usage(f)?;
-                write!(f, ": {what}")
-            }
+            CliError::UsageText(what) => f.write_str(what.as_str()),
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
@@ -964,6 +961,30 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // `Ran` is made only from `Program`, whose every constructor is a manifest refusal; a trap
     // in the program's own process is the run loop's words, run_loop.rs `LoopError`.)
     match command(cx, &args, &fs, env.as_ref(), net.as_ref(), &host, clock, &mut rng, &out, &err, &mut phases, heap) {
+        Err(error) if matches!(error, CliError::UsageText(_) | CliError::NoSuchCommand { .. }) => {
+            let exit = if starts_a_program { Status(program::NOT_RUN) } else { Status::FAILED };
+            match try_write_cli_parse_error(cx, &args, env.as_ref(), &err) {
+                Ok(true) => {
+                    bstd::error::ignored(error, Ignore::SaidOnStderr);
+                    Ok(exit)
+                }
+                Ok(false) if starts_a_program => match err.line(cx, format_args!("error: {error}")) {
+                    Ok(()) => {
+                        bstd::error::ignored(error, Ignore::SaidOnStderr);
+                        Ok(exit)
+                    }
+                    Err(unsaid) => {
+                        bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                        Err(Error::from(error))
+                    }
+                },
+                Ok(false) => Err(Error::from(error)),
+                Err(unsaid) => {
+                    bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                    Err(Error::from(error))
+                }
+            }
+        }
         // D86 and the ladder's L6: any failure of `run` or `test` before the program starts
         // (manifest, check, build, start, or a stub that stopped it) exits `program::NOT_RUN`,
         // never 1, which a program's `main` returning `Err` also exits with (std's
@@ -986,6 +1007,27 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         }
         other => other.map_err(Error::from),
     }
+}
+
+/// Re-parse `args` against `BLAZE_APP` to render a TTY-aware `bstd::cli` diagnostic (emerald/teal
+/// `╭─ fix ──╮` callout box on TTYs, clean box-free plain fallback off a TTY or under `NO_COLOR`)
+/// directly to `err`.
+fn try_write_cli_parse_error(
+    cx: &Cx,
+    args: &Args,
+    env: Option<&bstd::env::Env>,
+    err: &Out,
+) -> Result<bool, bstd::out::OutError> {
+    let frame = cx.frame();
+    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let tail = argv.as_slice().get(1..).unwrap_or(&[]);
+    let erased = blaze_own::Erased::new(frame);
+    let Err(cli_err) = bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, tail, erased.handle()) else {
+        return Ok(false);
+    };
+    bstd::cli::write_error(cx, err, env, &blaze_cli_spec::blaze_app::BLAZE_APP, tail, &cli_err)?;
+    Ok(true)
 }
 
 /// Where blaze's own words go (findings, notes, the closing line): standard output for `check`
@@ -1073,7 +1115,22 @@ fn command(
         return Err(CliError::NoSuchCommand { command: renamed.old, instead: renamed.message });
     }
     let Some(spec) = blaze_cli_spec::blaze_app::find_subcommand(sub) else {
-        return Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand { name: sub, suggestion: None }));
+        let frame = cx.frame();
+        let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+        argv.extend(args.each());
+        let erased = blaze_own::Erased::new(frame);
+        let cli_err = match bstd::cli::parse_in(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            argv.as_slice().get(1..).unwrap_or(&[]),
+            erased.handle(),
+        ) {
+            Err(err) => err,
+            Ok(_) => bstd::cli::CliError::UnknownSubcommand {
+                name: sub,
+                suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
+            },
+        };
+        return Err(parse_error_to_cli(cli_err));
     };
     if !matches!(spec.name, "warm-toolchain" | "__complete")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
@@ -1132,7 +1189,10 @@ fn command(
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
-        _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand { name: sub, suggestion: None })),
+        _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
+            name: sub,
+            suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
+        })),
     }
 }
 
@@ -3163,5 +3223,81 @@ mod tests {
         assert_eq!(diags[0].message.as_str(), "mismatched types");
         assert_eq!(diags[1].severity, blaze_api::DiagnosticSeverity::Note);
         assert_eq!(diags[1].message.as_str(), "checked 1 crate");
+    }
+
+    #[test]
+    fn cli_did_you_mean_suggestions_and_tty_vs_plain_rendering() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
+
+        // 1. Subcommand typos against real BLAZE_APP (`tun -> run`, `chek -> check`, `clena -> clean`).
+        for (typo, expected) in [("tun", "run"), ("chek", "check"), ("clena", "clean")] {
+            assert_eq!(
+                bstd::cli::parse_in(app, &[typo], alloc),
+                Err(bstd::cli::CliError::UnknownSubcommand { name: typo, suggestion: Some(expected) }),
+                "expected `{typo}` -> `{expected}`"
+            );
+        }
+
+        // 2. Flag typos against real BLAZE_APP (`--alow-unsafe`, `--alow-unsafe-script`, `--verbos`).
+        assert_eq!(
+            bstd::cli::parse_in(app, &["check", "--alow-unsafe"], alloc),
+            Err(bstd::cli::CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
+        );
+        assert_eq!(
+            bstd::cli::parse_in(app, &["check", "--alow-unsafe-script=cc"], alloc),
+            Err(bstd::cli::CliError::UnknownFlag {
+                flag: "alow-unsafe-script",
+                suggestion: Some("allow-unsafe-script"),
+            })
+        );
+        assert_eq!(
+            bstd::cli::parse_in(app, &["check", "--verbos"], alloc),
+            Err(bstd::cli::CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") })
+        );
+
+        // 3. Gibberish omits `Did you mean` cleanly.
+        assert_eq!(
+            bstd::cli::parse_in(app, &["zzzzzz"], alloc),
+            Err(bstd::cli::CliError::UnknownSubcommand { name: "zzzzzz", suggestion: None })
+        );
+
+        // 4. `blaze tun -- seize` renders the emerald/teal `╭─ fix ──╮` box on TTY and clean
+        //    box-free plain text off a TTY, preserving `-- seize`.
+        let tun_args = &["tun", "--", "seize"];
+        let tun_err = bstd::cli::parse_in(app, tun_args, alloc).expect_err("tun unknown");
+        let rich = bstd::cli::format_error_in(app, tun_args, &tun_err, bstd::cli::ErrorRenderOpts::RICH, alloc)
+            .expect("rich render");
+        assert!(bstd::ansi::has_ansi(rich.as_str()));
+        let rich_plain = bstd::ansi::strip_in(rich.as_str(), alloc).expect("strip");
+        assert!(rich_plain.as_str().contains("╭─ fix ─"), "\n{}", rich_plain.as_str());
+        assert!(rich_plain.as_str().contains("Did you mean   blaze run -- seize"), "\n{}", rich_plain.as_str());
+        assert!(!rich_plain.as_str().contains("bstd::cli:"), "\n{}", rich_plain.as_str());
+        assert!(!rich_plain.as_str().contains('`'), "\n{}", rich_plain.as_str());
+
+        let plain = bstd::cli::format_error_in(app, tun_args, &tun_err, bstd::cli::ErrorRenderOpts::PLAIN, alloc)
+            .expect("plain render");
+        assert!(!bstd::ansi::has_ansi(plain.as_str()));
+        assert!(!plain.as_str().contains('╭') && !plain.as_str().contains('│'));
+        assert!(plain.as_str().contains("error: unknown command `tun`"), "\n{}", plain.as_str());
+        assert!(plain.as_str().contains("fix: Did you mean `blaze run -- seize`"), "\n{}", plain.as_str());
+        assert!(!plain.as_str().contains("bstd::cli:"), "\n{}", plain.as_str());
+
+        // 5. End-to-end `try_write_cli_parse_error` in a simulated non-TTY world writes the clean
+        //    plain diagnostic with `Did you mean` directly to stderr.
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "tun", "--", "seize"].into_iter().map(Into::into).collect();
+        let io = Io::simulated(world);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let args = io.need_args().expect("args");
+        let env = io.env();
+        let err = io.need_err().expect("err");
+        assert!(try_write_cli_parse_error(&cx, &args, env.as_ref(), &err).expect("write"));
+        let stderr_bytes = io.script(|host| host.err.clone()).expect("a simulated host");
+        let stderr_out = std::string::String::from_utf8(stderr_bytes).expect("UTF-8");
+        assert!(!bstd::ansi::has_ansi(&stderr_out), "{stderr_out:?}");
+        assert!(stderr_out.contains("error: unknown command `tun`"), "{stderr_out:?}");
+        assert!(stderr_out.contains("fix: Did you mean `blaze run -- seize`"), "{stderr_out:?}");
+        assert!(!stderr_out.contains("bstd::cli:"), "{stderr_out:?}");
     }
 }

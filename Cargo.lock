@@ -1275,7 +1275,6 @@ dependencies = [
  "blaze-lex",
  "blaze-memchr",
  "blaze-own",
- "blaze-phf",
  "blaze-sim",
  "blaze-std",
  "blaze-surface",

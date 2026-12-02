@@ -13,7 +13,7 @@ mod solver;
 #[cfg(test)]
 mod solver_tests;
 
-use blaze_own::{Soa, Vec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use core::alloc::Allocator;
 
 #[cfg(test)]
@@ -729,8 +729,13 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
     // Full-CFG block DFS forest postorder (entry block first, then any disconnected blocks).
     // Smallest `post_rank` is backward topological order; `(nb - 1) - post_rank` is forward RPO.
     // Single SoA slab holds `(postorder, post_rank, visited)` for all `nb` blocks.
+    with_brand(|brand| -> Result<Facts<A>, Bound> {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let eb = flow.stmt_block[flow.entry().index()].index();
-    let mut block_order: Soa<(u32, u32, u8), A> = Soa::from_elem_in((0u32, 0u32, 0u8), nb, alloc);
+    let mut block_order = LinearGuard::new(
+        UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (0u32, 0u32, 0u8), nb),
+        move |s| s.free(&balloc),
+    );
     {
         let (postorder, post_rank, visited) = block_order.columns_mut();
         let mut post_len = 0usize;
@@ -779,8 +784,10 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
     if o > 0 {
         // Single SoA slab for per-local mapping columns: `(local_to_ol, local_to_dl, has_drop_origin)`.
-        let mut local_state: Soa<(u32, u32, u8), A> =
-            Soa::from_elem_in((u32::MAX, u32::MAX, 0u8), locals, alloc);
+        let mut local_state = LinearGuard::new(
+            UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (u32::MAX, u32::MAX, 0u8), locals),
+            move |s| s.free(&balloc),
+        );
         let (local_to_ol, local_to_dl, has_drop_origin) = local_state.columns_mut();
         // Project liveness to only locals whose types mention at least one origin.
         let mut ol_count = 0u32;
@@ -1456,6 +1463,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
         }
     }
     Ok(Facts { live, active, init })
+    })
 }
 
 /// Statement `s` invalidates loan `l` at its Start.
@@ -1516,6 +1524,144 @@ pub enum Kept {
     /// Neither was found: liveness said an origin holding the loan is live at the conflict, so
     /// one of the two must exist. Named, never dropped: the note says the invariant broke.
     Unfound,
+}
+
+/// Active borrow state of a lexical local at `Point::start(s)`, for contextual `DropWith<C>`
+/// unique-binding resolution.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum LocalBorrowState {
+    /// No active loan overlaps `local` at `s`.
+    Unborrowed,
+    /// At least one active shared loan overlaps `local` at `s` (and no active mutable loan).
+    SharedBorrowed,
+    /// At least one active exclusive (`Mut` or activated `TwoPhase`) loan overlaps `local` at `s`.
+    MutablyBorrowed,
+}
+
+/// Computes the active borrow state of `local` at `Point::start(s)`.
+///
+/// A loan `l` on `local` is active at `Point::start(s)` iff:
+/// 1. `l` is not a shallow borrow (`BorrowKind::Shallow`),
+/// 2. some origin reachable from `l.origin` in `flow.subsets` is live at `Point::start(s)`
+///    (`facts.is_live`), AND
+/// 3. `l`'s issuing borrow statement reaches `s` along a CFG path that does not kill `l`.
+pub fn local_borrow_state<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    s: Stmt,
+    local: Local,
+    alloc: A,
+) -> LocalBorrowState {
+    if flow.loans.is_empty() || s.index() >= flow.stmts.len() {
+        return LocalBorrowState::Unborrowed;
+    }
+    let at = Point::start(s);
+    let mut state = LocalBorrowState::Unborrowed;
+    let mut edges: Option<Vec<(Origin, Origin), A>> = None;
+    let mut o_seen: Vec<bool, A> = Vec::new_in(alloc);
+    let mut o_stack: Vec<Origin, A> = Vec::new_in(alloc);
+    let mut s_seen: Vec<bool, A> = Vec::new_in(alloc);
+    let mut s_queue: Vec<Stmt, A> = Vec::new_in(alloc);
+
+    for (i, row) in flow.loans.iter().enumerate() {
+        if row.kind == BorrowKind::Shallow || flow.place(row.place).local != local {
+            continue;
+        }
+        let loan = Loan(i as u32);
+        let loan_state = match row.kind {
+            BorrowKind::Mut => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
+            BorrowKind::Shallow => continue,
+        };
+        if loan_state <= state {
+            continue;
+        }
+        // (1) Check whether `row.origin` or any origin reachable via `flow.subsets` is live at `at`.
+        let mut live = facts.is_live(flow, at, row.origin);
+        if !live && !flow.subsets.is_empty() {
+            let e = edges.get_or_insert_with(|| subset_edges(flow, alloc));
+            let o_count = flow.origins as usize;
+            o_seen.clear();
+            o_seen.resize(o_count, false);
+            o_stack.clear();
+            if row.origin.index() < o_count {
+                o_seen[row.origin.index()] = true;
+                o_stack.push(row.origin);
+            }
+            while let Some(cur) = o_stack.pop() {
+                let start = e.partition_point(|&(a, _)| a < cur);
+                for &(a, b) in &e[start..] {
+                    if a != cur {
+                        break;
+                    }
+                    let bi = b.index();
+                    if bi < o_count && !o_seen[bi] {
+                        if facts.is_live(flow, at, b) {
+                            live = true;
+                            break;
+                        }
+                        o_seen[bi] = true;
+                        o_stack.push(b);
+                    }
+                }
+                if live {
+                    break;
+                }
+            }
+        }
+        if !live {
+            continue;
+        }
+        // (2) Find the statement that issued `loan` and check whether it reaches `s` without killing `loan`.
+        let Some(issue_stmt) = flow.stmts.iter().enumerate().find_map(|(idx, st)| match st.kind {
+            StmtKind::Assign { value: Value::Borrow { loan: l, .. }, .. } if l == loan => Some(Stmt(idx as u32)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if issue_stmt == s {
+            continue;
+        }
+        let n_stmts = flow.stmts.len();
+        s_seen.clear();
+        s_seen.resize(n_stmts, false);
+        s_queue.clear();
+        flow.for_each_succ(issue_stmt, |u| {
+            let ui = u.index();
+            if ui < n_stmts && !s_seen[ui] {
+                s_seen[ui] = true;
+                s_queue.push(u);
+            }
+        });
+        let mut reaches = false;
+        let mut head = 0usize;
+        while head < s_queue.len() {
+            let cur = s_queue[head];
+            head += 1;
+            if cur == s {
+                reaches = true;
+                break;
+            }
+            if kills(flow, cur, loan) {
+                continue;
+            }
+            flow.for_each_succ(cur, |u| {
+                let ui = u.index();
+                if ui < n_stmts && !s_seen[ui] {
+                    s_seen[ui] = true;
+                    s_queue.push(u);
+                }
+            });
+        }
+        if reaches {
+            state = loan_state;
+            if state == LocalBorrowState::MutablyBorrowed {
+                return state;
+            }
+        }
+    }
+    state
 }
 
 /// The parts of each `Invalidated` finding in `borrows`, in their order ([`LoanParts`]).
@@ -1753,6 +1899,8 @@ pub fn tier_one<A: Allocator + Copy>(
     if o == 0 {
         return Ok(TierOne::Accepted);
     }
+    with_brand(|brand| -> Result<TierOne, Bound> {
+    let balloc = BrandedAlloc::new(alloc, brand);
     let mut outgoing: Option<Csr<Origin, A>> = None;
 
     if nl > 0 {
@@ -1823,8 +1971,10 @@ pub fn tier_one<A: Allocator + Copy>(
             // Any origin that can globally reach a placeholder is live at every point; precompute
             // that set once in `O(O + E)` without allocating `O × L` matrices.
             // Single SoA slab holds `(visit_epoch, dead_at, reaches_placeholder)` for all `o` origins.
-            let mut origin_state: Soa<(u64, u32, u8), A> =
-                Soa::from_elem_in((0u64, u32::MAX, 0u8), o, alloc);
+            let mut origin_state = LinearGuard::new(
+                UnmanagedSoa::<(u64, u32, u8)>::from_elem_in(&balloc, (0u64, u32::MAX, 0u8), o),
+                move |s| s.free(&balloc),
+            );
             let (visit_epoch, dead_at, reaches_placeholder) = origin_state.columns_mut();
             let mut dfs_stack = Vec::new_in(alloc);
             let mut has_ph = false;
@@ -2018,7 +2168,10 @@ pub fn tier_one<A: Allocator + Copy>(
             let known_out = (plant != Plant::KnownIgnored && !flow.known.is_empty()).then(|| {
                 Csr::from_iter(o, flow.known.iter().map(|&(a, b)| (a.index(), b)), alloc)
             });
-            let mut ph_seen: Soa<(u32, u32), A> = Soa::from_elem_in((u32::MAX, u32::MAX), o, alloc);
+            let mut ph_seen = LinearGuard::new(
+                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (u32::MAX, u32::MAX), o),
+                move |s| s.free(&balloc),
+            );
             let (seen_reach, seen_known) = ph_seen.columns_mut();
             let mut stack = Vec::with_capacity_in(o, alloc);
             let mut reached_ph = Vec::with_capacity_in(placeholders.len(), alloc);
@@ -2065,6 +2218,7 @@ pub fn tier_one<A: Allocator + Copy>(
         }
     }
     Ok(TierOne::Accepted)
+    })
 }
 
 /// Location-sensitive loan and placeholder findings, in diagnostic order.

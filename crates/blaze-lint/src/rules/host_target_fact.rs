@@ -20,6 +20,7 @@
 //! are facts of the build, which the key holds). Test code is not read.
 
 use crate::rules::{HOST_GLUE, Kind, Module, Sink, View};
+use crate::sequences::{W_CFG, W_CFG_ATTR};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -39,6 +40,32 @@ pub(crate) const RULE: Module = Module {
 const MACRO: u8 = 0;
 const ATTR: u8 = 1;
 
+/// Fused single-pass entry point called from `Pass::on_word` for `cfg` / `cfg_attr`.
+#[inline]
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8) {
+    if word_id == W_CFG && view.punct(i + 1, b'!') && view.punct(i + 2, b'(') {
+        if let Some(close) = view.closing(i + 2)
+            && names_target(view, i + 3, close)
+        {
+            sink.report(view.span(i, close), MACRO);
+        }
+    } else if (word_id == W_CFG || word_id == W_CFG_ATTR) && view.punct(i + 1, b'(') {
+        if let Some(open) = attribute_start(view, i)
+            && let Some(close) = view.closing(i + 1)
+        {
+            let end = if word_id == W_CFG_ATTR {
+                first_comma(view, i + 2, close).unwrap_or(close)
+            } else {
+                close
+            };
+            if names_target(view, i + 2, end) {
+                let last = if view.punct(close + 1, b']') { close + 1 } else { close };
+                sink.report(view.span(open, last), ATTR);
+            }
+        }
+    }
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     if view.marked(HOST_GLUE) {
         return;
@@ -47,30 +74,11 @@ fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let mut i = 0;
     // Bounded: one turn per token.
     while i < n {
-        match view.ident(i) {
-            Some("cfg") if view.punct(i + 1, b'!') && view.punct(i + 2, b'(') => {
-                if let Some(close) = view.closing(i + 2)
-                    && names_target(view, i + 3, close)
-                {
-                    sink.report(view.span(i, close), MACRO);
-                }
-            }
-            Some(word @ ("cfg" | "cfg_attr")) if view.punct(i + 1, b'(') => {
-                if let Some(open) = attribute_start(view, i)
-                    && let Some(close) = view.closing(i + 1)
-                {
-                    // `cfg_attr`'s predicate ends at its first top-level comma.
-                    let end = match word {
-                        "cfg_attr" => first_comma(view, i + 2, close).unwrap_or(close),
-                        _ => close,
-                    };
-                    if names_target(view, i + 2, end) {
-                        let last = if view.punct(close + 1, b']') { close + 1 } else { close };
-                        sink.report(view.span(open, last), ATTR);
-                    }
-                }
-            }
-            _ => {}
+        if let Some(tok) = view.tok(i)
+            && tok.k == crate::engine::K::Ident
+            && (tok.word == W_CFG || tok.word == W_CFG_ATTR)
+        {
+            check_word(view, sink, i, tok.word);
         }
         i += 1;
     }
