@@ -611,6 +611,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<tc::Adt<'_>>> {
         self.again(|| self.adt_once(item))
     }
+    fn adt_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<tc::AdtHeader<'_>>> {
+        self.again(|| self.adt_header_once(item))
+    }
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         self.again(|| self.impls_of_once(trait_, shape))
     }
@@ -949,6 +952,28 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => self.want(item),
             _ => Ok(None),
         }
+    }
+
+    fn adt_header_once(&self, item: ItemKey) -> Fetch<Option<tc::AdtHeader<'_>>> {
+        if let Some(decl) = self.store.adt_declarations.get(&item) {
+            return Ok(Some(tc::AdtHeader {
+                kind: decl.kind,
+                generics: decl.generics,
+                always_sized: decl.always_sized,
+                variants: tc::AdtVariantNames::Names(&decl.variant_names),
+            }));
+        }
+        if let Some(local) = self.store.locals.head(item)
+            && matches!(local.kind, super::locals::LocalKind::Struct | super::locals::LocalKind::Enum | super::locals::LocalKind::Union)
+        {
+            return self.store_want(Want::Head(local.lib));
+        }
+        if let Some(lib) = self.keys.library_in(self.names, item)
+            && matches!(self.resolver().detail(lib), Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union))
+        {
+            return self.store_want(Want::Head(lib));
+        }
+        Ok(None)
     }
 
     /// Whose impls this world's trait questions see (buckets.rs [`Seen`]): checking a body

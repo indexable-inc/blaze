@@ -424,3 +424,104 @@ fn main() {}
     let got = check_fns(TEXT, &["h", "k", "k_wide"]);
     expect("expansion type", &got, &[true, true, false]);
 }
+
+/// Issue #2915: `[u8; Self::LEN]` in a struct field when `LEN` is a trait associated const
+/// (with `trait Port: Sized`), plus `impl Digest { pub fn as_bytes(&self) -> &[u8; Self::LEN] }`
+/// and `impl Port for Digest { fn make() -> Self { Self([0; Self::LEN]) } }`.
+/// Control `wrong` expects `[u8; 16]` and must report E0308 so a hole cannot pass.
+#[test]
+fn issue_2915_struct_field_self_trait_assoc_const_len() {
+    const TEXT: &str = "pub struct Digest([u8; Self::LEN]);
+pub trait Port: Sized { const LEN: usize; fn make() -> Self; }
+impl Port for Digest {
+    const LEN: usize = 32;
+    fn make() -> Self { Self([0; Self::LEN]) }
+}
+impl Digest { pub fn as_bytes(&self) -> &[u8; Self::LEN] { &self.0 } }
+fn good() -> [u8; 32] { *Digest::make().as_bytes() }
+fn wrong() -> [u8; 16] { *Digest::make().as_bytes() }
+fn len_check() -> usize { Digest::make().as_bytes().len() }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["good", "wrong", "len_check"]);
+    expect("issue 2915", &got, &[true, false, true]);
+}
+
+/// Multi-hop nested associated consts in struct/enum fields and qualified paths:
+/// 1. `Self::A + Self::B` where `const B: usize = Self::A * 2` (trait assoc const referencing
+///    another trait assoc const on `Self` while the struct is still being lowered),
+/// 2. `<Self as Trait>::LEN` and `<T as Trait>::LEN` with a generic impl `<Wrap<u8> as Port>::LEN`,
+/// 3. Enum variant field `[u8; Self::LEN]` where `LEN` is a trait assoc const (not a variant),
+/// 4. Nested qualified leaf inside `size_of::<Wrapper>()` evaluated during another const eval.
+#[test]
+fn multi_hop_nested_trait_assoc_const_lengths() {
+    const TEXT: &str = "pub trait PortA: Sized { const A: usize; }
+pub trait PortB: Sized { const B: usize; }
+pub struct Multi([u8; Self::A + Self::B]);
+impl PortA for Multi { const A: usize = 8; }
+impl PortB for Multi { const B: usize = Self::A * 2; }
+
+pub trait Qual { const LEN: usize; }
+pub struct QualSelf([u8; <Self as Qual>::LEN]);
+impl Qual for QualSelf { const LEN: usize = 12; }
+
+pub struct Wrap<T>(T);
+pub trait GenLen { const LEN: usize; }
+impl GenLen for u8 { const LEN: usize = 5; }
+impl<T: GenLen> GenLen for Wrap<T> { const LEN: usize = <T as GenLen>::LEN + 3; }
+pub struct UsesGen([u8; <Wrap<u8> as GenLen>::LEN]);
+
+pub enum TagBuf { Bytes([u8; Self::LEN]) }
+impl Qual for TagBuf { const LEN: usize = 6; }
+
+pub struct Base;
+impl Qual for Base { const LEN: usize = 10; }
+pub struct Wrapper([u8; <Base as Qual>::LEN]);
+pub struct NestedSize([u8; Self::LEN]);
+impl Qual for NestedSize {
+    const LEN: usize = core::mem::size_of::<Wrapper>();
+}
+
+fn multi_ok(m: Multi) -> [u8; 24] { m.0 }
+fn multi_bad(m: Multi) -> [u8; 20] { m.0 }
+fn qual_ok(q: QualSelf) -> [u8; 12] { q.0 }
+fn qual_bad(q: QualSelf) -> [u8; 11] { q.0 }
+fn gen_ok(g: UsesGen) -> [u8; 8] { g.0 }
+fn gen_bad(g: UsesGen) -> [u8; 7] { g.0 }
+fn enum_ok(b: TagBuf) -> [u8; 6] { match b { TagBuf::Bytes(x) => x } }
+fn enum_bad(b: TagBuf) -> [u8; 5] { match b { TagBuf::Bytes(x) => x } }
+fn nested_ok(n: NestedSize) -> [u8; 10] { n.0 }
+fn nested_bad(n: NestedSize) -> [u8; 9] { n.0 }
+fn main() {}
+";
+    let got = check_fns(
+        TEXT,
+        &["multi_ok", "multi_bad", "qual_ok", "qual_bad", "gen_ok", "gen_bad", "enum_ok", "enum_bad", "nested_ok", "nested_bad"],
+    );
+    expect("multi-hop assoc consts", &got, &[true, false, true, false, true, false, true, false, true, false]);
+}
+
+/// Genuine const cycles must be rejected cleanly with a typed refusal (never infinite recursion
+/// or stack overflow), for both mutual free const cycles (`A -> B -> A`) and self-referential
+/// trait associated const cycles (`impl Port for Bad { const LEN: usize = Self::LEN; }`).
+#[test]
+fn genuine_const_cycles_are_refused_cleanly() {
+    const MUTUAL: &str = "const A: usize = B;
+const B: usize = A;
+fn use_mutual(x: [u8; A]) -> usize { x.len() }
+fn main() {}
+";
+    let got = check_fns(MUTUAL, &["use_mutual"]);
+    let (_, o) = &got[0];
+    assert!(o.starts_with("not "), "mutual const cycle must be refused cleanly, got: {o}");
+
+    const TRAIT_CYCLE: &str = "pub struct Bad([u8; Self::LEN]);
+pub trait Port: Sized { const LEN: usize; }
+impl Port for Bad { const LEN: usize = Self::LEN; }
+fn use_bad(b: Bad) -> usize { b.0.len() }
+fn main() {}
+";
+    let got2 = check_fns(TRAIT_CYCLE, &["use_bad"]);
+    let (_, o2) = &got2[0];
+    assert!(o2.starts_with("not "), "self-referential trait assoc const cycle must be refused cleanly, got: {o2}");
+}

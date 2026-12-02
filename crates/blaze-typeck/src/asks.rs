@@ -56,7 +56,7 @@ pub(crate) struct Cursor {
 }
 
 /// The question kinds the tally counts apart, in [`Question`]'s declaration order.
-pub const QUESTION_KINDS: [&str; 25] = [
+pub const QUESTION_KINDS: [&str; 26] = [
     "FnSig",
     "Predicates",
     "Adt",
@@ -82,6 +82,7 @@ pub const QUESTION_KINDS: [&str; 25] = [
     "FieldDefaults",
     "MemberVisible",
     "MemberUnstable",
+    "AdtHeader",
 ];
 
 /// The index of `q`'s kind in [`QUESTION_KINDS`].
@@ -112,6 +113,7 @@ pub const fn question_kind(q: Question) -> usize {
         Question::FieldDefaults(_) => 22,
         Question::MemberVisible(..) => 23,
         Question::MemberUnstable(..) => 24,
+        Question::AdtHeader(_) => 25,
     }
 }
 

@@ -94,6 +94,10 @@ pub struct Entry {
     /// The type's library key, where the leaf wrote a path (`None` for `Self`, whose type's
     /// key is filed already: its head is the one being made).
     pub lib: Option<LibKey>,
+    /// The head's module: determines which traits are in scope when no inherent constant matches.
+    pub module: LibKey,
+    /// The enclosing trait impl's trait (when `Self::NAME` is written inside `impl Tr for T`).
+    pub impl_trait: Option<LibKey>,
     pub name: Name,
     pub state: State,
 }
@@ -182,15 +186,22 @@ impl Table {
     }
 }
 
-/// The need key of the inherent leaf `NAME` of the type `adt`: a function of the two and
-/// nothing else. Its first 16 bytes are a member key under the type's checker key (so the
-/// names library finds its crate by the prefix), the rest a hash under this module's own
-/// domain: no library item, anonymous constant or qualified leaf has it.
-pub fn need_key(adt: ItemKey, name: &str) -> LibKey {
-    let first = anon_const_key(adt, name).0.to_be_bytes();
-    let rest = ContentId::of("blaze-ladder front2 inherent constant need 1", &first);
+/// The need key of the associated constant leaf `NAME` of the type `adt` in `module` (with
+/// optional enclosing `impl_trait` for `Self::NAME` in a trait impl): a function of all four
+/// inputs so heads in different modules with different traits in scope never collide (rule 21).
+pub fn need_key(adt: ItemKey, module: LibKey, impl_trait: Option<LibKey>, name: &str) -> LibKey {
+    let base = anon_const_key(adt, name).0.to_be_bytes();
+    let mut buf = [0u8; 16 + 32 + 1 + 32];
+    buf[..16].copy_from_slice(&base);
+    buf[16..48].copy_from_slice(&module.0.0);
+    if let Some(tr) = impl_trait {
+        buf[48] = 1;
+        buf[49..81].copy_from_slice(&tr.0.0);
+    }
+    let first = ContentId::of("blaze-ladder front2 inherent constant need 2a", &buf);
+    let rest = ContentId::of("blaze-ladder front2 inherent constant need 2b", &buf);
     let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(&first);
+    bytes[..16].copy_from_slice(&first.0[..16]);
     bytes[16..].copy_from_slice(&rest.0[..16]);
     blaze_id::ItemKey(ContentId(bytes))
 }
@@ -416,18 +427,23 @@ pub fn substitute<'a, H: Heads + ?Sized>(
     heads: &H,
     resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
     self_adt: Option<ItemKey>,
+    module: LibKey,
+    impl_trait: Option<LibKey>,
     text: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
-    substitute_mapped(heads, resolve, self_adt, text, alloc, None)
+    substitute_mapped(heads, resolve, self_adt, module, impl_trait, text, alloc, None)
 }
 
 /// [`substitute`], optionally recording each leaf replacement's byte mapping into `edits`
 /// so head-level anonymous constants keep their enclosing item's block coordinates.
+#[expect(clippy::too_many_arguments, reason = "module and enclosing trait scope leaf lookup")]
 pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     heads: &H,
     resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
     self_adt: Option<ItemKey>,
+    module: LibKey,
+    impl_trait: Option<LibKey>,
     text: &str,
     alloc: Alloc<'a>,
     mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
@@ -442,7 +458,8 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     for c in found[..count].iter().flatten() {
         let (prefix, name) = (&c.segs[..c.n - 1], c.segs[c.n - 1]);
         let Some((adt, lib)) = leaf_type(heads, resolve, self_adt, prefix) else { continue };
-        let need = need_key(adt, name);
+        let leaf_trait = if prefix == ["Self"] { impl_trait } else { None };
+        let need = need_key(adt, module, leaf_trait, name);
         let state = table.borrow().state(need);
         match state {
             Some(State::Answered(ty)) => {
@@ -474,7 +491,7 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
                 first_need = first_need.or(Some(need));
             }
             None => {
-                if !table.borrow_mut().ask(Entry { need, adt, lib, name: Name::of(name), state: State::Asked }) {
+                if !table.borrow_mut().ask(Entry { need, adt, lib, module, impl_trait: leaf_trait, name: Name::of(name), state: State::Asked }) {
                     return Err(Stop::Full);
                 }
                 first_need = first_need.or(Some(need));
@@ -539,10 +556,23 @@ impl core::fmt::Display for InherentFail {
     }
 }
 
-/// The inherent constant `name` of `adt`: its key and type; `None` when the type's inherent
-/// impls declare none of that name (or the type is generic: no leaf). Makes the impls'
-/// headers first (`Fill::Inherent`).
-fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<Option<(ItemKey, PNode)>, InherentFail> {
+/// Resolved associated constant leaf: either an inherent impl's constant or an in-scope trait
+/// impl's associated constant.
+enum FoundConst {
+    Inherent { constant: ItemKey, ty: PNode },
+    Trait { declared: ItemKey, self_node: PNode, ty: PNode },
+}
+
+/// Whether `error` is a `ConstFail::Nested` wrapped in a `CheckFail::Const` (so the evaluator's
+/// work list must evaluate that inner constant first instead of filing a refusal).
+fn is_fill_nested(error: &super::check::CheckFail) -> bool {
+    matches!(error, super::check::CheckFail::Const { error: ce, .. } if matches!(**ce, ConstFail::Nested { .. }))
+}
+
+/// The associated constant `name` of `adt`: first an inherent impl's constant, then (if no
+/// inherent constant and no enum variant of that name exists) a uniquely applicable in-scope
+/// trait's associated constant on `adt`. `None` when none applies or its type is not primitive.
+fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<Option<FoundConst>, InherentFail> {
     if let Some(lib) = e.lib {
         // Filed in the key map, as a qualified leaf's type is (const_qpath.rs `eval_one`), so
         // the inherent fill finds the type's crate.
@@ -561,29 +591,108 @@ fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<
     let items = b.inherent(shape, e.name).ok_or(InherentFail::NoAnswer { adt: e.adt })?;
     // A constant is counted by its key: two entries of one key are one constant.
     let mut consts = items.iter().filter(|a| matches!(a.kind, tc::AssocKind::Const));
-    let Some(one) = consts.next() else { return Ok(None) };
-    if let Some(other) = consts.find(|a| a.item != one.item) {
-        return Err(InherentFail::Two { adt: e.adt, a: one.item, b: other.item });
+    if let Some(one) = consts.next() {
+        if let Some(other) = consts.find(|a| a.item != one.item) {
+            return Err(InherentFail::Two { adt: e.adt, a: one.item, b: other.item });
+        }
+        let constant = one.item;
+        // A row refused alone (its impl's head made without it: heads.rs `Store::impl_`) is that
+        // refusal, by its words, never "no signature row".
+        if !r.store.fns.contains_key(&constant)
+            && let Some(why) = r.store.fn_gaps.get(&constant)
+        {
+            return Err(InherentFail::OwnRow { constant, why: std::format!("{why:?}").into_boxed_str() });
+        }
+        let head = r.store.fns.get(&constant).ok_or(InherentFail::Type { constant })?;
+        let ty = r.store.tys.view().node(head.output).map_err(|_| InherentFail::Type { constant })?;
+        // A constant of any other type (time's `Date::MIN: Date` in `ri32<{
+        // Date::MIN.to_julian_day() }, ..>`) has no literal to stand in the text: it is no leaf,
+        // and the whole expression is the anonymous constant's, which reads the constant as a
+        // value of its type and goes on.
+        if prim_name(ty).is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(FoundConst::Inherent { constant, ty }));
     }
-    let constant = one.item;
-    // A row refused alone (its impl's head made without it: heads.rs `Store::impl_`) is that
-    // refusal, by its words, never "no signature row".
-    if !r.store.fns.contains_key(&constant)
-        && let Some(why) = r.store.fn_gaps.get(&constant)
+    // No inherent constant of that name: check if `e.adt` is an enum with a variant named `e.name`
+    // (variants shadow trait associated items, and reading `names.variants` does not lower fields).
+    let adt_lib = e.lib.or_else(|| r.keys.library_in(r.names, e.adt));
+    if let Some(lib) = adt_lib
+        && let Some(vs) = r.names.variants(lib)
+        && vs.iter().any(|v| Name::of(v.name) == e.name)
     {
-        return Err(InherentFail::OwnRow { constant, why: std::format!("{why:?}").into_boxed_str() });
-    }
-    let head = r.store.fns.get(&constant).ok_or(InherentFail::Type { constant })?;
-    let ty = r.store.tys.view().node(head.output).map_err(|_| InherentFail::Type { constant })?;
-    // A constant of any other type (time's `Date::MIN: Date` in `ri32<{
-    // Date::MIN.to_julian_day() }, ..>`) has no literal to stand in the text: it is no leaf, and
-    // the whole expression is the anonymous constant's, which reads the constant as a value of
-    // its type and goes on (the Reference, "Constant evaluation": a constant expression may
-    // read a constant of any type, call `const fn`s on it, and the result is the length's).
-    if prim_name(ty).is_none() {
         return Ok(None);
     }
-    Ok(Some((constant, ty)))
+    // Fall back to associated constants of in-scope traits implemented for `e.adt` (and the
+    // enclosing trait impl's trait when `Self::NAME` is written inside a trait impl).
+    let alloc = r.store.work_alloc();
+    let Ok(mut traits) = r.names.traits_in_scope(e.module, alloc) else {
+        return Ok(None);
+    };
+    if let Some(tr) = e.impl_trait
+        && !traits.iter().any(|&t| t == tr)
+    {
+        traits.push(tr);
+    }
+    traits.sort_unstable();
+    traits.dedup();
+    let self_node = PNode::Adt(e.adt, tc::List::EMPTY);
+    let mut matched: Option<(ItemKey, PNode)> = None;
+    let mut non_prim_match = false;
+    for &tr_lib in traits.iter() {
+        if !super::member_names::may_declare(r.names, tr_lib, e.name) {
+            continue;
+        }
+        for want in [super::heads::Want::Head(tr_lib), super::heads::Want::Members(tr_lib)] {
+            if let Err(error) = make_for(r, Fill::Store(want), checker_of(e.need)) {
+                if super::consts::check_infra_head_error(&error).is_some() || is_fill_nested(&error) {
+                    return Err(InherentFail::Fill { adt: e.adt, error });
+                }
+                continue;
+            }
+        }
+        let Ok(tr_ck) = r.keys.item(tr_lib) else { continue };
+        let Some(th) = r.store.maps.traits.get(&tr_lib) else { continue };
+        if th.generics != 1 {
+            continue;
+        }
+        let Some(declared) = r.store.trait_defs.get(&tr_ck).and_then(|d| d.consts.iter().find(|(n, _)| *n == e.name).map(|&(_, k)| k)) else {
+            continue;
+        };
+        if let Err(error) = make_for(r, Fill::Impls(tr_ck, shape, super::buckets::Seen::Program), checker_of(e.need)) {
+            if super::consts::check_infra_head_error(&error).is_some() || is_fill_nested(&error) {
+                return Err(InherentFail::Fill { adt: e.adt, error });
+            }
+            continue;
+        }
+        let mut ground = tc::PortableTys::new_in(alloc);
+        let Ok(self_arg) = ground.intern(self_node) else { continue };
+        let Ok(args) = ground.intern_list(&[self_arg]) else { continue };
+        match super::const_select::select_made(r, declared, tr_ck, args, &mut ground, alloc) {
+            Ok(_) => {
+                let Some(head) = r.store.fns.get(&declared) else { continue };
+                let Ok(ty) = r.store.tys.view().node(head.output) else { continue };
+                if prim_name(ty).is_none() {
+                    non_prim_match = true;
+                    continue;
+                }
+                match matched {
+                    None => matched = Some((declared, ty)),
+                    Some((prev, _)) if prev == declared => {}
+                    Some((prev, _)) => return Err(InherentFail::Two { adt: e.adt, a: prev, b: declared }),
+                }
+            }
+            Err(ConstFail::NoImplConst { .. }) => {}
+            Err(err) if err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some() => {
+                return Err(InherentFail::Eval { constant: declared, error: err });
+            }
+            Err(_) => {}
+        }
+    }
+    if non_prim_match && matched.is_none() {
+        return Ok(None);
+    }
+    Ok(matched.map(|(declared, ty)| FoundConst::Trait { declared, self_node, ty }))
 }
 
 /// The most need/const-eval steps one waiting impl constant may take when remade after its
@@ -708,7 +817,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         let active_before = r.store.active_consts_len();
         r.store.push_active_const(e.need);
         let out = match find(r, e) {
-            Ok(Some((constant, ty))) => match r.consts.take() {
+            Ok(Some(FoundConst::Inherent { constant, ty })) => match r.consts.take() {
                 Some((consts, prepared)) => {
                     let got = consts.value(r, prepared, constant).map(int_of);
                     r.consts = Some((consts, prepared));
@@ -716,6 +825,18 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
                         Ok(Some(bits)) => Ok(Some((bits, ty))),
                         Ok(None) => Err(InherentFail::NotInteger { constant }),
                         Err(error) => Err(InherentFail::Eval { constant, error }),
+                    }
+                }
+                None => Err(InherentFail::NoEvaluator { need: checker_of(e.need) }),
+            },
+            Ok(Some(FoundConst::Trait { declared, self_node, ty })) => match r.consts.take() {
+                Some((consts, prepared)) => {
+                    let got = consts.trait_const_value(r, prepared, declared, self_node).map(int_of);
+                    r.consts = Some((consts, prepared));
+                    match got {
+                        Ok(Some(bits)) => Ok(Some((bits, ty))),
+                        Ok(None) => Err(InherentFail::NotInteger { constant: declared }),
+                        Err(error) => Err(InherentFail::Eval { constant: declared, error }),
                     }
                 }
                 None => Err(InherentFail::NoEvaluator { need: checker_of(e.need) }),
@@ -755,7 +876,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     }
     r.store.maps.inherents.borrow_mut().set(c, State::Running);
     let out = match find(r, e) {
-        Ok(Some((constant, ty))) => match consts.value(r, prepared, constant).map(int_of) {
+        Ok(Some(FoundConst::Inherent { constant, ty })) => match consts.eval_const_key(r, prepared, constant).map(int_of) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant }),
             Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
@@ -764,8 +885,21 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             }
             Err(error) => Err(InherentFail::Eval { constant, error }),
         },
+        Ok(Some(FoundConst::Trait { declared, self_node, ty })) => match consts.eval_trait_const_key(r, prepared, declared, self_node).map(int_of) {
+            Ok(Some(bits)) => Ok(Some((bits, ty))),
+            Ok(None) => Err(InherentFail::NotInteger { constant: declared }),
+            Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
+                r.store.maps.inherents.borrow_mut().set(c, State::Asked);
+                return Some(Err(error));
+            }
+            Err(error) => Err(InherentFail::Eval { constant: declared, error }),
+        },
         Ok(None) => Ok(None),
-        Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() => {
+        Err(InherentFail::Eval { error, .. }) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
+            r.store.maps.inherents.borrow_mut().set(c, State::Asked);
+            return Some(Err(error));
+        }
+        Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() || is_fill_nested(&error) => {
             r.store.maps.inherents.borrow_mut().set(c, State::Asked);
             return Some(Err(ConstFail::Check { item: checker_of(c), error }));
         }
@@ -816,6 +950,18 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
             }
         });
         found.expect("impl in fixture")
+    }
+
+    fn find_impl_containing(names: crate::front2::tables::head_tests::Src, needle: &str) -> LibKey {
+        let mut found = None;
+        NamesSource::each_item(names, 0, &mut |key, _| {
+            if matches!(NamesSource::detail_of(names, key), Some(ItemDetail::Impl))
+                && NamesSource::text_of(names, key).is_some_and(|t| t.text.contains(needle))
+            {
+                found = Some(key);
+            }
+        });
+        found.unwrap_or_else(|| panic!("impl containing `{needle}` not found"))
     }
 
     fn find_fn(names: crate::front2::tables::head_tests::Src, name: &str) -> LibKey {
@@ -939,5 +1085,118 @@ pub fn wrong(t: ExpShiftTable) -> [u8; 2] { t.0 }
         let wrong = world.check(BodyRef::Free(find_fn(names, "wrong")), a());
         assert!(wrong.refused.is_none(), "`wrong` was refused: {:?}", wrong.refused);
         assert!(wrong.diagnostics.iter().any(|d| d.code == "E0308"), "expected E0308 for `wrong`, got {:?}", wrong.diagnostics);
+    }
+
+    #[test]
+    fn issue_2915_trait_assoc_const_in_struct_field_checks_and_rejects_mismatch() {
+        const APP: &str = "#![no_std]
+pub struct Digest([u8; Self::LEN]);
+pub trait Port: Sized {
+    const LEN: usize;
+    fn make() -> Self;
+}
+impl Port for Digest {
+    const LEN: usize = 32;
+    fn make() -> Self { Self([0; Self::LEN]) }
+}
+impl Digest {
+    pub fn as_bytes(&self) -> &[u8; Self::LEN] { &self.0 }
+}
+pub fn ok() -> [u8; 32] { *Digest::make().as_bytes() }
+pub fn wrong() -> [u8; 16] { *Digest::make().as_bytes() }
+";
+        let (names, _sized, frame) = world_of(APP);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let ok = world.check(BodyRef::Free(find_fn(names, "ok")), a());
+        assert!(
+            ok.refused.is_none() && ok.gaps.is_empty() && ok.diagnostics.is_empty(),
+            "`ok` should check cleanly: {:?}",
+            (&ok.refused, &ok.gaps, &ok.diagnostics)
+        );
+        let wrong = world.check(BodyRef::Free(find_fn(names, "wrong")), a());
+        assert!(wrong.refused.is_none(), "`wrong` was refused: {:?}", wrong.refused);
+        assert!(wrong.diagnostics.iter().any(|d| d.code == "E0308"), "expected E0308 for `wrong`, got {:?}", wrong.diagnostics);
+        // Also check the impl methods (`Digest::make` and `Digest::as_bytes`) themselves.
+        for (impl_lib, fn_name) in [
+            (find_impl_containing(names, "impl Port for Digest"), "make"),
+            (find_impl_containing(names, "impl Digest"), "as_bytes"),
+        ] {
+            let res = world.check(BodyRef::Member { container: impl_lib, is_trait: false, kind: MemberKind::Fn, name: fn_name }, a());
+            assert!(
+                res.refused.is_none() && res.gaps.is_empty() && res.diagnostics.is_empty(),
+                "impl method `{fn_name}` should check cleanly: {:?}",
+                (&res.refused, &res.gaps, &res.diagnostics)
+            );
+        }
+    }
+
+    #[test]
+    fn multi_hop_trait_assoc_consts_and_cycles() {
+        const MULTI: &str = "#![no_std]
+pub trait PortA: Sized { const A: usize; }
+pub trait PortB: Sized { const B: usize; }
+pub struct Multi([u8; Self::A + Self::B]);
+impl PortA for Multi { const A: usize = 8; }
+impl PortB for Multi { const B: usize = Self::A * 2; }
+pub struct QualSelf([u8; <Self as PortA>::A]);
+impl PortA for QualSelf { const A: usize = 12; }
+pub struct Wrap<T>(T);
+pub trait GenLen { const LEN: usize; }
+impl GenLen for u8 { const LEN: usize = 5; }
+impl<T: GenLen> GenLen for Wrap<T> { const LEN: usize = <T as GenLen>::LEN + 3; }
+pub struct UsesGen([u8; <Wrap<u8> as GenLen>::LEN]);
+pub enum TagBuf { Bytes([u8; Self::A]) }
+impl PortA for TagBuf { const A: usize = 6; }
+// Soundness control: an unsized tail struct must NOT satisfy `Sized`.
+pub struct UnsizedTail([u8]);
+pub fn need_sized<T: Sized>(_: &T) {}
+pub fn bad_sized(u: &UnsizedTail) { need_sized(u); }
+pub fn m_ok(m: Multi) -> [u8; 24] { m.0 }
+pub fn m_bad(m: Multi) -> [u8; 20] { m.0 }
+pub fn q_ok(q: QualSelf) -> [u8; 12] { q.0 }
+pub fn q_bad(q: QualSelf) -> [u8; 11] { q.0 }
+pub fn g_ok(g: UsesGen) -> [u8; 8] { g.0 }
+pub fn g_bad(g: UsesGen) -> [u8; 7] { g.0 }
+pub fn e_ok(b: TagBuf) -> [u8; 6] { match b { TagBuf::Bytes(x) => x } }
+pub fn e_bad(b: TagBuf) -> [u8; 5] { match b { TagBuf::Bytes(x) => x } }
+";
+        let (names, _sized, frame) = world_of(MULTI);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        for name in ["m_ok", "q_ok", "g_ok", "e_ok"] {
+            let v = world.check(BodyRef::Free(find_fn(names, name)), a());
+            assert!(
+                v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
+                "`{name}` should check cleanly: {:?}",
+                (&v.refused, &v.gaps, &v.diagnostics)
+            );
+        }
+        for name in ["m_bad", "q_bad", "g_bad", "e_bad"] {
+            let v = world.check(BodyRef::Free(find_fn(names, name)), a());
+            assert!(v.refused.is_none(), "`{name}` was refused: {:?}", v.refused);
+            assert!(v.diagnostics.iter().any(|d| d.code == "E0308"), "expected E0308 for `{name}`, got {:?}", v.diagnostics);
+        }
+        // Soundness check: `UnsizedTail` must NOT satisfy `Sized` via `always_sized` fast path.
+        let unsized_res = world.check(BodyRef::Free(find_fn(names, "bad_sized")), a());
+        assert!(
+            unsized_res.refused.is_none() && unsized_res.diagnostics.iter().any(|d| d.code == "E0277"),
+            "`bad_sized` on `UnsizedTail` must fail with E0277, got: {:?}",
+            (&unsized_res.refused, &unsized_res.gaps, &unsized_res.diagnostics)
+        );
+
+        const CYCLIC: &str = "#![no_std]
+const A: usize = B;
+const B: usize = A;
+pub struct Bad([u8; Self::LEN]);
+pub trait Port: Sized { const LEN: usize; }
+impl Port for Bad { const LEN: usize = Self::LEN; }
+pub fn use_mutual(x: [u8; A]) -> [u8; 1] { x }
+pub fn use_bad(b: Bad) -> [u8; 1] { b.0 }
+";
+        let (names2, _sized2, frame2) = world_of(CYCLIC);
+        let mut world2 = ProjectWorld::from_records(names2, frame2, &[1], a()).expect("project world");
+        for name in ["use_mutual", "use_bad"] {
+            let v = world2.check(BodyRef::Free(find_fn(names2, name)), a());
+            assert!(v.refused.is_some(), "cyclic `{name}` must be refused cleanly, got: {:?}", (&v.refused, &v.gaps, &v.diagnostics));
+        }
     }
 }

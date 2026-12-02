@@ -224,7 +224,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
 /// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
 /// 52: `TraitFlags::DROP_WITH` (bit 8) records `#[blaze::drop_with]` on trait heads.
-pub const VERSION: u32 = 52;
+/// 53: `AdtRow` carries `always_sized` (syntactic `Sized` tail guarantee) after `marks`.
+pub const VERSION: u32 = 53;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1433,6 +1434,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.coarse_key);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
+            o.flag(row.always_sized);
             o.u32(row.lifetimes);
             o.field_regions(row)?;
             o.count(row.discrs.len(), "an enum's discriminants")?;
@@ -3719,6 +3721,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
+        let always_sized = self.flag("an ADT's syntactic always-sized flag")?;
         let lifetimes = self.u32("an ADT's declared lifetime arity")?;
         let mut field_region_at = Vec::with_capacity_in(fields.len(), self.alloc);
         let mut field_region_list = Vec::new_in(self.alloc);
@@ -3757,7 +3760,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks, always_sized, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }

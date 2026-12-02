@@ -465,6 +465,13 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                     let _ = crate::resolve::Paths { names: r.names }.detail(lib);
                 }
             }
+            Question::AdtHeader(item) => {
+                if !r.store.adt_declarations.contains_key(&item)
+                    && let Some(lib) = r.keys.library_in(r.names, item)
+                {
+                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                }
+            }
             Question::ImplHeader(item) => {
                 if r.store.impl_or_provisional(item).is_none()
                     && let Some(lib) = r.keys.library_in(r.names, item)

@@ -1129,6 +1129,21 @@ impl<'n> Consts<'n> {
         self.value_at(r, prepared, declared, Root::SelfTy(self_ty), None, None)
     }
 
+    /// Evaluates plain constant `item` by key without starting a nested `value_listed` work list
+    /// (called from `const_inherent::first` while an outer `value_listed` owns the work list).
+    pub(super) fn eval_const_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey) -> Result<&ConstRecord<Alloc<'static>>, ConstFail> {
+        let key = self.value_key(r, prepared, item, Root::Plain, None, None)?;
+        self.record_by_key(key).map(|x| &x.record).ok_or(ConstFail::MissingRecord { item, key })
+    }
+
+    /// Evaluates `<self_ty as Trait>::declared` without starting a nested `value_listed` work
+    /// list (called from `const_qpath::first` and `const_inherent::first` while an outer
+    /// `value_listed` owns the work list).
+    pub(super) fn eval_trait_const_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, declared: ItemKey, self_ty: tc::PNode) -> Result<&ConstRecord<Alloc<'static>>, ConstFail> {
+        let key = self.value_key(r, prepared, declared, Root::SelfTy(self_ty), None, None)?;
+        self.record_by_key(key).map(|x| &x.record).ok_or(ConstFail::MissingRecord { item: declared, key })
+    }
+
     /// The record of constant `item` at the ground arguments `args` (types of `from`, the
     /// build's ground table: front2/const_at.rs): `[Self, trait args..]` for a trait's constant
     /// as declared, whose impl's definition (or the trait's default) is selected at that `Self`
@@ -1332,15 +1347,14 @@ impl<'n> Consts<'n> {
                 }
                 Err(e) => {
                     let Some(c) = super::const_open::needed_first(&e) else { break Err(e) };
-                    // Any constant `check::eval_len` evaluates by its checker key (an item's,
-                    // an impl's or trait's member's, an anonymous one's) is filed here the
-                    // same way; a qualified leaf's need key is not: it is answered by
-                    // selection (`const_qpath::eval_asked`), which needs the evaluator free.
-                    let fileable = !r.store.maps.qpaths.borrow().is_leaf(c);
+                    // Any constant `check::eval_len` evaluates (a plain item, an impl/trait
+                    // member, an anonymous constant, an inherent/assoc leaf, or a qualified
+                    // `<T as Trait>::NAME` leaf) is answered here by `Consts::first`. A key
+                    // already on `firsts` or `r.store.active_consts` is a genuine cycle.
                     if rounds >= super::const_open::MOST_FIRSTS
                         || firsts.contains(&c)
+                        || r.store.has_active_const(c)
                         || (firsts.is_empty() && super::keys::checker_of(c) == item)
-                        || !fileable
                     {
                         break Err(e);
                     }
@@ -1388,8 +1402,10 @@ impl<'n> Consts<'n> {
                 }
                 Err(e) => {
                     let Some(next) = super::const_open::needed_first(&e) else { break Err(e) };
-                    let fileable = !r.store.maps.qpaths.borrow().is_leaf(next);
-                    if rounds >= super::const_open::MOST_FIRSTS || firsts.contains(&next) || !fileable {
+                    if rounds >= super::const_open::MOST_FIRSTS
+                        || firsts.contains(&next)
+                        || r.store.has_active_const(next)
+                    {
                         break Err(e);
                     }
                     rounds += 1;
@@ -1426,7 +1442,12 @@ impl<'n> Consts<'n> {
     /// `Maps::anon_failed`, so the head that wrote it is refused by name and only that head.
     /// A failure that itself names a constant to evaluate first is returned for the list.
     fn first<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, c: LibKey) -> Result<(), ConstFail> {
-        // An inherent constant leaf a head asked while this evaluation ran
+        // A qualified constant leaf `<T as Trait>::NAME` asked while this evaluation ran
+        // (front2/const_qpath.rs): answered and filed with this evaluator.
+        if let Some(done) = super::const_qpath::first(self, r, prepared, c) {
+            return done;
+        }
+        // An inherent/associated constant leaf a head asked while this evaluation ran
         // (front2/const_inherent.rs): answered and filed with this evaluator.
         if let Some(done) = super::const_inherent::first(self, r, prepared, c) {
             return done;

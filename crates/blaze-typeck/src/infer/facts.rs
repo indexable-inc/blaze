@@ -178,6 +178,12 @@ struct LangRow {
     touched_gen: Cell<u32>,
 }
 
+struct AdtAlwaysSizedRow {
+    always_sized: bool,
+    reads: Span,
+    touched_gen: Cell<u32>,
+}
+
 struct InherentRow {
     span: Span,
     reads: Span,
@@ -193,6 +199,7 @@ enum AddedKey {
     Inherent(Shape, Name),
     Header(u128),
     Adt(u128),
+    AdtAlwaysSized(u128),
     Sig(u128),
     Assoc(u128),
     Lang(Lang),
@@ -291,6 +298,7 @@ pub struct FactCache<'a> {
     col_scratch: Vec<u8, Alloc<'a>>,
     headers: HashMap<u128, ImplRow, Alloc<'a>>,
     adts: HashMap<u128, AdtRow, Alloc<'a>>,
+    adt_always_sized: HashMap<u128, AdtAlwaysSizedRow, Alloc<'a>>,
     sigs: HashMap<u128, SigRow, Alloc<'a>>,
     assoc: HashMap<u128, AssocRow, Alloc<'a>>,
     opaques: HashMap<u128, OpaqueRow, Alloc<'a>>,
@@ -768,6 +776,7 @@ impl<'a> FactCache<'a> {
             col_scratch: Vec::new_in(alloc),
             headers: HashMap::new_in(alloc),
             adts: HashMap::new_in(alloc),
+            adt_always_sized: HashMap::new_in(alloc),
             sigs: HashMap::new_in(alloc),
             assoc: HashMap::new_in(alloc),
             opaques: HashMap::new_in(alloc),
@@ -823,6 +832,9 @@ impl<'a> FactCache<'a> {
                 r.touched_gen.set(0);
             }
             for r in self.adts.values() {
+                r.touched_gen.set(0);
+            }
+            for r in self.adt_always_sized.values() {
                 r.touched_gen.set(0);
             }
             for r in self.sigs.values() {
@@ -916,6 +928,9 @@ impl<'a> FactCache<'a> {
             }
             AddedKey::Adt(k) => {
                 self.adts.remove(&k);
+            }
+            AddedKey::AdtAlwaysSized(k) => {
+                self.adt_always_sized.remove(&k);
             }
             AddedKey::Sig(k) => {
                 self.sigs.remove(&k);
@@ -1054,6 +1069,7 @@ impl<'a> FactCache<'a> {
             SQ::Impls(d, s) => self.impls.contains_key(&(d.0, s)),
             SQ::ImplHeader(d) => self.headers.contains_key(&d.0),
             SQ::Adt(d) => self.adts.contains_key(&d.0),
+            SQ::AdtAlwaysSized(d) => self.adt_always_sized.contains_key(&d.0),
             SQ::FnSig(d) => self.sigs.contains_key(&d.0),
             SQ::Assoc(d) => self.assoc.contains_key(&d.0),
             SQ::Opaque(d) | SQ::OpaqueHidden(d) => self.opaques.contains_key(&d.0),
@@ -1172,6 +1188,7 @@ impl<'a> FactCache<'a> {
             }
             SQ::ImplHeader(d) => self.fill_impl(ItemKey(d.0), reads),
             SQ::Adt(d) => self.fill_adt(ItemKey(d.0), reads),
+            SQ::AdtAlwaysSized(d) => self.fill_adt_always_sized(ItemKey(d.0), reads),
             SQ::FnSig(d) => self.fill_sig(ItemKey(d.0), reads),
             SQ::Assoc(d) => self.fill_assoc(d.0, reads),
             SQ::Opaque(d) | SQ::OpaqueHidden(d) => self.fill_opaque(ItemKey(d.0), reads),
@@ -2174,6 +2191,26 @@ impl<'a> FactCache<'a> {
         Ok(())
     }
 
+    fn fill_adt_always_sized<W: World>(&mut self, k: ItemKey, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
+        let holes_before = reads.hole_count();
+        let reads_start = self.cached_reads.len();
+        let mut reusable = self.reuse_mode && !is_inner_def(k.0);
+        let always_sized = reads.adt_header(k)?.is_some_and(|h| h.always_sized);
+        if self.reuse_mode {
+            self.push_read(reads, Question::AdtHeader(k), &mut reusable);
+        }
+        reusable &= reads.hole_count() == holes_before;
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        self.adt_always_sized.insert(
+            k.0,
+            AdtAlwaysSizedRow { always_sized, reads: row_reads, touched_gen: Cell::new(self.body_gen) },
+        );
+        if self.reuse_mode {
+            self.round_added.push((AddedKey::AdtAlwaysSized(k.0), reusable));
+        }
+        Ok(())
+    }
+
     fn fill_adt<W: World>(&mut self, k: ItemKey, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
         let holes_before = reads.hole_count();
         let reads_start = self.cached_reads.len();
@@ -2895,6 +2932,12 @@ impl Facts for FactCache<'_> {
             portable: self.portable(r.por),
             digest: r.digest,
         })
+    }
+
+    fn adt_always_sized(&self, _: Seal, d: SDef) -> Fetch<bool> {
+        let r = self.adt_always_sized.get(&d.0).ok_or(Missing)?;
+        self.touch_row(&r.touched_gen, r.reads);
+        Ok(r.always_sized)
     }
 
     fn fn_sig(&self, _: Seal, d: SDef) -> Fetch<FnSigDef<'_>> {

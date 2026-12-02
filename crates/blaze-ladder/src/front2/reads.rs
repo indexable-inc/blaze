@@ -128,6 +128,9 @@ pub enum FactKind {
     /// against the crate root's `#![feature]` list). `key`: the impl; `detail`: the member's
     /// name and the body's module.
     MemberUnstable = 28,
+    /// An ADT's lightweight declaration header (`Question::AdtHeader`: kind, generic count,
+    /// guaranteed-sizedness, and enum variant names, without lowering field types). `key`: the ADT.
+    AdtHeader = 29,
 }
 
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
@@ -377,6 +380,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
         Question::MemberVisible(container, name) => about(FactKind::MemberVisible, container, part(&(name, module))),
         // The answer is of the body's crate (its `#![feature]` list); the module names it.
         Question::MemberUnstable(container, name) => about(FactKind::MemberUnstable, container, part(&(name, module))),
+        Question::AdtHeader(item) => about(FactKind::AdtHeader, item, 0),
     })
 }
 
