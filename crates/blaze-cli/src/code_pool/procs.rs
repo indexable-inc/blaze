@@ -11,11 +11,12 @@ use core::fmt::{self, Write as _};
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use blaze_own::{SharedAlloc, String, Vec};
+use blaze_own::{Arc, SharedAlloc, String, Vec};
 use bstd::Deadline;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
+use bstd::procs::WakePipe;
 use bstd::sync::chan::{OwnedChan, SendError, owned};
 
 use crate::job_texts::{MadeProcs, Procs, ProcsByNeed};
@@ -131,12 +132,23 @@ fn shared_fmt(args: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> String<S
 pub(crate) struct WorkerProcsRelay {
     asked: OwnedChan<usize, SharedAlloc<'static>>,
     answers: Vec<OwnedChan<ProcsAnswer, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    wake: Option<Arc<WakePipe, SharedAlloc<'static>>>,
     shared: SharedAlloc<'static>,
 }
 
 impl WorkerProcsRelay {
     /// Allocates relay channels for `worker_slots` workers (clamped to `1..=MAX_RELAY_SLOTS`).
     pub(crate) fn new(worker_slots: usize, shared: SharedAlloc<'static>) -> Self {
+        Self::with_wake(worker_slots, None, shared)
+    }
+
+    /// Allocates relay channels with an optional coalesced [`WakePipe`] notified whenever a worker
+    /// enqueues a proc-macro runner ask so the coordinator wakes immediately from `poll()`.
+    pub(crate) fn with_wake(
+        worker_slots: usize,
+        wake: Option<Arc<WakePipe, SharedAlloc<'static>>>,
+        shared: SharedAlloc<'static>,
+    ) -> Self {
         let cap = worker_slots.clamp(1, MAX_RELAY_SLOTS);
         let cap_nz = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
         let asked = owned::<usize, _>("blaze code_pool: worker procs asks", cap_nz, shared);
@@ -148,7 +160,7 @@ impl WorkerProcsRelay {
                 shared,
             ));
         }
-        Self { asked, answers, shared }
+        Self { asked, answers, wake, shared }
     }
 
     #[inline]
@@ -303,6 +315,9 @@ impl<'f> ProcsByNeed<'f> for WorkerProcsClient<'_, 'f> {
                 return Err(
                     "no proc-macro runner: worker relay channel closed or timed out before request was taken (code_pool/procs.rs)",
                 );
+            }
+            if let Some(wake) = self.relay.wake.as_ref() {
+                wake.notify();
             }
             match answer_ch.recv(&waiting) {
                 Ok(Ok(runner)) => Ok(runner),

@@ -54,6 +54,7 @@ use blaze_typeck::ItemKey;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Frame;
+use bstd::procs::WakePipe;
 use bstd::sync::chan::OwnedChan;
 
 use crate::body_types::TreesSeen;
@@ -988,6 +989,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     procs_relay: &'w WorkerProcsRelay,
     jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
     done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
+    wake: Option<&WakePipe>,
     active_slots: Option<&ActiveWorkerSlots>,
     worker_frame: &'w Frame,
     carry: &mut Option<CompileRequest<S::Grant>>,
@@ -1023,6 +1025,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         },
                     },
                 );
+                if let Some(w) = wake {
+                    w.notify();
+                }
             }
             return EpochEnd::Done;
         }
@@ -1256,6 +1261,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         {
             return EpochEnd::Done;
         }
+        if let Some(w) = wake {
+            w.notify();
+        }
 
         let (live_bodies, store_tys) = maker.program().map_or((0, 0), |p| p.worker_epoch_load());
         match budget.check(worker_frame.used(), *reset_at, live_bodies, store_tys) {
@@ -1299,6 +1307,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
     procs_relay: &WorkerProcsRelay,
     jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
     done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
+    wake: Option<&WakePipe>,
     active_slots: Option<&ActiveWorkerSlots>,
     collect_sizes: bool,
     enrich_refusals: bool,
@@ -1326,6 +1335,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
             procs_relay,
             jobs,
             done,
+            wake,
             active_slots,
             &worker_frame,
             &mut carry,
@@ -1359,6 +1369,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     procs_relay: &'w WorkerProcsRelay,
     inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    wake: Option<&WakePipe>,
     out_local: &blaze_mem::ArenaLocal<'t>,
     machine: ExportLtoMachine,
     names_frame: &'w Frame,
@@ -1409,6 +1420,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     .is_err()
                 {
                     return EpochEnd::Done;
+                }
+                if let Some(w) = wake {
+                    w.notify();
                 }
             }
             job @ TierUpWork::LowerAndOptimize { .. } => {
@@ -1469,6 +1483,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                 .is_err()
                             {
                                 return EpochEnd::Done;
+                            }
+                            if let Some(w) = wake {
+                                w.notify();
                             }
                             continue;
                         }
@@ -1535,6 +1552,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         {
                             return EpochEnd::Done;
                         }
+                        if let Some(w) = wake {
+                            w.notify();
+                        }
                         let (live_bodies, store_tys) = maker_opt
                             .as_ref()
                             .and_then(|m| m.program())
@@ -1579,6 +1599,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         {
                             return EpochEnd::Done;
                         }
+                        if let Some(w) = wake {
+                            w.notify();
+                        }
                         return EpochEnd::Reset(None);
                     }
                 }
@@ -1603,6 +1626,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     procs_relay: &WorkerProcsRelay,
     inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    wake: Option<&WakePipe>,
     tier_arena: &'t Arena,
     machine: ExportLtoMachine,
     heap: &'static Heap,
@@ -1634,6 +1658,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
             procs_relay,
             inbox,
             done_ch,
+            wake,
             &out_local,
             machine,
             &names_frame,

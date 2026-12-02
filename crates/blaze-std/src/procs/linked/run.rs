@@ -29,7 +29,7 @@ use core::alloc::Allocator;
 use core::{fmt, time::Duration};
 
 pub use blaze_core::linked::{
-    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, Read, Write, whole_messages},
+    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, Read, WakePipe, Write, whole_messages},
     run::{Input, Output, ParentDeath, Streams},
 };
 use blaze_core::{
@@ -218,6 +218,18 @@ pub trait RunChild: Sized {
     /// requested directions ready immediately for simulated children.
     fn wait_ready(&mut self, want_read: bool, want_write: bool, _deadline: Deadline) -> Result<ChannelReady, RunError> {
         Ok(ChannelReady { readable: want_read, writable: want_write })
+    }
+
+    /// Waits up to `deadline` multiplexed over this child's channel and an optional [`WakePipe`].
+    /// Default delegates to [`RunChild::wait_ready`] for simulated children.
+    fn wait_ready_or_wake(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        _wake: Option<&WakePipe>,
+        deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
+        self.wait_ready(want_read, want_write, deadline).map(|r| (r, false))
     }
 
     /// How it ended, by `deadline` (it is reaped, and only what it left is given), or the child
@@ -553,11 +565,23 @@ impl RunChild for Served {
     }
 
     fn wait_ready(&mut self, want_read: bool, want_write: bool, deadline: Deadline) -> Result<ChannelReady, RunError> {
+        self.wait_ready_or_wake(want_read, want_write, None, deadline).map(|(ready, _)| ready)
+    }
+
+    fn wait_ready_or_wake(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
-        match self.channel.wait_ready(want_read, want_write, until, &DriverClock(&rest.io)) {
-            Ok(ready) if !ready.readable && !ready.writable && task_first => Err(rest.stopped(RunStep::Recv, until)),
-            Ok(ready) => Ok(ready),
+        match self.channel.wait_ready_or_wake(want_read, want_write, wake, until, &DriverClock(&rest.io)) {
+            Ok((ready, woken)) if !ready.readable && !ready.writable && !woken && task_first => {
+                Err(rest.stopped(RunStep::Recv, until))
+            }
+            Ok(res) => Ok(res),
             Err(error) => Err(rest.error(RunStep::Recv, RunFault::Channel(error))),
         }
     }

@@ -540,6 +540,13 @@ impl fmt::Display for Phases {
                 tally.sota_promoted,
                 tally.boot_image_hit,
             )?;
+            writeln!(
+                f,
+                "run phases   pre_front_ms={} jit_loop_ms={} post_boot_image_ms={}",
+                tally.pre_front_ms,
+                tally.jit_loop_ms,
+                tally.post_boot_image_ms,
+            )?;
             writeln!(f, "run          {}", tally.lowerings)?;
             if let Some(walk) = tally.walk {
                 writeln!(f, "run walk     {walk}")?;
@@ -781,6 +788,9 @@ mod tests {
             boot_image_hit: true,
             sota_hits: 3,
             sota_promoted: 1,
+            pre_front_ms: 4,
+            jit_loop_ms: 15,
+            post_boot_image_ms: 2,
         });
         phases.export = Some(super::ExportProfile {
             is_jit: false,

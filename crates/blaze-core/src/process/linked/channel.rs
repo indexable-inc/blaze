@@ -30,6 +30,7 @@ use blaze_sys::{
     },
 };
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wait::{Clock, Deadline, Waited};
 
@@ -171,6 +172,68 @@ impl ChildEnd {
 pub struct DeadlineFd {
     fd: OwnedFd,
     what: &'static str,
+}
+
+/// Coalesced cross-thread wake pipe multiplexed into [`Channel::wait_ready_or_wake`] so
+/// background worker completions wake the parent `poll()` in ~2 µs without any millisecond
+/// polling tick.
+///
+/// N concurrent worker [`WakePipe::notify`] calls coalesce to a single 1-byte non-blocking pipe
+/// write guarded by `armed`; the coordinator calls [`WakePipe::clear_if_armed`] before `poll()`
+/// and re-drains worker completion channels whenever `clear_if_armed` returned `true` (zero
+/// missed wakeups).
+pub struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+    armed: AtomicBool,
+}
+
+impl WakePipe {
+    /// Allocates a new non-blocking, close-on-exec wake pipe.
+    pub fn new() -> Result<WakePipe, ChannelError> {
+        let (read, write) = crate::raw::pipe().map_err(|error| io_os(ChannelOp::Pair, &error))?;
+        blaze_sys::posix::io::set_nonblocking(Fd::new(read.as_raw_fd()), true)
+            .map_err(|errno| sys(ChannelOp::Flags, errno))?;
+        blaze_sys::posix::io::set_nonblocking(Fd::new(write.as_raw_fd()), true)
+            .map_err(|errno| sys(ChannelOp::Flags, errno))?;
+        Ok(WakePipe { read, write, armed: AtomicBool::new(false) })
+    }
+
+    /// Signals the waiting coordinator thread. Coalesces N concurrent calls into at most one
+    /// 1-byte non-blocking pipe write while `armed` is set.
+    #[inline]
+    pub fn notify(&self) {
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            let byte = [1u8; 1];
+            loop {
+                match blaze_sys::posix::io::write(Fd::new(self.write.as_raw_fd()), &byte) {
+                    Ok(_) | Err(Errno::Again | Errno::Pipe) => break,
+                    Err(Errno::Intr) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// If armed, drains all pending wake bytes and clears `armed` with `SeqCst` ordering,
+    /// returning `true` so the coordinator re-checks completion channels before sleeping in
+    /// `poll()` (guaranteeing zero missed wakeups).
+    #[inline]
+    pub fn clear_if_armed(&self) -> bool {
+        if !self.armed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            match blaze_sys::posix::io::read(Fd::new(self.read.as_raw_fd()), &mut buf) {
+                Ok(0) | Err(Errno::Again) => break,
+                Ok(_) | Err(Errno::Intr) => continue,
+                Err(_) => break,
+            }
+        }
+        self.armed.store(false, Ordering::SeqCst);
+        true
+    }
 }
 
 /// The parent's end of a channel.
@@ -379,6 +442,20 @@ impl Channel {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<ChannelReady, ChannelError> {
+        self.wait_ready_or_wake(want_read, want_write, None, deadline, clock).map(|(ready, _)| ready)
+    }
+
+    /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
+    /// `want_write`) AND an optional [`WakePipe`] (`PollEvents::IN` on its read end). Returns
+    /// `(ready, woken)` where `woken` is `true` when `wake` signaled.
+    pub fn wait_ready_or_wake(
+        &self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<(ChannelReady, bool), ChannelError> {
         let mut events = PollEvents::NONE;
         if want_read {
             events = events | PollEvents::IN;
@@ -386,18 +463,30 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        if events == PollEvents::NONE || deadline.passed(clock.now()) {
-            return Ok(ChannelReady::default());
+        if (events == PollEvents::NONE && wake.is_none()) || deadline.passed(clock.now()) {
+            return Ok((ChannelReady::default(), false));
         }
-        match self.end.poll_events(events, deadline, clock)? {
-            Some(rev) => {
+        let ch_fd = PollFd::new(Fd::new(self.end.fd.as_raw_fd()), events);
+        let wake_raw = wake.map_or(-1, |w| w.read.as_raw_fd());
+        let mut poll = [ch_fd, PollFd::new(Fd::new(wake_raw), PollEvents::IN)];
+        let count = if wake.is_some() { 2 } else { 1 };
+        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, or `deadline`.
+        match crate::wait::readable(self.end.what, &mut poll[..count], deadline.finite(), clock) {
+            Ok(Waited::Ready(_)) => {
+                let rev = poll[0].found();
                 let hup = rev.bits() & (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits() != 0;
-                Ok(ChannelReady {
+                let ready = ChannelReady {
                     readable: want_read && (rev.contains(PollEvents::IN) || hup),
                     writable: want_write && (rev.contains(PollEvents::OUT) || hup),
-                })
+                };
+                let woken = wake.is_some() && poll[1].found().contains(PollEvents::IN);
+                Ok((ready, woken))
             }
-            None => Ok(ChannelReady::default()),
+            Ok(Waited::Deadline) => Ok((ChannelReady::default(), false)),
+            Err(error) => Err(ChannelError::Os {
+                op: ChannelOp::Wait,
+                os: error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0),
+            }),
         }
     }
 
@@ -623,5 +712,43 @@ mod tests {
         assert!(saw_backpressure, "8 KiB socket must exercise partial-write backpressure");
         assert_eq!(&child_got[..], &parent_out[..], "all 512 KiB arrived intact");
         assert_eq!(&parent_got[..], &child_out[..], "all 256 KiB received intact");
+    }
+
+    #[test]
+    fn wake_pipe_coalesces_and_wakes_wait_ready_or_wake_immediately() {
+        let clock = Monotonic::new();
+        let (parent, _child) = pair().expect("pair");
+        let wake = WakePipe::new().expect("wake pipe");
+
+        // N concurrent notifies coalesce without blocking, and wake `wait_ready_or_wake`
+        // immediately rather than waiting out the 500 ms poll deadline.
+        for _ in 0..64 {
+            wake.notify();
+        }
+        let t0 = clock.now();
+        let (ready, woken) = parent
+            .wait_ready_or_wake(true, false, Some(&wake), Deadline::after(t0, Duration::from_millis(500)), &clock)
+            .expect("wait_ready_or_wake");
+        let elapsed = clock.now().saturating_sub(t0);
+        assert!(woken, "wait_ready_or_wake must report woken=true");
+        assert!(!ready.readable, "peer wrote nothing");
+        assert!(elapsed < Duration::from_millis(100), "wake pipe must wake immediately, took {elapsed:?}");
+
+        // After draining, a new notify from another thread wakes a live `poll()` well before 500 ms.
+        wake.clear_if_armed();
+        let wake_ref = &wake;
+        let t1 = clock.now();
+        let (_ready2, woken2) = std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                wake_ref.notify();
+            });
+            parent
+                .wait_ready_or_wake(true, false, Some(wake_ref), Deadline::after(t1, Duration::from_millis(500)), &clock)
+                .expect("wait_ready_or_wake thread wake")
+        });
+        let elapsed2 = clock.now().saturating_sub(t1);
+        assert!(woken2, "background thread notify must wake poll()");
+        assert!(elapsed2 < Duration::from_millis(250), "background wake must beat 500 ms timeout, took {elapsed2:?}");
     }
 }

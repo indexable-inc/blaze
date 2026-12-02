@@ -1531,16 +1531,19 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     ensure_instance_held_args(program, typing, core, fn_alloc, checks, tabled, instance)?;
     // Check canonical layout-erased code record cache BEFORE lowering/building/emitting an
     // identical-layout generic instantiation (e.g. `f<*const u8>` vs `f<*const u64>`, `Option<&A>`
-    // vs `Option<&B>`). Preserves per-instance read lists and all Rule 4 soundness guards.
-    let sink_variant: Option<u8> = match &*sink {
-        BuildSink::Lir { .. } => None,
-        BuildSink::Entry { lir_capture: None, .. } => Some(0),
-        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => Some(1),
-        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => Some(2),
+    // vs `Option<&B>`). `BuildSink::Lir` applies the exact same LIR-signature-invariant
+    // `rep_instance` canonicalization as `BuildSink::Entry` so Tier-1 SOTA `LowerAndOptimize`
+    // emits the identical `Outside::Func` callee set declared by Tier-0 `-O0` (preventing
+    // undeclared `G<T>` symbols / `Failure::Unresolved`).
+    let poly_sink = match &*sink {
+        BuildSink::Lir { .. } => PolySink::Lir,
+        BuildSink::Entry { lir_capture: None, .. } => PolySink::Entry(0),
+        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => PolySink::Entry(1),
+        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
     };
-    let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, sink_variant, fn_alloc)?;
+    let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, poly_sink, fn_alloc)?;
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
-        PolyReusePlan::Hit { cache_key, extra_reads } => {
+        PolyReusePlan::Hit { cache_key, rep_instance, extra_reads } => {
             if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
                 (core.work.poly_entries.get(&cache_key), &mut *sink)
             {
@@ -1555,11 +1558,12 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 core.work.poly_stats.shared_hits += 1;
                 return Ok(());
             }
-            (instance, None, true)
+            (rep_instance, None, true)
         }
         PolyReusePlan::MissAndCache { cache_key, rep_instance, extra_reads } => {
             (rep_instance, Some((cache_key, extra_reads)), true)
         }
+        PolyReusePlan::CanonicalLir { rep_instance } => (rep_instance, None, true),
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
     let mut pull_owners = 0usize;
@@ -5331,6 +5335,18 @@ fn finish_poly_summary<P: FrontEnd>(
     Ok(())
 }
 
+/// Sink classification for [`prepare_poly_instance_reuse`].
+#[derive(Clone, Copy)]
+enum PolySink {
+    /// `BuildSink::Entry` cache variant (`0` = no LIR capture, `1` = `EmitMode::Full`,
+    /// `2` = `EmitMode::LirOnly`), backed by [`Work::poly_entries`].
+    Entry(u8),
+    /// `BuildSink::Lir` (Tier-1 SOTA `LowerAndOptimize` / whole-program LTO): applies the
+    /// exact same LIR-signature-invariant `rep_instance` canonicalization as `Entry`,
+    /// without reading or writing [`Work::poly_entries`].
+    Lir,
+}
+
 /// Decision made by [`prepare_poly_instance_reuse`] before lowering one generic instance.
 enum PolyReusePlan<'f> {
     /// Not eligible or stayed concrete: lower & emit the original `instance` directly.
@@ -5339,6 +5355,7 @@ enum PolyReusePlan<'f> {
     /// re-lowering MIR -> LIR -> machine code, merging this instance's own `extra_reads`.
     Hit {
         cache_key: PolyEntryKey,
+        rep_instance: Instance,
         extra_reads: crate::code_records::reads::ReadList<'f>,
     },
     /// First build for this canonical layout-erased key: build `rep_instance` once, cache its
@@ -5348,12 +5365,16 @@ enum PolyReusePlan<'f> {
         rep_instance: Instance,
         extra_reads: crate::code_records::reads::ReadList<'f>,
     },
+    /// `BuildSink::Lir` build for a canonicalizable instance: lower `rep_instance` directly so
+    /// the emitted LIR declares the exact same canonical callee symbols as `BuildSink::Entry`.
+    CanonicalLir {
+        rep_instance: Instance,
+    },
 }
 
 /// Checks the canonical layout-erased code record cache ([`Work::poly_entries`]) for `(tabled,
 /// instance)` BEFORE lowering/building/emitting an identical-layout generic instantiation.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     program: &mut P,
@@ -5363,7 +5384,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     i: usize,
     tabled: ItemKey,
     instance: Instance,
-    sink_variant: Option<u8>,
+    poly_sink: PolySink,
     fn_alloc: Alloc<'f>,
 ) -> Result<PolyReusePlan<'f>, RunError> {
     use blaze_build::layout::LayoutFacts;
@@ -5374,9 +5395,6 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     if instance.item != tabled || instance.args == List::EMPTY {
         return Ok(PolyReusePlan::Direct { count_unique: false });
     }
-    let Some(variant) = sink_variant else {
-        return Ok(PolyReusePlan::Direct { count_unique: true });
-    };
     if core.work.read_plant != ReadPlant::None {
         return Ok(PolyReusePlan::Direct { count_unique: true });
     }
@@ -5487,7 +5505,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                         fn_alloc,
                     )
                     && canon_inst.is_canonicalized
-                    && (variant == 0 || canon_inst.lir_signature_invariant)
+                    && canon_inst.lir_signature_invariant
                 {
                     for &dep in deps.iter() {
                         if let Some(dep_c) = program.fn_index(dep) {
@@ -5560,15 +5578,17 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         break (canon_inst, extra_reads);
     };
 
-    let cache_key = PolyEntryKey { variant, symbol: canon_inst.symbol };
-    if core.work.poly_entries.contains_key(&cache_key) {
-        Ok(PolyReusePlan::Hit { cache_key, extra_reads })
-    } else {
-        Ok(PolyReusePlan::MissAndCache {
-            cache_key,
-            rep_instance: Instance { item: tabled, args: canon_inst.rep_list },
-            extra_reads,
-        })
+    let rep_instance = Instance { item: tabled, args: canon_inst.rep_list };
+    match poly_sink {
+        PolySink::Lir => Ok(PolyReusePlan::CanonicalLir { rep_instance }),
+        PolySink::Entry(variant) => {
+            let cache_key = PolyEntryKey { variant, symbol: canon_inst.symbol };
+            if core.work.poly_entries.contains_key(&cache_key) {
+                Ok(PolyReusePlan::Hit { cache_key, rep_instance, extra_reads })
+            } else {
+                Ok(PolyReusePlan::MissAndCache { cache_key, rep_instance, extra_reads })
+            }
+        }
     }
 }
 

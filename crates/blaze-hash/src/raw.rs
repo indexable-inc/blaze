@@ -73,12 +73,27 @@ pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
 }
 
 /// The allocation of `groups` groups of `T`, and the offset of the slots in it.
-fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> {
+pub(crate) fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> {
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: groups, additional: 0 };
     let words = Layout::array::<u64>(groups).map_err(|_| overflow)?;
     let slots = groups.checked_mul(SLOTS).ok_or(overflow)?;
     let slots = Layout::array::<T>(slots).map_err(|_| overflow)?;
     words.extend(slots).map_err(|_| overflow)
+}
+
+/// Frees a block made by [`allocate`] for `groups` groups of `T` in `alloc`.
+///
+/// # Safety
+///
+/// When `groups != 0`, `ctrl` must be the start of a live allocation made by [`allocate`] for
+/// `groups` groups of `T` in `alloc`, and every live value in its slots must already have been
+/// dropped or moved out.
+pub(crate) unsafe fn deallocate<T, A: Allocator>(ctrl: NonNull<u64>, groups: usize, alloc: &A) {
+    if groups != 0 {
+        let (layout, _) = layout::<T>(groups).expect("the layout this table was made with");
+        // SAFETY: the caller's contract: `ctrl` was made in `alloc` with `layout`.
+        unsafe { alloc.deallocate(ctrl.cast(), layout) };
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
