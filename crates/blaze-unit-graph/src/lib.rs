@@ -142,7 +142,7 @@ use edition::PackageEdition;
 pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
-pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
+pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, OutsidePatch, Package, Platform, Resolver, TargetDesc};
 pub use resolve::{Resolution, ignores_profile_panic};
 pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
@@ -374,8 +374,8 @@ impl fmt::Display for UnitError<'_> {
             UnitError::RootUnanswered { root } => write!(f, "the root package {} was not answered with its manifest", root.0),
             UnitError::PathOutsideAnchor { package, dep, path } => write!(
                 f,
-                "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the folder blaze reads the workspace under (its root's folder), \
-                 so no manifest of it was read: a path package outside the workspace's folder is not read yet (agents/feature-requests.md, 2026-11-27)"
+                "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the anchor folder blaze reads under, \
+                 so no manifest of it was read: start blaze in an enclosing folder and pass this workspace's path or `--manifest-path <workspace>/Cargo.toml`"
             ),
         }
     }

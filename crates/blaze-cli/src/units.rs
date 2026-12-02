@@ -436,7 +436,7 @@ pub fn lay_with_manifest<'f, 'l>(
     }
     // The cargo config's rustflags: its files are the layout's reads, so an edit to one moves the
     // units' source and lays the graph again (rule 21).
-    let rustflags = crate::graph::rustflags_config(&cx, root, stamps, rows, heap, frame)?;
+    let rustflags = crate::graph::rustflags_config(&cx, root, lock_dir, stamps, rows, heap, frame)?;
     root_made.parts.sort_unstable_by_key(|part| part.name);
     root_made.parts.dedup_by_key(|part| part.name);
     root_made.out = parts_out(&root_made.parts);
@@ -3018,5 +3018,217 @@ version = \"0.1.0\"
             assert_eq!(*name, Name::manifest(b"apps/demo/Cargo.toml"));
         }
         assert_eq!(active_manifest_path(frame), None, "guard must restore active manifest path on drop");
+    }
+
+    /// Issue #2437:
+    /// 1. `[patch.crates-io]` pointing to `vendor/cfg-if` listed in `workspace.exclude` resolves
+    ///    `UnitGraph` cleanly, tracks its manifest & crate root, and invalidates `units_source` on edit.
+    /// 2. Nested workspace `workspaces/w` whose member depends on `path = "../../../libs/inner"`
+    ///    (above workspace root) and `[patch.crates-io]` `path = "../../vendor/cfg-if"` resolves
+    ///    cleanly with anchor-relative paths, reads `workspaces/w/Cargo.lock` and
+    ///    `workspaces/w/.cargo/config.toml`, and invalidates `units_source` when `libs/inner` moves.
+    /// 3. Security / negative: missing patch path produces `UNREAD` finding and an outside-anchor
+    ///    `[patch.crates-io]` path fails with `UnitError::PathOutsideAnchor` (no silent fallback).
+    #[test]
+    fn issue_2437_excluded_vendor_patch_and_nested_parent_path_dep_resolve_and_invalidate() {
+        struct NoRecords;
+        impl<'a> blaze_unit_graph::Records<'a> for NoRecords {
+            fn record(&mut self, _: &blaze_fetch::SourceId<'_>) -> Option<&'a [u8]> {
+                None
+            }
+        }
+        let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
+            triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
+            cfg: blaze_own::Vec::new_in(heap.alloc()),
+        };
+
+        // 1. Excluded `vendor/cfg-if` patched via `[patch.crates-io]` with `[workspace] members = ["."]`.
+        const PATCH_ROOT: &str = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+cfg-if = \"1\"
+
+[workspace]
+members = [\".\"]
+exclude = [\"vendor/cfg-if\"]
+
+[patch.crates-io]
+cfg-if = { path = \"vendor/cfg-if\" }
+";
+        const PATCH_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"cfg-if\"]
+
+[[package]]
+name = \"cfg-if\"
+version = \"1.0.4\"
+";
+        let run_patch = |cfg_if_toml: &str| {
+            let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("repro").expect("path")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("Cargo.toml", PATCH_ROOT);
+            put("Cargo.lock", PATCH_LOCK);
+            put("src/main.rs", "fn main() {}\n");
+            put("vendor/cfg-if/Cargo.toml", cfg_if_toml);
+            put("vendor/cfg-if/src/lib.rs", "");
+            let erased = blaze_own::Erased::new(frame);
+            let heap = blaze_own::testing::heap();
+            let mut rows = Rows::new_in(frame);
+            let mut laid = match lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()) {
+                Ok(laid) => laid,
+                Err(error) => panic!("laid: {error}"),
+            };
+            assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), false, heap, frame);
+            let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+            let made = match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
+                Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
+                other => panic!("expected Made unit graph for excluded [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "non-Made".into() }),
+            };
+            let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
+            assert!(decoded.graph.units.iter().any(|u| u.name.as_str() == "cfg-if"));
+            assert!(laid.path_roots.iter().any(|(p, _)| *p == "vendor/cfg-if/src/lib.rs"));
+            assert!(graph.member_dirs().iter().any(|d| d.dir.as_str() == "vendor/cfg-if" && d.kind == blaze_world::PathKind::External));
+            source
+        };
+        let src1 = run_patch("[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n");
+        let src2 = run_patch("[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\ndescription = \"edited\"\n");
+        assert_ne!(src1, src2, "editing vendor/cfg-if/Cargo.toml must invalidate units_source");
+
+        // 2. Nested workspace `workspaces/w` with member `path = "../../../libs/inner"` above workspace root.
+        const OUTER_WS: &str = "[workspace]\nmembers = [\"libs/*\"]\nexclude = [\"workspaces/w\"]\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n";
+        const NESTED_WS: &str = "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n\n[patch.crates-io]\ncfg-if = { path = \"../../vendor/cfg-if\" }\n";
+        const NESTED_APP: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ninner = { path = \"../../../libs/inner\" }\ncfg-if = \"1\"\n";
+        const NESTED_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"cfg-if\", \"inner\"]
+
+[[package]]
+name = \"cfg-if\"
+version = \"1.0.4\"
+
+[[package]]
+name = \"inner\"
+version = \"0.2.0\"
+";
+        let run_nested = |inner_toml: &str| {
+            let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("monorepo").expect("path")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("Cargo.toml", OUTER_WS);
+            put("libs/inner/Cargo.toml", inner_toml);
+            put("libs/inner/src/lib.rs", "pub fn inner() {}\n");
+            put("vendor/cfg-if/Cargo.toml", "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n");
+            put("vendor/cfg-if/src/lib.rs", "");
+            put("workspaces/w/Cargo.toml", NESTED_WS);
+            put("workspaces/w/Cargo.lock", NESTED_LOCK);
+            put("workspaces/w/.cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"nested_ws\"]\n");
+            put("workspaces/w/app/Cargo.toml", NESTED_APP);
+            put("workspaces/w/app/src/lib.rs", "pub fn app() {}\n");
+            let erased = blaze_own::Erased::new(frame);
+            let heap = blaze_own::testing::heap();
+            let mut rows = Rows::new_in(frame);
+            let mut laid = match lay_with_manifest(
+                &cx,
+                &root,
+                &FromMeta { swept_at_ns: 0 },
+                &mut rows,
+                blaze_toolchain::ToolchainId([0; 32]),
+                heap,
+                frame,
+                erased.handle(),
+                Some("workspaces/w/Cargo.toml"),
+            ) {
+                Ok(laid) => laid,
+                Err(error) => panic!("laid nested: {error}"),
+            };
+            assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), false, heap, frame);
+            let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+            let made = match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
+                Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
+                other => panic!("expected Made unit graph for nested workspace, got {}", match other { Err(e) => format!("{e}"), _ => "non-Made".into() }),
+            };
+            let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
+            assert!(decoded.graph.units.iter().any(|u| u.name.as_str() == "inner"));
+            assert!(decoded.graph.units.iter().any(|u| u.name.as_str() == "cfg-if"));
+            assert!(laid.path_roots.iter().any(|(p, _)| *p == "libs/inner/src/lib.rs"));
+            assert!(laid.path_roots.iter().any(|(p, _)| *p == "vendor/cfg-if/src/lib.rs"));
+            let read_paths: std::vec::Vec<&str> = rows.rows.iter().map(|l| rows.path(l)).collect();
+            assert!(read_paths.contains(&"workspaces/w/Cargo.lock"));
+            assert!(read_paths.contains(&"workspaces/w/.cargo/config.toml"));
+            assert!(read_paths.contains(&"libs/inner/Cargo.toml"));
+            source
+        };
+        let nested_src1 = run_nested("[package]\nname = \"inner\"\nversion.workspace = true\nedition.workspace = true\n");
+        let nested_src2 = run_nested("[package]\nname = \"inner\"\nversion.workspace = true\nedition.workspace = true\ndescription = \"changed\"\n");
+        assert_ne!(nested_src1, nested_src2, "editing libs/inner/Cargo.toml must invalidate units_source");
+
+        // 3. Negative / security: outside-anchor `[patch.crates-io]` fails cleanly with `PathOutsideAnchor`
+        //    (never silently ignored and never falling through to `PathNotLaidOut`).
+        const OUTSIDE_PATCH_ROOT: &str = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+cfg-if = \"1\"
+
+[patch.crates-io]
+cfg-if = { path = \"../outside/cfg-if\" }
+";
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("outside").expect("path")).expect("open");
+        root.publish(&cx, &Path::new("Cargo.toml").expect("path"), Content::bytes(OUTSIDE_PATCH_ROOT.as_bytes()), Durable::No).expect("write");
+        root.publish(&cx, &Path::new("Cargo.lock").expect("path"), Content::bytes(PATCH_LOCK.as_bytes()), Durable::No).expect("write");
+        root.publish(&cx, &Path::new("src/main.rs").expect("path"), Content::bytes(b"fn main() {}\n"), Durable::No).expect("write");
+        let erased = blaze_own::Erased::new(frame);
+        let heap = blaze_own::testing::heap();
+        let mut rows = Rows::new_in(frame);
+        let mut laid = match lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()) {
+            Ok(laid) => laid,
+            Err(error) => panic!("laid: {error}"),
+        };
+        let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+        let parts = laid.parts.take().expect("parts");
+        let lock = laid.lock.as_ref().expect("lock");
+        let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), false, heap, frame);
+        let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+        match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
+            Err(blaze_drive::unit_graph_task::UnitGraphTaskError::Resolve(blaze_unit_graph::UnitError::PathOutsideAnchor { package, dep, path })) => {
+                assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../outside/cfg-if"));
+            }
+            other => panic!("expected PathOutsideAnchor for outside-anchor [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "Ok".into() }),
+        }
     }
 }

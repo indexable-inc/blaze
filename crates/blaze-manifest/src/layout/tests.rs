@@ -530,3 +530,135 @@ absent-dep = { path = "../does-not-exist" }
     assert_eq!(units.path_packages[0].patched_from.len(), 1);
     assert_eq!(units.path_packages[0].patched_from[0].as_str(), "crates-io");
 }
+
+#[test]
+fn patch_crates_io_excluded_vendor_and_outside_anchor_patch_recorded() {
+    const ROOT_TOML: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cfg-if = "1"
+
+[workspace]
+members = ["."]
+exclude = ["vendor/cfg-if"]
+
+[patch.crates-io]
+cfg-if = { path = "vendor/cfg-if" }
+"#;
+    const CFG_IF_TOML: &str = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", ROOT_TOML),
+            ("src/main.rs", "fn main() {}\n"),
+            ("vendor/cfg-if/Cargo.toml", CFG_IF_TOML),
+            ("vendor/cfg-if/src/lib.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read_opts("", true, true).expect("excluded [patch.crates-io] vendor crate resolves");
+    assert_eq!(units.members.len(), 1);
+    assert_eq!(units.members[0].name.as_str(), "app");
+    assert_eq!(units.path_packages.len(), 1);
+    assert_eq!(units.path_packages[0].dir.as_str(), "vendor/cfg-if");
+    assert_eq!(units.path_packages[0].name.as_str(), "cfg-if");
+    assert_eq!(units.path_packages[0].patched_from.len(), 1);
+    assert_eq!(units.path_packages[0].patched_from[0].as_str(), "crates-io");
+    assert!(units.outside_patches.is_empty());
+
+    // A `[patch.*]` path leaving the anchor is recorded in `outside_patches`, never quietly dropped.
+    const OUTSIDE_PATCH_ROOT: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cfg-if = "1"
+
+[patch.crates-io]
+cfg-if = { path = "../vendor/cfg-if" }
+aliased = { package = "real-crate", path = "/abs/real-crate" }
+"#;
+    let outside_tree = Tree {
+        files: &[("Cargo.toml", OUTSIDE_PATCH_ROOT), ("src/main.rs", "fn main() {}\n")],
+    };
+    let (units, _) = outside_tree.read_opts("", true, true).expect("outside patch recorded");
+    assert!(units.path_packages.is_empty());
+    assert_eq!(units.outside_patches.len(), 2);
+    assert_eq!(
+        (units.outside_patches[0].source.as_str(), units.outside_patches[0].package.as_str(), units.outside_patches[0].path.as_str()),
+        ("crates-io", "cfg-if", "../vendor/cfg-if")
+    );
+    assert_eq!(
+        (units.outside_patches[1].source.as_str(), units.outside_patches[1].package.as_str(), units.outside_patches[1].path.as_str()),
+        ("crates-io", "real-crate", "/abs/real-crate")
+    );
+
+    // Security / negative: a missing `[patch.crates-io]` path fails cleanly with `LayoutError::NoManifest`.
+    let missing_tree = Tree {
+        files: &[("Cargo.toml", ROOT_TOML), ("src/main.rs", "fn main() {}\n")],
+    };
+    assert!(
+        matches!(missing_tree.read_opts("", true, true), Err(LayoutError::NoManifest { ref path }) if path.as_str() == "vendor/cfg-if/Cargo.toml"),
+        "missing patch manifest must return NoManifest"
+    );
+}
+
+#[test]
+fn nested_workspace_member_path_dep_above_workspace_root_and_parent_patch() {
+    const OUTER_WS: &str = r#"[workspace]
+members = ["libs/*"]
+exclude = ["workspaces/w"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+"#;
+    const INNER_TOML: &str = r#"[package]
+name = "inner"
+version.workspace = true
+edition.workspace = true
+"#;
+    const NESTED_WS: &str = r#"[workspace]
+members = ["app"]
+
+[patch.crates-io]
+cfg-if = { path = "../../vendor/cfg-if" }
+"#;
+    const APP_TOML: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inner = { path = "../../../libs/inner" }
+cfg-if = "1"
+"#;
+    const CFG_IF_TOML: &str = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", OUTER_WS),
+            ("libs/inner/Cargo.toml", INNER_TOML),
+            ("libs/inner/src/lib.rs", "pub fn inner() {}\n"),
+            ("vendor/cfg-if/Cargo.toml", CFG_IF_TOML),
+            ("vendor/cfg-if/src/lib.rs", ""),
+            ("workspaces/w/Cargo.toml", NESTED_WS),
+            ("workspaces/w/app/Cargo.toml", APP_TOML),
+            ("workspaces/w/app/src/lib.rs", "pub fn app() {}\n"),
+        ],
+    };
+    let (units, _) = tree.read_opts("workspaces/w", true, true).expect("nested workspace resolves parent path dep and patch");
+    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "workspaces/w/Cargo.toml");
+    assert_eq!(units.members.len(), 1);
+    assert_eq!(units.members[0].dir.as_str(), "workspaces/w/app");
+    assert!(units.outside_patches.is_empty());
+    let mut path_pkgs = std::vec::Vec::new();
+    for pkg in units.path_packages.iter() {
+        path_pkgs.push((pkg.dir.as_str(), pkg.name.as_str(), pkg.version.as_ref().map(|v| v.as_str())));
+    }
+    assert_eq!(
+        path_pkgs,
+        [("libs/inner", "inner", Some("0.2.0")), ("vendor/cfg-if", "cfg-if", Some("1.0.4"))]
+    );
+}

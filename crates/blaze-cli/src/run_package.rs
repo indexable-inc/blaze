@@ -97,14 +97,19 @@ impl Select<'_> {
 
 /// Where the command's workspace is ([`locate`]).
 pub(crate) struct Located<'f> {
-    /// The workspace's root folder: the engine's checkout.
+    /// The checkout anchor folder: the workspace root, or an enclosing folder when the workspace
+    /// reaches path packages above its root (`manifest` then names the nested workspace's
+    /// `Cargo.toml` relative to `root`).
     pub(crate) root: Dir<ReadWrite>,
-    /// The root's path beneath the start folder (`""` for the start folder itself), what a
+    /// The anchor's path beneath the start folder (`""` for the start folder itself), what a
     /// shown path is joined to (engine_check.rs `Place::checkout`).
     pub(crate) at: &'f str,
-    /// The package's folder the command was given, relative to the root (`""` at the root):
+    /// The package's folder the command was given, relative to `root` (`""` at the workspace root):
     /// [`Select::member`].
     pub(crate) member: &'f str,
+    /// Anchor-relative manifest path when `root` is an enclosing anchor above the workspace root
+    /// (e.g. `Some("workspaces/w/Cargo.toml")`); `None` when `root` IS the workspace root.
+    pub(crate) manifest: Option<&'f str>,
 }
 
 /// The program chosen: its package, binary target name, the package's manifest, the binary's crate
@@ -515,14 +520,14 @@ pub(crate) fn locate_with_manifest<'f>(
             Err(error) => return Err(error.into()),
         }
         if starts_with_workspace_header(text.as_slice()) {
-            return Ok(Located { root: anchor_dir, at, member: "" });
+            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest) });
         }
         if let Ok(text_str) = core::str::from_utf8(text.as_slice())
             && blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
                 doc.root().get("workspace").is_some()
             }) == Ok(true)
         {
-            return Ok(Located { root: anchor_dir, at, member: "" });
+            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest) });
         }
         let is_root = with_layout(&cx, &anchor_dir, start, frame, |units, _| {
             let root_manifest = units
@@ -532,7 +537,7 @@ pub(crate) fn locate_with_manifest<'f>(
             Ok(root_manifest.as_str() == manifest)
         })?;
         let member = if is_root { "" } else { start };
-        return Ok(Located { root: anchor_dir, at, member });
+        return Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest) });
     }
     let start: &'f str = match checkout {
         Checkout::Here => "",
@@ -582,11 +587,7 @@ pub(crate) fn locate_with_manifest<'f>(
     //    alone as its own root with zero directory listings; otherwise `with_layout` refuses it
     //    with its manifest span.
     if starts_with_workspace_header(text.as_slice()) {
-        let root_dir = match package {
-            "" => here,
-            at => fs.open_dir(&cx, &Path::new(at)?)?,
-        };
-        return Ok(Located { root: root_dir, at: package, member: "" });
+        return finish_located(&cx, fs, here, package, "", frame);
     }
     let mut checked_above_none = false;
     if let Ok(text_str) = core::str::from_utf8(text.as_slice())
@@ -601,11 +602,7 @@ pub(crate) fn locate_with_manifest<'f>(
             })
     {
         if has_workspace {
-            let root_dir = match package {
-                "" => here,
-                at => fs.open_dir(&cx, &Path::new(at)?)?,
-            };
-            return Ok(Located { root: root_dir, at: package, member: "" });
+            return finish_located(&cx, fs, here, package, "", frame);
         }
         if !pkg_workspace && (package.is_empty() || !workspace_beneath(&cx, &here, package, frame)?) {
             if let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)? {
@@ -613,11 +610,7 @@ pub(crate) fn locate_with_manifest<'f>(
             }
             checked_above_none = true;
             if has_pkg && !inherits {
-                let root_dir = match package {
-                    "" => here,
-                    at => fs.open_dir(&cx, &Path::new(at)?)?,
-                };
-                return Ok(Located { root: root_dir, at: package, member: "" });
+                return finish_located(&cx, fs, here, package, "", frame);
             }
         }
     }
@@ -675,11 +668,105 @@ pub(crate) fn locate_with_manifest<'f>(
         Some(rest) if rest.starts_with('/') => &rest[1..],
         _ => return Err(picked(PickError::OutsideRoot { package: owned(shown_dir(package)), root: owned(shown_dir(root)) })),
     };
-    let root_dir = match root {
-        "" => here,
-        at => fs.open_dir(&cx, &Path::new(at)?)?,
+    finish_located(&cx, fs, here, root, member, frame)
+}
+
+/// Builds a [`Located`] for workspace root `root` beneath `here` (`fs.root()`), with `member`
+/// relative to `root`. When `root` is strictly beneath `here` and its manifests reach any local
+/// path package outside `root` (e.g. `path = "../../../libs/inner"` or a `[patch.*]` path above
+/// `root`), keeps `here` as the anchor (`at = ""`, `manifest = Some("<root>/Cargo.toml")`) so
+/// every external path package resolves anchor-relative without `PathOutsideAnchor`.
+fn finish_located<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    here: Dir<ReadWrite>,
+    root: &'f str,
+    member: &'f str,
+    frame: &'f Frame,
+) -> Result<Located<'f>, CliError> {
+    if root.is_empty() {
+        return Ok(Located { root: here, at: "", member, manifest: None });
+    }
+    if workspace_reaches_parent(cx, &here, root, frame)? {
+        let anchor_member = if member.is_empty() {
+            ""
+        } else {
+            let mut joined = blaze_own::String::with_capacity_in(root.len() + 1 + member.len(), frame);
+            joined.push_str(root);
+            joined.push('/');
+            joined.push_str(member);
+            joined.into_bump_str()
+        };
+        return Ok(Located { root: here, at: "", member: anchor_member, manifest: Some(manifest_in(root, frame)) });
+    }
+    let root_dir = fs.open_dir(cx, &Path::new(root)?)?;
+    Ok(Located { root: root_dir, at: root, member, manifest: None })
+}
+
+/// Whether `path` equals `dir` or lies strictly beneath `dir` (both normalized `/`-separated).
+fn is_within(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+/// Whether the workspace rooted at `root` (strictly beneath `here`) references any local path
+/// package outside `root` (via member/workspace `path` dependencies or root `[patch.*]`).
+fn workspace_reaches_parent(cx: &Cx, here: &Dir<ReadWrite>, root: &str, frame: &Frame) -> Result<bool, CliError> {
+    let erased = blaze_own::Erased::new(frame);
+    let Ok(mut layout) = Layout::new(root, erased.handle()).map(Layout::with_path_packages) else {
+        return Ok(false);
     };
-    Ok(Located { root: root_dir, at: root, member })
+    for _ in 0..MOST_PASSES {
+        let needs = match layout.pass() {
+            Ok(Pass::Need(needs)) => needs,
+            Ok(Pass::Done(units)) => {
+                if units.path_packages.iter().any(|pkg| !is_within(pkg.dir.as_str(), root)) {
+                    return Ok(true);
+                }
+                for m in units.members.iter() {
+                    if m.dependencies.iter().any(|dep| {
+                        matches!(&dep.source, blaze_manifest::layout::Source::Path(dir) if !is_within(dir.as_str(), root))
+                    }) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            // A missing manifest outside `root` (e.g. `path = "../../../libs/missing"` inside `here`)
+            // still needs `here` as anchor so `units::lay` reports `NoManifest` rather than `PathOutsideAnchor`.
+            Err(blaze_manifest::layout::LayoutError::NoManifest { path }) => {
+                return Ok(!is_within(path.as_str(), root));
+            }
+            Err(_) => return Ok(false),
+        };
+        for need in needs.iter() {
+            match need {
+                Need::Manifest(path) => {
+                    let mut bytes = Bytes::new_in(frame, "a manifest");
+                    let text = match here.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
+                        Ok(_) => match core::str::from_utf8(bytes.as_slice()) {
+                            Ok(text) => Some(kept(text, frame)?),
+                            Err(_) => return Ok(false),
+                        },
+                        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if layout.manifest(path.as_str(), text).is_err() {
+                        return Ok(false);
+                    }
+                }
+                Need::Listing(dir) => {
+                    let listing = crate::sweep::list_dir(cx, here, dir.as_str(), frame)?;
+                    let entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
+                        let mut entries = Vec::with_capacity_in(listing.dirs.len(), frame);
+                        entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
+                        entries
+                    });
+                    layout.listing(dir.as_str(), entries.as_deref());
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The folder above `dir` beneath the start folder; `None` for the start folder itself.
@@ -1801,6 +1888,52 @@ shared.workspace = true
                 |e| matches!(e, CliError::RunPackage(PickError::NoManifest { .. })),
                 "missing --manifest-path is refused",
             );
+        });
+    }
+
+    #[test]
+    fn nested_workspace_with_parent_path_dep_keeps_enclosing_anchor() {
+        let outer_ws = "[workspace]\nmembers = [\"libs/*\"]\nexclude = [\"workspaces/w\", \"isolated\"]\n";
+        let inner_toml = package("inner");
+        let nested_ws = "[workspace]\nmembers = [\"app\"]\n";
+        let app_toml = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+inner = { path = \"../../../libs/inner\" }
+";
+        let isolated_ws = "[workspace]\nmembers = [\"solo\"]\n";
+        let solo_toml = package("solo");
+        let files = [
+            ("Cargo.toml", outer_ws),
+            ("libs/inner/Cargo.toml", inner_toml.as_str()),
+            ("libs/inner/src/lib.rs", "pub fn inner() {}\n"),
+            ("workspaces/w/Cargo.toml", nested_ws),
+            ("workspaces/w/app/Cargo.toml", app_toml),
+            ("workspaces/w/app/src/main.rs", "fn main() {}\n"),
+            ("isolated/Cargo.toml", isolated_ws),
+            ("isolated/solo/Cargo.toml", solo_toml.as_str()),
+            ("isolated/solo/src/lib.rs", ""),
+        ];
+        started(&files, std::vec::Vec::new(), |cx, fs| {
+            let loc = locate(cx, fs, &Checkout::Under(Path::new("workspaces/w").expect("path")), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((loc.at, loc.member, loc.manifest), ("", "", Some("workspaces/w/Cargo.toml")));
+
+            let member_loc = locate(cx, fs, &Checkout::Under(Path::new("workspaces/w/app").expect("path")), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                (member_loc.at, member_loc.member, member_loc.manifest),
+                ("", "workspaces/w/app", Some("workspaces/w/Cargo.toml"))
+            );
+
+            // Control: a nested workspace without parent path deps still narrows to its own dir.
+            let iso = locate(cx, fs, &Checkout::Under(Path::new("isolated").expect("path")), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((iso.at, iso.member, iso.manifest), ("isolated", "", None));
         });
     }
 }

@@ -389,7 +389,7 @@ fn open_located<'f>(
     })?;
     let abs_at = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), checkout_rel);
     let at = crate::work::held_str(abs_at.as_str(), frame);
-    Ok(Located { root, at, member: "" })
+    Ok(Located { root, at, member: "", manifest: None })
 }
 
 /// Unpacks `archive` into a fresh `.stage-<sha>-<pid>-<seq>` directory, writes

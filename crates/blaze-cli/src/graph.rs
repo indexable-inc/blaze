@@ -23,7 +23,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::layout;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_unit_graph::{Ask, CfgAtom, NoResolver, Package, Records, Resolver, TargetDesc};
+use blaze_unit_graph::{Ask, CfgAtom, NoResolver, OutsidePatch, Package, Records, Resolver, TargetDesc};
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 
@@ -128,6 +128,8 @@ pub struct Members {
     /// Non-member checkout path packages (`[patch.*]`, excluded/transitive path deps): each with
     /// its package facts, written version (if any), and checkout-relative directory.
     path_packages: Vec<(Package<'static>, Option<blaze_unit_graph::Text<'static>>, blaze_unit_graph::Text<'static>), Alloc<'static>>,
+    /// Root `[patch.*]` entries whose `path` left the layout's anchor.
+    outside_patches: Vec<OutsidePatch<'static>, Alloc<'static>>,
     resolver: Result<Resolver, NoResolver>,
     written: Option<std::string::String>,
 }
@@ -154,8 +156,12 @@ impl Members {
             let dir = blaze_unit_graph::Text::from_str_in(pkg.dir.as_str(), heap.alloc());
             path_packages.push((package, version, dir));
         }
+        let mut outside_patches = Vec::with_capacity_in(units.outside_patches.len(), heap.alloc());
+        for patch in units.outside_patches.iter() {
+            outside_patches.push(OutsidePatch::from_layout(patch, heap.alloc()));
+        }
         let written = units.resolver.as_ref().map(|(text, _)| text.as_str());
-        Members { packages, dirs, path_packages, resolver: Resolver::of(written, units.root_edition), written: written.map(std::string::String::from) }
+        Members { packages, dirs, path_packages, outside_patches, resolver: Resolver::of(written, units.root_edition), written: written.map(std::string::String::from) }
     }
 
     /// Each member matched to its lock entry (a path entry of its name), and each non-member
@@ -214,7 +220,7 @@ impl Members {
                 dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::External });
             }
         }
-        Ok(Parts { members, path_packages, dirs, resolver })
+        Ok(Parts { members, path_packages, outside_patches: self.outside_patches, dirs, resolver })
     }
 }
 
@@ -241,6 +247,7 @@ impl core::fmt::Display for Unlocked {
 pub struct Parts {
     members: std::vec::Vec<(LockId, Package<'static>), std::alloc::Global>,
     path_packages: Vec<(LockId, Package<'static>), Alloc<'static>>,
+    outside_patches: Vec<OutsidePatch<'static>, Alloc<'static>>,
     /// Each checkout path package's lock entry, directory (anchor-relative), and kind
     /// (workspace member or external path package).
     dirs: Vec<CheckoutDir, Alloc<'static>>,
@@ -310,10 +317,11 @@ impl<'f> Graph<'f> {
         let ask = Ask { roots, features: Vec::new_in(heap.alloc()), all_features: false, no_default_features: false, tests };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
+        let outside_patches: &'f [OutsidePatch<'static>] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.outside_patches, frame));
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));
         let host: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(host, frame));
         let ask: &'f Ask<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(ask, frame));
-        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, ask };
+        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, outside_patches, resolver: parts.resolver, target, host, ask };
         Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None }
     }
 
@@ -378,34 +386,54 @@ pub struct Targeted {
 
 /// The `rustflags` of the checkout's cargo config (blaze-manifest rustflags.rs), each file read
 /// a row of the layout (`rows`: the units' source, so an edit to one, or one made or removed,
-/// lays the graph again): the config file cargo reads ([`CARGO_CONFIG`]), and its `include`s
-/// (relative to `.cargo/`, merged under it in order; an absent one that is not `optional` is
-/// refused). Not read yet, and so not applied: the config files of the folders above the
-/// checkout and `$CARGO_HOME/config.toml`.
+/// lays the graph again): the config file cargo reads ([`CARGO_CONFIG`]) at `workspace_dir` (and
+/// falling back to the anchor root when `workspace_dir` is nested beneath it), and its `include`s
+/// (relative to its `.cargo/`, merged under it in order; an absent one that is not `optional` is
+/// refused). Not read yet, and so not applied: the config files of folders above the anchor and
+/// `$CARGO_HOME/config.toml`.
 pub fn rustflags_config(
-    cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, stamps: &impl crate::sweep::Stamps, rows: &mut crate::sweep::Rows<'_>, heap: &'static blaze_own::Heap, frame: &Frame,
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    workspace_dir: &str,
+    stamps: &impl crate::sweep::Stamps,
+    rows: &mut crate::sweep::Rows<'_>,
+    heap: &'static blaze_own::Heap,
+    frame: &Frame,
 ) -> Result<blaze_manifest::rustflags::RustflagsConfig<'static>, CliError> {
     use blaze_manifest::rustflags::{RustflagsConfig, RustflagsError};
     // Kept for the command (the graph's inputs are made from it): on the process's heap.
     let alloc = heap.alloc();
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     let mut config = RustflagsConfig::new(alloc);
-    let mut file = None;
+    let mut found: Option<(&str, &str)> = None;
     let mut text = bstd::mem::Bytes::new_in(frame, "a cargo config file");
-    for path in CARGO_CONFIG {
-        if crate::sweep::read_manifest(cx, root, stamps, path, rows, &mut text)? {
-            file = Some(path);
-            break;
+    if !workspace_dir.is_empty() {
+        for path in CARGO_CONFIG {
+            let candidate = bstd::mem::format_in!(frame, "{workspace_dir}/{path}");
+            let candidate = candidate.into_bump_str();
+            if crate::sweep::read_manifest(cx, root, stamps, candidate, rows, &mut text)? {
+                let cargo_dir = bstd::mem::format_in!(frame, "{workspace_dir}/.cargo").into_bump_str();
+                found = Some((candidate, cargo_dir));
+                break;
+            }
         }
     }
-    let Some(file) = file else { return Ok(config) };
+    if found.is_none() {
+        for path in CARGO_CONFIG {
+            if crate::sweep::read_manifest(cx, root, stamps, path, rows, &mut text)? {
+                found = Some((path, ".cargo"));
+                break;
+            }
+        }
+    }
+    let Some((file, cargo_dir)) = found else { return Ok(config) };
     let text = core::str::from_utf8(text.as_slice()).map_err(|_| refused(&format_args!("{file}: not UTF-8")))?;
     for include in RustflagsConfig::includes(file, text, alloc).map_err(|error| refused(&error))?.iter() {
         let path = include.path.as_str();
         if path.starts_with('/') || path.split('/').any(|part| part == "..") {
-            return Err(refused(&format_args!("{file}: its `include` of `{path}` leaves `.cargo/`, which blaze does not read")));
+            return Err(refused(&format_args!("{file}: its `include` of `{path}` leaves `{cargo_dir}/`, which blaze does not read")));
         }
-        let joined = bstd::mem::format_in!(frame, ".cargo/{path}");
+        let joined = bstd::mem::format_in!(frame, "{cargo_dir}/{path}");
         let mut included = bstd::mem::Bytes::new_in(frame, "an included cargo config file");
         if !crate::sweep::read_manifest(cx, root, stamps, joined.as_str(), rows, &mut included)? {
             match include.optional {

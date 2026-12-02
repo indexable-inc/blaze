@@ -6,7 +6,7 @@ use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, BTreeMap, String, Vec};
 
-use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, Package, Resolver, TargetDesc};
+use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, OutsidePatch, Package, Resolver, TargetDesc};
 use crate::extra::{Extra, has_test_cfg};
 use crate::{LeftOut, LeftOutKind, Pass, PartialGraph, Plant, Text, Unit, UnitDep, UnitError, UnitGraph, UnitId, UnitKind};
 
@@ -139,6 +139,10 @@ pub struct Resolution<'l, 'a> {
     /// Per package, per dependency entry: cached unambiguous target `LockId.0`, or `u32::MAX` to
     /// run the full disambiguation path in [`Resolution::locked`].
     cached_locked: AVec<'a, AVec<'a, u32>>,
+    /// Root `[patch.*]` entries whose `path` left the layout's anchor: named via
+    /// [`UnitError::PathOutsideAnchor`] if a `LockSource::Path` entry of that package is reached
+    /// while still unanswered.
+    outside_patches: AVec<'a, OutsidePatch<'a>>,
     plant: Plant,
 }
 
@@ -179,7 +183,26 @@ impl<'l, 'a> Resolution<'l, 'a> {
             holds.push(Vec::new_in(alloc));
             cached_locked.push(Vec::new_in(alloc));
         }
-        Resolution { alloc, lock, target, host, mode, resolver, members, answers, holds, cached_locked, plant: Plant::None }
+        Resolution {
+            alloc,
+            lock,
+            target,
+            host,
+            mode,
+            resolver,
+            members,
+            answers,
+            holds,
+            cached_locked,
+            outside_patches: Vec::new_in(alloc),
+            plant: Plant::None,
+        }
+    }
+
+    /// Records a root `[patch.*]` entry whose `path` left the layout's anchor so reaching its
+    /// unanswered lock entry produces [`UnitError::PathOutsideAnchor`] instead of asking the store.
+    pub fn outside_patch(&mut self, patch: OutsidePatch<'a>) {
+        self.outside_patches.push(patch);
     }
 
     /// Moves all already-answered packages out of `self` into `dst`, avoiding re-parsing
@@ -193,6 +216,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 Answer::Unavailable => dst.package(LockId(id), None)?,
                 Answer::Read(package) => dst.package(LockId(id), Some(package))?,
             }
+        }
+        for patch in self.outside_patches.iter() {
+            dst.outside_patch(patch.clone());
         }
         Ok(())
     }
@@ -346,19 +372,43 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
     }
 
-    /// The locked package dependency entry `e` of `id` names. A `path` dependency outside the
-    /// layout's folder ([`DepSource::OutsideAnchor`]) whose entry nothing answered is
-    /// [`UnitError::PathOutsideAnchor`]: no source can answer it, so it is never asked for.
+    /// The locked package dependency entry `e` of `id` names.
+    ///
+    /// - A non-local (registry/git) package can NEVER resolve a [`DepSource::OutsideAnchor`]
+    ///   path dependency to a local (`LockSource::Path`) or unanswered package (sandbox boundary).
+    /// - A local package's [`DepSource::OutsideAnchor`] resolves cleanly when answered via
+    ///   [`Resolution::package`], and refuses with [`UnitError::PathOutsideAnchor`] when still
+    ///   unanswered.
+    /// - An unanswered `LockSource::Path` entry named by a root `[patch.*]` outside the anchor
+    ///   refuses with [`UnitError::PathOutsideAnchor`] instead of falling through to the store.
     fn locked(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
         let child = self.locked_entry(id, package, e)?;
+        let child_pending = matches!(self.answers.get(child.index()), Some(Answer::Pending));
+        let locked_child = self.lock.package(child);
         if let Some(dep) = package.deps.get(e)
             && let DepSource::OutsideAnchor { path } = &dep.source
-            && matches!(self.answers.get(child.index()), Some(Answer::Pending))
         {
+            let parent_is_local = matches!(self.lock.package(id).source, LockSource::Path);
+            let child_is_local = matches!(locked_child.source, LockSource::Path);
+            if child_pending || (!parent_is_local && child_is_local) {
+                return Err(UnitError::PathOutsideAnchor {
+                    package: own(package.name.as_str(), self.alloc),
+                    dep: own(dep.key.as_str(), self.alloc),
+                    path: own(path.as_str(), self.alloc),
+                });
+            }
+        }
+        if child_pending
+            && matches!(locked_child.source, LockSource::Path)
+            && let Some(patch) = self.outside_patches.iter().find(|p| p.package.as_str() == locked_child.name.as_str())
+        {
+            let mut patch_table = String::from_str_in("[patch.", self.alloc);
+            patch_table.push_str(patch.source.as_str());
+            patch_table.push(']');
             return Err(UnitError::PathOutsideAnchor {
-                package: own(package.name.as_str(), self.alloc),
-                dep: own(dep.key.as_str(), self.alloc),
-                path: own(path.as_str(), self.alloc),
+                package: patch_table,
+                dep: own(patch.package.as_str(), self.alloc),
+                path: own(patch.path.as_str(), self.alloc),
             });
         }
         Ok(child)

@@ -23,7 +23,7 @@ use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::{AVec, Alloc};
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
-    Ask, ExternalRecords, LeftOut, Open, Package, Pass, Records, Resolution, Resolver, SourceError, StoreSources, TargetDesc, Text, UnitError,
+    Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, SourceError, StoreSources, TargetDesc, Text, UnitError,
 };
 
 /// The most passes of the resolution: each pass asks for the packages one level deeper, so the
@@ -40,6 +40,9 @@ pub struct UnitGraphInputs<'i, 'a> {
     /// Each non-member checkout path package's lock id and facts (from `[patch.*]` or path
     /// dependencies outside `workspace.members`).
     pub path_packages: &'i [(LockId, Package<'a>)],
+    /// Root `[patch.*]` entries whose `path` left the layout's anchor: refused with
+    /// `UnitError::PathOutsideAnchor` if reached while unanswered.
+    pub outside_patches: &'i [OutsidePatch<'a>],
     pub resolver: Resolver,
     pub target: &'i TargetDesc<'a>,
     pub host: &'i TargetDesc<'a>,
@@ -190,6 +193,9 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                 false => res.package(*id, Some(package)),
             }
             .map_err(UnitGraphTaskError::Resolve)?;
+        }
+        for patch in inputs.outside_patches.iter() {
+            res.outside_patch(patch.clone());
         }
         Ok(UnitGraphSession {
             lock,
@@ -433,6 +439,7 @@ mod session_tests {
             workspace_read: ContentId([1; 32]),
             members: &members,
             path_packages: &[],
+            outside_patches: &[],
             resolver: Resolver::V2,
             target: &target,
             host: &target,

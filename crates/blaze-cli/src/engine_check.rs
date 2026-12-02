@@ -714,7 +714,7 @@ pub(crate) fn warm_toolchain(
         Some(h) => bstd::mem::format_in!(&request, "{}/{}/{rel_ws}", h.trim_end_matches(['/', '\\']), blaze_paths::ROOT),
         None => bstd::mem::format_in!(&request, "{}/{rel_ws}", blaze_paths::ROOT),
     };
-    let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "" };
+    let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
         shown.quiet = true;
@@ -1169,6 +1169,11 @@ fn edge_at<'l, R>(
                 (crate::run_package::locate(cx, fs, &checkout, frame)?, false)
             }
         },
+    };
+    let _located_manifest_guard = if crate::units::active_manifest_path(frame).is_none() {
+        located.manifest.map(|mp| crate::units::ActiveManifestGuard::enter(Some(mp)))
+    } else {
+        None
     };
     let mut spec_allow_unsafe = false;
     let mut unsafe_script_cli_vec: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(frame);
@@ -3451,7 +3456,8 @@ fn try_test_selection_from_stored<'f>(
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
-        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, "Cargo.toml")? {
+        let root_manifest = crate::units::active_manifest_path(frame).unwrap_or("Cargo.toml");
+        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, root_manifest)? {
             continue;
         }
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
@@ -3596,7 +3602,8 @@ fn try_test_target_selection_from_stored<'f>(
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
-        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, "Cargo.toml")? {
+        let root_manifest = crate::units::active_manifest_path(frame).unwrap_or("Cargo.toml");
+        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, root_manifest)? {
             continue;
         }
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
@@ -3848,7 +3855,11 @@ fn resolve_test_target_selection<'f>(
 
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     let erased = blaze_own::Erased::new(frame);
-    let mut layout = Layout::new("", erased.handle()).map_err(|e| refused(&e))?.with_test_targets();
+    let start = match crate::units::active_manifest_path(frame) {
+        Some(path) => crate::units::manifest_start_dir(path, frame)?,
+        None => "",
+    };
+    let mut layout = Layout::new(start, erased.handle()).map_err(|e| refused(&e))?.with_test_targets();
     let units = {
         let mut done = None;
         for _ in 0..64 {
@@ -4053,7 +4064,8 @@ fn try_bin_selection_from_stored<'f>(
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
-        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, "Cargo.toml")? {
+        let root_manifest = crate::units::active_manifest_path(frame).unwrap_or("Cargo.toml");
+        if !manifest_stamp_matches(cx, root, &stamps, &pointer.leaves, root_manifest)? {
             continue;
         }
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
