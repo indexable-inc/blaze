@@ -57,7 +57,8 @@ pub use blaze_own::{
 /// [`Arena::as_arena`]), as [`RequestArena`] is.
 pub use blaze_own::Arena as FrameArena;
 pub use blaze_own::pod::{
-    self, AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable,
+    self, AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError,
+    TransparentWrapper, Zeroable,
 };
 pub use blaze_mem::{
     AppendVec, ArenaLocal, Block, Built, Cache, Column, Frame, FromUtf8Error, HUGE_PAGE, Handle,

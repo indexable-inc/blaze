@@ -1237,6 +1237,13 @@ pub struct AdtRow {
     /// container forbidden as a parameter of `#[blaze::item_query]` functions. Answered as
     /// [`tc::TypeAttrs::COARSE_KEY`].
     pub coarse_key: bool,
+    /// Marked `#[blaze::pod]`: compiler-verified plain-old-data invariant (`#[repr(C)]` or
+    /// `#[repr(transparent)]`, zero padding bytes, all bit patterns valid, no pointers/refs/Drop/
+    /// `UnsafeCell`). Answered as [`tc::TypeAttrs::POD`].
+    pub pod: bool,
+    /// Marked `#[blaze::zeroable]`: compiler-verified all-zeroes bit-pattern validity. Answered as
+    /// [`tc::TypeAttrs::ZEROABLE`].
+    pub zeroable: bool,
     /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
     /// linearity check (borrow_linear.rs).
     pub linear: LinearMarks,
@@ -1371,6 +1378,16 @@ fn is_coarse_key_attr(path: &str) -> bool {
     is_blaze_attr(path, "coarse_key")
 }
 
+/// Whether an attribute's path, as written, is `blaze::pod` (spaces around `::` allowed).
+fn is_pod_attr(path: &str) -> bool {
+    is_blaze_attr(path, "pod")
+}
+
+/// Whether an attribute's path, as written, is `blaze::zeroable` (spaces around `::` allowed).
+fn is_zeroable_attr(path: &str) -> bool {
+    is_blaze_attr(path, "zeroable")
+}
+
 /// An enum's discriminant type (the Reference, "Enumerations", "Discriminants": "Under the
 /// default representation, the discriminant is interpreted as an `isize` value"; a primitive
 /// representation `#[repr(u8)]` makes it that integer type), as the checker's `DiscrRepr`.
@@ -1501,7 +1518,7 @@ pub struct FnQualifiers(u16);
 impl FnQualifiers {
     // Bit zero is free in the function subset of TypeAttrs.
     pub const CONST: Self = Self(1);
-    const ATTRS: u32 = tc::TypeAttrs::PROMOTABLE | tc::TypeAttrs::INTRINSIC | tc::TypeAttrs::TARGET_FEATURE;
+    const ATTRS: u64 = tc::TypeAttrs::PROMOTABLE | tc::TypeAttrs::INTRINSIC | tc::TypeAttrs::TARGET_FEATURE;
     const INTERNAL_SYMBOL: u16 = 1 << 1;
     const RENAMED_INTERNAL: u16 = 1 << 3;
     const WRITES_LIFETIMES: u16 = 1 << 6;
@@ -1591,7 +1608,7 @@ impl FnQualifiers {
     }
 
     pub fn typing(self) -> tc::TypeAttrs {
-        let mut bits = u32::from(self.0) & Self::ATTRS;
+        let mut bits = u64::from(self.0) & Self::ATTRS;
         if self.0 & Self::DEPRECATED_SAFE_2024 != 0 {
             bits |= tc::TypeAttrs::DEPRECATED_SAFE_2024;
         }
@@ -6960,6 +6977,8 @@ impl<'n> Store<'n> {
         let mut handle = false;
         let mut sans_io = false;
         let mut coarse_key = false;
+        let mut pod = false;
+        let mut zeroable = false;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
         let coherence = decl.marks;
@@ -6987,6 +7006,8 @@ impl<'n> Store<'n> {
             handle |= is_handle_attr(path);
             sans_io |= is_sans_io_attr(path);
             coarse_key |= is_coarse_key_attr(path);
+            pod |= is_pod_attr(path);
+            zeroable |= is_zeroable_attr(path);
             linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
@@ -6997,7 +7018,7 @@ impl<'n> Store<'n> {
         // Linear and must-handle types are never `Copy` (linear.md rule 9): exclude from `AUTO_COPY_PUB`.
         let auto_copy = !linear.linear() && !linear.must_handle() && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks: coherence, always_sized, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }

@@ -1232,3 +1232,69 @@ pub(crate) enum Plant {
     /// ones: the bound not checked.
     AncestorsUnbounded,
 }
+
+#[cfg(test)]
+mod pod_reexport_tests {
+    use core::mem::MaybeUninit;
+
+    use crate::pod::{
+        self, BitValid, PodCastError, as_bytes, as_bytes_mut, cast_slice, cast_slice_mut,
+        fill_zeroed, from_bytes, from_bytes_mut, zeroed, zeroed_out,
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FrameHeader {
+        magic: u32,
+        len: u16,
+        flags: u16,
+    }
+    blaze_own::impl_pod!(FrameHeader { magic: u32, len: u16, flags: u16 });
+
+    #[test]
+    fn bstd_pod_zero_copy_roundtrip_and_checked_errors() {
+        let mut hdr = FrameHeader { magic: 0x424C_5A32, len: 64, flags: 3 };
+        let bytes = as_bytes(&hdr);
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(from_bytes::<FrameHeader>(bytes), Ok(&hdr));
+        assert_eq!(from_bytes::<FrameHeader>(&bytes[..4]), Err(PodCastError::SizeMismatch));
+
+        as_bytes_mut(&mut hdr).fill(0);
+        assert_eq!(hdr, zeroed::<FrameHeader>());
+
+        let mut words = [0x1122_3344_u32, 0x5566_7788_u32];
+        let raw_mut = cast_slice_mut::<u32, u8>(&mut words).expect("u32 -> u8 mut");
+        assert_eq!(raw_mut.len(), 8);
+        let hdr_mut = from_bytes_mut::<FrameHeader>(raw_mut).expect("aligned bytes -> &mut FrameHeader");
+        hdr_mut.flags = 0xBEEF;
+        assert_eq!(cast_slice::<u8, u32>(as_bytes(&words)).expect("u8 -> u32").len(), 2);
+
+        // Unaligned byte slice rejected cleanly (zero UB, zero panic).
+        let unaligned_src = [0u32; 2];
+        let unaligned_bytes = as_bytes(&unaligned_src);
+        assert_eq!(
+            from_bytes::<u32>(&unaligned_bytes[1..5]),
+            Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned)
+        );
+        assert_eq!(
+            cast_slice::<u8, u32>(&unaligned_bytes[1..5]),
+            Err(PodCastError::AlignmentMismatch)
+        );
+        assert_eq!(
+            cast_slice::<u8, u32>(&unaligned_bytes[0..6]),
+            Err(PodCastError::OutputSliceWouldHaveSlop)
+        );
+
+        // `zeroed`, `zeroed_out`, `fill_zeroed`, and `BitValid` alias.
+        assert!(!zeroed::<bool>());
+        let mut slot = MaybeUninit::<FrameHeader>::uninit();
+        let out = zeroed_out(blaze_own::out_ref::OutRef::from_uninit(&mut slot));
+        assert_eq!(*out, zeroed::<FrameHeader>());
+        let mut arr = [hdr, FrameHeader { magic: 1, len: 2, flags: 3 }];
+        fill_zeroed(&mut arr);
+        assert_eq!(arr, [zeroed::<FrameHeader>(); 2]);
+        assert!(<bool as BitValid>::is_valid_bit_pattern(&1u8));
+        assert!(!<bool as BitValid>::is_valid_bit_pattern(&2u8));
+        assert_eq!(pod::try_checked_cast::<u8, bool>(1), Ok(true));
+    }
+}

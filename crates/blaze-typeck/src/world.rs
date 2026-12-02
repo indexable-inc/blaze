@@ -620,80 +620,190 @@ pub struct PathRes {
 
 /// Attributes that change typing, as bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct TypeAttrs(pub u32);
+pub struct TypeAttrs(pub u64);
 
 impl TypeAttrs {
-    pub const NON_EXHAUSTIVE: u32 = 1;
-    pub const FUNDAMENTAL: u32 = 2;
+    pub const NON_EXHAUSTIVE: u64 = 1;
+    pub const FUNDAMENTAL: u64 = 2;
     /// `#[rustc_promotable]` on a fn: a call of it with promotable arguments may be promoted
     /// to a `'static` slot (rules/promote.rs; core/src/task/wake.rs `RawWakerVTable::new`).
-    pub const PROMOTABLE: u32 = 4;
+    pub const PROMOTABLE: u64 = 4;
     /// `#[repr(simd)]` on a struct: a vector, its one field an array (an `asm!` operand's
     /// vector types, asm.rs). The world sets it from the type's repr.
-    pub const SIMD: u32 = 8;
+    pub const SIMD: u64 = 8;
     /// `#[rustc_intrinsic]` on a fn: a compiler intrinsic, never reified to a fn pointer
     /// (rules/reify.rs; core/src/intrinsics/mod.rs). Bit 16: 8 is taken by `SIMD` (intr-P9b).
-    pub const INTRINSIC: u32 = 16;
+    pub const INTRINSIC: u64 = 16;
     /// `#[target_feature(..)]` on a fn (rules/target_feature.rs): a SAFE such fn is a safe fn
     /// pointer only in a body that enables its features. Bit 32.
-    pub const TARGET_FEATURE: u32 = 32;
+    pub const TARGET_FEATURE: u64 = 32;
     /// `#[blaze::args]` on a struct (rule 83, decision D126): an options struct, a call's named
     /// arguments and nothing else. Typing reads nothing of it; the body check's `args-inline`
     /// (rules/args_inline.rs) does. Bit 64.
-    pub const ARGS: u32 = 64;
+    pub const ARGS: u64 = 64;
     /// `#[repr(packed)]`, `#[repr(packed(N))]` or `#[repr(C, packed)]` on a struct or union: a
     /// field may be unaligned, so a closure or `async` block capturing a field BY REFERENCE
     /// captures the struct instead, whatever the field's alignment (capture_places.rs `borrow`;
     /// rustc_hir_typeck upvar.rs `restrict_repr_packed_field_ref_capture`). The world sets it
     /// from the type's repr, the one fact layout reads too. Bit 128.
-    pub const PACKED: u32 = 128;
+    pub const PACKED: u64 = 128;
     /// Bits 8..12: an enum's discriminant type ([`DiscrRepr`]); 0 is `Unread`.
-    const DISCR: u32 = 0xf << 8;
+    const DISCR: u64 = 0xf << 8;
     /// Blaze edition: transparent all-`pub` struct eligible for automatic `Copy`/`Clone`
     /// (`blaze_solve::facts::AdtFlags::AUTO_COPY_PUB`). Bit 12.
-    pub const AUTO_COPY_PUB: u32 = 1 << 12;
+    pub const AUTO_COPY_PUB: u64 = 1 << 12;
     /// Bits 13..=21: opt-in complexity cost contract ([`CostContract`], 9 bits); 0 is `NONE`.
     const COST_SHIFT: u32 = 13;
-    const COST_MASK: u32 = 0x01ff << Self::COST_SHIFT;
+    const COST_MASK: u64 = 0x01ff << Self::COST_SHIFT;
     /// `#[blaze::capability]` on a struct/enum/union: a host/runtime capability (e.g. `Alloc`,
     /// `Fs`, `Net`, `Clock`, `Mutex`) that cannot be stored as a field (directly or transitively)
     /// inside any type defined in a `#![blaze::sans_io]` crate or module (rules/capability.rs).
     /// Bit 22.
-    pub const CAPABILITY: u32 = 1 << 22;
+    pub const CAPABILITY: u64 = 1 << 22;
     /// ADT defined inside a `#![blaze::sans_io]` crate or module (or marked `#[blaze::sans_io]`):
     /// checked by `capability-in-sans-io` (rules/capability.rs) to store no `#[blaze::capability]`
     /// field directly or transitively. Bit 23.
-    pub const SANS_IO: u32 = 1 << 23;
+    pub const SANS_IO: u64 = 1 << 23;
     /// `#[rustc_deprecated_safe_2024(..)]` on an `unsafe fn` (e.g. `std::env::set_var` /
     /// `remove_var`): calling it without `unsafe` is allowed in editions prior to 2024 and
     /// requires `unsafe` starting in edition 2024 (rules/unsafety.rs). Bit 24.
-    pub const DEPRECATED_SAFE_2024: u32 = 1 << 24;
+    pub const DEPRECATED_SAFE_2024: u64 = 1 << 24;
     /// `#[blaze::handle]` on a struct/enum/union: an inert generational request-builder handle
     /// token (`Handle<'io, K>`, `File`, `Dir`, `Conn`, `Child`, `Lock`) with zero executing
     /// authority (`docs/plan/design/sans-io-machines.md`, section 2). Allowed inside
-        /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
+    /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
     /// `#[blaze::capability]` field directly or transitively. Bit 25.
-    pub const HANDLE: u32 = 1 << 25;
+    pub const HANDLE: u64 = 1 << 25;
     /// `#[blaze::coarse_key]` on a struct/enum/union/type alias: a coarse/graph-level key or
     /// digest (`CoarseDigest`) that aggregates inputs coarser than a single item and is forbidden
     /// (directly or transitively) as a parameter to any `#[blaze::item_query]` function
     /// (`rules/capability.rs`). Bit 26.
-    pub const COARSE_KEY: u32 = 1 << 26;
+    pub const COARSE_KEY: u64 = 1 << 26;
     /// `#[blaze::item_query]` on a function: an item-grained query whose parameters must not
     /// directly or transitively reach any `#[blaze::coarse_key]` ADT (`rules/capability.rs`).
     /// Bit 27.
-    pub const ITEM_QUERY: u32 = 1 << 27;
+    pub const ITEM_QUERY: u64 = 1 << 27;
     /// `#[blaze::pure]` on a function: a pure function checked by effect analysis. Bit 28.
-    pub const PURE: u32 = 1 << 28;
+    pub const PURE: u64 = 1 << 28;
     /// `#[blaze::expect(device, ..)]` on a function: GPU device execution body (gates O(1)
     /// control-flow uniformity tracking in `rules/uniformity.rs`). Bit 29.
-    pub const DEVICE: u32 = 1 << 29;
+    pub const DEVICE: u64 = 1 << 29;
     /// `#[blaze::expect(.., convergent)]` on a function: requires workgroup-uniform control flow
     /// at every call site (`rules/uniformity.rs`). Bit 30.
-    pub const CONVERGENT: u32 = 1 << 30;
+    pub const CONVERGENT: u64 = 1 << 30;
     /// Subgroup-uniform convergent requirement (subgroup ops, fragment derivatives, implicit-LOD
     /// texture sampling: requires at least `SubgroupUniform` control flow). Bit 31.
-    pub const SUBGROUP_CONVERGENT: u32 = 1 << 31;
+    pub const SUBGROUP_CONVERGENT: u64 = 1 << 31;
+    /// `#[repr(C)]` on a struct/enum/union: guaranteed C field order and layout (`rules/pod_check.rs`). Bit 32.
+    pub const REPR_C: u64 = 1 << 32;
+    /// `#[repr(transparent)]` on a struct/enum/union: identical ABI/layout to its single non-ZST field. Bit 33.
+    pub const REPR_TRANSPARENT: u64 = 1 << 33;
+    /// `#[blaze::pod]` on an ADT: compiler-verified plain-old-data invariant (`rules/pod_check.rs`). Bit 34.
+    pub const POD: u64 = 1 << 34;
+    /// `#[blaze::zeroable]` on an ADT: compiler-verified all-zero bit-pattern validity (`rules/pod_check.rs`). Bit 35.
+    pub const ZEROABLE: u64 = 1 << 35;
+    /// `UnsafeCell` / `UnsafePinned` (`ReprAttrs::hide_niche`): interior mutability (`rules/pod_check.rs`). Bit 36.
+    pub const INTERIOR_MUT: u64 = 1 << 36;
+    /// `#[rustc_layout_scalar_valid_range_start/end]` present on a scalar wrapper struct. Bit 37.
+    pub const SCALAR_VALID_RANGE_RESTRICTED: u64 = 1 << 37;
+    /// `#[rustc_layout_scalar_valid_range_start(s)]` with `s > 0` (e.g. `NonZero<T>`, `NonNull<T>`). Bit 38.
+    pub const SCALAR_VALID_RANGE_NONZERO: u64 = 1 << 38;
+    /// Enum whose declared variants do NOT include a `0` discriminant (`enum E { A = 1, B = 2 }`). Bit 39.
+    pub const ENUM_NO_ZERO_DISCR: u64 = 1 << 39;
+    /// Bits 40..=44: `#[repr(align(N))]` as `1 + log2(N)` (0 = unset).
+    const REPR_ALIGN_SHIFT: u32 = 40;
+    const REPR_ALIGN_MASK: u64 = 0x1f << Self::REPR_ALIGN_SHIFT;
+    /// Bits 45..=49: `#[repr(packed(N))]` as `1 + log2(N)` (0 = unset; falls back to `1` if `PACKED` set).
+    const REPR_PACKED_SHIFT: u32 = 45;
+    const REPR_PACKED_MASK: u64 = 0x1f << Self::REPR_PACKED_SHIFT;
+
+    /// Whether this item carries `#[repr(C)]`.
+    pub const fn is_repr_c(self) -> bool {
+        (self.0 & Self::REPR_C) != 0
+    }
+
+    /// Whether this item carries `#[repr(transparent)]`.
+    pub const fn is_repr_transparent(self) -> bool {
+        (self.0 & Self::REPR_TRANSPARENT) != 0
+    }
+
+    /// Whether this struct carries a `Pod`-stable representation (`#[repr(C)]` or `#[repr(transparent)]`).
+    pub const fn has_pod_repr(self) -> bool {
+        (self.0 & (Self::REPR_C | Self::REPR_TRANSPARENT)) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::pod]`.
+    pub const fn is_pod(self) -> bool {
+        (self.0 & Self::POD) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::zeroable]`.
+    pub const fn is_zeroable(self) -> bool {
+        (self.0 & Self::ZEROABLE) != 0
+    }
+
+    /// Whether this ADT is an interior-mutability primitive (`UnsafeCell` / `UnsafePinned`).
+    pub const fn is_interior_mut(self) -> bool {
+        (self.0 & Self::INTERIOR_MUT) != 0
+    }
+
+    /// Whether this ADT carries `#[rustc_layout_scalar_valid_range_start/end]`.
+    pub const fn has_restricted_valid_range(self) -> bool {
+        (self.0 & Self::SCALAR_VALID_RANGE_RESTRICTED) != 0
+    }
+
+    /// Whether this ADT forbids `0` via `#[rustc_layout_scalar_valid_range_start(s)]` (`s > 0`).
+    pub const fn has_nonzero_valid_range(self) -> bool {
+        (self.0 & Self::SCALAR_VALID_RANGE_NONZERO) != 0
+    }
+
+    /// Whether this enum lacks any variant with discriminant `0`.
+    pub const fn enum_lacks_zero_discr(self) -> bool {
+        (self.0 & Self::ENUM_NO_ZERO_DISCR) != 0
+    }
+
+    /// Sets `#[repr(align(1 << log2))]` minimum alignment.
+    pub const fn with_repr_align_log2(self, log2: Option<u8>) -> Self {
+        let code: u64 = match log2 {
+            Some(k) if k < 30 => (k as u64) + 1,
+            Some(_) => 30,
+            None => 0,
+        };
+        TypeAttrs((self.0 & !Self::REPR_ALIGN_MASK) | (code << Self::REPR_ALIGN_SHIFT))
+    }
+
+    /// Minimum alignment declared by `#[repr(align(N))]`, or `1` when absent.
+    pub const fn repr_min_align(self) -> u32 {
+        let code = ((self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT) as u32;
+        if code == 0 {
+            1
+        } else {
+            1u32 << (code - 1)
+        }
+    }
+
+    /// Sets `#[repr(packed(1 << log2))]` maximum field alignment (and sets [`Self::PACKED`]).
+    pub const fn with_repr_packed_log2(self, log2: Option<u8>) -> Self {
+        match log2 {
+            Some(k) => {
+                let code: u64 = if k < 30 { (k as u64) + 1 } else { 30 };
+                TypeAttrs(((self.0 & !Self::REPR_PACKED_MASK) | Self::PACKED) | (code << Self::REPR_PACKED_SHIFT))
+            }
+            None => TypeAttrs(self.0 & !Self::REPR_PACKED_MASK),
+        }
+    }
+
+    /// Maximum field alignment declared by `#[repr(packed(N))]`, or `None` when unpacked.
+    pub const fn repr_packed_max_align(self) -> Option<u32> {
+        let code = ((self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT) as u32;
+        if code != 0 {
+            Some(1u32 << (code - 1))
+        } else if (self.0 & Self::PACKED) != 0 {
+            Some(1)
+        } else {
+            None
+        }
+    }
 
     /// Whether this item carries `#[blaze::capability]`.
     pub const fn is_capability(self) -> bool {
@@ -753,7 +863,7 @@ impl TypeAttrs {
 
     /// These attributes with a complexity cost contract set.
     pub const fn with_cost(self, c: CostContract) -> Self {
-        TypeAttrs((self.0 & !Self::COST_MASK) | ((c.bits() as u32 & 0x01ff) << Self::COST_SHIFT))
+        TypeAttrs((self.0 & !Self::COST_MASK) | ((c.bits() as u64 & 0x01ff) << Self::COST_SHIFT))
     }
 
     /// The complexity cost contract carried by this item (`CostContract::NONE` when unannotated).
@@ -765,8 +875,8 @@ impl TypeAttrs {
     pub const fn with_discr(self, d: DiscrRepr) -> Self {
         let code = match d {
             DiscrRepr::Unread => 0,
-            DiscrRepr::Int(i) => 1 + i as u32,
-            DiscrRepr::Uint(u) => 7 + u as u32,
+            DiscrRepr::Int(i) => 1 + i as u64,
+            DiscrRepr::Uint(u) => 7 + u as u64,
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }
@@ -2882,7 +2992,7 @@ impl ContentHash for Def {
 
 impl ContentHash for TypeAttrs {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u32(self.0);
+        h.u64(self.0);
     }
 }
 

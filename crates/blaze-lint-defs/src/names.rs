@@ -82,6 +82,8 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::suspend_in_sans_io",
             "blaze::coarse_key_in_item_query",
             "blaze::unsafe_disallowed",
+            "blaze::pod_invariant",
+            "blaze::zeroable_invariant",
             "blaze::todo",
             "blaze::undeclared_effect",
             "blaze::unfulfilled_effect",

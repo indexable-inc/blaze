@@ -70,7 +70,8 @@ mod tool_attrs {
                     || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
                     || (matches!(k.name, "capability" | "coarse_key" | "handle" | "linear" | "consumes" | "holds" | "must_handle" | "provide")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
-                    || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
+                    || (matches!(k.name, "cost" | "pod" | "zeroable")
+                        && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
                     || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),

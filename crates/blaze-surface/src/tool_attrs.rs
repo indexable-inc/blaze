@@ -78,7 +78,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
 /// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
 /// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 66] = {
+pub const KNOWN: [KnownAttr; 68] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -162,6 +162,10 @@ pub const KNOWN: [KnownAttr; 66] = {
         known("norefcount", Ownership),
         known("pairs_with", Effects),
         known("pattern_types", Syntax),
+        // Compiler-verified plain-old-data invariant (`#[blaze::pod]` on structs): requires
+        // `#[repr(C)]` or `#[repr(transparent)]`, zero padding bytes, all bit patterns valid,
+        // no pointers/references, no `Drop`, and no interior mutability (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "pod", state: State::Checked(Proofs), planned: Proofs },
         known("policy", Effects),
         known("program_lifetime", Effects),
         // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
@@ -187,6 +191,9 @@ pub const KNOWN: [KnownAttr; 66] = {
         known("trust", Effects),
         known("uniq", Syntax),
         known("views", Syntax),
+        // Compiler-verified all-zeroes bit-pattern validity (`#[blaze::zeroable]` on ADTs):
+        // every field must permit the all-zero bit pattern (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "zeroable", state: State::Checked(Proofs), planned: Proofs },
     ]
 };
 
@@ -273,7 +280,9 @@ mod tests {
         let cases = [
             ("coarse_key", Stage::Ownership),
             ("item_query", Stage::Effects),
+            ("pod", Stage::Proofs),
             ("pure", Stage::Effects),
+            ("zeroable", Stage::Proofs),
         ];
         for (name, stage) in cases {
             let BlazeAttr::Known(idx) = classify(name) else {
