@@ -264,11 +264,7 @@ pub(crate) fn command(
             let _ = out.line(cx, format_args!("{name} {version}"));
             return Ok(Status::OK);
         }
-        Err(_) => {
-            return Err(prof_err(
-                "blaze prof: invalid arguments (try `blaze prof --help`)",
-            ));
-        }
+        Err(err) => return Err(crate::parse_error_to_cli(err)),
     };
     let pos = parsed.pre_passthrough_positionals();
     let action = pos.first().copied().unwrap_or("ls");

@@ -1947,7 +1947,7 @@ mod tests {
             ));
             assert!(matches!(
                 parse_in(&BLAZE_APP, &[sub, "-m", "apps/Cargo.toml"], alloc),
-                Err(CliError::UnknownShort { flag: 'm' })
+                Err(CliError::UnknownShort { flag: 'm', suggestion: Some("manifest-path") })
             ));
 
             let help = format_help_with_path_in(entry.spec, &["blaze", sub], false, alloc)
@@ -1992,5 +1992,110 @@ mod tests {
         assert!(usage.as_str().contains("rpc"));
         let root_cli = to_cli_spec_in(None, alloc);
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "rpc"));
+    }
+
+    #[test]
+    fn blaze_app_did_you_mean_suggestions_and_fix_box_rendering() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Unknown subcommands on real BLAZE_APP.
+        for (typo, expected) in [("tun", "run"), ("chek", "check"), ("clena", "clean")] {
+            assert_eq!(
+                parse_in(&BLAZE_APP, &[typo], alloc),
+                Err(CliError::UnknownSubcommand { name: typo, suggestion: Some(expected) })
+            );
+        }
+        assert_eq!(
+            parse_in(&BLAZE_APP, &["zzzzzz"], alloc),
+            Err(CliError::UnknownSubcommand { name: "zzzzzz", suggestion: None })
+        );
+
+        // Unknown flags on real BLAZE_APP.
+        assert_eq!(
+            parse_in(&BLAZE_APP, &["check", "--alow-unsafe"], alloc),
+            Err(CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
+        );
+        assert_eq!(
+            parse_in(&BLAZE_APP, &["check", "--alow-unsafe-script=cc"], alloc),
+            Err(CliError::UnknownFlag {
+                flag: "alow-unsafe-script",
+                suggestion: Some("allow-unsafe-script"),
+            })
+        );
+        assert_eq!(
+            parse_in(&BLAZE_APP, &["check", "--verbos"], alloc),
+            Err(CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") })
+        );
+
+        // Full command-line preservation + TTY `╭─ fix ──╮` vs plain non-TTY rendering.
+        let args = &["tun", "--", "seize"];
+        let err = parse_in(&BLAZE_APP, args, alloc).expect_err("tun");
+        let rich = bstd::cli::format_error_in(
+            &BLAZE_APP,
+            args,
+            &err,
+            bstd::cli::ErrorRenderOpts::RICH,
+            alloc,
+        )
+        .expect("rich");
+        assert!(bstd::ansi::has_ansi(rich.as_str()));
+        let rich_stripped = bstd::ansi::strip_in(rich.as_str(), alloc).expect("strip");
+        let rp = rich_stripped.as_str();
+        let expected_tty_plain = concat!(
+            "error  unknown command tun\n",
+            "\n",
+            "  ╭─ fix ────────────────────────────────────╮\n",
+            "  │  Did you mean   blaze run -- seize       │\n",
+            "  ╰──────────────────────────────────────────╯\n",
+            "\n",
+            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer,\n",
+            "            toolchain, warm-toolchain, store, completions, man, prof, query,\n",
+            "            codemod, rpc, version\n",
+            "  run blaze --help for full usage\n",
+        );
+        assert_eq!(rp, expected_tty_plain);
+        assert!(!rp.contains("bstd::cli:"), "\n{rp}");
+        assert!(!rp.contains('`'), "\n{rp}");
+
+        let plain = bstd::cli::format_error_in(
+            &BLAZE_APP,
+            args,
+            &err,
+            bstd::cli::ErrorRenderOpts::PLAIN,
+            alloc,
+        )
+        .expect("plain");
+        let p = plain.as_str();
+        assert!(!bstd::ansi::has_ansi(p));
+        assert!(!p.contains('╭') && !p.contains('│') && !p.contains('╰'));
+        let expected_plain = concat!(
+            "error: unknown command `tun`\n",
+            "  fix: Did you mean `blaze run -- seize`\n",
+            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, query, codemod, rpc, version\n",
+            "  run `blaze --help` for full usage\n",
+        );
+        assert_eq!(p, expected_plain);
+        assert!(!p.contains("bstd::cli:"), "\n{p}");
+
+        // Gibberish omits `Did you mean` and `╭─ fix` in both modes.
+        let gib = parse_in(&BLAZE_APP, &["zzzzzz"], alloc).expect_err("zzzzzz");
+        let gib_rich = bstd::cli::format_error_in(
+            &BLAZE_APP,
+            &["zzzzzz"],
+            &gib,
+            bstd::cli::ErrorRenderOpts::RICH,
+            alloc,
+        )
+        .expect("gib rich");
+        let gib_plain = bstd::cli::format_error_in(
+            &BLAZE_APP,
+            &["zzzzzz"],
+            &gib,
+            bstd::cli::ErrorRenderOpts::PLAIN,
+            alloc,
+        )
+        .expect("gib plain");
+        assert!(!gib_rich.as_str().contains("Did you mean") && !gib_rich.as_str().contains("╭─ fix"));
+        assert!(!gib_plain.as_str().contains("Did you mean") && !gib_plain.as_str().contains("fix:"));
     }
 }
