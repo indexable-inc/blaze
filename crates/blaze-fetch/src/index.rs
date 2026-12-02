@@ -31,6 +31,9 @@ pub mod record;
 pub mod request;
 
 pub use line::{Bad, Field, IndexLimits, IndexRefused, parse_in};
-pub use machine::{FileAsk, FileEnd, Index, IndexAsk, IndexEffect, IndexPlant, IndexReply, IndexWhy, QueryKind, Refused, Update};
+pub use machine::{
+    FileAsk, FileEnd, Index, IndexAsk, IndexAuth, IndexEffect, IndexPlant, IndexReply, IndexWhy, QueryKind, Refused,
+    Update,
+};
 pub use record::{DepKind, DepRow, FeatureRow, IndexView, Status, Validator, VersionRow, ViewRefused};
-pub use request::{AnswerKind, ConfigRefused, NameRefused, RegistryConfig, RegistryKey};
+pub use request::{AnswerKind, ConfigRefused, NameRefused, RegistryConfig, RegistryKey, should_authenticate};

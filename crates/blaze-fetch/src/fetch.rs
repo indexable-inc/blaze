@@ -46,6 +46,8 @@ use blaze_ids::ContentId;
 use blaze_own::{Alloc, String, Vec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
+use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo};
+use crate::index::request;
 use crate::local::{self, AdoptRefused, Miss, Try};
 use crate::pack::{Fixed, Sink};
 use crate::peer::{self, HAVE_MAX_HASHES, HasPacket};
@@ -135,6 +137,56 @@ pub enum Method {
     Post,
 }
 
+/// Download origin and optional credentials for registry `.crate` downloads (issue #315).
+///
+/// `Debug` is guaranteed secret-free because [`ResolvedCredential`] redacts its [`AuthToken`].
+#[derive(Debug)]
+pub struct CrateOrigin<'a> {
+    /// Human-readable registry name (e.g. `"my-private"`, `"crates-io"`), used in 401 errors.
+    pub registry: String<Alloc<'a>>,
+    /// Sparse index URL (e.g. `"sparse+https://registry.example.com/index/"`).
+    pub index_url: String<Alloc<'a>>,
+    /// `dl` template from the registry's `config.json` (expanded via [`request::crate_url_in`]).
+    pub dl: String<Alloc<'a>>,
+    /// Whether `config.json` declared `"auth-required": true`.
+    pub auth_required: bool,
+    /// Resolved credential, sent when [`request::should_authenticate`] holds.
+    pub credential: Option<ResolvedCredential<'a>>,
+    /// Description of credential sources checked when `credential` is `None`.
+    pub checked_sources: String<Alloc<'a>>,
+}
+
+impl<'a> CrateOrigin<'a> {
+    /// Builds a [`CrateOrigin`] from a registry's `config.json` `dl` template, `auth_required`,
+    /// and credential resolution [`ResolveOutcome`].
+    pub fn from_outcome(
+        index_url: &str,
+        dl: &str,
+        auth_required: bool,
+        outcome: ResolveOutcome<'a>,
+        alloc: Alloc<'a>,
+    ) -> CrateOrigin<'a> {
+        match outcome {
+            ResolveOutcome::Found(cred) => CrateOrigin {
+                registry: String::from_str_in(cred.registry.as_str(), alloc),
+                index_url: String::from_str_in(index_url, alloc),
+                dl: String::from_str_in(dl, alloc),
+                auth_required,
+                credential: Some(cred),
+                checked_sources: String::new_in(alloc),
+            },
+            ResolveOutcome::Missing { registry, checked_sources } => CrateOrigin {
+                registry,
+                index_url: String::from_str_in(index_url, alloc),
+                dl: String::from_str_in(dl, alloc),
+                auth_required,
+                credential: None,
+                checked_sources,
+            },
+        }
+    }
+}
+
 /// What the machine asks its driver to do.
 #[derive(Debug)]
 pub enum Effect<'a> {
@@ -144,11 +196,14 @@ pub enum Effect<'a> {
     /// read ([`NetFailure::TooBig`]); `deadline_ns` is on the clock the machine is given.
     /// `https_only` is `true` for WAN origins and `false` for plain-HTTP LAN peers; `redirects`
     /// is `0` for LAN peers so a rogue peer cannot redirect to SSRF targets.
+    /// `authorization` carries a redacted [`AuthToken`] for authenticated WAN registry requests
+    /// and is ALWAYS `None` for LAN peers.
     Http {
         ask: Ask,
         method: Method,
         url: String<Alloc<'a>>,
         headers: &'static [(&'static str, &'static str)],
+        authorization: Option<AuthToken<'a>>,
         body: Vec<u8, Alloc<'a>>,
         most: u64,
         deadline_ns: u64,
@@ -301,6 +356,7 @@ pub enum Why {
 impl Show for Why {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            Why::Status { status: 401 } => out.str("401 Unauthorized: the registry requires valid credentials"),
             Why::Status { status } => out.str("the server answered ").int(*status),
             Why::Net { failure } => out.str(failure.name()),
             Why::TooBig { most, got } => out.str("an answer of ").byte_count(*got).str(", past its limit of ").byte_count(*most),
@@ -402,6 +458,8 @@ struct State {
     adopted: bool,
     /// Whether this crate unit was already included in a LAN `PeerProbe`.
     probed: bool,
+    /// Whether the active WAN request carried an `Authorization` header.
+    token_sent: bool,
     /// Active LAN peer HTTP request racing WAN for this unit.
     peer: Option<PeerFlight>,
 }
@@ -412,6 +470,14 @@ pub struct Machine<'p, 'l, 'a> {
     states: Vec<State, Alloc<'a>>,
     outcomes: Vec<Outcome, Alloc<'a>>,
     limits: Limits,
+    /// Optional per-unit registry download origin and credentials (for private/auth-required
+    /// sparse registries).
+    crate_origins: Vec<Option<CrateOrigin<'a>>, Alloc<'a>>,
+    /// Optional default registry download origin and credentials applied to any crate unit
+    /// without a per-unit entry in `crate_origins`.
+    default_crate_origin: Option<CrateOrigin<'a>>,
+    /// Structured secret-free 401 diagnostic for units that received HTTP 401.
+    unauthorized: Vec<Option<UnauthorizedInfo>, Alloc<'a>>,
     /// Units wanted and not yet looked up, in the order wanted.
     lookups: VecDeque<u32, Alloc<'a>>,
     /// Crates not held, their local archive not yet asked for, in order.
@@ -463,6 +529,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn wanting(units: &'p [Unit<'l, 'a>], limits: Limits, alloc: Alloc<'a>) -> Machine<'p, 'l, 'a> {
         let mut states = Vec::with_capacity_in(units.len(), alloc);
         let mut outcomes = Vec::with_capacity_in(units.len(), alloc);
+        let mut crate_origins = Vec::with_capacity_in(units.len(), alloc);
+        let mut unauthorized = Vec::with_capacity_in(units.len(), alloc);
         let mut tried = Vec::with_capacity_in(units.len(), alloc);
         let mut wan_deferred = Vec::with_capacity_in(units.len(), alloc);
         for _ in units {
@@ -474,9 +542,12 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 held: 0,
                 adopted: false,
                 probed: false,
+                token_sent: false,
                 peer: None,
             });
             outcomes.push(Outcome::Pending);
+            crate_origins.push(None);
+            unauthorized.push(None);
             tried.push(None);
             wan_deferred.push(None);
         }
@@ -485,6 +556,9 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             states,
             outcomes,
             limits,
+            crate_origins,
+            default_crate_origin: None,
+            unauthorized,
             lookups: VecDeque::new_in(alloc),
             locals: VecDeque::new_in(alloc),
             tried,
@@ -507,6 +581,71 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             in_flight: 0,
             in_flight_peak: 0,
             alloc,
+        }
+    }
+
+    /// Configures a per-unit registry download origin and optional credentials for `unit`.
+    pub fn set_crate_origin(&mut self, unit: u32, origin: CrateOrigin<'a>) {
+        if let Ok(idx) = usize::try_from(unit)
+            && let Some(slot) = self.crate_origins.get_mut(idx)
+        {
+            *slot = Some(origin);
+        }
+    }
+
+    /// Configures a default registry download origin and optional credentials used for any crate
+    /// unit without a per-unit override in [`Machine::set_crate_origin`].
+    pub fn set_default_crate_origin(&mut self, origin: CrateOrigin<'a>) {
+        self.default_crate_origin = Some(origin);
+    }
+
+    /// Structured, secret-free 401 diagnostic for `unit` when its request received HTTP 401.
+    pub fn unauthorized(&self, unit: u32) -> Option<&UnauthorizedInfo> {
+        let idx = usize::try_from(unit).ok()?;
+        self.unauthorized.get(idx)?.as_ref()
+    }
+
+    fn origin_for(&self, idx: usize) -> Option<&CrateOrigin<'a>> {
+        self.crate_origins
+            .get(idx)
+            .and_then(Option::as_ref)
+            .or(self.default_crate_origin.as_ref())
+    }
+
+    fn is_private_or_authenticated(&self, idx: usize) -> bool {
+        let Some(origin) = self.origin_for(idx) else {
+            return false;
+        };
+        origin.auth_required
+            || request::should_authenticate(
+                origin.index_url.as_str(),
+                origin.auth_required,
+                origin.credential.is_some(),
+            )
+    }
+
+    fn make_unauthorized_info(&self, idx: usize, token_sent: bool) -> UnauthorizedInfo {
+        if let Some(origin) = self.origin_for(idx) {
+            let registry = if origin.registry.is_empty() {
+                origin.index_url.as_str()
+            } else {
+                origin.registry.as_str()
+            };
+            let mut source = String::new_in(self.alloc);
+            if token_sent {
+                if let Some(cred) = origin.credential.as_ref() {
+                    cred.source.show(&mut source);
+                } else {
+                    source.str("configured credentials");
+                }
+            } else if !origin.checked_sources.is_empty() {
+                source.str(origin.checked_sources.as_str());
+            } else {
+                source.str("none configured");
+            }
+            UnauthorizedInfo::new(registry, source.as_str(), token_sent)
+        } else {
+            UnauthorizedInfo::new(crate::auth::DEFAULT_REGISTRY_NAME, "none configured", token_sent)
         }
     }
 
@@ -565,6 +704,10 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 break;
             }
             let Ok(idx) = usize::try_from(unit) else { continue };
+            // Never broadcast private / authenticated registry crate checksums over LAN UDP.
+            if self.is_private_or_authenticated(idx) {
+                continue;
+            }
             let Some(st) = self.states.get_mut(idx) else { continue };
             if st.probed {
                 continue;
@@ -631,6 +774,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 method: Method::Get,
                 url,
                 headers: &[],
+                authorization: None,
                 body: Vec::new_in(self.alloc),
                 most,
                 deadline_ns: deadline,
@@ -1020,6 +1164,13 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             // One try (D172): every other failure, the network's or the server's, is the unit's
             // outcome now, never a backoff and a second ask.
             Reply::Failed(failure) => self.wan_fail_or_wait(unit, Why::Net { failure }),
+            Reply::Body { status: 401, .. } => {
+                let info = self.make_unauthorized_info(idx, state.token_sent);
+                if let Some(slot) = self.unauthorized.get_mut(idx) {
+                    *slot = Some(info);
+                }
+                self.wan_fail_or_wait(unit, Why::Status { status: 401 });
+            }
             Reply::Body { status, .. } if status != 200 => self.wan_fail_or_wait(unit, Why::Status { status }),
             Reply::Body { bytes, .. } => {
                 let most = self.most(step);
@@ -1250,11 +1401,30 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             unreachable!("only a ready unit is queued")
         };
         let alloc = self.alloc;
+        let idx = unit as usize;
         let mut url = String::new_in(alloc);
         let mut body = Vec::new_in(alloc);
-        let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (&self.units[unit as usize], step) {
-            (Unit::Crate { name, version, .. }, _) => {
-                url.str(CRATES).str(name).str("/").str(name).str("-").str(version).str(".crate");
+        let mut authorization: Option<AuthToken<'a>> = None;
+        let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (&self.units[idx], step) {
+            (Unit::Crate { name, version, sha256, .. }, _) => {
+                if let Some(origin) = self.origin_for(idx) {
+                    if request::crate_url_in(origin.dl.as_str(), name, version.as_str(), sha256, &mut url).is_err() {
+                        url.clear();
+                        url.str(origin.dl.as_str()).str("/").str(name).str("/").str(version.as_str()).str("/download");
+                    }
+                    if !planted(Plant::DropAuth)
+                        && request::should_authenticate(
+                            origin.index_url.as_str(),
+                            origin.auth_required,
+                            origin.credential.is_some(),
+                        )
+                        && let Some(cred) = origin.credential.as_ref()
+                    {
+                        authorization = Some(cred.token.clone_in(alloc));
+                    }
+                } else {
+                    url.str(CRATES).str(name).str("/").str(name).str("-").str(version).str(".crate");
+                }
                 (Method::Get, &[])
             }
             (Unit::Git { repo, .. }, Step::Advert) => {
@@ -1267,12 +1437,14 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 (Method::Post, &UPLOAD)
             }
         };
+        let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
         let most = self.next_most(unit);
         self.hold(most);
-        let state = &mut self.states[unit as usize];
+        let state = &mut self.states[idx];
         state.most = most;
         state.seq += 1;
+        state.token_sent = token_sent;
         state.phase = Phase::Asked { step, seq: state.seq, deadline };
         let ask = Ask { unit, seq: state.seq };
         self.asked.push(unit);
@@ -1281,6 +1453,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             method,
             url,
             headers,
+            authorization,
             body,
             most,
             deadline_ns: deadline,

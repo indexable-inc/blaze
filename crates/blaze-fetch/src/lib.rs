@@ -36,6 +36,7 @@
 
 
 extern crate alloc;
+pub mod auth;
 mod casefold;
 pub mod correct;
 pub mod digest;
@@ -58,11 +59,15 @@ pub mod unpack;
 mod tests;
 
 pub use crate::{
+    auth::{
+        AuthError, AuthToken, CredentialProcess, CredentialSource, CredentialsFiles, EnvLookup, ResolveInput,
+        ResolveOutcome, ResolvedCredential, UnauthorizedInfo,
+    },
     digest::{Algo, Blake3, Digest, DigestRefused, Hashed, Hashing, WeakAlgo},
     drive::{FetchIo, Reserved, Woke},
-    fetch::{Effect, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, StoreFailure, Why},
+    fetch::{CrateOrigin, Effect, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, StoreFailure, Why},
     pack::{Codec, File, FileBytes, FileEntry, Mode, PackRefused, PackView},
-    plan::{Plan, PlanRefused, Skip, SourceId, Unit},
+    plan::{Plan, PlanRefused, PlannedWithRegistries, Skip, SourceId, Unit},
     unpack::UnpackError,
 };
 
@@ -82,6 +87,8 @@ pub enum Plant {
     CommitFromServer,
     /// A git tree's submodule (`0o160000`) row is silently dropped while packing.
     DropSubmodule,
+    /// An authenticated registry `.crate` request omits the `Authorization` header.
+    DropAuth,
 }
 
 #[cfg(test)]

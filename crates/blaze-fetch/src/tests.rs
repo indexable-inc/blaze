@@ -4,6 +4,7 @@
 use crate::digest::{Algo, Blake3, Digest, DigestRefused, WeakAlgo};
 use crate::tree::{self, Entry, Kind};
 
+mod auth;
 mod index;
 mod local_step;
 mod peer_race;

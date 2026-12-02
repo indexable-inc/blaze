@@ -39,6 +39,7 @@ use blaze_text::{Put, Show, Writes as _};
 use super::line::{self, IndexLimits, IndexRefused};
 use super::record::{IndexView, Validator, ViewRefused};
 use super::request::{self, AnswerKind, INDEX_HEADERS, NameRefused, RegistryKey};
+use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo};
 use crate::fetch::{Limits, NetFailure, StoreFailure};
 
 /// The most spellings of one name an [`QueryKind::AlternativeNames`] ask reads (cargo's bound
@@ -81,20 +82,67 @@ pub struct FileAsk {
     pub seq: u32,
 }
 
+/// Authentication configuration for a sparse index batch (issue #315).
+///
+/// `Debug` is guaranteed secret-free because [`ResolvedCredential`] redacts its [`AuthToken`].
+#[derive(Debug)]
+pub struct IndexAuth<'a> {
+    /// Human-readable registry name (e.g. `"my-private"`, `"crates-io"`), used in 401 errors.
+    pub registry: String<Alloc<'a>>,
+    /// Whether `config.json` declared `"auth-required": true`.
+    pub auth_required: bool,
+    /// Resolved credential, attached when [`request::should_authenticate`] holds.
+    pub credential: Option<ResolvedCredential<'a>>,
+    /// Description of credential sources checked when `credential` is `None`.
+    pub checked_sources: String<Alloc<'a>>,
+}
+
+impl<'a> IndexAuth<'a> {
+    /// Unauthenticated index access (default for anonymous public registries).
+    pub fn none(index_url: &str, alloc: Alloc<'a>) -> IndexAuth<'a> {
+        IndexAuth {
+            registry: String::from_str_in(index_url, alloc),
+            auth_required: false,
+            credential: None,
+            checked_sources: String::from_str_in("none configured", alloc),
+        }
+    }
+
+    /// Builds an [`IndexAuth`] from a [`ResolveOutcome`] and `config.json`'s `auth_required`.
+    pub fn from_outcome(outcome: ResolveOutcome<'a>, auth_required: bool, alloc: Alloc<'a>) -> IndexAuth<'a> {
+        match outcome {
+            ResolveOutcome::Found(cred) => IndexAuth {
+                registry: String::from_str_in(cred.registry.as_str(), alloc),
+                auth_required,
+                credential: Some(cred),
+                checked_sources: String::new_in(alloc),
+            },
+            ResolveOutcome::Missing { registry, checked_sources } => IndexAuth {
+                registry,
+                auth_required,
+                credential: None,
+                checked_sources,
+            },
+        }
+    }
+}
+
 /// What the machine asks its driver to do.
 #[derive(Debug)]
 pub enum IndexEffect<'a> {
     /// Read the cache record of `file` ([`Index::path`] under the registry's folder): answer
     /// with [`Index::read`].
     Read { file: u32 },
-    /// A GET of `url` with `headers` and, when there is one, `condition`: answer with
-    /// [`Index::answered`], giving the answer's `ETag` and `Last-Modified`. A body past `most`
-    /// bytes is not read ([`NetFailure::TooBig`]); `deadline_ns` is on the machine's clock.
+    /// A GET of `url` with `headers`, optional `condition`, and optional redacted `authorization`
+    /// (`Authorization` header value): answer with [`Index::answered`], giving the answer's `ETag`
+    /// and `Last-Modified`. A body past `most` bytes is not read ([`NetFailure::TooBig`]);
+    /// `deadline_ns` is on the machine's clock.
     Http {
         ask: FileAsk,
         url: String<Alloc<'a>>,
         headers: &'static [(&'static str, &'static str)],
         condition: Option<(&'static str, String<Alloc<'a>>)>,
+        authorization: Option<AuthToken<'a>>,
         most: u64,
         deadline_ns: u64,
     },
@@ -118,8 +166,9 @@ pub enum IndexWhy {
     Status { status: u16 },
     /// The one try had no answer (D172).
     Net { failure: NetFailure },
-    /// A 401: the registry wants credentials, which blaze sends none of yet.
-    Unauthorized,
+    /// A 401: the registry requires authentication or rejected the credentials sent. Names the
+    /// registry and credential source checked without ever leaking token bytes.
+    Unauthorized(UnauthorizedInfo),
     /// A body longer than its limit came anyway.
     TooBig { most: u64, got: u64 },
     /// A 304 to a request that asked with no validator: the registry's mistake.
@@ -137,7 +186,7 @@ impl Show for IndexWhy {
         match self {
             IndexWhy::Status { status } => out.str("the registry answered ").int(*status),
             IndexWhy::Net { failure } => out.str(failure.name()),
-            IndexWhy::Unauthorized => out.str("the registry wants credentials (401), and blaze sends none"),
+            IndexWhy::Unauthorized(info) => out.show(info),
             IndexWhy::TooBig { most, got } => out.str("an index file of ").byte_count(*got).str(", past its limit of ").byte_count(*most),
             IndexWhy::NotModifiedUnasked => out.str("the registry answered 304 to a request with no validator"),
             IndexWhy::Refused(why) => out.str("its index file: ").show(why),
@@ -188,6 +237,8 @@ pub enum IndexPlant {
     None,
     /// A request carries no condition though the cache holds the file's validator.
     NoValidator,
+    /// A request omits the `Authorization` header even though credentials are required/configured.
+    DropAuth,
 }
 
 #[cfg(test)]
@@ -234,6 +285,8 @@ struct File<'a> {
     held: Held<'a>,
     /// A cache record opened for it.
     cached: bool,
+    /// Whether the active HTTP request carried an `Authorization` header.
+    token_sent: bool,
     phase: Phase,
     seq: u32,
     end: FileEnd,
@@ -251,9 +304,12 @@ impl File<'_> {
 
 /// The machine: see the module.
 pub struct Index<'a> {
+    /// The full sparse index URL (`sparse+https://.../`), used for auth scoping.
+    index_url: String<Alloc<'a>>,
     /// The index's URL less `sparse+`, ending in `/`.
     base: String<Alloc<'a>>,
     registry: RegistryKey,
+    auth: IndexAuth<'a>,
     update: Update,
     limits: Limits,
     file_limits: IndexLimits,
@@ -276,7 +332,7 @@ pub struct Index<'a> {
 
 impl<'a> Index<'a> {
     /// A machine over `asks` of the registry whose index is `index_url`
-    /// (`sparse+https://index.crates.io/`, [`request::CRATES_IO_INDEX`]).
+    /// (`sparse+https://index.crates.io/`, [`request::CRATES_IO_INDEX`]), without credentials.
     pub fn new(
         index_url: &str,
         asks: &[IndexAsk<'_>],
@@ -285,12 +341,29 @@ impl<'a> Index<'a> {
         file_limits: IndexLimits,
         alloc: Alloc<'a>,
     ) -> Result<Index<'a>, Refused> {
+        let auth = IndexAuth::none(index_url, alloc);
+        Index::with_auth(index_url, asks, update, limits, file_limits, auth, alloc)
+    }
+
+    /// A machine over `asks` of the registry whose index is `index_url`, carrying explicit
+    /// authentication configuration (`auth`).
+    pub fn with_auth(
+        index_url: &str,
+        asks: &[IndexAsk<'_>],
+        update: Update,
+        limits: Limits,
+        file_limits: IndexLimits,
+        auth: IndexAuth<'a>,
+        alloc: Alloc<'a>,
+    ) -> Result<Index<'a>, Refused> {
         let Some(base) = index_url.strip_prefix("sparse+").filter(|it| it.starts_with("https://") && it.ends_with('/')) else {
             return Err(Refused::Url);
         };
         let mut index = Index {
+            index_url: String::from_str_in(index_url, alloc),
             base: String::from_str_in(base, alloc),
             registry: RegistryKey::of(index_url),
+            auth,
             update,
             limits,
             file_limits,
@@ -357,6 +430,7 @@ impl<'a> Index<'a> {
             path,
             held: Held::None,
             cached: false,
+            token_sent: false,
             phase: Phase::Reading,
             seq: 0,
             end: FileEnd::Pending,
@@ -436,13 +510,35 @@ impl<'a> Index<'a> {
             true => None,
             false => request::condition(state.validator()).map(|(name, value)| (name, String::from_str_in(value, alloc))),
         };
+        let authorization = match (
+            index_planted(IndexPlant::DropAuth),
+            request::should_authenticate(
+                self.index_url.as_str(),
+                self.auth.auth_required,
+                self.auth.credential.is_some(),
+            ),
+            self.auth.credential.as_ref(),
+        ) {
+            (false, true, Some(cred)) => Some(cred.token.clone_in(alloc)),
+            _ => None,
+        };
+        let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
         let state = &mut self.files[file as usize];
         state.seq += 1;
+        state.token_sent = token_sent;
         state.phase = Phase::Asked { seq: state.seq, deadline };
         let ask = FileAsk { file, seq: state.seq };
         self.asked.push(file);
-        IndexEffect::Http { ask, url, headers: &INDEX_HEADERS, condition, most: self.file_limits.most_bytes, deadline_ns: deadline }
+        IndexEffect::Http {
+            ask,
+            url,
+            headers: &INDEX_HEADERS,
+            condition,
+            authorization,
+            most: self.file_limits.most_bytes,
+            deadline_ns: deadline,
+        }
     }
 
     /// The answer to `ask`. No time is taken: nothing waits on an answer (no backoff, D172), and
@@ -485,7 +581,11 @@ impl<'a> Index<'a> {
             AnswerKind::NotModified if cached => self.finish(file, FileEnd::Cached),
             AnswerKind::NotModified => self.fail(file, IndexWhy::NotModifiedUnasked),
             AnswerKind::NoSuchCrate => self.finish(file, FileEnd::Absent),
-            AnswerKind::Unauthorized => self.fail(file, IndexWhy::Unauthorized),
+            AnswerKind::Unauthorized => {
+                let token_sent = self.files[file as usize].token_sent;
+                let info = self.unauthorized_info(token_sent);
+                self.fail(file, IndexWhy::Unauthorized(info));
+            }
             // A 429 or 5xx is the registry's word now, as any other status (one try, D172).
             AnswerKind::Transient | AnswerKind::Other => self.fail(file, IndexWhy::Status { status }),
         }
@@ -593,6 +693,27 @@ impl<'a> Index<'a> {
                 _ => at += 1,
             }
         }
+    }
+
+    fn unauthorized_info(&self, token_sent: bool) -> UnauthorizedInfo {
+        let registry = if self.auth.registry.is_empty() {
+            self.index_url.as_str()
+        } else {
+            self.auth.registry.as_str()
+        };
+        let mut source = String::new_in(self.alloc);
+        if token_sent {
+            if let Some(cred) = self.auth.credential.as_ref() {
+                cred.source.show(&mut source);
+            } else {
+                source.str("configured credentials");
+            }
+        } else if !self.auth.checked_sources.is_empty() {
+            source.str(self.auth.checked_sources.as_str());
+        } else {
+            source.str("none configured");
+        }
+        UnauthorizedInfo::new(registry, source.as_str(), token_sent)
     }
 
     fn fail(&mut self, file: u32, why: IndexWhy) {

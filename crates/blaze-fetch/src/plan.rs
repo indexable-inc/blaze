@@ -136,9 +136,35 @@ pub struct Plan<'l, 'a> {
     pub paths: u32,
 }
 
-/// The plan of `lock`.
+/// A [`Plan`] paired with the sparse registry index URL for each planned unit (`None` for
+/// default `crates.io` or git units, `Some(index_url)` for a configured private/alternate sparse
+/// registry).
+pub struct PlannedWithRegistries<'l, 'a> {
+    pub plan: Plan<'l, 'a>,
+    /// Parallel to `plan.units`: `Some(index_url)` for crates belonging to a configured sparse
+    /// registry in `allowed_sparse_registries`.
+    pub unit_registries: Vec<Option<&'l str>, Alloc<'a>>,
+}
+
+/// The plan of `lock`, allowing packages from `crates.io` and git `https://` sources.
 pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>, PlanRefused<'l>> {
+    Ok(plan_with_registries(lock, &[], alloc)?.plan)
+}
+
+/// The plan of `lock`, additionally planning packages from configured sparse registries whose
+/// index URL appears in `allowed_sparse_registries` (normalized without `sparse+` or trailing `/`).
+///
+/// Store keys (`Unit::key()`) depend strictly on `(name, version, sha256)` — never on credentials.
+pub fn plan_with_registries<'l, 'a>(
+    lock: &'l Lock<'_>,
+    allowed_sparse_registries: &[&str],
+    alloc: Alloc<'a>,
+) -> Result<PlannedWithRegistries<'l, 'a>, PlanRefused<'l>> {
+    fn normalize(url: &str) -> &str {
+        url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
+    }
     let mut units = Vec::new_in(alloc);
+    let mut unit_registries = Vec::new_in(alloc);
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
     // Git units by commit, to count each commit's packages once: few, so searched in turn.
@@ -147,11 +173,15 @@ pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>
         let line = package.line;
         match &package.source {
             LockSource::Path => paths += 1,
-            LockSource::Registry { url, .. } => {
-                if !package.source.is_crates_io() {
+            LockSource::Registry { url, sparse } => {
+                let registry_url = if package.source.is_crates_io() {
+                    None
+                } else if *sparse && allowed_sparse_registries.iter().any(|allowed| normalize(allowed) == normalize(url.as_str())) {
+                    Some(url.as_str())
+                } else {
                     skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
                     continue;
-                }
+                };
                 let hex = match &package.checksum {
                     Checksum::Sha256(hex) => hex.as_str(),
                     Checksum::Absent => {
@@ -169,6 +199,7 @@ pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>
                 }
                 let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
                 units.push(Unit::Crate { package: LockId(at as u32), name, version, sha256 });
+                unit_registries.push(registry_url);
             }
             LockSource::Git { url, commit, .. } => {
                 let repo = url.as_str();
@@ -186,12 +217,18 @@ pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>
                 });
                 match held {
                     Some(packages) => *packages += 1,
-                    None => units.push(Unit::Git { repo, commit, packages: 1 }),
+                    None => {
+                        units.push(Unit::Git { repo, commit, packages: 1 });
+                        unit_registries.push(None);
+                    }
                 }
             }
         }
     }
-    Ok(Plan { units, skipped, packages: lock.packages.len() as u32, paths })
+    Ok(PlannedWithRegistries {
+        plan: Plan { units, skipped, packages: lock.packages.len() as u32, paths },
+        unit_registries,
+    })
 }
 
 fn crate_name(name: &str) -> bool {
