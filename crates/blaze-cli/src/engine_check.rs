@@ -4974,6 +4974,7 @@ enum BoardSlot<'b, 'f> {
         slot: &'b mut Option<blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>>>,
         asking: crate::engine_status::Asking<'f>,
         began: core::time::Duration,
+        workers: u16,
     },
 }
 
@@ -4981,7 +4982,7 @@ impl<'b, 'f> BoardSlot<'b, 'f> {
     fn get_or_init(self, heap: &'static blaze_own::Heap) -> &'b crate::engine_status::Board<'f> {
         match self {
             BoardSlot::Ready(board) => board,
-            BoardSlot::Lazy { slot, asking, began } => slot.get_or_insert_with(|| board_in(heap, &asking, began)),
+            BoardSlot::Lazy { slot, asking, began, workers } => slot.get_or_insert_with(|| board_in(heap, &asking, began, workers)),
         }
     }
 }
@@ -5064,9 +5065,10 @@ fn check_live<'f, 's: 'f>(
     let asking = opts.status;
     let clock = phases.clock().clone();
     let heap = opts.heap;
+    let total_workers = u16::try_from(cx.workers()).unwrap_or(u16::MAX);
     let eager_watch = asking.every.is_some() || live.is_some();
     let mut board: Option<blaze_own::Box<crate::engine_status::Board<'_>, blaze_own::Alloc<'static>>> =
-        eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
+        eager_watch.then(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
     let mut active = None;
     let mut printed = false;
     #[cfg(test)]
@@ -5142,7 +5144,7 @@ fn check_live<'f, 's: 'f>(
                         phases,
                         out,
                         err,
-                        BoardSlot::Lazy { slot: &mut board, asking, began },
+                        BoardSlot::Lazy { slot: &mut board, asking, began, workers: total_workers },
                         &mut active,
                         live,
                         lazy_sdk,
@@ -5187,7 +5189,7 @@ fn check_live<'f, 's: 'f>(
         }
         recoveries += 1;
         first_missing.get_or_insert(unreadable.kind());
-        board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
+        board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
         active = None;
         recovery = next;
         prior_unreadable = Some(unreadable);
@@ -5206,7 +5208,7 @@ fn check_live<'f, 's: 'f>(
         Ok(Err(error)) => error,
         Err(work::Panicked) => CliError::Panicked { command: "engine-check" },
     };
-    let board: &crate::engine_status::Board<'_> = board.get_or_insert_with(|| board_in(heap, &asking, phases.now().since_start()));
+    let board: &crate::engine_status::Board<'_> = board.get_or_insert_with(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
     // The scope has joined. Its live counts include the phase that failed before merge.
     // Use the caller's heap here: a full request frame can itself be the reason for the stop.
     use core::fmt::Write as _;
@@ -5244,8 +5246,15 @@ fn failed_profile(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Res
 /// value). A box, not the request's frame: the board's largest bodies own their labels, so its
 /// drop must run.
 #[inline(never)]
-fn board_in<'f>(heap: &'static blaze_own::Heap, asking: &crate::engine_status::Asking<'f>, began: core::time::Duration) -> blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>> {
-    blaze_own::Box::new_in(crate::engine_status::Board::new(asking, began), heap.alloc())
+fn board_in<'f>(
+    heap: &'static blaze_own::Heap,
+    asking: &crate::engine_status::Asking<'f>,
+    began: core::time::Duration,
+    workers: u16,
+) -> blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>> {
+    let board = blaze_own::Box::new_in(crate::engine_status::Board::new(asking, began), heap.alloc());
+    board.set_workers(workers);
+    board
 }
 
 /// What [`checking`] hands back through [`check`]'s wrappers (the unwind guard, the status

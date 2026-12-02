@@ -2493,9 +2493,11 @@ fn resolve_missing_sysroot_crates<'tc>(
 // Public Entry Points for `native_module_compile.rs`
 // ============================================================================
 
-/// Opens the pinned host toolchain via [`blaze_world::toolchain::Toolchain::open`] (Rule 30: exact
-/// same `CrateItemKey`, `edition`, `implicit`, `cfg` incl. `backtrace_in_libstd`, and `deps` as
-/// `Stage::Names`).
+/// Opens the pinned host toolchain via [`blaze_world::toolchain::Toolchain::open_without_std_backtrace`]
+/// (Rule 30: `core`/`alloc`/etc. keep the exact same `CrateItemKey`, `edition`, `implicit`, `cfg`,
+/// and `deps` as `Stage::Names` while `std` omits its optional DWARF `backtrace` symbolizer so
+/// host proc-macro `.dylib`s and `build.rs` executables — which carry zero DWARF info — do not
+/// compile `gimli`/`object`/`addr2line`/`miniz_oxide`).
 pub(crate) fn open_host_toolchain<'tc>(
     store: &Path,
     tc_id: ToolchainId,
@@ -2506,7 +2508,7 @@ pub(crate) fn open_host_toolchain<'tc>(
     let shelf_path = store.join("toolchain");
     let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
     let needs = Needs { std: true, bstd: needs_bstd, proc_macro: true, test: false };
-    Toolchain::open(&mut shelf, tc_id, host_triple, needs, bump)
+    Toolchain::open_without_std_backtrace(&mut shelf, tc_id, host_triple, needs, bump)
         .map_err(|e| std::format!("open host toolchain {tc_id} for `{host_triple}`: {e}"))
 }
 

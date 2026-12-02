@@ -170,6 +170,9 @@ struct Slot {
     from_ns: u64,
     /// Its frame's bytes used when it began (a worker's frame is not read from another thread).
     frame: u64,
+    /// Optional structured sub-task progress (`done / total`, e.g. compiled native closure items).
+    done: u32,
+    total: u32,
     /// Unique claim ticket from `Board::cursor` so a stale [`SlotHandle`] cannot overwrite a
     /// reused slot.
     ticket: usize,
@@ -332,6 +335,13 @@ impl<'b> SlotHandle<'b> {
     /// Formats into a stack [`Label`] before locking the 128B-padded slot for a 96-byte copy.
     #[inline]
     pub(crate) fn set_label(self, make: impl FnOnce(&mut Label)) {
+        self.set_label_and_progress(make, 0, 0);
+    }
+
+    /// Updates both this slot's label and its structured `(done, total)` sub-task progress in one
+    /// lock acquisition so the live dashboard's `CRATES & FRONTIER` row shows real completion `%`.
+    #[inline]
+    pub(crate) fn set_label_and_progress(self, make: impl FnOnce(&mut Label), done: u32, total: u32) {
         let (Some(board), Some(at)) = (self.board, self.slot) else {
             return;
         };
@@ -345,6 +355,8 @@ impl<'b> SlotHandle<'b> {
             && entry.ticket == self.ticket
         {
             entry.label = label;
+            entry.done = done;
+            entry.total = total;
         }
     }
 }
@@ -434,7 +446,6 @@ impl<'r> Board<'r> {
     }
 
     /// Sets the total worker pool size / core count reported in [`blaze_screen::DashboardSnapshot`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine_check/engine_pool in follow-up lane; read by fill_dashboard_snapshot"))]
     pub(crate) fn set_workers(&self, workers: u16) {
         self.workers.store(workers, Ordering::Relaxed);
     }
@@ -601,7 +612,7 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        let claimed = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame, ticket: 0 });
+        let claimed = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame, done: 0, total: 0, ticket: 0 });
         let (slot, ticket) = match claimed {
             Some((at, ticket)) => (Some(at), ticket),
             None => {
@@ -621,7 +632,7 @@ impl<'r> Board<'r> {
         now: u64,
     ) -> ActivityGuard<'_> {
         let claimed = if self.slots_active.load(Ordering::Relaxed) {
-            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0, ticket: 0 })
+            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0, done: 0, total: 0, ticket: 0 })
         } else {
             None
         };
@@ -1105,11 +1116,19 @@ pub(crate) fn fill_dashboard_snapshot(
             let crate_len = usize::from(out.crate_count).min(blaze_screen::MAX_CRATES);
             if let Some(existing) = out.crates[..crate_len].iter_mut().find(|c| c.name.as_str() == cname) {
                 existing.active_workers = existing.active_workers.saturating_add(1);
+                existing.done = existing.done.saturating_add(one.done);
+                existing.total = existing.total.saturating_add(one.total);
                 if elapsed_ms > existing.elapsed_ms {
                     existing.elapsed_ms = elapsed_ms;
                 }
             } else {
-                _ = out.push_crate(blaze_screen::CrateProgress::active(cname, 0, 0, elapsed_ms, 1));
+                _ = out.push_crate(blaze_screen::CrateProgress::active(
+                    cname,
+                    one.done,
+                    one.total,
+                    elapsed_ms,
+                    1,
+                ));
             }
         }
     }
@@ -1656,5 +1675,42 @@ mod board_fast_path_tests {
         assert_eq!(check_progress_cap(&board), 10);
         board.phase_ended(lints_mark, 100, 6_000_000_000);
         assert_eq!(check_progress_cap(&board), 10);
+    }
+
+    #[test]
+    fn slot_progress_flows_into_dashboard_crate_row_and_workers_count() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+        board.set_workers(18);
+        let running = board.show_kind(
+            Stage::Scripts,
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("serde_derive"),
+            0,
+            1_000_000_000,
+        );
+        running.handle().set_label_and_progress(
+            |label| {
+                let _ = write!(label, "serde_derive · compiling 1200/2400");
+            },
+            1200,
+            2400,
+        );
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        assert!(fill_dashboard_snapshot(&board, 3_000_000_000, &mut snap));
+        assert_eq!(snap.total_workers, 18);
+        assert_eq!(snap.active_workers, 1);
+        assert_eq!(snap.crate_count, 1);
+        assert_eq!(snap.crates[0].name.as_str(), "serde_derive");
+        assert_eq!(snap.crates[0].done, 1200);
+        assert_eq!(snap.crates[0].total, 2400);
+
+        // Plain `set_label` (phase transition to linking) clears stale `(done, total)`.
+        running.set_label(|label| {
+            let _ = write!(label, "serde_derive · linking");
+        });
+        assert!(fill_dashboard_snapshot(&board, 4_000_000_000, &mut snap));
+        assert_eq!(snap.crates[0].done, 0);
+        assert_eq!(snap.crates[0].total, 0);
+        drop(running);
     }
 }
