@@ -212,11 +212,26 @@ pub(super) fn frames(
         if at > 0 {
             pen.end();
         }
-        group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant);
+        group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant, true);
         at = end;
     }
 }
 
+/// Draws a single self-contained inline snippet frame (location header, syntax-highlighted lines
+/// with `source.first_line` gutter offset, span highlight/carets, label, and closing bar) without
+/// repeating a diagnostic headline — reused by [`super::unsafe_blocked`] (Rule 30).
+pub(crate) fn snippet(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) {
+    if input.findings.is_empty() {
+        return;
+    }
+    let mut pen = Pen::new(out, caps);
+    let source = &input.sources[input.findings[0].file as usize];
+    let file_lines = Lines::of(source.text, alloc);
+    let counts = Counts::of(input.findings);
+    group(&mut pen, input, &[0], &file_lines, counts, alloc, Plant::Clean, false);
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared frame group renderer for findings and inline snippets")]
 fn group(
     pen: &mut Pen<'_, '_>,
     input: &Input<'_>,
@@ -225,12 +240,14 @@ fn group(
     counts: Counts,
     alloc: Alloc<'_>,
     plant: Plant,
+    with_headline: bool,
 ) {
     let caps = pen.caps;
     let glyphs = if caps.unicode { &UNICODE } else { &ASCII };
     let lead = &input.findings[group[0] as usize];
     let source = &input.sources[lead.file as usize];
     let text = source.text;
+    let first_line = source.first_line;
 
     // The spans, primary then secondary, each with its lines.
     let mut marks: AVec<'_, Drawn<'_>> = AVec::new_in(alloc);
@@ -250,7 +267,13 @@ fn group(
     }
 
     // The lines shown: each span's first and last, a fix's, and the enclosing item's header.
+    // For short self-contained snippets (`!with_headline`), show all lines of the excerpt.
     let mut shown: AVec<'_, u32> = AVec::new_in(alloc);
+    if !with_headline && lines.starts.len() <= 3 {
+        for idx in 0..lines.starts.len() as u32 {
+            shown.push(idx);
+        }
+    }
     for mark in marks.iter() {
         shown.push(mark.first);
         shown.push(mark.last);
@@ -289,20 +312,22 @@ fn group(
     let shown = filled;
     let (Some(&top), Some(&bottom)) = (shown.first(), shown.last()) else { return };
 
-    let gutter = digits(bottom + 1);
+    let gutter = digits(first_line.saturating_add(bottom + 1));
     let budget = caps.width().saturating_sub(gutter + 3).max(1);
     let classes = Classes::of(kind, text, lines.start(top), lines.end(bottom, text), alloc);
     let frame = Frame { caps, glyphs, text, lines, classes: &classes, gutter, budget, plant, alloc };
 
     // One headline for findings that say the same thing (the owner's two `?` on one line).
-    for (index, &at) in group.iter().enumerate() {
-        let finding = &input.findings[at as usize];
-        let said = group[..index].iter().any(|&it| {
-            let it = &input.findings[it as usize];
-            it.severity == finding.severity && it.message == finding.message
-        });
-        if !said {
-            headline(pen, &frame, finding);
+    if with_headline {
+        for (index, &at) in group.iter().enumerate() {
+            let finding = &input.findings[at as usize];
+            let said = group[..index].iter().any(|&it| {
+                let it = &input.findings[it as usize];
+                it.severity == finding.severity && it.message == finding.message
+            });
+            if !said {
+                headline(pen, &frame, finding);
+            }
         }
     }
     location(pen, &frame, input, lead);
@@ -373,7 +398,7 @@ fn group(
             let at = cells.iter().filter(|cell| cell.mark == index).find_map(|cell| window.screen(cell, width)).unwrap_or(0);
             hung.push(Label { at, ..label });
         }
-        code_line(pen, &frame, &cells, Some(line + 1), window, focus.is_some());
+        code_line(pen, &frame, &cells, Some(first_line.saturating_add(line + 1)), window, focus.is_some());
         if !(caps.curly && caps.colour != Colour::None) {
             carets(pen, &frame, &cells, window);
         }
@@ -749,13 +774,14 @@ fn location(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, input: &Input<'_>, lea
     let caps = frame.caps;
     let source = &input.sources[lead.file as usize];
     let (line, col) = line_col(frame.text, lead.primary.start);
+    let line = line.saturating_add(source.first_line);
     pen.spaces(frame.gutter + 1);
     pen.put(Style::DIM, frame.glyphs.top, 2);
     pen.spaces(1);
     let room = caps.width().saturating_sub(frame.gutter + 4);
     let path = safe_width(source.shown, caps.unicode);
     let place = 2 + digits(line) + digits(col);
-    let link = caps.hyperlinks && caps.colour != Colour::None;
+    let link = caps.hyperlinks && caps.colour != Colour::None && !source.absolute.is_empty();
     if link {
         pen.out.push_str("\x1b]8;;");
         url(pen.out, input.link, source.absolute, line, col);

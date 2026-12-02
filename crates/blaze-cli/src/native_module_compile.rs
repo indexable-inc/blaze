@@ -1854,9 +1854,21 @@ pub(crate) enum SelfCompileError {
     Failed(std::string::String),
 }
 
+/// Rule tag attached to [`blaze_drive::Why::Refused`] for un-allowlisted `unsafe` refusals so
+/// `engine_check` stores them as `Class::UnsafeBlocked` and renders them natively via
+/// `blaze-report::frame::unsafe_blocked`.
+pub(crate) const UNSAFE_BLOCKED_RULE: &str = "unsafe-blocked";
+
 impl SelfCompileError {
     pub(crate) fn is_unsafe_refusal(&self) -> bool {
         matches!(self, SelfCompileError::UnsafeNotAllowlisted(_))
+    }
+
+    pub(crate) fn unsafe_refusal(&self) -> Option<&blaze_build_script::safety::SafetyRefusal<'static>> {
+        match self {
+            SelfCompileError::UnsafeNotAllowlisted(refusal) => Some(refusal),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_tier2(&self) -> bool {
@@ -3667,10 +3679,17 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     // 4b. Static zero-`unsafe` closure verification across all untrusted crates `0..unit_order.len()`
     //     (Rules 73/74: verify-once, sealed `ScriptSafety` proof before codegen or execution).
-    let safety_kind = match mode {
-        CompileMode::BuildScript => blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
-        CompileMode::ProcMacro => blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+    let (safety_kind, target_kind) = match mode {
+        CompileMode::BuildScript => (
+            blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
+            blaze_build_script::safety::TargetKind::BuildScript,
+        ),
+        CompileMode::ProcMacro => (
+            blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+            blaze_build_script::safety::TargetKind::ProcMacro,
+        ),
     };
+    let root_package = graph.units.get(root_unit.index()).map(|u| u.package);
     let (script_package, script_version) = graph
         .units
         .get(root_unit.index())
@@ -3681,6 +3700,16 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let Some(u) = graph.units.get(uid.index()) else {
             continue;
         };
+        // When auditing a `BuildScript`, scan ONLY the build-script root unit (`build.rs` & its
+        // resolved `mod` files) plus actual `build-dependencies` — never a runtime `Lib` unit of
+        // the root package (e.g., `pcre2-sys`'s `src/lib.rs` / `src/bindings.rs`).
+        if mode == CompileMode::BuildScript
+            && uid != root_unit
+            && root_package == Some(u.package)
+            && u.kind != UnitKind::BuildScript
+        {
+            continue;
+        }
         let src_files = kept_files.get(pos).copied().unwrap_or(&[]);
         let mut cfiles: OwnVec<blaze_build_script::safety::ClosureFile<'_>, Bump<'_>> =
             OwnVec::with_capacity_in(src_files.len(), bump);
@@ -3696,6 +3725,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     }
     let allowlist_grants = dep_probes.unsafe_scripts.to_safety_grants(safety_kind, alloc);
     let safety_input = blaze_build_script::safety::ClosureSafetyInput {
+        target_kind,
         script_package,
         script_version,
         crates: closure_crates.as_slice(),

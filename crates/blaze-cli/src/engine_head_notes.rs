@@ -265,6 +265,17 @@ fn parse(words: &str) -> Option<(Option<Cell>, RootKind, &str, &str, Option<&str
 
 /// The closing lines (module docs): every head note of `blocks`, grouped by reason.
 pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b [u8])>, shown: &print::Shown<'_>, frame: &Frame, out: &impl print::RenderOutput) -> Result<(), CliError> {
+    print_grouped_excluding(cx, blocks, &[], shown, frame, out)
+}
+
+pub(crate) fn print_grouped_excluding<'b>(
+    cx: &Cx,
+    blocks: impl Iterator<Item = (Name, &'b [u8])>,
+    skip_blocked_crates: &[&str],
+    shown: &print::Shown<'_>,
+    frame: &Frame,
+    out: &impl print::RenderOutput,
+) -> Result<(), CliError> {
     // (why, head) of every note.
     let mut all: std::vec::Vec<(&'b str, &'b str), &Frame> = std::vec::Vec::new_in(frame);
     for (name, block) in blocks {
@@ -273,7 +284,16 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
         }
         let mut bad = false;
         head_notes(block, &mut |words| match parse(words) {
-            Some((_, _, head, why, group)) => all.push((group.unwrap_or(why), head)),
+            Some((_, _, head, why, group)) => {
+                let reason = group.unwrap_or(why);
+                if !shown.each
+                    && !skip_blocked_crates.is_empty()
+                    && crate::engine_lines::reason_names_any_crate(reason, skip_blocked_crates)
+                {
+                    return;
+                }
+                all.push((reason, head));
+            }
             None => bad = true,
         })
         .map_err(|why| CliError::Text { what: why.what })?;

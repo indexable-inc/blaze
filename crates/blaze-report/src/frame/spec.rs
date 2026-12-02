@@ -49,7 +49,7 @@ fn draw(shown: &str, absolute: &str, text: &str, finding: Finding<'_>, caps: Cap
 }
 
 fn draw_fixes(shown: &str, absolute: &str, text: &str, finding: Finding<'_>, caps: Caps, fixes: Fixes) -> String {
-    let sources = [Source { shown, absolute, text: text.as_bytes() }];
+    let sources = [Source { shown, absolute, text: text.as_bytes(), first_line: 0 }];
     let findings = [finding];
     let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes, ids: &[] };
     let mut out = AString::new_in(blaze_own::testing::heap().alloc());

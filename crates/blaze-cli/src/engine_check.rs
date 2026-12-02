@@ -4897,6 +4897,8 @@ pub(crate) enum BaseFrom {
     Own,
     /// This checkout's whole-workspace answer, narrowed to a scoped request.
     OwnWhole,
+    /// This checkout's scoped answer (e.g. from `blaze run`), widened to a whole-workspace check.
+    OwnScoped,
     /// Another worktree's workspace base.
     OtherWorkspace,
     /// The home's toolchain-only base.
@@ -4909,6 +4911,7 @@ impl fmt::Display for BaseLine {
             BaseFrom::Nothing => "none: answered in full",
             BaseFrom::Own => "this checkout's own answer",
             BaseFrom::OwnWhole => "this checkout's whole-workspace answer",
+            BaseFrom::OwnScoped => "this checkout's scoped answer",
             BaseFrom::OtherWorkspace => "another worktree's workspace base",
             BaseFrom::Toolchain => "the home's toolchain base",
         };
@@ -4931,6 +4934,8 @@ impl fmt::Display for BaseLine {
 enum FallbackFrom {
     /// This checkout's own whole-workspace answer (`whole_root`) reused by a scoped check.
     OwnWhole,
+    /// This checkout's own scoped answer (`<whole_root>.s.<hex>`) reused by a whole check.
+    OwnScoped,
     /// Another worktree's workspace base from `BASES_ROOT`.
     OtherWorkspace,
     /// The home-wide pre-warmed toolchain-only base (`tool-base.*`).
@@ -4941,6 +4946,7 @@ impl BaseFrom {
     fn of(from: FallbackFrom) -> BaseFrom {
         match from {
             FallbackFrom::OwnWhole => BaseFrom::OwnWhole,
+            FallbackFrom::OwnScoped => BaseFrom::OwnScoped,
             FallbackFrom::OtherWorkspace => BaseFrom::OtherWorkspace,
             FallbackFrom::Toolchain => BaseFrom::Toolchain,
         }
@@ -5351,6 +5357,57 @@ fn checking<'f, 's: 'f>(
         {
             return Ok(Some((loaded, FallbackFrom::OwnWhole)));
         }
+        if check_scope.is_whole() {
+            // Reuse this checkout's richest warm scoped answer (`<whole_root>.s.<hex>`, e.g. from
+            // `blaze run` / `blaze test -p`) when no whole-workspace answer stands yet.
+            let scoped_prefix = bstd::mem::format_in!(frame, "{whole_root}.s.");
+            let mut scoped_names: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
+            for (name, _) in lent.roots() {
+                if let Some(rest) = name.as_str().strip_prefix(scoped_prefix.as_str())
+                    && !rest.is_empty()
+                    && !rest.contains('.')
+                {
+                    scoped_names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
+                }
+            }
+            scoped_names.sort_unstable();
+            let mut ranked: Vec<(bool, u32, usize, usize), &'f Frame> = Vec::new_in(frame);
+            for (idx, scoped_name) in scoped_names.iter().enumerate().take(16) {
+                if let Some(Ok(ptr)) = crate::engine_answer::load_pointer_from_lent(lent, scoped_name.as_str())? {
+                    if exclude == Some(ptr.key) {
+                        continue;
+                    }
+                    let current = ptr.certifies_under(tools);
+                    if require_current_tools && !current {
+                        continue;
+                    }
+                    ranked.push((current, ptr.facts.files, ptr.leaves.len(), idx));
+                }
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            for (_, _, _, idx) in ranked.into_iter() {
+                let scoped_name = scoped_names[idx].as_str();
+                if let Some(loaded) = crate::engine_answer::open_named_base(
+                    cx,
+                    store,
+                    lent,
+                    scoped_name,
+                    crate::engine_answer::ReachCheck::Sharded(scoped_name),
+                    tools,
+                    exclude,
+                    require_current_tools,
+                    alloc,
+                    frame,
+                )? {
+                    return Ok(Some((loaded, FallbackFrom::OwnScoped)));
+                }
+            }
+        }
         if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, exclude, require_current_tools, alloc, frame)? {
             return Ok(Some((loaded, FallbackFrom::OtherWorkspace)));
         }
@@ -5366,7 +5423,7 @@ fn checking<'f, 's: 'f>(
     #[cfg(not(test))]
     let allow_stale_fallback = true;
     // The pointer and the last request's lines, in a frame of their own ([`own_frame`]).
-    let (mut unreadable, mut pointer, mut last_lines, mut preopened_root, mut other_checkout, mut own_whole, mut base_aux, mut base_line) = own_frame(|| -> Result<_, CliError> {
+    let (mut unreadable, mut pointer, mut last_lines, mut preopened_root, mut other_checkout, mut own_whole, mut own_scoped, mut base_aux, mut base_line) = own_frame(|| -> Result<_, CliError> {
         let mut unreadable: Option<crate::engine_answer::Unreadable> = prior_unreadable;
         let mut base_line = BaseLine::NONE;
         let mut pointer = None;
@@ -5374,6 +5431,7 @@ fn checking<'f, 's: 'f>(
         let mut preopened_root: Option<blaze_engine::pages::Root<'_>> = None;
         let mut other_checkout = false;
         let mut own_whole = false;
+        let mut own_scoped = false;
         let mut base_aux = crate::engine_answer::BaseAux::default();
         if !fresh {
             match recovery {
@@ -5387,6 +5445,7 @@ fn checking<'f, 's: 'f>(
                         base_aux = loaded.aux;
                         other_checkout = from != FallbackFrom::OwnWhole;
                         own_whole = from == FallbackFrom::OwnWhole;
+                        own_scoped = from == FallbackFrom::OwnScoped;
                         // The missing record the last attempt met is said on the `base:` line
                         // (its recoveries) and as why the own answer is not read: not printed.
                         if let Some(missing) = unreadable.take() {
@@ -5403,7 +5462,8 @@ fn checking<'f, 's: 'f>(
                         // No answer of this scope's own: first check this checkout's own
                         // whole-workspace pointer (without eagerly opening its root directory so
                         // a clean 0-edit scoped check takes the zero-page certificate hot path!),
-                        // else fall back to another worktree's workspace base or `tool-base`.
+                        // else fall back to this checkout's scoped answer, another worktree's
+                        // workspace base, or `tool-base`.
                         None => {
                             let mut loaded_own_whole = false;
                             // The checkout's whole answer, when it is readable; a hole in it is an
@@ -5442,15 +5502,16 @@ fn checking<'f, 's: 'f>(
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
+                                own_scoped = from == FallbackFrom::OwnScoped;
                                 base_line.from = BaseFrom::of(from);
                             }
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             phases.mark_cx(cx, "stored answer's lines read", frame);
                         }
                         // Unreadable own pointer (an older form, torn): fall back to this
-                        // checkout's whole answer or another worktree's compatible workspace base
-                        // instead of rebuilding from `no answer`. A pointer the live root names
-                        // that the store does not hold is a hole: an error ([`hole_is_an_error`]).
+                        // checkout's whole/scoped answer or another worktree's compatible workspace
+                        // base instead of rebuilding from `no answer`. A pointer the live root
+                        // names that the store does not hold is a hole: an error ([`hole_is_an_error`]).
                         Some(Err(why)) => {
                             let why = hole_is_an_error(answer_root.as_str(), why)?;
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
@@ -5463,6 +5524,7 @@ fn checking<'f, 's: 'f>(
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
+                                own_scoped = from == FallbackFrom::OwnScoped;
                                 base_line.adopted(from, OwnNotUsed::Unreadable(why.kind()));
                                 if from == FallbackFrom::Toolchain {
                                     unreadable = Some(why);
@@ -5476,9 +5538,9 @@ fn checking<'f, 's: 'f>(
                         // - If written by current tools: keep zero-overhead certificate hot path
                         //   (no `open_root`, no `BASES_ROOT` read unless lines fail).
                         // - If written by older tools (`!certifies_under(&tools)`): prefer this
-                        //   checkout's whole answer or another worktree's current-binary workspace
-                        //   base when one exists; otherwise keep this checkout's own answer
-                        //   (`ToolsMoved`) so only moved kinds run.
+                        //   checkout's whole/scoped answer or another worktree's current-binary
+                        //   workspace base when one exists; otherwise keep this checkout's own
+                        //   answer (`ToolsMoved`) so only moved kinds run.
                         Some(Ok(own_ptr)) => {
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             let mut used_fallback = false;
@@ -5493,6 +5555,7 @@ fn checking<'f, 's: 'f>(
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
+                                own_scoped = from == FallbackFrom::OwnScoped;
                                 used_fallback = true;
                                 base_line.adopted(from, OwnNotUsed::ToolsMoved);
                             }
@@ -5514,6 +5577,7 @@ fn checking<'f, 's: 'f>(
                                             base_aux = loaded.aux;
                                             other_checkout = from != FallbackFrom::OwnWhole;
                                             own_whole = from == FallbackFrom::OwnWhole;
+                                            own_scoped = from == FallbackFrom::OwnScoped;
                                             base_line.adopted(from, OwnNotUsed::Unreadable(why.kind()));
                                             if from == FallbackFrom::Toolchain {
                                                 unreadable = Some(why);
@@ -5531,7 +5595,7 @@ fn checking<'f, 's: 'f>(
                 StoredRecovery::Fresh => {}
             }
         }
-        Ok((unreadable, pointer, last_lines, preopened_root, other_checkout, own_whole, base_aux, base_line))
+        Ok((unreadable, pointer, last_lines, preopened_root, other_checkout, own_whole, own_scoped, base_aux, base_line))
     })?;
     // The planted control (engine_answer.rs `RootPlant::PerTools`): an answer under other tools
     // is not read, as when the root's name held the tools.
@@ -5544,6 +5608,7 @@ fn checking<'f, 's: 'f>(
         preopened_root = None;
         other_checkout = false;
         own_whole = false;
+        own_scoped = false;
         base_aux = crate::engine_answer::BaseAux::default();
         base_line = BaseLine::NONE;
     }
@@ -5708,6 +5773,7 @@ fn checking<'f, 's: 'f>(
         let other_certifies = base == crate::engine_ready_edit::StoredBase::OtherCheckout
             && check_scope.is_whole()
             && !own_whole
+            && !own_scoped
             && unreadable.is_none()
             && pointer.leaves.len() > 0
             && pointer.certifies_under(&tools)
@@ -5963,6 +6029,7 @@ fn checking<'f, 's: 'f>(
                     last_lines = Some(loaded.lines);
                     base_aux = loaded.aux;
                     own_whole = from == FallbackFrom::OwnWhole;
+                    own_scoped = from == FallbackFrom::OwnScoped;
                     base = if own_whole {
                         if pointer.as_ref().is_some_and(|p| p.certifies_under(&tools)) {
                             crate::engine_ready_edit::StoredBase::Own
@@ -6018,6 +6085,7 @@ fn checking<'f, 's: 'f>(
     // while standing scoped Heads and Bodies are preserved.
     let changed = followed_kept.as_ref().map(|followed| crate::engine_ready_edit::changed_leaves(followed, request));
     let choose_base = if own_whole
+        || own_scoped
         || (base == crate::engine_ready_edit::StoredBase::OtherCheckout && !check_scope.is_whole())
     {
         crate::engine_ready_edit::StoredBase::ScopedNarrow
@@ -6342,7 +6410,7 @@ fn checking<'f, 's: 'f>(
         }
     }
 
-    let start = stored.as_ref().map_or_else(|| Answer::new_in(request), |source| source.answer());
+    let mut start = stored.as_ref().map_or_else(|| Answer::new_in(request), |source| source.answer());
     let mut records = RecordKeys { base: stored.as_ref().map(|one| one as &dyn StoredPages), changes: SMap::new_in(request) };
     let mut setup = match ready_preflight {
         Some(pre) => pre,
@@ -6847,6 +6915,41 @@ fn checking<'f, 's: 'f>(
             }
             Ok(())
         })?;
+        // When widening from `OwnScoped` to `Whole`, if any member unit's `CrateScope` was
+        // preserved in `OwnScoped` without its `ImplBucket` (from `preserve_standing_sibling_names`
+        // during a prior scoped run), wake any `Signature` task whose stored reads touch that
+        // preserved-only `CrateScope` so `Whole` is guaranteed to freeze that unit's heads too.
+        if own_scoped
+            && let (Some(last), Some(stage)) = (stored.as_ref(), names.as_ref())
+            && let Some(world) = stage.names.as_ref()
+        {
+            own_frame(|| -> Result<(), CliError> {
+                let list = world.list();
+                let mut preserved_only: SVec<'_, Name> = SVec::new_in(alloc);
+                for at in 0..blaze_world::crate_list::CrateGraph::len(list) {
+                    if list.member(at) && blaze_world::check_scope::has_check_scope(list, at) {
+                        let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
+                        let tables_name = blaze_ladder::front2::buckets::impl_tables_name(list.key(at));
+                        if last.header(scope_name).map_err(crate::engine_answer::page_error)?.is_some()
+                            && last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none()
+                        {
+                            preserved_only.push(scope_name);
+                        }
+                    }
+                }
+                if !preserved_only.is_empty() {
+                    preserved_only.sort_unstable();
+                    for task in planned.iter().filter(|one| one.name.kind == Kind::Signature) {
+                        if let Some(row) = last.planner_row(task.name, alloc).map_err(crate::engine_answer::page_error)?
+                            && row.reads.iter().any(|(cell, _)| preserved_only.binary_search(&cell.of).is_ok())
+                        {
+                            start.owed_tasks.insert(task.name, *task);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
     }
 
     // 1b. On `Ready`: the names the edit enters, found forward from what moved on the stored
@@ -7549,13 +7652,14 @@ fn checking<'f, 's: 'f>(
         let _ = crate::engine_status::write_status(board, crate::engine_status::Heading::End, board.now(clock), &mut text);
         {
             use core::fmt::Write as _;
-            let from = match (read_from_last, own_whole, base) {
-                (false, _, _) => "started from no answer",
-                (true, true, crate::engine_ready_edit::StoredBase::Own) => "started from this checkout's whole-workspace stored answer",
-                (true, true, _) => "started from this checkout's whole-workspace stored answer, written under other tools",
-                (true, false, crate::engine_ready_edit::StoredBase::Own) => "started from the stored answer",
-                (true, false, crate::engine_ready_edit::StoredBase::ToolsMoved) => "started from the stored answer, written under other tools",
-                (true, false, crate::engine_ready_edit::StoredBase::OtherCheckout | crate::engine_ready_edit::StoredBase::ScopedNarrow) => "started from the stored answer of another checkout (its workspace's base)",
+            let from = match (read_from_last, own_whole, own_scoped, base) {
+                (false, _, _, _) => "started from no answer",
+                (true, true, _, crate::engine_ready_edit::StoredBase::Own) => "started from this checkout's whole-workspace stored answer",
+                (true, true, _, _) => "started from this checkout's whole-workspace stored answer, written under other tools",
+                (true, false, true, _) => "started from this checkout's scoped stored answer",
+                (true, false, false, crate::engine_ready_edit::StoredBase::Own) => "started from the stored answer",
+                (true, false, false, crate::engine_ready_edit::StoredBase::ToolsMoved) => "started from the stored answer, written under other tools",
+                (true, false, false, crate::engine_ready_edit::StoredBase::OtherCheckout | crate::engine_ready_edit::StoredBase::ScopedNarrow) => "started from the stored answer of another checkout (its workspace's base)",
             };
             // A full frame cuts the profile short where it stood (as `profile_text`).
             let _ = writeln!(text, "stored answer: {from}; written: {} record(s) put, {} page(s), {} bytes", saved.puts, saved.pages, saved.bytes);
@@ -7907,6 +8011,14 @@ fn lines_of<'a, 'f>(
                         };
                         lines.note(*name, crate::engine_lines::Class::Waited, crate::not_checked::waited::words(on, label, frame).as_bytes());
                     }
+                    Why::Refused { rule, .. } if rule == crate::native_module_compile::UNSAFE_BLOCKED_RULE => {
+                        if let Some(words) = failed.words {
+                            lines.note(*name, crate::engine_lines::Class::UnsafeBlocked, words.as_bytes());
+                        } else {
+                            let words = bstd::mem::format_in!(frame, "{}", failed.failure);
+                            lines.note(*name, crate::engine_lines::Class::Failure, words.as_bytes());
+                        }
+                    }
                     _ => {
                         let words = match failed.words {
                             Some(words) => bstd::mem::format_in!(frame, "{}: {words}", failed.failure),
@@ -8069,8 +8181,11 @@ fn print_answer<'m, 'f, 'a>(
         && shown.behind.items == 0
         && unprinted == 0
         && unreadable.is_none();
+    let folded_behind_unsafe = tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each);
     if !silent_clean {
-        print::stage_notes(cx, &not_stages, shown, frame, out)?;
+        if !folded_behind_unsafe {
+            print::stage_notes(cx, &not_stages, shown, frame, out)?;
+        }
         // Never print "0 errors" or "no errors in" beside items blaze could not check
         // (`check_unchecked_items.rs`).
         let unchecked_only = (unchecked > 0 || shown.behind.items > 0) && shown.counts.errors == 0 && shown.counts.failures == 0;
@@ -8079,7 +8194,9 @@ fn print_answer<'m, 'f, 'a>(
         }
     }
     // The bodies not checked, under one line beside the closing line, as `check` prints it.
-    if let Some(words) = crate::not_checked::items::summary(unchecked, shown.behind, frame) {
+    if !folded_behind_unsafe
+        && let Some(words) = crate::not_checked::items::summary(unchecked, shown.behind, frame)
+    {
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
     // `--names-oracle` (D158 step 1): its sums, its first disagreements and the crates it did
@@ -8194,14 +8311,19 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         && shown.counts.warnings == 0
         && tally.unchecked == 0
         && shown.behind.items == 0;
+    let folded_behind_unsafe = tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each);
     if !silent_clean {
-        print::stage_notes(cx, &not_stages, shown, frame, out)?;
+        if !folded_behind_unsafe {
+            print::stage_notes(cx, &not_stages, shown, frame, out)?;
+        }
         let unchecked_only = (tally.unchecked > 0 || shown.behind.items > 0) && shown.counts.errors == 0 && shown.counts.failures == 0;
         if !unchecked_only {
             print::closing(cx, shown, facts.files, phases.in_main(), Some(0), None, coverage, frame, out)?;
         }
     }
-    if let Some(words) = crate::not_checked::items::summary(tally.unchecked, shown.behind, frame) {
+    if !folded_behind_unsafe
+        && let Some(words) = crate::not_checked::items::summary(tally.unchecked, shown.behind, frame)
+    {
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
     phases.mark_cx(cx, "answer printed (the certificate)", frame);

@@ -124,3 +124,75 @@ fn a_path_behind_a_failed_crate_waits_on_it_and_a_truly_absent_name_stays_an_err
     assert_eq!(without.keys().collect::<Vec<_>>(), seen.keys().collect::<Vec<_>>(), "the same errors either way");
     assert!(without.values().all(Option::is_none), "the cause removed, every error stands: {without:?}");
 }
+
+/// Ripgrep `tests/json.rs` case: `serde_derive` fails (`unsafe-blocked`), so `use serde_derive::Deserialize`
+/// and `#[derive(Deserialize)]` wait on `serde_derive`. Downstream `#[serde(...)]` helper attributes on
+/// that same struct/enum (both item-level `AfterDerive` and variant/field-level helper checks) wait on
+/// `serde_derive` too instead of emitting fake `no serde in this scope` errors, while genuinely unresolved
+/// attributes on non-derived items (or multi-segment paths) remain errors.
+#[test]
+fn waited_derive_suppresses_downstream_helper_attributes_only() {
+    const SRC: &str = "#![no_core]
+use serde_derive::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(tag = \"type\", content = \"data\")]
+pub enum Message {
+    #[serde(rename = \"begin\")]
+    Begin {
+        #[serde(default)]
+        id: u32,
+    },
+}
+
+#[derive(Deserialize)]
+pub struct PlainWithFieldHelper {
+    #[serde(skip)]
+    x: u32,
+}
+
+#[bogus_attr]
+pub struct GenuineError {
+    y: u32,
+}
+";
+    static DERIVE_TEXTS: Texts = Texts(&[&[("/user/lib.rs", SRC)]]);
+
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let bump = erased.bump();
+    let g = bump.alloc();
+    let prepares = Prepares::new_in(bump);
+    let sd_key = CrateItemKey(ContentId::of("blaze-scope test crate", b"serde_derive"));
+    let sd_record = aligned(
+        &error_record(sd_key, "serde_derive", Edition::E2021, g).expect("error record"),
+        bump,
+    );
+    let user = input("user", "/user/lib.rs", &[("serde_derive", 0)]);
+    let done = resolve_crate(&user, &[sd_record], Sysroot::default(), &DERIVE_TEXTS, 0, &Serial, prepares, bump)
+        .unwrap_or_else(|e| panic!("user resolves: {e:?}"));
+    let failed = std::vec![FailedDep { called: Some("serde_derive"), name: "serde_derive", key: sd_key }];
+    let waits = WaitsOn::of(done.names, &failed, g);
+
+    let mut serde_errors = 0usize;
+    let mut bogus_errors = 0usize;
+    for (&module, r) in done.names.done.iter() {
+        for error in r.scope.errors.iter() {
+            if let ScopeError::Macro { path, .. } = error {
+                let joined = path.segments.join("::");
+                let who = waits.waits_on(module, error);
+                if joined == "serde" {
+                    serde_errors += 1;
+                    assert_eq!(who, Some("serde_derive"), "helper #[serde(..)] must wait on serde_derive");
+                } else if joined == "Deserialize" {
+                    assert_eq!(who, Some("serde_derive"), "derive Deserialize must wait on serde_derive");
+                } else if joined == "bogus_attr" {
+                    bogus_errors += 1;
+                    assert_eq!(who, None, "genuine unresolved #[bogus_attr] must NOT be suppressed");
+                }
+            }
+        }
+    }
+    assert!(serde_errors >= 2, "expected both AfterDerive and field/variant #[serde] helper checks, saw {serde_errors}");
+    assert_eq!(bogus_errors, 1, "expected genuine unresolved #[bogus_attr] error");
+}

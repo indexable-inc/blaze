@@ -217,6 +217,10 @@ pub(crate) enum Class {
     /// modules do not spam `blaze check`/`blaze run`, and printed under `--verbose` / `-v` or
     /// `--each`.
     Outside = 6,
+    /// A proc-macro or build-script module refused by the static zero-`unsafe` closure audit:
+    /// words hold the hex-encoded deterministic `SafetyRefusal` (`BSR1`), rendered natively via
+    /// `blaze-report::frame::unsafe_blocked` with cascaded impact folded under it.
+    UnsafeBlocked = 7,
 }
 
 impl Class {
@@ -229,6 +233,7 @@ impl Class {
             4 => Some(Class::Told),
             5 => Some(Class::Borrows),
             6 => Some(Class::Outside),
+            7 => Some(Class::UnsafeBlocked),
             _ => None,
         }
     }
@@ -611,7 +616,7 @@ impl<'m> Last<'m, '_> {
         let mut reader = Reader { bytes, at: 0 };
         while reader.at < bytes.len() {
             match entry(&mut reader)? {
-                Entry::Note { class: Class::Failure | Class::Unchecked | Class::Borrows, words } => {
+                Entry::Note { class: Class::Failure | Class::UnsafeBlocked | Class::Unchecked | Class::Borrows, words } => {
                     return core::str::from_utf8(words)
                         .map(|words| Some(Refusal::Note(words)))
                         .map_err(|_| LinesError::at(reader.at, "a body's refusal note is not UTF-8"));
@@ -730,7 +735,7 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
         }
         NOTE => {
             let at = reader.at;
-            let class = Class::of_byte(reader.byte("a note's class")?).ok_or(LinesError::at(at, "a note's class is none of the six"))?;
+            let class = Class::of_byte(reader.byte("a note's class")?).ok_or(LinesError::at(at, "a note's class is unknown"))?;
             let words = reader.sized("a note's words")?;
             if core::str::from_utf8(words).is_err() {
                 return Err(LinesError::at(reader.at, "a note's words are not UTF-8"));
@@ -930,7 +935,7 @@ pub(crate) fn not_checked_whole(block: &[u8]) -> Result<bool, LinesError> {
     let mut reader = Reader { bytes: block, at: 0 };
     while reader.at < block.len() {
         match entry(&mut reader)? {
-            Entry::Note { class: Class::Failure | Class::Unchecked | Class::Waited, .. } => return Ok(true),
+            Entry::Note { class: Class::Failure | Class::UnsafeBlocked | Class::Unchecked | Class::Waited, .. } => return Ok(true),
             Entry::Noted { finding } => {
                 let kind = finding.kind().map_err(|_| LinesError::at(reader.at, "a noted finding's rule has no row in blaze_report::frame::words::WORDINGS"))?;
                 if kind != blaze_report::frame::words::Kind::BorrowsUnchecked {
@@ -956,9 +961,30 @@ pub(crate) struct Tally {
     pub(crate) heads: u32,
     /// Findings listed (after one finding of two tasks is folded into one).
     pub(crate) listed: u32,
+    /// Tasks refused by `Class::UnsafeBlocked`.
+    pub(crate) unsafe_blocked: u32,
+    /// Unchecked items/bodies folded into `error[unsafe-blocked]` footers (when `!shown.each`).
+    pub(crate) unsafe_blocked_folded: u32,
+    /// Failed heads folded into `error[unsafe-blocked]` footers (when `!shown.each`).
+    pub(crate) unsafe_blocked_heads_folded: u32,
     /// What printing held ([`Tail`]).
     pub(crate) tail: Tail,
     pub(crate) rendering: Rendering,
+}
+
+impl Tally {
+    /// True when at least one `error[unsafe-blocked]` refusal ran and 100% of unchecked items
+    /// and failed heads were folded into those refusal footers (so redundant
+    /// `NOT checked: types/borrows` stage notes and incomplete-item summaries are suppressed
+    /// under the default view).
+    pub(crate) const fn all_unchecked_behind_unsafe_blocked(&self, behind_items: u32, each: bool) -> bool {
+        !each
+            && self.unsafe_blocked > 0
+            && self.unchecked <= self.unsafe_blocked_folded
+            && self.heads <= self.unsafe_blocked_heads_folded
+            && behind_items == 0
+            && self.borrows == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1200,6 +1226,11 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // The noted findings of a `Kind::Grouped` rule (a body under a refused call or the plan's
     // refusal), printed a line a cause key ([`grouped_lines`]) unless `--each`.
     let mut grouped: Vec<blaze_report::finding::Finding<'f>, &'f Frame> = Vec::new_in(frame);
+    // `Class::UnsafeBlocked` refusals collected so cascaded waits, failed heads, and grouped
+    // unchecked items can be folded into each refusal's 1-line `blocked:` impact footer.
+    let mut unsafe_blocked_entries: Vec<(Name, &'f str), &'f Frame> = Vec::new_in(frame);
+    let mut head_notes_raw: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let mut non_grouped_unchecked: u32 = 0;
     let mut tally = Tally::default();
     let refused = |why: LinesError| CliError::Text { what: why.what };
     // D191, A BODY'S ROWS AT ITS UNITS' VIEWS: each body's view entry (its units' labels), by its
@@ -1277,6 +1308,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                                 // Its texts into the frame: the block's bytes are not kept.
                                 grouped.push(finding.map(&mut |text: &str| work::held_str(text, frame)).map_err(|why| CliError::Text { what: why.what })?);
                             } else {
+                                non_grouped_unchecked += 1;
                                 print::note(cx, said(&finding, frame)?, shown, frame, out)?;
                             }
                         }
@@ -1312,6 +1344,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                             if view.is_none() || (!counted && first_of_body(&mut unchecked_bodies, view)) {
                                 tally.unchecked += 1;
                             }
+                            non_grouped_unchecked += 1;
                             counted = true;
                             print::note(cx, words, shown, frame, out)?;
                         }
@@ -1323,7 +1356,12 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                             waits.push(crate::not_checked::waited::Wait { name, on, label: work::held_str(label, frame), file: None });
                         }
                         // Printed grouped by reason (engine_head_notes.rs `print_grouped`).
-                        Class::Head => tally.heads += 1,
+                        Class::Head => {
+                            tally.heads += 1;
+                            if !shown.each {
+                                head_notes_raw.push(work::held_str(words, frame));
+                            }
+                        }
                         Class::Told => print::note(cx, words, shown, frame, out)?,
                         Class::Outside => {
                             if shown.verbose || shown.each {
@@ -1340,6 +1378,12 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                             if shown.each || crate::body_types::BORROWS_ARE_ERRORS {
                                 print::note(cx, words, shown, frame, out)?;
                             }
+                        }
+                        Class::UnsafeBlocked => {
+                            tally.failures += 1;
+                            tally.unsafe_blocked += 1;
+                            let kept = work::held_str(words, frame);
+                            unsafe_blocked_entries.push((name, kept));
                         }
                     }
                     continue;
@@ -1443,11 +1487,143 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // file is one run now, the fileless first, a file's in the order they came (the printer
     // then draws a run by place: [`by_place`]).
     by_file(&mut prints, &mut wanted, &mut runs, &scratch_frame);
-    // Where the bodies' own notes are, before the findings.
-    grouped_lines(cx, &mut grouped, shown, frame, out)?;
     let mut scratch = print::Scratch::new(work::Sizes::USUAL.scratch)?;
-    files.print(cx, root, &Found { prints: prints.as_slice(), wanted: wanted.as_slice(), runs: runs.as_slice() }, &mut scratch, shown, frame, out)?;
-    waited_lines(cx, &mut waits, &failed, shown, &mut scratch, frame, out)?;
+    if !unsafe_blocked_entries.is_empty() {
+        let erased_frame = blaze_own::Erased::new(frame);
+        let frame_alloc = erased_frame.handle();
+        let mut decoded_refusals: Vec<(Name, &'f str, blaze_build_script::safety::SafetyRefusal<'_>), &'f Frame> =
+            Vec::with_capacity_in(unsafe_blocked_entries.len(), frame);
+        for &(mod_name, encoded) in unsafe_blocked_entries.iter() {
+            let refusal = blaze_build_script::safety::SafetyRefusal::decode_hex(encoded, frame_alloc)
+                .map_err(|_| CliError::Text { what: "a stored unsafe-blocked refusal could not be decoded (engine_lines.rs `print_with`)" })?;
+            if !failed.contains_key(&mod_name) {
+                let short = bstd::mem::format_in!(
+                    frame,
+                    "{} `{}` v{} blocked (uses `unsafe`)",
+                    refusal.target_kind.label(),
+                    refusal.script_package.as_str(),
+                    refusal.script_version.as_str(),
+                );
+                failed.insert(mod_name, work::held_str(short.as_str(), frame));
+            }
+            decoded_refusals.push((mod_name, encoded, refusal));
+        }
+
+        let wait_groups = if waits.is_empty() {
+            Vec::new_in(frame)
+        } else {
+            crate::not_checked::waited::groups(&mut waits, frame)?
+        };
+        let mut blocked_crates: Vec<(&'f str, usize), &'f Frame> = Vec::new_in(frame);
+        let mut impact_crates: Vec<Vec<&'f str, &'f Frame>, &'f Frame> =
+            Vec::with_capacity_in(decoded_refusals.len(), frame);
+        let mut impact_wait_items: Vec<u32, &'f Frame> = Vec::with_capacity_in(decoded_refusals.len(), frame);
+        for (idx, (_, _, refusal)) in decoded_refusals.iter().enumerate() {
+            impact_crates.push(Vec::new_in(frame));
+            impact_wait_items.push(0);
+            let pkg = work::held_str(refusal.script_package.as_str(), frame);
+            blocked_crates.push((pkg, idx));
+            if pkg.contains('-') {
+                let mut norm = blaze_own::String::with_capacity_in(pkg.len(), frame);
+                for ch in pkg.chars() {
+                    norm.push(if ch == '-' { '_' } else { ch });
+                }
+                blocked_crates.push((work::held_str(norm.as_str(), frame), idx));
+            }
+        }
+        let mut remaining_wait_groups: Vec<crate::not_checked::waited::Group<'f>, &'f Frame> = Vec::new_in(frame);
+        for group in wait_groups.into_iter() {
+            if let Some(mod_idx) = decoded_refusals.iter().position(|(m, _, _)| *m == group.cause) {
+                for &label in group.crates.iter() {
+                    let base = label.strip_suffix(" (macro side)").unwrap_or(label);
+                    if !impact_crates[mod_idx].contains(&base) {
+                        impact_crates[mod_idx].push(base);
+                    }
+                    blocked_crates.push((base, mod_idx));
+                }
+                impact_wait_items[mod_idx] = impact_wait_items[mod_idx].saturating_add(group.items);
+                if shown.each {
+                    remaining_wait_groups.push(group);
+                }
+            } else {
+                remaining_wait_groups.push(group);
+            }
+        }
+
+        let mut impact_grouped_items: Vec<u32, &'f Frame> = Vec::with_capacity_in(decoded_refusals.len(), frame);
+        impact_grouped_items.resize(decoded_refusals.len(), 0);
+        if !shown.each && !grouped.is_empty() {
+            let mut remaining_grouped: Vec<blaze_report::finding::Finding<'f>, &'f Frame> = Vec::new_in(frame);
+            let mut folded_per_mod: Vec<(usize, blaze_report::finding::Subject<'f>), &'f Frame> = Vec::new_in(frame);
+            let mut folded_all: Vec<blaze_report::finding::Subject<'f>, &'f Frame> = Vec::new_in(frame);
+            for finding in grouped.into_iter() {
+                let matched_mod = match finding.cause {
+                    Some(blaze_report::finding::Cause::PlanRefused { why }) => {
+                        match_blocked_crate(why, blocked_crates.as_slice())
+                    }
+                    Some(blaze_report::finding::Cause::RefusedCall { call }) => {
+                        match_blocked_crate(call, blocked_crates.as_slice())
+                    }
+                    _ => None,
+                };
+                if let Some(mod_idx) = matched_mod {
+                    folded_per_mod.push((mod_idx, finding.subject));
+                    folded_all.push(finding.subject);
+                } else {
+                    remaining_grouped.push(finding);
+                }
+            }
+            folded_per_mod.sort_unstable();
+            folded_per_mod.dedup();
+            for &(mod_idx, _) in folded_per_mod.iter() {
+                impact_grouped_items[mod_idx] = impact_grouped_items[mod_idx].saturating_add(1);
+            }
+            folded_all.sort_unstable();
+            folded_all.dedup();
+            tally.unsafe_blocked_folded = if remaining_grouped.is_empty() && non_grouped_unchecked == 0 {
+                tally.unchecked
+            } else {
+                u32::try_from(folded_all.len()).unwrap_or(u32::MAX)
+            };
+            grouped = remaining_grouped;
+        }
+        if !shown.each && !head_notes_raw.is_empty() {
+            let mut folded_heads = 0u32;
+            for &raw in head_notes_raw.iter() {
+                // Format is `<cell>\x1F<head>\x1F<why>[\x1F<group>]`.
+                let mut parts = raw.split('\u{1F}');
+                let _cell = parts.next();
+                let _head = parts.next();
+                let why = parts.next().unwrap_or("");
+                let group = parts.next().unwrap_or(why);
+                if match_blocked_crate(group, blocked_crates.as_slice()).is_some() {
+                    folded_heads = folded_heads.saturating_add(1);
+                }
+            }
+            tally.unsafe_blocked_heads_folded = folded_heads;
+        }
+
+        for (idx, (_, encoded, refusal)) in decoded_refusals.iter().enumerate() {
+            let impact = if shown.each {
+                None
+            } else {
+                let crates = u32::try_from(impact_crates[idx].len()).unwrap_or(u32::MAX);
+                let items = impact_wait_items[idx].saturating_add(impact_grouped_items[idx]);
+                (crates > 0 || items > 0).then_some(blaze_report::frame::UnsafeBlockedImpact { crates, items })
+            };
+            print::unsafe_blocked(cx, refusal, encoded, impact, shown, frame, out)?;
+        }
+
+        // Where any remaining (non-unsafe-blocked) bodies' own notes are, before the findings.
+        grouped_lines(cx, &mut grouped, shown, frame, out)?;
+        files.print(cx, root, &Found { prints: prints.as_slice(), wanted: wanted.as_slice(), runs: runs.as_slice() }, &mut scratch, shown, frame, out)?;
+        waited_groups_lines(cx, &remaining_wait_groups, &failed, shown, &mut scratch, frame, out)?;
+    } else {
+        // Where the bodies' own notes are, before the findings.
+        grouped_lines(cx, &mut grouped, shown, frame, out)?;
+        files.print(cx, root, &Found { prints: prints.as_slice(), wanted: wanted.as_slice(), runs: runs.as_slice() }, &mut scratch, shown, frame, out)?;
+        waited_lines(cx, &mut waits, &failed, shown, &mut scratch, frame, out)?;
+    }
     tally.listed = u32::try_from(prints.len()).unwrap_or(u32::MAX);
     // What the lists reserved: their capacities, the set's entries, the listing's rows, and
     // the frame's bytes past where this call began (the words kept, the listing's growth).
@@ -1552,6 +1728,104 @@ fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'
     Ok(())
 }
 
+/// Checks whether a `PlanRefused` / `RefusedCall` / head failure reason names any crate in
+/// `blocked_crates` wrapped in backticks (e.g. ``check scope holds `serde_derive`...``).
+fn match_blocked_crate(text: &str, blocked_crates: &[(&str, usize)]) -> Option<usize> {
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else { break };
+        let token = &after[..close];
+        if let Some(&(_, idx)) = blocked_crates.iter().find(|&&(krate, _)| krate == token) {
+            return Some(idx);
+        }
+        rest = &after[close + 1..];
+    }
+    None
+}
+
+/// Checks whether `reason` names any crate in `crates` wrapped in backticks.
+pub(crate) fn reason_names_any_crate(reason: &str, crates: &[&str]) -> bool {
+    let mut rest = reason;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else { break };
+        let token = &after[..close];
+        if crates.contains(&token) {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
+/// Collects the crate names blocked by any `Class::UnsafeBlocked` entries in `blocks` so
+/// `engine_head_notes::print_grouped_excluding` folds redundant head-failure notes too.
+pub(crate) fn unsafe_blocked_crate_names<'b, 'f>(
+    blocks: impl Iterator<Item = (Name, &'b [u8])>,
+    frame: &'f Frame,
+) -> Result<Vec<&'f str, &'f Frame>, CliError> {
+    let mut mod_names: Vec<Name, &'f Frame> = Vec::new_in(frame);
+    let mut waits: Vec<crate::not_checked::waited::Wait<'f>, &'f Frame> = Vec::new_in(frame);
+    let mut out: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let erased = blaze_own::Erased::new(frame);
+    let fa = erased.handle();
+    for (name, block) in blocks {
+        let mut reader = Reader { bytes: block, at: 0 };
+        while reader.at < block.len() {
+            match entry(&mut reader).map_err(|why| CliError::Text { what: why.what })? {
+                Entry::Note { class: Class::UnsafeBlocked, words } => {
+                    mod_names.push(name);
+                    if let Ok(s) = core::str::from_utf8(words)
+                        && let Ok(refusal) = blaze_build_script::safety::SafetyRefusal::decode_hex(s, fa)
+                    {
+                        let pkg = work::held_str(refusal.script_package.as_str(), frame);
+                        if !out.contains(&pkg) {
+                            out.push(pkg);
+                        }
+                        if pkg.contains('-') {
+                            let mut norm = blaze_own::String::with_capacity_in(pkg.len(), frame);
+                            for ch in pkg.chars() {
+                                norm.push(if ch == '-' { '_' } else { ch });
+                            }
+                            let n = work::held_str(norm.as_str(), frame);
+                            if !out.contains(&n) {
+                                out.push(n);
+                            }
+                        }
+                    }
+                }
+                Entry::Note { class: Class::Waited, words } => {
+                    if let Ok((on, label)) = crate::not_checked::waited::read(words) {
+                        waits.push(crate::not_checked::waited::Wait {
+                            name,
+                            on,
+                            label: work::held_str(label, frame),
+                            file: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if mod_names.is_empty() || waits.is_empty() {
+        return Ok(out);
+    }
+    let groups = crate::not_checked::waited::groups(&mut waits, frame)?;
+    for group in groups.iter() {
+        if mod_names.contains(&group.cause) {
+            for &label in group.crates.iter() {
+                let base = label.strip_suffix(" (macro side)").unwrap_or(label);
+                if !out.contains(&base) {
+                    out.push(base);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The waiters, a line a cause (not_checked/waited.rs `groups`): "N task(s) not run: each waits
 /// on a task that failed: <the cause's own failure>", once a cause, and when crates hang from
 /// it, what (`waited::line`). A cause whose failure is not among these lines (its row stands
@@ -1569,6 +1843,18 @@ fn waited_lines<'f>(
         return Ok(());
     }
     let groups = crate::not_checked::waited::groups(waits, frame)?;
+    waited_groups_lines(cx, groups.as_slice(), failed, shown, scratch, frame, out)
+}
+
+fn waited_groups_lines<'f>(
+    cx: &Cx,
+    groups: &[crate::not_checked::waited::Group<'f>],
+    failed: &blaze_own::BTreeMap<Name, &'f str, &Frame>,
+    shown: &mut print::Shown<'f>,
+    scratch: &mut print::Scratch,
+    frame: &'f Frame,
+    out: &impl print::RenderOutput,
+) -> Result<(), CliError> {
     for group in groups.iter() {
         let one = scratch.one();
         let reason = failed.get(&group.cause).copied();
@@ -1751,8 +2037,8 @@ impl print::RenderOutput for ListingOutput<'_, '_> {
 /// a `Kind::Grouped` rule since D164, whose default view prints the same bytes; the lines key
 /// in the record moved with the BEF7 form, so no stored stream stands for a new record), so
 /// a BER2 stream, which printed a note a body, is an older form too.
-const RENDER_FORM: &[u8; 4] = b"BER3";
-const OLD_RENDER_FORMS: [&[u8; 4]; 2] = [b"BER1", b"BER2"];
+const RENDER_FORM: &[u8; 4] = b"BER4";
+const OLD_RENDER_FORMS: [&[u8; 4]; 3] = [b"BER1", b"BER2", b"BER3"];
 /// A row of one drawing.
 const ROW_BLOCK: u8 = 0;
 /// A row of one file's section.
@@ -1887,13 +2173,24 @@ impl<'m> Rendered<'m> {
         match r.take(4, "the rendered answer's form")? {
             form if form == RENDER_FORM => {}
             form if OLD_RENDER_FORMS.iter().any(|old| form == *old) => return Ok(Rendered::older()),
-            _ => return Err(LinesError::at(0, "the rendered answer is neither BER3 nor an older BER1 or BER2")),
+            _ => return Err(LinesError::at(0, "the rendered answer is neither BER4 nor an older BER1..BER3")),
         }
         let lines = Key(r.digest("the semantic lines and placement key")?);
         let presentation = r.digest("the rendered presentation key")?;
         let mut n = || r.u32("the rendered answer's tally");
         // Tail is this request's scratch usage. A bulk transfer uses no printer scratch.
-        let tally = Tally { failures: n()?, unchecked: n()?, waited: n()?, borrows: n()?, heads: n()?, listed: n()?, ..Tally::default() };
+        let tally = Tally {
+            failures: n()?,
+            unchecked: n()?,
+            waited: n()?,
+            borrows: n()?,
+            heads: n()?,
+            listed: n()?,
+            unsafe_blocked: n()?,
+            unsafe_blocked_folded: n()?,
+            unsafe_blocked_heads_folded: n()?,
+            ..Tally::default()
+        };
         let counts = blaze_report::frame::Counts { failures: n()?, errors: n()?, warnings: n()?, notes: n()?, files: n()?, fixable: n()? };
         let behind = crate::not_checked::Behind { items: n()?, failures: n()? };
         let (types, borrows) = (n()?, n()?);
@@ -2155,7 +2452,7 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
     match tag {
         NOTE => {
             let at = reader.at;
-            Class::of_byte(reader.byte("a note's class")?).ok_or(LinesError::at(at, "a note's class is none of the six"))?;
+            Class::of_byte(reader.byte("a note's class")?).ok_or(LinesError::at(at, "a note's class is unknown"))?;
             let _ = reader.sized("a note's words")?;
             Ok(None)
         }
@@ -2588,7 +2885,12 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
     ) -> Result<Tally, CliError> {
         let Some(placement) = last.placement.filter(|_| shown.ready_to_replay()) else {
             let tally = print_all(cx, root, last.blocks(), shown, alloc, frame, out)?;
-            crate::engine_head_notes::print_grouped(cx, last.blocks(), shown, frame, out)?;
+            let skip = if tally.unsafe_blocked > 0 && !shown.each {
+                unsafe_blocked_crate_names(last.blocks(), frame)?
+            } else {
+                Vec::new_in(frame)
+            };
+            crate::engine_head_notes::print_grouped_excluding(cx, last.blocks(), skip.as_slice(), shown, frame, out)?;
             return Ok(tally);
         };
         let sources = Sources::new(frame);
@@ -2607,7 +2909,12 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         if !shown.ready_to_replay() {
             let sink = ListingOutput { sources: &sources, out };
             let tally = print_all(cx, root, lines.blocks(), shown, lines.alloc, frame, &sink)?;
-            crate::engine_head_notes::print_grouped(cx, lines.blocks(), shown, frame, out)?;
+            let skip = if tally.unsafe_blocked > 0 && !shown.each {
+                unsafe_blocked_crate_names(lines.blocks(), frame)?
+            } else {
+                Vec::new_in(frame)
+            };
+            crate::engine_head_notes::print_grouped_excluding(cx, lines.blocks(), skip.as_slice(), shown, frame, out)?;
             sources.cover(rows)?;
             let (binding, bytes) = lines.record_for(sources.digest());
             return Ok((tally, (binding.key, bytes)));
@@ -2715,7 +3022,12 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         let sink = Capture { previous: drawings, sources, drawn: RefCell::new(Drawn::new_in(alloc)), section: RefCell::new(None), alloc };
         let mut sections = Sectioned { files: &files, ids: ids.as_slice(), texts, presentation, alloc, replayed: 0 };
         let mut tally = print_with(cx, root, blocks.clone(), shown, alloc, frame, &sink, &mut sections, FoldViews)?;
-        crate::engine_head_notes::print_grouped(cx, blocks, shown, frame, &sink)?;
+        let skip = if tally.unsafe_blocked > 0 && !shown.each {
+            unsafe_blocked_crate_names(blocks.clone(), frame)?
+        } else {
+            Vec::new_in(frame)
+        };
+        crate::engine_head_notes::print_grouped_excluding(cx, blocks, skip.as_slice(), shown, frame, &sink)?;
         let drawn = sink.drawn.into_inner();
         tally.rendering = Rendering::Published { blocks: drawn.rows, reused: drawn.reused, bytes: drawn.stream.len(), old_form };
         let mut header = SVec::new_in(alloc);
@@ -2724,6 +3036,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         header.extend_from_slice(&presentation.0);
         let counts = shown.counts;
         for n in [tally.failures, tally.unchecked, tally.waited, tally.borrows, tally.heads, tally.listed,
+            tally.unsafe_blocked, tally.unsafe_blocked_folded, tally.unsafe_blocked_heads_folded,
             counts.failures, counts.errors, counts.warnings, counts.notes, counts.files, counts.fixable,
             shown.behind.items, shown.behind.failures, shown.types_unchecked, shown.borrows_unchecked] {
             word(&mut header, n);
@@ -2988,6 +3301,8 @@ mod section_tests {
         assert!(old.old_form && !old.matches(old.lines, old.presentation), "an older view stands in for nothing");
         let before_under = Rendered::open(b"BER2 and whatever followed").expect("BER2 opens as older");
         assert!(before_under.old_form, "a BER2 view, a note a body under a refused call, is an older form");
+        let ber3 = Rendered::open(b"BER3 and whatever followed").expect("BER3 opens as older");
+        assert!(ber3.old_form, "a BER3 view (before BER4 unsafe_blocked_folded) is an older form");
         assert!(Rendered::open(b"BERX").is_err(), "an unknown form is refused by name");
     }
 
@@ -3292,5 +3607,104 @@ mod section_tests {
                 && cap_msg.as_str().contains(want_limit.as_str()),
             "LinesError Display must include exact declared and limit byte counts: {cap_msg}"
         );
+    }
+
+    #[test]
+    fn unsafe_blocked_renders_natively_and_folds_cascaded_waits_and_plan_refused() {
+        use blaze_build_script::safety::{
+            ClosureCrate, ClosureFile, ClosureSafetyInput, TargetKind, verify_closure_safety,
+        };
+        let io = Io::simulated(SimWorld::new(51, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.root();
+        let out = io.need_out().expect("out");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let fa = erased.handle();
+
+        let syn_files = [ClosureFile {
+            path: "src/buffer.rs",
+            source: "pub fn begin(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+        }];
+        let crates = [ClosureCrate {
+            package: "syn",
+            version: "2.0.100",
+            crate_name: "syn",
+            files: &syn_files,
+        }];
+        let refusal = verify_closure_safety(
+            &ClosureSafetyInput {
+                target_kind: TargetKind::ProcMacro,
+                script_package: "serde_derive",
+                script_version: "1.0.229",
+                crates: &crates,
+                untrusted_count: 1,
+                allowlist: &[],
+            },
+            fa,
+        )
+        .expect_err("must refuse");
+        let encoded = refusal.encode_hex(fa);
+
+        let mod_name = Name::new(Kind::MacroModule, ContentId::of("test", b"serde_derive"));
+        let scope_name = Name::new(Kind::CrateScope, ContentId::of("test", b"serde_derive_scope"));
+        let body_a = Name::new(Kind::BodyCheck, ContentId::of("test", b"body_a"));
+        let body_b = Name::new(Kind::BodyCheck, ContentId::of("test", b"body_b"));
+
+        let mut lines = Lines::new_in(alloc);
+        lines.note(mod_name, Class::UnsafeBlocked, encoded.as_str().as_bytes());
+        lines.note(
+            scope_name,
+            Class::Waited,
+            crate::not_checked::waited::words(mod_name, Some(("serde_derive", false)), frame).as_bytes(),
+        );
+        lines.noted(
+            body_a,
+            blaze_report::finding::Subject::Item { file: "tests/json.rs", item: "test_a" },
+            blaze_report::finding::Cause::PlanRefused {
+                why: "check scope holds `serde_derive`, which has no names record this command",
+            },
+        );
+        lines.noted(
+            body_b,
+            blaze_report::finding::Subject::Item { file: "tests/json.rs", item: "test_b" },
+            blaze_report::finding::Cause::PlanRefused {
+                why: "check scope holds `serde_derive`, which has no names record this command",
+            },
+        );
+
+        // 1. Default Person/Frames view: inline snippet + 1-line blocked footer, ZERO 2-body / wait spam.
+        let mut shown = print::Shown::new(Caps { width: 100, ..Caps::FRAMES }, View::Person, "/ws", frame);
+        let out_at = io.script(|h| h.out.len()).unwrap();
+        let tally = print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out).unwrap();
+        let bytes = io.script(|h| h.out[out_at..].to_vec()).unwrap();
+        let text = core::str::from_utf8(&bytes).unwrap();
+        assert_eq!(tally.unsafe_blocked, 1);
+        assert_eq!(tally.unchecked, 2);
+        assert_eq!(tally.unsafe_blocked_folded, 2);
+        assert!(tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each));
+        assert_eq!(shown.counts.failures, 1);
+        assert!(text.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229"), "\n{text}");
+        assert!(text.contains("crates: syn (1)"), "\n{text}");
+        assert!(text.contains("╭─ syn v2.0.100 · src/buffer.rs:2:5"), "\n{text}");
+        assert!(text.contains("unsafe { *ptr }"), "\n{text}");
+        assert!(text.contains("blocked: 1 crate, 2 items not checked because of this refusal (--each shows all)"), "\n{text}");
+        assert!(!text.contains("task(s) not run"), "waited cascade must be folded:\n{text}");
+        assert!(!text.contains("bodies not checked"), "PlanRefused cascade must be folded:\n{text}");
+        assert!(!text.contains("MacroModule("), "must not leak raw MacroModule task id:\n{text}");
+
+        // 2. `--each` expands everything without folding.
+        let mut shown_each = print::Shown::new(Caps { width: 100, ..Caps::FRAMES }, View::Person, "/ws", frame);
+        shown_each.each = true;
+        let out_at2 = io.script(|h| h.out.len()).unwrap();
+        let tally_each = print_all(&cx, &root, lines.blocks(), &mut shown_each, alloc, frame, &out).unwrap();
+        let bytes2 = io.script(|h| h.out[out_at2..].to_vec()).unwrap();
+        let text2 = core::str::from_utf8(&bytes2).unwrap();
+        assert!(!tally_each.all_unchecked_behind_unsafe_blocked(shown_each.behind.items, shown_each.each));
+        assert!(text2.contains("task(s) not run"), "--each must show wait groups:\n{text2}");
+        assert!(text2.contains("test_a") && text2.contains("test_b"), "--each must list each body:\n{text2}");
     }
 }

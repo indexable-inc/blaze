@@ -170,7 +170,7 @@ fn levels() -> [(&'static str, Caps); 4] {
 }
 
 fn draw(case: &Case, caps: Caps, plant: Plant) -> String {
-    let sources = [Source { shown: case.path, absolute: "/work/hello world/src/main.rs", text: case.text }];
+    let sources = [Source { shown: case.path, absolute: "/work/hello world/src/main.rs", text: case.text, first_line: 0 }];
     // The goldens draw the day `--fix` exists; the spec tests draw both states.
     let input = Input { findings: &case.findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
     let mut out = AString::new_in(blaze_own::testing::heap().alloc());
@@ -606,4 +606,163 @@ fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
                 1 - fn add(a: u32, b: u32) -> u32 { a + c }\n\
                 1 + fn add(a: u32, b: u32) -> u32 { a + b }\n";
     assert_eq!(out.as_str(), want, "\n{}", out.as_str());
+}
+
+#[test]
+fn source_first_line_offsets_gutter_and_location() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let snippet = "pub fn begin(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}";
+    let start = snippet.find("unsafe").unwrap() as u32;
+    let end = start + 6;
+    let sources = [Source {
+        shown: "syn v2.0.100 · src/buffer.rs",
+        absolute: "",
+        text: snippet.as_bytes(),
+        first_line: 140,
+    }];
+    let findings = [Finding {
+        severity: Severity::Error,
+        rule: "unsafe-blocked",
+        message: "uses `unsafe`",
+        file: 0,
+        item: None,
+        primary: Mark { start, end, label: "`unsafe` block" },
+        secondary: &[],
+        fix: &[],
+    }];
+    let input = Input {
+        findings: &findings,
+        sources: &sources,
+        link: LINK_FILE,
+        fixes: Fixes::ByHand,
+        ids: &[],
+    };
+    let mut frames_out = AString::new_in(alloc);
+    super::render(&mut frames_out, &input, Caps { width: 100, ..Caps::FRAMES }, alloc).expect("render frames");
+    let text = frames_out.as_str();
+    assert!(text.contains("src/buffer.rs:142:5"), "expected offset line 142:5:\n{text}");
+    assert!(text.contains("141 │ pub fn begin"), "expected gutter 141:\n{text}");
+    assert!(text.contains("142 │     unsafe { *ptr }"), "expected gutter 142:\n{text}");
+
+    let mut lines_out = AString::new_in(alloc);
+    super::render(&mut lines_out, &input, Caps::LINES, alloc).expect("render lines");
+    assert!(
+        lines_out.as_str().contains("src/buffer.rs:142:5: error[unsafe-blocked]"),
+        "expected offset line in Form::Lines:\n{}",
+        lines_out.as_str()
+    );
+}
+
+#[test]
+fn unsafe_blocked_renders_frames_lines_agent_and_json() {
+    use super::{
+        UnsafeBlocked, UnsafeBlockedCrate, UnsafeBlockedImpact, UnsafeBlockedSite,
+        UnsafeBlockedTarget, unsafe_blocked, unsafe_blocked_agent, unsafe_blocked_json,
+    };
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let snip1 = "pub fn begin(&self) -> Cursor<'_> {\n    unsafe { Cursor::create(self.ptr) }\n}";
+    let u1 = snip1.find("unsafe").unwrap() as u32;
+    let snip2 = "unsafe impl Send for TokenStream {}";
+    let u2 = snip2.find("unsafe").unwrap() as u32;
+
+    let crates = [
+        UnsafeBlockedCrate {
+            package: "syn",
+            version: "2.0.100",
+            crate_name: "syn",
+            total: 49,
+            mem_unsafe: 49,
+            native_ffi: 0,
+        },
+        UnsafeBlockedCrate {
+            package: "proc-macro2",
+            version: "1.0.95",
+            crate_name: "proc_macro2",
+            total: 6,
+            mem_unsafe: 6,
+            native_ffi: 0,
+        },
+    ];
+    let sites = [
+        UnsafeBlockedSite {
+            package: "syn",
+            version: "2.0.100",
+            file: "src/buffer.rs",
+            line: 142,
+            col: 5,
+            kind_label: "`unsafe` block",
+            is_native_ffi: false,
+            snippet: snip1,
+            snippet_first_line: 140,
+            span: (u1, u1 + 6),
+        },
+        UnsafeBlockedSite {
+            package: "proc-macro2",
+            version: "1.0.95",
+            file: "src/fallback.rs",
+            line: 88,
+            col: 1,
+            kind_label: "`unsafe impl`",
+            is_native_ffi: false,
+            snippet: snip2,
+            snippet_first_line: 87,
+            span: (u2, u2 + 6),
+        },
+    ];
+    let info = UnsafeBlocked {
+        target: UnsafeBlockedTarget::ProcMacro,
+        package: "serde_derive",
+        version: "1.0.229",
+        total_sites: 55,
+        ffi_sites: 0,
+        crates: &crates,
+        sites: &sites,
+        impact: Some(UnsafeBlockedImpact { crates: 1, items: 543 }),
+        command: "check",
+    };
+
+    // 1. Form::Frames (plain unicode, no ANSI)
+    let mut frames_out = AString::new_in(alloc);
+    unsafe_blocked(&mut frames_out, &info, Caps { width: 100, ..Caps::FRAMES }, alloc);
+    let f = frames_out.as_str();
+    assert!(f.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229 uses `unsafe` (55 sites · memory unsafe only, 0 FFI/syscalls)"), "\n{f}");
+    assert!(f.contains("crates: syn (49), proc-macro2 (6)"), "\n{f}");
+    assert!(f.contains("╭─ syn v2.0.100 · src/buffer.rs:142:5"), "\n{f}");
+    assert!(f.contains("142 │     unsafe { Cursor::create(self.ptr) }"), "\n{f}");
+    assert!(f.contains("^^^^^^"), "\n{f}");
+    assert!(f.contains("╰─ `unsafe` block"), "\n{f}");
+    assert!(f.contains("how to fix:"), "\n{f}");
+    assert!(f.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{f}");
+    assert!(f.contains("[workspace.metadata.blaze.unsafe-scripts]"), "\n{f}");
+    assert!(f.contains("blocked: 1 crate, 543 items not checked because of this refusal (--each shows all)"), "\n{f}");
+    assert!(!f.contains('\x1b'), "Caps::FRAMES must emit zero ANSI escapes:\n{f}");
+
+    // 2. Form::Lines
+    let mut lines_out = AString::new_in(alloc);
+    unsafe_blocked(&mut lines_out, &info, Caps::LINES, alloc);
+    let l = lines_out.as_str();
+    assert!(l.contains("error[unsafe-blocked]: proc-macro `serde_derive` v1.0.229"), "\n{l}");
+    assert!(l.contains("at syn v2.0.100 src/buffer.rs:142:5"), "\n{l}");
+    assert!(l.contains("blocked: 1 crate, 543 items"), "\n{l}");
+    assert!(!l.contains('\x1b'), "Caps::LINES must emit zero ANSI escapes:\n{l}");
+
+    // 3. View::Agent
+    let mut agent_out = AString::new_in(alloc);
+    unsafe_blocked_agent(&mut agent_out, &info);
+    let a = agent_out.as_str();
+    assert!(a.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229"), "\n{a}");
+    assert!(a.contains("unsafe { Cursor::create(self.ptr) }"), "\n{a}");
+    assert!(a.contains("fix: blaze check --allow-unsafe-script=serde_derive"), "\n{a}");
+    assert!(!a.contains('\x1b'), "Agent view must emit zero ANSI escapes:\n{a}");
+
+    // 4. View::Json
+    let mut json_out = AString::new_in(alloc);
+    unsafe_blocked_json(&mut json_out, &info);
+    let j = json_out.as_str();
+    assert!(j.starts_with("{\"severity\":\"error\",\"code\":\"unsafe-blocked\""), "\n{j}");
+    assert!(j.contains("\"target\":\"proc-macro\""), "\n{j}");
+    assert!(j.contains("\"total_sites\":55,\"ffi_sites\":0"), "\n{j}");
+    assert!(j.contains("\"blocked\":{\"crates\":1,\"items\":543}"), "\n{j}");
+    assert!(j.ends_with("}\n"), "\n{j}");
 }

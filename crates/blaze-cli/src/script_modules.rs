@@ -268,23 +268,31 @@ pub(crate) fn run<'b>(
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
-                    let words = if why.is_unsafe_refusal() {
-                        bstd::mem::format_in!(held, "{why}")
-                    } else {
-                        bstd::mem::format_in!(
-                            held,
-                            "the build script of {package} {version}: native self-compilation failed: {why}"
-                        )
-                    };
+                    if let Some(refusal) = why.unsafe_refusal() {
+                        let erased = blaze_own::Erased::new(held);
+                        let encoded = refusal.encode_hex(erased.handle());
+                        return Ok(Did::FailedSaying(
+                            TaskFailure {
+                                name,
+                                why: Why::Refused {
+                                    what: "build script uses `unsafe` without an explicit allowlist entry",
+                                    rule: crate::native_module_compile::UNSAFE_BLOCKED_RULE,
+                                },
+                            },
+                            held_str(encoded.as_str(), held),
+                        ));
+                    }
+                    let words = bstd::mem::format_in!(
+                        held,
+                        "the build script of {package} {version}: native self-compilation failed: {why}"
+                    );
                     if why.is_hole() {
                         return Ok(Did::Hole(
                             refused("the host sysroot/module store could not be read"),
                             held_str(words.as_str(), held),
                         ));
                     }
-                    let what = if why.is_unsafe_refusal() {
-                        "build script uses `unsafe` without an explicit allowlist entry"
-                    } else if why.is_tier2() {
+                    let what = if why.is_tier2() {
                         "build-script requires unsupported native/host build features"
                     } else {
                         "build-script native self-compilation failed"

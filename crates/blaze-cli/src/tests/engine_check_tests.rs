@@ -3105,3 +3105,86 @@ fn stale_stored_answer_slow_sweep_past_grace_maps_all_before_sweep() {
     assert!(edited.store_segments.1 >= 2);
     assert_eq!(edited.store_segments.0, edited.store_segments.1);
 }
+
+/// `blaze check` (`CheckScope::Whole`) immediately after `blaze run` (`CheckScope::Bin`) must
+/// adopt this checkout's warm `<whole_root>.s.<hex>` scoped answer (`BaseFrom::OwnScoped`) and
+/// reuse 100% of the standing checked items of the binary + its deps, entering ONLY the
+/// newly-widened workspace targets/tests instead of rebuilding everything from scratch.
+#[test]
+fn check_after_run_reuses_own_scoped_base() {
+    let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+    write(
+        &io,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"dep\", \"app\", \"extra\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &io,
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &io,
+        "dep/src/lib.rs",
+        "#[cfg(test)]\nmod testutil;\n\npub trait Flag { fn val(&self) -> u32; }\npub struct NoIgnore;\nimpl Flag for NoIgnore { fn val(&self) -> u32 { 7 } }\npub fn f1() -> u32 { 1 }\npub fn f2() -> u32 { 2 }\npub fn f3() -> u32 { 3 }\npub fn f4() -> u32 { f1() + f2() + f3() + NoIgnore.val() }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_flag_and_testutil() {\n        let _ = NoIgnore.val() + testutil::seed();\n    }\n}\n",
+    );
+    write(
+        &io,
+        "dep/src/testutil.rs",
+        "pub fn seed() -> u32 { 42 }\n",
+    );
+    write(
+        &io,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(
+        &io,
+        "app/src/main.rs",
+        "fn helper() -> u32 { dep::f4() }\nfn main() { let _ = helper(); }\n",
+    );
+    write(
+        &io,
+        "extra/Cargo.toml",
+        "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &io,
+        "extra/src/lib.rs",
+        "pub fn extra_only() -> u32 { 99 }\n",
+    );
+
+    // 1. Scoped binary check (what `blaze run` runs): checks `dep` (lib) + `app` (bin) bodies.
+    let mut bin_opts = opts(&io, 2, false);
+    bin_opts.scope = crate::engine_check::CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+    let (bin_ids, bin_rep) = engine_opts(&io, bin_opts);
+    assert!(bin_ids.is_empty(), "bin check must be clean: {bin_ids:?}");
+    let bin_bodies = bin_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(bin_bodies >= 7, "bin scope checks dep + app bodies, got {bin_bodies}");
+
+    // 2. Whole-workspace `blaze check` immediately after `blaze run`: must adopt `OwnScoped`,
+    //    NEVER falsely certify from the narrower scoped base, and reuse all 6 warm bin/dep bodies!
+    let (whole_ids, whole_rep) = engine_from(&io, 2, false);
+    assert!(whole_ids.is_empty(), "whole check must be clean: {whole_ids:?}");
+    assert!(!whole_rep.certified, "whole check must NOT certify from a narrower scoped answer");
+    assert!(whole_rep.from_last, "whole check must adopt the warm OwnScoped base");
+    let whole_bodies_entered = whole_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+
+    // 3. Compare against a `--fresh` whole check to prove exact body reuse from `OwnScoped`.
+    let (fresh_ids, fresh_rep) = engine_from(&io, 2, true);
+    assert!(fresh_ids.is_empty(), "fresh whole check must be clean: {fresh_ids:?}");
+    let fresh_bodies_entered = fresh_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(
+        fresh_bodies_entered > bin_bodies,
+        "fresh whole check enters more bodies ({fresh_bodies_entered}) than bin scope ({bin_bodies})"
+    );
+    assert!(
+        whole_bodies_entered < fresh_bodies_entered,
+        "whole check after run must reuse standing bin/dep bodies: entered {whole_bodies_entered} vs fresh {fresh_bodies_entered}"
+    );
+    assert_eq!(
+        fresh_bodies_entered - whole_bodies_entered,
+        bin_bodies,
+        "all {bin_bodies} warm bodies from blaze run must be reused (fresh={fresh_bodies_entered}, after_run={whole_bodies_entered})"
+    );
+}
