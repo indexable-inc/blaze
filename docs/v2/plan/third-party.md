@@ -49,7 +49,7 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 | stacker | stdx | stack growth | delete: stdx goes (D172); deep recursion is a frame with a stated bound |
 | bytes | http | buffers | ours: blaze-bytes |
 | quinn-proto, rustls, ring, *rcgen* | quinn-proto, rustls in http; rustls in bgit; ring in remote, ed25519; rcgen in http | TLS, QUIC, signatures | hard: see below |
-| wasmtime | proc-macro, wasi | running wasm | stays (D175, D180); blaze-wasi goes with the interim module builder |
+| wasmtime | none | running wasm | done: replaced by direct native host proc macros and build scripts with zero-`unsafe` instrumented `std` (`blaze-comptime-sys`) plus OS confinement / micro-VM |
 | zstd | parquet, squeeze | compression | hard: see below |
 | miniz_oxide | deflate | inflate and deflate | write: blaze-deflate's own deflate |
 | base64 | pg | encoding | ours: blaze-base64 |

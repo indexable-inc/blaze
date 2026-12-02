@@ -359,8 +359,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::create_dir_all(&fifo_dir).expect("fifo dir");
         let fifo_path = fifo_dir.join("hang.fifo");
         let fifo_c = CString::new(fifo_path.to_str().expect("utf8 fifo")).expect("cstr");
-        // SAFETY: `fifo_c` is a valid NUL-terminated path pointing into our temp test dir.
-        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&fifo_c), 0o600).expect("mkfifo failed");
 
         for (tag, target) in [
             ("dev-null", Path::new("/dev/null")),

@@ -207,17 +207,18 @@ impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
 fn signal_name(signal: i32) -> &'static str {
+    use blaze_sys::posix::signal::{SIGABRT, SIGBUS, SIGILL, SIGKILL, SIGPIPE, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP, SIGXCPU};
     match signal {
-        libc::SIGABRT => "SIGABRT: it aborted, or the loader did",
-        libc::SIGKILL => "SIGKILL: the kernel or a sandbox killed it, or its group's kill",
-        libc::SIGSEGV => "SIGSEGV",
-        libc::SIGBUS => "SIGBUS",
-        libc::SIGILL => "SIGILL",
-        libc::SIGTRAP => "SIGTRAP",
-        libc::SIGSYS => "SIGSYS: a system call the confinement refuses",
-        libc::SIGXCPU => "SIGXCPU: its CPU limit",
-        libc::SIGTERM => "SIGTERM",
-        libc::SIGPIPE => "SIGPIPE",
+        SIGABRT => "SIGABRT: it aborted, or the loader did",
+        SIGKILL => "SIGKILL: the kernel or a sandbox killed it, or its group's kill",
+        SIGSEGV => "SIGSEGV",
+        SIGBUS => "SIGBUS",
+        SIGILL => "SIGILL",
+        SIGTRAP => "SIGTRAP",
+        SIGSYS => "SIGSYS: a system call the confinement refuses",
+        SIGXCPU => "SIGXCPU: its CPU limit",
+        SIGTERM => "SIGTERM",
+        SIGPIPE => "SIGPIPE",
         _ => "another signal",
     }
 }

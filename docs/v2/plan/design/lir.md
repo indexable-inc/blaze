@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in crates/blaze-lir and read by blaze-emit (the baseline tier) and blaze-export's wasm64 emitter, whose modules run in-process under Wasmtime. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LIR to LLVM IR directly, LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
+summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in crates/blaze-lir and read by blaze-emit (the baseline/Sota tiers), blaze-llvm, and blaze-export's native host emitters. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
 date: 2026-11-09
 ---
 # LIR: blaze's low-level IR
@@ -28,10 +28,9 @@ Its readers:
   forward pass ([backend-next.md](backend-next.md)).
 - `crates/blaze-export/src/native_dylib.rs` and `crates/blaze-export/src/native_so.rs` (driven by
   `crates/blaze-cli/src/native_module_compile.rs`): LIR to native host proc-macro libraries and
-  build-script binaries (superseding the earlier `lir_wasm64` / `wasm64` emitter). Native tools
-  and C-linking build scripts go to the hypervisor micro-VM sandbox instead.
-- Cranelift is in blaze only as Wasmtime's compiler (`vendor/cranelift-codegen`, pinned for
-  Wasmtime alone).
+  build-script binaries linked against zero-`unsafe` safe-Rust instrumented `std`
+  (`blaze-comptime-sys`). Code requiring allowlisted `unsafe`, native tools, or C-linking build
+  scripts runs under OS confinement or the hypervisor micro-VM sandbox.
 
 ## Semantics and facts
 
@@ -64,8 +63,8 @@ poison model:
 - A `MemAttrs` range on a load of `bool`.
 
 So a consumer may ignore any promise or hint and still compile a correct program, because
-dropping a promise refines the program. The baseline tier and wasm ignore every promise and hint, keep
-`volatile` (they never merge or remove an access anyway) and strengthen orderings. LLVM maps all
+dropping a promise refines the program. The baseline tier ignores every promise and hint, keeps
+`volatile` (it never merges or removes an access anyway) and strengthens orderings. LLVM maps all
 three kinds. The builder can add a promise later without changing what any promise-free
 program means, so a fact can be landed, measured and reverted by itself.
 
@@ -129,7 +128,7 @@ consumer's.
 
 A LIR signature is already lowered: parameters and returns are machine types, each parameter
 carries its extension, `sret` or `byval(size, align)` and its fact row, and the convention is
-the target's `C` (System V, Win64, AAPCS64 or Apple's) or `Wasm`. A Rust-ABI function uses its
+the target's `C` (System V, Win64, AAPCS64 or Apple's), `PreserveMost`, or `BlazeResult`. A Rust-ABI function uses its
 target's C convention over its lowered signature, so code of every tier and C call each other
 with no adapter, and a tier-up is one slot store. The reference for where a signature's
 arguments go is LLVM's lowering of it, since release code and C interoperate through LLVM.

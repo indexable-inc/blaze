@@ -155,7 +155,7 @@ A direct-style function over lexical branded capabilities (`fs: Fs<'h>`, `net: N
 - **Fine-grained Syscall Effects (`SyscallSet`):** kernel authority in `blaze-sys` partitions into
   tail-resumptive (`sys::clock`, `sys::rng`, `sys::vm`, `sys::stat`) and suspending (`sys::fs`,
   `sys::net`, `sys::proc`, `sys::sync`) domains, enabling compile-time minimal `seccomp-bpf` /
-  Seatbelt sandbox synthesis, zero-`#[cfg]` unikernel/wasm64 handler portability, and sound
+  Seatbelt sandbox synthesis, zero-`#[cfg]` unikernel/native-comptime handler portability, and sound
   `#![blaze::sans_io]` enforcement (`effects ∩ (SYSCALL_ALL | SUSPEND) == ∅`).
 
 ## 2. Two-tier capabilities and generational handles (`blaze-core`, module `handle`)

@@ -62,14 +62,11 @@
 //! yet), or one aligned word through an atomic store ([`Code::store`]). Program threads only
 //! execute and load.
 
-#[cfg(target_os = "linux")]
-use core::ptr;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_own::perm_token::{Executable, TypedCodeWindow, WindowBoundsError, Writable};
 use blaze_sys::Errno;
-#[cfg(target_os = "macos")]
 use blaze_sys::posix::thread;
 
 #[cfg(test)]
@@ -110,7 +107,7 @@ pub(crate) fn errno() -> i32 {
     let at = i32::from(blaze_sys::posix::signal::errno().raw());
     // SAFETY: the calling thread's own `errno` cell, live and aligned for the thread's life.
     #[cfg(target_os = "linux")]
-    let at = unsafe { *libc::__errno_location() };
+    let at = unsafe { *blaze_sys::posix::signal::__errno_location() };
     at
 }
 
@@ -133,9 +130,12 @@ fn window_bounds_err(call: &'static str, base_at: usize, err: WindowBoundsError)
 pub fn page() -> Result<usize, SysError> {
     #[cfg(target_os = "macos")]
     let size = thread::sysconf(thread::_SC_PAGESIZE);
-    // SAFETY: `sysconf` reads a constant of the system.
     #[cfg(target_os = "linux")]
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let size = {
+        // Linux glibc `_SC_PAGESIZE = 30` (bits/confname.h, x86_64 and aarch64).
+        const SC_PAGESIZE: core::ffi::c_int = 30;
+        thread::sysconf(SC_PAGESIZE)
+    };
     usize::try_from(size).ok().filter(|it| it.is_power_of_two()).ok_or(SysError {
         call: "sysconf(_SC_PAGESIZE)",
         errno: 0,
@@ -1050,47 +1050,26 @@ impl Code {
 }
 
 /// The calling thread's stack: its low and its high end.
-#[cfg(target_os = "macos")]
 pub fn stack() -> Result<(usize, usize), SysError> {
+    #[cfg(target_os = "macos")]
+    const CALL: &str = "pthread_get_stackaddr_np";
+    #[cfg(target_os = "linux")]
+    const CALL: &str = "this_thread_stack";
     let range = thread::this_thread_stack().map_err(|err| SysError {
-        call: "pthread_get_stackaddr_np",
+        call: CALL,
         errno: err.raw().into(),
         at: 0,
         len: 0,
     })?;
     if range.high <= range.low {
         return Err(SysError {
-            call: "pthread_get_stackaddr_np",
+            call: CALL,
             errno: 0,
             at: range.high,
             len: 0,
         });
     }
     Ok((range.low, range.high))
-}
-
-/// The calling thread's stack: its low and its high end.
-#[cfg(target_os = "linux")]
-pub fn stack() -> Result<(usize, usize), SysError> {
-    let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-    // SAFETY: the calling thread's own handle.
-    let me = unsafe { libc::pthread_self() };
-    // SAFETY: fills `attr` for a live thread; the result is checked before `attr` is read.
-    let refused = unsafe { libc::pthread_getattr_np(me, attr.as_mut_ptr()) };
-    if refused != 0 {
-        return Err(SysError { call: "pthread_getattr_np", errno: refused, at: 0, len: 0 });
-    }
-    let mut low = ptr::null_mut();
-    let mut len = 0usize;
-    // SAFETY: `attr` was filled above; the two outputs are live locals.
-    let refused = unsafe { libc::pthread_attr_getstack(attr.as_ptr(), &mut low, &mut len) };
-    // SAFETY: `attr` was filled above and is not used again.
-    unsafe { libc::pthread_attr_destroy(attr.as_mut_ptr()) };
-    let low = low.addr();
-    match low.checked_add(len) {
-        Some(high) if refused == 0 && len != 0 => Ok((low, high)),
-        _ => Err(SysError { call: "pthread_attr_getstack", errno: refused, at: low, len }),
-    }
 }
 
 /// The frame pointer of the function this is inlined into: the address of its frame record
@@ -1193,10 +1172,7 @@ impl Data {
     }
 }
 
-#[cfg(target_os = "macos")]
 use blaze_sys::posix::thread as os_pthread;
-#[cfg(target_os = "linux")]
-use libc as os_pthread;
 
 /// One value handed from a thread to another that waits for it, with nothing of the Rust
 /// runtime under it: a pthread mutex and condition variable.

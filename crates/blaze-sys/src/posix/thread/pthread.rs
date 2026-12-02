@@ -20,7 +20,7 @@
 
 #[cfg(target_os = "macos")]
 use core::ffi::c_char;
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_int, c_uint, c_ulong, c_void};
 
 use crate::Errno;
 #[cfg(target_os = "macos")]
@@ -35,11 +35,17 @@ use crate::posix::types::size_t;
 #[cfg(target_os = "macos")]
 pub type pthread_t = *mut c_void;
 
+/// A thread, as pthreads names it on Linux (`unsigned long`, bits/pthreadtypes.h).
+///
+/// replaces libc::pthread_t
+#[cfg(target_os = "linux")]
+pub type pthread_t = c_ulong;
+
 /// A key of thread-specific data: `unsigned long` on macOS (sys/_pthread/_pthread_key_t.h).
 ///
 /// replaces libc::pthread_key_t
 #[cfg(target_os = "macos")]
-pub type pthread_key_t = core::ffi::c_ulong;
+pub type pthread_key_t = c_ulong;
 
 /// A key of thread-specific data: `unsigned int` on Linux (bits/pthreadtypes.h).
 ///
@@ -47,17 +53,121 @@ pub type pthread_key_t = core::ffi::c_ulong;
 #[cfg(target_os = "linux")]
 pub type pthread_key_t = c_uint;
 
-#[cfg(target_os = "linux")]
-const _: () = {
-    assert!(size_of::<pthread_key_t>() == 4);
-    assert!(align_of::<pthread_key_t>() == 4);
-};
-
 /// A key's destructor: run with the thread's non-null value as the thread ends.
 pub type pthread_key_destructor = Option<unsafe extern "C" fn(*mut c_void)>;
 
+/// A thread's entry: `void *(*)(void *)`.
+pub type pthread_start = extern "C" fn(*mut c_void) -> *mut c_void;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const LINUX_PTHREAD_ATTR_WORDS: usize = 7;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_PTHREAD_ATTR_WORDS: usize = 8;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const LINUX_SIZEOF_PTHREAD_MUTEX_T: usize = 40;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_SIZEOF_PTHREAD_MUTEX_T: usize = 48;
+
+/// `pthread_attr_t` (bits/pthreadtypes.h, Linux glibc: 56 bytes on x86-64, 64 bytes on aarch64,
+/// aligned to 8).
+///
+/// replaces libc::pthread_attr_t
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct pthread_attr_t {
+    __size: [u64; LINUX_PTHREAD_ATTR_WORDS],
+}
+
+#[cfg(target_os = "linux")]
+impl pthread_attr_t {
+    /// All zero: the out-parameter `pthread_attr_init` fills.
+    pub const ZERO: pthread_attr_t = pthread_attr_t { __size: [0; LINUX_PTHREAD_ATTR_WORDS] };
+}
+
+/// `pthread_mutex_t` (bits/pthreadtypes.h, Linux glibc: 40 bytes on x86-64, 48 bytes on aarch64,
+/// aligned to 8).
+///
+/// replaces libc::pthread_mutex_t
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+pub struct pthread_mutex_t {
+    size: [u8; LINUX_SIZEOF_PTHREAD_MUTEX_T],
+}
+
+/// `pthread_cond_t` (bits/pthreadtypes.h, Linux glibc: 48 bytes on x86-64 and aarch64,
+/// aligned to 8).
+///
+/// replaces libc::pthread_cond_t
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+pub struct pthread_cond_t {
+    size: [u8; 48],
+}
+
+/// `PTHREAD_MUTEX_INITIALIZER` (pthread.h, Linux glibc): all zeros.
+///
+/// replaces libc::PTHREAD_MUTEX_INITIALIZER
+#[cfg(target_os = "linux")]
+pub const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t =
+    pthread_mutex_t { size: [0; LINUX_SIZEOF_PTHREAD_MUTEX_T] };
+
+/// `PTHREAD_COND_INITIALIZER` (pthread.h, Linux glibc): all zeros.
+///
+/// replaces libc::PTHREAD_COND_INITIALIZER
+#[cfg(target_os = "linux")]
+pub const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { size: [0; 48] };
+
+// bits/pthreadtypes.h, Linux glibc (x86-64 and aarch64).
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<pthread_t>() == 8);
+    assert!(align_of::<pthread_t>() == 8);
+    assert!(size_of::<pthread_key_t>() == 4);
+    assert!(align_of::<pthread_key_t>() == 4);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(size_of::<pthread_attr_t>() == 56);
+        assert!(size_of::<pthread_mutex_t>() == 40);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(size_of::<pthread_attr_t>() == 64);
+        assert!(size_of::<pthread_mutex_t>() == 48);
+    }
+    assert!(align_of::<pthread_attr_t>() == 8);
+    assert!(align_of::<pthread_mutex_t>() == 8);
+    assert!(size_of::<pthread_cond_t>() == 48);
+    assert!(align_of::<pthread_cond_t>() == 8);
+};
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
+    /// `pthread_self` (pthread.h, glibc): the calling thread's handle. Declaration only (never
+    /// called from blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on
+    /// Linux).
+    ///
+    /// replaces libc::pthread_self
+    #[blaze::noalloc(trusted = "POSIX pthread_self C query")]
+    #[blaze::nopanic(trusted = "POSIX pthread_self C query")]
+    #[blaze::nonblocking(trusted = "POSIX pthread_self never blocks")]
+    pub safe fn pthread_self() -> pthread_t;
+
+    /// `pthread_create` (pthread.h, glibc): starts a thread running `start(arg)`. Declaration
+    /// only (never called from blaze-sys itself, so `libblaze_sys.rlib` references no C-library
+    /// symbol on Linux).
+    ///
+    /// replaces libc::pthread_create
+    #[blaze::noalloc(trusted = "POSIX pthread_create C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_create C call")]
+    pub fn pthread_create(
+        thread: *mut pthread_t,
+        attr: *const pthread_attr_t,
+        start: pthread_start,
+        arg: *mut c_void,
+    ) -> c_int;
+
     /// `pthread_key_create` (pthread.h, glibc): a new key written to `key`, its value null in
     /// every thread; the error's number returned (`EAGAIN` when the process has no key left).
     /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
@@ -76,11 +186,58 @@ unsafe extern "C" {
     #[blaze::noalloc(trusted = "POSIX pthread_key_delete C call")]
     #[blaze::nopanic(trusted = "POSIX pthread_key_delete C call")]
     pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
-}
 
-/// A thread's entry: `void *(*)(void *)`.
-#[cfg(target_os = "macos")]
-pub type pthread_start = extern "C" fn(*mut c_void) -> *mut c_void;
+    /// `pthread_getspecific` (pthread.h, glibc): the calling thread's value under `key`.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_getspecific
+    #[blaze::noalloc(trusted = "POSIX pthread_getspecific C query")]
+    #[blaze::nopanic(trusted = "POSIX pthread_getspecific C query")]
+    #[blaze::nonblocking(trusted = "POSIX pthread_getspecific never blocks")]
+    pub fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
+
+    /// `pthread_setspecific` (pthread.h, glibc): sets the calling thread's value under `key`.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_setspecific
+    #[blaze::noalloc(trusted = "POSIX pthread_setspecific C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_setspecific C call")]
+    pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
+
+    /// `pthread_mutex_lock` (pthread.h, glibc). Declaration only (never called from blaze-sys
+    /// itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_mutex_lock
+    #[blaze::noalloc(trusted = "POSIX pthread_mutex_lock C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_mutex_lock C call")]
+    pub fn pthread_mutex_lock(mutex: *mut pthread_mutex_t) -> c_int;
+
+    /// `pthread_mutex_unlock` (pthread.h, glibc). Declaration only (never called from blaze-sys
+    /// itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_mutex_unlock
+    #[blaze::noalloc(trusted = "POSIX pthread_mutex_unlock C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_mutex_unlock C call")]
+    pub fn pthread_mutex_unlock(mutex: *mut pthread_mutex_t) -> c_int;
+
+    /// `pthread_cond_wait` (pthread.h, glibc). Declaration only (never called from blaze-sys
+    /// itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_cond_wait
+    #[blaze::noalloc(trusted = "POSIX pthread_cond_wait C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_cond_wait C call")]
+    pub fn pthread_cond_wait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t) -> c_int;
+
+    /// `pthread_cond_signal` (pthread.h, glibc). Declaration only (never called from blaze-sys
+    /// itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_cond_signal
+    #[blaze::noalloc(trusted = "POSIX pthread_cond_signal C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_cond_signal C call")]
+    pub fn pthread_cond_signal(cond: *mut pthread_cond_t) -> c_int;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The opaque types. Only their size and alignment are the ABI; the bytes are the library's.

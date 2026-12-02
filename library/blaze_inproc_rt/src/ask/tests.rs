@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use blaze_ids::rng::SplitMix64;
 use blaze_sys::linux;
-use blaze_sys::posix::signal::{SIGKILL, SIGUSR1};
+use blaze_sys::posix::signal::{SIGKILL, SIGUSR1, __errno_location};
 
 use super::*;
 use crate::Access;
@@ -221,8 +221,8 @@ fn an_answer_longer_than_the_buffer_says_its_length_and_errno_is_kept() {
         let seq = reader.recv().unwrap().seq;
         sender.send(Kind(1), seq, &[7; 100]).unwrap();
     });
-    // SAFETY: this thread's `errno`.
-    unsafe { *libc::__errno_location() = 77 };
+    // SAFETY: `__errno_location` returns a valid pointer to the calling thread's `errno` cell.
+    unsafe { *__errno_location() = 77 };
     let mut out = [0u8; 10];
     assert_eq!(request(&run.words, &hook, Kind(0), b"", &mut out).unwrap(), (Kind(1), 100));
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(77));

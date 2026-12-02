@@ -1807,7 +1807,7 @@ impl Linkage {
         }
     }
 
-    /// Whether blaze's code and link model carries this linkage on native targets, so an item
+    /// Whether blaze's code and link model carries this linkage, so an item
     /// that writes it is built as Rust builds it. blaze-code's records carry two bindings: a
     /// strong external definition (every fn and static blaze makes) and a weak UNDEFINED
     /// reference (`Space::WeakOutside`, null when nothing defines it). `external` is the first
@@ -1815,28 +1815,12 @@ impl Linkage {
     /// the second (a foreign static's only; the item forms refuse it elsewhere). The seven
     /// others bind a DEFINITION weakly, once per program, locally or not at all (`weak`,
     /// `weak_odr`, `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`):
-    /// no native record carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`),
-    /// so building one on native would be a different program (a `weak` definition that must
+    /// no record carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`),
+    /// so building one would be a different program (a `weak` definition that must
     /// lose to a strong one would clash or win instead).
     pub const fn carried(self) -> bool {
         matches!(self, Linkage::External | Linkage::ExternWeak)
     }
-
-    /// Whether blaze carries this linkage on the given target: native and `wasm32` targets carry
-    /// [`Self::carried`]; only the closed-world `wasm64` (`memory64`) backend
-    /// (`target_arch = "wasm64"`, `run/wasm64.rs`) also carries `Linkage::Weak`, resolving any
-    /// strong definition over a weak one for both C-symbol and direct Rust calls (covering
-    /// `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers and `std`'s
-    /// `cabi_realloc`) with no external ELF/Mach-O symbol table to clash against.
-    pub const fn carried_for(self, is_wasm64: bool) -> bool {
-        self.carried() || (is_wasm64 && matches!(self, Linkage::Weak))
-    }
-}
-
-/// Whether `atoms` targets the closed-world `wasm64` (`memory64`) backend (`target_arch = "wasm64"`),
-/// excluding `wasm32` targets whose weak linkage is not carried.
-pub(crate) fn is_wasm64_target(atoms: &[(&str, Option<&str>)]) -> bool {
-    atoms.iter().any(|&(name, value)| name == "target_arch" && value == Some("wasm64"))
 }
 
 /// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
@@ -1897,18 +1881,12 @@ pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage,
     match_name(decoded)
 }
 
-/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does on
-/// native targets, or refuses it: an unknown or malformed value, or one blaze's records cannot
-/// carry ([`Linkage::carried`]).
+/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does, or
+/// refuses it: an unknown or malformed value, or one blaze's records cannot carry
+/// ([`Linkage::carried`]).
 pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
-    linkage_of_for(meta, args, false)
-}
-
-/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does for
-/// the crate's target (`is_wasm64`: `target_arch = "wasm64"`), or refuses it by name.
-pub(crate) fn linkage_of_for(meta: blaze_lower::AttrMeta, args: &str, is_wasm64: bool) -> Result<Linkage, LinkageRefused> {
     let value = parse_linkage(meta, args)?;
-    if value.carried_for(is_wasm64) { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+    if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
@@ -1966,15 +1944,13 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
-            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
-            // is carried only on `target_arch = "wasm64"` (closed-world wasm64 linker resolves
-            // strong over weak), and the rest are refused here ([`Linkage::carried_for`]).
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), and the
+            // rest are refused here ([`Linkage::carried`]).
             "linkage" => {
-                let is_wasm64 = is_wasm64_target(atoms);
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                match linkage_of_for(a.meta, t, is_wasm64).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                match linkage_of(a.meta, t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
-                    Linkage::External | Linkage::Weak => {}
+                    Linkage::External => {}
                     other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }

@@ -266,7 +266,13 @@ fn record_path_is_folder_slash_hex() {
 fn ns_get_args_exist() {
     // SAFETY: the three return pointers to the process's own argc/argv/environ, set before
     // any code ran.
-    let (argc, argv, envp) = unsafe { (*libc::_NSGetArgc(), *libc::_NSGetArgv(), *libc::_NSGetEnviron()) };
+    let (argc, argv, envp) = unsafe {
+        (
+            *blaze_sys::posix::proc::_NSGetArgc(),
+            *blaze_sys::posix::proc::_NSGetArgv(),
+            *blaze_sys::posix::proc::_NSGetEnviron(),
+        )
+    };
     assert!(argc >= 1 && !argv.is_null() && !envp.is_null());
     println!("native_lib: _NSGetArgc/_NSGetArgv/_NSGetEnviron answer (argc >= 1)");
 }

@@ -131,7 +131,7 @@ insert and remove is constant time on average.
   and equal keeps the id; else the file is read and hashed. A new file matters only if something
   probes for it, Rust's rule.
 - **Pointers** (`pointers.rs`, read-addressed.md). One last-answer pointer per (tool, request
-  shape), a file `.blaze/v2/at/<name>` named by 16 hex digits of H(tool, shape), at most `KEPT`.
+  shape), a file `.blaze/at/<name>` named by 16 hex digits of H(tool, shape), at most `KEPT`.
 - **Units** (`crates/blaze-cli/src/units.rs`): blaze-manifest's `Layout`, run when a manifest or
   listing row moved. The root's source is the digest of those rows; it lists members at
   `Locate::Source`, so a manifest edit re-makes only the members whose share moved.
@@ -174,9 +174,10 @@ before the names that read it (`crates/blaze-cli/src/engine_scripts.rs`).
 - OUT: the `cargo:` lines in order, and `OUT_DIR` as a tree record (paths, modes, content ids).
   A body's read list names the generated file's digest, so a script whose output is byte-equal
   after its sources changed moves nobody.
-- WHERE IT RUNS: a pure-Rust script is compiled by blaze to wasm64 and run in-process under
-  Wasmtime, sandboxed; a script that spawns native tools or links C runs them in the hypervisor
-  micro-VM sandbox.
+- WHERE IT RUNS: a pure-Rust script is compiled by blaze to a native host module with
+  zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`) and run under explicit
+  grants; a script that uses allowlisted `unsafe`, spawns native tools, or links C runs under OS
+  confinement (Seatbelt / Landlock + seccomp) or blaze's hypervisor micro-VM sandbox.
 - Every unit reads the `Script` of its own side; a `Script`'s source holds its own module's
   digest, never the module listing whole.
 - FAILURE: a finding naming the script, its package and the line it failed on; the unit that
@@ -188,7 +189,7 @@ before the names that read it (`crates/blaze-cli/src/engine_scripts.rs`).
 
 The command reads records through blaze-cli's `PackStore`. The design:
 
-1. One store a user, one root (`<home>/v2/store`), read and written by every checkout and
+1. One store a user, one root (`<home>/.blaze/store`), read and written by every checkout and
    worktree; the store writes nothing in a checkout. No home is a typed refusal naming `HOME`.
 2. A NAMESPACE, NOT A PLACE. `Sharing::place` becomes the record's namespace: `PUBLIC` when every name in it
    is public AND this machine may write it (a trusted builder); else `LOCAL`. On a developer's machine
@@ -206,11 +207,12 @@ The command reads records through blaze-cli's `PackStore`. The design:
 8. WHAT IS PUBLIC IS A POSITIVE LIST BY SUBJECT (corrected 21:10: an arm keyed on "ran natively" could never
    fire, and with only `CrateScope` names public, every registry crate with a build script was shut out of the
    shared cache). A `Script` name is public exactly as a `CrateScope` name is: when its subject is in the
-   public set. The command adds a script's subject only when its crate is public AND it is placed on the wasm
-   path (decided where the part is named, before any run). A natively placed script's subject is never added,
-   so it and every reader of it are `LOCAL`; a subject forgotten is local, never public. Placement is in the
-   `Script`'s key, so a native and a wasm run are never one record. Until the deterministic sandbox replaces
-   the native runner, a crate whose script must run natively, and what reads it, stay out of the shared
+   public set. The command adds a script's subject only when its crate is public AND it runs on
+   the deterministic instrumented path (decided where the part is named, before any run). A host-confined
+   native-tool script's subject is never added, so it and every reader of it are `LOCAL`; a subject
+   forgotten is local, never public. Placement is in the `Script`'s key, so a deterministic and a
+   host-confined run are never one record. Until the deterministic micro-VM sandbox replaces
+   the host-confined runner, a crate whose script spawns native tools, and what reads it, stay out of the shared
    cache: D112's "local records only".
 
 ## Not built

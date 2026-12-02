@@ -19,10 +19,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(target_os = "macos")]
 use blaze_sys::posix::thread::{self, pthread_key_t};
-#[cfg(not(target_os = "macos"))]
-use libc::pthread_key_t;
 
 /// One thread-local static of the program: what [`get`] makes a thread's copy from. Lives
 /// as long as the process (the records leak one a static).
@@ -58,8 +55,8 @@ pub fn key() -> Result<pthread_key_t, i32> {
             #[cfg(not(target_os = "macos"))]
             let key = {
                 let mut key: pthread_key_t = 0;
-                // SAFETY: the key is a live out-parameter and ended is a process-lifetime destructor.
-                let refused = unsafe { libc::pthread_key_create(&mut key, Some(ended)) };
+                // SAFETY: `key` is a live out-parameter and `ended` is a process-lifetime destructor.
+                let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
                 if refused != 0 {
                     return Err(refused);
                 }
@@ -89,7 +86,7 @@ unsafe extern "C" fn ended(table: *mut c_void) {
             let _ = unsafe { thread::set_specific(key, table.cast()) };
             #[cfg(not(target_os = "macos"))]
             // SAFETY: the key is this module's; the value is the table this thread owns.
-            unsafe { libc::pthread_setspecific(key, table.cast()) };
+            unsafe { thread::pthread_setspecific(key, table.cast()) };
         }
         return;
     }
@@ -114,12 +111,8 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
     // SAFETY: the caller's contract.
     let var = unsafe { &*var };
     let key = (KEY.load(Ordering::Acquire) - 1) as pthread_key_t;
-    #[cfg(target_os = "macos")]
     // SAFETY: the caller guarantees the key has been created and it is never deleted.
     let mut table = unsafe { thread::pthread_getspecific(key) }.cast::<Table>();
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: the key was made (the caller's contract); reads this thread's value of it.
-    let mut table = unsafe { libc::pthread_getspecific(key) }.cast::<Table>();
     if table.is_null() {
         // alloc: one table a thread that touches a thread-local, freed as the thread ends.
         table = Box::into_raw(Box::new(Table { copies: Vec::new(), rounds: 0 }));
@@ -128,7 +121,7 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
         let _ = unsafe { thread::set_specific(key, table.cast()) };
         #[cfg(not(target_os = "macos"))]
         // SAFETY: the key is this module's; the value is a table this thread now owns.
-        unsafe { libc::pthread_setspecific(key, table.cast()) };
+        unsafe { thread::pthread_setspecific(key, table.cast()) };
     }
     // SAFETY: the table is this thread's own: no other thread has its address.
     let table = unsafe { &mut *table };

@@ -100,9 +100,8 @@ pub(crate) const WRITE_BOUND: core::time::Duration = core::time::Duration::from_
 /// table): one past it is refused, never wrapped.
 pub(crate) const MOST_SLOTS: u32 = 1 << 20;
 
-/// Maximum uncached direct callees or invalidated start-list functions speculatively begun in
-/// parallel under [`Codes::Pooled`] at any time (Rule 18: bounded speculative prefetch).
-pub(crate) const PREFETCH_LIMIT: usize = 16;
+/// Maximum BFS frontier steps during PGO-guided startup JIT warm-up (Rule 18).
+pub(crate) const MAX_WARMUP_FRONTIER_STEPS: usize = 4096;
 
 /// The records folder beneath the home: content-named, so two runs of one program share it.
 pub(crate) const RECORDS: &str = blaze_paths::home::RUN_RECORDS;
@@ -642,6 +641,17 @@ pub(crate) trait Resolve {
         _needs_native: &mut bool,
     ) -> Result<Resolved<'_>, ParentError> {
         self.publication(symbol, values)
+    }
+    /// Non-blocking unsolicited publication for a symbol already settled in `ahead` with all
+    /// transitive static/thread-local dependencies ready (never runs serial `make` or begins new
+    /// `How::Making` work). Returns `Ok(Resolved::Waiting)` if not yet ready.
+    fn try_unsolicited_with_native(
+        &mut self,
+        symbol: &Symbol,
+        values: &mut AVec<'_, u8>,
+        needs_native: &mut bool,
+    ) -> Result<Resolved<'_>, ParentError> {
+        self.publication_with_native(symbol, values, needs_native)
     }
     /// The sink the run's events go to (blaze-screen [`Watch`]): the loop tells it when the
     /// program starts and when a need is answered. [`Unwatched`] unless the resolver has one.
@@ -2163,7 +2173,7 @@ pub(crate) struct RunTally {
     /// The record walk's own counts (body_ids.rs `Counts`): its names' longest, most items and
     /// arena bytes among them; `None` when the run never started the walk.
     pub walk: Option<body_ids::Counts>,
-    /// The run viewer's files in `v2/runs/`; `None` with telemetry off (own_process.rs).
+    /// The run viewer's files in `.blaze/runs/`; `None` with telemetry off (own_process.rs).
     pub telemetry: Option<TelemetryFiles>,
     pub boot_image_hit: bool,
     pub sota_hits: u32,
@@ -2175,7 +2185,7 @@ pub(crate) struct RunTally {
 /// write or removal that failed is counted here for the profile's `run` line, never dropped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct TelemetryFiles {
-    /// The `v2/runs/` folder could not be opened: nothing written or removed.
+    /// The `.blaze/runs/` folder could not be opened: nothing written or removed.
     pub folder_unopened: bool,
     pub written: u32,
     pub unwritten: u32,
@@ -2194,7 +2204,7 @@ impl TelemetryFiles {
 impl fmt::Display for TelemetryFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.folder_unopened {
-            return f.write_str("telemetry files: none written, the folder v2/runs/ not opened");
+            return f.write_str("telemetry files: none written, the folder .blaze/runs/ not opened");
         }
         write!(f, "telemetry files: {} written, {} not written, {} removed, {} not removed", self.written, self.unwritten, self.removed, self.unremoved)?;
         if self.viewer_unknown {
@@ -2369,6 +2379,16 @@ fn make_pooled_job(
     let mut name = Vec::with_capacity_in(raw_name.len(), shared);
     name.extend_from_slice(raw_name);
     PooledJob { symbol, order: pending.order(), name, proof, enclosers }
+}
+
+/// Outcome of one speculative step attempt in [`Lazy::try_begin_speculative`].
+enum SpeculativeBegin {
+    /// Row hit `HomeCodeStore` (or stepped immediately) and was staged in `Lazy::ahead`.
+    CachedReady,
+    /// Row missed cache and was moved to `How::Making` for a parallel Tier-0 worker.
+    Begun(PooledJob),
+    /// Row was skipped (already placed/in-flight/non-waiting/at-limit, or gate/walk error held).
+    Skipped,
 }
 
 /// What one step under either [`Codes`] did: stepped, or begun and waiting for its code.
@@ -2738,17 +2758,18 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         Ok(PooledLookup::Ready)
     }
 
-    /// Enqueues up to [`PREFETCH_LIMIT`] uncached direct callees of the most recently served row
+    /// Enqueues up to `spec_limit` uncached direct callees of the most recently served row
     /// under [`Codes::Pooled`], ranked descending by `pgo_weights`, and appends each begun
     /// `(PooledJob, weight)` onto `out_callees`.
     pub(crate) fn prefetch_last_served(
         &mut self,
         pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'_>>>,
+        spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
     ) {
         if let Some(row) = self.last_served_row.take() {
-            self.prefetch_direct_callees(row, pgo_weights, shared, out_callees);
+            self.prefetch_direct_callees(row, pgo_weights, spec_limit, shared, out_callees);
         }
     }
 
@@ -2756,28 +2777,35 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// - Enforces the `Runnable` proof gate (`Cleared::gated`) before dispatch;
     /// - On `HomeCodeStore` hit (`Begun::Stepped`), caches the row in `self.ahead` immediately;
     /// - On cache miss (`Begun::Make`), records it in `self.in_flight` (`Speculative`) and returns
-    ///   its owned [`PooledJob`] (up to [`PREFETCH_LIMIT`] speculative in-flight rows);
+    ///   its owned [`PooledJob`] (up to `spec_limit` speculative in-flight rows);
     /// - Any gate or walk error is held per-symbol in `self.held_errors` and never fails the caller.
-    fn try_begin_speculative(&mut self, row: usize, shared: blaze_own::SharedAlloc<'static>) -> Option<PooledJob> {
-        if self.codes != Codes::Pooled || self.in_flight_speculative_count() >= PREFETCH_LIMIT {
-            return None;
+    fn try_begin_speculative(
+        &mut self,
+        row: usize,
+        spec_limit: usize,
+        shared: blaze_own::SharedAlloc<'static>,
+    ) -> SpeculativeBegin {
+        if self.codes != Codes::Pooled || spec_limit == 0 || self.in_flight_speculative_count() >= spec_limit {
+            return SpeculativeBegin::Skipped;
         }
-        let started = self.started.as_mut()?;
+        let Some(started) = self.started.as_mut() else {
+            return SpeculativeBegin::Skipped;
+        };
         if started.walk.how(row) != How::Waiting || started.walk.kind(row) != RowKind::Instance {
-            return None;
+            return SpeculativeBegin::Skipped;
         }
         let symbol = started.walk.symbol(row).0;
         if self.placed.binary_search_by_key(&symbol, |p| p.0).is_ok()
             || self.in_flight.iter().any(|f| f.symbol == symbol)
             || self.held_errors.iter().any(|(s, _)| *s == symbol)
         {
-            return None;
+            return SpeculativeBegin::Skipped;
         }
         let cleared = match clear(&mut self.front, started, row) {
             Ok(cleared) => cleared,
             Err(err) => {
                 self.held_errors.push((symbol, err));
-                return None;
+                return SpeculativeBegin::Skipped;
             }
         };
         let (WalkRow(row), proof) = cleared.into_parts();
@@ -2787,7 +2815,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             Ok(heavy) => heavy,
             Err(err) => {
                 self.held_errors.push((symbol, err));
-                return None;
+                return SpeculativeBegin::Skipped;
             }
         };
         self.front.set_local_enclosers(&mut heavy.maker, enclosers);
@@ -2821,31 +2849,32 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     body_ids::Stepped::Unkeyed(unkeyed) => Stepped::Made(Made::Unkeyed(unkeyed)),
                 };
                 self.ahead.push(ahead_of_step(row, stepped, &started.scratch, self.alloc));
-                None
+                SpeculativeBegin::CachedReady
             }
             Ok(body_ids::Begun::Make(pending)) => {
                 let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
                 self.in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Speculative });
-                Some(job)
+                SpeculativeBegin::Begun(job)
             }
             Err(why) => {
                 self.held_errors.push((symbol, ParentError::Walk { symbol, why }));
-                None
+                SpeculativeBegin::Skipped
             }
         }
     }
 
-    /// Speculatively begins up to [`PREFETCH_LIMIT`] uncached runnable direct callees of `row`,
+    /// Speculatively begins up to `spec_limit` uncached runnable direct callees of `row`,
     /// ranked descending by `pgo_weights` (preserving declaration order on ties), appending each
     /// begun `(PooledJob, weight)` onto `out_callees`.
     fn prefetch_direct_callees(
         &mut self,
         row: usize,
         pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'_>>>,
+        spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
     ) {
-        if self.codes != Codes::Pooled || self.in_flight_speculative_count() >= PREFETCH_LIMIT {
+        if self.codes != Codes::Pooled || spec_limit == 0 || self.in_flight_speculative_count() >= spec_limit {
             return;
         }
         let mut callees: AVec<'_, (usize, u64)> = Vec::new_in(self.alloc);
@@ -2861,39 +2890,104 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
         callees.sort_by(|a, b| b.1.cmp(&a.1));
         for (callee, weight) in callees {
-            if self.in_flight_speculative_count() >= PREFETCH_LIMIT || out_callees.len() >= PREFETCH_LIMIT {
+            if self.in_flight_speculative_count() >= spec_limit || out_callees.len() >= spec_limit {
                 break;
             }
-            if let Some(job) = self.try_begin_speculative(callee, shared) {
+            if let SpeculativeBegin::Begun(job) = self.try_begin_speculative(callee, spec_limit, shared) {
                 out_callees.push((job, weight));
             }
         }
     }
 
-    /// Delta pre-warm of invalidated `start_list` symbols under [`Codes::Pooled`]: steps cached
-    /// `HomeCodeStore` hits into `self.ahead`, ranks invalidated workspace candidates descending
-    /// by `pgo_weights`, and appends up to [`PREFETCH_LIMIT`] begun `(PooledJob, weight)` pairs
-    /// onto `out_jobs` for `JitScheduler`.
-    pub(crate) fn prewarm_start_list(
+    /// PGO-guided startup frontier warm-up under [`Codes::Pooled`] for BOTH `Held::Other`
+    /// (`prior_symbols = Some(_)`) and cold runs with a persisted `BPG1` profile
+    /// (`prior_symbols = None`):
+    /// - Steps already-verified `placed` rows directly from their `CodeKey` (Rule 74);
+    /// - Runs a bounded best-first BFS (`MAX_WARMUP_FRONTIER_STEPS`, Rule 18) over `How::Waiting`
+    ///   `RowKind::Instance` rows ranked via `blaze_run::pgo_warmup::plan_pgo_warmup` (descending
+    ///   PGO weight, then unweighted `prior_symbols`):
+    ///   - On `HomeCodeStore` hit, stages the row in `self.ahead`, appends `(symbol, weight)` onto
+    ///     `out_cached_ready` for immediate unsolicited wire publication, and expands newly exposed
+    ///     callees within budget;
+    ///   - On cache miss, begins a speculative `PooledJob` and appends `(job, weight)` onto
+    ///     `out_jobs` up to `spec_limit` for `JitScheduler`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "startup PGO frontier warm-up takes prior list, placed groups, PGO map, limit, shared alloc, and two outputs"
+    )]
+    pub(crate) fn prewarm_pgo_frontier(
         &mut self,
-        symbols: start_list::Symbols<'_>,
+        prior_symbols: Option<start_list::Symbols<'_>>,
         placed: &[TodayGroup<'_>],
         pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'_>>>,
+        spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_jobs: &mut AVec<'_, (PooledJob, u64)>,
+        out_cached_ready: &mut AVec<'_, ([u8; 32], u64)>,
     ) -> usize {
-        if self.codes != Codes::Pooled || self.in_flight_speculative_count() >= PREFETCH_LIMIT {
+        if self.codes != Codes::Pooled || spec_limit == 0 || self.in_flight_speculative_count() >= spec_limit {
+            return 0;
+        }
+        if prior_symbols.is_none() && pgo_weights.is_none_or(|m| m.is_empty()) {
             return 0;
         }
         if let Err(why) = ensure(&mut self.started, &mut self.front, self.alloc) {
             bstd::error::ignored(why, Ignore::SpeculativePrewarm);
             return 0;
         }
-        // Step any placed roots already in the walk directly from their verified `CodeKey`
+        let alloc = self.alloc;
+        let mut placed_set: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(placed.len().saturating_add(self.placed.len())),
+        });
+        for g in placed {
+            placed_set.insert(g.code().symbol.0);
+        }
+        for p in self.placed.iter() {
+            placed_set.insert(p.0);
+        }
+
+        let mut planned_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
+        if let Some(weights) = pgo_weights {
+            let mut raw: AVec<'_, ([u8; 32], u64)> = Vec::with_capacity_in(weights.len(), alloc);
+            for (&sym, &weight) in weights.iter() {
+                raw.push((sym, weight));
+            }
+            let budget = blaze_run::pgo_warmup::WarmupBudget {
+                max_jobs: MAX_WARMUP_FRONTIER_STEPS,
+                max_frontier_steps: MAX_WARMUP_FRONTIER_STEPS,
+                min_weight: crate::pgo_store::PGO_WARMUP_MIN_WEIGHT,
+                sota_threshold: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+            };
+            let planned = blaze_run::pgo_warmup::plan_pgo_warmup(
+                raw.as_slice(),
+                &|sym| placed_set.contains(sym),
+                budget,
+                alloc,
+            );
+            for cand in planned {
+                planned_weights.insert(cand.symbol, cand.weight);
+            }
+        }
+
+        let mut prior_set: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> =
+            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None });
+        if let Some(symbols) = prior_symbols {
+            for sym in symbols.iter() {
+                if !placed_set.contains(&sym.0) {
+                    prior_set.insert(sym.0);
+                }
+            }
+        }
+
+        // 1. Step any placed roots already in the walk directly from their verified `CodeKey`
         // (Rule 74 `verify-once`, zero `verify_instance`) so their direct callees become visible.
+        let mut steps = 0usize;
         let mut placed_at = 0usize;
         while let Some(started) = self.started.as_mut()
             && placed_at < started.walk.len()
+            && steps < MAX_WARMUP_FRONTIER_STEPS
         {
             if started.walk.how(placed_at) == How::Waiting
                 && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), placed_at)
@@ -2902,6 +2996,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     placed_at += 1;
                     continue;
                 };
+                steps += 1;
                 if let Err(why) = started.walk.step_placed::<RunError>(
                     r,
                     placed_key,
@@ -2915,47 +3010,131 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             placed_at += 1;
         }
-        let mut candidates: AVec<'_, (usize, u64)> = Vec::new_in(self.alloc);
+
+        let eligible_weight = |sym: [u8; 32]| -> Option<u64> {
+            if placed_set.contains(&sym) {
+                return None;
+            }
+            if let Some(&weight) = planned_weights.get(&sym) {
+                return Some(weight);
+            }
+            if prior_set.contains(&sym) {
+                return Some(0);
+            }
+            None
+        };
+
+        // 2. Seed initial frontier from all visible waiting Instance rows in `pgo_weights` or `prior_symbols`.
+        let mut seen_rows: ByHash<usize, (), Alloc<'_>> = ByHash::new_in(alloc);
+        let mut frontier: AVec<'_, (usize, [u8; 32], u64)> = Vec::new_in(alloc);
         if let Some(started) = self.started.as_ref() {
-            for sym in symbols.iter() {
-                if placed.iter().any(|g| g.code().symbol == sym) {
-                    continue;
-                }
-                if let Some(row) = started.walk.row_of(&CodeSymbol(sym.0))
-                    && started.walk.how(row) == How::Waiting
-                    && started.walk.kind(row) == RowKind::Instance
-                {
-                    let weight = pgo_weights.and_then(|m| m.get(&sym.0).copied()).unwrap_or(0);
-                    candidates.push((row, weight));
+            for row in 0..started.walk.len() {
+                if started.walk.how(row) == How::Waiting && started.walk.kind(row) == RowKind::Instance {
+                    let sym = started.walk.symbol(row).0;
+                    if let Some(weight) = eligible_weight(sym)
+                        && seen_rows.insert(row, ()).is_none()
+                    {
+                        frontier.push((row, sym, weight));
+                    }
                 }
             }
         }
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
-        let mut enqueued = out_jobs.len();
-        for (row, weight) in candidates {
-            if self.in_flight_speculative_count() >= PREFETCH_LIMIT || out_jobs.len() >= PREFETCH_LIMIT {
-                break;
+
+        // 3. Bounded best-first BFS expansion (`steps < MAX_WARMUP_FRONTIER_STEPS`, Rule 18).
+        let initial_out_jobs = out_jobs.len();
+        while !frontier.is_empty()
+            && steps < MAX_WARMUP_FRONTIER_STEPS
+            && self.in_flight_speculative_count() < spec_limit
+            && out_jobs.len() < spec_limit
+        {
+            let mut best_idx = 0usize;
+            for i in 1..frontier.len() {
+                let a = frontier[i];
+                let b = frontier[best_idx];
+                if a.2 > b.2 || (a.2 == b.2 && (a.1 < b.1 || (a.1 == b.1 && a.0 < b.0))) {
+                    best_idx = i;
+                }
             }
-            if let Some(job) = self.try_begin_speculative(row, shared) {
-                out_jobs.push((job, weight));
-                enqueued += 1;
+            let (row, sym, weight) = frontier.remove_swap(best_idx);
+            steps += 1;
+            match self.try_begin_speculative(row, spec_limit, shared) {
+                SpeculativeBegin::CachedReady => {
+                    out_cached_ready.push((sym, weight));
+                    let mut expand_queue: AVec<'_, usize> = Vec::new_in(alloc);
+                    expand_queue.push(row);
+                    let mut eq_idx = 0usize;
+                    while eq_idx < expand_queue.len() && steps < MAX_WARMUP_FRONTIER_STEPS {
+                        let parent_row = expand_queue[eq_idx];
+                        eq_idx += 1;
+                        let mut newly_exposed: AVec<'_, usize> = Vec::new_in(alloc);
+                        if let Some(started) = self.started.as_ref() {
+                            for &callee in started.walk.declared(parent_row) {
+                                if let Ok(cidx) = usize::try_from(callee) {
+                                    newly_exposed.push(cidx);
+                                }
+                            }
+                        }
+                        for cidx in newly_exposed {
+                            if steps >= MAX_WARMUP_FRONTIER_STEPS {
+                                break;
+                            }
+                            let Some(started) = self.started.as_mut() else {
+                                break;
+                            };
+                            if started.walk.kind(cidx) != RowKind::Instance || started.walk.how(cidx) != How::Waiting {
+                                continue;
+                            }
+                            if let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), cidx) {
+                                let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
+                                    continue;
+                                };
+                                steps += 1;
+                                if let Err(why) = started.walk.step_placed::<RunError>(
+                                    r,
+                                    placed_key,
+                                    &*self.store,
+                                    self.front.form(),
+                                    MOST_WALKED,
+                                    &mut started.scratch,
+                                ) {
+                                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                                } else {
+                                    expand_queue.push(r);
+                                }
+                                continue;
+                            }
+                            let csym = started.walk.symbol(cidx).0;
+                            if let Some(cweight) = eligible_weight(csym)
+                                && seen_rows.insert(cidx, ()).is_none()
+                            {
+                                frontier.push((cidx, csym, cweight));
+                            }
+                        }
+                    }
+                }
+                SpeculativeBegin::Begun(job) => {
+                    out_jobs.push((job, weight));
+                }
+                SpeculativeBegin::Skipped => {}
             }
         }
-        enqueued
+        out_jobs.len().saturating_sub(initial_out_jobs)
     }
 
     /// Finishes an in-flight pooled row (`symbol`) whose code `entry` was built by a Tier-0 worker.
     /// Stores the result in `self.ahead` (and puts it into `self.store` under its key), persists
-    /// an optional side-car `BLZLIR02` payload into CAS, and appends up to [`PREFETCH_LIMIT`]
+    /// an optional side-car `BLZLIR02` payload into CAS, and appends up to `spec_limit`
     /// newly discovered uncached direct callees (PGO-weighted) onto `out_callees`.
     /// For `Speculative` rows, walk errors are held per-symbol in `self.held_errors`; for `Demand`
     /// rows, walk errors are returned directly.
+    #[expect(clippy::too_many_arguments, reason = "finishes one pooled compile with optional LIR, PGO map, limit, shared alloc, and callee sink")]
     pub(crate) fn finish_pooled_symbol(
         &mut self,
         symbol: [u8; 32],
         entry: &[u8],
         lir: Option<&[u8]>,
         pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'_>>>,
+        spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
     ) -> Result<bool, ParentError> {
@@ -3023,7 +3202,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.ahead.push(kept);
-        self.prefetch_direct_callees(row, pgo_weights, shared, out_callees);
+        self.prefetch_direct_callees(row, pgo_weights, spec_limit, shared, out_callees);
         Ok(true)
     }
 
@@ -4564,6 +4743,136 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         Ok(Resolved::Record { key, record: id, declares: declares.as_slice(), data: data.as_slice(), named: named.as_slice(), sent: folder.take() })
     }
 
+    fn try_unsolicited_with_native(
+        &mut self,
+        symbol: &Symbol,
+        values: &mut AVec<'_, u8>,
+        needs_native: &mut bool,
+    ) -> Result<Resolved<'_>, ParentError> {
+        if self.last_asked.is_some()
+            || self.in_flight.iter().any(|f| f.symbol == symbol.0)
+            || self.held_errors.iter().any(|(s, _)| *s == symbol.0)
+        {
+            return Ok(Resolved::Waiting);
+        }
+        let row = {
+            let Some(started) = self.started.as_ref() else {
+                return Ok(Resolved::Waiting);
+            };
+            let Some(row) = started.walk.row_of(&CodeSymbol(symbol.0)) else {
+                return Ok(Resolved::Waiting);
+            };
+            if started.walk.kind(row) != RowKind::Instance {
+                return Ok(Resolved::Waiting);
+            }
+            if !self.ahead.iter().any(|one| one.row() == WalkRow(row)) {
+                return Ok(Resolved::Waiting);
+            }
+            row
+        };
+        // Ensure every transitive un-`told` static/TLS row is already ready (in `ahead` or a
+        // `HomeCodeStore` hit). NEVER begin new `How::Making` work, NEVER mutate `last_asked`,
+        // and NEVER surface speculative errors.
+        {
+            let Lazy { front, store, builder, alloc, started, ahead, told, readying, .. } = self;
+            let Some(started) = started.as_mut() else {
+                return Ok(Resolved::Waiting);
+            };
+            readying.clear();
+            readying.push(row);
+            let mut next = 0usize;
+            while next < readying.len() {
+                let at = readying[next];
+                next += 1;
+                if at != row {
+                    match started.walk.how(at) {
+                        How::Making => return Ok(Resolved::Waiting),
+                        How::Done(_) => {
+                            if !ahead.iter().any(|one| one.row() == WalkRow(at)) {
+                                return Ok(Resolved::Waiting);
+                            }
+                        }
+                        How::Waiting => {
+                            let cleared = match clear(front, started, at) {
+                                Ok(cleared) => cleared,
+                                Err(why) => {
+                                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                                    return Ok(Resolved::Waiting);
+                                }
+                            };
+                            let (WalkRow(r), _proof) = cleared.into_parts();
+                            let tabled = started.walk.tabled(r);
+                            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, r, tabled);
+                            let heavy = match heavy(front, &mut started.heavy, &started.start) {
+                                Ok(heavy) => heavy,
+                                Err(why) => {
+                                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                                    return Ok(Resolved::Waiting);
+                                }
+                            };
+                            front.set_local_enclosers(&mut heavy.maker, enclosers);
+                            match started.walk.begin(
+                                r,
+                                &heavy.ids,
+                                &mut **store,
+                                builder,
+                                &builder.producer,
+                                &mut heavy.maker,
+                                front.form(),
+                                MOST_WALKED,
+                                &mut started.scratch,
+                            ) {
+                                Ok(body_ids::Begun::Stepped(one)) => {
+                                    let raw_stepped = one.stepped;
+                                    drop(one);
+                                    let ssym = started.walk.symbol(r).0;
+                                    let stepped = match raw_stepped {
+                                        body_ids::Stepped::Found(key) => Stepped::Found(key),
+                                        body_ids::Stepped::Made(key) => {
+                                            front.record_made(
+                                                &mut heavy.maker,
+                                                &heavy.ids,
+                                                CodeSymbol(ssym),
+                                                tabled,
+                                                started.walk.name(r),
+                                                started.scratch.made(),
+                                                key,
+                                                builder,
+                                            );
+                                            Stepped::Made(Made::Put(key))
+                                        }
+                                        body_ids::Stepped::Unkeyed(unkeyed) => Stepped::Made(Made::Unkeyed(unkeyed)),
+                                    };
+                                    ahead.push(ahead_of_step(r, stepped, &started.scratch, *alloc));
+                                }
+                                Ok(body_ids::Begun::Make(pending)) => {
+                                    if let Err(why) = started.walk.abandon::<RunError>(pending) {
+                                        bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                                    }
+                                    return Ok(Resolved::Waiting);
+                                }
+                                Err(why) => {
+                                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                                    return Ok(Resolved::Waiting);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &callee in started.walk.declared(at) {
+                    let callee = callee as usize;
+                    if matches!(started.walk.kind(callee), RowKind::Static | RowKind::ThreadLocal)
+                        && !told.contains(&started.walk.symbol(callee).0)
+                        && !readying.contains(&callee)
+                    {
+                        readying.push(callee);
+                    }
+                }
+            }
+        }
+        self.publication_with_native(symbol, values, needs_native)
+    }
+
     fn watch(&self) -> &dyn Watch {
         self.front.watch()
     }
@@ -5379,38 +5688,108 @@ impl<'a> Needs<'a> {
                         self.failed(need, out).map(|()| true)
                     }
                     Resolved::Record { key, record, declares, data, named, sent } => {
-                        // Lazy native library first: must load before any foreign `Data`/`Publish`.
-                        if needs_native {
-                            self.flush_pending_native(out)?;
-                        }
-                        // The bytes first: nothing may name a record before its bytes.
-                        self.send(sent, out)?;
-                        self.resolved += 1;
-                        if !values.is_empty() {
-                            self.positioned.insert(record.0, values);
-                        }
-                        let slot = self.slot_of(symbol)?;
-                        for each in declares {
-                            self.slot_of(*each)?;
-                        }
-                        self.enter(symbol, Met::Published { slot, record, key: Some(key) })?;
-                        // Published first, so the batch is what this `Publish` stood on; then
-                        // the next list's group: those data, every static named, the row
-                        // (start_list.rs version 4; run.md, "Statics in the run").
-                        self.publish(slot, record, Stands::Answered { named, data }, out)?;
-                        // Copy `named` into `self.group_named` so the mutable borrow on `resolve`
-                        // ends before calling `resolve.last_start_list_record()`.
-                        self.group_named.clear();
-                        self.group_named.extend_from_slice(named);
+                        self.emit_resolved_record(
+                            symbol,
+                            key,
+                            record,
+                            declares,
+                            data,
+                            named,
+                            sent,
+                            values,
+                            needs_native,
+                            out,
+                        )?;
                         let list_record = resolve.last_start_list_record().unwrap_or(record);
-                        let named_buf = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
-                        let res = self.first_answer(Row { symbol, key, record: list_record }, named_buf.as_slice());
-                        self.group_named = named_buf;
-                        res.map(|()| true)
+                        self.record_first_answer_named(Row { symbol, key, record: list_record }).map(|()| true)
                     }
                 }
             }
         }
+    }
+
+    /// Proactively publishes `symbol` onto `out` without a prior `Up::Need` from the child (for
+    /// PGO warm-up cache hits and completed speculative Tier-0 compiles). Non-blocking: returns
+    /// `Ok(false)` if `symbol` is already `Met::Published`/`Met::Unknown` or still `Waiting` in
+    /// `resolve`; otherwise emits `Down::Bytes`/`Declare`/`Data`/`ThreadLocals`/`Publish`/
+    /// `Positioned` onto `out`, marks `Met::Published`, and records `first_answer` for the next
+    /// start list.
+    pub(crate) fn publish_unsolicited<R: Resolve + ?Sized, A: Allocator>(
+        &mut self,
+        symbol: Symbol,
+        resolve: &mut R,
+        out: &mut std::vec::Vec<u8, A>,
+    ) -> Result<bool, ParentError> {
+        match self.met.get(&symbol.0).copied() {
+            Some(Met::Published { .. } | Met::Unknown { .. }) => Ok(false),
+            Some(Met::Declared(_)) | None => {
+                let mut values = Vec::new_in(self.alloc);
+                let mut needs_native = false;
+                match resolve.try_unsolicited_with_native(&symbol, &mut values, &mut needs_native)? {
+                    Resolved::Waiting | Resolved::Unknown => Ok(false),
+                    Resolved::Record { key, record, declares, data, named, sent } => {
+                        self.emit_resolved_record(
+                            symbol,
+                            key,
+                            record,
+                            declares,
+                            data,
+                            named,
+                            sent,
+                            values,
+                            needs_native,
+                            out,
+                        )?;
+                        let list_record = resolve.last_start_list_record().unwrap_or(record);
+                        self.record_first_answer_named(Row { symbol, key, record: list_record }).map(|()| true)
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one shared writer for Needs::answer and Needs::publish_unsolicited")]
+    fn emit_resolved_record<A: Allocator>(
+        &mut self,
+        symbol: Symbol,
+        key: CodeKey,
+        record: RecordId,
+        declares: &[Symbol],
+        data: &[Datum],
+        named: &[Symbol],
+        sent: Sent<'_>,
+        values: AVec<'a, u8>,
+        needs_native: bool,
+        out: &mut std::vec::Vec<u8, A>,
+    ) -> Result<(), ParentError> {
+        // Lazy native library first: must load before any foreign `Data`/`Publish`.
+        if needs_native {
+            self.flush_pending_native(out)?;
+        }
+        // The bytes first: nothing may name a record before its bytes.
+        self.send(sent, out)?;
+        self.resolved += 1;
+        if !values.is_empty() {
+            self.positioned.insert(record.0, values);
+        }
+        let slot = self.slot_of(symbol)?;
+        for each in declares {
+            self.slot_of(*each)?;
+        }
+        self.enter(symbol, Met::Published { slot, record, key: Some(key) })?;
+        // Published first, so the batch is what this `Publish` stood on; then copy `named` into
+        // `self.group_named` so the mutable borrow on `resolve` ends before `last_start_list_record`.
+        self.publish(slot, record, Stands::Answered { named, data }, out)?;
+        self.group_named.clear();
+        self.group_named.extend_from_slice(named);
+        Ok(())
+    }
+
+    fn record_first_answer_named(&mut self, row: Row) -> Result<(), ParentError> {
+        let named_buf = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
+        let res = self.first_answer(row, named_buf.as_slice());
+        self.group_named = named_buf;
+        res
     }
 
     fn failed<A: Allocator>(&mut self, need: Needed, out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {

@@ -83,10 +83,9 @@ mod unix {
     #[cfg(not(target_os = "linux"))]
     /// One `wait4` of `pid`, blocking until it exits: its status and what it used. `EINTR` is
     /// the caller's to retry.
-    pub(crate) fn wait4(pid: pid_t) -> io::Result<(c_int, libc::rusage)> {
+    pub(crate) fn wait4(pid: pid_t) -> io::Result<(c_int, blaze_sys::posix::thread::rusage)> {
         let mut status = 0;
-        // SAFETY: `rusage` is a C struct of integers, for which all-zero bytes is a valid value.
-        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
+        let mut rusage = blaze_sys::posix::thread::rusage::default();
         // SAFETY: `status` and `rusage` are live locals the call writes and does not keep; a
         // pid that is not a child fails with `ECHILD`, touching neither.
         let reaped = unsafe { proc::wait4(pid, &mut status, 0, (&raw mut rusage).cast()) };
@@ -199,37 +198,19 @@ mod unix {
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
-    /// Reinterprets one C ABI mirror struct `A` as its identical-layout counterpart `B` without
-    /// `core::mem::transmute`, proving identical size and alignment at compile time.
-    ///
-    /// # Safety
-    /// `A` and `B` must be ABI-identical C layout mirrors whose bit representation of `src` is a
-    /// valid initialized `B`.
-    #[inline]
-    unsafe fn abi_mirror<A: Copy, B: Copy>(src: A) -> B {
-        const {
-            assert!(size_of::<A>() == size_of::<B>(), "C ABI mirror size mismatch");
-            assert!(align_of::<A>() == align_of::<B>(), "C ABI mirror align mismatch");
-        }
-        // SAFETY: `A` and `B` have identical compile-time-verified size & alignment and caller
-        // guarantees `src` is a valid initialized bit representation of `B`.
-        unsafe { core::ptr::read((&raw const src).cast::<B>()) }
-    }
-
     /// The `timespec` of `seconds` and `nanos` (below 10^9).
-    pub(crate) fn timespec(seconds: blaze_sys::posix::types::time_t, nanos: u32) -> libc::timespec {
+    pub(crate) fn timespec(seconds: blaze_sys::posix::types::time_t, nanos: u32) -> blaze_sys::Timespec {
         debug_assert!(nanos < 1_000_000_000);
-        libc::timespec { tv_sec: seconds, tv_nsec: i64::from(nanos) }
+        blaze_sys::Timespec { sec: seconds, nsec: i64::from(nanos) }
     }
 
     /// The access and modification times of `path` (relative to the working directory, a link
     /// followed) set to `times`, in that order: one `utimensat`.
-    pub(crate) fn utimens(path: &CStr, times: &[libc::timespec; 2]) -> io::Result<()> {
+    pub(crate) fn utimens(path: &CStr, times: &[blaze_sys::Timespec; 2]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             use blaze_sys::linux::{AtFlags, CWD, FileTime};
-            let [access, modified] =
-                times.map(|t| FileTime::At(blaze_sys::Timespec { sec: t.tv_sec, nsec: t.tv_nsec }));
+            let [access, modified] = times.map(FileTime::At);
             blaze_sys::linux::utimensat(
                 CWD, blaze_sys::Path::new(path), access, modified, AtFlags::NONE,
             )
@@ -258,17 +239,15 @@ mod unix {
 
     /// The `stat` of `name` relative to the directory `dir`, not followed through a symlink.
     #[inline]
-    pub(crate) fn stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    pub(crate) fn stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<proc::stat> {
         #[cfg(target_os = "linux")]
         let flags = blaze_sys::linux::AtFlags::NO_FOLLOW.bits() as i32;
         #[cfg(target_os = "macos")]
         let flags = blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW;
-        let stat = blaze_sys::posix::proc::stat_at(
+        proc::stat_at(
             blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(name), flags,
         )
-        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
-        // SAFETY: both stat types have the target's C stat layout and integer fields.
-        Ok(unsafe { abi_mirror(stat) })
+        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `target`, a new empty file, made to share `source`'s blocks: `FICLONE`.
@@ -282,19 +261,19 @@ mod unix {
 
     /// The `statfs` of the file system that holds `path`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn statfs(path: &CStr) -> io::Result<libc::statfs> {
+    pub(crate) fn statfs(path: &CStr) -> io::Result<proc::statfs> {
         #[cfg(target_os = "linux")]
-        let stat = blaze_sys::linux::task::statfs(blaze_sys::Path::new(path))
-            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+        {
+            blaze_sys::linux::task::statfs(blaze_sys::Path::new(path))
+                .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        }
         #[cfg(target_os = "macos")]
-        let stat = {
-            let mut stat = blaze_sys::posix::proc::statfs::zeroed();
+        {
+            let mut stat = proc::statfs::zeroed();
             // SAFETY: path is NUL-terminated and stat is writable for one C statfs.
-            checked(unsafe { blaze_sys::posix::proc::statfs(path.as_ptr(), (&raw mut stat).cast()) })?;
-            stat
-        };
-        // SAFETY: both statfs types represent the target's C statfs, with the same fields and layout.
-        Ok(unsafe { abi_mirror(stat) })
+            checked(unsafe { proc::statfs(path.as_ptr(), (&raw mut stat).cast()) })?;
+            Ok(stat)
+        }
     }
 
     /// `to` made a clone of the open file `from` (`fclonefileat`, no flags).
@@ -450,12 +429,9 @@ mod unix {
 
     /// The running kernel's `uname`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn uname() -> io::Result<libc::utsname> {
-        let name = blaze_sys::linux::host::uname()
-            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
-        // SAFETY: both Linux utsname structures are the kernel's six consecutive 65-byte
-        // character arrays. All bytes are initialized and valid in either signedness.
-        Ok(unsafe { abi_mirror(name) })
+    pub(crate) fn uname() -> io::Result<blaze_sys::linux::host::Utsname> {
+        blaze_sys::linux::host::uname()
+            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `pid`'s physical footprint now and the most it has been: `proc_pid_rusage`'s
@@ -487,9 +463,7 @@ mod unix {
         let read = std::fs::File::open("/proc/self/statm")?.read(&mut bytes)?;
         let text = core::str::from_utf8(&bytes[..read]).map_err(|_| invalid())?;
         let pages: u64 = text.split_ascii_whitespace().nth(1).and_then(|n| n.parse().ok()).ok_or_else(invalid)?;
-        // SAFETY: no arguments and no memory; -1 is its failure.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = u64::try_from(page).map_err(|_| io::Error::last_os_error())?;
+        let page = blaze_mem::page_size() as u64;
         let usage = blaze_sys::linux::getrusage(blaze_sys::linux::Who::Process)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
         let most = u64::try_from(usage.max_rss_kb).unwrap_or(0).saturating_mul(1024);

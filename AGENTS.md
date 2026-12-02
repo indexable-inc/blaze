@@ -10,28 +10,27 @@ and execution at the hardware's floor.
   remote/P2P cache (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache, allocate, or
   invalidate at crate granularity. Target 128-core servers and Apple Silicon Macs with
   cross-worktree sharing.
-- **LLM-first tooling:** weigh tradeoffs by model costs (hidden state, unchecked mistakes, wasted
-  turns), never typing effort. Use `blaze query`
-  (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-  `blaze prof` before grepping; design `-p` queries & CBOR/JSON output.
+- **LLM-first tooling:** weigh model costs (hidden state, wasted turns), not typing.
+  Schema/SDK-first (typed ADT via `bstd::data::decode_strict`, Rust/TS/Py SDKs,
+  `blaze-tab`/Parquet), NOT CLI-flag-first; use `blaze query`/`inspect`/`codemod`/`prof` first.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records
   written once, read in place (page cache only); stateless commands + expiry helper; forward wake
-  (no dep graph); **JIT-first:** slot-based JIT + persisted `CodeRecord`s + PGO (`BPG1`) for
-  `build`/`run`/`test`/dogfooding (`--aot-experimental` opt-in only); opt-in `std`; no migration.
+  (no dep graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all`
+  (eager parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
   unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
   + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
 - **Autonomy:** Fix suboptimal code on sight and admin-merge verified PRs; stop only for contested
-  tradeoffs or irreversible changes. Pick the best long-run design; show effort as `[████████░░]`.
+  tradeoffs or irreversible changes. Pick the best long-run design; rank options with Effort &
+  Impact bars (`Effort [███░░░░░░░] · Impact [█████████░]`).
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
 - **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct
-  read/edit/search/shell calls (delegate all reading, research, planning, editing, builds, tests,
-  and PR landing so root context stays tiny & responsive). **Subagents:** read
-  `.agents/skills/must_read_blaze/SKILL.md` & `agents/LIVE_REALITY.md`; log gaps in
-  `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
-  [README](docs/README.md), `.agents/skills/` (`authoring-prompts` for rules/skills).
+  read/edit/search/shell. **Subagents:** read `.agents/skills/must_read_blaze/SKILL.md` &
+  `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs:
+  [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`
+  (`authoring-prompts`).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests
   core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0:
   `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively
@@ -41,7 +40,7 @@ and execution at the hardware's floor.
 
 ## Core Rules
 
-The 42 rules below apply to every task. All 83 rules, in full, are in the skill each heading names
+The 44 rules below apply to every task. All 83 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 96, and each of the 13
 merged numbers points at the rule that absorbed it. To change a rule, edit
 `scripts/src/bin/rules.rs` and run `write`.
@@ -62,7 +61,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
 ### Runtime code (skill `runtime-code`)
-- **3. no-fallback**: No fallback, legacy module, or retry: keep one best path; stop with an error naming what/where.
+- **3. no-fallback**: No fallback, legacy module, retry, or stub: always refuse unbuilt stubs; error naming what/where.
 - **14. sans-io-cores**: Put all logic in `#![blaze::sans_io]` cores over standard structures under thin drivers.
 - **18. bounded-progress**: Bound every wait (deadline via `blaze_core::wait` + named span), retry, table, and frame.
 - **20. panics-fail-one-job**: A panic fails its own job with a typed error; the rest of the build goes on.
@@ -82,8 +81,8 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
 
 ### Design and changing code (skill `changing-code`)
-- **24. whole-ports**: Break & delete replaced APIs/legacy modules completely; LLMs make whole-tree refactors fast/atomic.
-- **30. one-concept-one-home**: DRY: one home per concept, path, constant & helper (`tools/homes.txt`); gate checks enforce it.
+- **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
+- **30. one-concept-one-home**: DRY: one canonical name & home per concept/flag/API/path (`tools/homes.txt`); zero aliases.
 - **54. guard-the-cause**: 5-Whys before refactoring: never bend code around a tool/symptom; fix the root cause class.
 - **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
@@ -95,7 +94,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **96. refactor-friction-by-construction**: After any research or change, refactor reading friction & fragile invariants by construction.
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: Pinned nightly rustc builds core; blaze JIT+PGO runs/tests/dogfoods all else (--aot-experimental).
+- **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
 - **48. agents-are-a-cost**: Root coordinator: ONLY subagents (no read/edit/search/shell); fan out write-only lanes + verifier.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
@@ -106,6 +105,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **41. docs-say-what-they-are**: Names and front matter state the exact role/action (current|plan|record|superseded); no vague nouns.
+- **42. scripts-take-typed-input**: Schema/SDK-first, NOT CLI-flag-first: 1 strict ADT + Rust/TS/Py SDKs + blaze-tab/Parquet; thin CLI.
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.
 - **94. fraction-for-progress**: Write progress/phase/step numbers as plain fractions (`2/5`, never bare codes like `W6`/`P2-A`).
 
@@ -118,9 +118,9 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   trait resolution, MIR passes, borrowck, linking), unless rustc is wrong there, the change says so
   and a test shows it. Refusing a rustc soundness hole by name is correct; an opt-in extension
   changes no program that does not use it.
-- **Fallbacks.** Flag a fallback or a retry: another route taken quietly when blaze can't do
-  something (rustc or cargo, a whole rebuild for a refused patch, a slower backend, an older record,
-  a second try). Safe path: an error naming what and where.
+- **Fallbacks.** Flag any fallback, stub, alias, or retry: a quiet alternative when blaze can't do
+  something (rustc/cargo, unbuilt trap stub, compat flag/API alias, full rebuild for refused patch,
+  slower backend, older record, second try). Safe path: an error naming what and where.
 - **Keys.** Flag a key that misses an input of its value (the text, what a name resolves to, cfg,
   features, target, toolchain, a type's layout, a late input such as `env!`) or holds anything of
   the machine (a path, a host name, a time, an address).

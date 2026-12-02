@@ -27,7 +27,7 @@
 //! `wait/tests.rs` runs this driver, its absolute times and its reading of each call's error,
 //! against the simulated kernel the cores are proven on; [`Kernel`] is the real one.
 
-use blaze_sys::{Errno, Fd, Timespec, linux, posix::proc};
+use blaze_sys::{Errno, Fd, Timespec, linux};
 use core::ffi::{c_int, c_short};
 use std::{
     io,
@@ -209,10 +209,6 @@ impl<S: ChildCalls> Children for Direct<'_, S> {
 /// The real kernel's calls.
 pub(crate) struct Kernel;
 
-fn errno() -> io::Error {
-    io::Error::last_os_error()
-}
-
 /// `CLOCK_MONOTONIC` now.
 fn monotonic() -> io::Result<Duration> {
     let now = linux::clock_gettime(linux::ClockId::Monotonic)
@@ -302,22 +298,16 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
 }
 
 impl ChildCalls for Kernel {
-    type Reaped = (c_int, libc::rusage);
+    type Reaped = (c_int, linux::Rusage);
     type Pidfd = OwnedFd;
 
     fn reap_now(&self, pid: i32) -> io::Result<Option<Self::Reaped>> {
-        let mut status = 0;
-        // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
-            // SAFETY: live locals the call writes and does not keep.
-            let reaped = unsafe { libc::wait4(pid, &mut status, proc::WNOHANG, &mut rusage) };
-            match reaped {
-                0 => return Ok(None),
-                n if n == pid => return Ok(Some((status, rusage))),
-                _ if errno().raw_os_error() == Some(i32::from(Errno::Intr.raw())) => {}
-                _ => return Err(errno()),
+            match linux::wait4_now(pid) {
+                Ok(reaped) => return Ok(reaped),
+                Err(Errno::Intr) => {}
+                Err(error) => return Err(io::Error::from_raw_os_error(i32::from(error.raw()))),
             }
         }
         Err(io::Error::from_raw_os_error(i32::from(Errno::Intr.raw())))
@@ -395,7 +385,10 @@ mod tests {
     //! the ring's): a park woken, one that ends at its deadline, one a signal interrupts, a
     //! child's exit waited for past a deadline and to its end, a poll and a sleep.
 
-    use blaze_sys::posix::signal::{SIGKILL, SIGUSR2};
+    use blaze_sys::posix::{
+        proc,
+        signal::{SIGKILL, SIGUSR2},
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

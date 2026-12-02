@@ -143,6 +143,14 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec {
+        long: "allow-unsafe-script",
+        value_name: "PKG",
+        multiple: true,
+        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
+    OptSpec {
         long: "color",
         value_name: "WHEN",
         help: "Colorize diagnostics",
@@ -219,18 +227,18 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "compile-all",
+        help: "Eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking)",
+        ..
+    },
+    FlagSpec {
         long: "aot-experimental",
-        help: "Experimental: opt-in standalone AOT native executable export (no blaze runtime needed; default is slot-based JIT + persisted PGO)",
+        help: "Experimental: opt-in standalone Mach-O/ELF native binary export via ThinLTO + linking (no blaze runtime needed; default is lazy slot-based JIT + persisted PGO)",
         ..
     },
     FlagSpec {
         long: "opt-all",
         help: "Optimize all functions with Sota in `--aot-experimental` (default optimizes hot/PGO paths only)",
-        ..
-    },
-    FlagSpec {
-        long: "deny-stubs",
-        help: "Fail `blaze build --aot-experimental` right after walk if any unbuilt stub is emitted",
         ..
     },
     FlagSpec {
@@ -286,6 +294,14 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability shorthand (e.g. `all`, `net`, `fs=ro:.`, `time`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "allow-unsafe-script",
+        value_name: "PKG",
+        multiple: true,
+        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
     OptSpec { long: "target", value_name: "TRIPLE", help: "Build target triple (native)", .. },
@@ -416,6 +432,14 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
+    OptSpec {
+        long: "allow-unsafe-script",
+        value_name: "PKG",
+        multiple: true,
+        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "color",
@@ -541,6 +565,14 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "allow-unsafe-script",
+        value_name: "PKG",
+        multiple: true,
+        help: "Allow `unsafe` in a package's build script or proc-macro (repeatable; `pkg` or `pkg@version`)",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -1571,12 +1603,11 @@ mod tests {
         assert_eq!(jit.opt("output"), Some("./app"));
 
         let Ok(ParseOutcome::Matched(aot)) =
-            parse_in(&BLAZE_APP, &["build", "--aot-experimental", "--deny-stubs", "-r", "-o", "./app"], alloc)
+            parse_in(&BLAZE_APP, &["build", "--aot-experimental", "-r", "-o", "./app"], alloc)
         else {
-            panic!("expected Matched for build --aot-experimental --deny-stubs -r");
+            panic!("expected Matched for build --aot-experimental -r");
         };
         assert!(aot.flag("aot-experimental"));
-        assert!(aot.flag("deny-stubs"));
         assert!(aot.flag("release"));
 
         assert!(matches!(
@@ -1587,17 +1618,81 @@ mod tests {
             parse_in(&BLAZE_APP, &["build", "--standalone", "-o", "./app"], alloc),
             Err(CliError::UnknownFlag { flag: "standalone", .. })
         ));
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["build", "--deny-stubs"], alloc),
+            Err(CliError::UnknownFlag { flag: "deny-stubs", .. })
+        ));
 
         let build = find_subcommand("build").expect("build subcommand");
         let help = format_help_with_path_in(build.spec, &["blaze", "build"], false, alloc)
             .expect("render build help");
         assert!(help.as_str().contains("--jit"));
+        assert!(help.as_str().contains("--compile-all"));
         assert!(help.as_str().contains("--aot-experimental"));
-        assert!(help.as_str().contains("--deny-stubs"));
+        assert!(!help.as_str().contains("--deny-stubs"));
         assert!(help.as_str().contains("--allow-unsafe"));
+        assert!(help.as_str().contains("--allow-unsafe-script <PKG>"));
         assert!(help.as_str().contains("--grants <SPEC>"));
         assert!(help.as_str().contains("--grant <SPEC>"));
         assert!(!help.as_str().contains("--standalone"));
+    }
+
+    #[test]
+    fn build_compile_all_rejects_deny_stubs_and_parses_allow_unsafe_script() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Matched(eager_build)) =
+            parse_in(&BLAZE_APP, &["build", "--compile-all"], alloc)
+        else {
+            panic!("expected Matched for build --compile-all");
+        };
+        assert!(eager_build.flag("compile-all"));
+        assert!(!eager_build.flag("jit"));
+        assert!(!eager_build.flag("aot-experimental"));
+
+        let Ok(ParseOutcome::Matched(jit_eager_build)) =
+            parse_in(&BLAZE_APP, &["build", "--jit", "--compile-all"], alloc)
+        else {
+            panic!("expected Matched for build --jit --compile-all");
+        };
+        assert!(jit_eager_build.flag("jit"));
+        assert!(jit_eager_build.flag("compile-all"));
+        assert!(!jit_eager_build.flag("aot-experimental"));
+
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["build", "--deny-stubs"], alloc),
+            Err(CliError::UnknownFlag { flag: "deny-stubs", .. })
+        ));
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["build", "--aot-experimental", "--deny-stubs"], alloc),
+            Err(CliError::UnknownFlag { flag: "deny-stubs", .. })
+        ));
+
+        for sub in ["check", "build", "run", "test"] {
+            let Ok(ParseOutcome::Matched(parsed)) = parse_in(
+                &BLAZE_APP,
+                &[sub, "--allow-unsafe-script", "foo", "--allow-unsafe-script", "bar"],
+                alloc,
+            ) else {
+                panic!("expected Matched for {sub} --allow-unsafe-script");
+            };
+            let allowed = parsed
+                .opt_all("allow-unsafe-script", alloc)
+                .expect("allow-unsafe-script");
+            assert_eq!(allowed.as_slice(), &["foo", "bar"]);
+        }
+
+        let Ok(ParseOutcome::Matched(pinned)) = parse_in(
+            &BLAZE_APP,
+            &["build", "--allow-unsafe-script", "foo@1.2.3", "--allow-unsafe-script", "bar"],
+            alloc,
+        ) else {
+            panic!("expected Matched for build --allow-unsafe-script pkg@version");
+        };
+        let allowed = pinned
+            .opt_all("allow-unsafe-script", alloc)
+            .expect("allow-unsafe-script");
+        assert_eq!(allowed.as_slice(), &["foo@1.2.3", "bar"]);
     }
 
     #[test]

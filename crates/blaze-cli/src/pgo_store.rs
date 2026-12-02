@@ -19,7 +19,7 @@ use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_lir::body::BodyId;
 use blaze_lir::pgo::{BodyWeight, PgoRecordError, PgoSiteTable};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec};
 
 use crate::store::plain_place::StoreAlloc;
 
@@ -34,6 +34,9 @@ const JIT_EXECUTED_BODY_WEIGHT: u64 = 100;
 /// Weight awarded to each function promoted to SOTA (or observed hot) during one JIT run so
 /// cross-run PGO prioritizes hot functions for speculative compile and proactive SOTA promotion.
 pub(crate) const JIT_HOT_BODY_WEIGHT: u64 = 1000;
+
+/// Minimum decayed `BPG1` body weight eligible for PGO-guided startup JIT warm-up.
+pub(crate) const PGO_WARMUP_MIN_WEIGHT: u64 = 1;
 
 /// Minimum decayed `BPG1` body weight for proactive startup Tier-1 SOTA promotion without
 /// waiting for `TIER_UP_CALL_THRESHOLD` runtime calls.
@@ -65,6 +68,8 @@ impl fmt::Display for PgoStoreError {
         }
     }
 }
+
+impl core::error::Error for PgoStoreError {}
 
 /// Loads the persisted `BPG1` PGO record bytes (and its record key, for GC rooting) pointed to by
 /// `ptr_key`, returning `Ok(None)` when no profile has been recorded yet or its target expired.
@@ -125,18 +130,34 @@ pub(crate) fn merge_jit_weighted<'a>(
     Ok(merged.encode(alloc))
 }
 
+/// Decodes `bpg1_bytes` into a deterministically ordered list of `(symbol, weight)` entries
+/// with `weight >= PGO_WARMUP_MIN_WEIGHT`, sorted descending by weight with lexicographic symbol
+/// tie-breaking. Refuses corrupt `BPG1` records (Rule 3).
+pub(crate) fn pgo_body_entries_in<'a>(
+    bpg1_bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, ([u8; 32], u64)>, PgoRecordError> {
+    let table = PgoSiteTable::decode(bpg1_bytes, alloc)?;
+    let mut entries: AVec<'a, ([u8; 32], u64)> = Vec::new_in(alloc);
+    for entry in table.body_entries() {
+        if entry.weight >= PGO_WARMUP_MIN_WEIGHT {
+            entries.push((entry.body.0, entry.weight));
+        }
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(entries)
+}
+
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
 /// speculative scheduling and proactive SOTA promotion (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(
     bpg1_bytes: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<ByHash<[u8; 32], u64, Alloc<'a>>, PgoRecordError> {
-    let table = PgoSiteTable::decode(bpg1_bytes, alloc)?;
+    let entries = pgo_body_entries_in(bpg1_bytes, alloc)?;
     let mut map: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
-    for entry in table.body_entries() {
-        if entry.weight > 0 {
-            map.insert(entry.body.0, entry.weight);
-        }
+    for (sym, weight) in entries {
+        map.insert(sym, weight);
     }
     Ok(map)
 }
@@ -276,5 +297,50 @@ mod tests {
 
         // Corrupt bytes refused by `hot_symbols_in`.
         assert!(hot_symbols_in(&bytes2[..bytes2.len() - 1], alloc).is_err());
+    }
+
+    #[test]
+    fn pgo_body_entries_orders_deterministically_and_refuses_corrupt_bpg1() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sym_zero = [0x01; 32];
+        let sym_tie_hi = [0x40; 32];
+        let sym_tie_lo = [0x20; 32];
+        let sym_hot = [0x99; 32];
+        let sym_warm = [0x10; 32];
+
+        let table = PgoSiteTable::new_in(
+            &[],
+            &[
+                BodyWeight { body: BodyId(sym_zero), weight: 0 },
+                BodyWeight { body: BodyId(sym_tie_hi), weight: 500 },
+                BodyWeight { body: BodyId(sym_warm), weight: PGO_WARMUP_MIN_WEIGHT },
+                BodyWeight { body: BodyId(sym_hot), weight: 1200 },
+                BodyWeight { body: BodyId(sym_tie_lo), weight: 500 },
+            ],
+            1,
+            alloc,
+        );
+        let encoded = table.encode(alloc);
+
+        let entries = pgo_body_entries_in(encoded.as_slice(), alloc).expect("decode valid BPG1");
+        assert_eq!(
+            entries.as_slice(),
+            &[
+                (sym_hot, 1200),
+                (sym_tie_lo, 500),
+                (sym_tie_hi, 500),
+                (sym_warm, PGO_WARMUP_MIN_WEIGHT),
+            ],
+            "entries must filter < PGO_WARMUP_MIN_WEIGHT and sort (weight DESC, symbol ASC)"
+        );
+
+        // Corrupt magic, truncated payload, and flipped digest byte must all be refused (Rule 3).
+        assert!(pgo_body_entries_in(b"NOPE", alloc).is_err());
+        assert!(pgo_body_entries_in(&encoded[..encoded.len() - 1], alloc).is_err());
+        let mut flipped = Vec::new_in(alloc);
+        flipped.extend_from_slice(encoded.as_slice());
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x5A;
+        assert!(pgo_body_entries_in(flipped.as_slice(), alloc).is_err());
     }
 }

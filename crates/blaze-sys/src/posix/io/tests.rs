@@ -43,6 +43,7 @@ fn the_constants_are_libcs() {
         ("O_DIRECTORY", OpenFlags::DIRECTORY.bits() as i64, libc::O_DIRECTORY as i64),
         ("O_NOFOLLOW", OpenFlags::NO_FOLLOW.bits() as i64, libc::O_NOFOLLOW as i64),
         ("O_CLOEXEC", OpenFlags::CLOSE_ON_EXEC.bits() as i64, libc::O_CLOEXEC as i64),
+        ("O_ACCMODE", O_ACCMODE as i64, libc::O_ACCMODE as i64),
         ("AT_FDCWD", CWD.raw() as i64, libc::AT_FDCWD as i64),
         ("F_DUPFD", fd::F_DUPFD as i64, libc::F_DUPFD as i64),
         ("F_GETFD", fd::F_GETFD as i64, libc::F_GETFD as i64),
@@ -97,6 +98,13 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
         ("IN_Q_OVERFLOW", InotifyMask::OVERFLOW.bits() as i64, libc::IN_Q_OVERFLOW as i64),
         ("IN_IGNORED", InotifyMask::IGNORED.bits() as i64, libc::IN_IGNORED as i64),
         ("IN_ISDIR", InotifyMask::IS_DIR.bits() as i64, libc::IN_ISDIR as i64),
+        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
+        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
+        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
+        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
+        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
+        ("CLOCK_MONOTONIC_COARSE", CLOCK_MONOTONIC_COARSE as i64, libc::CLOCK_MONOTONIC_COARSE as i64),
+        ("CLOCK_BOOTTIME", CLOCK_BOOTTIME as i64, libc::CLOCK_BOOTTIME as i64),
     ]
 }
 
@@ -142,18 +150,21 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
         ("F_PREALLOCATE", fd::F_PREALLOCATE as i64, libc::F_PREALLOCATE as i64),
         ("F_RDADVISE", fd::F_RDADVISE as i64, libc::F_RDADVISE as i64),
         ("F_NOCACHE", fd::F_NOCACHE as i64, libc::F_NOCACHE as i64),
+        ("F_GETPATH", F_GETPATH as i64, libc::F_GETPATH as i64),
         ("F_FULLFSYNC", fd::F_FULLFSYNC as i64, libc::F_FULLFSYNC as i64),
         ("F_BARRIERFSYNC", fd::F_BARRIERFSYNC as i64, libc::F_BARRIERFSYNC as i64),
         ("F_ALLOCATECONTIG", AllocateFlags::CONTIGUOUS.bits() as i64, libc::F_ALLOCATECONTIG as i64),
         ("F_ALLOCATEALL", AllocateFlags::ALL.bits() as i64, libc::F_ALLOCATEALL as i64),
         ("F_PEOFPOSMODE", PosMode::PHYSICAL_END.0 as i64, libc::F_PEOFPOSMODE as i64),
         ("F_VOLPOSMODE", PosMode::VOLUME.0 as i64, libc::F_VOLPOSMODE as i64),
-        ("CLOCK_REALTIME", ClockId::Realtime.raw() as i64, libc::CLOCK_REALTIME as i64),
-        ("CLOCK_MONOTONIC", ClockId::Monotonic.raw() as i64, libc::CLOCK_MONOTONIC as i64),
-        ("CLOCK_MONOTONIC_RAW", ClockId::MonotonicRaw.raw() as i64, libc::CLOCK_MONOTONIC_RAW as i64),
-        ("CLOCK_UPTIME_RAW", ClockId::UptimeRaw.raw() as i64, libc::CLOCK_UPTIME_RAW as i64),
-        ("CLOCK_PROCESS_CPUTIME_ID", ClockId::ProcessCpu.raw() as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
-        ("CLOCK_THREAD_CPUTIME_ID", ClockId::ThreadCpu.raw() as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
+        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
+        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
+        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
+        ("CLOCK_MONOTONIC_RAW_APPROX", CLOCK_MONOTONIC_RAW_APPROX as i64, libc::CLOCK_MONOTONIC_RAW_APPROX as i64),
+        ("CLOCK_UPTIME_RAW", CLOCK_UPTIME_RAW as i64, libc::CLOCK_UPTIME_RAW as i64),
+        ("CLOCK_UPTIME_RAW_APPROX", CLOCK_UPTIME_RAW_APPROX as i64, libc::CLOCK_UPTIME_RAW_APPROX as i64),
+        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
+        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
     ]
 }
 
@@ -422,4 +433,31 @@ fn a_memfd_takes_seals() {
     ftruncate(file.fd(), 4096).unwrap();
     add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)).unwrap();
     assert_eq!(ftruncate(file.fd(), 8192), Err(crate::Errno::Perm));
+}
+
+/// `fcntl_getpath` resolves the path of an open descriptor on macOS.
+#[cfg(target_os = "macos")]
+#[test]
+fn fcntl_getpath_reads_open_file_path() {
+    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
+    let mut buf = [0u8; crate::posix::proc::PATH_MAX as usize];
+    let len = fcntl_getpath(file.fd(), &mut buf).unwrap();
+    assert!(len > 0 && buf[len] == 0);
+    assert!(buf[..len].ends_with(b"/bin/sh"), "unexpected path: {:?}", core::str::from_utf8(&buf[..len]));
+}
+
+/// `pread_uninit` reads the same bytes as `pread` into an uninitialized buffer.
+#[test]
+fn pread_uninit_reads_into_uninit_buffer() {
+    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
+    let mut init_buf = [0u8; 16];
+    let n_init = pread(file.fd(), &mut init_buf, 0).unwrap();
+    let mut uninit_buf = [core::mem::MaybeUninit::<u8>::uninit(); 16];
+    let n_uninit = pread_uninit(file.fd(), &mut uninit_buf, 0).unwrap();
+    assert_eq!(n_init, n_uninit);
+    assert!(n_uninit > 0);
+    for i in 0..n_uninit {
+        // SAFETY: `pread_uninit` initialized the first `n_uninit` bytes of `uninit_buf`.
+        assert_eq!(unsafe { uninit_buf[i].assume_init() }, init_buf[i]);
+    }
 }

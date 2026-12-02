@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use blaze_sys::posix::{io, net, thread, types};
+use blaze_sys::posix::{io, net, signal, thread, types};
 use blaze_sys::{Errno as SysErrno, Fd, Timespec};
 
 use crate::{Access, Error};
@@ -20,6 +20,7 @@ use crate::{Access, Error};
 /// The most descriptors one message carries.
 pub(crate) const MOST_FDS: usize = 8;
 
+#[cfg(any(test, target_os = "macos"))]
 fn os(what: &str) -> Error {
     Error::new(format!("{what}: {}", std::io::Error::last_os_error()))
 }
@@ -228,31 +229,18 @@ impl Stream {
     /// to interleave.
     fn ring(&self) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
+        let flags = net::MsgFlags::NO_SIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = net::MsgFlags::NONE;
         loop {
-            match net::send(Fd::new(self.fd.as_raw_fd()), &[1], net::MsgFlags::NO_SIGNAL) {
+            match net::send(Fd::new(self.fd.as_raw_fd()), &[1], flags) {
                 Ok(1) => return Ok(()),
-                Ok(_) => return Err(os("ringing the daemon")),
+                Ok(_) => return Err(Error::new("ringing the daemon: sent 0 bytes")),
                 Err(SysErrno::Intr) => continue,
                 Err(errno) => {
                     let error = std::io::Error::from_raw_os_error(errno.raw().into());
                     return Err(Error::new(format!("ringing the daemon: {error}")));
                 }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let flags = 0;
-            let byte = [1u8];
-            loop {
-                // SAFETY: one byte of a live array, to the open socket this stream owns.
-                let sent = unsafe { libc::send(self.fd.as_raw_fd(), byte.as_ptr().cast(), 1, flags) };
-                if sent == 1 {
-                    return Ok(());
-                }
-                if sent < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(os("ringing the daemon"));
             }
         }
     }
@@ -308,15 +296,16 @@ impl Errno {
 impl Drop for Errno {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        // SAFETY: the calling thread's `errno`, a live thread-local `int`.
+        // SAFETY: `__errno_location` returns a valid pointer to the calling thread's live
+        // thread-local `errno` cell.
         unsafe {
-            *libc::__errno_location() = self.0;
+            *signal::__errno_location() = self.0;
         }
         #[cfg(target_os = "macos")]
         {
-            // SAFETY: the calling thread's `errno`, a live thread-local `int`.
-            let errno = unsafe { (io::real().errno)() };
-            // SAFETY: `errno` points to the calling thread's live thread-local `int`.
+            let errno = signal::errno_ptr();
+            // SAFETY: `errno_ptr` returns a valid pointer to the calling thread's live
+            // thread-local `errno` cell.
             unsafe { *errno = self.0 };
         }
     }
@@ -443,19 +432,10 @@ pub fn connect(address: &str) -> Result<Stream, Error> {
 }
 
 pub fn random(out: &mut [u8; 16]) -> Result<(), Error> {
-    #[cfg(target_os = "macos")]
-    return io::getentropy(out).map_err(|errno| {
+    io::getentropy(out).map_err(|errno| {
         let error = std::io::Error::from_raw_os_error(errno.raw().into());
         Error::new(format!("getentropy: {error}"))
-    });
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `out` is 16 writable bytes, within getentropy's limit of 256.
-        if unsafe { libc::getentropy(out.as_mut_ptr().cast(), out.len()) } != 0 {
-            return Err(os("getentropy"));
-        }
-        Ok(())
-    }
+    })
 }
 
 /// The process's global scope: what `dlsym(RTLD_DEFAULT, ..)` searches, the executable and
@@ -484,13 +464,9 @@ impl Scope {
         self.name.reserve(name.len() + 1);
         self.name.extend_from_slice(name.as_bytes());
         self.name.push(0);
-        #[cfg(target_os = "macos")]
-        // SAFETY: the loader's global scope is valid and name is NUL-terminated for the call.
-        let found = unsafe { thread::dlsym(thread::RTLD_DEFAULT, self.name.as_ptr().cast()) };
-        #[cfg(not(target_os = "macos"))]
         // SAFETY: `self.name` is NUL-terminated with no NUL before its end (checked above) and
-        // lives for the call; RTLD_DEFAULT asks the loader's global scope, which it only reads.
-        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, self.name.as_ptr().cast()) };
+        // lives for the call; `RTLD_DEFAULT` asks the loader's global scope, which it only reads.
+        let found = unsafe { thread::dlsym(thread::RTLD_DEFAULT, self.name.as_ptr().cast()) };
         Ok((!found.is_null()).then_some(found as u64))
     }
 }

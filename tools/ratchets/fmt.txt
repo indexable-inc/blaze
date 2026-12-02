@@ -180,7 +180,6 @@ blaze-url	6	3	5	12	30
 blaze-v2-proof	0	0	0	7	1
 blaze-vim	0	0	23	1	2
 blaze-vt	1	2	278	5	12
-blaze-wasi	3	0	8	14	12
 blaze-watch	20	1	88	69	75
 blaze-world	18	0	37	259	72
 blaze-zstd	1	0	9	17	4

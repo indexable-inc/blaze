@@ -1,0 +1,718 @@
+//! Unit tests, Parquet round-trip verification, `blaze-tab` parsing checks, and `blaze-sim`
+//! deterministic simulation tests with typed planted-bug controls.
+
+use core::fmt;
+
+use blaze_int::Int;
+use blaze_own::{AString, AVec, Alloc, Vec, format_in, planted::Planted};
+use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
+
+use crate::{
+    CAUSAL_SCHEMA, CausalGraph, CausalMeta, CausalParquetError, CausalPlant, CauseKind, StageKind,
+    TaskInput, attribute_causal_forest, attribute_causal_forest_planted, read_causal_parquet,
+    render_path_tab, render_summary_tab, render_top_roots_tab, render_wasted_tab,
+    write_causal_parquet,
+};
+
+fn heap() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn task<'a>(
+    task_id: u64,
+    label: &'a str,
+    crate_name: &'a str,
+    stage: StageKind,
+    cause_kind: CauseKind,
+    parent_idx: i32,
+) -> TaskInput<'a> {
+    TaskInput {
+        task_id,
+        label,
+        crate_name,
+        stage,
+        wave: 0,
+        cause_kind,
+        parent_idx,
+        definer_label: "",
+        cell_kind: "",
+        was_digest: 0,
+        now_digest: task_id.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        identical: false,
+        cells_moved: 1,
+        start_ns: 0,
+        dur_ns: 100,
+        worker_id: 0,
+        failed: false,
+    }
+}
+
+#[test]
+fn linear_chain_attribution_path_and_impact_cone() {
+    let alloc = heap();
+    let mut t0 = task(10, "Units(app)", "app", StageKind::Units, CauseKind::New, -1);
+    t0.dur_ns = 100;
+    t0.start_ns = 10;
+    t0.was_digest = 0;
+    t0.now_digest = 0x1111;
+
+    let mut t1 = task(20, "Names(app)", "app", StageKind::Names, CauseKind::ReadMoved, 0);
+    t1.definer_label = "Units(app)";
+    t1.cell_kind = "unit_graph";
+    t1.dur_ns = 250;
+    t1.start_ns = 110;
+    t1.was_digest = 0x2000;
+    t1.now_digest = 0x2222;
+    t1.wave = 1;
+
+    let mut t2 = task(30, "Bodies(app::main)", "app", StageKind::Bodies, CauseKind::KeyMoved, 1);
+    t2.definer_label = "Names(app)";
+    t2.cell_kind = "item_ns";
+    t2.dur_ns = 400;
+    t2.start_ns = 360;
+    t2.was_digest = 0x3333;
+    t2.now_digest = 0x3333;
+    t2.identical = true;
+    t2.cells_moved = 0;
+    t2.wave = 2;
+
+    let graph = attribute_causal_forest(&[t0, t1, t2], alloc);
+    assert_eq!(graph.len(), 3);
+
+    let r0 = graph.row(0).unwrap();
+    let r1 = graph.row(1).unwrap();
+    let r2 = graph.row(2).unwrap();
+
+    assert_eq!((r0.root_idx, r0.depth, r0.fanout_direct, r0.fanout_total, r0.wasted_descendants, r0.subtree_dur_ns), (0, 0, 1, 2, 1, 750));
+    assert_eq!((r1.root_idx, r1.depth, r1.fanout_direct, r1.fanout_total, r1.wasted_descendants, r1.subtree_dur_ns), (0, 1, 1, 1, 1, 650));
+    assert_eq!((r2.root_idx, r2.depth, r2.fanout_direct, r2.fanout_total, r2.wasted_descendants, r2.subtree_dur_ns), (0, 2, 0, 0, 0, 400));
+    assert_eq!(r0.root_label.as_str(), "Units(app)");
+    assert_eq!(r1.root_label.as_str(), "Units(app)");
+    assert_eq!(r2.root_label.as_str(), "Units(app)");
+
+    let path = graph.shortest_path_to(2);
+    assert_eq!(path.len(), 3);
+    assert_eq!(path[0].task_idx, 0);
+    assert_eq!(path[1].task_idx, 1);
+    assert_eq!(path[2].task_idx, 2);
+    assert_eq!(path[1].cell_kind.as_str(), "unit_graph");
+    assert_eq!(path[1].was_digest, 0x2000);
+    assert_eq!(path[1].now_digest, 0x2222);
+    assert_eq!(path[2].cell_kind.as_str(), "item_ns");
+    assert_eq!(path[2].dur_ns, 400);
+    assert!(path[2].identical);
+    assert!(graph.shortest_path_to(99).is_empty());
+
+    assert_eq!(graph.impact_cone(0).as_slice(), &[1, 2]);
+    assert_eq!(graph.impact_cone(1).as_slice(), &[2]);
+    assert!(graph.impact_cone(2).is_empty());
+    assert!(graph.impact_cone(99).is_empty());
+}
+
+#[test]
+fn forest_top_roots_tie_breaking_and_stage_cutoffs() {
+    let alloc = heap();
+
+    // Root 0: subtree_dur = 500, fanout_total = 1 (child 1)
+    let mut r0 = task(1, "RootA", "a", StageKind::Units, CauseKind::KeyMoved, -1);
+    r0.dur_ns = 200;
+    let mut c1 = task(2, "BodyA", "a", StageKind::Bodies, CauseKind::ReadMoved, 0);
+    c1.dur_ns = 300;
+    c1.identical = true;
+
+    // Root 2: subtree_dur = 500, fanout_total = 2 (children 3, 4) -> beats Root 0 on fanout_total!
+    let mut r2 = task(3, "RootB", "b", StageKind::Units, CauseKind::KeyMoved, -1);
+    r2.dur_ns = 100;
+    let mut c3 = task(4, "BodyB1", "b", StageKind::Bodies, CauseKind::ReadMoved, 2);
+    c3.dur_ns = 200;
+    c3.identical = false;
+    let mut c4 = task(5, "BodyB2", "b", StageKind::Bodies, CauseKind::ReadMoved, 2);
+    c4.dur_ns = 200;
+    c4.identical = true;
+
+    // Root 5: subtree_dur = 500, fanout_total = 1 (child 6) -> ties Root 0, loses on root_idx ASC!
+    let mut r5 = task(6, "RootC", "c", StageKind::Units, CauseKind::KeyMoved, -1);
+    r5.dur_ns = 250;
+    let mut c6 = task(7, "CodegenC", "c", StageKind::Codegen, CauseKind::Owed, 5);
+    c6.dur_ns = 250;
+    c6.identical = false;
+
+    // Root 7: subtree_dur = 900, fanout_total = 0 -> #1 overall!
+    let mut r7 = task(8, "RootHeavy", "d", StageKind::Scripts, CauseKind::New, -1);
+    r7.dur_ns = 900;
+
+    let graph = attribute_causal_forest(&[r0, c1, r2, c3, c4, r5, c6, r7], alloc);
+
+    let top_all = graph.top_roots(10);
+    assert_eq!(top_all.len(), 4);
+    assert_eq!(top_all[0].root_idx, 7);
+    assert_eq!(top_all[1].root_idx, 2);
+    assert_eq!(top_all[2].root_idx, 0);
+    assert_eq!(top_all[3].root_idx, 5);
+
+    let top2 = graph.top_roots(2);
+    assert_eq!(top2.len(), 2);
+    assert_eq!((top2[0].root_idx, top2[1].root_idx), (7, 2));
+    assert!(graph.top_roots(0).is_empty());
+
+    let cutoffs = graph.stage_cutoffs();
+    let bodies = cutoffs[StageKind::Bodies.index()];
+    assert_eq!(bodies.stage, StageKind::Bodies);
+    assert_eq!(bodies.entered, 3);
+    assert_eq!(bodies.identical, 2);
+    assert_eq!(bodies.wasted_dur_ns, 500);
+    assert_eq!(bodies.total_dur_ns, 700);
+    assert!((bodies.cutoff_pct - (200.0 / 3.0)).abs() < 1e-9);
+
+    let units = cutoffs[StageKind::Units.index()];
+    assert_eq!(units.entered, 3);
+    assert_eq!(units.identical, 0);
+    assert_eq!(units.wasted_dur_ns, 0);
+    assert_eq!(units.total_dur_ns, 550);
+    assert_eq!(units.cutoff_pct, 0.0);
+
+    let lints = cutoffs[StageKind::Lints.index()];
+    assert_eq!(lints.entered, 0);
+    assert_eq!(lints.cutoff_pct, 0.0);
+}
+
+#[test]
+fn cycle_and_invalid_parent_resilience() {
+    let alloc = heap();
+
+    // 0: self-loop
+    let t0 = task(100, "SelfLoop", "x", StageKind::Units, CauseKind::KeyMoved, 0);
+    // 1: out-of-range positive parent
+    let t1 = task(101, "OutOfRange", "x", StageKind::Names, CauseKind::ReadMoved, 500);
+    // 2: arbitrary negative parent
+    let t2 = task(102, "NegParent", "x", StageKind::Heads, CauseKind::New, -42);
+    // 3 <-> 4: 2-cycle
+    let t3 = task(103, "Cycle2A", "x", StageKind::Bodies, CauseKind::ReadMoved, 4);
+    let t4 = task(104, "Cycle2B", "x", StageKind::Bodies, CauseKind::ReadMoved, 3);
+    // 5 -> 6 -> 7 -> 8 -> 6: tail feeding into a 3-cycle
+    let t5 = task(105, "Tail", "x", StageKind::Codegen, CauseKind::Owed, 6);
+    let t6 = task(106, "Cycle3A", "x", StageKind::Bodies, CauseKind::ReadMoved, 7);
+    let t7 = task(107, "Cycle3B", "x", StageKind::Bodies, CauseKind::ReadMoved, 8);
+    let t8 = task(108, "Cycle3C", "x", StageKind::Bodies, CauseKind::ReadMoved, 6);
+
+    let graph = attribute_causal_forest(&[t0, t1, t2, t3, t4, t5, t6, t7, t8], alloc);
+    assert_eq!(graph.len(), 9);
+
+    // Self-loop, out-of-range, and negative parents are normalized to clean roots.
+    for idx in 0..3u32 {
+        let row = graph.row(idx).unwrap();
+        assert_eq!(row.parent_idx, -1);
+        assert_eq!(row.root_idx, idx);
+        assert_eq!(row.depth, 0);
+    }
+
+    // Every node in the forest must reach a real root cleanly in `depth + 1` hops without cycling.
+    for idx in 0..9u32 {
+        let row = graph.row(idx).unwrap();
+        let root_row = graph.row(row.root_idx).unwrap();
+        assert_eq!(root_row.parent_idx, -1);
+        assert_eq!(row.root_label.as_str(), root_row.label.as_str());
+
+        let path = graph.shortest_path_to(idx);
+        assert_eq!(path.len(), row.depth.widen_to::<usize>() + 1);
+        assert_eq!(path[0].task_idx, row.root_idx);
+        assert_eq!(path[path.len() - 1].task_idx, idx);
+    }
+
+    // The 3-cycle + tail component (nodes 5,6,7,8) forms one connected 4-node tree of total dur 400.
+    let tail_root = graph.row(5).unwrap().root_idx;
+    let tail_root_row = graph.row(tail_root).unwrap();
+    assert_eq!(tail_root_row.fanout_total, 3);
+    assert_eq!(tail_root_row.subtree_dur_ns, 400);
+}
+
+#[test]
+fn overbroad_cells_ranks_script_rg_hashing_235_files_first() {
+    let alloc = heap();
+    let mut labels: AVec<'_, AString<'_>> = Vec::with_capacity_in(255, alloc);
+    labels.push(AString::from_str_in("Script(rg)", alloc));
+    for i in 0..235u32 {
+        labels.push(format_in!(alloc, "Bodies(rg::file_{i})"));
+    }
+    labels.push(AString::from_str_in("Units(core)", alloc));
+    for i in 0..5u32 {
+        labels.push(format_in!(alloc, "Outlines(core::m_{i})"));
+    }
+    labels.push(AString::from_str_in("Heads(api)", alloc));
+    for i in 0..10u32 {
+        labels.push(format_in!(alloc, "Bodies(api::fn_{i})"));
+    }
+
+    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(labels.len(), alloc);
+
+    // Task 0: Script(rg) root
+    let mut script_rg = task(1, labels[0].as_str(), "rg", StageKind::Scripts, CauseKind::ReadMoved, -1);
+    script_rg.dur_ns = 5_000_000;
+    inputs.push(script_rg);
+
+    // Tasks 1..=235: 235 files rebuilt due to Script(rg) but all early-cutoff (`identical = true`).
+    for i in 0..235u32 {
+        let mut child = task(
+            u64::from(100 + i),
+            labels[1 + i.widen_to::<usize>()].as_str(),
+            "rg",
+            StageKind::Bodies,
+            CauseKind::ReadMoved,
+            0,
+        );
+        child.definer_label = "Script(rg)";
+        child.cell_kind = "script_out";
+        child.identical = true;
+        child.cells_moved = 0;
+        child.dur_ns = 1_000_000;
+        inputs.push(child);
+    }
+
+    // Secondary overbroad cell: Units(core) triggering 5 identical outlines.
+    let core_root_idx = inputs.len().narrow_or_stop::<i32>();
+    let mut core_root = task(1000, labels[236].as_str(), "core", StageKind::Units, CauseKind::KeyMoved, -1);
+    core_root.dur_ns = 200_000;
+    inputs.push(core_root);
+    for i in 0..5u32 {
+        let mut child = task(
+            u64::from(1001 + i),
+            labels[237 + i.widen_to::<usize>()].as_str(),
+            "core",
+            StageKind::Outlines,
+            CauseKind::ReadMoved,
+            core_root_idx,
+        );
+        child.definer_label = "Units(core)";
+        child.cell_kind = "cfg_env";
+        child.identical = true;
+        child.dur_ns = 500_000;
+        inputs.push(child);
+    }
+
+    // Productive cell: Heads(api) triggering 10 non-identical bodies (0 wasted).
+    let api_root_idx = inputs.len().narrow_or_stop::<i32>();
+    let mut api_root = task(2000, labels[242].as_str(), "api", StageKind::Heads, CauseKind::KeyMoved, -1);
+    api_root.dur_ns = 300_000;
+    inputs.push(api_root);
+    for i in 0..10u32 {
+        let mut child = task(
+            u64::from(2001 + i),
+            labels[243 + i.widen_to::<usize>()].as_str(),
+            "api",
+            StageKind::Bodies,
+            CauseKind::ReadMoved,
+            api_root_idx,
+        );
+        child.definer_label = "Heads(api)";
+        child.cell_kind = "item_sig";
+        child.identical = false;
+        child.dur_ns = 2_000_000;
+        inputs.push(child);
+    }
+
+    let graph = attribute_causal_forest(inputs.as_slice(), alloc);
+    let rg_row = graph.row(0).unwrap();
+    assert_eq!(rg_row.fanout_direct, 235);
+    assert_eq!(rg_row.fanout_total, 235);
+    assert_eq!(rg_row.wasted_descendants, 235);
+    assert_eq!(rg_row.subtree_dur_ns, 240_000_000);
+
+    let cells = graph.overbroad_cells(10);
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0].definer_label.as_str(), "Script(rg)");
+    assert_eq!(cells[0].cell_kind.as_str(), "script_out");
+    assert_eq!(cells[0].identical_triggers, 235);
+    assert_eq!(cells[0].triggered_total, 235);
+    assert_eq!(cells[0].wasted_dur_ns, 235_000_000);
+    assert_eq!(cells[0].waste_pct, 100.0);
+
+    assert_eq!(cells[1].definer_label.as_str(), "Units(core)");
+    assert_eq!(cells[1].cell_kind.as_str(), "cfg_env");
+    assert_eq!(cells[1].identical_triggers, 5);
+    assert_eq!(cells[1].wasted_dur_ns, 2_500_000);
+}
+
+#[test]
+fn blaze_tab_formatters_emit_compact_parseable_tables() {
+    let alloc = heap();
+    let mut t0 = task(1, "Script(rg)", "rg", StageKind::Scripts, CauseKind::KeyMoved, -1);
+    t0.dur_ns = 1_500;
+    t0.was_digest = 0x0102_0304_0506_0708;
+    t0.now_digest = 0x1112_1314_1516_1718;
+
+    let mut t1 = task(2, "Bodies(rg::cli)", "rg", StageKind::Bodies, CauseKind::ReadMoved, 0);
+    t1.definer_label = "Script(rg)";
+    t1.cell_kind = "script_out";
+    t1.dur_ns = 3_000;
+    t1.identical = true;
+    t1.was_digest = 0xaaaa_bbbb_cccc_dddd;
+    t1.now_digest = 0xaaaa_bbbb_cccc_dddd;
+
+    let graph = attribute_causal_forest(&[t0, t1], alloc);
+    let meta = CausalMeta::new(42, 4_500, 2, true);
+
+    let top_tab = render_top_roots_tab(&graph, 5, alloc).unwrap();
+    assert!(top_tab.as_str().contains("[[root_idx label crate stage cause"));
+    let top_val = blaze_tab::read(top_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    assert_eq!(top_val.as_list().unwrap().len(), 1);
+
+    let wasted_tab = render_wasted_tab(&graph, 5, alloc).unwrap();
+    assert!(wasted_tab.as_str().contains("overbroad_cells"));
+    let wasted_val = blaze_tab::read(wasted_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    let wasted_map = wasted_val.as_map().unwrap();
+    assert_eq!(wasted_map.get("overbroad_cells").unwrap().as_list().unwrap().len(), 1);
+
+    let path_tab = render_path_tab(&graph, 1, alloc).unwrap();
+    assert!(path_tab.as_str().contains("0x[0102030405060708]"));
+    let path_val = blaze_tab::read(path_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    assert_eq!(path_val.as_list().unwrap().len(), 2);
+
+    let summary_tab = render_summary_tab(&graph, &meta, alloc).unwrap();
+    let summary_val = blaze_tab::read(summary_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    let smap = summary_val.as_map().unwrap();
+    assert_eq!(smap.get("schema").unwrap().as_str(), Some(CAUSAL_SCHEMA));
+    assert_eq!(smap.get("request_gen").unwrap().as_u64(), Some(42));
+    assert_eq!(smap.get("certified").unwrap().as_bool(), Some(true));
+    assert_eq!(smap.get("identical_tasks").unwrap().as_u64(), Some(1));
+
+    // Empty graph renders valid blaze-tab too.
+    let empty_graph = attribute_causal_forest(&[], alloc);
+    let empty_meta = CausalMeta::new(0, 0, 0, true);
+    let empty_summary = render_summary_tab(&empty_graph, &empty_meta, alloc).unwrap();
+    assert!(blaze_tab::read(empty_summary.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).is_ok());
+}
+
+#[test]
+fn parquet_round_trip_preserves_all_25_columns_and_metadata() {
+    let alloc = heap();
+    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(9, alloc);
+    let stages = StageKind::ALL;
+    let causes = CauseKind::ALL;
+
+    for (i, &stage) in stages.iter().enumerate() {
+        let parent_idx = if i == 0 || i == 4 { -1 } else { (i - 1).narrow_or_stop::<i32>() };
+        let cause = causes[i % causes.len()];
+        let mut t = task(
+            10_000 + i.widen_to::<u64>(),
+            stage.as_str(),
+            if i < 4 { "blaze-core" } else { "blaze-cli" },
+            stage,
+            cause,
+            parent_idx,
+        );
+        t.wave = (i / 2).narrow_or_stop::<u32>();
+        t.definer_label = if parent_idx < 0 { "" } else { "upstream::cell" };
+        t.cell_kind = if parent_idx < 0 { "" } else { "item_sig" };
+        t.was_digest = if i == 0 { 0 } else { u64::MAX - i.widen_to::<u64>() };
+        t.now_digest = 0xdead_beef_0000_0000u64 ^ i.widen_to::<u64>();
+        t.identical = i % 3 == 0;
+        t.cells_moved = (i * 2).narrow_or_stop::<u32>();
+        t.start_ns = i.widen_to::<u64>() * 1_000;
+        t.dur_ns = (i.widen_to::<u64>() + 1) * 777;
+        t.worker_id = (i % 4).narrow_or_stop::<u32>();
+        t.failed = i == 8;
+        inputs.push(t);
+    }
+
+    let graph = attribute_causal_forest(inputs.as_slice(), alloc);
+    let meta = CausalMeta::new(99, 123_456_789, graph.len().narrow_or_stop::<u32>(), false);
+
+    let bytes_a = write_causal_parquet(&graph, &meta, alloc).unwrap();
+    let bytes_b = write_causal_parquet(&graph, &meta, alloc).unwrap();
+    assert_eq!(bytes_a.as_slice(), bytes_b.as_slice(), "Parquet output must be deterministic");
+
+    let (read_meta, read_graph) = read_causal_parquet(bytes_a.as_slice(), alloc).unwrap();
+    assert_eq!(read_meta, meta);
+    assert_eq!(read_graph, graph);
+
+    // Empty 0-row graph round-trips cleanly.
+    let empty_graph = attribute_causal_forest(&[], alloc);
+    let empty_meta = CausalMeta::new(7, 50, 0, true);
+    let empty_bytes = write_causal_parquet(&empty_graph, &empty_meta, alloc).unwrap();
+    let (read_empty_meta, read_empty_graph) = read_causal_parquet(empty_bytes.as_slice(), alloc).unwrap();
+    assert_eq!(read_empty_meta, empty_meta);
+    assert_eq!(read_empty_graph, empty_graph);
+
+    // Corrupt bytes and unsupported schema are refused with typed errors.
+    assert!(matches!(read_causal_parquet(b"not a parquet", alloc), Err(CausalParquetError::Parquet(_))));
+
+    let bad_meta = CausalMeta {
+        schema: "causal.v999",
+        request_gen: 1,
+        wall_ns: 1,
+        total_tasks: 0,
+        certified: true,
+    };
+    let bad_schema_bytes = write_causal_parquet(&empty_graph, &bad_meta, alloc).unwrap();
+    assert_eq!(
+        read_causal_parquet(bad_schema_bytes.as_slice(), alloc).unwrap_err(),
+        CausalParquetError::UnsupportedSchema
+    );
+}
+
+/// Invariant violations detected by the causal-forest DST oracle.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum CausalBroken {
+    InvalidParent { task_idx: u32, parent_idx: i32 },
+    CycleOrDepth { task_idx: u32, got_depth: u32, want_depth: u32 },
+    RootMismatch { task_idx: u32, got_root: u32, want_root: u32 },
+    ShortestPathBroken { task_idx: u32 },
+    SubtreeDurMismatch { task_idx: u32, got: u64, want: u64 },
+    FanoutDirectMismatch { task_idx: u32, got: u32, want: u32 },
+    FanoutTotalMismatch { task_idx: u32, got: u32, want: u32 },
+    WastedDescendantsMismatch { task_idx: u32, got: u32, want: u32 },
+    ImpactConeMismatch { task_idx: u32, got_len: usize, want_len: usize },
+    TopRootsOrderBroken { at: usize },
+}
+
+impl fmt::Display for CausalBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CausalBroken::InvalidParent { task_idx, parent_idx } => {
+                write!(f, "task {task_idx} has invalid normalized parent {parent_idx}")
+            }
+            CausalBroken::CycleOrDepth { task_idx, got_depth, want_depth } => {
+                write!(f, "task {task_idx} depth {got_depth} != expected {want_depth}")
+            }
+            CausalBroken::RootMismatch { task_idx, got_root, want_root } => {
+                write!(f, "task {task_idx} root {got_root} != expected {want_root}")
+            }
+            CausalBroken::ShortestPathBroken { task_idx } => {
+                write!(f, "shortest_path_to({task_idx}) does not match [root..task]")
+            }
+            CausalBroken::SubtreeDurMismatch { task_idx, got, want } => {
+                write!(f, "task {task_idx} subtree_dur_ns {got} != oracle {want}")
+            }
+            CausalBroken::FanoutDirectMismatch { task_idx, got, want } => {
+                write!(f, "task {task_idx} fanout_direct {got} != oracle {want}")
+            }
+            CausalBroken::FanoutTotalMismatch { task_idx, got, want } => {
+                write!(f, "task {task_idx} fanout_total {got} != oracle {want}")
+            }
+            CausalBroken::WastedDescendantsMismatch { task_idx, got, want } => {
+                write!(f, "task {task_idx} wasted_descendants {got} != oracle {want}")
+            }
+            CausalBroken::ImpactConeMismatch { task_idx, got_len, want_len } => {
+                write!(f, "task {task_idx} impact_cone len {got_len} != fanout_total {want_len}")
+            }
+            CausalBroken::TopRootsOrderBroken { at } => {
+                write!(f, "top_roots order violated at index {at}")
+            }
+        }
+    }
+}
+
+blaze_sim::plants! {
+    impl CausalPlant breaks CausalBroken {
+        None,
+        SkipParentAccumulation => CausalBroken::SubtreeDurMismatch { .. } | CausalBroken::FanoutTotalMismatch { .. },
+        IgnoreIdentical => CausalBroken::WastedDescendantsMismatch { .. },
+        ReverseSort => CausalBroken::TopRootsOrderBroken { .. },
+    }
+}
+
+/// Generates a randomized causal forest of `0..=64` tasks from `tape` and checks every invariant
+/// against an independent `O(E^2)` brute-force ancestor oracle.
+fn check_causal_forest(
+    tape: &Tape,
+    plant: impl Planted<CausalPlant>,
+) -> Result<(), Broken<CausalBroken>> {
+    let alloc = heap();
+    let n = tape.range(0..65, "task_count").narrow_or_stop::<usize>();
+
+    let mut labels: AVec<'_, AString<'_>> = Vec::with_capacity_in(n, alloc);
+    for i in 0..n {
+        labels.push(format_in!(alloc, "t{i}"));
+    }
+
+    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(n, alloc);
+    for i in 0..n {
+        let is_root = i == 0 || tape.one_in(4, "is_root");
+        let parent_idx = if is_root {
+            -1
+        } else if tape.one_in(16, "adversarial_parent") {
+            // Occasionally inject out-of-range or forward/cyclic parent pointers.
+            tape.below((n + 4).widen_to::<u64>(), "raw_parent").narrow_or_stop::<i32>()
+        } else {
+            tape.index(i, "parent").narrow_or_stop::<i32>()
+        };
+        let stage = *tape.pick(&StageKind::ALL, "stage").unwrap();
+        let cause = *tape.pick(&CauseKind::ALL, "cause").unwrap();
+        let dur_ns = tape.range(0..10_000, "dur_ns");
+        let identical = tape.coin("identical");
+        let failed = tape.one_in(12, "failed");
+
+        let mut t = task(
+            i.widen_to::<u64>() + 1,
+            labels[i].as_str(),
+            "sim",
+            stage,
+            cause,
+            parent_idx,
+        );
+        t.dur_ns = dur_ns;
+        t.identical = identical;
+        t.failed = failed;
+        t.definer_label = if parent_idx < 0 { "" } else { "sim::definer" };
+        t.cell_kind = if parent_idx < 0 { "" } else { "sim_cell" };
+        inputs.push(t);
+    }
+
+    let graph: CausalGraph<Alloc<'_>> = attribute_causal_forest_planted(inputs.as_slice(), alloc, plant);
+    let rows = graph.rows();
+
+    // 1. Validate normalized parent pointers, acyclicity, root_idx, depth, and shortest_path_to.
+    for u in 0..n {
+        let row = &rows[u];
+        let mut cur = u;
+        let mut steps = 0u32;
+        loop {
+            let p = rows[cur].parent_idx;
+            if p < 0 {
+                break;
+            }
+            let pu = p.cast_unsigned().widen_to::<usize>();
+            if pu >= n || pu == cur {
+                return Err(Broken::Oracle(CausalBroken::InvalidParent {
+                    task_idx: row.task_idx,
+                    parent_idx: p,
+                }));
+            }
+            cur = pu;
+            steps = steps.saturating_add(1);
+            if steps.widen_to::<usize>() >= n {
+                return Err(Broken::Oracle(CausalBroken::CycleOrDepth {
+                    task_idx: row.task_idx,
+                    got_depth: row.depth,
+                    want_depth: steps,
+                }));
+            }
+        }
+        let want_root = cur.narrow_or_stop::<u32>();
+        if row.root_idx != want_root {
+            return Err(Broken::Oracle(CausalBroken::RootMismatch {
+                task_idx: row.task_idx,
+                got_root: row.root_idx,
+                want_root,
+            }));
+        }
+        if row.depth != steps {
+            return Err(Broken::Oracle(CausalBroken::CycleOrDepth {
+                task_idx: row.task_idx,
+                got_depth: row.depth,
+                want_depth: steps,
+            }));
+        }
+
+        let path = graph.shortest_path_to(row.task_idx);
+        if path.len() != steps.widen_to::<usize>() + 1
+            || path[0].task_idx != row.root_idx
+            || path[path.len() - 1].task_idx != row.task_idx
+        {
+            return Err(Broken::Oracle(CausalBroken::ShortestPathBroken { task_idx: row.task_idx }));
+        }
+    }
+
+    // 2. Independent O(E^2) brute-force ancestor oracle for subtree_dur_ns, fanout, wasted, cone.
+    for u in 0..n {
+        let row = &rows[u];
+        let mut want_subtree_dur = 0u64;
+        let mut want_fanout_direct = 0u32;
+        let mut want_fanout_total = 0u32;
+        let mut want_wasted = 0u32;
+
+        for v in 0..n {
+            if rows[v].parent_idx >= 0 && rows[v].parent_idx.cast_unsigned().widen_to::<usize>() == u {
+                want_fanout_direct = want_fanout_direct.saturating_add(1);
+            }
+            // Walk up from `v` to check if `u` is an ancestor of `v` (including `u == v`).
+            let mut cur = v;
+            let mut is_in_subtree = false;
+            for _ in 0..=n {
+                if cur == u {
+                    is_in_subtree = true;
+                    break;
+                }
+                let p = rows[cur].parent_idx;
+                if p < 0 {
+                    break;
+                }
+                cur = p.cast_unsigned().widen_to::<usize>();
+            }
+            if is_in_subtree {
+                want_subtree_dur = want_subtree_dur.saturating_add(rows[v].dur_ns);
+                if v != u {
+                    want_fanout_total = want_fanout_total.saturating_add(1);
+                    if rows[v].identical {
+                        want_wasted = want_wasted.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        if row.subtree_dur_ns != want_subtree_dur {
+            return Err(Broken::Oracle(CausalBroken::SubtreeDurMismatch {
+                task_idx: row.task_idx,
+                got: row.subtree_dur_ns,
+                want: want_subtree_dur,
+            }));
+        }
+        if row.fanout_direct != want_fanout_direct {
+            return Err(Broken::Oracle(CausalBroken::FanoutDirectMismatch {
+                task_idx: row.task_idx,
+                got: row.fanout_direct,
+                want: want_fanout_direct,
+            }));
+        }
+        if row.fanout_total != want_fanout_total {
+            return Err(Broken::Oracle(CausalBroken::FanoutTotalMismatch {
+                task_idx: row.task_idx,
+                got: row.fanout_total,
+                want: want_fanout_total,
+            }));
+        }
+        if row.wasted_descendants != want_wasted {
+            return Err(Broken::Oracle(CausalBroken::WastedDescendantsMismatch {
+                task_idx: row.task_idx,
+                got: row.wasted_descendants,
+                want: want_wasted,
+            }));
+        }
+        if row.parent_idx < 0 {
+            let cone = graph.impact_cone(row.task_idx);
+            if cone.len() != want_fanout_total.widen_to::<usize>() {
+                return Err(Broken::Oracle(CausalBroken::ImpactConeMismatch {
+                    task_idx: row.task_idx,
+                    got_len: cone.len(),
+                    want_len: want_fanout_total.widen_to::<usize>(),
+                }));
+            }
+        }
+    }
+
+    // 3. Verify `top_roots` deterministic ordering.
+    let top = graph.top_roots_planted(n, plant);
+    for at in 1..top.len() {
+        let prev = &top[at - 1];
+        let curr = &top[at];
+        let ordered = prev.subtree_dur_ns > curr.subtree_dur_ns
+            || (prev.subtree_dur_ns == curr.subtree_dur_ns
+                && (prev.fanout_total > curr.fanout_total
+                    || (prev.fanout_total == curr.fanout_total && prev.root_idx < curr.root_idx)));
+        if !ordered {
+            return Err(Broken::Oracle(CausalBroken::TopRootsOrderBroken { at }));
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn dst_causal_forest_agrees_with_oracle() {
+    blaze_sim::check(Config::cases(256), |tape| check_causal_forest(tape, NoPlant));
+}
+
+#[test]
+fn dst_every_causal_plant_is_caught_by_its_invariant() {
+    controls(Config::cases(256), |tape, plant: CausalPlant| check_causal_forest(tape, plant));
+}

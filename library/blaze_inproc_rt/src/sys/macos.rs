@@ -159,9 +159,7 @@ fn kern(what: &str, code: Kern) -> Error {
 }
 
 pub fn page() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page > 0 { page as u64 } else { 16384 }
+    blaze_sys::facts::Aux::from_system().map_or(16384, |aux| aux.page_size() as u64)
 }
 
 fn sysctl_int(name: &CStr) -> Result<i64, Error> {

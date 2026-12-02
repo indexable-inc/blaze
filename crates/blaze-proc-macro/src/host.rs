@@ -1,10 +1,10 @@
-//! Direct in-process native ARM64/host proc-macro execution: `libc::dlopen` + `libc::dlsym`
+//! Direct in-process native ARM64/host proc-macro execution: `blaze-sys` `dlopen` + `dlsym`
 //! once per module key, invoking `blaze_proc_macro_expand` directly on the calling worker thread
 //! with [`BlazePmHostCallbacks`] (~2 ns call overhead, zero Wasmtime, zero Cranelift, zero child
 //! process).
 //!
 //! Each call encodes the [`ProcCall`] input through [`Server::new`], builds a stack-local
-//! [`CallContext`] holding `&mut Server`, `&mut Sandbox`, reply/output buffers and the five
+//! [`CallContext`] holding `&mut Server`, `&mut Sandbox`, reply/output buffers and the six
 //! `extern "C"` trampolines (each wrapped in `std::panic::catch_unwind`), invokes the loaded
 //! module's `blaze_proc_macro_expand`, and decodes the output buffer through [`Server::outcome`]
 //! and [`Server::produce`].
@@ -12,11 +12,11 @@
 //! # Trust
 //!
 //! A native proc-macro shared library executes machine code inside this process. Before calling
-//! `libc::dlopen`, [`Runtime::load`] verifies:
+//! `dlopen`, [`Runtime::load`] verifies:
 //! - the module directory and shared library file are not writable by group or others
 //!   (`mode & 0o022 == 0`) and share the directory's owner uid;
 //! - the shared library file is a regular file whose SHA-256 equals `module.wasm_sha256`;
-//! - both `blaze_proc_macro_expand` and `module.decls` resolve via `libc::dlsym`.
+//! - both `blaze_proc_macro_expand` and `module.decls` resolve via `dlsym`.
 //!
 //! One runtime, two workers asking for one module at once: one loads it, the other waits on the
 //! module's slot with a deadline ([`LOAD_DEADLINE`]) and a tracing span naming the module; past
@@ -59,6 +59,16 @@ use crate::{
 /// Stack budget used for worker threads that load/expand proc macros.
 pub const MAX_WASM_STACK: usize = 4 << 20;
 
+/// C-ABI frame exchange callback for an in-process `VerifiedSafe` proc macro linked against
+/// `blaze-comptime-sys` (exact match for `blaze_comptime_sys::c_export::InprocFrameFn`).
+pub type ComptimeFrameFn = unsafe extern "C" fn(
+    ctx: *mut u8,
+    req_ptr: *const u8,
+    req_len: usize,
+    reply_ptr_out: *mut *const u8,
+    reply_len_out: *mut usize,
+) -> core::ffi::c_int;
+
 /// Shared `#[repr(C)]` host callback ABI passed to a native proc-macro shared library's
 /// `blaze_proc_macro_expand` entry point (shared with `blaze-cli/src/native_module_compile.rs`).
 #[repr(C)]
@@ -69,6 +79,10 @@ pub struct BlazePmHostCallbacks {
     pub output: unsafe extern "C" fn(ctx: *mut u8, bytes: *const u8, len: usize),
     pub env_var: unsafe extern "C" fn(ctx: *mut u8, name: *const u8, len: usize, into: *mut u8, capacity: usize) -> isize,
     pub current_dir: unsafe extern "C" fn(ctx: *mut u8, into: *mut u8, capacity: usize) -> isize,
+    /// Optional `blaze-comptime` wire frame exchange callback for `VerifiedSafe` in-process proc
+    /// macros (appended at the end of the `#[repr(C)]` struct so existing 6-field shims stay
+    /// binary-compatible).
+    pub comptime_frame: Option<ComptimeFrameFn>,
 }
 
 /// Function pointer signature of the `blaze_proc_macro_expand` symbol exported by a compiled
@@ -217,7 +231,7 @@ struct Slot {
     done: Condvar,
 }
 
-/// Owned handle returned by `libc::dlopen`, closed once when the [`Loaded`] module is dropped.
+/// Owned handle returned by `dlopen`, closed once when the [`Loaded`] module is dropped.
 struct NativeLib {
     handle: *mut c_void,
 }
@@ -232,13 +246,26 @@ unsafe impl Sync for NativeLib {}
 impl Drop for NativeLib {
     fn drop(&mut self) {
         if !self.handle.is_null() {
-            // SAFETY: `self.handle` was returned non-null by `libc::dlopen` in `load_now` and
+            // SAFETY: `self.handle` was returned non-null by `dlopen` in `load_now` and
             // `Drop` runs exclusively once the last `Arc<Loaded>` owning this handle is gone.
             unsafe {
-                libc::dlclose(self.handle);
+                blaze_sys::posix::thread::dlclose(self.handle);
             }
         }
     }
+}
+
+/// Platform `RTLD_LOCAL | RTLD_NOW` flags for `blaze_sys::posix::thread::dlopen`.
+#[cfg(target_os = "macos")]
+const fn dlopen_flags() -> core::ffi::c_int {
+    use blaze_sys::posix::thread::RtldFlags;
+    RtldFlags::LOCAL.with(RtldFlags::NOW).bits()
+}
+
+/// Platform `RTLD_LOCAL | RTLD_NOW` flags for `blaze_sys::posix::thread::dlopen`.
+#[cfg(target_os = "linux")]
+const fn dlopen_flags() -> core::ffi::c_int {
+    blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
 }
 
 /// A native proc-macro shared library loaded via `dlopen` + `dlsym`, ready to expand directly
@@ -404,8 +431,8 @@ impl Runtime {
         core::mem::take(&mut *lock(&self.findings))
     }
 
-    /// Loads `module`'s native shared library once per runtime key via `libc::dlopen` +
-    /// `libc::dlsym`. A concurrent worker asking for the same key waits up to [`LOAD_DEADLINE`].
+    /// Loads `module`'s native shared library once per runtime key via `dlopen` +
+    /// `dlsym`. A concurrent worker asking for the same key waits up to [`LOAD_DEADLINE`].
     pub fn load(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         use crate::ShareArc as _;
         let (slot, mine) = {
@@ -479,8 +506,8 @@ impl Runtime {
         Ok(all.into_iter().map(|(_, loaded)| loaded).collect())
     }
 
-    /// Verifies permissions and SHA-256 of `module.module_path()`, opens it with `libc::dlopen`,
-    /// and resolves `blaze_proc_macro_expand` and `module.decls` with `libc::dlsym`.
+    /// Verifies permissions and SHA-256 of `module.module_path()`, opens it with `dlopen`,
+    /// and resolves `blaze_proc_macro_expand` and `module.decls` with `dlsym`.
     fn load_now(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         let started = Instant::now();
         let crate_name = format!("{} {}", module.name, module.version);
@@ -538,8 +565,8 @@ impl Runtime {
         // SAFETY: Clear any stale thread-local `dlerror`, then call `dlopen` on a NUL-terminated
         // verified native shared library path with `RTLD_LOCAL | RTLD_NOW`.
         let handle = unsafe {
-            let _ = libc::dlerror();
-            libc::dlopen(c_path.as_ptr(), libc::RTLD_LOCAL | libc::RTLD_NOW)
+            let _ = blaze_sys::posix::thread::dlerror();
+            blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags())
         };
         if handle.is_null() {
             let err = last_dlerror();
@@ -549,8 +576,8 @@ impl Runtime {
 
         // SAFETY: `lib.handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
         let expand_sym = unsafe {
-            let _ = libc::dlerror();
-            libc::dlsym(lib.handle, c_expand.as_ptr())
+            let _ = blaze_sys::posix::thread::dlerror();
+            blaze_sys::posix::thread::dlsym(lib.handle, c_expand.as_ptr())
         };
         if expand_sym.is_null() {
             let err = last_dlerror();
@@ -559,8 +586,8 @@ impl Runtime {
 
         // SAFETY: `lib.handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
         let decls_sym = unsafe {
-            let _ = libc::dlerror();
-            libc::dlsym(lib.handle, c_decls.as_ptr())
+            let _ = blaze_sys::posix::thread::dlerror();
+            blaze_sys::posix::thread::dlsym(lib.handle, c_decls.as_ptr())
         };
         if decls_sym.is_null() {
             let err = last_dlerror();
@@ -585,11 +612,11 @@ impl Runtime {
     }
 }
 
-/// Reads the thread-local error message from `libc::dlerror()`.
+/// Reads the thread-local error message from `dlerror()`.
 fn last_dlerror() -> String {
-    // SAFETY: `libc::dlerror()` returns either null or a valid thread-local NUL-terminated string
+    // SAFETY: `dlerror()` returns either null or a valid thread-local NUL-terminated string
     // valid until the next `dl*` call on this thread; we copy it immediately to an owned `String`.
-    let ptr = unsafe { libc::dlerror() };
+    let ptr = unsafe { blaze_sys::posix::thread::dlerror() };
     if ptr.is_null() {
         return "unknown dynamic loader error".to_owned();
     }
@@ -613,6 +640,9 @@ struct CallContext {
     output_limit: usize,
     /// Reply buffer filled by `host_dispatch` and drained by `host_reply`.
     reply: Vec<u8>,
+    /// Reply buffer filled by `host_comptime_frame`, kept live until the next `comptime_frame`
+    /// call (matching `blaze_comptime_sys::c_export::InprocFrameFn`).
+    comptime_reply: blaze_own::AVec<'static, u8>,
     /// Final expansion output frame written once by `host_output`.
     output: Option<Vec<u8>>,
     /// First fatal host-side stop recorded during the call.
@@ -854,6 +884,225 @@ unsafe extern "C" fn host_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity:
     }
 }
 
+/// Encodes `answer` into `ctx.comptime_reply` as a length-prefixed `blaze-comptime` wire frame.
+fn write_comptime_answer(ctx: &mut CallContext, answer: &blaze_comptime::Answer<'_>) -> Result<(), ()> {
+    ctx.comptime_reply.clear();
+    if let Err(err) = blaze_comptime::wire::write_answer(answer, &mut ctx.comptime_reply, blaze_comptime::WireLimits::SHIPPED) {
+        ctx.stop.get_or_insert_with(|| Stop(format!("failed to encode comptime reply frame: {err:?}")));
+        ctx.comptime_reply.clear();
+        return Err(());
+    }
+    Ok(())
+}
+
+/// `BlazePmHostCallbacks::comptime_frame` trampoline: serves `blaze-comptime` wire frames from a
+/// `VerifiedSafe` in-process proc macro directly through [`CallContext::sandbox`], tracking every
+/// `open`/`stat`/`read_dir`/`getcwd`/`getenv` read with exact digests matching `sandbox::answer_now`.
+unsafe extern "C" fn host_comptime_frame(
+    ctx_ptr: *mut u8,
+    req_ptr: *const u8,
+    req_len: usize,
+    reply_ptr_out: *mut *const u8,
+    reply_len_out: *mut usize,
+) -> core::ffi::c_int {
+    if ctx_ptr.is_null() || reply_ptr_out.is_null() || reply_len_out.is_null() {
+        return -1;
+    }
+    // SAFETY: Checked non-null above; caller passes writable out-pointers for this synchronous call.
+    unsafe {
+        *reply_ptr_out = core::ptr::null();
+        *reply_len_out = 0;
+    }
+    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
+    let res = catch_unwind(AssertUnwindSafe(|| -> core::ffi::c_int {
+        use blaze_comptime::{
+            Answer, Call, FileKind, PROTOCOL, SysError, Want, WireLimits, Words,
+            wire::{read_call, split_frame},
+        };
+        use crate::sandbox::{ComptimeFound, ComptimeWant};
+
+        if ctx.stop.is_some() || ctx.sandbox.env_refused.is_some() || ctx.sandbox.refused.is_some() {
+            return -1;
+        }
+        if req_len == 0 || req_ptr.is_null() {
+            ctx.stop.get_or_insert_with(|| Stop("empty or null request passed to host comptime_frame".to_owned()));
+            return -1;
+        }
+        // SAFETY: Checked `req_len > 0` and `req_ptr` non-null; guest guarantees `[req_ptr..req_ptr+req_len]`
+        // is readable for the duration of this synchronous callback.
+        let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
+        let body = match split_frame(req, WireLimits::SHIPPED) {
+            Ok(Some((body, consumed))) if consumed == req.len() => body,
+            Ok(Some(_)) => {
+                ctx.stop.get_or_insert_with(|| Stop("trailing bytes in comptime_frame request".to_owned()));
+                return -1;
+            }
+            Ok(None) => {
+                ctx.stop.get_or_insert_with(|| Stop("truncated frame passed to host comptime_frame".to_owned()));
+                return -1;
+            }
+            Err(err) => {
+                ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame header: {err:?}")));
+                return -1;
+            }
+        };
+        let call = match read_call(body, WireLimits::SHIPPED) {
+            Ok(call) => call,
+            Err(err) => {
+                ctx.stop.get_or_insert_with(|| Stop(format!("invalid comptime_frame call: {err:?}")));
+                return -1;
+            }
+        };
+
+        let wrote = match call {
+            Call::Hello { protocol } => {
+                if protocol != PROTOCOL {
+                    ctx.stop.get_or_insert_with(|| Stop(format!("comptime protocol mismatch: guest={protocol}, host={PROTOCOL}")));
+                    return -1;
+                }
+                write_comptime_answer(ctx, &Answer::Hello { protocol: PROTOCOL })
+            }
+            Call::Cwd => {
+                let cwd = ctx.sandbox.package().cwd();
+                write_comptime_answer(ctx, &Answer::Value { value: Some(cwd.as_bytes()) })
+            }
+            Call::Args => write_comptime_answer(ctx, &Answer::Words { words: Words::EMPTY }),
+            Call::Env { name } => {
+                let Ok(name_str) = core::str::from_utf8(name) else {
+                    ctx.stop.get_or_insert_with(|| {
+                        Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name)))
+                    });
+                    return -1;
+                };
+                match ctx.sandbox.var(name_str) {
+                    Ok(Some(value)) => write_comptime_answer(ctx, &Answer::Value { value: Some(value.as_bytes()) }),
+                    Ok(None) => write_comptime_answer(ctx, &Answer::Value { value: None }),
+                    Err(refused) => {
+                        ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                        return -1;
+                    }
+                }
+            }
+            Call::EnvAll => {
+                let mut names: Vec<String> = ctx.sandbox.package().env.vars().map(|(k, _)| k.to_owned()).collect();
+                names.push("CARGO_MANIFEST_DIR".to_owned());
+                names.push("CARGO_MANIFEST_PATH".to_owned());
+                names.sort_unstable();
+                names.dedup();
+                let mut words = Vec::new();
+                for name in &names {
+                    match ctx.sandbox.var(name) {
+                        Ok(Some(val)) => {
+                            words.extend_from_slice(name.as_bytes());
+                            words.push(b'=');
+                            words.extend_from_slice(val.as_bytes());
+                            words.push(0);
+                        }
+                        Ok(None) => {}
+                        Err(refused) => {
+                            ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                            return -1;
+                        }
+                    }
+                }
+                write_comptime_answer(ctx, &Answer::Words { words: Words::new(&words).unwrap_or(Words::EMPTY) })
+            }
+            Call::Look { path, want } => {
+                let mapped = match want {
+                    Want::Read => ComptimeWant::Read,
+                    Want::Stat => ComptimeWant::Stat,
+                    Want::List => ComptimeWant::List,
+                };
+                match ctx.sandbox.comptime_look(path, mapped) {
+                    Ok(ComptimeFound::File(bytes)) => write_comptime_answer(ctx, &Answer::File { bytes: &bytes }),
+                    Ok(ComptimeFound::StatFile(len)) => {
+                        write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::File, len })
+                    }
+                    Ok(ComptimeFound::StatDir) => {
+                        write_comptime_answer(ctx, &Answer::Stat { kind: FileKind::Dir, len: 0 })
+                    }
+                    Ok(ComptimeFound::Listing(words)) => {
+                        write_comptime_answer(ctx, &Answer::Listing { names: Words::new(&words).unwrap_or(Words::EMPTY) })
+                    }
+                    Ok(ComptimeFound::NotFound) => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
+                    Ok(ComptimeFound::IsADir) => write_comptime_answer(ctx, &Answer::Error(SysError::IsADir)),
+                    Ok(ComptimeFound::NotADir) => write_comptime_answer(ctx, &Answer::Error(SysError::NotADir)),
+                    Err(stop) => {
+                        ctx.stop.get_or_insert(stop);
+                        return -1;
+                    }
+                }
+            }
+            Call::TrackPath { path } => {
+                let Ok(path_str) = core::str::from_utf8(path) else {
+                    ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 path in comptime TrackPath".to_owned()));
+                    return -1;
+                };
+                if let Err(stop) = ctx.sandbox.track_path(path_str) {
+                    ctx.stop.get_or_insert(stop);
+                    return -1;
+                }
+                write_comptime_answer(ctx, &Answer::Done)
+            }
+            Call::TrackEnv { name, .. } => {
+                let Ok(name_str) = core::str::from_utf8(name) else {
+                    ctx.stop.get_or_insert_with(|| Stop("non-UTF-8 variable in comptime TrackEnv".to_owned()));
+                    return -1;
+                };
+                if let Err(refused) = ctx.sandbox.var(name_str) {
+                    ctx.stop.get_or_insert_with(|| Stop(refused.to_string()));
+                    return -1;
+                }
+                write_comptime_answer(ctx, &Answer::Done)
+            }
+            Call::Clock { .. } => write_comptime_answer(ctx, &Answer::Clock { ns: 0 }),
+            Call::Random { len } => {
+                if len > WireLimits::SHIPPED.most_random {
+                    write_comptime_answer(ctx, &Answer::Error(SysError::TooLarge))
+                } else {
+                    let zeros = vec![0u8; len as usize];
+                    write_comptime_answer(ctx, &Answer::Random { bytes: &zeros })
+                }
+            }
+            Call::Write { .. } | Call::Sleep { .. } => write_comptime_answer(ctx, &Answer::Done),
+            Call::WriteFile { .. }
+            | Call::SetLen { .. }
+            | Call::CreateDir { .. }
+            | Call::Remove { .. }
+            | Call::Rename { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::ReadOnly)),
+            Call::Spawn { .. } => write_comptime_answer(ctx, &Answer::Error(SysError::NotFound)),
+            Call::Thread | Call::Socket | Call::Denied { .. } | Call::Bridge { .. } => {
+                write_comptime_answer(ctx, &Answer::Error(SysError::Unsupported))
+            }
+            Call::Return { .. } | Call::Exit { .. } => {
+                ctx.comptime_reply.clear();
+                return 0;
+            }
+        };
+
+        if wrote.is_err() {
+            return -1;
+        }
+        // SAFETY: `reply_ptr_out` and `reply_len_out` were verified non-null on entry, and
+        // `ctx.comptime_reply` stays alive on this stack frame until the next `comptime_frame`
+        // call (the guest's `InprocTransport` copies the bytes before returning).
+        unsafe {
+            *reply_ptr_out = ctx.comptime_reply.as_ptr();
+            *reply_len_out = ctx.comptime_reply.len();
+        }
+        0
+    }));
+    match res {
+        Ok(rc) => rc,
+        Err(payload) => {
+            ctx.record_panic(payload);
+            ctx.comptime_reply.clear();
+            -1
+        }
+    }
+}
+
 /// Why one call gave no expansion. Its words ([`std::fmt::Display`]) name what stopped it as
 /// the macro saw it (a path from the tree it is served, `/workspace/..` or `/package/..`, a
 /// variable's name): never a path on this machine, so they may stand in a record (rule 25).
@@ -992,6 +1241,7 @@ impl Runtime {
             sandbox: Sandbox::new(package),
             output_limit: limits.output,
             reply: Vec::new(),
+            comptime_reply: blaze_own::Vec::new_in(self.heap.alloc()),
             output: None,
             stop: None,
             server_error: None,
@@ -1009,6 +1259,7 @@ impl Runtime {
             output: host_output,
             env_var: host_env_var,
             current_dir: host_current_dir,
+            comptime_frame: Some(host_comptime_frame),
         };
 
         let call_result = catch_unwind(AssertUnwindSafe(|| {

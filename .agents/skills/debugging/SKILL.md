@@ -88,13 +88,13 @@ fix); this skill is the method behind it, for reruns, memory and hangs too.
 
 ## What a run records
 
-- **`.blaze/v2/profile.txt`** in the checkout: the check's profile, rewritten by each check,
+- **`.blaze/profile.txt`** in the checkout: the check's profile, rewritten by each check,
   never synced, removed by `blaze clean`. Each phase's tasks planned and entered; each stage's
   entries and how many came out with the same bytes again (a wasted entry); the finish's settle
   counts; the index's bytes an edge against its floor; the top groups of why tasks were entered
   (stage, cause, the moved cell's task) with the tasks each entered; the command's phases
   (`profile_text` in `crates/blaze-cli/src/engine_check.rs`).
-- **`.blaze/v2/start.txt`**: `blaze run`'s start, its phases with the run's lines, written
+- **`.blaze/start.txt`**: `blaze run`'s start, its phases with the run's lines, written
   whether the start ended well or not (`crates/blaze-cli/src/engine_start.rs`).
 - **`--stats`** (check, build, run, test): one line on stderr at exit with the tasks entered of
   those planned, the records put, the pages written, whether the certificate stood, the ms in
@@ -122,8 +122,8 @@ the binary is the one you built; the tree is named (`measure-the-exact-tree`); a
 1. **Reproduce.** Find the smallest run that shows it: one edit, one command, one checkout.
    Write down the tree it ran on (commit and dirty diff) so the claim names an exact tree.
 2. **Capture.** Run the cold run, then the edit, then the warm run, each with `--stats` and its
-   exit status. Copy `.blaze/v2/profile.txt` aside after each: the next check rewrites it. The
-   store is the home's (`$HOME/.blaze/v2/store`): a fresh `HOME`, or `blaze clean --store`, for
+   exit status. Copy `.blaze/profile.txt` aside after each: the next check rewrites it. The
+   store is the home's (`$HOME/.blaze/store`): a fresh `HOME`, or `blaze clean --store`, for
    a cold run.
 3. **Claim.** State one cause and one effect in numbers taken from those lines: "the warm check
    entered 4 120 tasks, 3 900 of them because the cell of `src/lib.rs` moved", with `blaze why`

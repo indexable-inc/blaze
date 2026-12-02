@@ -7,7 +7,10 @@
 use core::fmt;
 use core::fmt::Write as _;
 
-use blaze_report::{palette::Token, terminal::Terminal};
+use blaze_report::{
+    palette::Token,
+    terminal::{Progress, Terminal},
+};
 
 use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine, WorkKind};
 
@@ -22,22 +25,60 @@ use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
         StatusFrame::Erase => out.write_str("\x1b[K"),
-        StatusFrame::EraseLines(rows) => {
-            if *rows <= 1 {
-                return out.write_str("\x1b[K");
-            }
-            out.write_str("\x1b[?2026h\r\x1b[2K")?;
-            for _ in 1..*rows {
-                out.write_str("\r\n\x1b[2K")?;
-            }
-            write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
-        }
+        StatusFrame::EraseLines(rows) => encode_erase_lines(*rows, out),
         StatusFrame::Draw(line) => {
             out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
             status_text(line, terminal, out)?;
             out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")
         }
         StatusFrame::DrawBlock(block) => encode_block(block, terminal, out),
+        StatusFrame::EnterAltScreen(dash) => {
+            if dash.prev_inline_rows > 0 {
+                encode_erase_lines(dash.prev_inline_rows, out)?;
+            }
+            out.write_str("\x1b[?1049h\x1b[?25l")?;
+            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            write_osc94_progress(terminal, Progress::Normal(dash.progress_percent()), out)
+        }
+        StatusFrame::DrawDashboard(dash) => {
+            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            write_osc94_progress(terminal, Progress::Normal(dash.progress_percent()), out)
+        }
+        StatusFrame::LeaveAltScreen => {
+            out.write_str("\x1b[?25h\x1b[?7h\x1b[?1049l")?;
+            write_osc94_progress(terminal, Progress::Clear, out)
+        }
+    }
+}
+
+fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
+    if rows <= 1 {
+        return out.write_str("\x1b[K");
+    }
+    out.write_str("\x1b[?2026h\r\x1b[2K")?;
+    for _ in 1..rows {
+        out.write_str("\r\n\x1b[2K")?;
+    }
+    write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
+}
+
+/// Zero-allocation `#![no_std]` emitter for OSC 9;4 native terminal progress matching
+/// `blaze_report::terminal::Terminal::progress_into` (including tmux passthrough).
+fn write_osc94_progress(terminal: &Terminal, progress: Progress, out: &mut dyn fmt::Write) -> fmt::Result {
+    if !terminal.progress {
+        return Ok(());
+    }
+    let (state, percent) = match progress {
+        Progress::Clear => (0u8, 0u8),
+        Progress::Normal(it) => (1, it.min(100)),
+        Progress::Error(it) => (2, it.min(100)),
+        Progress::Indeterminate => (3, 0),
+        Progress::Paused(it) => (4, it.min(100)),
+    };
+    if terminal.tmux {
+        write!(out, "\x1bPtmux;\x1b\x1b]9;4;{state};{percent}\x07\x1b\\")
+    } else {
+        write!(out, "\x1b]9;4;{state};{percent}\x07")
     }
 }
 

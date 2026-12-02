@@ -2497,7 +2497,7 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     pgo.insert(symbol_of(B).0, 1000);
     let mut callees = Vec::new_in(alloc);
     assert!(
-        lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), shared, &mut callees)
+        lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), 64, shared, &mut callees)
             .expect("finish MAIN")
     );
     assert_eq!(callees.len(), 2, "MAIN declares both B and A");
@@ -2525,7 +2525,7 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     b_job.order.make(&mut worker_maker, &b_job.proof, b_job.name.as_slice(), &mut b_entry).expect("make B");
     let mut b_callees = Vec::new_in(alloc);
     assert!(
-        lazy.finish_pooled_symbol(b_sym.0, b_entry.as_slice(), None, Some(&pgo), shared, &mut b_callees)
+        lazy.finish_pooled_symbol(b_sym.0, b_entry.as_slice(), None, Some(&pgo), 64, shared, &mut b_callees)
             .expect("finish B")
     );
     assert!(matches!(lazy.begin_pooled_demand(&b_sym, shared).expect("B ready"), PooledLookup::Ready));
@@ -2603,4 +2603,272 @@ fn needs_o1_symbol_slot_key_try_answer_settled_and_fail_overran() {
         frames(&out),
         ["Publish 0 10", "Failed Unresolved", "Failed Overran { bound: 123456 }"],
     );
+}
+
+#[test]
+fn prewarm_pgo_frontier_cold_start_bfs_and_publish_unsolicited() {
+    let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+
+    let mut store = MemoryStore::new_in(alloc);
+    // Warm ONLY `MAIN` and `A` in `store` (leaving `B` and `LEAF` as cache misses), then start
+    // a cold `Lazy` with NO prior `start_list` (`prior_symbols = None`).
+    {
+        let mut folder = ToyFolder::default();
+        let (calls, starts) = (Cell::new(0), Cell::new(0));
+        let mut seed_lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+        let mut seed_needs = Needs::new(alloc);
+        let mut seed_out = wire_out(alloc);
+        assert!(seed_needs.answer(Needed::Symbol(symbol_of(MAIN)), &mut seed_lazy, &mut seed_out).expect("seed MAIN"));
+        assert!(seed_needs.answer(Needed::Symbol(symbol_of(A)), &mut seed_lazy, &mut seed_out).expect("seed A"));
+    }
+
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+
+    let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
+    pgo.insert(symbol_of(MAIN).0, 100);
+    pgo.insert(symbol_of(A).0, 900);
+    pgo.insert(symbol_of(B).0, 500);
+    pgo.insert(symbol_of(LEAF).0, 1200);
+
+    let mut jobs: AVec<'_, (PooledJob, u64)> = Vec::new_in(alloc);
+    let mut cached_ready: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
+    let enqueued = lazy.prewarm_pgo_frontier(None, &[], Some(&pgo), 64, shared, &mut jobs, &mut cached_ready);
+    assert_eq!(calls.get(), 0, "cold-start PGO frontier warm-up must not compile on the main thread");
+    assert_eq!(enqueued, 2, "must enqueue both uncached B and transitive uncached LEAF");
+
+    // Cached ancestors `MAIN` and `A` are stepped via BFS into `ahead` and reported in `cached_ready`.
+    assert_eq!(
+        cached_ready.as_slice(),
+        &[(symbol_of(MAIN).0, 100), (symbol_of(A).0, 900)],
+        "cached MAIN then cached A must be staged in BFS weight order"
+    );
+    // Uncached misses are begun in descending PGO weight order (`LEAF` 1200 before `B` 500).
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].0.symbol, symbol_of(LEAF).0);
+    assert_eq!(jobs[0].1, 1200);
+    assert_eq!(jobs[1].0.symbol, symbol_of(B).0);
+    assert_eq!(jobs[1].1, 500);
+
+    // Proactively publish `cached_ready` via `Needs::publish_unsolicited` without any `Up::Need`.
+    let mut needs = Needs::new(alloc);
+    let mut out = wire_out(alloc);
+    for &(sym, _) in cached_ready.iter() {
+        assert!(
+            needs.publish_unsolicited(Symbol(sym), &mut lazy, &mut out).expect("publish cached"),
+            "settled ahead symbol must publish unsolicited"
+        );
+    }
+    assert!(needs.symbol_slot_key(&symbol_of(MAIN).0).is_some(), "MAIN slot/key bound by publish_unsolicited");
+    assert!(needs.symbol_slot_key(&symbol_of(A).0).is_some(), "A slot/key bound by publish_unsolicited");
+    assert_eq!(first_lines(&needs).len(), 2, "unsolicited publications must record first_answer rows");
+
+    // Repeat call for already-published symbol, in-flight symbol, or unknown symbol is a non-blocking no-op.
+    let before = out.len();
+    assert!(!needs.publish_unsolicited(symbol_of(MAIN), &mut lazy, &mut out).expect("repeat MAIN"));
+    assert!(!needs.publish_unsolicited(symbol_of(B), &mut lazy, &mut out).expect("in-flight B"));
+    assert!(!needs.publish_unsolicited(Symbol([0xEE; 32]), &mut lazy, &mut out).expect("unknown"));
+    assert_eq!(out.len(), before, "no-op publish_unsolicited calls must emit zero wire bytes");
+}
+
+#[test]
+fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
+    const FAN_ROOT: u128 = 0x7000;
+    const FAN_COUNT: usize = 24;
+    const FAN_BASE: u128 = 0x7100;
+
+    fn fan_name(item: u128) -> [u8; 20] {
+        name_of(item)
+    }
+    fn fan_sym(item: u128) -> Symbol {
+        symbol_of(item)
+    }
+
+    struct FanForm;
+    impl Form for FanForm {
+        fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+            let mut at = 0;
+            while at + 20 <= entry.len() {
+                let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
+                let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                let name = &entry[at + 20..at + 20 + len];
+                out.push(ItemKey(item), name);
+                at += 20 + len;
+            }
+            Ok(())
+        }
+    }
+    static FAN_FORM: FanForm = FanForm;
+
+    struct FanStart {
+        root_name: [u8; 20],
+    }
+    impl Start for FanStart {
+        fn head(&self) -> StartHead {
+            StartHead {
+                line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(fan_sym(FAN_ROOT).0) },
+                personality: None,
+            }
+        }
+        fn root_count(&self) -> usize {
+            1
+        }
+        fn root_row(&self, _i: usize) -> (ItemKey, &[u8]) {
+            (ItemKey(FAN_ROOT), &self.root_name)
+        }
+        fn maker_entry(&self) -> Option<ItemKey> {
+            Some(ItemKey(FAN_ROOT))
+        }
+        fn special(&self, _: &CodeSymbol, _: &Builder, _: &mut dyn CodeStore, _: Alloc<'_>) -> Result<Option<SpecialMade>, ParentError> {
+            Ok(None)
+        }
+    }
+
+    struct FanIds {
+        reads: [Read; 1],
+    }
+    impl BodyIds for FanIds {
+        fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+            Some(BodyId {
+                key: blaze_ids::ContentId::of("fanout test body", &item.0.to_le_bytes()),
+                reads: &self.reads,
+            })
+        }
+        fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+            (*fact == FACT).then_some(DIGEST)
+        }
+        fn crate_fact(&self, _item: ItemKey) -> Option<Read> {
+            Some(self.reads[0])
+        }
+    }
+    impl Gate for FanIds {
+        fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+            Checked::Clean.runs(item)
+        }
+    }
+
+    struct FanMaker;
+    impl Make for FanMaker {
+        type Error = RunError;
+        type Grant = Runnable;
+        fn make(&mut self, _: &Runnable, tabled: ItemKey, _: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+            if tabled.0 == FAN_ROOT {
+                for i in 0..FAN_COUNT {
+                    let callee = FAN_BASE + (i as u128);
+                    let n = fan_name(callee);
+                    entry.extend_from_slice(&callee.to_le_bytes());
+                    entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                    entry.extend_from_slice(&n);
+                }
+            }
+            entry.extend_from_slice(&tabled.0.to_le_bytes());
+            Ok(())
+        }
+        fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, RunError> {
+            Ok(None)
+        }
+    }
+
+    struct FanFront;
+    impl Publication for FanFront {
+        fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+            Ok(false)
+        }
+    }
+    impl Front for FanFront {
+        type Start = FanStart;
+        type Ids = FanIds;
+        type Maker = FanMaker;
+        fn start(&mut self) -> Result<FanStart, ParentError> {
+            Ok(FanStart { root_name: fan_name(FAN_ROOT) })
+        }
+        fn ids(&mut self) -> Result<FanIds, ParentError> {
+            Ok(FanIds { reads: [Read { fact: FACT, digest: DIGEST }] })
+        }
+        fn maker(&mut self, _: &FanStart, _: &FanIds) -> Result<FanMaker, ParentError> {
+            Ok(FanMaker)
+        }
+        fn form(&self) -> &dyn Form {
+            &FAN_FORM
+        }
+        fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+            Ok(entry)
+        }
+        fn statics_named(&self, _: &[u8], _: &mut AVec<'_, Symbol>) -> Result<(), EntryError> {
+            Ok(())
+        }
+        fn each_vtable(&self, _: [u8; 32], _: &[u8], _: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
+            Ok(())
+        }
+    }
+
+    let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+
+    let mut store = MemoryStore::new_in(alloc);
+    // 1. Test `finish_pooled_symbol` prefetching > 16 direct callees (24 callees with `spec_limit = 24`).
+    {
+        let mut folder = ToyFolder::default();
+        let mut lazy = Lazy::new(&cx, FanFront, &mut folder, &mut store, builder(), alloc);
+        lazy.make_by(Codes::Pooled);
+        let root_sym = fan_sym(FAN_ROOT);
+        let PooledLookup::Begun(root_job) = lazy.begin_pooled_demand(&root_sym, shared).expect("begin root") else {
+            panic!("expected Begun(FAN_ROOT)");
+        };
+        let mut root_entry = Vec::new_in(alloc);
+        let mut worker = FanMaker;
+        root_job.order.make(&mut worker, &root_job.proof, root_job.name.as_slice(), &mut root_entry).expect("make root");
+        let mut callees = Vec::new_in(alloc);
+        assert!(
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, FAN_COUNT, shared, &mut callees)
+                .expect("finish root")
+        );
+        assert_eq!(callees.len(), FAN_COUNT, "spec_limit=24 must prefetch all 24 callees (past old cap of 16)");
+        assert_eq!(lazy.in_flight_len(), FAN_COUNT);
+        lazy.withdraw_all_in_flight().expect("withdraw");
+    }
+
+    // 2. Now `FAN_ROOT` is cached in `store`: test `prewarm_pgo_frontier` with `prior_symbols = None`
+    // and `spec_limit = 20` (> 16, < 24) picks the top 20 callees in strict descending PGO weight order.
+    {
+        let mut folder = ToyFolder::default();
+        let mut lazy = Lazy::new(&cx, FanFront, &mut folder, &mut store, builder(), alloc);
+        lazy.make_by(Codes::Pooled);
+        let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
+        pgo.insert(fan_sym(FAN_ROOT).0, 5000);
+        for i in 0..FAN_COUNT {
+            pgo.insert(fan_sym(FAN_BASE + (i as u128)).0, (i as u64) + 10);
+        }
+        let mut jobs = Vec::new_in(alloc);
+        let mut cached_ready = Vec::new_in(alloc);
+        let enqueued = lazy.prewarm_pgo_frontier(None, &[], Some(&pgo), 20, shared, &mut jobs, &mut cached_ready);
+        assert_eq!(cached_ready.len(), 1);
+        assert_eq!(cached_ready[0].0, fan_sym(FAN_ROOT).0);
+        assert_eq!(enqueued, 20, "spec_limit=20 must enqueue 20 speculative jobs (> 16)");
+        assert_eq!(jobs.len(), 20);
+        assert_eq!(jobs[0].1, (FAN_COUNT as u64 - 1) + 10, "highest-weight callee must be scheduled first");
+        assert_eq!(jobs[19].1, (FAN_COUNT as u64 - 20) + 10, "20th callee must match exact top-20 cutoff");
+        for pair in jobs.as_slice().windows(2) {
+            assert!(pair[0].1 >= pair[1].1, "enqueued jobs must be in non-increasing weight order");
+        }
+    }
 }

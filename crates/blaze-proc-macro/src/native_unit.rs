@@ -136,6 +136,8 @@ pub enum NativeUnitError {
     Files { package: String, folder: String, why: String },
     /// The run itself: refused, failed, or its outputs.
     Run(NativeScriptError),
+    /// A `VerifiedSafe` build script run through `blaze-comptime` (`comptime_script.rs`).
+    Traced(crate::comptime_script::ComptimeScriptError),
     /// The fact shim could not be placed, prepared or read (D112, N7).
     Facts { package: String, why: String },
     /// The run failed after the fact shim refused questions, each named (D112, N7).
@@ -167,6 +169,7 @@ impl core::fmt::Display for NativeUnitError {
             NativeUnitError::Shelf { shelf } => write!(f, "{shelf}: the C toolchain's shelf folder is not named by its SHA-256 (D69)"),
             NativeUnitError::Files { package, folder, why } => write!(f, "{folder} (the native build script of {package}): {why}"),
             NativeUnitError::Run(error) => write!(f, "{error}"),
+            NativeUnitError::Traced(error) => write!(f, "{error}"),
             NativeUnitError::DepLinks { package, why } => write!(f, "the native build script of {package}: {why}"),
             NativeUnitError::Facts { package, why } => write!(f, "the native build script of {package}: {why}"),
             NativeUnitError::FactRefused { package, refused, run } => write!(
@@ -205,6 +208,25 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
 /// by the SDK's one home (blaze-apple-sdk), so the run key and the linker hold one identity.
 pub fn sdk_version(settings: &str) -> Option<&str> {
     blaze_apple_sdk::settings_version(settings).map(|(written, _)| written)
+}
+
+/// The safety marker file written beside `script.bin` by `native_module_compile.rs`.
+pub const SAFETY_MARKER_FILE: &str = "safety";
+
+/// Safety marker value indicating the module was verified safe and linked against
+/// `blaze-comptime-sys` for traced FD 4 execution.
+pub const VERIFIED_SAFE_MARKER: &str = "verified-safe";
+
+/// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"`.
+/// Returns `false` when the marker is absent (legacy/test modules) or holds another value
+/// (such as `"allowlisted-unsafe"`). Any other I/O error is returned explicitly (Rule 3).
+pub fn module_is_verified_safe(module_dir: &str) -> Result<bool, NativeUnitError> {
+    let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text.trim() == VERIFIED_SAFE_MARKER),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
+    }
 }
 
 /// A file's bytes through the effect layer.
@@ -448,6 +470,35 @@ pub fn native_outputs<'a>(
     let mut scratch: AVec<'_, u8> = Vec::new_in(alloc);
     // What the producers serve is in the key, as for a wasm reader (rule 21).
     let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
+
+    // When the module was compiled as `VerifiedSafe` (`<module>/safety == "verified-safe"`),
+    // dispatch directly to the `blaze-comptime` traced runner over FD 4 with zero ambient FS
+    // roots: produces an exact minimal read list with no temp staging, no `certify_member_reads`
+    // double-run, and no whole-workspace `listed_under(ws_real)` fallback.
+    if module_is_verified_safe(&module)? {
+        let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
+        let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
+        let pkg_label = pkg();
+        let traced = crate::comptime_script::TracedScript {
+            key: base,
+            package: &pkg_label,
+            program: &program,
+            tree: &tree,
+            root: &root,
+            env: &env,
+            deps: &dep_views,
+            target: setting.target,
+            host: setting.host,
+            c_mode: setting.c_mode,
+            pins: setting.spawn_setting.pins.as_ref(),
+            table: &setting.table,
+            limits: RunLimits::STANDARD,
+            deadline: native.deadline,
+            fuel: blaze_comptime::Fuel::SCRIPT,
+        };
+        return crate::comptime_script::run_traced(&traced, alloc).map_err(NativeUnitError::Traced);
+    }
+
     // The package on disk (a workspace member's folder as it is; a fetched package written out
     // under its private run folder) and a private empty `OUT_DIR`. Each invocation uses its own
     // unique `run_key` (`<key_hex>-<cmd_id>-<seq>`) from the command's jobserver so concurrent

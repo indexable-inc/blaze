@@ -99,6 +99,9 @@ pub const SIGALRM: c_int = 14;
 /// `SIGTERM`: a request to end. 15 on both.
 /// replaces libc::SIGTERM
 pub const SIGTERM: c_int = 15;
+/// `SIGXCPU`: CPU time limit exceeded. 24 on both.
+/// replaces libc::SIGXCPU
+pub const SIGXCPU: c_int = 24;
 /// `SIGPROF`: a profiling timer expired. 27 on both.
 /// replaces libc::SIGPROF
 pub const SIGPROF: c_int = 27;
@@ -1144,7 +1147,7 @@ mod ffi {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn errno() -> Errno {
-    let cell = errno_cell();
+    let cell = errno_ptr();
     // SAFETY: `cell` is the calling thread's `errno`, live and aligned for the thread's life;
     // only this thread writes it.
     let code = unsafe { cell.read() };
@@ -1162,18 +1165,55 @@ pub fn errno() -> Errno {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_errno(error: Errno) {
-    let cell = errno_cell();
+    let cell = errno_ptr();
     // SAFETY: as `errno`: the calling thread's own live, aligned word.
     unsafe { cell.write(c_int::from(error.raw())) };
 }
 
-/// The calling thread's `errno` cell (macOS).
+/// The calling thread's `errno` cell pointer (macOS `__error()`). Async-signal-safe.
+/// replaces libc::__error
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn errno_cell() -> *mut c_int {
+#[blaze::nonblocking]
+pub fn errno_ptr() -> *mut c_int {
     // SAFETY: `__error` takes nothing and returns the calling thread's cell.
     unsafe { crate::macos::ffi::__error() }
+}
+
+/// `__error` (sys/errno.h, macOS): pointer to the calling thread's `errno` cell.
+///
+/// # Safety
+///
+/// Always safe to call; marked `unsafe` to match the `libc::__error` ABI for drop-in callers
+/// (prefer [`errno_ptr`]).
+/// replaces libc::__error
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+#[blaze::nonblocking]
+pub unsafe fn __error() -> *mut c_int {
+    errno_ptr()
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `__errno_location` (errno.h, glibc): pointer to the calling thread's C-library `errno`
+    /// cell. Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib`
+    /// references no C-library symbol on Linux).
+    /// replaces libc::__errno_location
+    #[blaze::noalloc(trusted = "POSIX __errno_location thread-local errno pointer")]
+    #[blaze::nopanic(trusted = "POSIX __errno_location thread-local errno pointer")]
+    #[blaze::nonblocking(trusted = "POSIX __errno_location never blocks")]
+    pub fn __errno_location() -> *mut c_int;
+
+    /// `exit` (stdlib.h, glibc): ends the process with `status` after running `atexit` handlers
+    /// and flushing C stdio streams. Declaration only (never called from blaze-sys itself, so
+    /// `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::exit
+    #[blaze::noalloc(trusted = "POSIX exit C call")]
+    #[blaze::nopanic(trusted = "POSIX exit C call")]
+    pub fn exit(status: c_int) -> !;
 }
 
 /// The current action of `signal` (Linux: by `rt_sigaction`, `crate::linux::signal::get_action`).
@@ -1695,6 +1735,7 @@ mod tests {
             ("SIGCHLD", SIGCHLD, libc::SIGCHLD),
             ("SIGCONT", SIGCONT, libc::SIGCONT),
             ("SIGSTOP", SIGSTOP, libc::SIGSTOP),
+            ("SIGXCPU", SIGXCPU, libc::SIGXCPU),
             ("SIGPROF", SIGPROF, libc::SIGPROF),
             ("SIGWINCH", SIGWINCH, libc::SIGWINCH),
             ("SIGSYS", SIGSYS, libc::SIGSYS),
@@ -1731,7 +1772,7 @@ mod tests {
     }
 
     /// Each declaration has the C prototype `libc` gives it, where both take only scalars
-    /// (macOS: Linux declares none).
+    /// (macOS).
     #[cfg(target_os = "macos")]
     #[test]
     fn every_scalar_signature_is_libcs() {
@@ -1743,13 +1784,24 @@ mod tests {
         let _: unsafe extern "C" fn(c_int) -> ! = libc::_exit;
     }
 
-    /// `errno` and `set_errno` are the C library's cell, read and written both ways (macOS:
-    /// Linux has no `errno` here).
+    /// Each Linux declaration-only extern has the C prototype `libc` gives it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_linux_declaration_signature_is_libcs() {
+        let _: [unsafe extern "C" fn() -> *mut c_int; 2] = [__errno_location, libc::__errno_location];
+        let _: [unsafe extern "C" fn(c_int) -> !; 2] = [exit, libc::exit];
+    }
+
+    /// `errno`, `set_errno`, `errno_ptr`, and `__error` are the C library's cell, read and
+    /// written both ways (macOS: Linux has no `errno` wrapper here).
     #[cfg(target_os = "macos")]
     #[test]
     fn errno_is_the_c_librarys() {
         // SAFETY: the calling thread's cell.
         let theirs = unsafe { libc::__error() };
+        assert_eq!(errno_ptr(), theirs);
+        // SAFETY: `__error` returns the calling thread's cell.
+        assert_eq!(unsafe { __error() }, theirs);
         set_errno(Errno::Inval);
         // SAFETY: the calling thread's live cell.
         assert_eq!(unsafe { *theirs }, libc::EINVAL);

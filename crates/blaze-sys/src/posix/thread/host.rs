@@ -9,20 +9,14 @@
 //! (`sysconf`, `getpwuid_r` and `passwd`) is offered on macOS only. On macOS the functions are
 //! libSystem's, declared here or through the cold table.
 
-use core::ffi::c_int;
+use core::ffi::{c_char, c_int, c_long};
 
 use crate::Errno;
-use crate::posix::types::pid_t;
-#[cfg(target_os = "macos")]
-use crate::posix::types::uid_t;
-
-#[cfg(target_os = "macos")]
-use core::ffi::{c_char, c_long};
-
 #[cfg(target_os = "macos")]
 use crate::posix::signal::errno;
 #[cfg(target_os = "macos")]
-use crate::posix::types::{gid_t, size_t, time_t};
+use crate::posix::types::time_t;
+use crate::posix::types::{gid_t, pid_t, size_t, uid_t};
 
 // ---------------------------------------------------------------------------------------------
 // Ids, groups and sessions.
@@ -153,9 +147,48 @@ pub fn new_session() -> Result<pid_t, Errno> {
     }
 }
 
+/// `getsid(pid)`: the session id of process `pid` (0: this process). [`Errno::Srch`] where
+/// there is no such process. A raw system call on Linux ([`crate::linux::host::getsid`]), and
+/// through [`crate::macos::cold::getsid`] on macOS.
+///
+/// replaces libc::getsid
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn getsid(pid: pid_t) -> Result<pid_t, Errno> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::host::getsid(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `pid_t getsid(pid_t)`: takes a number and touches no memory.
+        let sid = unsafe { crate::macos::cold::getsid(pid) };
+        if sid < 0 { Err(errno()) } else { Ok(sid) }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
-// sysconf and confstr (macOS).
+// sysconf and confstr.
 // ---------------------------------------------------------------------------------------------
+
+/// `_SC_GETPW_R_SIZE_MAX` (unistd.h, Linux glibc): a buffer size `getpwuid_r` should do with,
+/// 70 on Linux.
+///
+/// replaces libc::_SC_GETPW_R_SIZE_MAX
+#[cfg(target_os = "linux")]
+pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `sysconf` (unistd.h, glibc): a value of the system's configuration (`_SC_*`).
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::sysconf
+    #[blaze::noalloc(trusted = "POSIX sysconf C call")]
+    #[blaze::nopanic(trusted = "POSIX sysconf C call")]
+    pub safe fn sysconf(name: c_int) -> c_long;
+}
 
 /// `_SC_PAGESIZE` (unistd.h): 29 on macOS.
 ///
@@ -302,12 +335,75 @@ pub fn system_name() -> Result<utsname, Errno> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The user database (macOS: Linux has no kernel form; the home directory comes from the
-// environment the caller is handed).
+// The user database (macOS: libSystem; Linux: declaration-only glibc ABI).
 // ---------------------------------------------------------------------------------------------
 
+/// `struct passwd` (pwd.h, Linux glibc): 48 bytes, aligned to 8.
+///
+/// replaces libc::passwd
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct passwd {
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
+    pub pw_uid: uid_t,
+    pub pw_gid: gid_t,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
+}
+
+#[cfg(target_os = "linux")]
+impl passwd {
+    /// All null: the out-parameter `getpwuid_r` fills.
+    pub const ZERO: passwd = passwd {
+        pw_name: core::ptr::null_mut(),
+        pw_passwd: core::ptr::null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: core::ptr::null_mut(),
+        pw_dir: core::ptr::null_mut(),
+        pw_shell: core::ptr::null_mut(),
+    };
+}
+
+// pwd.h, Linux glibc (x86-64 and aarch64).
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<passwd>() == 48);
+    assert!(align_of::<passwd>() == 8);
+    assert!(core::mem::offset_of!(passwd, pw_name) == 0);
+    assert!(core::mem::offset_of!(passwd, pw_passwd) == 8);
+    assert!(core::mem::offset_of!(passwd, pw_uid) == 16);
+    assert!(core::mem::offset_of!(passwd, pw_gid) == 20);
+    assert!(core::mem::offset_of!(passwd, pw_gecos) == 24);
+    assert!(core::mem::offset_of!(passwd, pw_dir) == 32);
+    assert!(core::mem::offset_of!(passwd, pw_shell) == 40);
+};
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `getpwuid_r` (pwd.h, glibc): the user database's entry for `uid` into `entry`, its
+    /// strings in `buffer` of `len` bytes, `*found` set to `entry` (or null where there is no
+    /// such user); the error's number returned (`ERANGE`: a larger buffer is needed).
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::getpwuid_r
+    #[blaze::noalloc(trusted = "POSIX getpwuid_r C call")]
+    #[blaze::nopanic(trusted = "POSIX getpwuid_r C call")]
+    pub fn getpwuid_r(
+        uid: uid_t,
+        entry: *mut passwd,
+        buffer: *mut c_char,
+        len: size_t,
+        found: *mut *mut passwd,
+    ) -> c_int;
+}
+
 /// `struct passwd` (pwd.h, macOS: the BSD one, with the change and expiry times and the
-/// class). macOS only: the user database is the C library's, not the kernel's.
+/// class).
 ///
 /// replaces libc::passwd
 #[cfg(target_os = "macos")]

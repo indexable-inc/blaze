@@ -20,7 +20,8 @@ fn work(name: &str) -> std::string::String {
 
 /// A client as the `jobserver` crate opens `fifo:PATH`: read and write.
 fn client(path: &str) -> std::fs::File {
-    OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path).expect("the fifo opens as a client")
+    let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
+    OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(path).expect("the fifo opens as a client")
 }
 
 /// Takes up to `most` tokens without blocking.

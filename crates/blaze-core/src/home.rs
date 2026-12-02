@@ -167,38 +167,19 @@ mod os {
 
     pub(super) fn record() -> Result<PathBuf, NoRecord> {
         let uid = thread::geteuid();
-        #[cfg(target_os = "macos")]
         let hint = thread::sysconf(thread::_SC_GETPW_R_SIZE_MAX);
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `sysconf` takes a name by value. It answers -1 where the system has no
-        // limit (musl), and its answer is a first size only: `ERANGE` below grows the buffer.
-        let hint = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
         let mut len = usize::try_from(hint).ok().filter(|&it| it > 0).unwrap_or(FIRST).min(MOST);
         let mut interrupted = 0;
         loop {
             let mut buffer = vec![0 as core::ffi::c_char; len]; // alloc: once per ask, only when no variable names the home
-            #[cfg(target_os = "macos")]
             let mut entry = thread::passwd::ZERO;
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: `passwd` is integers and pointers, for which all zeroes is a value.
-            let mut entry: libc::passwd = unsafe { core::mem::zeroed() };
-            #[cfg(target_os = "macos")]
             let mut found: *mut thread::passwd = core::ptr::null_mut();
-            #[cfg(not(target_os = "macos"))]
-            let mut found: *mut libc::passwd = core::ptr::null_mut();
-            #[cfg(target_os = "macos")]
-            // SAFETY: the entry, scratch buffer and result pointer are writable throughout the
-            // call. The buffer stays live while we read the returned directory.
-            let said = unsafe {
-                thread::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found)
-            };
-            #[cfg(not(target_os = "macos"))]
             // SAFETY: `entry`, `buffer` (of `buffer.len()` bytes) and `found` are live and
             // exclusively borrowed for the call; `getpwuid_r` writes the entry into `entry`,
             // its strings into `buffer`, and `&mut entry` or null into `found`, and keeps none
-            // of them.
+            // of them. `buffer` stays live while we read `entry.pw_dir` below.
             let said = unsafe {
-                libc::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found)
+                thread::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found)
             };
             match said {
                 0 if found.is_null() => return Err(NoRecord::NoEntry { uid }),

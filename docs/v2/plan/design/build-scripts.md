@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: How blaze obtains a build script's outputs (cfgs, generated files, rustc-env values, link instructions) for `check` without rustc and without running third-party code outside the sandbox. The census of tempo's 106 build-script units by class, from reading alone; the design, decided per class (a pure-Rust script as a wasm module under Wasmtime, a C-linking script native and confined, the environment Cargo documents computed from the unit graph, the compiler answered by blaze, `git` answered from the checkout, C compilation deferred in `check`); the record and its key (crates/blaze-build-script); what is built and what is not.
+summary: How blaze obtains a build script's outputs (cfgs, generated files, rustc-env values, link instructions) for `check` without rustc and without running third-party code outside the sandbox. The census of tempo's 106 build-script units by class, from reading alone; the design, decided per class (a pure-Rust script as a native host module linked against zero-`unsafe` safe-Rust instrumented `std` via `blaze-comptime-sys`, allowlisted `unsafe` and C-linking scripts native and OS-confined or micro-VM sandboxed, the environment Cargo documents computed from the unit graph, the compiler answered by blaze, `git` answered from the checkout, C compilation deferred in `check`); the record and its key (crates/blaze-build-script); what is built and what is not.
 date: 2026-11-16
 ---
 # Build scripts
@@ -169,18 +169,14 @@ their record, 217 do not, none is missing from the store.
 
 ## Design
 
-**Where it runs.** A build script is user code. A pure-Rust script runs as a wasm module
-in-process under Wasmtime (crates/blaze-proc-macro `script.rs`: a fresh instance, no ambient
-authority, fuel and memory limits; rule 9, rule 10). Two paths make the module today. blaze
-compiles the script itself to a `wasm64` (`memory64`) module on a module-store miss (blaze-cli
-`wasm64_compile.rs`, blaze-export `wasm64.rs`). The interim path is a `wasm32-wasip1` module;
-`script.rs` runs both. The module comes from the same bootstrap builder as proc macros
-(`scripts/src/bin/proc_macro_modules.rs`, decision D52): the script and its build-dependencies
-compiled for `wasm32-wasip1` with the pinned nightly, fetched first, built offline in its
-sandbox, paths remapped. This is the same named interim exception to rule 1, extended to build
-scripts in D52's row; it ends when blaze compiles them itself. A script that starts a C
-compiler or another native tool runs native and confined (D65, "Native scripts" below); native
-tools and C-linking scripts are the remaining gap and go to the hypervisor micro-VM sandbox
+**Where it runs.** A build script is user code. A pure-Rust script is compiled by blaze itself
+to a native host module on a module-store miss (`blaze-cli/src/native_module_compile.rs`,
+`blaze-export/src/native_dylib.rs`, `native_so.rs`) linked against zero-`unsafe` safe-Rust
+instrumented `std` (`crates/blaze-comptime-sys`), and runs under explicit grants
+(`crates/blaze-proc-macro/src/script.rs`: no ambient authority, bounded memory and timeouts;
+rule 9). A script that uses allowlisted `unsafe`, starts a C compiler, or invokes another native
+tool runs native and confined under OS sandboxing (`bstd::procs::hermetic`: Seatbelt on macOS,
+Landlock + seccomp on Linux; D65, "Native scripts" below) or blaze's hypervisor micro-VM sandbox
 ([hvbox.md](hvbox.md)).
 
 **What it is given** (`blaze_build_script::env`): exactly the environment the Cargo Book
@@ -194,8 +190,8 @@ scripts parse). `CARGO_CFG_*` are the target unit's cfg atoms (multi-valued join
 `rustdoc`, `CARGO` `cargo`, `CARGO_ENCODED_RUSTFLAGS` empty, the `CARGO_PKG_*` values from the
 manifest, `CARGO_MANIFEST_LINKS`, and `DEP_<links>_<key>` from the direct dependencies'
 records. No `PATH`, `HOME`, wrapper or user variable: a switch like `LIBC_CI` is unset.
-The job count is outside the key (a hint about the machine, `env::Env::for_run`): a wasm run is
-told `NUM_JOBS` `1`; a native run `NUM_JOBS` the command's workers and `CARGO_MAKEFLAGS` naming
+The job count is outside the key (a hint about the machine, `env::Env::for_run`): an instrumented
+in-process run is told `NUM_JOBS` `1`; a confined native-tool run `NUM_JOBS` the command's workers and `CARGO_MAKEFLAGS` naming
 the command's jobserver fifo (`-j --jobserver-fds=fifo:P --jobserver-auth=fifo:P`, cargo's
 text), which holds workers minus one tokens: the script's own worker is its implicit token
 (blaze-proc-macro `jobserver.rs`).
@@ -217,8 +213,8 @@ An unknown `cargo::` instruction is a typed warning; an unknown old-style `cargo
 whole environment given, the compiler answers' identity (the pinned version text, the probe
 table) and the C mode; the read list is the tracked reads; the answer is the outputs record. So
 a script runs once per configuration a machine, its record found by key in the machine's store.
-The environment is whole in the key rather than tracked per variable: wasi-libc copies it at
-start, and the unit's configuration is what it varies with anyway.
+The environment is whole in the key rather than tracked per variable: the unit's configuration is
+what it varies with anyway.
 
 **Limits, each a typed error naming the package:** fuel (an endless loop), memory, total
 `OUT_DIR` bytes (64 MiB) and file count, stdout bytes (16 MiB), an instruction line (256 KiB),
@@ -227,9 +223,9 @@ and a path leaving the package's view.
 ### What blaze does, per class
 
 - **A, cfgs from the environment** (8 of 26): run as they are; nothing else is needed.
-- **A, probing the compiler** (18 of 26): blaze is the compiler. The bootstrap builds the
-  script's std with blaze's process shim in place of wasip1's unsupported `Command`: a spawn is
-  a host call the runner answers, and only the name `rustc` is answered. `--version`, `-V`,
+- **A, probing the compiler** (18 of 26): blaze is the compiler. Instrumented `std`
+  (`blaze-comptime-sys`) intercepts `Command` spawns and routes them to the host runner, where
+  only the name `rustc` is answered for compiler probes. `--version`, `-V`,
   `-vV` and `--version --verbose` get the pinned nightly's text (`rustc 1.101.0-nightly
   (16d1ffac1 2026-10-26)`, its commit, date, `release`, `LLVM version: 23.1.4`, with `host`
   the unit's host), held beside the pin. A try-compile (a snippet with `--emit`,
@@ -272,31 +268,16 @@ task runs each script, unit in, record out, after its `links` producers (blaze-c
   `blaze_build_script::cx::ScriptCx` puts the record, read in place (`OutputsRef`), in front
   of a crate's expansion: `env!("OUT_DIR")` is `/out`, a `rustc-env` pair is its value, and
   `include!` of `/out/x` is the record's file. These are tracked reads of the expansion.
-  The extra WASI calls scripts need (`fd_sync`, `fd_datasync`, `path_link` answered ENOTSUP,
-  the path calls relative to an open folder's descriptor) are in `script.rs` only:
-  blaze-wasi's shared table is macro-eval's, which refuses every call that writes.
 - **Units:** `script_unit.rs` finds a unit's module by package, version and features, makes
   its environment and runs it for the unit it serves (`outputs_by_served`).
 - **The world's cfg:** blaze-world `ScriptRecords` (src/script.rs) opens each record by its
   served unit and is the world's `ScriptOutputs`.
-- **Self-compiled modules:** blaze-cli `wasm64_compile.rs` (above, "Where it runs").
+- **Self-compiled modules:** blaze-cli `native_module_compile.rs` (above, "Where it runs").
 - **Native scripts:** blaze-build-script `native.rs` (the runner choice and the grant),
   blaze-proc-macro `native_unit.rs` and `native_script.rs` (the run).
 - **`git` answers:** blaze-build-script `git.rs` (questions, answers, `sh` quoting) and
   `git_objects.rs` (objects, packs, the index); blaze-proc-macro `script_sandbox.rs` (`answer_now`).
 - **C requests as tasks:** blaze-build-script `c_tasks.rs`, blaze-proc-macro `native_c_tasks.rs`.
-- **The bootstrap's build-script mode**
-  (`scripts/src/bin/proc_macro_modules/build_scripts.rs`, input `{"build_scripts": {...}}`).
-  It compiles std with the process shim and two patches: `rt.rs` enters
-  `CARGO_MANIFEST_DIR`, and the fs layer's `perm()` reports the owner-write bit, because
-  wasi-libc's `st_mode` has no permission bits and `autocfg::new()` would otherwise refuse
-  every `OUT_DIR`. The std copy lives at `/tmp/blaze-script-std-<content digest>`: cargo hashes
-  a build-std path into every symbol, so a path under the work folder gave other bytes per
-  folder. With it, all 8 class C modules came out byte-equal from two work folders and stores.
-  A workspace member's manifest is cut to its build-dependencies. A module is per feature set:
-  cargo compiles a script with `--cfg feature="x"` for each of its unit's features, so
-  `cfg!(feature = ...)` in build.rs is fixed at compile time. The set is in the module's
-  identity, and an entry without `features` is refused.
 - **The probe table** `blaze_build_script::pinned::TEMPO` (18 rows, all accepted, each with its
   reason in the pinned library).
 - **Outputs layout** `bzbsout7`, with the deferred C requests.
@@ -417,29 +398,31 @@ own pinned clang.
 
 **Which (from text, in the key).** `blaze_build_script::native::runner(graph, script)` walks the
 script unit's dependency closure (iteratively); a unit of a package in `native::TOOLCHAIN_CLASS`
-(`cc`, `cmake`, `bindgen`, `clang-sys`, `pkg-config`) makes it `Runner::Native { because }`,
-else `Runner::Wasm`. The runner is in the run key (`key::RunnerKey`: a native key adds the
-parts `native`, the compiler's shelf digest and the host target; a wasm key adds nothing, so
-the 100 wasm records stand); a wasm failure is never retried native (rule 3). `autocfg` is NOT in the class: it spawns `rustc`, which the wasm
-probe shim answers (eyre, memoffset, num-traits stay wasm and give outputs today). signal-hook
-names `cc` in its source but has no `cc` in its closure under tempo's features: wasm. clang-sys's
-and bindgen's own scripts depend on no class crate: wasm. The census row `native` lists the 20
+(`cc`, `cmake`, `bindgen`, `clang-sys`, `pkg-config`) or on the explicit `unsafe` allowlist uses
+the OS-confined native-tool / micro-VM runner (`Runner::Native { because }`), else the zero-`unsafe`
+instrumented `std` (`blaze-comptime-sys`) path. The runner is in the run key (`key::RunnerKey`: a
+native-tool key adds the parts `native`, the compiler's shelf digest and the host target); a failure
+on the instrumented path is never retried unconfined (rule 3). `autocfg` is NOT in the toolchain
+class: it spawns `rustc`, which the instrumented probe shim answers (eyre, memoffset, num-traits
+stay on the instrumented path and give outputs today). signal-hook names `cc` in its source but has
+no `cc` in its closure under tempo's features: instrumented. clang-sys's and bindgen's own scripts
+depend on no class crate: instrumented. The census row `native` lists the 20
 expected (alloca, antithesis-instrumentation, aws-lc-sys, blake3, blst, c-kzg, hidapi-rusb,
 libfuzzer-sys, libproc, librocksdb-sys, libusb1-sys, lz4-sys, reth-mdbx-sys, ring,
 secp256k1-sys 0.10/0.11/0.14, sha3-asm, tikv-jemalloc-sys, zstd-sys) with the units behind each
-(on tempo: 20 native, 86 wasm). Five spawn more than the compiler: sha3-asm `perl` and `patch`,
+(on tempo: 20 native-tool, 86 pure-Rust). Five spawn more than the compiler: sha3-asm `perl` and `patch`,
 tikv-jemalloc-sys `sh` and `make`, aws-lc-sys and zstd-sys may take `cmake`, libusb1-sys and
 hidapi-rusb `pkg-config`. Those programs come only from the base tool set
 ([base-tools.md](base-tools.md), D192); any other spawn is refused by name.
 
 **The compiler** (D69). The LLVM project's release of the LLVM the nightly reports
 (`probe::LLVM`, 23.1.4), pinned by sha256 in `pins/clang.json` and fetched once to
-`~/.blaze/v2/toolchain/clang/<sha256>/`; the machine's clang is never used. blaze's LLVM fork
+`~/.blaze/toolchain/clang/<sha256>/`; the machine's clang is never used. blaze's LLVM fork
 (`pins/llvm.json`, `.github/scripts/llvm.py`) carries no clang yet; when its archive does, the
 pin moves to it. C library headers: on macOS the installed SDK, granted read-only and keyed by
 its version and the headers read; on Linux a pinned glibc sysroot.
 
-**The sandbox.** A native run is a hermetic run (bstd `procs::hermetic`, D177; the policy in
+**The sandbox.** A native-tool run is a hermetic run (bstd `procs::hermetic`, D177; the policy in
 blaze-build-script `native.rs`, the run in blaze-proc-macro `native_script.rs`): macOS Seatbelt `(deny default)`, reads only of
 the grant (package folder, dependencies' outputs, the toolchain folder, `OUT_DIR`) plus the OS's
 own loader set (`/`, `/usr/lib`, `/System/Library`, `/System/Volumes/Preboot/Cryptexes/OS`: no
@@ -450,10 +433,11 @@ network namespace, set in `pre_exec`. A deadline kills the process group. Refusa
 path the grant cannot say is refused before the run, by name; inside the run the kernel refuses
 (EPERM/EACCES); naming each refused path needs a witness, not built.
 
-**The script binary.** On the interim path, built for `wasm32-wasip1` by the interim builder
-(`scripts/src/bin/proc_macro_modules.rs`, D52: cargo from the pinned nightly in Seatbelt or bwrap,
-paths remapped, `--target wasm32-wasip1`). A native script is the same build with `--target` the
-host and no process shim (it must really spawn the pinned clang); its module key adds the target.
+**The script binary.** Compiled by blaze itself for the host target (`native_module_compile.rs`):
+pure-Rust scripts link against zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`),
+while native-tool scripts build for the host without the instrumented process shim (they really
+spawn the pinned clang under OS confinement or the micro-VM); the module key includes the host
+target.
 
 **The record.** The same outputs record (`bzbsout7`); the run key adds the runner word, the
 compiler shelf digest and the host target. Read list: coarse and correct: the digests of every

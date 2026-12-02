@@ -19,7 +19,7 @@
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
 //! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |
-//! | `--grant`, `--bin`, `--open`, `-- args` | REFUSED: `run`'s, `test`'s, or `build`'s, never `check`'s |
+//! | `--grant`, `--bin`, `--compile-all`, `--open`, `-- args` | REFUSED: `run`'s, `test`'s, or `build`'s, never `check`'s |
 //!
 //! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as
 //! [`crate::CliError::NotOnEngine`], naming the flag and why, before anything is read or
@@ -81,8 +81,29 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
+    if flags.compile_all {
+        return Err(CliError::Usage(
+            "--compile-all is `blaze build`'s (eagerly compiles all reachable functions in parallel without AOT linking)",
+        ));
+    }
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuse_not_taken_refuses_compile_all_pointing_to_blaze_build() {
+        let flags = crate::Flags { compile_all: true, ..crate::Flags::empty() };
+        assert!(matches!(
+            refuse_not_taken(&flags),
+            Err(CliError::Usage(
+                "--compile-all is `blaze build`'s (eagerly compiles all reachable functions in parallel without AOT linking)"
+            ))
+        ));
+    }
 }

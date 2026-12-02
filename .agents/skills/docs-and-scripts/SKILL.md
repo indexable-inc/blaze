@@ -1,6 +1,6 @@
 ---
 name: docs-and-scripts
-description: "Conventions for blaze's documents, scripts and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), scripts that take one typed JSON value, and no MCP. Load before writing or editing a doc under docs/, writing or changing a script, or designing an interface agents call."
+description: "Conventions for blaze's documents, scripts, tools and agent-facing interfaces: docs/ front matter (current, plan, record, superseded) and the `docs` script (`scripts/src/bin/docs.rs`), schema/SDK-first typed ADT interfaces (strict `bstd::data::decode_strict` JSON/TAB input, structured `blaze-tab`/Parquet outputs, thin Rust/TypeScript/Python SDKs and thin CLI adapters with zero flag soup/aliases — NOT CLI-flag-first), and no MCP. Load before writing or editing a doc under docs/, writing or changing a script, or designing any tool, compiler command, SDK, or interface agents/REPLs call."
 ---
 
 # Docs, scripts and agent interfaces
@@ -10,8 +10,10 @@ description: "Conventions for blaze's documents, scripts and agent-facing interf
 ## no-mcp (rule 33)
 
 No MCP. An agent-facing interface is a Unix socket or HTTP with one versioned schema in
-deterministic CBOR (blaze-protocol's encoding); what a command says is a typed `Report`
-(blaze-report), the same value an agent reads.
+deterministic CBOR (blaze-protocol's encoding), paired with `scripts-take-typed-input` (one strict
+typed ADT schema, structured `blaze-tab`/Parquet and `Report` outputs, and thin
+Rust/TypeScript/Python SDKs rather than MCP or CLI flag soup); what a command says is a typed
+`Report` (blaze-report), the same value an agent reads.
 
 See [docs/v2/plan.md#9-one-interface](../../../docs/v2/plan.md#9-one-interface).
 
@@ -28,9 +30,22 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 ## scripts-take-typed-input (rule 42)
 
-A script takes one JSON value (a file path, `-` or inline), parsed into a typed Rust struct
-implementing `blaze_script::Input` (refusing unknown fields), not a set of flags or hidden
-environment variables. An existing script moves to this when next changed.
+**Schema/SDK-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being
+CLI-flag-first is an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it
+breeds flag soup, shell quoting and escaping bugs, untyped stringly-typed arguments, hidden
+environment variables, and brittle stderr/stdout text scraping. Design every tool, compiler command,
+script, and subsystem around **one strict typed Algebraic Data Type (ADT) schema** as its single
+canonical interface (`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed
+value strictly via `bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline;
+refusing unknown fields and ambient env vars; existing scripts using `blaze_script::Input` move onto
+this strict ADT decoding when next touched); (2) **Structured outputs** — emit structured
+`blaze-tab` / Parquet (and typed `Report`) data directly rather than prose meant to be scraped, with
+human terminal rendering purely as a presentation layer over the same structured data
+(`useful-not-parity`); (3) **Thin typed SDK frontends** — expose the same typed ADT directly through
+thin typed frontends in **Rust** (REPL/SDK), **TypeScript** (`sdk/ts/`), and **Python** (`sdk/py/`);
+(4) **Thin CLI adapter only** — any CLI surface is strictly a thin adapter over that exact typed
+ADT, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and no separate
+CLI-only logic or flags that bypass the schema.
 
 ## docs-stay-small (rule 49)
 

@@ -27,6 +27,7 @@
 use blaze_sys::Errno;
 use blaze_sys::linux::fdctl::{MemfdFlags, memfd_create};
 use blaze_sys::posix::proc::{Elf64_Addr, Elf64_Phdr, PF_R, PF_X, PT_LOAD};
+use blaze_sys::posix::thread::{dl_iterate_phdr, dl_phdr_info};
 use blaze_sys::posix::types::{c_int, c_void, size_t};
 use blaze_core::lock::Lock;
 use core::ffi::CStr;
@@ -176,11 +177,11 @@ fn kept(bytes: &[u8]) -> Result<i32, SymbolsError> {
 ///
 /// As `dl_iterate_phdr`: `callback` may be called with `data`.
 pub unsafe extern "C" fn iterate(
-    callback: Option<unsafe extern "C" fn(*mut libc::dl_phdr_info, size_t, *mut c_void) -> c_int>,
+    callback: Option<unsafe extern "C" fn(*mut dl_phdr_info, size_t, *mut c_void) -> c_int>,
     data: *mut c_void,
 ) -> c_int {
     // SAFETY: the caller's contract, handed on.
-    let ended = unsafe { libc::dl_iterate_phdr(callback, data) };
+    let ended = unsafe { dl_iterate_phdr(callback, data) };
     let (0, Some(callback)) = (ended, callback) else { return ended };
     let (base, len, fd) = {
         let mut table = TABLE.lock();
@@ -213,18 +214,19 @@ pub unsafe extern "C" fn iterate(
     // The image's name, on the stack for the length of the callback (which copies it).
     let mut path = [0u8; FD_PATH];
     let name = fd_path(fd, &mut path);
-    // SAFETY: zeroes are a valid `Elf64_Phdr` and a valid `dl_phdr_info`.
-    let (mut segment, mut info): (Elf64_Phdr, libc::dl_phdr_info) = unsafe { core::mem::zeroed() };
+    // SAFETY: zeroes are a valid `Elf64_Phdr`.
+    let mut segment: Elf64_Phdr = unsafe { core::mem::zeroed() };
+    let mut info = dl_phdr_info::ZERO;
     segment.p_type = PT_LOAD;
     segment.p_flags = PF_R | PF_X;
     segment.p_memsz = len as u64;
     segment.p_filesz = len as u64;
     info.dlpi_addr = base as Elf64_Addr;
     info.dlpi_name = name.as_ptr();
-    info.dlpi_phdr = core::ptr::from_ref(&segment).cast();
+    info.dlpi_phdr = core::ptr::from_ref(&segment);
     info.dlpi_phnum = 1;
     // SAFETY: the caller's contract; `info` and what it points to live across the call.
-    unsafe { callback(&mut info, core::mem::size_of::<libc::dl_phdr_info>(), data) }
+    unsafe { callback(&mut info, core::mem::size_of::<dl_phdr_info>(), data) }
 }
 
 /// Room for `/proc/self/fd/` (14 bytes), a descriptor's at most 10 digits and the NUL.

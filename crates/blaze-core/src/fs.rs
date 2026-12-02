@@ -467,21 +467,9 @@ pub(crate) fn barrier(path: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
-#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-#[expect(unsafe_code, reason = "fcntl(F_BARRIERFSYNC), the one call that orders a file's bytes without the drive's flush")]
-pub(crate) fn barrier(path: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    let file = to_sync(path)?;
-    // SAFETY: an open descriptor, and a command that takes no argument.
-    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } {
-        -1 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
-    }
-}
-
 /// [`crate::Effect::Barrier`] where the system has neither a barrier nor Linux's calls: the
 /// file's data synced, which orders it (and is durable).
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn barrier(path: &Path) -> io::Result<()> {
     // durable: the effect is the ordering its caller asked for; this system's one call for it waits for the device.
     to_sync(path)?.sync_data()
@@ -496,27 +484,14 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     linux::write_back(path)
 }
 
-/// [`crate::Effect::WriteBack`] on Apple's systems and the other Unixes: `fsync`, which writes
-/// the file's data out and, on Apple's, leaves it in the drive's cache (`F_FULLFSYNC` is the
-/// durable one, and is not asked for).
+/// [`crate::Effect::WriteBack`] on macOS: `fsync`, which writes the file's data out and leaves
+/// it in the drive's cache (`F_FULLFSYNC` is the durable one, and is not asked for).
 #[cfg(target_os = "macos")]
 pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let file = File::open(path)?;
     sys_io::fsync(Fd::new(file.as_raw_fd()))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-#[expect(unsafe_code, reason = "fsync, the one call that writes a file's data back")]
-pub(crate) fn write_back(path: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    let file = File::open(path)?;
-    // SAFETY: an open descriptor.
-    match unsafe { libc::fsync(file.as_raw_fd()) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
 }
 
 /// [`crate::Effect::WriteBack`] where the system has no write-back short of a sync (Windows,
@@ -529,9 +504,9 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
 /// [`crate::Effect::Prewarm`]: the parts of `like` the page cache holds asked to be read into
 /// `file`'s cache, up to `most` bytes from the start; the bytes asked for. `like` is mapped to
 /// be asked about (`mincore`), never read through the mapping, and each run of pages it holds
-/// is handed to the system's read-ahead for `file` (`F_RDADVISE` on Apple's systems,
+/// is handed to the system's read-ahead for `file` (`F_RDADVISE` on macOS,
 /// `posix_fadvise(POSIX_FADV_WILLNEED)` on Linux), which returns once the read is begun.
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(unsafe_code, reason = "mmap, mincore and the read-ahead call, which std does not wrap")]
 pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     use std::os::fd::AsRawFd as _;
@@ -551,45 +526,19 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     if len == 0 {
         return Ok(0);
     }
-    // SAFETY: `sysconf` reads a constant of the system.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let Ok(page) = usize::try_from(page) else { return Err(io::Error::last_os_error()) };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let page = blaze_mem::page_size();
     // SAFETY: the kernel chooses the address, and nothing accesses the shared file through a reference.
     let at = unsafe {
         sys_io::mmap(None, len, sys_io::Prot::READ, sys_io::MapFlags::SHARED, Some(Fd::new(like.as_raw_fd())), 0)
-    }.map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    // SAFETY: a new read-only mapping of an open file at an address the kernel picks; nothing
-    // is read or written through it, and it is unmapped below before this returns.
-    let at = unsafe {
-        libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, like.as_raw_fd(), 0)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if at == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
     }
+    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
     // alloc: a byte a page of the file, once a prewarm (10 KiB for 158 MB of 16 KiB pages)
     let mut held = vec![0u8; len.div_ceil(page)];
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     // SAFETY: the whole mapping is live and `held` has one writable byte per page.
     let asked = unsafe { sys_io::mincore(at, len, &mut held) }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    // SAFETY: `at` maps `len` bytes, and `held` has a byte for each page of them, which is
-    // what `mincore` writes.
-    let asked = unsafe { libc::mincore(at, len, held.as_mut_ptr().cast()) };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let asked = match asked {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     // SAFETY: the mapping made above, whole, used by nothing after this.
     let _ = unsafe { sys_io::munmap(at, len) };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    // SAFETY: the mapping made above, whole, used by nothing after this.
-    unsafe { libc::munmap(at, len) };
     asked?;
     // Each run of pages the cache holds, asked for in `file`, inside `like`'s data extents
     // only: a hole of `like` is a hole of its clone, which reads as zeros with no read of the
@@ -628,17 +577,6 @@ fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
-#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-#[expect(unsafe_code, reason = "fcntl(F_RDADVISE), the read-ahead call of Apple's systems")]
-fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
-    let advice = libc::radvisory { ra_offset: at as libc::off_t, ra_count: len as core::ffi::c_int };
-    // SAFETY: an open descriptor and a `radvisory` that outlives the call, which reads it.
-    match unsafe { libc::fcntl(fd, libc::F_RDADVISE, &raw const advice) } {
-        -1 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
-    }
-}
-
 /// The system's read-ahead asked for `len` bytes of `fd` at `at`: begun, not waited for.
 #[cfg(target_os = "linux")]
 fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
@@ -648,9 +586,9 @@ fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
 }
 
 /// [`crate::Effect::Prewarm`] where no call that says which ranges of a file the cache holds
-/// is used (Windows, the other Unixes): nothing is asked for, and the completion says 0 bytes.
+/// is used (Windows, WASI): nothing is asked for, and the completion says 0 bytes.
 /// Both files are opened, so one that is not there fails as elsewhere.
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     let _ = (most, like);
     std::fs::File::open(file)?;
@@ -862,14 +800,8 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let flags = sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits() as i32;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let loop_code = i32::from(Errno::Loop.raw());
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let loop_code = libc::ELOOP;
     // alloc: an error path.
     let named = |error: io::Error| {
         io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()))
@@ -914,10 +846,7 @@ fn not_sealed(path: &Path, kind: &str) -> io::Error {
 /// thread's byte buffer. An error names `path`.
 #[cfg(unix)]
 pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use blaze_sys::posix::types::time_t;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    use libc::time_t;
     let Ok(seconds) = time_t::try_from(modified_ns / 1_000_000_000) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1222,7 +1151,7 @@ const COPY_BUFFER: usize = 1 << 20;
 /// `lseek` with `SEEK_DATA` from where the last ended, then `SEEK_HOLE` from there (the file's
 /// end counts as a hole). A file system that keeps no record of holes says the whole file is
 /// one extent of data, which is true of it. Bounded: each pass moves past one extent, or ends.
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn data_extents(file: &File, len: u64, mut each: impl FnMut(u64, u64) -> io::Result<()>) -> io::Result<()> {
     let mut at = 0u64;
     while at < len {
@@ -1258,26 +1187,6 @@ fn seek_extent(file: &File, at: u64, data: bool) -> io::Result<Option<u64>> {
         Ok(found) => Ok(Some(found)),
         Err(blaze_sys::Errno::Nxio) => Ok(None),
         Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
-    }
-}
-
-/// Where `file`'s next data (`data`) or next hole begins at or after `at`; `None` where there
-/// is none (`ENXIO`). Darwin's `SEEK_HOLE` is 3 and `SEEK_DATA` 4 (`<sys/unistd.h>`).
-#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-#[expect(unsafe_code, reason = "lseek with SEEK_DATA and SEEK_HOLE, which std does not wrap")]
-fn seek_extent(file: &File, at: u64, data: bool) -> io::Result<Option<u64>> {
-    use std::os::fd::AsRawFd as _;
-    let whence = if data { 4 } else { 3 };
-    let Ok(at) = libc::off_t::try_from(at) else {
-        return Err(io::Error::other("an offset past what the system's offsets hold"));
-    };
-    // SAFETY: an open descriptor; the call takes numbers and no memory.
-    match unsafe { libc::lseek(file.as_raw_fd(), at, whence) } {
-        -1 => match io::Error::last_os_error() {
-            error if error.raw_os_error() == Some(libc::ENXIO) => Ok(None),
-            error => Err(error),
-        },
-        found => Ok(Some(found as u64)),
     }
 }
 
@@ -1355,10 +1264,7 @@ pub(crate) fn copy_data(from: &Path, to: &Path) -> io::Result<u64> {
 #[cfg(unix)]
 pub(crate) fn volume_of(path: &Path) -> String {
     use std::os::unix::fs::MetadataExt as _;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use sys_proc::{major, minor};
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    use libc::{major, minor};
     // alloc: an error path.
     let device = match std::fs::metadata(path) {
         Ok(meta) => {
@@ -1366,17 +1272,14 @@ pub(crate) fn volume_of(path: &Path) -> String {
         }
         Err(error) => format!("device unknown: {error}"),
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     match with_c_path(path, crate::raw::statfs) {
         Ok(stat) => format!("{}, {device}", file_system(&stat)),
         Err(error) => format!("statfs failed: {error}, {device}"),
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    device
 }
 
 #[cfg(target_os = "macos")]
-fn file_system(stat: &libc::statfs) -> String {
+fn file_system(stat: &sys_proc::statfs) -> String {
     let text = |chars: &[blaze_sys::posix::types::c_char]| {
         let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect(); // alloc: an error path.
         String::from_utf8_lossy(&bytes).into_owned()
@@ -1386,9 +1289,9 @@ fn file_system(stat: &libc::statfs) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn file_system(stat: &libc::statfs) -> String {
+fn file_system(stat: &sys_proc::statfs) -> String {
     // `f_type`'s magic numbers, of `linux/magic.h`.
-    let magic = stat.f_type as u32;
+    let magic = stat.kind as u32;
     let name = match magic {
         0x9123_683e => "btrfs",
         0x5846_5342 => "xfs",
@@ -1415,11 +1318,6 @@ fn refuses_sharing(code: i32) -> bool {
 #[cfg(target_os = "macos")]
 fn refuses_sharing(code: i32) -> bool {
     [Errno::NotSup, Errno::XDev].iter().any(|errno| i32::from(errno.raw()) == code)
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn refuses_sharing(_: i32) -> bool {
-    false
 }
 
 /// The source of a clone opened, a symbolic link refused ([`crate::CLONE_THROUGH_A_LINK`]):
@@ -1475,10 +1373,7 @@ fn open_source(from: &Path) -> io::Result<File> {
 /// name is gone or a regular file again.
 #[cfg(unix)]
 pub(crate) fn no_file_after_open(from: &Path, code: i32) -> Option<&'static str> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let inspect = [Errno::Nxio, Errno::NoDev, Errno::OpNotSupp].iter().any(|errno| i32::from(errno.raw()) == code);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let inspect = matches!(code, libc::ENXIO | libc::ENODEV | libc::EOPNOTSUPP);
     if !inspect {
         return None;
     }
@@ -1587,7 +1482,7 @@ fn created_mode() -> io::Result<u32> {
 
 /// The [`Stamp`] of a `stat` of a name, not followed through a symlink.
 #[cfg(unix)]
-pub(crate) fn stamp_of(stat: &libc::stat) -> Stamp {
+pub(crate) fn stamp_of(stat: &sys_proc::stat) -> Stamp {
     let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
     Stamp {
         ino: stat.st_ino as u64,
@@ -1616,10 +1511,7 @@ pub(crate) fn stamp_at(dir: std::os::fd::BorrowedFd<'_>, name: &core::ffi::CStr)
     match crate::raw::stat_at(dir, name) {
         Ok(stat) => stamp_of(&stat),
         Err(error) => match error.raw_os_error() {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()) => Stamp::GONE,
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Some(libc::ENOENT | libc::ENOTDIR) => Stamp::GONE,
             _ => Stamp::UNKNOWN,
         },
     }
@@ -1689,11 +1581,6 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
         found.push(leaf.as_bytes(), stamp)?;
     }
     Ok(found.finish()?)
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn clone_file(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "no call that shares blocks on this system"))
 }
 
 /// Invariant: a sync and a barrier of a file sealed read-only (mode 0444, as the store
@@ -1831,7 +1718,7 @@ mod tests {
     /// length is all that is asked for; a file that holds nothing in memory to learn from (it
     /// is empty, or is not there) asks for nothing; and a file to read ahead in that is not
     /// there fails.
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_prewarm_asks_for_what_the_cache_holds_up_to_its_most() {
         let root = dir("prewarm");
@@ -1931,10 +1818,7 @@ mod tests {
         std::io::Write::write_all(&mut opened.unwrap(), b"line").unwrap();
         assert_eq!(std::fs::read(root.join("g/h")).unwrap(), b"line");
         let under_a_file = write_atomically(&root.join("e/linked/under"), b"x").unwrap_err();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(under_a_file.raw_os_error(), Some(i32::from(blaze_sys::Errno::NotDir.raw())));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        assert_eq!(under_a_file.raw_os_error(), Some(libc::ENOTDIR));
         std::fs::remove_dir_all(root).unwrap();
     }
 

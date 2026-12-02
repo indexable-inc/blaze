@@ -1119,7 +1119,7 @@ pub fn host_topology_json() -> String {
             let mut len = core::mem::size_of::<u64>();
             // SAFETY: `sysctlbyname` writes up to `len` bytes into `val`.
             let rc = unsafe {
-                libc::sysctlbyname(
+                blaze_sys::posix::thread::sysctlbyname(
                     name.as_ptr(),
                     (&mut val as *mut u64).cast(),
                     &mut len,
@@ -1134,7 +1134,7 @@ pub fn host_topology_json() -> String {
             let mut len = buf.len();
             // SAFETY: `sysctlbyname` writes a NUL-terminated string into `buf`.
             let rc = unsafe {
-                libc::sysctlbyname(
+                blaze_sys::posix::thread::sysctlbyname(
                     name.as_ptr(),
                     buf.as_mut_ptr().cast(),
                     &mut len,

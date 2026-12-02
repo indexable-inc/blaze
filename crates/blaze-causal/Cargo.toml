@@ -1,0 +1,37 @@
+[package]
+name = "blaze-causal"
+description = "Causal rebuild provenance (\"why it rebuilt\"), O(E) causal-forest attribution, DuckDB-queryable Parquet persistence via blaze-parquet, and LLM-first blaze-tab queries; `no_std`, zero-unsafe, sans-IO"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Columnar batches written to and read from Parquet.
+blaze-columns.workspace = true
+# Format-neutral values formatted into compact blaze-tab tables.
+blaze-data.workspace = true
+# Explicit integer widen/narrow conversions without `as` casts.
+blaze-int.workspace = true
+# Explicit-allocator containers (`Vec`, `String`, `BTreeMap`, `Alloc`, `planted`).
+blaze-own.workspace = true
+# Zero-3p Parquet writer and reader (`Compression::HOT` for fast incremental writes).
+blaze-parquet.workspace = true
+# LLM-first tabular text renderer.
+blaze-tab.workspace = true
+
+[dev-dependencies]
+# `blaze_own::testing::heap()`: a test's root allocator (D102), in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
+# Deterministic simulation engine and typed planted-bug controls.
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

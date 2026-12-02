@@ -518,10 +518,12 @@ pub(crate) struct Flags<'a> {
     pub(crate) aot_experimental: bool,
     /// `--opt-all`: optimize all functions with Sota in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
-    /// `--deny-stubs`: fail `blaze build --aot-experimental` right after walk if any unbuilt stub is emitted.
-    pub(crate) deny_stubs: bool,
+    /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
+    pub(crate) compile_all: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
+    /// `--allow-unsafe-script <pkg[@version]>`: allow `unsafe` in a package's build script or proc-macro (repeatable).
+    pub(crate) allow_unsafe_scripts: std::vec::Vec<&'a str>,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
@@ -567,8 +569,9 @@ impl<'a> Flags<'a> {
             jit: false,
             aot_experimental: false,
             opt_all: false,
-            deny_stubs: false,
+            compile_all: false,
             allow_unsafe: false,
+            allow_unsafe_scripts: std::vec::Vec::new(),
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
@@ -736,11 +739,14 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("opt-all") {
         flags.opt_all = true;
     }
-    if parsed.flag("deny-stubs") {
-        flags.deny_stubs = true;
+    if parsed.flag("compile-all") {
+        flags.compile_all = true;
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
+    }
+    for spec in parsed.opt_all("allow-unsafe-script", frame).map_err(|_| CliError::Text { what: "cannot allocate allow-unsafe-script list" })? {
+        flags.allow_unsafe_scripts.push(spec);
     }
     if parsed.flag("names-oracle") {
         flags.names_oracle = engine_names::NamesOracle::On;
@@ -2233,6 +2239,26 @@ mod tests {
 
         let standalone = args_of(&["blaze", "build", "--standalone"]);
         assert!(matches!(flags(&standalone), Err(CliError::UsageText(_))));
+
+        let compile_all = args_of(&["blaze", "build", "--compile-all", "--allow-unsafe-script", "cc", "--allow-unsafe-script=ring@0.17.8"]);
+        let parsed = flags(&compile_all).expect("build --compile-all flags");
+        assert!(parsed.compile_all);
+        assert_eq!(parsed.allow_unsafe_scripts, ["cc", "ring@0.17.8"]);
+
+        let legacy_deny_stubs = args_of(&["blaze", "build", "--deny-stubs"]);
+        assert!(matches!(flags(&legacy_deny_stubs), Err(CliError::UsageText(_))));
+
+        let check_allow = args_of(&["blaze", "check", "--allow-unsafe-script=openssl-sys@0.9.104", "--allow-unsafe-script", "cc"]);
+        let parsed = flags(&check_allow).expect("check --allow-unsafe-script flags");
+        assert_eq!(parsed.allow_unsafe_scripts, ["openssl-sys@0.9.104", "cc"]);
+
+        let run_allow = args_of(&["blaze", "run", "--allow-unsafe-script=libz-sys"]);
+        let parsed = flags(&run_allow).expect("run --allow-unsafe-script flags");
+        assert_eq!(parsed.allow_unsafe_scripts, ["libz-sys"]);
+
+        let test_allow = args_of(&["blaze", "test", "--allow-unsafe-script=cxx-build@1.0.128"]);
+        let parsed = flags(&test_allow).expect("test --allow-unsafe-script flags");
+        assert_eq!(parsed.allow_unsafe_scripts, ["cxx-build@1.0.128"]);
 
         let version_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let vcx = version_io.cx(BUDGET, TASK_FRAME).expect("root context");

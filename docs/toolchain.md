@@ -37,7 +37,7 @@ the standard library is part of a compiler.
   Rust reader of `pins/`; [pins/README.md](../pins/README.md)), with its version line,
   `1.101.0-nightly (16d1ffac1 2026-10-26)`.
 - **Where:** v2 downloads none of these bytes. It reads the toolchain as records from the
-  per-user shelf `~/.blaze/v2/toolchain/` (`crates/blaze-cli/src/toolchain.rs`), cut from the
+  per-user shelf `~/.blaze/toolchain/` (`crates/blaze-cli/src/toolchain.rs`), cut from the
   tree by `scripts/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](v2/plan/design/toolchain.md)).
   `~` is the user's home as `blaze_core::home::user` finds it. rustup's directory is never read.
 - **The standard library's source** is not the toolchain's `rust-src`, which blaze neither

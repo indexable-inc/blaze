@@ -323,13 +323,13 @@ pub enum Tree {
 impl blaze_own::Share for Tree {}
 
 /// A file or a folder of the tree.
-enum Node<'t> {
+pub(crate) enum Node<'t> {
     File(Cow<'t, [u8]>),
     Folder(Vec<(Vec<u8>, Filetype)>),
 }
 
 #[derive(Debug)]
-enum TreeFault {
+pub(crate) enum TreeFault {
     Outside(PathBuf),
     Special(PathBuf),
     Submodule { path: PathBuf, submodule: PathBuf, commit: [u8; 20] },
@@ -527,7 +527,7 @@ impl Tree {
 
     /// What `rel` is: its bytes or its entries; `None` when absent. `Err`: a link out of the
     /// tree, or a path inside an unpopulated git submodule.
-    fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
+    pub(crate) fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
         match self {
             Tree::Dir(root) => {
                 let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
@@ -1633,7 +1633,7 @@ pub fn scope_answer(work: &str) -> ContentId {
 }
 
 /// The validated words as a read's subject, using the command's existing buffer.
-fn git_subject(folder: &str, mut command: String) -> String {
+pub(crate) fn git_subject(folder: &str, mut command: String) -> String {
     command.reserve("git:\n".len() + folder.len());
     command.insert(0, '\n');
     command.insert_str(0, folder);

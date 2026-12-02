@@ -26,10 +26,12 @@ again: it builds only what the edit changed, from the records the last run kept.
   not supported; the installer says so.
 - **A C compiler for linking**: `gcc` (or `cc`) on Linux, Apple's command line tools on macOS
   (`xcode-select --install`). The installer says so when it is missing.
-- **User namespaces or Landlock.** Proc macros and pure-Rust build scripts are compiled by blaze
-  to wasm64 modules and run in-process under Wasmtime, sandboxed; what runs natively is confined
-  with Linux namespaces ([build-scripts.md](v2/plan/design/build-scripts.md)), or, where a
-  user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on).
+- **User namespaces or Landlock.** Pure-Rust proc macros and build scripts are compiled by blaze
+  to native host modules with zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`);
+  code requiring `unsafe` or native tools is confined via an explicit allowlist and Linux
+  namespaces ([build-scripts.md](v2/plan/design/build-scripts.md)), or, where a
+  user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on), or blaze's
+  micro-VM.
   Where neither can be had, as in a container whose seccomp profile refuses both: run the
   container with `--security-opt seccomp=unconfined` (`options: --security-opt
   seccomp=unconfined` for a GitHub Actions `container:` job). The error says so when it can
@@ -39,7 +41,7 @@ You do not need Rust or rustup. blaze is its own Rust toolchain ([toolchain.md](
 `blaze-2026-10-27` today, the nightly of that date (`rustc 1.101.0-nightly (16d1ffac1
 2026-10-26)`), moved to a newer one on blaze's schedule. blaze compiles your code and the
 standard library itself and behaves as that nightly does. It reads that toolchain as records
-under `~/.blaze/v2`, never from rustup's directory, and downloads none of it (`blaze
+under `~/.blaze`, never from rustup's directory, and downloads none of it (`blaze
 toolchain`, which the installer runs, only prints the pinned nightly). blaze builds your project with
 that nightly whatever its `rust-toolchain.toml` says, so a project on a stable release or an
 older nightly builds as it is, and so does code that uses nightly features

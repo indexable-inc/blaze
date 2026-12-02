@@ -20,7 +20,7 @@
 //! (`wait/direct.rs`); a process not told so that meets the filter fails here, naming it.
 
 use blaze_sys::{Errno, Fd, Timespec, linux, posix::{proc, signal::siginfo_t, types::{off_t, pid_t}}};
-use core::ffi::{c_int, c_short, c_uint, c_void};
+use core::ffi::{c_int, c_short};
 use std::{
     cell::RefCell,
     io,
@@ -44,22 +44,6 @@ const OP_ASYNC_CANCEL: u8 = 14;
 const OP_WAITID: u8 = 50;
 const OP_FUTEX_WAIT: u8 = 51;
 const OP_FUTEX_WAKE: u8 = 52;
-
-const SETUP_R_DISABLED: u32 = 1 << 6;
-const SETUP_SUBMIT_ALL: u32 = 1 << 7;
-const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
-const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
-
-const ENTER_GETEVENTS: u32 = 1 << 0;
-const ENTER_EXT_ARG: u32 = 1 << 3;
-const ENTER_ABS_TIMER: u32 = 1 << 5;
-const ENTER_EXT_ARG_REG: u32 = 1 << 6;
-
-const REGISTER_ENABLE_RINGS: c_uint = 12;
-const REGISTER_MEM_REGION: c_uint = 34;
-const MEM_REGION_TYPE_USER: u32 = 1;
-const MEM_REGION_REG_WAIT_ARG: u64 = 1;
-const REG_WAIT_TS: u32 = 1 << 0;
 
 const TIMEOUT_ABS: u32 = 1 << 0;
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE`: a 32-bit word of this process.
@@ -114,44 +98,6 @@ struct Cqe {
     user_data: u64,
     res: i32,
     flags: u32,
-}
-
-/// `struct io_uring_reg_wait`: one wait's argument in the registered region.
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
-#[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
-#[repr(C)]
-struct RegWait {
-    ts: Timespec,
-    min_wait_usec: u32,
-    flags: u32,
-    sigmask: u64,
-    sigmask_sz: u32,
-    pad: [u32; 3],
-    pad2: [u64; 2],
-}
-
-/// `struct io_uring_region_desc`.
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
-#[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
-#[repr(C)]
-#[derive(Default)]
-struct RegionDesc {
-    user_addr: u64,
-    size: u64,
-    flags: u32,
-    id: u32,
-    mmap_offset: u64,
-    resv: [u64; 4],
-}
-
-/// `struct io_uring_mem_region_reg`.
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
-#[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
-#[repr(C)]
-struct MemRegionReg {
-    region_uptr: u64,
-    flags: u64,
-    resv: [u64; 2],
 }
 
 /// A mapping, unmapped when dropped.
@@ -210,7 +156,7 @@ struct WaitRing {
     cqes: *const Cqe,
     tail: u32,
     /// The region's wait argument, which every waiting enter names.
-    wait: *mut RegWait,
+    wait: *mut linux::RegWait,
     /// What a `waitid` writes of its child, and a sleep's absolute time: the kernel's until
     /// the request ends.
     info: Box<siginfo_t>,
@@ -222,21 +168,11 @@ struct WaitRing {
     _region: Map,
 }
 
-fn errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 /// `CLOCK_MONOTONIC` now.
 fn monotonic() -> io::Result<Duration> {
     let now = linux::clock_gettime(linux::ClockId::Monotonic)
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
     Ok(Duration::new(u64::try_from(now.sec).unwrap_or(0), now.nsec as u32))
-}
-
-fn register(fd: RawFd, opcode: c_uint, arg: *const c_void, n: c_uint) -> i64 {
-    // SAFETY: `arg` points at the structure `opcode` reads (or is null for none), live for the
-    // call; the kernel copies what it keeps.
-    unsafe { libc::syscall(linux::nr::IO_URING_REGISTER as core::ffi::c_long, fd, opcode, arg, n) }
 }
 
 impl WaitRing {
@@ -251,8 +187,12 @@ impl WaitRing {
                 ),
             )
         };
+        let setup_flags = linux::SetupFlags::SUBMIT_ALL
+            | linux::SetupFlags::R_DISABLED
+            | linux::SetupFlags::SINGLE_ISSUER
+            | linux::SetupFlags::DEFER_TASKRUN;
         let mut params = linux::UringParams {
-            flags: SETUP_SUBMIT_ALL | SETUP_R_DISABLED | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN,
+            flags: setup_flags.bits(),
             ..linux::UringParams::default()
         };
         let fd = linux::io_uring_setup(ENTRIES, &mut params).map_err(|error| {
@@ -284,37 +224,41 @@ impl WaitRing {
         let mask: *mut u64 = region.at(MASK_AT);
         // SAFETY: in the region, aligned, and no one else's.
         unsafe { mask.write(WAITING_MASK) };
-        let wait: *mut RegWait = region.at(0);
+        let wait: *mut linux::RegWait = region.at(0);
         // SAFETY: as above; the kernel reads it at each waiting enter.
         unsafe {
-            wait.write(RegWait {
-                ts: Timespec::ZERO,
-                min_wait_usec: 0,
-                flags: 0,
+            wait.write(linux::RegWait {
                 sigmask: mask as u64,
                 sigmask_sz: KERNEL_SIGSET,
-                pad: [0; 3],
-                pad2: [0; 2],
+                ..linux::RegWait::ZERO
             });
         };
-        let desc = RegionDesc {
+        let mut desc = linux::RegionDesc {
             user_addr: region.at.as_ptr() as u64,
             size: REGION as u64,
-            flags: MEM_REGION_TYPE_USER,
-            ..RegionDesc::default()
+            flags: linux::MEM_REGION_TYPE_USER,
+            ..linux::RegionDesc::default()
         };
-        let reg = MemRegionReg {
-            region_uptr: ptr::from_ref(&desc) as u64,
-            flags: MEM_REGION_REG_WAIT_ARG,
+        let reg = linux::MemRegionReg {
+            region_uptr: ptr::from_mut(&mut desc) as u64,
+            flags: linux::MEM_REGION_REG_WAIT_ARG,
             resv: [0; 2],
         };
-        if register(fd.fd().raw(), REGISTER_MEM_REGION, ptr::from_ref(&reg).cast(), 1) < 0 {
-            return Err(refused("registering its wait region", io::Error::last_os_error()));
-        }
+        // SAFETY: `desc` is a live writable local for the call, and `region` stays mapped in
+        // `WaitRing::_region` until after `fd` is closed.
+        unsafe { linux::io_uring_register(fd.fd(), linux::Register::MemRegion(&reg)) }.map_err(
+            |error| {
+                refused(
+                    "registering its wait region",
+                    io::Error::from_raw_os_error(i32::from(error.raw())),
+                )
+            },
+        )?;
         // Enabled by the thread that waits on it, its one issuer.
-        if register(fd.fd().raw(), REGISTER_ENABLE_RINGS, ptr::null(), 0) < 0 {
-            return Err(refused("enabling it", io::Error::last_os_error()));
-        }
+        // SAFETY: no submission entries are queued yet; `fd` is a valid ring owned here.
+        unsafe { linux::io_uring_register(fd.fd(), linux::Register::EnableRings) }.map_err(
+            |error| refused("enabling it", io::Error::from_raw_os_error(i32::from(error.raw()))),
+        )?;
         // SAFETY: the kernel put each ring's mask, a `u32` it never changes, at its offset.
         let sq_mask = unsafe { *rings.at::<u32>(sq.ring_mask as usize) };
         // SAFETY: as above.
@@ -362,51 +306,34 @@ impl WaitRing {
         // SAFETY: the kernel's counter, as in `push`.
         let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
         let submit = self.tail.wrapping_sub(head);
-        let (min, mut flags, arg, size): (u32, u32, *const c_void, usize) = match wait {
-            true => (
-                1,
-                ENTER_GETEVENTS | ENTER_EXT_ARG | ENTER_EXT_ARG_REG,
-                ptr::null(),
-                size_of::<RegWait>(),
-            ),
-            false => (0, 0, ptr::null(), 0),
-        };
-        if wait {
-            let (ts, ts_flags) = match left {
-                Some(left) => (Timespec::from_duration(monotonic()?.saturating_add(left)), REG_WAIT_TS),
-                None => (Timespec::ZERO, 0),
+        let entered = if wait {
+            let (ts, ts_flags, flags) = match left {
+                Some(left) => (
+                    Timespec::from_duration(monotonic()?.saturating_add(left)),
+                    linux::REG_WAIT_TS,
+                    linux::EnterFlags::GET_EVENTS | linux::EnterFlags::ABS_TIMER,
+                ),
+                None => (Timespec::ZERO, 0, linux::EnterFlags::GET_EVENTS),
             };
-            if ts_flags != 0 {
-                flags |= ENTER_ABS_TIMER;
-            }
             // SAFETY: the region's wait argument; the kernel reads it only inside an enter,
             // and this thread is its only writer.
             unsafe {
                 (&raw mut (*self.wait).ts).write(ts);
                 (&raw mut (*self.wait).flags).write(ts_flags);
             }
-        }
-        // SAFETY: the ring's descriptor; with `EXT_ARG_REG` the argument is an offset into
-        // the registered region (0, its one wait argument), not a pointer.
-        let entered = unsafe {
-            libc::syscall(
-                linux::nr::IO_URING_ENTER as core::ffi::c_long,
-                self.fd.fd().raw(),
-                submit,
-                min,
-                flags,
-                arg,
-                size,
-            )
+            // SAFETY: the ring's submissions stay live through completion; offset 0 in the
+            // registered wait region was written above and is not modified during the call.
+            unsafe { linux::io_uring_enter_reg_wait(self.fd.fd(), submit, 1, flags, 0) }
+        } else {
+            // SAFETY: the ring's submissions stay live through completion.
+            unsafe { linux::io_uring_enter(self.fd.fd(), submit, 0, linux::EnterFlags::NONE, None) }
         };
-        if entered >= 0 {
-            return Ok(Once::Ready(()));
-        }
-        match errno() {
-            code if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
-            code if code == i32::from(linux::ETIME.raw()) => Ok(Once::TimedOut),
-            code if code == i32::from(Errno::Busy.raw()) || code == i32::from(Errno::Again.raw()) => Ok(Once::Ready(())),
-            error => Err(io::Error::from_raw_os_error(error)),
+        match entered {
+            Ok(_) => Ok(Once::Ready(())),
+            Err(Errno::Intr) => Ok(Once::Interrupted),
+            Err(linux::ETIME) => Ok(Once::TimedOut),
+            Err(Errno::Busy | Errno::Again) => Ok(Once::Ready(())),
+            Err(error) => Err(io::Error::from_raw_os_error(i32::from(error.raw()))),
         }
     }
 
@@ -708,21 +635,17 @@ pub(crate) fn wait_shared(
 pub(crate) struct Kids;
 
 impl Children for Kids {
-    type Reaped = (c_int, libc::rusage);
+    type Reaped = (c_int, linux::Rusage);
 
     fn reap_now(&mut self, pid: i32) -> Result<Option<Self::Reaped>, CallError> {
-        let mut status = 0;
-        // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
-            // SAFETY: live locals the call writes and does not keep.
-            let reaped = unsafe { libc::wait4(pid, &mut status, proc::WNOHANG, &mut rusage) };
-            match reaped {
-                0 => return Ok(None),
-                n if n == pid => return Ok(Some((status, rusage))),
-                _ if errno() == i32::from(Errno::Intr.raw()) => {}
-                _ => return Err(CallError::Os(io::Error::last_os_error())),
+            match linux::wait4_now(pid) {
+                Ok(reaped) => return Ok(reaped),
+                Err(Errno::Intr) => {}
+                Err(error) => {
+                    return Err(CallError::Os(io::Error::from_raw_os_error(i32::from(error.raw()))));
+                }
             }
         }
         Err(CallError::Os(io::Error::from_raw_os_error(i32::from(Errno::Intr.raw()))))

@@ -2065,6 +2065,32 @@ pub fn decode_compact_at<'a, 'g>(
         }
     }
     kept.answer.readers = Readers::from_pairs(reader_pairs, alloc);
+    // Compact `CELLS` entries store only a 16-byte BLAKE3 digest prefix; hydrate the full 32-byte
+    // digest from each defining row's `defines` while preserving `moved_at`.
+    for (&name, row) in kept.answer.rows.iter() {
+        for &(cell, full_digest) in row.defines.iter() {
+            let cid = CellId { of: name, cell };
+            let existing = kept.answer.cells.get(&cid).copied();
+            if let Some((prefix_digest, moved_at)) = existing
+                && bep7::digest_prefix16(&full_digest) == bep7::digest_prefix16(&prefix_digest)
+            {
+                kept.answer.cells.insert(cid, (full_digest, moved_at));
+            }
+        }
+    }
+    // Compact generation-checked `ROWS.reads` omit per-read digests (`ABSENT` on restore); hydrate
+    // every standing read whose cell is not owed and last moved at or before `row.serial`.
+    for row in kept.answer.rows.values_mut() {
+        for (cid, seen) in row.reads.iter_mut() {
+            let cid = *cid;
+            if let Some(&(full_digest, moved_at)) = kept.answer.cells.get(&cid)
+                && moved_at.0 <= row.serial.0
+                && !kept.answer.owed_cells.contains_key(&cid)
+            {
+                *seen = full_digest;
+            }
+        }
+    }
     Ok(kept)
 }
 
@@ -2659,5 +2685,133 @@ mod codex_regression_tests {
             let decoded = decode(enc_v2.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc).expect("decode v2");
             assert_eq!(encode_at_bits(&decoded, bits, alloc).root, enc_v2.root, "round-trip v2 at bits={bits}");
         }
+    }
+
+    #[test]
+    fn compact_decode_hydrates_full_cell_digests_and_standing_reads() {
+        let alloc = blaze_own::testing::heap().shared();
+        let prod_file = Name::new(Kind::FileItems, ContentId::of("hydrate file", b"prod.rs"));
+        let reader_file = Name::new(Kind::FileItems, ContentId::of("hydrate file", b"reader.rs"));
+        let producer = Name::new(Kind::Signature, ContentId::of("hydrate task", b"producer"));
+        let reader = Name::new(Kind::BodyCheck, ContentId::of("hydrate task", b"reader"));
+
+        let standing_cell = Cell([0x11; 16]);
+        let owed_cell = Cell([0x22; 16]);
+        let newer_cell = Cell([0x33; 16]);
+        let absent_cell = Cell([0x44; 16]);
+
+        let standing_cid = CellId { of: producer, cell: standing_cell };
+        let owed_cid = CellId { of: producer, cell: owed_cell };
+        let newer_cid = CellId { of: producer, cell: newer_cell };
+        let absent_cid = CellId { of: producer, cell: absent_cell };
+
+        // Full 32-byte digests with non-zero upper 16 bytes so half-zeroed 16-byte prefixes fail.
+        let standing_digest = ContentId::of("hydrate digest", b"standing");
+        let owed_digest = ContentId::of("hydrate digest", b"owed");
+        let newer_digest = ContentId::of("hydrate digest", b"newer");
+        assert_ne!(standing_digest.0.last_chunk::<16>(), Some(&[0u8; 16]));
+        assert_ne!(owed_digest.0.last_chunk::<16>(), Some(&[0u8; 16]));
+        assert_ne!(newer_digest.0.last_chunk::<16>(), Some(&[0u8; 16]));
+
+        let prod_src = ContentId::of("hydrate src", b"prod");
+        let prod_out = ContentId::of("hydrate out", b"prod");
+        let reader_src = ContentId::of("hydrate src", b"reader");
+        let reader_out = ContentId::of("hydrate out", b"reader");
+
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(4);
+
+        let mut defines = Vec::new_in(alloc);
+        defines.push((standing_cell, standing_digest));
+        defines.push((owed_cell, owed_digest));
+        defines.push((newer_cell, newer_digest));
+        kept.answer.cells.insert(standing_cid, (standing_digest, Gen(2)));
+        kept.answer.cells.insert(owed_cid, (owed_digest, Gen(2)));
+        kept.answer.cells.insert(newer_cid, (newer_digest, Gen(4)));
+        kept.answer.owed_cells.insert(owed_cid, Gen(2));
+
+        kept.answer.rows.insert(
+            producer,
+            Row {
+                key: Key(prod_src),
+                phase: Phase::new(Stage::Heads, 0),
+                file: prod_file,
+                source: prod_src,
+                out: prod_out,
+                serial: Gen(4),
+                defines,
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        kept.causes.insert(producer, (Gen(4), Cause::KeyMoved));
+        kept.records.insert(producer, Key(prod_out));
+        let mut prod_members = Vec::new_in(alloc);
+        prod_members.push(producer);
+        kept.answer.by_file.insert(prod_file, prod_members);
+        kept.places.insert(prod_file, FilePlace { unit: prod_file, edition: 3, flags: 0 });
+
+        let mut reads = Vec::new_in(alloc);
+        reads.push((standing_cid, standing_digest));
+        reads.push((owed_cid, blaze_drive::key::ABSENT));
+        reads.push((newer_cid, blaze_drive::key::ABSENT));
+        reads.push((absent_cid, blaze_drive::key::ABSENT));
+        let by_cell = crate::engine::by_cell(reader, &reads, alloc).expect("distinct reads");
+        kept.answer.rows.insert(
+            reader,
+            Row {
+                key: Key(reader_src),
+                phase: Phase::new(Stage::Bodies, 0),
+                file: reader_file,
+                source: reader_src,
+                out: reader_out,
+                serial: Gen(3),
+                defines: Vec::new_in(alloc),
+                reads,
+                by_cell,
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        kept.causes.insert(reader, (Gen(3), Cause::New));
+        kept.records.insert(reader, Key(reader_out));
+        let mut reader_members = Vec::new_in(alloc);
+        reader_members.push(reader);
+        kept.answer.by_file.insert(reader_file, reader_members);
+        kept.places.insert(reader_file, FilePlace { unit: reader_file, edition: 3, flags: 0 });
+
+        let mut rpairs = Vec::new_in(alloc);
+        rpairs.push((standing_cid, reader));
+        rpairs.push((owed_cid, reader));
+        rpairs.push((newer_cid, reader));
+        rpairs.push((absent_cid, reader));
+        kept.answer.readers = Readers::from_pairs(rpairs, alloc);
+
+        let mut tasks = TaskTable::new_in(alloc);
+        let encoded = encode_compact(&kept, &mut tasks, None, alloc).expect("encode_compact");
+        let mut store: BTreeMap<Key, &[u8], _> = BTreeMap::new_in(alloc);
+        for (k, bytes) in encoded.puts.iter() {
+            store.insert(*k, bytes.as_slice());
+        }
+
+        let decoded = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc)
+            .expect("decode compact root");
+
+        // All defined cells recover their full 32-byte digests and original `moved_at` generations.
+        assert_eq!(decoded.answer.cells.get(&standing_cid), Some(&(standing_digest, Gen(2))));
+        assert_eq!(decoded.answer.cells.get(&owed_cid), Some(&(owed_digest, Gen(2))));
+        assert_eq!(decoded.answer.cells.get(&newer_cid), Some(&(newer_digest, Gen(4))));
+
+        // Standing read (`moved_at <= row.serial` and not owed) recovers its full 32-byte digest;
+        // owed, newer (`moved_at > row.serial`), and absent reads remain `ABSENT`.
+        let decoded_reader = decoded.answer.rows.get(&reader).expect("decoded reader row");
+        assert_eq!(decoded_reader.read_of(&standing_cid).0, Some(standing_digest));
+        assert_eq!(decoded_reader.read_of(&owed_cid).0, Some(blaze_drive::key::ABSENT));
+        assert_eq!(decoded_reader.read_of(&newer_cid).0, Some(blaze_drive::key::ABSENT));
+        assert_eq!(decoded_reader.read_of(&absent_cid).0, Some(blaze_drive::key::ABSENT));
     }
 }

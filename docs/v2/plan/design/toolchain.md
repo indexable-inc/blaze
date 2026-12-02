@@ -1,6 +1,6 @@
 ---
 status: current
-summary: How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/v2/toolchain/`, verified when opened (crates/blaze-cli/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix.
+summary: How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix.
 ---
 # The toolchain as records
 
@@ -43,12 +43,12 @@ from is this page; what they are given to is blaze-unit-graph's.
 
 ## 2. Where an installed blaze finds it
 
-The **shelf**: `<home>/.blaze/v2/toolchain/`, flat, one file per record named by its 64-hex
+The **shelf**: `<home>/.blaze/toolchain/`, flat, one file per record named by its 64-hex
 digest: the manifest and every pack. Read-only to a build. Decided against the others:
 
 - *beside the binary*: bstd has no capability naming the executable's folder, and `~/.cargo/bin`
   is no place for 100 MB of data;
-- *the checkout's store* (`.blaze/v2/records`): one copy per project, not per user;
+- *the checkout's store* (`.blaze/records`): one copy per project, not per user;
 - *the shared cache*: no bucket exists, and a private build must work offline. It is designed
   as an option to fill the shelf, off unless chosen and never a build's dependency: `blaze toolchain fetch <id>`, started
   in the shelf (its start folder, the only place it writes), reads the manifest and each pack by

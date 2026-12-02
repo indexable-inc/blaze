@@ -24,7 +24,7 @@ use core::ffi::{c_int, c_uint};
 use blaze_sys::{
     Fd,
     posix::{
-        io::IoSlice,
+        io::{IoSlice, IoSliceMut},
         net,
         types::{sa_family_t, socklen_t},
     },
@@ -585,22 +585,23 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
     batch.bytes.reserve(most * size);
     batch.heads.reserve(most);
     let mut messages = Messages::new();
-    let mut iovs = [const { MaybeUninit::uninit() }; MESSAGES];
+    let got = {
+        let mut iovs = [const { MaybeUninit::<IoSliceMut<'_>>::uninit() }; MESSAGES];
+        let spare = &mut batch.bytes.spare_capacity_mut()[..most * size];
+        for (n, chunk) in spare.chunks_exact_mut(size).enumerate() {
+            let iov = iovs[n].write(IoSliceMut::uninit(chunk));
+            let msg = &mut messages.msgs[n];
+            *msg = net::msghdr::ZERO;
+            msg.msg_name = (&raw mut messages.names[n]).cast();
+            msg.msg_namelen = size_of::<net::sockaddr_storage>() as socklen_t;
+            msg.msg_iov = ptr::from_mut(iov).cast();
+            msg.msg_iovlen = 1;
+            msg.msg_control = messages.controls[n].0.as_mut_ptr().cast();
+            msg.msg_controllen = CONTROL as _;
+        }
+        recv_into(socket, &mut messages, most)?
+    };
     let base = batch.bytes.spare_capacity_mut().as_mut_ptr();
-    for n in 0..most {
-        // SAFETY: slot `n` is within the `most * size` bytes reserved above.
-        let slot: *mut MaybeUninit<u8> = unsafe { base.add(n * size) };
-        let iov = iovs[n].write(libc::iovec { iov_base: slot.cast(), iov_len: size });
-        let msg = &mut messages.msgs[n];
-        *msg = net::msghdr::ZERO;
-        msg.msg_name = (&raw mut messages.names[n]).cast();
-        msg.msg_namelen = size_of::<net::sockaddr_storage>() as socklen_t;
-        msg.msg_iov = ptr::from_mut(iov).cast();
-        msg.msg_iovlen = 1;
-        msg.msg_control = messages.controls[n].0.as_mut_ptr().cast();
-        msg.msg_controllen = CONTROL as _;
-    }
-    let got = recv_into(socket, &mut messages, most)?;
     // Each message's bytes moved down to follow the last's, so the batch's bytes are its runs
     // end to end; a move to a lower address, which `ptr::copy` makes whole however they
     // overlap.

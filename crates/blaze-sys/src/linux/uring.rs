@@ -84,7 +84,7 @@ pub struct UringParams {
 /// it made into `params`. [`Errno::NoSys`] where a seccomp filter refuses io_uring (blaze's
 /// sandbox): the process then waits with the direct driver, chosen once in `main`, never by
 /// trying this call.
-/// replaces libc::syscall(libc::SYS_io_uring_setup) (as blaze_sys::linux::io_uring_setup(entries, &mut UringParams); returns Result<OwnedFd, Errno>, the site's -1 check becomes the Err; a probe with a null params pointer has no form here)
+/// replaces libc::syscall(libc::SYS_io_uring_setup) (as blaze_sys::linux::io_uring_setup(entries, &mut UringParams); returns Result<OwnedFd, Errno>, the site's -1 check becomes the Err; a probe with a null params pointer is blaze_sys::linux::probe_setup_null)
 /// replaces libc::SYS_io_uring_setup
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -93,6 +93,26 @@ pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd,
     owned(unsafe {
         raw::syscall2(nr::IO_URING_SETUP, entries as usize, core::ptr::from_mut(params) as usize)
     })
+}
+
+/// Probes `io_uring_setup(8, NULL)` without creating a ring: returns the kernel's [`Errno`]
+/// (`Errno::Fault` when `io_uring_setup` is allowed and reached parameter copy, `Errno::NoSys`
+/// when unavailable or blocked by a seccomp filter answering `ENOSYS`, `Errno::Perm` or
+/// `Errno::Acces` when denied).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn probe_setup_null() -> Errno {
+    // SAFETY: `params` is null (0); the kernel fails before creating a ring and reads or writes
+    // no user memory.
+    match raw::check(unsafe { raw::syscall2(nr::IO_URING_SETUP, 8, 0) }) {
+        Err(errno) => errno,
+        Ok(fd) => {
+            // SAFETY: if a kernel ever returned a descriptor despite null `params`, close it so
+            // it does not leak.
+            _ = unsafe { raw::syscall1(nr::CLOSE, fd) };
+            Errno::from_raw(0)
+        }
+    }
 }
 
 flag_set! {
@@ -526,6 +546,15 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_setup_null_returns_kernel_errno() {
+        let err = probe_setup_null();
+        assert!(
+            matches!(err, Errno::Fault | Errno::NoSys | Errno::Perm | Errno::Acces),
+            "unexpected io_uring_setup(8, NULL) errno: {err}",
+        );
+    }
 
     #[test]
     fn the_file_table_and_provided_buffers_register() {

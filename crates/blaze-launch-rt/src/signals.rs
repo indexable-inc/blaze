@@ -58,13 +58,13 @@ use row::{Busy, Plant, Row, Value};
 // The program calls the C library's ABI. macOS uses that same layout in blaze-sys;
 // glibc's action and 1024-bit set are larger than the Linux kernel's forms.
 #[cfg(target_os = "macos")]
-type ProgramAction = os::sigaction;
+pub type ProgramAction = os::sigaction;
 #[cfg(target_os = "linux")]
-type ProgramAction = libc::sigaction;
+pub type ProgramAction = crate::libc_interpose::LibcSigaction;
 #[cfg(target_os = "macos")]
 type ProgramMask = os::sigset_t;
 #[cfg(target_os = "linux")]
-type ProgramMask = libc::sigset_t;
+type ProgramMask = crate::libc_interpose::LibcSigset;
 
 /// Which placement path asks [`own`]: the launcher binary (`blaze-launcher`, where the program's
 /// threads must be announced to the core), or the ladder's in-process shortcut (every function
@@ -184,11 +184,7 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
 /// `previous` (the launcher's std handler, which names the launcher's thread) instead of the
 /// default. Called first thing by each launcher thread (the control thread).
 pub fn launcher_thread() -> Result<(), SysError> {
-    #[cfg(target_os = "macos")]
     let me = blaze_sys::posix::thread::pthread_self() as usize;
-    #[cfg(target_os = "linux")]
-    // SAFETY: the calling thread's own handle.
-    let me = unsafe { libc::pthread_self() } as usize;
     for row in LAUNCHER.iter() {
         // AcqRel: the claim of an empty row; a handler's Acquire load then sees `me`.
         match row.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
@@ -211,17 +207,17 @@ pub fn launcher_thread() -> Result<(), SysError> {
 /// # Safety
 ///
 /// As libc's `sigaction`: `act` and `old` are each null or point to a live `sigaction`.
-pub unsafe extern "C" fn sigaction(sig: c_int, act: *const libc::sigaction, old: *mut libc::sigaction) -> c_int {
+pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *mut ProgramAction) -> c_int {
     let Some(slot) = slot(sig) else {
         #[cfg(target_os = "macos")]
         // SAFETY: macOS uses the same C action layout. Both pointers satisfy the caller's contract.
-        return unsafe { os::sigaction(sig, act.cast(), old.cast()) };
+        return unsafe { os::sigaction(sig, act, old) };
         #[cfg(target_os = "linux")]
-        // SAFETY: the caller's pointers, as libc's own contract states them.
-        return unsafe { libc::sigaction(sig, act, old) };
+        // SAFETY: the caller's pointers satisfy glibc `sigaction`'s contract.
+        return unsafe { crate::libc_interpose::sigaction(sig, act, old) };
     };
-    // SAFETY: `act` is null or a live C action. ProgramAction has its layout on this target.
-    let current = match unsafe { act.cast::<ProgramAction>().as_ref() } {
+    // SAFETY: `act` is null or a live C action. `ProgramAction` has its layout on this target.
+    let current = match unsafe { act.as_ref() } {
         None => match PROGRAM[slot].read(TRIES) {
             Ok(current) => current,
             Err(Busy) => stuck(sig),
@@ -240,8 +236,8 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const libc::sigaction, old:
             }
         }
     };
-    // SAFETY: `old` is null or writable as a C action, with the layout of ProgramAction.
-    if let Some(old) = unsafe { old.cast::<ProgramAction>().as_mut() } {
+    // SAFETY: `old` is null or writable as a C action, with the layout of `ProgramAction`.
+    if let Some(old) = unsafe { old.as_mut() } {
         *old = action_of(&current);
     }
     0
@@ -260,8 +256,8 @@ pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler
         // SAFETY: the caller supplies SIG_DFL, SIG_IGN or a live one-argument C handler.
         return unsafe { os::signal(sig, handler) };
         #[cfg(target_os = "linux")]
-        // SAFETY: the caller's handler, as libc's own contract states it.
-        return unsafe { libc::signal(sig, handler) };
+        // SAFETY: the caller's handler satisfies glibc `signal`'s contract.
+        return unsafe { crate::libc_interpose::signal(sig, handler) };
     };
     if handler == os::SIG_ERR {
         set_errno(i32::from(Errno::Inval.raw()));
@@ -397,11 +393,9 @@ unsafe fn retired_at<const N: usize>(address: usize) {
 /// Whether the calling thread is one [`launcher_thread`] marked.
 fn is_launcher_thread() -> bool {
     #[cfg(target_os = "macos")]
+    // `pthread_self` is a register or TSD read on macOS and glibc, safe in a signal handler
+    // though POSIX does not list it.
     let me = blaze_sys::posix::thread::pthread_self() as usize;
-    #[cfg(target_os = "linux")]
-    // SAFETY: the calling thread's own handle. `pthread_self` is a register or TSD read on
-    // macOS and glibc, safe in a signal handler though POSIX does not list it.
-    let me = unsafe { libc::pthread_self() } as usize;
     LAUNCHER.iter().any(|row| row.load(Ordering::Acquire) == me)
 }
 
@@ -534,9 +528,9 @@ fn errno() -> c_int {
     // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
     let at = unsafe { (io::real().errno)() };
-    // SAFETY: as above.
+    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     #[cfg(target_os = "linux")]
-    let at = unsafe { libc::__errno_location() };
+    let at = unsafe { os::__errno_location() };
     // SAFETY: a live word of this thread.
     unsafe { *at }
 }
@@ -545,9 +539,9 @@ fn set_errno(value: c_int) {
     // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
     let at = unsafe { (io::real().errno)() };
-    // SAFETY: as above.
+    // SAFETY: `__errno_location()` returns the calling thread's live `errno` word.
     #[cfg(target_os = "linux")]
-    let at = unsafe { libc::__errno_location() };
+    let at = unsafe { os::__errno_location() };
     // SAFETY: a live word of this thread.
     unsafe { *at = value };
 }

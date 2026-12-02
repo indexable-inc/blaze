@@ -24,8 +24,8 @@ use blaze_report::frame::Choice;
 use blaze_report::frame::plain::View;
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
-    Caps, Command, LineBuf, RunStatus, RunStatusOpts, StatusFrame, StatusVerb, Step, Unwatched, Watch, encode_status,
-    write_command_line, write_elapsed_secs, write_status_line,
+    Caps, Command, LEAVE_ALT_EMERGENCY, LineBuf, RunStatus, RunStatusOpts, StatusFrame, StatusVerb, Step, Unwatched,
+    Watch, encode_status, write_command_line, write_elapsed_secs, write_status_line,
 };
 use bstd::clock::{Clock, Instant};
 use bstd::cx::CxSpawn;
@@ -52,9 +52,9 @@ impl bstd::error::Why for Ignore {
 const IDLE: Duration = Duration::from_secs(1);
 /// The ticker's own context's scratch: it allocates nothing.
 const TICKER_SCRATCH: usize = 1 << 16;
-/// The widest line drawn: a multi-line frame of it fits [`FRAME_BYTES`].
+/// The widest line drawn: a full-screen truecolor `200x50` frame fits [`FRAME_BYTES`].
 const MOST_COLS: u16 = 512;
-const FRAME_BYTES: usize = 16384;
+const FRAME_BYTES: usize = 65536;
 /// Bounded wait slice when `ProgressSink::see` waits for the ticker to flush an erase.
 const ERASE_WAIT: Duration = Duration::from_millis(50);
 /// Maximum UTF-8 bytes kept for the package name in a `Finished` line.
@@ -102,6 +102,9 @@ pub(crate) struct LineOpts {
     /// The error stream is a terminal a live status block can be redrawn on (blaze-screen `live`),
     /// and neither `--view json`/`agent` nor `--status-every` suppressed it.
     pub live: bool,
+    /// Whether the full-screen alternate-screen dashboard is allowed (`blaze_screen::alt_screen`:
+    /// `live` is true and `BLAZE_UI` did not opt out via `"inline"` or `"plain"`).
+    pub alt_screen: bool,
     pub caps: Caps,
     pub terminal: Terminal,
     pub command: Command,
@@ -146,6 +149,7 @@ impl LineOpts {
         let on_terminal = err.is_terminal();
         let view_allows = matches!(view, View::Person);
         let live = blaze_screen::live(var, on_terminal) && view_allows && !status_every;
+        let alt_screen = blaze_screen::alt_screen(var, live);
         let size = err.size();
         let cols = size.map_or(80, |size| size.cols).min(MOST_COLS);
         let rows = size.map_or(24, |size| size.rows);
@@ -158,7 +162,14 @@ impl LineOpts {
             ..Config::DEFAULT
         };
         let terminal = terminal::detect(&config, var, on_terminal, Some(cols));
-        LineOpts { live, caps: Caps { live, cols, rows, unicode: blaze_screen::unicode(var) }, terminal, command, view }
+        LineOpts {
+            live,
+            alt_screen,
+            caps: Caps { live, cols, rows, unicode: blaze_screen::unicode(var) },
+            terminal,
+            command,
+            view,
+        }
     }
 }
 
@@ -290,6 +301,40 @@ fn write_started_lines(
     }
 }
 
+/// Reusable heap-allocated [`FRAME_BYTES`] frame buffer held inside [`Shared`] so wide
+/// `200x50` truecolor dashboard frames never overflow `RunLineError::Encode` and never bloat
+/// thread stacks.
+struct FrameBuf {
+    bytes: std::boxed::Box<[u8]>,
+    len: usize,
+}
+
+impl FrameBuf {
+    fn new(cap: usize) -> Self {
+        Self { bytes: std::vec![0u8; cap].into_boxed_slice(), len: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl fmt::Write for FrameBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
+        let Some(room) = self.bytes.get_mut(self.len..end) else {
+            return Err(fmt::Error);
+        };
+        room.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// What both threads touch, behind [`Line::shared`].
 struct Shared<'a> {
     core: RunStatus,
@@ -297,6 +342,13 @@ struct Shared<'a> {
     terminal: Terminal,
     status: StatusOpts,
     launch: Option<LaunchInfo>,
+    /// Reusable heap-allocated `FRAME_BYTES` frame encoder buffer (never stack-allocated).
+    frame_buf: FrameBuf,
+    /// Whether the alternate screen is allowed by environment (`BLAZE_UI` not `"inline"`/`"plain"`).
+    allow_alt_screen: bool,
+    /// Whether `EnterAltScreen` has been written to `err` and not yet balanced by `LeaveAltScreen`
+    /// or [`LEAVE_ALT_EMERGENCY`].
+    alt_screen_written: bool,
     /// The first failure; nothing more is written after it.
     failed: Option<RunLineError>,
 }
@@ -304,9 +356,9 @@ struct Shared<'a> {
 impl Shared<'_> {
     /// The frame due now, if any, written.
     fn due(&mut self, cx: &Cx) {
-        let Shared { core, err, terminal, failed, .. } = self;
+        let Shared { core, err, terminal, frame_buf, alt_screen_written, failed, .. } = self;
         if let Some(frame) = core.frame() {
-            put(cx, err, terminal, failed, &frame);
+            put(cx, err, terminal, frame_buf, alt_screen_written, failed, &frame);
         }
     }
 
@@ -323,18 +375,50 @@ impl Shared<'_> {
     }
 }
 
-/// `frame` written to `err` (nothing once a write failed: `failed` holds the first failure).
-fn put(cx: &Cx, err: &Out, terminal: &Terminal, failed: &mut Option<RunLineError>, frame: &StatusFrame<'_>) {
-    if failed.is_some() {
+/// `frame` written to `err` through the reusable heap `frame_buf`. Once a non-exit write fails
+/// (`failed.is_some()`), further draws are skipped; however, [`StatusFrame::LeaveAltScreen`] is
+/// ALWAYS attempted while `*alt_screen_written` is true so the terminal is never left stuck in
+/// the alternate screen.
+fn put(
+    cx: &Cx,
+    err: &Out,
+    terminal: &Terminal,
+    frame_buf: &mut FrameBuf,
+    alt_screen_written: &mut bool,
+    failed: &mut Option<RunLineError>,
+    frame: &StatusFrame<'_>,
+) {
+    let is_leave_alt = matches!(frame, StatusFrame::LeaveAltScreen);
+    if failed.is_some() && !(is_leave_alt && *alt_screen_written) {
         return;
     }
-    let mut bytes = LineBuf::<FRAME_BYTES>::new();
-    if encode_status(frame, terminal, &mut bytes).is_err() {
-        *failed = Some(RunLineError::Encode);
+    if matches!(frame, StatusFrame::EnterAltScreen(_)) {
+        // Mark entered before writing so even a partial write triggers emergency restore on drop.
+        *alt_screen_written = true;
+    }
+    frame_buf.clear();
+    if encode_status(frame, terminal, frame_buf).is_err() {
+        if is_leave_alt && *alt_screen_written
+            && err.write_all(cx, LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx)).is_ok()
+        {
+            *alt_screen_written = false;
+        }
+        if failed.is_none() {
+            *failed = Some(RunLineError::Encode);
+        }
         return;
     }
-    if let Err(why) = err.write_all(cx, bytes.as_bytes()).and_then(|()| err.flush(cx)) {
-        *failed = Some(RunLineError::Out(why));
+    match err.write_all(cx, frame_buf.as_bytes()).and_then(|()| err.flush(cx)) {
+        Ok(()) => {
+            if is_leave_alt {
+                *alt_screen_written = false;
+            }
+        }
+        Err(why) => {
+            if failed.is_none() {
+                *failed = Some(RunLineError::Out(why));
+            }
+        }
     }
 }
 
@@ -372,7 +456,8 @@ impl Line<'_> {
             let now = self.now_ms();
             shared.core.at(now);
             if let Some(size) = shared.err.size() {
-                shared.core.resize_size(size.cols.min(MOST_COLS), size.rows);
+                let rows = if shared.allow_alt_screen { size.rows } else { size.rows.min(13) };
+                shared.core.resize_size(size.cols.min(MOST_COLS), rows);
             }
             shared.due(&cx);
             if !shared.core.is_drawn() {
@@ -384,17 +469,23 @@ impl Line<'_> {
         self.erased.notify_all();
     }
 
-    /// The line over: erased if it is on the terminal, the ticker told to end, the first
-    /// failure returned. A second call writes nothing.
+    /// The line over: erased (or alternate screen left) if on the terminal, the ticker told to
+    /// end, the first failure returned. A second call writes nothing once the terminal is clean.
     fn finish(&self, cx: &Cx) -> Result<(), RunLineError> {
         let mut shared = self.shared.lock();
-        let Shared { core, err, terminal, failed, .. } = &mut *shared;
+        let Shared { core, err, terminal, frame_buf, alt_screen_written, failed, .. } = &mut *shared;
         if let Some(frame) = core.finish() {
-            put(cx, err, terminal, failed, &frame);
+            put(cx, err, terminal, frame_buf, alt_screen_written, failed, &frame);
+        }
+        // Guarantee the alternate screen is ALWAYS left on normal exit, error `?`, and panic
+        // unwind even if a prior error or failed write left `alt_screen_written` set.
+        if *alt_screen_written {
+            _ = err.write_all(cx, LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
+            *alt_screen_written = false;
         }
         self.woken.notify_all();
         self.erased.notify_all();
-        shared.failed.take().map_or(Ok(()), Err)
+        failed.take().map_or(Ok(()), Err)
     }
 }
 
@@ -411,6 +502,9 @@ impl Watch for Watching<'_, '_> {
         let before = shared.core.next_ms();
         shared.core.see(now, step);
         shared.due(self.cx);
+        if !shared.core.is_drawn() {
+            self.line.erased.notify_all();
+        }
         if matches!(step, Step::Started) {
             shared.emit_started(self.cx, now);
         }
@@ -711,6 +805,29 @@ impl Watch for PlainBuildSink<'_, '_> {
                     }
                 }
             }
+            Step::Dashboard(snap) => {
+                self.transition_stage(&mut state, snap.verb, now_ms);
+                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
+                if since_emit >= self.every_ms {
+                    state.last_emit_ms = Some(now_ms);
+                    let elapsed_s = now_ms / 1_000;
+                    let workers = u32::from(snap.active_workers).max(1);
+                    if snap.total > 0 {
+                        self.write_line(
+                            &mut state.failed,
+                            format_args!(
+                                "blaze build: {} {}/{} ({elapsed_s}s, {workers} workers)",
+                                snap.verb, snap.done, snap.total
+                            ),
+                        );
+                    } else {
+                        self.write_line(
+                            &mut state.failed,
+                            format_args!("blaze build: {} ({elapsed_s}s, {workers} workers)", snap.verb),
+                        );
+                    }
+                }
+            }
             Step::Progress { stage, done, total, .. } => {
                 self.transition_stage(&mut state, stage, now_ms);
                 let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
@@ -734,7 +851,8 @@ impl Watch for PlainBuildSink<'_, '_> {
             | Step::Started
             | Step::Waits
             | Step::Answers
-            | Step::ProgressCap(_) => {}
+            | Step::ProgressCap(_)
+            | Step::Workers(_) => {}
         }
     }
 
@@ -812,11 +930,28 @@ pub(crate) fn watched_run<R>(
         return plain.finish().map(|()| got);
     }
     let spawner = cx.spawner();
-    let core = RunStatus::new(RunStatusOpts { caps: opts.caps, command: opts.command });
+    let allow_alt_screen = opts.alt_screen && opts.live;
+    let mut caps = opts.caps;
+    if !allow_alt_screen {
+        // `BLAZE_UI=inline` keeps the compact inline `StatusBlock` even on wide/tall terminals
+        // (`LayoutMode::Compact` is selected whenever `rows < 14`, while still fitting all 4 `WorkKind`s).
+        caps.rows = caps.rows.min(13);
+    }
+    let core = RunStatus::new(RunStatusOpts { caps, command: opts.command });
     let line = Line {
         shared: Lock::new(
             "run.line",
-            Shared { core, err, terminal: opts.terminal, status, launch: None, failed: None },
+            Shared {
+                core,
+                err,
+                terminal: opts.terminal,
+                status,
+                launch: None,
+                frame_buf: FrameBuf::new(FRAME_BYTES),
+                allow_alt_screen,
+                alt_screen_written: false,
+                failed: None,
+            },
         ),
         woken: Signal::new("run.line.due"),
         erased: Signal::new("run.line.erased"),
@@ -1126,5 +1261,170 @@ mod tests {
             let len = quiet_io.script(|host| host.err.len()).expect("sim host");
             assert_eq!(len, 0, "expected 0 stderr bytes for view={view:?} quiet={quiet} sleep_ms={sleep_ms}");
         }
+    }
+
+    #[test]
+    fn alt_screen_leaves_cleanly_on_step_started_before_child_handoff() {
+        let io = Io::simulated(SimWorld::new(51, Limits::USUAL));
+        io.script(|host| {
+            host.ttys[1] = Tty::Terminal(Some(Size { cols: 120, rows: 30 }));
+        })
+        .expect("sim host");
+        let cx = io.cx(Duration::from_secs(5), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let opts = LineOpts::new(
+            &|k| (k == "COLORTERM").then(|| String::from("truecolor")),
+            &err,
+            Choice::Auto,
+            Command::Run,
+            View::Person,
+            false,
+        );
+        assert!(opts.live);
+        assert!(opts.alt_screen);
+        let status = StatusOpts::for_run(Command::Run, View::Person, false, opts.terminal);
+        assert!(status.enabled);
+
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        snap.verb = "checking";
+        snap.done = 10;
+        snap.total = 40;
+        snap.active_workers = 4;
+        snap.total_workers = 16;
+        _ = snap.push_phase(blaze_screen::PhaseProgress::new("bodies", blaze_screen::PhaseState::Active, 10, 40, 250));
+        _ = snap.push_worker(blaze_screen::WorkerLane::new(blaze_screen::WorkKind::Blaze, "", "app::main", 250));
+
+        let got = watched_run(&cx, &err, &clock, opts, status, |watch, _bg, out| {
+            out.set_launch("app", "app", &["--serve"]);
+            clock.sleep(&cx, Duration::from_millis(250)).expect("sleep past ALT_SCREEN_QUIET_MS");
+            watch.see(Step::Dashboard(&snap));
+
+            let mid = io
+                .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+                .expect("sim host");
+            assert!(mid.contains("\x1b[?1049h"), "expected EnterAltScreen sequence:\n{mid:?}");
+            assert!(!mid.contains("\x1b[?1049l"), "must remain in alt-screen before Step::Started:\n{mid:?}");
+
+            // Signal child handoff: must leave alt-screen BEFORE returning and BEFORE Running line.
+            watch.see(Step::Started);
+            let at_handoff = io
+                .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+                .expect("sim host");
+            let enter_pos = at_handoff.rfind("\x1b[?1049h").expect("EnterAltScreen present");
+            let leave_pos = at_handoff.rfind("\x1b[?1049l").expect("LeaveAltScreen before child handoff");
+            assert!(leave_pos > enter_pos, "LeaveAltScreen must follow EnterAltScreen before child starts");
+            let running_pos = at_handoff.find("Running").expect("Running line emitted after leaving alt-screen");
+            assert!(running_pos > leave_pos, "Running line must land on primary screen after LeaveAltScreen");
+            77u32
+        })
+        .expect("watched_run ok");
+        assert_eq!(got, 77);
+    }
+
+    #[test]
+    fn alt_screen_leaves_cleanly_on_panic_unwind_via_over_drop() {
+        let io = Io::simulated(SimWorld::new(52, Limits::USUAL));
+        io.script(|host| {
+            host.ttys[1] = Tty::Terminal(Some(Size { cols: 200, rows: 50 }));
+        })
+        .expect("sim host");
+        let cx = io.cx(Duration::from_secs(5), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let opts = LineOpts::new(
+            &|k| (k == "COLORTERM").then(|| String::from("truecolor")),
+            &err,
+            Choice::Auto,
+            Command::Check,
+            View::Person,
+            false,
+        );
+        assert!(opts.live);
+        assert!(opts.alt_screen);
+
+        // Wide 200x50 truecolor frame with 32 active workers also verifies the 65536-byte FrameBuf
+        // never overflows with `RunLineError::Encode`.
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        snap.verb = "checking";
+        snap.done = 120;
+        snap.total = 400;
+        snap.active_workers = 32;
+        snap.total_workers = 32;
+        snap.rss_bytes = 512 * 1024 * 1024;
+        snap.peak_rss_bytes = 768 * 1024 * 1024;
+        _ = snap.push_phase(blaze_screen::PhaseProgress::new("bodies", blaze_screen::PhaseState::Active, 120, 400, 500));
+        for i in 0..32u32 {
+            let mut label = LineBuf::<64>::new();
+            _ = write!(label, "crate_{i:02}::module::check_body_{i:02}");
+            _ = snap.push_worker(blaze_screen::WorkerLane::new(
+                blaze_screen::WorkKind::Blaze,
+                "",
+                label.as_str(),
+                u64::from(i + 1) * 100,
+            ));
+        }
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watched(&cx, &err, &clock, opts, |watch, _bg| {
+                clock.sleep(&cx, Duration::from_millis(250)).expect("sleep past ALT_SCREEN_QUIET_MS");
+                watch.see(Step::Dashboard(&snap));
+                let mid = io
+                    .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+                    .expect("sim host");
+                assert!(mid.contains("\x1b[?1049h"), "expected EnterAltScreen before panic");
+                panic!("simulated panic inside watched");
+            })
+        }));
+        assert!(caught.is_err(), "panic inside watched must propagate to catch_unwind");
+
+        let stderr = io
+            .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+            .expect("sim host");
+        let enter_pos = stderr.rfind("\x1b[?1049h").expect("EnterAltScreen present");
+        let leave_pos = stderr.rfind("\x1b[?1049l").expect("Over::drop must emit LeaveAltScreen on unwind");
+        assert!(leave_pos > enter_pos, "LeaveAltScreen must follow EnterAltScreen after panic unwind");
+        assert!(stderr.contains("\x1b[?25h"), "cursor visibility must be restored on unwind");
+    }
+
+    #[test]
+    fn plain_build_sink_handles_dashboard_and_workers_without_ansi() {
+        let io = Io::simulated(SimWorld::new(53, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(60), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let opts = LineOpts::new(&|_| None, &err, Choice::Auto, Command::Build, View::Person, false);
+        assert!(!opts.live);
+
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        snap.verb = "checking";
+        snap.done = 25;
+        snap.total = 100;
+        snap.active_workers = 18;
+        snap.total_workers = 18;
+
+        watched_build(&cx, &err, &clock, opts, Some(Duration::from_secs(5)), false, |watch, bg| {
+            bg.see(Step::Workers(18));
+            bg.see(Step::Dashboard(&snap));
+            clock.sleep(&cx, Duration::from_secs(5)).expect("sleep 5s");
+            let mut next = snap;
+            next.done = 60;
+            bg.see(Step::Dashboard(&next));
+            watch.see(Step::Says);
+        })
+        .expect("watched_build ok");
+
+        let stderr = io
+            .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+            .expect("sim host");
+        assert!(!stderr.contains('\x1b'), "PlainBuildSink must emit zero ANSI escapes: {stderr:?}");
+        assert!(
+            stderr.contains("blaze build: checking 60/100 (5s, 18 workers)\n"),
+            "missing periodic Dashboard progress line: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("blaze build: finished checking in 5.0s\n"),
+            "missing finished checking line: {stderr:?}"
+        );
     }
 }

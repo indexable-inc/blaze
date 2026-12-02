@@ -417,33 +417,22 @@ impl MappedRing {
     /// Creates (or truncates) `path`, sizes it for `cap` events, mmaps it `MAP_SHARED`, and
     /// initializes the ring header.
     pub fn create(path: &core::ffi::CStr, cap: u32) -> Result<MappedRing, TelemetryError> {
+        use blaze_sys::posix::io;
         let bytes = Telemetry::bytes_for(cap)?;
-        // SAFETY: `path` is a live NUL-terminated string.
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(TelemetryError::Os { call: "open(create)", errno: crate::sys::errno() });
-        }
-        // SAFETY: valid open writable descriptor.
-        if unsafe { libc::ftruncate(fd, bytes as libc::off_t) } != 0 {
-            let errno = crate::sys::errno();
-            unsafe { libc::close(fd) };
-            return Err(TelemetryError::Os { call: "ftruncate", errno });
-        }
-        let base = map_fd(fd, bytes)?;
-        // SAFETY: mapping stays valid after closing `fd`.
-        unsafe { libc::close(fd) };
+        let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE | io::OpenFlags::TRUNCATE;
+        let fd = io::open(blaze_sys::Path::new(path), flags, 0o600)
+            .map_err(|err| TelemetryError::Os { call: "open(create)", errno: i32::from(err.raw()) })?;
+        io::ftruncate(fd.fd(), bytes as u64)
+            .map_err(|err| TelemetryError::Os { call: "ftruncate", errno: i32::from(err.raw()) })?;
+        let base = map_fd(fd.fd(), bytes)?;
+        drop(fd);
         // SAFETY: `O_TRUNC` + `ftruncate` yields a zero-filled sparse mapping exclusively ours
         // until `Drop`, so `init_zeroed` touches only the header page.
         let ring = match unsafe { Telemetry::init_zeroed(base, bytes, cap) } {
             Ok(ring) => ring,
             Err(err) => {
-                unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
+                // SAFETY: `base..base + bytes` was mapped by `map_fd` above and is not aliased.
+                let _ = unsafe { io::munmap(base, bytes) };
                 return Err(err);
             }
         };
@@ -452,32 +441,24 @@ impl MappedRing {
 
     /// Opens an existing telemetry ring file at `path` and attaches to it.
     pub fn attach_file(path: &core::ffi::CStr) -> Result<MappedRing, TelemetryError> {
-        // SAFETY: `path` is a live NUL-terminated string.
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
-        if fd < 0 {
-            return Err(match crate::sys::errno() {
-                libc::ENOENT => TelemetryError::Absent,
-                errno => TelemetryError::Os { call: "open(attach)", errno },
-            });
-        }
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `fd` is open and `st` is valid writable memory.
-        if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            let errno = crate::sys::errno();
-            unsafe { libc::close(fd) };
-            return Err(TelemetryError::Os { call: "fstat", errno });
-        }
+        use blaze_sys::posix::{io, proc};
+        let fd = io::open(blaze_sys::Path::new(path), io::OpenFlags::READ_WRITE, 0).map_err(|err| match err {
+            blaze_sys::Errno::NoEnt => TelemetryError::Absent,
+            err => TelemetryError::Os { call: "open(attach)", errno: i32::from(err.raw()) },
+        })?;
+        let st = proc::stat_fd(fd.fd())
+            .map_err(|err| TelemetryError::Os { call: "fstat", errno: i32::from(err.raw()) })?;
         let Ok(bytes) = usize::try_from(st.st_size) else {
-            unsafe { libc::close(fd) };
             return Err(TelemetryError::TooSmall { have: 0, need: Telemetry::cells_offset() });
         };
-        let base = map_fd(fd, bytes)?;
-        unsafe { libc::close(fd) };
+        let base = map_fd(fd.fd(), bytes)?;
+        drop(fd);
         // SAFETY: `base..base + bytes` stays mapped until `Drop`.
         let ring = match unsafe { Telemetry::attach(base, bytes) } {
             Ok(ring) => ring,
             Err(err) => {
-                unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
+                // SAFETY: `base..base + bytes` was mapped by `map_fd` above and is not aliased.
+                let _ = unsafe { io::munmap(base, bytes) };
                 return Err(err);
             }
         };
@@ -501,31 +482,18 @@ impl MappedRing {
 impl Drop for MappedRing {
     fn drop(&mut self) {
         // SAFETY: `self.base..self.base + self.bytes` was returned by `mmap`.
-        unsafe {
-            libc::munmap(self.base.as_ptr().cast(), self.bytes);
-        }
+        let _ = unsafe { blaze_sys::posix::io::munmap(self.base, self.bytes) };
     }
 }
 
-fn map_fd(fd: libc::c_int, bytes: usize) -> Result<NonNull<u8>, TelemetryError> {
+fn map_fd(fd: blaze_sys::Fd, bytes: usize) -> Result<NonNull<u8>, TelemetryError> {
+    use blaze_sys::posix::io;
     if bytes == 0 {
         return Err(TelemetryError::TooSmall { have: 0, need: Telemetry::cells_offset() });
     }
-    // SAFETY: `fd` is an open file descriptor of at least `bytes` bytes.
-    let ptr = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED || ptr.is_null() {
-        return Err(TelemetryError::Os { call: "mmap", errno: crate::sys::errno() });
-    }
-    Ok(unsafe { NonNull::new_unchecked(ptr.cast::<u8>()) })
+    // SAFETY: `fd` is an open file descriptor of at least `bytes` bytes; no fixed address.
+    unsafe { io::mmap(None, bytes, io::Prot::READ | io::Prot::WRITE, io::MapFlags::SHARED, Some(fd), 0) }
+        .map_err(|err| TelemetryError::Os { call: "mmap", errno: i32::from(err.raw()) })
 }
 
 // --- Process-global active telemetry sink (single Acquire load when disabled) ---
@@ -580,9 +548,9 @@ pub fn current_cpu_and_node() -> (u16, u8) {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
-            fn pthread_cpu_number_np(cpu_number_out: *mut libc::size_t) -> libc::c_int;
+            fn pthread_cpu_number_np(cpu_number_out: *mut usize) -> core::ffi::c_int;
         }
-        let mut cpu: libc::size_t = 0;
+        let mut cpu: usize = 0;
         // SAFETY: `cpu` is valid writable stack memory; `pthread_cpu_number_np` reads the userspace commpage.
         if unsafe { pthread_cpu_number_np(&mut cpu) } == 0 {
             let core = u16::try_from(cpu).unwrap_or(blaze_launch::telemetry::CPU_UNKNOWN);
@@ -593,12 +561,12 @@ pub fn current_cpu_and_node() -> (u16, u8) {
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `sched_getcpu` is a vDSO userspace read on Linux.
-        let cpu = unsafe { libc::sched_getcpu() };
-        if cpu >= 0 {
-            (u16::try_from(cpu).unwrap_or(blaze_launch::telemetry::CPU_UNKNOWN), 0)
-        } else {
-            (blaze_launch::telemetry::CPU_UNKNOWN, 0)
+        match blaze_sys::linux::host::getcpu() {
+            Ok((cpu, node)) => (
+                u16::try_from(cpu).unwrap_or(blaze_launch::telemetry::CPU_UNKNOWN),
+                u8::try_from(node).unwrap_or(0),
+            ),
+            Err(_) => (blaze_launch::telemetry::CPU_UNKNOWN, 0),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -673,12 +641,9 @@ pub fn now_ns() -> u64 {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `ts` is valid writable memory.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-            (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
-        } else {
-            0
+        match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
+            Ok(ts) => (ts.sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.nsec as u64),
+            Err(_) => 0,
         }
     }
 }
@@ -696,11 +661,7 @@ pub fn current_thread_id() -> u32 {
     if cached != 0 {
         return cached;
     }
-    #[cfg(target_os = "macos")]
     let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: `pthread_self` returns the calling thread's opaque handle.
-    let raw = unsafe { libc::pthread_self() } as u64;
     let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let id = ((mixed >> 32) as u32) | 1;
     cell.set(id);
@@ -987,7 +948,7 @@ mod tests {
         let prefix = b"/tmp/blaze-telem-sparse-";
         buf[..prefix.len()].copy_from_slice(prefix);
         let mut len = prefix.len();
-        let mut pid = unsafe { libc::getpid() }.cast_unsigned();
+        let mut pid = blaze_sys::posix::thread::getpid().cast_unsigned();
         let mut digits = [0u8; 16];
         let mut n = 0;
         loop {
@@ -1015,10 +976,13 @@ mod tests {
         assert_eq!(reader.ring().pop(), None);
         drop(reader);
         drop(writer);
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st) };
-        unsafe { libc::unlink(cpath.as_ptr()) };
-        assert_eq!(rc, 0, "stat telemetry ring");
+        let st = blaze_sys::posix::proc::stat_at(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cpath), 0);
+        let _ = blaze_sys::posix::proc::unlink_at(
+            blaze_sys::posix::io::CWD,
+            blaze_sys::Path::new(cpath),
+            blaze_sys::posix::proc::Unlink::File,
+        );
+        let st = st.expect("stat telemetry ring");
         let allocated = u64::try_from(st.st_blocks).unwrap_or(u64::MAX).saturating_mul(512);
         // Linux keeps untouched pages sparse (<= 64 KiB); macOS APFS materializes the full
         // MAP_SHARED file on first dirty page, bounded by DEFAULT_CAP (256 KiB + header).

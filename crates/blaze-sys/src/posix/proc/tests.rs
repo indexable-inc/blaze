@@ -3,9 +3,7 @@
 //! by fn-pointer coercion, and the status macros on every low word. Deleted with the `libc`
 //! dev-dependency (D180).
 
-#[cfg(target_os = "macos")]
-use core::ffi::c_char;
-use core::ffi::c_int;
+use core::ffi::{c_char, c_int};
 use core::mem::offset_of;
 
 use super::*;
@@ -242,6 +240,14 @@ fn the_signatures_are_libcs() {
     let _: unsafe extern "C" fn(*const c_char, *const c_char, u32) -> c_int = clonefile;
     let _: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int = removexattr;
     let _: unsafe extern "C" fn(*mut posix_spawn_file_actions_t, c_int, c_int) -> c_int = posix_spawn_file_actions_adddup2;
+    let _: [unsafe extern "C" fn(*const c_char) -> c_int; 2] = [unsetenv, libc::unsetenv];
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_signatures_are_libcs() {
+    let _: [unsafe extern "C" fn(*const c_char) -> *mut c_char; 2] = [getenv, libc::getenv];
+    let _: [unsafe extern "C" fn(*const c_char) -> c_int; 2] = [unsetenv, libc::unsetenv];
 }
 
 /// The kernel's calls answer what glibc's do: the nice value (glibc converts the kernel's

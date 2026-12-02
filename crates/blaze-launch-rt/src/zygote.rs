@@ -38,6 +38,8 @@ use blaze_run::result::Place;
 use blaze_run::wire::{self, FRAMES_CAP, STACKS_CAP};
 use blaze_run::zygote::{ChildId, Effect, Finished, ForkError, Gate, OneThread, Pool, PoolError, Status, Stream};
 use blaze_run::{Nanos, TestId};
+use blaze_sys::posix::{io, proc, signal, thread, types::pid_t};
+use blaze_sys::{Errno, Fd, Path, Timespec};
 
 use crate::sys;
 
@@ -64,11 +66,9 @@ pub struct Monotonic;
 
 impl Clock for Monotonic {
     fn now(&self) -> Result<Nanos, i32> {
-        let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `at` is a live local the call fills.
-        match unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at) } {
-            0 => Ok(Nanos((at.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(at.tv_nsec as u64))),
-            _ => Err(errno()),
+        match io::clock_gettime(io::ClockId::Monotonic) {
+            Ok(at) => Ok(Nanos((at.sec as u64).saturating_mul(1_000_000_000).saturating_add(at.nsec as u64))),
+            Err(err) => Err(i32::from(err.raw())),
         }
     }
 }
@@ -125,55 +125,46 @@ impl fmt::Display for DriverError<'_> {
 
 impl core::error::Error for DriverError<'_> {}
 
+#[cfg(target_os = "macos")]
 use crate::sys::errno;
 
+#[cfg(target_os = "macos")]
 fn call<'s>(name: &'static str, row: Option<u32>) -> DriverError<'s> {
     DriverError::Call { call: name, errno: errno(), row }
+}
+
+fn sys_err<'s>(name: &'static str, err: Errno, row: Option<u32>) -> DriverError<'s> {
+    DriverError::Call { call: name, errno: i32::from(err.raw()), row }
 }
 
 /// The write end of the zygote's self-pipe, for its `SIGCHLD` handler.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_child(_: c_int) {
-    let byte = 1u8;
-    // SAFETY: `write` is async-signal-safe; a full pipe already holds a wake, so its EAGAIN
-    // loses nothing.
-    unsafe { libc::write(WAKE.load(Ordering::Relaxed), (&byte as *const u8).cast(), 1) };
+    // `write` is async-signal-safe; a full pipe already holds a wake, so EAGAIN loses nothing.
+    let _ = io::write(Fd::new(WAKE.load(Ordering::Relaxed)), &[1u8]);
 }
 
 /// The process's thread count now.
 pub fn threads<'s>() -> Result<u32, DriverError<'s>> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: a plain C struct; all zeros is a valid value of it.
-        let mut info: libc::proc_taskinfo = unsafe { core::mem::zeroed() };
-        let size = core::mem::size_of::<libc::proc_taskinfo>() as c_int;
-        // SAFETY: `info` is a live local of exactly `size` bytes.
-        let got = unsafe {
-            libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size)
-        };
-        if got != size {
-            return Err(call("proc_pidinfo(PROC_PIDTASKINFO)", None));
-        }
+        let info = thread::proc_task_info(thread::getpid())
+            .map_err(|err| sys_err("proc_pidinfo(PROC_PIDTASKINFO)", err, None))?;
         return Ok(info.pti_threadnum.max(0) as u32);
     }
     #[cfg(target_os = "linux")]
     {
         // Field 20 of /proc/self/stat: after the command's closing parenthesis, the 18th field.
         let mut buf = [0u8; 4096];
-        // SAFETY: a constant NUL-terminated path.
-        let fd = unsafe { libc::open(c"/proc/self/stat".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(call("open(/proc/self/stat)", None));
+        let fd = io::open(Path::new(c"/proc/self/stat"), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|err| sys_err("open(/proc/self/stat)", err, None))?;
+        let len = io::read(fd.fd(), &mut buf).map_err(|err| sys_err("read(/proc/self/stat)", err, None))?;
+        drop(fd);
+        if len == 0 {
+            return Err(DriverError::Call { call: "read(/proc/self/stat)", errno: 0, row: None });
         }
-        // SAFETY: `buf` is a live local of its length.
-        let len = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        // SAFETY: `fd` was opened above.
-        unsafe { libc::close(fd) };
-        if len <= 0 {
-            return Err(call("read(/proc/self/stat)", None));
-        }
-        let text = &buf[..len as usize];
+        let text = &buf[..len];
         let Some(close) = text.iter().rposition(|byte| *byte == b')') else {
             return Err(DriverError::Call { call: "parse /proc/self/stat", errno: 0, row: None });
         };
@@ -195,12 +186,11 @@ pub fn threads<'s>() -> Result<u32, DriverError<'s>> {
 fn no_frameworks<'s>() -> Result<(), DriverError<'s>> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: dyld's image list; each name is a NUL-terminated string dyld keeps for the
-        // process's life.
-        let count = unsafe { libc::_dyld_image_count() };
+        let count = thread::_dyld_image_count();
         for index in 0..count {
-            // SAFETY: `index` is below the count read above (images are only added).
-            let name = unsafe { libc::_dyld_get_image_name(index) };
+            // SAFETY: `index` is below the count read above (images are only added); dyld keeps
+            // each returned name NUL-terminated for the process's life.
+            let name = unsafe { thread::_dyld_get_image_name(index) };
             if name.is_null() {
                 continue;
             }
@@ -218,36 +208,38 @@ fn no_frameworks<'s>() -> Result<(), DriverError<'s>> {
 }
 
 fn pipe<'s>(row: Option<u32>) -> Result<[c_int; 2], DriverError<'s>> {
-    let mut ends = [-1; 2];
-    // SAFETY: `ends` is a live local of two descriptors.
-    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
-        return Err(call("pipe", row));
-    }
-    Ok(ends)
+    let (read, write) = io::pipe().map_err(|err| sys_err("pipe", err, row))?;
+    Ok([read.into_raw(), write.into_raw()])
 }
 
 fn parent_end<'s>(fd: c_int, row: Option<u32>) -> Result<(), DriverError<'s>> {
-    // SAFETY: `fd` is a descriptor this process holds; the flags are plain integers.
-    let ok = unsafe {
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
-            && libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) == 0
-    };
-    match ok {
-        true => Ok(()),
-        false => Err(call("fcntl(O_NONBLOCK)", row)),
-    }
+    let fd = Fd::new(fd);
+    io::set_close_on_exec(fd, true)
+        .and_then(|()| io::set_nonblocking(fd, true))
+        .map_err(|err| sys_err("fcntl(O_NONBLOCK)", err, row))
 }
 
 /// Forks. Takes the one-thread proof by value: no fork without a count of one just before.
-fn fork<'s>(proof: OneThread, row: u32) -> Result<libc::pid_t, DriverError<'s>> {
+fn fork<'s>(proof: OneThread, row: u32) -> Result<pid_t, DriverError<'s>> {
     let _ = proof;
-    // SAFETY: the process is one thread (the proof above), so the child holds no lock another
-    // thread held, and may call the allocator and the C library.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(call("fork", Some(row)));
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the process is one thread (the proof above), so the child holds no lock another
+        // thread held, and may call the allocator and the C library.
+        let pid = unsafe { proc::fork() };
+        if pid < 0 {
+            return Err(call("fork", Some(row)));
+        }
+        Ok(pid)
     }
-    Ok(pid)
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the process is one thread (the proof above), so no other thread holds locks.
+        match unsafe { proc::fork() }.map_err(|err| sys_err("fork", err, Some(row)))? {
+            blaze_sys::linux::Cloned::Child => Ok(0),
+            blaze_sys::linux::Cloned::Parent(pid) => Ok(pid),
+        }
+    }
 }
 
 struct Pipes {
@@ -268,28 +260,25 @@ impl Wake {
         parent_end(wake.ends[0], None)?;
         parent_end(wake.ends[1], None)?;
         WAKE.store(wake.ends[1], Ordering::Relaxed);
-        // SAFETY: a plain C struct; all zeros is valid, then the fields set.
-        let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
-        action.sa_sigaction = on_child as usize;
-        action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        let mut action = signal::sigaction::DEFAULT;
+        action.sa_sigaction = on_child as extern "C" fn(c_int) as usize;
+        action.sa_flags = signal::SA_RESTART | signal::SA_NOCLDSTOP;
         // SAFETY: the handler only writes one byte to a non-blocking pipe (async-signal-safe).
-        if unsafe { libc::sigaction(libc::SIGCHLD, &action, core::ptr::null_mut()) } != 0 {
-            return Err(call("sigaction(SIGCHLD)", None));
-        }
+        unsafe { signal::set_action(signal::SIGCHLD, &action) }
+            .map_err(|err| sys_err("sigaction(SIGCHLD)", err, None))?;
         Ok(wake)
     }
 }
 
 impl Drop for Wake {
     fn drop(&mut self) {
-        // SAFETY: the default disposition first, so no handler writes a closed descriptor;
-        // then the two ends this value opened.
-        unsafe {
-            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-            WAKE.store(-1, Ordering::Relaxed);
-            libc::close(self.ends[0]);
-            libc::close(self.ends[1]);
-        }
+        // SAFETY: restore default disposition first, so no handler writes a closed descriptor.
+        let _ = unsafe { signal::set_handler(signal::SIGCHLD, signal::SIG_DFL) };
+        WAKE.store(-1, Ordering::Relaxed);
+        // SAFETY: this `Wake` exclusively owns both pipe ends opened in `Wake::new`.
+        let _ = io::close(unsafe { io::OwnedFd::from_raw(self.ends[0]) });
+        // SAFETY: as above.
+        let _ = io::close(unsafe { io::OwnedFd::from_raw(self.ends[1]) });
     }
 }
 
@@ -315,7 +304,8 @@ pub fn run<'s, S: Suite>(
     let mut gate = Gate::new();
     let mut effects: AVec<'_, Effect> = Vec::new_in(alloc);
     let mut pipes: AVec<'_, Pipes> = Vec::new_in(alloc);
-    let mut polled: AVec<'_, libc::pollfd> = Vec::new_in(alloc);
+    let mut polled: AVec<'_, io::PollFd> = Vec::new_in(alloc);
+    let mut polled_fds: AVec<'_, c_int> = Vec::new_in(alloc);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let now = read_clock(clock)?;
@@ -330,9 +320,8 @@ pub fn run<'s, S: Suite>(
                     pipes.push(made);
                 }
                 Effect::Stacks { child } => {
-                    // SAFETY: a signal to a child of ours; one already gone gives ESRCH, which
-                    // changes nothing.
-                    unsafe { libc::kill(child.0 as libc::pid_t, libc::SIGQUIT) };
+                    // Signal to a child of ours; ESRCH (already gone) changes nothing.
+                    let _ = signal::kill(child.0 as pid_t, signal::SIGQUIT);
                 }
                 Effect::Kill { child } => {
                     // Our child's process group (its pid, set by both sides before any test code
@@ -343,7 +332,7 @@ pub fn run<'s, S: Suite>(
                     #[cfg(target_os = "macos")]
                     let killed = blaze_sys::seatbelt::kill_group(child.0 as i32, 9);
                     match killed {
-                        Ok(()) | Err(blaze_sys::Errno::Srch) => {}
+                        Ok(()) | Err(Errno::Srch) => {}
                         Err(errno) => return Err(DriverError::Call { call: "kill_group", errno: i32::from(errno.raw()), row: None }),
                     }
                 }
@@ -359,81 +348,79 @@ pub fn run<'s, S: Suite>(
         }
 
         polled.clear();
-        polled.push(libc::pollfd { fd: wake[0], events: libc::POLLIN, revents: 0 });
+        polled_fds.clear();
+        polled.push(io::PollFd::new(Fd::new(wake[0]), io::PollEvents::IN));
+        polled_fds.push(wake[0]);
         for one in pipes.iter() {
             for fd in [one.report, one.output] {
                 if fd >= 0 {
-                    polled.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                    polled.push(io::PollFd::new(Fd::new(fd), io::PollEvents::IN));
+                    polled_fds.push(fd);
                 }
             }
         }
         let until = pool.next_wake();
-        let timeout = match until {
-            Some(until) => until.0.saturating_sub(now.0).div_ceil(1_000_000).min(60_000) as c_int,
+        let timeout_ms = match until {
+            Some(until) => until.0.saturating_sub(now.0).div_ceil(1_000_000).min(60_000),
             // Only children decided at a kill and not yet reaped: the reap's SIGCHLD wakes us;
             // the bound keeps the wait finite (rule 18).
             None => 1_000,
         };
+        let timeout = Timespec::from_duration(core::time::Duration::from_millis(timeout_ms));
         waits.waiting("a test child's report, output or end", until);
-        // SAFETY: `polled` is a live array of its length.
-        let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout) };
+        let polled_result = io::poll(polled.as_mut_slice(), Some(timeout));
         waits.woke();
-        if ready < 0 && errno() != libc::EINTR {
-            return Err(call("poll", None));
+        match polled_result {
+            Ok(_) | Err(Errno::Intr) => {}
+            Err(err) => return Err(sys_err("poll", err, None)),
         }
         let now = read_clock(clock)?;
-        for slot in polled.iter() {
-            if slot.revents == 0 {
+        for (slot, &fd) in polled.iter().zip(polled_fds.iter()) {
+            if slot.found() == io::PollEvents::NONE {
                 continue;
             }
-            if slot.fd == wake[0] {
-                // SAFETY: drains the self-pipe into `buf`; non-blocking.
-                while unsafe { libc::read(wake[0], buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+            if fd == wake[0] {
+                // Drains the non-blocking self-pipe into `buf`.
+                while matches!(io::read(Fd::new(wake[0]), &mut buf), Ok(n) if n > 0) {}
                 continue;
             }
-            let Some(one) = pipes.iter_mut().find(|one| one.report == slot.fd || one.output == slot.fd) else { continue };
-            let stream = if one.report == slot.fd { Stream::Report } else { Stream::Output };
+            let Some(one) = pipes.iter_mut().find(|one| one.report == fd || one.output == fd) else { continue };
+            let stream = if one.report == fd { Stream::Report } else { Stream::Output };
             loop {
-                // SAFETY: `slot.fd` is this child's open, non-blocking pipe; `buf` a live local.
-                let got = unsafe { libc::read(slot.fd, buf.as_mut_ptr().cast(), buf.len()) };
-                if got > 0 {
-                    pool.bytes(one.child, stream, &buf[..got as usize], now, &mut effects).map_err(DriverError::Pool)?;
-                    continue;
-                }
-                if got == 0 {
-                    // SAFETY: closes the descriptor read to its end; not used again.
-                    unsafe { libc::close(slot.fd) };
-                    match stream {
-                        Stream::Report => one.report = -1,
-                        Stream::Output => one.output = -1,
+                match io::read(Fd::new(fd), &mut buf) {
+                    Ok(0) => {
+                        // SAFETY: closes the descriptor read to its end; not used again.
+                        let _ = io::close(unsafe { io::OwnedFd::from_raw(fd) });
+                        match stream {
+                            Stream::Report => one.report = -1,
+                            Stream::Output => one.output = -1,
+                        }
+                        pool.closed(one.child, stream, now).map_err(DriverError::Pool)?;
+                        break;
                     }
-                    pool.closed(one.child, stream, now).map_err(DriverError::Pool)?;
-                    break;
-                }
-                match errno() {
-                    libc::EINTR => continue,
-                    libc::EAGAIN => break,
-                    _ => return Err(call("read(test child's pipe)", None)),
+                    Ok(got) => {
+                        pool.bytes(one.child, stream, &buf[..got], now, &mut effects).map_err(DriverError::Pool)?;
+                    }
+                    Err(Errno::Intr) => continue,
+                    Err(Errno::Again) => break,
+                    Err(err) => return Err(sys_err("read(test child's pipe)", err, None)),
                 }
             }
         }
         pipes.retain(|one| one.report >= 0 || one.output >= 0);
         loop {
-            let mut status: c_int = 0;
-            // SAFETY: `status` is a live local; WNOHANG never blocks.
-            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if pid == 0 || (pid < 0 && errno() == libc::ECHILD) {
-                break;
-            }
-            if pid < 0 {
-                return Err(call("waitpid", None));
-            }
-            let status = if libc::WIFEXITED(status) {
-                Status::Exited { code: libc::WEXITSTATUS(status) }
-            } else if libc::WIFSIGNALED(status) {
-                Status::Signaled { number: libc::WTERMSIG(status) }
+            let reaped = match proc::wait_pid(-1, proc::WaitFlags::NO_HANG) {
+                Ok(Some(reaped)) => reaped,
+                Ok(None) | Err(Errno::Child) => break,
+                Err(err) => return Err(sys_err("waitpid", err, None)),
+            };
+            let (pid, raw_status) = reaped;
+            let status = if let Some(code) = raw_status.exit_code() {
+                Status::Exited { code }
+            } else if let Some(number) = raw_status.signal() {
+                Status::Signaled { number }
             } else {
-                return Err(DriverError::Call { call: "waitpid: a status neither exited nor signaled", errno: status, row: None });
+                return Err(DriverError::Call { call: "waitpid: a status neither exited nor signaled", errno: raw_status.0, row: None });
             };
             pool.exited(ChildId(pid as u32), status, now, &mut effects).map_err(DriverError::Pool)?;
         }
@@ -457,18 +444,18 @@ fn fork_one<'s, S: Suite>(
         // read ends here) are closed by the descriptors step: every one above 3.
         child_main(suite, row, &mut child, report[1], output[1], alloc);
     }
-    // SAFETY: the write ends are the child's now; the zygote's copies are closed so an end of
-    // file comes when the child's do.
-    unsafe {
-        libc::close(report[1]);
-        libc::close(output[1]);
-    }
+    // The write ends are the child's now; close the zygote's copies so EOF arrives when the child's do.
+    // SAFETY: `report[1]` and `output[1]` are owned by the parent from `pipe` above.
+    let _ = io::close(unsafe { io::OwnedFd::from_raw(report[1]) });
+    // SAFETY: as above.
+    let _ = io::close(unsafe { io::OwnedFd::from_raw(output[1]) });
     // The child sets its own group first; this closes the window before it does. ESRCH: it has
     // already ended; EACCES: it already ran `exec` (a test that replaced itself) after its own
     // `setpgid`. Both leave the group as it must be.
-    // SAFETY: `pid` is our child.
-    if unsafe { libc::setpgid(pid, pid) } != 0 && !matches!(errno(), libc::ESRCH | libc::EACCES) {
-        return Err(call("setpgid", Some(row)));
+    if let Err(err) = thread::set_process_group(pid, pid) {
+        if !matches!(err, Errno::Srch | Errno::Acces) {
+            return Err(sys_err("setpgid", err, Some(row)));
+        }
     }
     parent_end(report[0], Some(row))?;
     parent_end(output[0], Some(row))?;
@@ -507,16 +494,15 @@ impl fmt::Write for Line {
 }
 
 fn write_all(fd: c_int, mut bytes: &[u8]) {
+    let fd = Fd::new(fd);
     while !bytes.is_empty() {
-        // SAFETY: `bytes` is live; `write` is async-signal-safe.
-        let wrote = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if wrote > 0 {
-            bytes = &bytes[wrote as usize..];
-        } else if wrote < 0 && errno() == libc::EINTR {
-            continue;
-        } else {
-            // The pipe's reader is gone (the zygote ended): nothing can hear this child.
-            return;
+        match io::write(fd, bytes) {
+            Ok(wrote) if wrote > 0 => bytes = &bytes[wrote..],
+            Err(Errno::Intr) => continue,
+            _ => {
+                // The pipe's reader is gone (the zygote ended): nothing can hear this child.
+                return;
+            }
         }
     }
 }
@@ -526,8 +512,8 @@ fn setup_failed(row: u32, step: &Step<'_>, errno: i32) -> ! {
     let mut line = Line { bytes: [0; 256], len: 0 };
     let _ = writeln!(line, "blaze: test row {row}: could not make {}: errno {errno}", step.name());
     write_all(2, &line.bytes[..line.len]);
-    // SAFETY: ends this child at once: no atexit handler of the zygote's runs here.
-    unsafe { libc::_exit(SETUP + step.index()) }
+    // Ends this child at once: no atexit handler of the zygote's runs here.
+    signal::exit_now(SETUP + step.index())
 }
 
 fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report: c_int, output: c_int, alloc: Alloc<'a>) -> ! {
@@ -539,10 +525,7 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
     loop {
         let Some(step) = child.next() else { break };
         let failed = match step {
-            Step::OwnGroup => {
-                // SAFETY: this process's own group.
-                (unsafe { libc::setpgid(0, 0) } != 0).then(errno)
-            }
+            Step::OwnGroup => thread::set_process_group(0, 0).err().map(|err| i32::from(err.raw())),
             Step::Signals => signals(),
             Step::Descriptors => descriptors(report, output, alloc),
             Step::TempFolder { path } => {
@@ -595,15 +578,17 @@ fn end(ending: Ending<'_>) -> ! {
         // Another thread is writing the report and will end the process; this one waits for
         // that (the deadline kills the group if it never comes).
         loop {
+            #[cfg(target_os = "macos")]
             // SAFETY: waits for a signal; the process ends under it.
-            unsafe { libc::pause() };
+            unsafe { proc::pause() };
+            #[cfg(target_os = "linux")]
+            let _ = proc::pause();
         }
     }
     let ptr = RUNNING.load(Ordering::Acquire);
     if ptr.is_null() {
         write_all(2, b"blaze: a test's end was reported outside a test child\n");
-        // SAFETY: ends the process at once.
-        unsafe { libc::_exit(SETUP + 7) }
+        signal::exit_now(SETUP + 7)
     }
     // SAFETY: as in `observe`; REPORTING makes this the only reference made from here on.
     let running = unsafe { &mut *ptr.cast::<Running<'_, '_, '_>>() };
@@ -612,15 +597,13 @@ fn end(ending: Ending<'_>) -> ! {
     match running.child.report(ending, entered.as_mut_slice(), running.alloc) {
         Ok(bytes) => {
             write_all(3, bytes.as_slice());
-            // SAFETY: ends the child with its report written; no atexit handler runs.
-            unsafe { libc::_exit(0) }
+            signal::exit_now(0)
         }
         Err(error) => {
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = writeln!(line, "blaze: test row {}: no report: {error}", ROW.load(Ordering::Relaxed));
             write_all(2, &line.bytes[..line.len]);
-            // SAFETY: ends the child with no report: the zygote fails it as such.
-            unsafe { libc::_exit(SETUP + 7) }
+            signal::exit_now(SETUP + 7)
         }
     }
 }
@@ -655,50 +638,49 @@ extern "C" fn on_stacks(_: c_int) {
 
 fn signals() -> Option<i32> {
     for number in 1..32 {
-        if number == libc::SIGKILL || number == libc::SIGSTOP {
+        if number == signal::SIGKILL || number == signal::SIGSTOP {
             continue;
         }
         // SAFETY: a default disposition for a valid signal number.
-        if unsafe { libc::signal(number, libc::SIG_DFL) } == libc::SIG_ERR {
-            return Some(errno());
+        if let Err(err) = unsafe { signal::set_handler(number, signal::SIG_DFL) } {
+            return Some(i32::from(err.raw()));
         }
     }
-    // SAFETY: an empty set, made by `sigemptyset`, then set as the mask.
-    unsafe {
-        let mut none: libc::sigset_t = core::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        if libc::sigprocmask(libc::SIG_SETMASK, &none, core::ptr::null_mut()) != 0 {
-            return Some(errno());
-        }
+    if let Err(err) = signal::set_mask(signal::SIG_SETMASK, &signal::SIGSET_EMPTY) {
+        return Some(i32::from(err.raw()));
     }
     let Ok((low, high)) = sys::stack() else { return Some(0) };
     STACK_LOW.store(low, Ordering::Relaxed);
     STACK_HIGH.store(high, Ordering::Relaxed);
-    // SAFETY: a plain C struct, zeros then set; the handler allocates nothing and takes no
-    // lock (`on_stacks`).
-    unsafe {
-        let mut action: libc::sigaction = core::mem::zeroed();
-        action.sa_sigaction = on_stacks as usize;
-        action.sa_flags = libc::SA_RESTART;
-        if libc::sigaction(libc::SIGQUIT, &action, core::ptr::null_mut()) != 0 {
-            return Some(errno());
-        }
+    let mut action = signal::sigaction::DEFAULT;
+    action.sa_sigaction = on_stacks as extern "C" fn(c_int) as usize;
+    action.sa_flags = signal::SA_RESTART;
+    // SAFETY: `on_stacks` allocates nothing and takes no lock (async-signal-safe).
+    if let Err(err) = unsafe { signal::set_action(signal::SIGQUIT, &action) } {
+        return Some(i32::from(err.raw()));
     }
     None
 }
 
 fn descriptors(report: c_int, output: c_int, alloc: Alloc<'_>) -> Option<i32> {
-    // SAFETY: descriptors this child holds; F_DUPFD above 3 first so no target is clobbered
-    // before it is copied.
-    unsafe {
-        let report = libc::fcntl(report, libc::F_DUPFD, 4);
-        let output = libc::fcntl(output, libc::F_DUPFD, 4);
-        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-        if report < 0 || output < 0 || null < 0 {
-            return Some(errno());
-        }
-        if libc::dup2(null, 0) < 0 || libc::dup2(output, 1) < 0 || libc::dup2(output, 2) < 0 || libc::dup2(report, 3) < 0 {
-            return Some(errno());
+    // Move report/output above 3 first so no target fd (0..=3) is clobbered before it is copied.
+    // `into_raw` transfers ownership to `close_above_three` below (so opening `/dev/null` at fd 0
+    // is never dropped closed).
+    let report = match io::dup_at_least(Fd::new(report), 4, false) {
+        Ok(fd) => fd.into_raw(),
+        Err(err) => return Some(i32::from(err.raw())),
+    };
+    let output = match io::dup_at_least(Fd::new(output), 4, false) {
+        Ok(fd) => fd.into_raw(),
+        Err(err) => return Some(i32::from(err.raw())),
+    };
+    let null = match io::open(Path::new(c"/dev/null"), io::OpenFlags::READ, 0) {
+        Ok(fd) => fd.into_raw(),
+        Err(err) => return Some(i32::from(err.raw())),
+    };
+    for (from, to) in [(null, 0), (output, 1), (output, 2), (report, 3)] {
+        if let Err(err) = io::dup2(Fd::new(from), Fd::new(to)) {
+            return Some(i32::from(err.raw()));
         }
     }
     close_above_three(alloc)
@@ -710,36 +692,31 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
         let _ = alloc;
-        // SAFETY: close_range(4, ~0, 0): closes descriptors this process holds.
-        if unsafe { libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32) } != 0 {
-            return Some(errno());
-        }
-        return None;
+        return blaze_sys::linux::slot::CloseRange::Call
+            .close_from(4, &mut [])
+            .err()
+            .map(|err| i32::from(err.raw()));
     }
     #[cfg(target_os = "macos")]
     {
-        let size = core::mem::size_of::<libc::proc_fdinfo>();
-        // SAFETY: a null buffer asks for the size the list needs.
-        let need = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0) };
-        if need <= 0 {
-            return Some(errno());
-        }
-        let room = need as usize / size + 16;
-        let mut list: AVec<'_, libc::proc_fdinfo> = Vec::with_capacity_in(room, alloc);
-        for _ in 0..room {
-            list.push(libc::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
-        }
-        // SAFETY: `list` holds `room` entries, the bytes passed.
-        let got = unsafe {
-            libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, list.as_mut_ptr().cast::<core::ffi::c_void>(), (room * size) as c_int)
+        let pid = thread::getpid();
+        let need = match thread::proc_fd_list_capacity(pid) {
+            Ok(n) => n,
+            Err(err) => return Some(i32::from(err.raw())),
         };
-        if got <= 0 {
-            return Some(errno());
+        let room = need.saturating_add(16);
+        let mut list: AVec<'_, thread::proc_fdinfo> = Vec::with_capacity_in(room, alloc);
+        for _ in 0..room {
+            list.push(thread::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
         }
-        for one in &list[..got as usize / size] {
+        let got = match thread::proc_list_fds(pid, list.as_mut_slice()) {
+            Ok(n) => n,
+            Err(err) => return Some(i32::from(err.raw())),
+        };
+        for one in &list[..got] {
             if one.proc_fd > 3 {
-                // SAFETY: a descriptor the list says this process holds.
-                unsafe { libc::close(one.proc_fd) };
+                // SAFETY: a descriptor the kernel's list says this process holds above 3.
+                let _ = io::close(unsafe { io::OwnedFd::from_raw(one.proc_fd) });
             }
         }
         return None;
@@ -756,8 +733,10 @@ fn c_text<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
 
 fn folder(path: &str, alloc: Alloc<'_>) -> Option<i32> {
     let path = c_text(path, alloc);
-    // SAFETY: a NUL-terminated path in a live buffer.
-    (unsafe { libc::mkdir(path.as_ptr().cast::<c_char>(), 0o700) } != 0).then(errno)
+    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(path.as_slice()) else {
+        return Some(i32::from(Errno::Inval.raw()));
+    };
+    proc::make_dir_mode(Path::new(cstr), 0o700).err().map(|err| i32::from(err.raw()))
 }
 
 fn environment<'a>(
@@ -788,7 +767,7 @@ fn environment<'a>(
     // diverging stack frame until `_exit`.
     #[cfg(target_os = "macos")]
     unsafe {
-        *libc::_NSGetEnviron() = table;
+        *proc::_NSGetEnviron() = table;
     }
     #[cfg(target_os = "linux")]
     {
@@ -833,11 +812,11 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
     {
         let _ = (profile, alloc);
         let Ok(temp_c) = core::ffi::CStr::from_bytes_with_nul(temp) else {
-            return Some(libc::EINVAL);
+            return Some(i32::from(Errno::Inval.raw()));
         };
         match blaze_sys::linux::confine::enter_test_sandbox(temp_c, &[], None, None) {
             Ok(_) => None,
-            Err(blaze_sys::linux::confine::TestConfineError::AbiTooOld { .. }) => Some(libc::ENOSYS),
+            Err(blaze_sys::linux::confine::TestConfineError::AbiTooOld { .. }) => Some(i32::from(Errno::NoSys.raw())),
             Err(err) => Some(i32::from(err.raw_errno())),
         }
     }

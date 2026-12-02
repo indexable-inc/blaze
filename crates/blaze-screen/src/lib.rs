@@ -17,15 +17,26 @@
 
 mod caps;
 mod command;
+mod dashboard;
 mod encode;
 mod run_line;
 
-pub use caps::{Caps, live, unicode};
+#[cfg(test)]
+mod dashboard_tests;
+
+pub use caps::{Caps, alt_screen, live, unicode};
 pub use command::Command;
+pub use dashboard::{
+    CRATE_NAME_BYTES, CrateProgress, DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, MAX_CRATES,
+    MAX_PHASES, MAX_SLOWEST, MAX_WORKERS, PHASE_NAME_BYTES, PhaseProgress, PhaseState, ROOT_CAUSE_BYTES,
+    SLOW_LABEL_BYTES, SlowItem, THROUGHPUT_BUCKET_MS, THROUGHPUT_BUCKETS, ThroughputRing, URL_BYTES,
+    WAIT_DETAIL_BYTES, WORKER_LABEL_BYTES, WaitReason, WorkerLane, bar_eighths, elapsed_heat_token,
+};
 pub use encode::encode_status;
 pub use run_line::{
-    ActiveGroupRef, ActiveItemRef, Activity, Answered, HINT_BYTES, ITEM_LABEL_BYTES, LineBuf, MAX_GROUP_ITEMS,
-    PATH_BYTES, RUN_EVERY_MS, RUN_QUIET_MS, RunStatus, RunStatusOpts, STATUS_VERB_WIDTH, Stage, StatusBlock,
-    StatusFrame, StatusGroup, StatusItem, StatusLine, StatusVerb, Step, Unwatched, WORK_KINDS, Watch, WorkKind,
-    write_command_line, write_elapsed_secs, write_status_line,
+    ALT_SCREEN_QUIET_MS, ActiveGroupRef, ActiveItemRef, Activity, Answered, HINT_BYTES, ITEM_LABEL_BYTES,
+    LEAVE_ALT_EMERGENCY, LineBuf, MAX_GROUP_ITEMS, PATH_BYTES, RUN_EVERY_MS, RUN_QUIET_MS, RunStatus,
+    RunStatusOpts, STATUS_VERB_WIDTH, Stage, StatusBlock, StatusFrame, StatusGroup, StatusItem, StatusLine,
+    StatusVerb, Step, TARGET_BYTES, Unwatched, WORK_KINDS, Watch, WorkKind, write_command_line,
+    write_elapsed_secs, write_status_line,
 };

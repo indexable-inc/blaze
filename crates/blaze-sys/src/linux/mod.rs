@@ -61,7 +61,7 @@ pub use fs::{
     AtFlags, CWD, CloneRange, Entries, Entry, EntryKind, EventFlags, OpenFlags, OpenHow, OwnedFd,
     PipeFlags, RandomFlags, RenameFlags, Resolve, Statx, StatxMask, StatxTime, SyncRange, Unlink,
     Whence, close, copy_file_range, eventfd2, fdatasync, ficlone, ficlonerange, fsync, ftruncate, getdents64, getrandom,
-    is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pwrite, read, renameat2, statx,
+    is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pread_uninit, pwrite, read, renameat2, statx,
     sync_file_range, unlinkat, write,
 };
 pub use fs::{FileTime, LockOp, Statfs, fchmod, fchmodat, flock, fstatfs, linkat, readlinkat, symlinkat, utimensat};
@@ -96,7 +96,7 @@ pub use process::{
 };
 pub use uring::{
     CqOffsets, ETIME, EnterFlags, EnterWait, Register, SetupFlags, SqOffsets, UringParams,
-    io_uring_enter, io_uring_register, io_uring_setup,
+    io_uring_enter, io_uring_register, io_uring_setup, probe_setup_null,
 };
 pub use uring::{BufReg, FileIndexRange, RSRC_REGISTER_SPARSE, RsrcRegister, RsrcUpdate2};
 pub use uring::{

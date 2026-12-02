@@ -57,29 +57,61 @@ fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_
         check_export_flags(&jit_opt_all),
         Err(CliError::Usage("--opt-all requires --aot-experimental"))
     ));
+    let compile_all_opt_all = crate::Flags { compile_all: true, opt_all: true, ..crate::Flags::empty() };
+    assert!(matches!(
+        check_export_flags(&compile_all_opt_all),
+        Err(CliError::Usage("--opt-all requires --aot-experimental"))
+    ));
     let aot_opt_all = crate::Flags { aot_experimental: true, opt_all: true, ..crate::Flags::empty() };
     assert!(check_export_flags(&aot_opt_all).is_ok());
 }
 
 #[test]
-fn check_export_flags_rejects_deny_stubs_without_aot_experimental_and_accepts_with_it() {
-    let default_deny = crate::Flags { deny_stubs: true, ..crate::Flags::empty() };
+fn check_export_flags_accepts_compile_all_for_jit_and_rejects_with_aot_experimental() {
+    let default_compile_all = crate::Flags { compile_all: true, ..crate::Flags::empty() };
+    assert!(check_export_flags(&default_compile_all).is_ok());
+    let jit_compile_all = crate::Flags { jit: true, compile_all: true, ..crate::Flags::empty() };
+    assert!(check_export_flags(&jit_compile_all).is_ok());
+    let aot_compile_all = crate::Flags { aot_experimental: true, compile_all: true, ..crate::Flags::empty() };
     assert!(matches!(
-        check_export_flags(&default_deny),
-        Err(CliError::Usage("--deny-stubs requires --aot-experimental"))
+        check_export_flags(&aot_compile_all),
+        Err(CliError::Usage(msg)) if msg.contains("--compile-all") && msg.contains("--aot-experimental")
     ));
-    let jit_deny = crate::Flags { jit: true, deny_stubs: true, ..crate::Flags::empty() };
-    assert!(matches!(
-        check_export_flags(&jit_deny),
-        Err(CliError::Usage("--deny-stubs requires --aot-experimental"))
-    ));
-    let aot_deny = crate::Flags { aot_experimental: true, deny_stubs: true, ..crate::Flags::empty() };
-    assert!(check_export_flags(&aot_deny).is_ok());
 
     let err = ExportCliError::UnbuiltStubs { count: 3 };
     let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
     let rendered = bstd::mem::format_in!(&frame, "{err}");
-    assert_eq!(rendered.as_str(), "blaze build: refused 3 unbuilt stub(s) (--deny-stubs)");
+    assert_eq!(rendered.as_str(), "blaze build: refused 3 unbuilt stub(s)");
+}
+
+#[test]
+fn plan_jit_build_pgo_warmup_selects_hot_symbols_and_refuses_corrupt_bpg1() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let cold_sym = [0x11; 32];
+    let hot_a = [0xAA; 32];
+    let hot_b = [0xBB; 32];
+
+    // Cold-only profile (weight 100 < PGO_SOTA_PROMOTE_THRESHOLD = 400): empty warmup plan.
+    let cold_bpg1 = crate::pgo_store::merge_jit_weighted(None, &[cold_sym], &[], alloc).expect("encode cold BPG1");
+    let cold_plan = plan_jit_build_pgo_warmup(cold_bpg1.as_slice(), alloc).expect("plan cold");
+    assert!(cold_plan.is_empty(), "cold-only BPG1 should not trigger build pre-warm");
+
+    // Profile with hot symbols (weight 1000 >= 400): deterministic (weight DESC, symbol ASC) plan.
+    let hot_bpg1 = crate::pgo_store::merge_jit_weighted(None, &[cold_sym, hot_b, hot_a], &[hot_b, hot_a], alloc)
+        .expect("encode hot BPG1");
+    let hot_plan = plan_jit_build_pgo_warmup(hot_bpg1.as_slice(), alloc).expect("plan hot");
+    assert_eq!(hot_plan.len(), 2);
+    assert_eq!(hot_plan[0].symbol, hot_a);
+    assert!(hot_plan[0].want_sota);
+    assert_eq!(hot_plan[1].symbol, hot_b);
+    assert!(hot_plan[1].want_sota);
+
+    // Corrupt BPG1 bytes must be refused cleanly (Rule 3).
+    let truncated = &hot_bpg1.as_slice()[..hot_bpg1.len().saturating_sub(1)];
+    assert!(matches!(
+        plan_jit_build_pgo_warmup(truncated, alloc),
+        Err(crate::pgo_store::PgoStoreError::Decode(_))
+    ));
 }
 
 #[test]

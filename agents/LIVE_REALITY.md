@@ -4,9 +4,9 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (258):** `crates/*` 207 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 4 · `scripts` 1
-- **`std` hygiene (`Cargo.toml`):** `bstd`-clean 147 · `std-allow-rust` 109 · `std-vendored-upstream` 2
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 30 active switches · `tools/ratchets/orphans.txt` 31 orphans
+- **Members (260):** `crates/*` 209 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 4 · `scripts` 1
+- **`std` hygiene (`Cargo.toml`):** `bstd`-clean 149 · `std-allow-rust` 109 · `std-vendored-upstream` 2
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 30 active switches · `tools/ratchets/orphans.txt` 30 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
@@ -14,14 +14,14 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `run_parent.rs`) |
 | `Fast` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/compose/fast.rs` | no |
 | `Optimized` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-llvm/src/tier.rs` | no |
-| `Sota` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/sota/mod.rs` | yes (`engine_export.rs`, `own_process.rs`, `run_parent.rs`) |
+| `Sota` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/sota/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 20 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `query`, `codemod`, `version`) · 5 hidden internal
-- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `-p/--package`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
-- **`build`:** `--jit`, `--aot-experimental`, `--opt-all`, `--deny-stubs`, `-r/--release`, `--allow-unsafe`, `--stats`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--workers`, `--status-every`
-- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--open`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--workers`
-- **`test`:** `--lib`, `--allow-unsafe`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--workers`
+- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `-p/--package`, `--allow-unsafe-script`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
+- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--target`, `-o/--output`, `--workers`, `--status-every`
+- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--open`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
+- **`test`:** `--lib`, `--allow-unsafe`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
 
 ## Active Pins (`blaze_pins` & `pins/*.json`)
 - **Core (`blaze_pins`, LIVE):** Rust `nightly-2026-10-27` (`1.101.0-nightly`) · LLVM `23.1.4` (`e152d9fa2bc2`) · Clang `23.1.4`

@@ -62,6 +62,8 @@ impl bstd::error::Why for Ignore {
 /// variant, which the exhaustive `name` match makes the writer and `clean` agree on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CheckoutEntry {
+    /// `causal.parquet`: the latest non-certified check's causal provenance forest (engine_check.rs `CAUSAL`).
+    Causal,
     /// `profile.txt`: the check's profile (print.rs `PROFILE`).
     Profile,
     /// `start.txt`: the start's profile, written after every `run` and `test` (engine_start.rs
@@ -86,9 +88,10 @@ pub enum CheckoutEntry {
 }
 
 impl CheckoutEntry {
-    pub const ALL: [CheckoutEntry; 10] = [
+    pub const ALL: [CheckoutEntry; 11] = [
         CheckoutEntry::Answer,
         CheckoutEntry::At,
+        CheckoutEntry::Causal,
         CheckoutEntry::Cookies,
         CheckoutEntry::Ignore,
         CheckoutEntry::Last,
@@ -102,6 +105,7 @@ impl CheckoutEntry {
     /// Its name in `.blaze`.
     pub const fn name(self) -> &'static str {
         match self {
+            CheckoutEntry::Causal => blaze_paths::checkout::names::CAUSAL,
             CheckoutEntry::Profile => blaze_paths::checkout::names::PROFILE,
             CheckoutEntry::Start => blaze_paths::checkout::names::START,
             CheckoutEntry::At => blaze_paths::checkout::names::AT,
@@ -119,6 +123,7 @@ impl CheckoutEntry {
     /// holds every one so).
     pub const fn path(self) -> &'static str {
         match self {
+            CheckoutEntry::Causal => blaze_paths::checkout::CAUSAL,
             CheckoutEntry::Profile => blaze_paths::checkout::PROFILE,
             CheckoutEntry::Start => blaze_paths::checkout::START,
             CheckoutEntry::At => blaze_paths::checkout::AT,

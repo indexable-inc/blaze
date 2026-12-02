@@ -66,6 +66,13 @@ use blaze_unit_graph::{
 /// The exported static symbol holding `&'static [Client]` in self-compiled native proc-macro dylibs.
 const PROC_MACRO_DECLS_GLOBAL: &str = "__rustc_proc_macro_decls_blaze__";
 
+/// Early bootstrap initializer exported by `blaze-comptime-sys` (`export-c-abi`) and wired into
+/// `ProgramIn::bootstrap_init` when a `VerifiedSafe` build script is linked with the comptime shim.
+pub(crate) const COMPTIME_EARLY_INIT_SYMBOL: &str = "__blaze_comptime_early_init";
+
+/// Name of the safety classification marker file written alongside `script.bin` / `module.dylib`.
+pub(crate) const SAFETY_MARKER_FILE: &str = "safety";
+
 /// Soft cap for the scratch arena of one on-demand native module compile (`Frame::with_reserve`
 /// commits zero pages until touched and unmaps on drop).
 const COMPILE_FRAME_RESERVE: usize = 8 << 30;
@@ -616,6 +623,123 @@ pub(crate) fn unit_has_dep_build_scripts(
     Ok(false)
 }
 
+/// One resolved unsafe-script allowlist entry frozen into a `Copy + Send + Sync` slice for
+/// worker threads (Rule 21, Rule 75).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedAllowlistEntry<'a> {
+    pub package: &'a str,
+    pub version: Option<&'a str>,
+    pub kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
+    pub source: blaze_build_script::safety::AllowlistSource,
+    pub reason: Option<&'a str>,
+}
+
+impl ResolvedAllowlistEntry<'_> {
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        package: &str,
+        version: &str,
+        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
+    ) -> bool {
+        self.kind.allows(kind)
+            && self.package == package
+            && self.version.is_none_or(|pinned| pinned == version)
+    }
+}
+
+/// Command-level unsafe-script allowlist policy combining `[workspace.metadata.blaze.unsafe-scripts]`
+/// from the root manifest, repeatable CLI `--allow-unsafe-script=<pkg[@ver]>` entries, and
+/// `--allow-unsafe` / `GrantSpec.allow_unsafe` (Rule 21, Rule 75).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnsafeScriptCompilePolicy<'a> {
+    pub entries: &'a [ResolvedAllowlistEntry<'a>],
+    pub allow_all_unsafe: bool,
+}
+
+impl<'a> UnsafeScriptCompilePolicy<'a> {
+    /// Deterministic per-unit policy bit for Rule-21 `MacroModule` keys (ignores free-form
+    /// `reason` prose): `true` iff `(package, version, kind)` is authorized by `allow_all_unsafe`
+    /// or an explicit manifest / CLI allowlist entry.
+    #[inline]
+    pub(crate) fn allows_unit(
+        &self,
+        package: &str,
+        version: &str,
+        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
+    ) -> bool {
+        self.allow_all_unsafe
+            || self.entries.iter().any(|entry| entry.matches(package, version, kind))
+    }
+
+    fn to_safety_grants<'b>(
+        &self,
+        kind: blaze_manifest::unsafe_scripts::UnsafeScriptKind,
+        alloc: Alloc<'b>,
+    ) -> AVec<'b, blaze_build_script::safety::AllowlistGrant<'a>> {
+        let mut out = OwnVec::with_capacity_in(
+            self.entries.len() + usize::from(self.allow_all_unsafe),
+            alloc,
+        );
+        for entry in self.entries {
+            if entry.kind.allows(kind) {
+                out.push(blaze_build_script::safety::AllowlistGrant {
+                    package: entry.package,
+                    version: entry.version,
+                    source: entry.source,
+                    reason: entry.reason,
+                });
+            }
+        }
+        if self.allow_all_unsafe {
+            out.push(blaze_build_script::safety::AllowlistGrant {
+                package: "",
+                version: None,
+                source: blaze_build_script::safety::AllowlistSource::CliAllUnsafe,
+                reason: None,
+            });
+        }
+        out
+    }
+}
+
+/// Returns `true` iff `<record_dir>/safety` marks this cached module as `allowlisted-unsafe`
+/// (so callers refuse to reuse it if the package is no longer allowlisted).
+pub(crate) fn cached_module_is_allowlisted_unsafe(record_dir: &Path) -> bool {
+    std::fs::read_to_string(record_dir.join(SAFETY_MARKER_FILE))
+        .ok()
+        .is_some_and(|text| text.trim_start().starts_with("allowlisted-unsafe"))
+}
+
+/// Recorded safety classification published as `<module_dir>/safety` alongside `script.bin` /
+/// `module.dylib` so runtime loaders (`blaze-proc-macro` `native_unit.rs` / `host.rs`) know
+/// whether to execute traced via `blaze-comptime` or confined via `native_script` (Rules 73/74).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishedSafety {
+    VerifiedSafe { closure_proof: ContentId },
+    AllowlistedUnsafe,
+}
+
+impl PublishedSafety {
+    fn from_proof(safety: &blaze_build_script::safety::ScriptSafety<'_>) -> Self {
+        match safety.closure_proof() {
+            Some(closure_proof) => PublishedSafety::VerifiedSafe { closure_proof },
+            None => PublishedSafety::AllowlistedUnsafe,
+        }
+    }
+
+    fn format_marker(&self) -> std::string::String {
+        match self {
+            PublishedSafety::VerifiedSafe { closure_proof } => {
+                let hex_buf = hex_bytes_buf(&closure_proof.0);
+                let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+                std::format!("verified-safe {hex}\n")
+            }
+            PublishedSafety::AllowlistedUnsafe => std::string::String::from("allowlisted-unsafe\n"),
+        }
+    }
+}
+
 /// Immutable inputs borrowed from the coordinator for on-demand native self-compilation.
 #[derive(Clone, Copy)]
 pub(crate) struct CompileInputs<'a> {
@@ -636,6 +760,8 @@ pub(crate) struct CompileInputs<'a> {
     pub heap: &'static blaze_own::Heap,
     /// Shared command-level lazy C-probe and derived-fact pin holder.
     pub probes: Option<crate::scripts::CommandProbes<'a>>,
+    /// Resolved workspace manifest + CLI unsafe-script allowlist policy (Rules 73/74).
+    pub unsafe_scripts: UnsafeScriptCompilePolicy<'a>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -643,22 +769,38 @@ struct DepScriptProbes<'a> {
     shared: Option<crate::scripts::CommandProbes<'a>>,
     expected_probes: Option<Hex64>,
     wave: Option<&'a NativeWaveCache>,
+    unsafe_scripts: UnsafeScriptCompilePolicy<'a>,
 }
 
 impl<'a> DepScriptProbes<'a> {
     fn from_inputs(inputs: CompileInputs<'a>) -> Self {
-        Self { shared: inputs.probes, expected_probes: None, wave: None }
+        Self {
+            shared: inputs.probes,
+            expected_probes: None,
+            wave: None,
+            unsafe_scripts: inputs.unsafe_scripts,
+        }
     }
 
     fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
-        Self { shared: self.shared, expected_probes, wave: self.wave }
+        Self {
+            shared: self.shared,
+            expected_probes,
+            wave: self.wave,
+            unsafe_scripts: self.unsafe_scripts,
+        }
     }
 
     fn with_wave<'b>(self, wave: &'b NativeWaveCache) -> DepScriptProbes<'b>
     where
         'a: 'b,
     {
-        DepScriptProbes { shared: self.shared, expected_probes: self.expected_probes, wave: Some(wave) }
+        DepScriptProbes {
+            shared: self.shared,
+            expected_probes: self.expected_probes,
+            wave: Some(wave),
+            unsafe_scripts: self.unsafe_scripts,
+        }
     }
 }
 
@@ -1460,9 +1602,13 @@ fn sorted_features_match(unit: &Unit<'_>, want_sorted: &[&str]) -> bool {
 }
 
 /// Typed self-compilation failure so callers can distinguish unsupported native/host requirements
-/// from transient store errors and general compiler failures.
+/// from un-allowlisted `unsafe` closures, transient store errors, and general compiler failures.
 #[derive(Debug)]
 pub(crate) enum SelfCompileError {
+    /// Untrusted closure crate contains forbidden `unsafe`/FFI/asm construct(s) without an
+    /// explicit `[workspace.metadata.blaze.unsafe-scripts]` or `--allow-unsafe-script` grant
+    /// (Rules 73/74).
+    UnsafeNotAllowlisted(blaze_build_script::safety::SafetyRefusal<'static>),
     /// Unsupported native/host feature (e.g., external native C archive or tool dependency not
     /// linked by pure-Rust self-compilation).
     Tier2Unsupported {
@@ -1478,6 +1624,10 @@ pub(crate) enum SelfCompileError {
 }
 
 impl SelfCompileError {
+    pub(crate) fn is_unsafe_refusal(&self) -> bool {
+        matches!(self, SelfCompileError::UnsafeNotAllowlisted(_))
+    }
+
     pub(crate) fn is_tier2(&self) -> bool {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
     }
@@ -1490,6 +1640,7 @@ impl SelfCompileError {
 impl core::fmt::Display for SelfCompileError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            SelfCompileError::UnsafeNotAllowlisted(refusal) => core::fmt::Display::fmt(refusal, f),
             SelfCompileError::Tier2Unsupported { module, symbol, detail } => {
                 if symbol.is_empty() {
                     write!(
@@ -1642,10 +1793,14 @@ fn lookup_cached_build_script_module<'a>(
     feats: &[&str],
     host: &str,
     files_digest: Option<&str>,
+    allowlisted: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
     match script_unit::module_of_native_files(store, name, version, feats, host, files_digest) {
         Ok(Some(record_dir)) => {
+            if !allowlisted && cached_module_is_allowlisted_unsafe(&record_dir) {
+                return Ok(None);
+            }
             let digest = std::fs::read_to_string(record_dir.join("bin-sha256")).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(alloc);
                 let _ = write!(
@@ -1758,6 +1913,11 @@ fn ensure_build_script_unit(
         return Err(SelfCompileError::Failed(msg.as_str().into()));
     }
 
+    let allowlisted = dep_probes.unsafe_scripts.allows_unit(
+        unit.name.as_str(),
+        unit.version.as_str(),
+        blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
+    );
     if let Some(cached) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
@@ -1765,6 +1925,7 @@ fn ensure_build_script_unit(
         &feats,
         host,
         files_digest,
+        allowlisted,
         heap.alloc(),
     )? {
         return Ok(std::string::String::from(cached.as_str()));
@@ -1811,7 +1972,7 @@ fn ensure_build_script_unit(
 
     let key = sha256_hex(id_text.as_bytes());
     let bin_sha256 = sha256_hex(&built.bytes);
-    publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256)
+    publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
         .map_err(|e| std::format!("{e}"))?;
     Ok(bin_sha256)
 }
@@ -1914,6 +2075,22 @@ fn ensure_proc_macro_unit(
         )
     });
     let pm_key = blaze_proc_macro::hook::crate_key(&mod_key);
+    let pm_allowlisted = dep_probes.unsafe_scripts.allows_unit(
+        unit.name.as_str(),
+        unit.version.as_str(),
+        blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+    );
+    let cached_dir = store.join("proc-macro/modules").join(&mod_key);
+    let existing = match existing {
+        Ok(_) if !pm_allowlisted && cached_module_is_allowlisted_unsafe(&cached_dir) => {
+            Err(blaze_proc_macro::module::ModuleError::Missing {
+                name: identity.package.clone(),
+                version: identity.version.clone(),
+                key: mod_key.clone(),
+            })
+        }
+        other => other,
+    };
     let record = match existing {
         Ok(rec) => rec,
         Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
@@ -1946,6 +2123,7 @@ fn ensure_proc_macro_unit(
                 &module_sha256,
                 &built.macros,
                 PROC_MACRO_DECLS_GLOBAL,
+                built.safety,
             )
             .map_err(|e| std::format!("{e}"))?;
             identity
@@ -2071,6 +2249,7 @@ pub(crate) fn compile_proc_macro(
         &module_sha256,
         &built.macros,
         PROC_MACRO_DECLS_GLOBAL,
+        built.safety,
     )
     .map_err(|e| std::format!("{e}"))?;
     Ok(module_sha256)
@@ -2085,6 +2264,7 @@ enum CompileMode {
 struct CompiledNative {
     bytes: std::vec::Vec<u8>,
     macros: std::vec::Vec<Exported>,
+    safety: PublishedSafety,
 }
 
 struct TcUnit<'a> {
@@ -3420,6 +3600,48 @@ fn compile_unit_in<'a>(
     let crate_names_slice: &'a [&'a str] = crate_names.into_bump_slice();
     let lang_crates_slice: &'a [usize] = lang_crates.into_bump_slice();
 
+    // 4b. Static zero-`unsafe` closure verification across all untrusted crates `0..unit_order.len()`
+    //     (Rules 73/74: verify-once, sealed `ScriptSafety` proof before codegen or execution).
+    let safety_kind = match mode {
+        CompileMode::BuildScript => blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
+        CompileMode::ProcMacro => blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+    };
+    let (script_package, script_version) = graph
+        .units
+        .get(root_unit.index())
+        .map_or(("<unknown>", "0.0.0"), |u| (u.name.as_str(), u.version.as_str()));
+    let mut closure_crates: OwnVec<blaze_build_script::safety::ClosureCrate<'_>, Bump<'_>> =
+        OwnVec::with_capacity_in(unit_order.len(), bump);
+    for (pos, &uid) in unit_order.iter().enumerate() {
+        let Some(u) = graph.units.get(uid.index()) else {
+            continue;
+        };
+        let src_files = kept_files.get(pos).copied().unwrap_or(&[]);
+        let mut cfiles: OwnVec<blaze_build_script::safety::ClosureFile<'_>, Bump<'_>> =
+            OwnVec::with_capacity_in(src_files.len(), bump);
+        for &(path, source) in src_files {
+            cfiles.push(blaze_build_script::safety::ClosureFile { path, source });
+        }
+        closure_crates.push(blaze_build_script::safety::ClosureCrate {
+            package: u.name.as_str(),
+            version: u.version.as_str(),
+            crate_name: u.crate_name.as_str(),
+            files: cfiles.into_bump_slice(),
+        });
+    }
+    let allowlist_grants = dep_probes.unsafe_scripts.to_safety_grants(safety_kind, alloc);
+    let safety_input = blaze_build_script::safety::ClosureSafetyInput {
+        script_package,
+        script_version,
+        crates: closure_crates.as_slice(),
+        untrusted_count: closure_crates.len(),
+        allowlist: allowlist_grants.as_slice(),
+    };
+    let safety_proof = blaze_build_script::safety::verify_closure_safety(&safety_input, heap.alloc())
+        .map_err(SelfCompileError::UnsafeNotAllowlisted)?;
+    let is_verified_safe = safety_proof.is_verified_safe();
+    let published_safety = PublishedSafety::from_proof(&safety_proof);
+
     let frozen_kept: &'a FrozenKeptRecords<'a> = frame.alloc(FrozenKeptRecords {
         names: kept_names.into_bump_slice(),
         names_proofs: kept_names_proofs.into_bump_slice(),
@@ -3449,6 +3671,8 @@ fn compile_unit_in<'a>(
         keys_slice,
         crate_names_slice,
         lang_crates_slice,
+        unit_order.len(),
+        is_verified_safe,
         frozen_kept,
         frozen_sources,
         infer_frame,
@@ -3467,7 +3691,7 @@ fn compile_unit_in<'a>(
         heap,
     )?;
 
-    Ok(CompiledNative { bytes, macros: exported_macros })
+    Ok(CompiledNative { bytes, macros: exported_macros, safety: published_safety })
 }
 
 const NATIVE_TC_FACT_DOMAIN: &str = "blaze-cli native wave toolchain fact 1";
@@ -3594,7 +3818,94 @@ impl BodyIds for NativeToolchainBodyIds<'_> {
 
 #[inline]
 fn is_overridable_outside_symbol(name: &str) -> bool {
-    name == "getenv" || name == "rust_begin_unwind" || name.starts_with("__rust_")
+    const HOST_OS: blaze_comptime_sys::Os = if cfg!(target_os = "macos") {
+        blaze_comptime_sys::Os::Mac
+    } else {
+        blaze_comptime_sys::Os::Linux
+    };
+    name == "getenv"
+        || name == "rust_begin_unwind"
+        || name.starts_with("__rust_")
+        || blaze_comptime_sys::is_exported_c_name(name, HOST_OS)
+}
+
+/// Returns `true` iff `name` is a pure compiler-emitted codegen routine (never a user `extern`
+/// FFI call or OS syscall) that safe Rust codegen (`blaze-emit`) legitimately emits as a
+/// `Space::Outside` target (`blaze_poll_page`, `blaze_emit::Routine` memory/arithmetic/unwind
+/// helpers, or `blaze_lir::legalize::quad::SoftFloat` compiler-rt helpers).
+fn is_compiler_emitted_outside_symbol(name: &str) -> bool {
+    if name == "blaze_poll_page" {
+        return true;
+    }
+    const ROUTINES: [blaze_emit::Routine; 19] = [
+        blaze_emit::Routine::Memcpy,
+        blaze_emit::Routine::Memmove,
+        blaze_emit::Routine::Memset,
+        blaze_emit::Routine::Memcmp,
+        blaze_emit::Routine::Fmod,
+        blaze_emit::Routine::Fmodf,
+        blaze_emit::Routine::Udivti3,
+        blaze_emit::Routine::Umodti3,
+        blaze_emit::Routine::Divti3,
+        blaze_emit::Routine::Modti3,
+        blaze_emit::Routine::Floattidf,
+        blaze_emit::Routine::Floatuntidf,
+        blaze_emit::Routine::Floattisf,
+        blaze_emit::Routine::Floatuntisf,
+        blaze_emit::Routine::Fixdfti,
+        blaze_emit::Routine::Fixunsdfti,
+        blaze_emit::Routine::Fixsfti,
+        blaze_emit::Routine::Fixunssfti,
+        blaze_emit::Routine::UnwindResume,
+    ];
+    if ROUTINES.iter().any(|r| r.symbol() == name) {
+        return true;
+    }
+    blaze_lir::legalize::SoftFloat::ALL.iter().any(|sf| sf.symbol() == name)
+}
+
+/// Layer-3 safety check for `VerifiedSafe` native modules: verifies that a `CodeView` owned by an
+/// untrusted crate (`0..unit_order.len()`) directly references ZERO `Space::Outside` /
+/// `Space::WeakOutside` symbols outside pure compiler-emitted routines.
+fn verify_untrusted_code_no_outside(
+    crate_name: &str,
+    module_name: &str,
+    view: &CodeView<'_>,
+) -> Result<(), SelfCompileError> {
+    for i in 0..view.targets() {
+        let t = view.target(i);
+        if t.space.is_outside() {
+            let sym_name = view.name(t.symbol);
+            if sym_name.is_none_or(|n| !is_compiler_emitted_outside_symbol(n)) {
+                return Err(SelfCompileError::Failed(std::format!(
+                    "VerifiedSafe Layer-3 check refused `{module_name}`: untrusted crate `{crate_name}` directly references outside C symbol `{}`",
+                    sym_name.unwrap_or("<unnamed>")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Layer-3 safety check for static/TLS datums owned by untrusted crates (`0..unit_order.len()`).
+fn verify_untrusted_datum_no_outside(
+    crate_name: &str,
+    module_name: &str,
+    datum: &DatumView<'_>,
+) -> Result<(), SelfCompileError> {
+    for i in 0..datum.targets() {
+        let t = datum.target(i);
+        if t.space.is_outside() {
+            let sym_name = datum.name(t.symbol);
+            if sym_name.is_none_or(|n| !is_compiler_emitted_outside_symbol(n)) {
+                return Err(SelfCompileError::Failed(std::format!(
+                    "VerifiedSafe Layer-3 check refused `{module_name}`: untrusted crate `{crate_name}` static/TLS datum directly references outside C symbol `{}`",
+                    sym_name.unwrap_or("<unnamed>")
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn datum_has_overridable_outside(datum: &DatumView<'_>) -> bool {
@@ -4451,6 +4762,8 @@ fn emit_native_from_records<'a, 'p>(
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
     lang_crates: &'a [usize],
+    untrusted_count: usize,
+    is_verified_safe: bool,
     frozen_kept: &'a FrozenKeptRecords<'a>,
     frozen_sources: &'a FrozenNativeSources<'a, 'p>,
     infer_frame: &'a Frame,
@@ -4492,7 +4805,7 @@ fn emit_native_from_records<'a, 'p>(
     let mut codes = WaveCodeStore::new(wave.map(|w| &w.shared_code), &ids, frame, alloc, heap_alloc);
     let mut walk_scratch = WalkScratch::new_in(heap_alloc);
 
-    let (entry, personality, maker_entry, maker_start, shim_override, dylib_exports) = match mode {
+    let (entry, personality, maker_entry, maker_start, shim_override, bootstrap_init, dylib_exports) = match mode {
         CompileMode::BuildScript => {
             let roots = {
                 let _span = cx.span("native compile: run_roots");
@@ -4504,13 +4817,35 @@ fn emit_native_from_records<'a, 'p>(
                 walk.root::<RunError>((tabled, name), WALK_MOST)
                     .map_err(|e| SelfCompileError::Failed(std::format!("build-script root row: {e}")))?;
             }
+            let bootstrap_init = if let Some(comptime_crate) = shim_idx {
+                let mut found_init = None;
+                records.each_item(comptime_crate, &mut |key, _| {
+                    if found_init.is_none()
+                        && records.kind_of_item(key) == Some(ItemKind::Function)
+                        && records.name_of(key) == Some(COMPTIME_EARLY_INIT_SYMBOL)
+                    {
+                        found_init = Some((key, checker_of(key)));
+                    }
+                });
+                let (_, init_item) = found_init.ok_or_else(|| {
+                    SelfCompileError::Failed(std::format!(
+                        "injected comptime shim crate missing fn `{COMPTIME_EARLY_INIT_SYMBOL}`"
+                    ))
+                })?;
+                let (init_sym, init_name) = encode_bare_instance(init_item, alloc)?;
+                walk.root::<RunError>((init_item, init_name.as_slice()), WALK_MOST)
+                    .map_err(|e| SelfCompileError::Failed(std::format!("comptime bootstrap_init root: {e}")))?;
+                Some(init_sym)
+            } else {
+                None
+            };
             let maker_entry = match roots.shim() {
                 Some(shim) => Some(shim.main.tabled),
                 None => (!roots.is_empty()).then(|| roots.root(0).tabled),
             };
             let entry = entry_of_roots(&roots);
             let personality = roots.head().personality;
-            (entry, personality, maker_entry, roots.maker_start, None, None)
+            (entry, personality, maker_entry, roots.maker_start, shim_idx, bootstrap_init, None)
         }
         CompileMode::ProcMacro => {
             let shim_crate = shim_idx.ok_or_else(|| {
@@ -4562,6 +4897,7 @@ fn emit_native_from_records<'a, 'p>(
                 Some(expand_item),
                 MakerStart::Direct(expand_lib),
                 Some(shim_crate),
+                None,
                 Some([( "blaze_proc_macro_expand", expand_sym), (PROC_MACRO_DECLS_GLOBAL, decls_sym)]),
             )
         }
@@ -4659,6 +4995,15 @@ fn emit_native_from_records<'a, 'p>(
     let mut seen_data: Set<Target, FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(results.len() / 4 + 8) });
 
+    let mut untrusted_prefixes: AVec<'_, ([u8; 8], usize)> =
+        OwnVec::with_capacity_in(if is_verified_safe { untrusted_count } else { 0 }, alloc);
+    if is_verified_safe {
+        for (idx, key) in keys.iter().take(untrusted_count).enumerate() {
+            untrusted_prefixes.push((key.prefix(), idx));
+        }
+        untrusted_prefixes.sort_unstable_by_key(|&(prefix, _)| prefix);
+    }
+
     for (row, maybe_res) in results.iter().enumerate() {
         let Some(res) = maybe_res else {
             return Err(SelfCompileError::Failed(std::format!(
@@ -4667,6 +5012,16 @@ fn emit_native_from_records<'a, 'p>(
         };
         let symbol = walk.symbol(row);
         let kind = walk.kind(row);
+        let untrusted_owner: Option<&str> = if is_verified_safe {
+            let prefix = item_crate_prefix(walk.tabled(row));
+            untrusted_prefixes
+                .binary_search_by_key(&prefix, |&(p, _)| p)
+                .ok()
+                .and_then(|at| untrusted_prefixes.get(at))
+                .and_then(|&(_, krate_idx)| crate_names.get(krate_idx).copied())
+        } else {
+            None
+        };
         let copied_entry: &'a [u8] = match res {
             WalkRowResult::Stub(stub_bytes) => {
                 let copied: &'a [u8] = bump.alloc_slice_copy(stub_bytes.as_slice());
@@ -4684,6 +5039,9 @@ fn emit_native_from_records<'a, 'p>(
             RowKind::Instance => {
                 let raw_view = CodeView::read(rec_bytes)
                     .map_err(|why| SelfCompileError::Failed(std::format!("decode code record: {why}")))?;
+                if let Some(untrusted_crate) = untrusted_owner {
+                    verify_untrusted_code_no_outside(untrusted_crate, module_name, &raw_view)?;
+                }
                 if !has_tls && code_touches_tls(&raw_view, tls_getter_sym, tls_desc_sym) {
                     has_tls = true;
                 }
@@ -4708,6 +5066,11 @@ fn emit_native_from_records<'a, 'p>(
                 )?;
             }
             RowKind::Static => {
+                if let Some(untrusted_crate) = untrusted_owner {
+                    let datum = DatumView::read(rec_bytes)
+                        .map_err(|why| SelfCompileError::Failed(std::format!("decode static datum: {why}")))?;
+                    verify_untrusted_datum_no_outside(untrusted_crate, module_name, &datum)?;
+                }
                 push_datum(
                     &mut data,
                     &mut seen_data,
@@ -4731,6 +5094,11 @@ fn emit_native_from_records<'a, 'p>(
             }
             RowKind::ThreadLocal => {
                 has_tls = true;
+                if let Some(untrusted_crate) = untrusted_owner {
+                    let datum = DatumView::read(rec_bytes)
+                        .map_err(|why| SelfCompileError::Failed(std::format!("decode tls datum: {why}")))?;
+                    verify_untrusted_datum_no_outside(untrusted_crate, module_name, &datum)?;
+                }
                 push_datum(
                     &mut data,
                     &mut seen_data,
@@ -4791,7 +5159,7 @@ fn emit_native_from_records<'a, 'p>(
         natives: None,
         exports: &[],
         inits: &[],
-        bootstrap_init: None,
+        bootstrap_init,
         symbol_names: &[],
         producer: Some(MODULE_PRODUCER),
     };
@@ -4913,8 +5281,10 @@ fn publish_build_script_module(
     identity: &str,
     bin_bytes: &[u8],
     bin_sha256: &str,
+    safety: PublishedSafety,
 ) -> Result<(), PublishModuleError> {
     let digest_line = std::format!("{bin_sha256}\n");
+    let safety_line = safety.format_marker();
     publish_staged_module(
         store,
         "build-script",
@@ -4924,6 +5294,7 @@ fn publish_build_script_module(
             ("identity", identity.as_bytes(), 0o644),
             ("script.bin", bin_bytes, 0o755),
             ("bin-sha256", digest_line.as_bytes(), 0o644),
+            (SAFETY_MARKER_FILE, safety_line.as_bytes(), 0o644),
         ],
     )
 }
@@ -4936,6 +5307,7 @@ fn publish_proc_macro_module(
     module_sha256: &str,
     macros: &[Exported],
     decls_global: &str,
+    safety: PublishedSafety,
 ) -> Result<(), PublishModuleError> {
     let mut macros_text = std::string::String::new();
     for m in macros {
@@ -4958,6 +5330,7 @@ fn publish_proc_macro_module(
     }
     let digest_line = std::format!("{module_sha256}\n");
     let decls_line = std::format!("{decls_global}\n");
+    let safety_line = safety.format_marker();
     publish_staged_module(
         store,
         "proc-macro",
@@ -4969,6 +5342,7 @@ fn publish_proc_macro_module(
             ("module-sha256", digest_line.as_bytes(), 0o644),
             ("macros", macros_text.as_bytes(), 0o644),
             ("decls", decls_line.as_bytes(), 0o644),
+            (SAFETY_MARKER_FILE, safety_line.as_bytes(), 0o644),
         ],
     )
 }
@@ -5290,4 +5664,171 @@ fn publish_sysroot_crate(
         let _ = std::fs::remove_dir_all(&stage);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NativeToolchainBodyIds, PublishedSafety, SharedNativeCodeCache, WaveCodeStore,
+        is_compiler_emitted_outside_symbol, is_overridable_outside_symbol,
+        is_pure_wave_toolchain_entry, verify_untrusted_code_no_outside,
+    };
+    use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind};
+    use blaze_emit::{Isa, Os};
+    use blaze_id::ContentId;
+    use blaze_ladder::code_records::{
+        Builder, CodeClass, CodeKey, CodeStore, ENTRY_FORM, ENTRY_MAGIC, EntryView, Settings,
+        TierName,
+    };
+    use blaze_ladder::run::OverflowChecks;
+    use blaze_mem::{Frame, Tag};
+    use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
+
+    fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut rec = CodeRecord::new_in(alloc);
+        let insts: [u32; 4] = [
+            0x9000_0010, // adrp x16, sym
+            0xF940_0210, // ldr x16, [x16, #0]
+            0xD63F_0200, // blr x16
+            0xD65F_03C0, // ret
+        ];
+        for inst in insts {
+            rec.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let target = rec.outside(sym);
+        rec.sites.push(Site { at: 0, kind: SiteKind::Call, target, addend: 0 });
+        let sealed = rec.seal().expect("valid outside call record");
+        let mut out = OwnVec::new_in(alloc);
+        sealed.encode(&mut out);
+        out
+    }
+
+    fn wrap_as_code_entry<'a>(record_bytes: &[u8], alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut out = OwnVec::new_in(alloc);
+        out.extend_from_slice(&ENTRY_MAGIC);
+        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes()); // insts
+        let rec_len = u32::try_from(record_bytes.len()).expect("record fits u32");
+        out.extend_from_slice(&rec_len.to_le_bytes());
+        out.extend_from_slice(record_bytes);
+        out.extend_from_slice(&0u32.to_le_bytes()); // declared
+        out.extend_from_slice(&0u32.to_le_bytes()); // statics
+        out.extend_from_slice(&0u32.to_le_bytes()); // thread_locals
+        out.extend_from_slice(&0u32.to_le_bytes()); // vtables
+        out.extend_from_slice(&0u32.to_le_bytes()); // reads
+        EntryView::read(out.as_slice()).expect("wrapped entry decodes cleanly");
+        out
+    }
+
+    #[test]
+    fn overridable_outside_symbols_cover_all_comptime_shims_and_keep_pure_helpers_shareable() {
+        // Core I/O & env C symbols that VerifiedSafe shims override must never share un-intercepted records.
+        for sym in ["open", "stat", "getenv", "opendir", "read", "write", "clock_gettime", "posix_spawn"] {
+            assert!(
+                is_overridable_outside_symbol(sym),
+                "expected `{sym}` to be marked overridable outside symbol"
+            );
+        }
+        for &sym in blaze_comptime_sys::EXPORTED_C_NAMES {
+            assert!(
+                is_overridable_outside_symbol(sym),
+                "every EXPORTED_C_NAMES entry (`{sym}`) must be overridable"
+            );
+        }
+        assert!(is_overridable_outside_symbol("rust_begin_unwind"));
+        assert!(is_overridable_outside_symbol("__rust_alloc"));
+
+        // Pure How::Own helpers remain shareable across the wave cache.
+        for pure in ["memcpy", "memmove", "memset", "memcmp", "strlen", "malloc", "free"] {
+            assert!(
+                !is_overridable_outside_symbol(pure),
+                "pure helper `{pure}` must remain shareable in SharedNativeCodeCache"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_native_code_cache_isolates_overridable_io_records_across_scripts() {
+        let heap = blaze_own::testing::heap();
+        let frame = Frame::new(Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let shared = SharedNativeCodeCache::new_in(heap.shared());
+        let producers = crate::producers::table(b"test-cache-isolation");
+        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let builder = Builder {
+            isa: Isa { lse: true, os: Os::MacOs },
+            tier: TierName::Reference,
+            settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
+            toolchain: blaze_toolchain::PINNED,
+            producer: producers.get::<blaze_ids::producer::CodeBuilder>(),
+            edition,
+        };
+        let ids = NativeToolchainBodyIds::new(&[], &[], blaze_toolchain::PINNED, &producers, &builder, alloc);
+        let mut store = WaveCodeStore::new(Some(&shared), &ids, &frame, alloc, heap.alloc());
+
+        for (tag, sym) in [(1u8, "open"), (2u8, "stat"), (3u8, "getenv"), (4u8, "opendir")] {
+            let rec = make_outside_code_record(sym, alloc);
+            let entry = wrap_as_code_entry(rec.as_slice(), alloc);
+            assert!(
+                !is_pure_wave_toolchain_entry(entry.as_slice(), &ids),
+                "toolchain record calling `{sym}` must NOT be shareable in SharedNativeCodeCache"
+            );
+            let key = CodeKey(ContentId([tag; 32]));
+            store.put(CodeClass::Toolchain, key, entry.as_slice()).expect("local put succeeds");
+            assert!(
+                shared.get_entry(key).is_none(),
+                "toolchain record calling `{sym}` must stay private to local store, never in SharedNativeCodeCache"
+            );
+            assert!(
+                store.get(key).expect("local get").is_some(),
+                "private local store must still serve `{sym}` record to its owning compile"
+            );
+        }
+
+        // Control: a pure toolchain record calling `memcpy` IS shared across the wave.
+        let pure_rec = make_outside_code_record("memcpy", alloc);
+        let pure_entry = wrap_as_code_entry(pure_rec.as_slice(), alloc);
+        assert!(is_pure_wave_toolchain_entry(pure_entry.as_slice(), &ids));
+        let pure_key = CodeKey(ContentId([0x99; 32]));
+        store.put(CodeClass::Toolchain, pure_key, pure_entry.as_slice()).expect("shared put succeeds");
+        assert!(
+            shared.get_entry(pure_key).is_some(),
+            "CONTROL: pure `memcpy` toolchain record must be shared in SharedNativeCodeCache"
+        );
+    }
+
+    #[test]
+    fn verified_safe_layer3_refuses_untrusted_outside_calls_and_allows_compiler_routines() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        for forbidden in ["open", "stat", "getenv", "custom_c_ffi"] {
+            let rec = make_outside_code_record(forbidden, alloc);
+            let view = CodeView::read(rec.as_slice()).expect("decode");
+            let err = verify_untrusted_code_no_outside("evil_dep", "my_build", &view)
+                .expect_err("Layer-3 check must refuse direct outside C symbol in untrusted crate");
+            let msg = std::format!("{err}");
+            assert!(msg.contains("evil_dep") && msg.contains(forbidden), "unexpected Layer-3 error: {msg}");
+        }
+
+        for allowed in ["blaze_poll_page", "memcpy", "memmove", "memset", "_Unwind_Resume", "__udivti3"] {
+            assert!(is_compiler_emitted_outside_symbol(allowed));
+            let rec = make_outside_code_record(allowed, alloc);
+            let view = CodeView::read(rec.as_slice()).expect("decode");
+            verify_untrusted_code_no_outside("safe_dep", "my_build", &view)
+                .expect("compiler-emitted routine must pass Layer-3 check");
+        }
+    }
+
+    #[test]
+    fn published_safety_marker_formats_verified_and_allowlisted_deterministically() {
+        let verified = PublishedSafety::VerifiedSafe { closure_proof: ContentId([0xab; 32]) };
+        let marker = verified.format_marker();
+        assert!(marker.starts_with("verified-safe "));
+        assert_eq!(marker.trim().len(), "verified-safe ".len() + 64);
+
+        let allowlisted = PublishedSafety::AllowlistedUnsafe;
+        assert_eq!(allowlisted.format_marker(), "allowlisted-unsafe\n");
+    }
 }

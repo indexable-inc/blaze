@@ -394,10 +394,8 @@ mod tests {
         let pid = start_detached(&sh("exec sleep 30")).expect("detached child starts");
         assert!(pid > 0, "detached child has a positive pid: {pid}");
         let child_pid = blaze_sys::posix::types::pid_t::try_from(pid).expect("pid fits pid_t");
-        // SAFETY: POSIX `getsid(pid)` reads the session id of our live child process.
-        let sid = unsafe { libc::getsid(child_pid) };
-        // SAFETY: POSIX `getsid(0)` reads this process's own session id.
-        let own_sid = unsafe { libc::getsid(0) };
+        let sid = blaze_sys::posix::thread::getsid(child_pid).expect("getsid(child)");
+        let own_sid = blaze_sys::posix::thread::getsid(0).expect("getsid(0)");
         // Clean up the test child immediately before asserting so no process is leaked on failure.
         // `child_pid` is our unreaped child process.
         _ = blaze_sys::posix::signal::kill(child_pid, blaze_sys::posix::signal::SIGKILL);

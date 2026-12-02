@@ -1924,7 +1924,7 @@ pub enum End {
     /// code) can still reach code not yet placed.
     Exit,
     /// A test entry with an unwind marker (`BLAZE_LAUNCH_UNWOUND_FILE`): on normal return, ends
-    /// through `libc::exit(status)` with the control thread alive so TLS destructors and `atexit`
+    /// through C `exit(status)` with the control thread alive so TLS destructors and `atexit`
     /// handlers (e.g. tokio runtime TLS) can still JIT-resolve unplaced destructors; on an
     /// uncaught guest panic unwind, stops the control thread and returns [`RunModeError::Unwound`]
     /// so the launcher records the unwind marker and ends with `_exit(101)`.
@@ -2052,38 +2052,29 @@ impl RecordFiles for Folder<'_> {
 
 impl RecordSource for Folder<'_> {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
+        use blaze_sys::posix::{io, proc};
+        use blaze_sys::{Errno, Path};
+
         let mut path = [0u8; PATH_MOST];
         crate::native_lib::record_path(self.path, id, &mut path)?;
         let missing = |errno| RunModeError::Missing { record: id, errno };
-        // SAFETY: `path` is a NUL-terminated C string (zeroed past what was written above).
-        let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(missing(errno()));
+        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
+        let size = usize::try_from(stat.st_size).unwrap_or(0);
+        if size == 0 {
+            return Err(missing(i32::from(Errno::Inval.raw())));
         }
-        // SAFETY: an all-zero `stat` is a valid value for the call to fill.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `fd` is open; `stat` is a live local.
-        let statted = unsafe { libc::fstat(fd, &mut stat) };
-        let size = stat.st_size as usize;
-        let mapped = match (statted, size) {
-            (0, 0) => Err(missing(libc::EINVAL)),
-            (0, size) => {
-                // SAFETY: a fresh read-only private mapping of a file this process opened;
-                // nothing else is at the address the kernel picks.
-                let at = unsafe { libc::mmap(core::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) };
-                match at == libc::MAP_FAILED {
-                    true => Err(missing(errno())),
-                    false => Ok(at),
-                }
-            }
-            _ => Err(missing(errno())),
-        };
-        // SAFETY: closes the descriptor opened above; a mapping outlives it.
-        unsafe { libc::close(fd) };
-        let at = mapped?;
+        // SAFETY: a fresh read-only private mapping of a file this process opened;
+        // nothing else is at the address the kernel picks.
+        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        // Closes the descriptor opened above; a mapping outlives it.
+        drop(fd);
         // SAFETY: `size` readable bytes at `at`, a mapping never unmapped and never written
         // (private, read-only): valid for any lifetime.
-        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.cast::<u8>(), size) };
+        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
         let got = blaze_blake3::hash(bytes);
         if got != id.0 {
             return Err(RunModeError::Hash { record: id, got });
@@ -2094,46 +2085,38 @@ impl RecordSource for Folder<'_> {
     /// Reads record `id` into `scratch` via `read(2)` and closes the descriptor immediately —
     /// avoiding leaking a permanent `mmap` VMA and 16 KiB macOS page entry per loaded function.
     fn read_into<'a>(&'a self, id: RecordId, scratch: &'a mut std::vec::Vec<u8>) -> Result<&'a [u8], RunModeError> {
+        use blaze_sys::posix::{io, proc};
+        use blaze_sys::{Errno, Path};
+
         let mut path = [0u8; PATH_MOST];
         crate::native_lib::record_path(self.path, id, &mut path)?;
         let missing = |errno| RunModeError::Missing { record: id, errno };
-        // SAFETY: `path` is a NUL-terminated C string.
-        let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(missing(errno()));
-        }
-        // SAFETY: zeroed `stat` filled by `fstat`.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        let statted = unsafe { libc::fstat(fd, &mut stat) };
+        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
         let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if statted != 0 || size == 0 {
-            let err = if statted != 0 { errno() } else { libc::EINVAL };
-            // SAFETY: closes the descriptor opened above.
-            unsafe { libc::close(fd) };
-            return Err(missing(err));
+        if size == 0 {
+            return Err(missing(i32::from(Errno::Inval.raw())));
         }
         scratch.resize(size, 0);
         let mut filled = 0usize;
         let mut read_err = 0i32;
         while filled < size {
-            // SAFETY: `scratch[filled..size]` is live writable memory.
-            let n = unsafe { libc::read(fd, scratch.as_mut_ptr().add(filled).cast(), size - filled) };
-            if n > 0 {
-                filled += n as usize;
-            } else if n == 0 {
-                read_err = libc::EIO;
-                break;
-            } else {
-                let e = errno();
-                if e == libc::EINTR {
-                    continue;
+            match io::read(fd.fd(), &mut scratch[filled..size]) {
+                Ok(0) => {
+                    read_err = i32::from(Errno::Io.raw());
+                    break;
                 }
-                read_err = e;
-                break;
+                Ok(n) => filled += n,
+                Err(Errno::Intr) => continue,
+                Err(err) => {
+                    read_err = i32::from(err.raw());
+                    break;
+                }
             }
         }
-        // SAFETY: closes the descriptor opened above.
-        unsafe { libc::close(fd) };
+        drop(fd);
         if filled != size {
             return Err(missing(read_err));
         }
@@ -2144,8 +2127,6 @@ impl RecordSource for Folder<'_> {
         Ok(scratch.as_slice())
     }
 }
-
-use crate::sys::errno;
 
 /// The run's one mapping, by offset from its base: the slot words, the address words (each a
 /// slot's thunk address), the C names' words, the stubs' head and stubs, the entry thunks, the
@@ -2232,13 +2213,14 @@ const DATA_BYTES: usize = 1 << 30;
 /// Maps the writable data area: read-write, zero, never executable, never unmapped (a static
 /// lives as long as the process).
 fn map_data() -> Result<u64, RunModeError> {
+    use blaze_sys::posix::io;
     // SAFETY: a fresh anonymous private mapping at an address the kernel picks: nothing else
     // is there, and no Rust object is aliased by it.
-    let at = unsafe { libc::mmap(core::ptr::null_mut(), DATA_BYTES, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-    match at == libc::MAP_FAILED {
-        true => Err(RunModeError::DataMap { errno: errno() }),
-        false => Ok(at as u64),
+    unsafe {
+        io::mmap(None, DATA_BYTES, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
     }
+    .map(|at| at.as_ptr() as u64)
+    .map_err(|err| RunModeError::DataMap { errno: i32::from(err.raw()) })
 }
 
 impl<'a, B: Bind> NativeMemory<'a, B> {
@@ -2635,20 +2617,17 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
 
 /// The driver's clock: `CLOCK_MONOTONIC`, read at its edge.
 fn now() -> Nanos {
-    let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `at` is a live local the call fills.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at) };
-    Nanos(at.tv_sec as u64 * 1_000_000_000 + at.tv_nsec as u64)
+    match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
+        Ok(at) => Nanos(at.sec as u64 * 1_000_000_000 + at.nsec as u64),
+        Err(_) => Nanos(0),
+    }
 }
 
 /// Writes `line` to standard error and ends the process with [`STOPPED`], without running the
 /// program's `atexit` functions (they are its code, and no code can come any more).
 fn stop_process(line: &[u8]) -> ! {
-    // SAFETY: a write of a live buffer to descriptor 2, then the process's end.
-    unsafe {
-        libc::write(2, line.as_ptr().cast(), line.len());
-        libc::_exit(STOPPED)
-    }
+    let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, line);
+    blaze_sys::posix::signal::exit_now(STOPPED)
 }
 
 /// A line in a fixed buffer: the stop's words, made without allocating.
@@ -2677,26 +2656,48 @@ fn stop_with(args: fmt::Arguments<'_>) -> ! {
 
 /// Writes all of `bytes` to the parent's socket, each part after a bounded wait for room.
 fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
+    use blaze_sys::posix::io;
+    use blaze_sys::{Errno, Fd, Timespec};
+
     // The socket held for the whole write, so a crash report's frame never lands inside it.
     let _held = fault_report::hold_channel()?;
+    let fd = Fd::new(fd);
+    let timeout = Timespec::from_duration(core::time::Duration::from_nanos(ASK_BOUND.0));
     while !bytes.is_empty() {
-        let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
         // The wait "run mode: room on the parent's socket", bounded by the ask's own bound.
-        // SAFETY: one live pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, (ASK_BOUND.0 / 1_000_000) as i32) };
-        match ready {
-            0 => return Err(RunModeError::Socket { call: "poll (run mode: room on the parent's socket; deadline passed)", errno: libc::ETIMEDOUT }),
-            n if n < 0 && errno() == libc::EINTR => continue,
-            n if n < 0 => return Err(RunModeError::Socket { call: "poll (run mode: room on the parent's socket)", errno: errno() }),
-            _ => {}
+        match io::poll(&mut poll, Some(timeout)) {
+            Ok(0) => {
+                return Err(RunModeError::Socket {
+                    call: "poll (run mode: room on the parent's socket; deadline passed)",
+                    errno: i32::from(Errno::TimedOut.raw()),
+                });
+            }
+            Err(Errno::Intr) => continue,
+            Err(err) => {
+                return Err(RunModeError::Socket {
+                    call: "poll (run mode: room on the parent's socket)",
+                    errno: i32::from(err.raw()),
+                });
+            }
+            Ok(_) => {}
         }
-        // SAFETY: `bytes` is live for the call.
-        let wrote = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        match wrote {
-            n if n > 0 => bytes = &bytes[n as usize..],
+        match io::write(fd, bytes) {
+            Ok(n) if n > 0 => bytes = &bytes[n..],
             // The same write, interrupted before a byte moved: not a retry of a failed one.
-            n if n < 0 && errno() == libc::EINTR => {}
-            _ => return Err(RunModeError::Socket { call: "write (run mode: a frame to the parent)", errno: errno() }),
+            Err(Errno::Intr) => {}
+            Err(err) => {
+                return Err(RunModeError::Socket {
+                    call: "write (run mode: a frame to the parent)",
+                    errno: i32::from(err.raw()),
+                });
+            }
+            Ok(_) => {
+                return Err(RunModeError::Socket {
+                    call: "write (run mode: a frame to the parent)",
+                    errno: 0,
+                });
+            }
         }
     }
     Ok(())
@@ -2706,40 +2707,42 @@ fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
 /// onto the control thread's queue. A tick is an empty `Event::Frame` (a read never gives one:
 /// zero bytes is the end, sent as `Event::Closed`).
 fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
+    use blaze_sys::posix::io;
+    use blaze_sys::{Errno, Fd, Timespec};
+
     use crate::table::Event as Queued;
 
+    let fd = Fd::new(fd);
+    let timeout = Timespec::from_duration(core::time::Duration::from_millis(TICK_MS as u64));
     let mut buffer = [0u8; 1 << 16];
     loop {
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut poll = [io::PollFd::new(fd, io::PollEvents::IN)];
         // The wait "run mode: the parent's next bytes", bounded by the tick.
-        // SAFETY: one live pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, TICK_MS) };
-        if ready == 0 {
-            shared.send(Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)));
-            continue;
-        }
-        if ready < 0 {
-            if errno() == libc::EINTR {
+        match io::poll(&mut poll, Some(timeout)) {
+            Ok(0) => {
+                shared.send(Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)));
                 continue;
             }
-            shared.send(Queued::Closed(format_errno("poll", errno())));
-            return;
+            Err(Errno::Intr) => continue,
+            Err(err) => {
+                shared.send(Queued::Closed(format_errno("poll", i32::from(err.raw()))));
+                return;
+            }
+            Ok(_) => {}
         }
-        // SAFETY: `buffer` is live and writable for its length.
-        let got = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        match got {
-            0 => {
+        match io::read(fd, &mut buffer) {
+            Ok(0) => {
                 shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
                 return;
             }
-            n if n > 0 => {
-                let mut chunk = std::vec::Vec::with_capacity_in(n as usize, blaze_launch::KEPT);
-                chunk.extend_from_slice(&buffer[..n as usize]);
+            Ok(n) => {
+                let mut chunk = std::vec::Vec::with_capacity_in(n, blaze_launch::KEPT);
+                chunk.extend_from_slice(&buffer[..n]);
                 shared.send(Queued::Frame(chunk));
             }
-            _ if errno() == libc::EINTR => {}
-            _ => {
-                shared.send(Queued::Closed(format_errno("read", errno())));
+            Err(Errno::Intr) => {}
+            Err(err) => {
+                shared.send(Queued::Closed(format_errno("read", i32::from(err.raw()))));
                 return;
             }
         }
@@ -2834,7 +2837,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     } else {
         // SAFETY: `"BLAZE_LAUNCH_IMAGE"` is a static NUL-terminated C string; called on the
         // single initial thread before spawning any launcher thread or running any guest code.
-        let ptr = unsafe { libc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+        let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
         if ptr.is_null() {
             None
         } else {
@@ -2851,7 +2854,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             // SAFETY: called on the single initial thread before spawning any launcher thread or
             // running any guest code; removes the internal launcher variable so guest code never
             // observes it.
-            unsafe { libc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+            unsafe { blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
             Some(copied)
         }
     };
@@ -2900,9 +2903,12 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
                 // `atexit` functions and TLS destructors, which are its code and may trigger
                 // demand-compilation through the live control thread.
                 core::mem::forget(me);
+                #[cfg(target_os = "macos")]
+                blaze_sys::posix::signal::exit(status);
                 // SAFETY: ends the process as a C program's return from `main` does; `fd` and
                 // every mapping end with it.
-                unsafe { libc::exit(status) }
+                #[cfg(target_os = "linux")]
+                unsafe { blaze_sys::posix::signal::exit(status) }
             }
             (EntryExit::Unwound, End::Exit) => {
                 // An uncaught guest panic unwound out of the entry (for instance a failing
@@ -3878,17 +3884,15 @@ mod boot_image_rt {
 
     /// RAII guard for the read-only `mmap` of a `.bzbi` file.
     struct MmapGuard {
-        ptr: *mut core::ffi::c_void,
+        ptr: core::ptr::NonNull<u8>,
         len: usize,
     }
 
     impl Drop for MmapGuard {
         fn drop(&mut self) {
-            // SAFETY: `self.ptr` and `self.len` came from a successful `libc::mmap` in
+            // SAFETY: `self.ptr` and `self.len` came from a successful `io::mmap` in
             // `map_file` and are unmapped exactly once when `MmapGuard` drops.
-            unsafe {
-                libc::munmap(self.ptr, self.len);
-            }
+            let _ = unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) };
         }
     }
 
@@ -3904,6 +3908,9 @@ mod boot_image_rt {
     }
 
     fn map_file(raw_bytes: &[u8]) -> Result<MmapGuard, RunModeError> {
+        use blaze_sys::Path;
+        use blaze_sys::posix::{io, proc};
+
         if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
             return Err(err("image path invalid or too long"));
         }
@@ -3912,31 +3919,20 @@ mod boot_image_rt {
             .get_mut(..raw_bytes.len())
             .ok_or_else(|| err("image path invalid or too long"))?
             .copy_from_slice(raw_bytes);
-        // SAFETY: `cpath` is a NUL-terminated C string (zero-initialized past `raw_bytes.len()`).
-        let fd = unsafe { libc::open(cpath.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(err("open failed for BLAZE_LAUNCH_IMAGE"));
-        }
-        // SAFETY: an all-zero `libc::stat` is valid for `fstat` to fill.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `fd` is an open file descriptor and `stat` is a live local.
-        let statted = unsafe { libc::fstat(fd, &mut stat) };
+        let cstr = core::ffi::CStr::from_bytes_until_nul(&cpath).map_err(|_| err("image path invalid or too long"))?;
+        let fd = io::open(Path::new(cstr), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
         let size = usize::try_from(stat.st_size).unwrap_or(0);
-        let mapped = if statted != 0 || size < HEADER_LEN || size > MOST_IMAGE_BYTES {
-            Err(err("image file size invalid or past cap"))
-        } else {
-            // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
-            // a fresh unaliased address.
-            let at = unsafe { libc::mmap(core::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) };
-            if at == libc::MAP_FAILED {
-                Err(err("mmap failed for BLAZE_LAUNCH_IMAGE"))
-            } else {
-                Ok(MmapGuard { ptr: at, len: size })
-            }
-        };
-        // SAFETY: closes the descriptor opened above; the mapping outlives `fd`.
-        unsafe { libc::close(fd) };
-        mapped
+        if size < HEADER_LEN || size > MOST_IMAGE_BYTES {
+            return Err(err("image file size invalid or past cap"));
+        }
+        // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
+        // a fresh unaliased address.
+        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+            .map_err(|_| err("mmap failed for BLAZE_LAUNCH_IMAGE"))?;
+        drop(fd);
+        Ok(MmapGuard { ptr: at, len: size })
     }
 
     pub(super) struct ParsedImage<'b> {
@@ -4122,7 +4118,7 @@ mod boot_image_rt {
         let guard = map_file(path)?;
         // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
         // until `guard` drops at the end of this function.
-        let raw = unsafe { core::slice::from_raw_parts(guard.ptr.cast::<u8>(), guard.len) };
+        let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let img = parse_image(raw, expected_entry, page, &memory.layout)?;
 

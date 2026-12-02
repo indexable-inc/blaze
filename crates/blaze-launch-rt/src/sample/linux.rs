@@ -115,13 +115,8 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
     /// Installs the handler for the table's signal and makes this the process's started table.
     /// Refused by name when the signal already has a handler or a table was started before.
     pub fn start(&'static self) -> Result<(), SampleError> {
-        // SAFETY: an all-zero `sigaction` is a valid value of the C struct (no handler, empty
-        // mask, no flags), filled below before use.
-        let mut old: libc::sigaction = unsafe { core::mem::zeroed() };
-        // SAFETY: reads the signal's disposition into one live local; installs nothing.
-        if unsafe { libc::sigaction(self.signal, ptr::null(), &mut old) } != 0 {
-            return Err(SampleError::Kernel { call: "sigaction", code: errno(), thread: u32::MAX });
-        }
+        let old = signal::get_action(self.signal)
+            .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })?;
         if old.sa_sigaction != signal::SIG_DFL && old.sa_sigaction != signal::SIG_IGN {
             return Err(SampleError::SignalTaken { signal: self.signal });
         }
@@ -240,7 +235,7 @@ fn gettid() -> u32 {
 
 fn errno() -> i32 {
     // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *libc::__errno_location() }
+    unsafe { *signal::__errno_location() }
 }
 
 /// The signal handler: saves `errno`, takes one sample, restores `errno`.
@@ -252,7 +247,7 @@ extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
     let saved = errno();
     tick::<A>(info, context);
     // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *libc::__errno_location() = saved };
+    unsafe { *signal::__errno_location() = saved };
 }
 
 fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, context: *mut c_void) {

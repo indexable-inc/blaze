@@ -166,10 +166,10 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
         .map_err(|error| RunModeError::ThreadKey { errno: i32::from(error.raw()) })?;
     #[cfg(not(target_os = "macos"))]
     let key = {
-        let mut key: libc::pthread_key_t = 0;
+        let mut key: blaze_sys::posix::thread::pthread_key_t = 0;
         // SAFETY: `key` is a live local the call fills; the destructor lives as long as the
         // process (a thunk in the run's mapping, never unmapped).
-        let errno = unsafe { libc::pthread_key_create(&mut key, Some(destructor)) };
+        let errno = unsafe { blaze_sys::posix::thread::pthread_key_create(&mut key, Some(destructor)) };
         if errno != 0 {
             return Err(RunModeError::ThreadKey { errno });
         }
@@ -182,7 +182,7 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
             let _ = blaze_sys::posix::thread::key_delete(key);
             #[cfg(not(target_os = "macos"))]
             // SAFETY: the key was made above and no thread holds a value under it yet.
-            unsafe { libc::pthread_key_delete(key as libc::pthread_key_t) };
+            unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) };
             Err(why)
         }
     }

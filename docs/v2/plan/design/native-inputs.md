@@ -68,7 +68,7 @@ who pins the same bytes; no path, host or time in it.
 
 1. **Wiring.** `Setting` gains the granted inputs (`(NativeMount, var)` per package, from
    `NativeInputs::granted` and the unit's features), set where the setting is made
-   (blaze-cli `scripts.rs`, `wasm64_compile.rs`, the example and `native_setting_tests.rs`);
+   (blaze-cli `scripts.rs`, `native_module_compile.rs`, the example and `native_setting_tests.rs`);
    `prepare_viewing_on` calls `give_native` after `env()`, and `outputs_viewing_on` calls
    `with_native` on the views. The record is opened from the store as a `NativeTree` over a
    mapped `PackView` (lazy per file).

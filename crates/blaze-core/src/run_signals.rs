@@ -308,12 +308,7 @@ mod native {
 
     use super::{By, ParentSignals, Requests, SignalError};
 
-    #[cfg(target_os = "macos")]
     type Action = sig::sigaction;
-    // On Linux blaze-sys installs its own restorer even when putting back an action
-    // read from libc. Keep libc's install semantics for these saved dispositions.
-    #[cfg(target_os = "linux")]
-    type Action = libc::sigaction;
 
     /// A SIGTERM came while held and was not taken yet. Written by [`on_terminate`] (a
     /// lock-free store, async-signal-safe), read and cleared by [`Held::take_terminate`].
@@ -349,7 +344,6 @@ mod native {
     }
 
     /// One `sigaction(signal, new, old)`: `new` none reads only.
-    #[cfg(target_os = "macos")]
     fn sigaction(signal: c_int, new: Option<&Action>) -> Result<Action, SignalError> {
         match new {
             None => sig::get_action(signal),
@@ -360,28 +354,11 @@ mod native {
         .map_err(|error| SignalError::Sigaction { signal, os: i32::from(error.raw()) })
     }
 
-    #[cfg(target_os = "linux")]
-    fn sigaction(signal: c_int, new: Option<&Action>) -> Result<Action, SignalError> {
-        // SAFETY: zero is a valid disposition with an empty mask and no flags.
-        let mut old: Action = unsafe { core::mem::zeroed() };
-        let new = new.map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: old is writable, new is null or live, and each handler is either the
-        // previously installed one or a static async-signal-safe function with matching flags.
-        match unsafe { libc::sigaction(signal, new, &mut old) } {
-            0 => Ok(old),
-            _ => Err(SignalError::Sigaction { signal, os: std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }),
-        }
-    }
-
     /// A disposition of `handler` (SIG_IGN, or a function's address), restarting interrupted
     /// calls (SA_RESTART: a read of another thread's is not cut by the parent's SIGTERM), with
     /// no signal blocked while it runs.
     fn disposition(handler: sighandler_t) -> Action {
-        #[cfg(target_os = "macos")]
         let mut action = Action::DEFAULT;
-        #[cfg(target_os = "linux")]
-        // SAFETY: the all-zero libc action has an empty mask, a default handler and no flags.
-        let mut action: Action = unsafe { core::mem::zeroed() };
         action.sa_sigaction = handler;
         action.sa_flags = sig::SA_RESTART;
         action

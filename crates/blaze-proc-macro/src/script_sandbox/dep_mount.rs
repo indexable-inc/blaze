@@ -245,6 +245,100 @@ impl DepViews {
         self.mounts.is_empty()
     }
 
+    pub(crate) fn with_file_area(mut self, file_area: PathBuf) -> Self {
+        self.file_area = Some(file_area);
+        self
+    }
+
+    pub(crate) fn mount_count(&self) -> usize {
+        self.mounts.len()
+    }
+
+    pub(crate) fn mount_at(&self, index: usize) -> Option<String> {
+        self.mounts.get(index).map(Mounted::at)
+    }
+
+    pub(crate) fn mount_links(&self, index: usize) -> Option<&str> {
+        self.mounts.get(index).map(|m| m.links.as_str())
+    }
+
+    pub(crate) fn mount_is_reader_tree(&self, index: usize) -> bool {
+        matches!(self.mounts.get(index).map(|m| &m.served), Some(Served::ReaderTree))
+    }
+
+    /// Looks up `rel` inside mount `index` (used by `comptime_script` to answer `Effect::Look`
+    /// without duplicating `Served` dispatch).
+    pub(crate) fn lookup_mount(&self, index: usize, rel: &str, reader_tree: &Tree) -> Result<Option<Node<'static>>, String> {
+        let Some(mounted) = self.mounts.get(index) else {
+            return Ok(None);
+        };
+        match &mounted.served {
+            Served::Keyed { files, submodules } => {
+                let tree = Tree::Mem { files: Arc::clone(files), submodules: Arc::clone(submodules), git: None };
+                tree.node(rel).map(|found| found.map(owned)).map_err(|why| why.to_string())
+            }
+            Served::Stored { inline, stored } => {
+                if !rel.is_empty() {
+                    if let Ok(i) = inline.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                        return Ok(Some(Node::File(Cow::Owned(inline[i].1.to_vec()))));
+                    }
+                    if let Ok(i) = stored.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                        let Some(area) = self.file_area.as_deref() else {
+                            return Err(format!(
+                                "a `links = \"{}\"` OUT_DIR stored file `{rel}` was read with no file area configured",
+                                mounted.links
+                            ));
+                        };
+                        let mut hex_buf = [0u8; 64];
+                        let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
+                            Some(Ok(hex)) => hex,
+                            Some(Err(_)) | None => "",
+                        };
+                        let area_root = RealRoot::resolve(area).map_err(|err| {
+                            format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}` ({}): {err}", mounted.links, area.join(hex).display())
+                        })?;
+                        return match Tree::Dir(area_root).node(hex) {
+                            Ok(Some(Node::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes.into_owned())))),
+                            Ok(_) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: not found", mounted.links)),
+                            Err(err) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: {err}", mounted.links)),
+                        };
+                    }
+                }
+                let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
+                for path in inline.iter().map(|(p, _)| p.as_str()).chain(stored.iter().map(|(p, _)| p.as_str())) {
+                    let Some(rest) = (if rel.is_empty() {
+                        Some(path)
+                    } else {
+                        path.strip_prefix(rel).and_then(|s| s.strip_prefix('/'))
+                    }) else {
+                        continue;
+                    };
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    let (name, kind) = match rest.split_once('/') {
+                        Some((head, _)) => (head.as_bytes().to_vec(), Filetype::Directory),
+                        None => (rest.as_bytes().to_vec(), Filetype::RegularFile),
+                    };
+                    entries.push((name, kind));
+                }
+                if entries.is_empty() && !rel.is_empty() {
+                    return Ok(None);
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries.dedup_by(|a, b| a.0 == b.0);
+                Ok(Some(Node::Folder(entries)))
+            }
+            Served::ReaderTree => reader_tree.node(rel).map(|found| found.map(owned)).map_err(|why| why.to_string()),
+            Served::Native { files, .. } => match files.node(rel) {
+                Ok(None) => Ok(None),
+                Ok(Some(NativeNode::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes)))),
+                Ok(Some(NativeNode::Folder(entries))) => Ok(Some(Node::Folder(entries))),
+                Err(why) => Err(format!("the native input `{}` at `{rel}`: {why}", mounted.links)),
+            },
+        }
+    }
+
     /// These mounts and `native` (each at `/native/<name>`), the content digest made again over
     /// all of them, so each input's tree digest moves the run's key ([`DepViews::key`]). Two
     /// inputs of one name, or one at a `links` mount's place, is refused naming it.

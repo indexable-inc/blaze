@@ -3126,11 +3126,15 @@ fn save<'m, D: Driver, S: Sharing>(
                 .answer
                 .work()
                 .map_or(kept.causes.len(), |work| work.rows.len().max(kept.causes.len()));
-            if changed > SMALL_PHASES_HEADER_ABSENT_MAX_TASKS {
+            if changed == 0 || changed > SMALL_PHASES_HEADER_ABSENT_MAX_TASKS {
                 return false;
             }
-            let total_tasks = if base.root.is_compact() {
-                base.root.task_chunks.len().saturating_mul(blaze_engine::TASK_CHUNK_SIZE)
+            let total_tasks = if !base.root.is_compact() {
+                0
+            } else if let Some(Some(tasks)) = base.task_table.get() {
+                tasks.live_count()
+            } else if base.root.task_chunks.len() > 1 {
+                base.root.task_chunks.len().saturating_sub(1).saturating_mul(blaze_engine::TASK_CHUNK_SIZE)
             } else {
                 0
             };

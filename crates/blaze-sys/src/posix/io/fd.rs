@@ -8,12 +8,18 @@
 //! [`set_nonblocking`], [`set_close_on_exec`], [`dup_at_least`], ...), and its doc line says
 //! which `F_*` it replaces.
 
+use core::ffi::c_int;
 #[cfg(target_os = "macos")]
-use core::ffi::{c_int, c_ulong, c_void};
+use core::ffi::{c_ulong, c_void};
 
 #[cfg(target_os = "macos")]
 use super::{counted, said};
 use crate::{Errno, Fd, Path};
+
+/// `O_ACCMODE` (fcntl.h): mask for file access mode bits (`O_RDONLY`, `O_WRONLY`, `O_RDWR`).
+/// 0x3 on both Linux and macOS.
+/// replaces libc::O_ACCMODE
+pub const O_ACCMODE: c_int = 0x3;
 
 // ---- Linux: the raw-system-call layer's own items. ----
 
@@ -50,7 +56,7 @@ pub use crate::linux::read;
 pub use crate::linux::write;
 /// replaces libc::pread. Linux: [`crate::linux::pread`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::pread;
+pub use crate::linux::{pread, pread_uninit};
 /// replaces libc::pwrite. Linux: [`crate::linux::pwrite`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::pwrite;
@@ -288,6 +294,19 @@ mod on_macos {
         counted(unsafe { cold::pread(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
+    /// `pread` into an uninitialized slice: up to `into.len()` bytes from offset `at`; 0 at the
+    /// end. Returns how many leading bytes the call initialized.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) -> Result<usize, Errno> {
+        let Ok(at) = i64::try_from(at) else {
+            return Err(Errno::Inval);
+        };
+        // SAFETY: `into` is live writable memory of `into.len()` bytes; `pread` only writes up
+        // to `into.len()` bytes and never reads from it.
+        counted(unsafe { cold::pread(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
+    }
+
     /// `write`: up to `bytes.len()` bytes at the descriptor's position (its end, for
     /// `O_APPEND`); it may write fewer. replaces libc::write.
     #[blaze::noalloc]
@@ -419,6 +438,9 @@ mod on_macos {
     pub(in crate::posix::io) const F_RDADVISE: c_int = 44;
     /// `F_NOCACHE`.
     pub(in crate::posix::io) const F_NOCACHE: c_int = 48;
+    /// `F_GETPATH` (sys/fcntl.h, macOS): full path of an open descriptor into a `PATH_MAX`
+    /// (1024-byte) buffer. replaces libc::F_GETPATH.
+    pub const F_GETPATH: c_int = 50;
     /// `F_FULLFSYNC`.
     pub(in crate::posix::io) const F_FULLFSYNC: c_int = 51;
     /// `F_BARRIERFSYNC`.
@@ -434,6 +456,28 @@ mod on_macos {
     unsafe fn fcntl_ptr(fd: Fd, command: c_int, arg: *mut c_void) -> Result<c_int, Errno> {
         // SAFETY: the caller's contract.
         said(unsafe { crate::macos::ffi::fcntl(fd.raw(), command, arg) })
+    }
+
+    /// `fcntl(F_GETPATH)`: writes the NUL-terminated path of `fd` into `buf` (`PATH_MAX` = 1024
+    /// bytes on macOS) and returns its length in bytes (excluding the NUL terminator).
+    /// replaces libc::fcntl with libc::F_GETPATH
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn fcntl_getpath(
+        fd: Fd,
+        buf: &mut [u8; crate::posix::proc::PATH_MAX as usize],
+    ) -> Result<usize, Errno> {
+        // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `MAXPATHLEN` (1024) bytes
+        // into `buf`, which is `PATH_MAX` (1024) live writable bytes for the call.
+        unsafe { fcntl_ptr(fd, F_GETPATH, buf.as_mut_ptr().cast()) }?;
+        let mut len = 0usize;
+        while let Some(&byte) = buf.get(len) {
+            if byte == 0 {
+                break;
+            }
+            len = len.wrapping_add(1);
+        }
+        Ok(len)
     }
 
     /// `fcntl(F_BARRIERFSYNC)`: the file's bytes ordered before any later write reaches the

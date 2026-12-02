@@ -235,6 +235,8 @@ pub enum ClockId {
     Boottime,
     /// `CLOCK_MONOTONIC_RAW`: monotonic, not slewed by NTP.
     MonotonicRaw,
+    /// `CLOCK_MONOTONIC_COARSE`: faster, lower-resolution monotonic clock.
+    MonotonicCoarse,
     /// `CLOCK_PROCESS_CPUTIME_ID`: CPU time of the calling process.
     ProcessCpu,
     /// `CLOCK_THREAD_CPUTIME_ID`: CPU time of the calling thread.
@@ -252,13 +254,14 @@ pub enum ClockId {
 }
 
 impl ClockId {
-    const fn raw(self) -> usize {
+    const fn syscall_arg(self) -> usize {
         match self {
             ClockId::Realtime => 0,
             ClockId::Monotonic => 1,
             ClockId::ProcessCpu => 2,
             ClockId::ThreadCpu => 3,
             ClockId::MonotonicRaw => 4,
+            ClockId::MonotonicCoarse => 6,
             ClockId::Boottime => 7,
             // The kernel's MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED): a negative clockid_t,
             // passed sign-extended as the register value.
@@ -268,14 +271,21 @@ impl ClockId {
         }
     }
 
+    /// The clock's raw `clockid_t` (`i32` on Linux).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn raw(self) -> crate::posix::types::clockid_t {
+        // Every number is a sign-extended `clockid_t` (an `int`): the cut gives it back.
+        self.syscall_arg() as crate::posix::types::clockid_t
+    }
+
     /// The clock's `clockid_t`: for a caller that writes it into a kernel struct itself, as
     /// `perf_event_attr`'s `clockid` with `use_clockid` (`PerfEventAttr::clockid`).
     /// replaces libc::CLOCK_MONOTONIC (as a raw clockid_t in a struct the caller fills: blaze_sys::linux::ClockId::Monotonic.id(), an i32; the same for the other clocks)
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn id(self) -> i32 {
-        // Every number is a sign-extended `clockid_t` (an `int`): the cut gives it back.
-        self.raw() as i32
+        self.raw()
     }
 }
 
@@ -291,7 +301,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     // SAFETY: `now` is a live `__kernel_timespec` (two 64-bit integers, any bytes valid) the
     // kernel writes and keeps no pointer to.
     raw::check(unsafe {
-        raw::syscall2(nr::CLOCK_GETTIME, clock.raw(), core::ptr::from_mut(&mut now) as usize)
+        raw::syscall2(nr::CLOCK_GETTIME, clock.syscall_arg(), core::ptr::from_mut(&mut now) as usize)
     })?;
     Ok(now)
 }
@@ -315,7 +325,7 @@ pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Ti
     // executable for the process's life, with the C ABI vdso(7) documents. `now` is a live
     // `struct timespec` (two `i64`s on a 64-bit Linux, any bytes valid) it writes and keeps no
     // pointer to; the clock id is one of the kernel's (0, 1, 7).
-    let said = unsafe { read(clock.raw() as core::ffi::c_int, core::ptr::from_mut(&mut now)) };
+    let said = unsafe { read(clock.raw(), core::ptr::from_mut(&mut now)) };
     // 0, or `-errno`: sign-extended, the raw call's result form `raw::check` reads.
     raw::check(said as isize as usize)?;
     Ok(now)
@@ -332,7 +342,7 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
     // SAFETY: `at` is a live timespec the kernel reads; no remainder is asked for, as the
     // time is absolute.
     raw::check(unsafe {
-        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.raw(), ABSOLUTE, core::ptr::from_ref(&at) as usize, 0)
+        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::from_ref(&at) as usize, 0)
     })
     .map(|_| ())
 }
@@ -384,9 +394,11 @@ mod clock_ids {
             (ClockId::ProcessCpu, libc::CLOCK_PROCESS_CPUTIME_ID),
             (ClockId::ThreadCpu, libc::CLOCK_THREAD_CPUTIME_ID),
             (ClockId::MonotonicRaw, libc::CLOCK_MONOTONIC_RAW),
+            (ClockId::MonotonicCoarse, libc::CLOCK_MONOTONIC_COARSE),
             (ClockId::Boottime, libc::CLOCK_BOOTTIME),
         ] {
-            assert_eq!(ours.raw(), theirs as isize as usize, "{ours:?}");
+            assert_eq!(ours.syscall_arg(), theirs as isize as usize, "{ours:?}");
+            assert_eq!(ours.raw(), theirs, "{ours:?}");
             assert_eq!(ours.id(), theirs, "{ours:?}");
         }
         // SAFETY: getpid takes nothing and cannot fail.
@@ -394,7 +406,8 @@ mod clock_ids {
         let mut theirs: libc::clockid_t = 0;
         // SAFETY: `theirs` is a live clockid_t libc writes.
         assert_eq!(unsafe { libc::clock_getcpuclockid(pid, &mut theirs) }, 0);
-        assert_eq!(ClockId::ProcessCpuOf(pid).raw(), theirs as isize as usize);
+        assert_eq!(ClockId::ProcessCpuOf(pid).syscall_arg(), theirs as isize as usize);
+        assert_eq!(ClockId::ProcessCpuOf(pid).raw(), theirs);
         assert!(super::clock_gettime(ClockId::ProcessCpuOf(pid)).is_ok());
     }
 

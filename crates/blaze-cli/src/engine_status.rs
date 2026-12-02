@@ -21,7 +21,7 @@
 //! handed to the driver by its edge (rule 75); no core reads a global.
 
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use blaze_core::lock::{Lock, Signal};
@@ -60,6 +60,10 @@ pub(crate) const SLOTS: usize = 256;
 const LABEL: usize = 96;
 /// How many running tasks the status names, the longest first.
 pub(crate) const LONGEST: usize = 10;
+/// Maximum completed slow items kept on [`Board`] for the dashboard's bottom strip.
+pub(crate) const TOP_SLOWEST: usize = blaze_screen::MAX_SLOWEST;
+/// Minimum completed task duration (200 ms, in ns) before updating the cold-path slowest ring.
+pub(crate) const SLOW_ITEM_MIN_NS: u64 = 200_000_000;
 /// From a stop asked to the process ended, at most (the brief's 2 s).
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(2);
 /// The watcher's wake: a tenth of [`STOP_BOUND`].
@@ -144,6 +148,8 @@ struct Counts {
     known: CachePadded<AtomicU64>,
     started: CachePadded<AtomicU64>,
     done: CachePadded<AtomicU64>,
+    /// Completed items satisfied from the cache/store.
+    cached: CachePadded<AtomicU64>,
     /// Starts refused by a stop.
     refused: CachePadded<AtomicU64>,
     /// Its tasks' time summed (ns).
@@ -192,12 +198,55 @@ const fn stage_hint_name(stage: Stage) -> &'static str {
     }
 }
 
-/// Snapshot of active tasks grouped by [`blaze_screen::WorkKind`], slowest-first per group.
+/// Snapshot of active tasks grouped by [`blaze_screen::WorkKind`], slowest-first per group
+/// (used by periodic `--status-every` plain log lines).
 struct Grouped {
     top: [[Option<Slot>; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS],
     counts: [u32; blaze_screen::WORK_KINDS],
-    active: u32,
-    blaze_stages: u8,
+}
+
+/// Fixed-capacity top-[`TOP_SLOWEST`] completed slow items (descending by `elapsed_ms`),
+/// updated only on the cold path when a watched task finishes with `elapsed_ns >= SLOW_ITEM_MIN_NS`.
+#[derive(Clone, Copy)]
+struct SlowestRing {
+    items: [blaze_screen::SlowItem; TOP_SLOWEST],
+    len: u8,
+}
+
+impl SlowestRing {
+    const EMPTY: Self = Self { items: [blaze_screen::SlowItem::EMPTY; TOP_SLOWEST], len: 0 };
+
+    fn record(&mut self, kind: blaze_screen::WorkKind, label: &str, elapsed_ms: u64) {
+        if label.is_empty() {
+            return;
+        }
+        let count = usize::from(self.len).min(TOP_SLOWEST);
+        if count == TOP_SLOWEST && elapsed_ms <= self.items[TOP_SLOWEST - 1].elapsed_ms {
+            return;
+        }
+        let mut pos = count;
+        for (i, existing) in self.items.iter().take(count).enumerate() {
+            if elapsed_ms > existing.elapsed_ms {
+                pos = i;
+                break;
+            }
+        }
+        if pos >= TOP_SLOWEST {
+            return;
+        }
+        if count < TOP_SLOWEST {
+            self.items.copy_within(pos..count, pos + 1);
+            self.len = u8::try_from(count + 1).unwrap_or(TOP_SLOWEST as u8);
+        } else {
+            self.items.copy_within(pos..TOP_SLOWEST - 1, pos + 1);
+        }
+        self.items[pos] = blaze_screen::SlowItem::new(kind, label, elapsed_ms);
+    }
+
+    fn as_slice(&self) -> &[blaze_screen::SlowItem] {
+        let len = usize::from(self.len).min(TOP_SLOWEST);
+        &self.items[..len]
+    }
 }
 
 /// Who writes the stopped status: the first to claim it.
@@ -223,7 +272,15 @@ pub(crate) struct Board<'r> {
     own: Requests,
     plant: Plant,
     began: Duration,
+    /// Total worker pool size / core count (`0` when unset).
+    workers: AtomicU16,
     counts: [Counts; STAGES],
+    /// Diagnostic error count emitted so far.
+    errors: CachePadded<AtomicU32>,
+    /// Diagnostic warning count emitted so far.
+    warnings: CachePadded<AtomicU32>,
+    /// Top-[`TOP_SLOWEST`] completed slow items (`>= SLOW_ITEM_MIN_NS`, cold path only).
+    slowest: Lock<SlowestRing>,
     /// Each stage's end-of-stage memory (`at_end`) and ended phases' arenas (`phase_mem`,
     /// engine_phase_mem.rs).
     stage_stats: Lock<StageStats>,
@@ -346,7 +403,11 @@ impl<'r> Board<'r> {
             own: Requests::new(),
             plant: asking.plant,
             began,
+            workers: AtomicU16::new(0),
             counts: core::array::from_fn(|_| Counts::default()),
+            errors: CachePadded::new(AtomicU32::new(0)),
+            warnings: CachePadded::new(AtomicU32::new(0)),
+            slowest: Lock::new("engine.status.slowest", SlowestRing::EMPTY),
             stage_stats: Lock::new(
                 "engine.status.stage_stats",
                 StageStats {
@@ -363,6 +424,37 @@ impl<'r> Board<'r> {
             claimed: AtomicU8::new(0),
             over: AtomicBool::new(false),
         }
+    }
+
+    /// Sets the total worker pool size / core count reported in [`blaze_screen::DashboardSnapshot`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine_check/engine_pool in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn set_workers(&self, workers: u16) {
+        self.workers.store(workers, Ordering::Relaxed);
+    }
+
+    /// Total worker pool size / core count (`0` when unset).
+    pub(crate) fn workers(&self) -> u16 {
+        self.workers.load(Ordering::Relaxed)
+    }
+
+    /// Records `count` completed items satisfied from cache/store for `stage`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_cached(&self, stage: Stage, count: u64) {
+        if let Some(counts) = self.counts.get(stage.index()) {
+            counts.cached.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` diagnostic errors emitted so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_errors(&self, count: u32) {
+        self.errors.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Records `count` diagnostic warnings emitted so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_warnings(&self, count: u32) {
+        self.warnings.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Sets whether live task slots are tracked on `show*`/`start` calls, returning the prior value.
@@ -540,27 +632,16 @@ impl<'r> Board<'r> {
     }
 
     /// Active tasks grouped by [`blaze_screen::WorkKind`], slowest-first (up to
-    /// [`blaze_screen::MAX_GROUP_ITEMS`] per category), plus active Blaze stage bitmask.
+    /// [`blaze_screen::MAX_GROUP_ITEMS`] per category), for `--status-every` plain log lines.
     fn grouped(&self) -> Grouped {
         let mut top: [[Option<Slot>; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS] =
             [[None; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS];
         let mut counts = [0u32; blaze_screen::WORK_KINDS];
-        let mut active = u32::try_from(self.unslotted.load(Ordering::Acquire)).unwrap_or(u32::MAX);
-        let mut blaze_stages = 0u8;
         for slot in self.slots.iter() {
             let Some(one) = *slot.lock() else { continue };
-            active = active.saturating_add(1);
             let k = one.kind.index();
             if let Some(count) = counts.get_mut(k) {
                 *count = count.saturating_add(1);
-            }
-            if one.kind == blaze_screen::WorkKind::Blaze
-                && let Some(stage) = one.stage
-            {
-                let bit = u8::try_from(stage.index()).unwrap_or(7);
-                if bit < 8 {
-                    blaze_stages |= 1u8 << bit;
-                }
             }
             if let Some(row) = top.get_mut(k)
                 && let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns))
@@ -571,7 +652,7 @@ impl<'r> Board<'r> {
                 }
             }
         }
-        Grouped { top, counts, active, blaze_stages }
+        Grouped { top, counts }
     }
 
     /// Each running task, the longest first (ties by slot), at most [`LONGEST`]; and how many
@@ -613,15 +694,32 @@ impl<'b> Running<'b> {
     }
 
     /// The task ended now.
-    pub(crate) fn end(self, now: u64) {
+    pub(crate) fn end(mut self, now: u64) {
         let board = self.board;
+        let elapsed_ns = now.saturating_sub(self.from_ns);
         if let Some(counts) = board.counts.get(self.stage.index()) {
-            counts.cpu_ns.fetch_add(now.saturating_sub(self.from_ns), Ordering::AcqRel);
+            counts.cpu_ns.fetch_add(elapsed_ns, Ordering::AcqRel);
             let done = counts.done.fetch_add(1, Ordering::AcqRel) + 1;
             match board.plant {
                 Plant::StopAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_stop(by),
                 Plant::StatusAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_status(by),
                 _ => {}
+            }
+        }
+        // Cold path only: when a watched task finishes in >= SLOW_ITEM_MIN_NS (200 ms), pop its
+        // slot once (so `Drop` skips a second lock) and record it in the `TOP_SLOWEST` ring.
+        if elapsed_ns >= SLOW_ITEM_MIN_NS
+            && let Some(slot_idx) = self.slot.take()
+            && let Some(slot) = board.slots.get(slot_idx)
+        {
+            let popped = slot.lock().take();
+            if let Some(one) = popped
+                && one.ticket == self.ticket
+            {
+                let label = one.label.as_str();
+                if !label.is_empty() {
+                    board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+                }
             }
         }
     }
@@ -899,27 +997,160 @@ fn check_progress_cap(board: &Board<'_>) -> u8 {
     10
 }
 
-/// Publish the board's live grouped activity (`build.rs`, `fetch`, `proc-macro`, Blaze checking)
-/// and aggregate progress counts to `live`.
-pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
+/// Extracts the leading crate/package name from a slot label (`"foo · bar"` -> `"foo"`,
+/// `"foo::bar"` -> `"foo"`).
+fn crate_prefix(label: &str) -> &str {
+    let head = label.split(" · ").next().unwrap_or(label);
+    let head = head.split("::").next().unwrap_or(head);
+    head.trim()
+}
+
+/// Fills `out` with a complete [`blaze_screen::DashboardSnapshot`] from `board` at `now` (ns
+/// since `board.began`): up to [`blaze_screen::MAX_WORKERS`] (64) active worker lanes, all 7
+/// [`Stage`] [`blaze_screen::PhaseProgress`] entries, active crate summary rows, completed
+/// slowest items (`>= 200 ms`), `blaze_core::own_footprint()` `(rss_bytes, peak_rss_bytes)`, and
+/// diagnostic error/warning counts.
+///
+/// Returns `false` when the board has nothing known, nothing active, and no stage begun yet.
+pub(crate) fn fill_dashboard_snapshot(
+    board: &Board<'_>,
+    now: u64,
+    out: &mut blaze_screen::DashboardSnapshot,
+) -> bool {
+    *out = blaze_screen::DashboardSnapshot::EMPTY;
+    out.verb = "checking";
+    out.elapsed_ms = now / 1_000_000;
+
     let mut done_sum = 0u64;
     let mut known_sum = 0u64;
+    let mut cached_sum = 0u64;
     for counts in board.counts.iter() {
         let done = counts.done.load(Ordering::Acquire);
         let known = counts.known.load(Ordering::Acquire).max(done);
+        let cached = counts.cached.load(Ordering::Acquire).min(done);
         done_sum = done_sum.saturating_add(done);
         known_sum = known_sum.saturating_add(known);
+        cached_sum = cached_sum.saturating_add(cached);
     }
-    let grouped = board.grouped();
-    if known_sum == 0 && grouped.active == 0 && board.stage().is_none() {
-        return;
+
+    let mut total_active = u32::try_from(board.unslotted.load(Ordering::Acquire)).unwrap_or(u32::MAX);
+    let mut blaze_stages = 0u8;
+    let mut stage_active_slots = [0u16; STAGES];
+    let mut worker_len = 0usize;
+
+    for slot in board.slots.iter() {
+        let Some(one) = *slot.lock() else { continue };
+        total_active = total_active.saturating_add(1);
+        if let Some(stage) = one.stage {
+            if let Some(cnt) = stage_active_slots.get_mut(stage.index()) {
+                *cnt = cnt.saturating_add(1);
+            }
+            if one.kind == blaze_screen::WorkKind::Blaze {
+                let bit = u8::try_from(stage.index()).unwrap_or(7);
+                if bit < 8 {
+                    blaze_stages |= 1u8 << bit;
+                }
+            }
+        }
+        let label = one.label.as_str();
+        if label.is_empty() {
+            continue;
+        }
+        let elapsed_ms = now.saturating_sub(one.from_ns) / 1_000_000;
+        let lane = blaze_screen::WorkerLane::new(one.kind, "", label, elapsed_ms);
+        // Capture up to MAX_WORKERS (64) active workers ordered external-work-first, slowest-first
+        // within each WorkKind.
+        let pos = out.workers[..worker_len].iter().position(|existing| {
+            let k_new = lane.kind.index();
+            let k_old = existing.kind.index();
+            k_new < k_old || (k_new == k_old && lane.elapsed_ms > existing.elapsed_ms)
+        });
+        match pos {
+            Some(at) => {
+                if worker_len < blaze_screen::MAX_WORKERS {
+                    out.workers.copy_within(at..worker_len, at + 1);
+                    out.workers[at] = lane;
+                    worker_len += 1;
+                } else {
+                    out.workers.copy_within(at..blaze_screen::MAX_WORKERS - 1, at + 1);
+                    out.workers[at] = lane;
+                }
+            }
+            None if worker_len < blaze_screen::MAX_WORKERS => {
+                out.workers[worker_len] = lane;
+                worker_len += 1;
+            }
+            None => {}
+        }
+
+        // Aggregate active crate progress rows (up to MAX_CRATES = 24).
+        let cname = crate_prefix(label);
+        if !cname.is_empty() {
+            let crate_len = usize::from(out.crate_count).min(blaze_screen::MAX_CRATES);
+            if let Some(existing) = out.crates[..crate_len].iter_mut().find(|c| c.name.as_str() == cname) {
+                existing.active_workers = existing.active_workers.saturating_add(1);
+                if elapsed_ms > existing.elapsed_ms {
+                    existing.elapsed_ms = elapsed_ms;
+                }
+            } else {
+                _ = out.push_crate(blaze_screen::CrateProgress::active(cname, 0, 0, elapsed_ms, 1));
+            }
+        }
     }
-    let progress_cap = check_progress_cap(board);
-    let progress = (known_sum > 0).then(|| {
-        let done = u32::try_from(done_sum).unwrap_or(u32::MAX);
-        let total = u32::try_from(known_sum).unwrap_or(u32::MAX);
-        (done, total)
-    });
+    out.worker_count = u8::try_from(worker_len).unwrap_or(blaze_screen::MAX_WORKERS as u8);
+
+    if known_sum == 0 && total_active == 0 && board.stage().is_none() {
+        *out = blaze_screen::DashboardSnapshot::EMPTY;
+        return false;
+    }
+
+    out.done = u32::try_from(done_sum).unwrap_or(u32::MAX);
+    out.total = u32::try_from(known_sum).unwrap_or(u32::MAX);
+    out.cached_count = u32::try_from(cached_sum).unwrap_or(u32::MAX);
+    out.progress_cap = check_progress_cap(board).min(10).saturating_mul(10);
+    out.active_workers = u16::try_from(total_active).unwrap_or(u16::MAX);
+    out.total_workers = board.workers();
+    if let Some((rss, peak)) = blaze_core::own_footprint() {
+        out.rss_bytes = rss;
+        out.peak_rss_bytes = peak;
+    }
+    out.errors = board.errors.load(Ordering::Relaxed);
+    out.warnings = board.warnings.load(Ordering::Relaxed);
+
+    // Populate all 7 engine stages in canonical pipeline order.
+    for stage in Stage::ALL {
+        let c = &board.counts[stage.index()];
+        let done = c.done.load(Ordering::Acquire);
+        let started = c.started.load(Ordering::Acquire);
+        let known = c.known.load(Ordering::Acquire).max(done);
+        let from = c.phase_from.load(Ordering::Acquire);
+        let wall_ns = c.wall_ns.load(Ordering::Acquire).saturating_add(if from > 0 {
+            now.saturating_sub(from.saturating_sub(1))
+        } else {
+            0
+        });
+        let has_active = stage_active_slots.get(stage.index()).copied().unwrap_or(0) > 0;
+        let state = if from > 0 || has_active {
+            blaze_screen::PhaseState::Active
+        } else if known > 0 || done > 0 || started > 0 || wall_ns > 0 {
+            blaze_screen::PhaseState::Done
+        } else {
+            blaze_screen::PhaseState::Pending
+        };
+        _ = out.push_phase(blaze_screen::PhaseProgress::new(
+            stage_hint_name(stage),
+            state,
+            u32::try_from(done).unwrap_or(u32::MAX),
+            u32::try_from(known).unwrap_or(u32::MAX),
+            wall_ns / 1_000_000,
+        ));
+    }
+
+    // Copy completed slow items (>= 200 ms) from the cold-path TOP_SLOWEST ring.
+    let slowest = *board.slowest.lock();
+    for item in slowest.as_slice() {
+        _ = out.push_slowest(*item);
+    }
 
     // Build concise Blaze sub-stage hint (e.g. `names / bodies`), falling back to the latest
     // phase's stage name between phases so transitions before `Bodies`/`Lints` stay informative.
@@ -927,73 +1158,39 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
     let mut hint_parts = 0u8;
     for stage in Stage::ALL {
         let bit = u8::try_from(stage.index()).unwrap_or(7);
-        if bit < 8 && (grouped.blaze_stages & (1u8 << bit)) != 0 {
+        if bit < 8 && (blaze_stages & (1u8 << bit)) != 0 {
             if hint_parts > 0 {
-                let _ = hint_buf.write_str(" / ");
+                _ = hint_buf.write_str(" / ");
             }
-            let _ = hint_buf.write_str(stage_hint_name(stage));
+            _ = hint_buf.write_str(stage_hint_name(stage));
             hint_parts += 1;
         }
     }
-    if hint_parts == 0 && let Some(stage) = board.stage() {
-        let _ = hint_buf.write_str(stage_hint_name(stage));
-    }
-    let hint = (!hint_buf.as_str().is_empty()).then_some(hint_buf.as_str());
-
-    // Build per-category active item slices on the stack (zero heap allocation).
-    const EMPTY_ITEM: blaze_screen::ActiveItemRef<'static> =
-        blaze_screen::ActiveItemRef { label: "", elapsed_ms: 0 };
-    let mut item_storage = [[EMPTY_ITEM; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS];
-    let mut item_lens = [0usize; blaze_screen::WORK_KINDS];
-    for ((dst_row, dst_len), src_row) in item_storage.iter_mut().zip(item_lens.iter_mut()).zip(grouped.top.iter()) {
-        let mut len = 0usize;
-        for slot in src_row.iter().flatten() {
-            let label = slot.label.as_str();
-            if label.is_empty() {
-                continue;
-            }
-            if let Some(cell) = dst_row.get_mut(len) {
-                *cell = blaze_screen::ActiveItemRef {
-                    label,
-                    elapsed_ms: now.saturating_sub(slot.from_ns) / 1_000_000,
-                };
-                len += 1;
-            }
-        }
-        *dst_len = len;
-    }
-
-    let mut groups_buf = [blaze_screen::ActiveGroupRef {
-        kind: blaze_screen::WorkKind::Blaze,
-        items: &[],
-        extra: 0,
-    }; blaze_screen::WORK_KINDS];
-    let mut group_count = 0usize;
-    for (((kind, row), &len), &total) in blaze_screen::WorkKind::ALL
-        .into_iter()
-        .zip(item_storage.iter())
-        .zip(item_lens.iter())
-        .zip(grouped.counts.iter())
+    if hint_parts == 0
+        && let Some(stage) = board.stage()
     {
-        if len == 0 {
-            continue;
-        }
-        let Some(items) = row.get(..len) else { continue };
-        let Some(dst) = groups_buf.get_mut(group_count) else { break };
-        let extra = u16::try_from(total.saturating_sub(u32::try_from(len).unwrap_or(0))).unwrap_or(u16::MAX);
-        *dst = blaze_screen::ActiveGroupRef { kind, items, extra };
-        group_count += 1;
+        _ = hint_buf.write_str(stage_hint_name(stage));
     }
+    if !hint_buf.as_str().is_empty() {
+        out.set_top_root_cause(hint_buf.as_str());
+    }
+    true
+}
 
-    let groups = groups_buf.get(..group_count).unwrap_or(&[]);
+/// Publish the board's live full-screen adaptive [`blaze_screen::DashboardSnapshot`] (all 7
+/// phases, up to 64 active worker lanes, active crates, slowest completed items, process
+/// footprint, and diagnostic counts) to `live`.
+pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
+    let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+    if !fill_dashboard_snapshot(board, now, &mut snap) {
+        return;
+    }
+    let progress_cap = check_progress_cap(board);
     live.see(blaze_screen::Step::ProgressCap(progress_cap));
-    live.see(blaze_screen::Step::Activity(blaze_screen::Activity {
-        verb: "checking",
-        progress,
-        active: grouped.active,
-        hint,
-        groups,
-    }));
+    if snap.total_workers > 0 {
+        live.see(blaze_screen::Step::Workers(snap.total_workers));
+    }
+    live.see(blaze_screen::Step::Dashboard(&snap));
 }
 
 /// Restores `Board::slots_active` on scope exit (including unwinds).
@@ -1149,6 +1346,13 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     if text.is_refused() {
         let _ = writeln!(text, "(the status passed {TEXT} bytes: cut here)");
     }
+    if let Heading::Stopped { .. } = heading
+        && err.is_terminal()
+    {
+        // Leave alternate screen before writing the stopped status so the report lands on the
+        // primary screen and remains visible after exit.
+        _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
+    }
     if let Err(why) = put(cx, root, err, text.as_str().as_bytes()) {
         let mut said = FixedString::<512>::new();
         let _ = writeln!(said, "engine-check: the status was not written: {why}");
@@ -1156,6 +1360,9 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
         let _ = err.write_all(cx, said.as_str().as_bytes());
     }
     if let Heading::Stopped { .. } = heading {
+        // Emergency restore immediately before StopStalled exit so the terminal is NEVER left
+        // stuck in alt-screen even if the ticker raced between `put` and `host.exit`.
+        _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
         match host {
             Some(host) => host.exit(blaze_core::exit::Exit::StopStalled.code()),
             None => {

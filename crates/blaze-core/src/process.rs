@@ -351,17 +351,6 @@ pub(crate) fn start(
     let procs = cgroup.as_ref().map(crate::cgroup::Cgroup::procs);
     #[cfg(not(target_os = "linux"))]
     let procs = None;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if let Some(bytes) = command.memory {
-        return Err(removing(io::Error::new(
-            io::ErrorKind::Unsupported,
-            // alloc: an error path.
-            format!(
-                "{}: no limit of {bytes} bytes can be held on this system",
-                command.program.display()
-            ),
-        )));
-    }
     let spawned = spawn::spawn(&program, !command.stdin.is_empty(), procs).map_err(|error| {
         removing(io::Error::new(
             error.kind(),
@@ -378,8 +367,6 @@ pub(crate) fn start(
         Some(bytes) => Limit::Footprint(crate::footprint::Watch::start(pid, bytes)),
         None => Limit::None,
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let limit = Limit::None;
     let listed = Listed::new(pid, n, &command.program);
     Ok(Started {
         pid,
@@ -458,12 +445,10 @@ impl Finish {
             true => (None, Some(proc::WTERMSIG(status))),
             false => (Some(proc::WEXITSTATUS(status)), None),
         };
-        let max_rss = u64::try_from(rusage.ru_maxrss).unwrap_or(0);
-        // Kibibytes on Linux, bytes on Apple's systems.
-        let peak_rss = if cfg!(target_os = "macos") { max_rss } else { max_rss * 1024 };
+        let (peak_rss, user, system, minor_faults, major_faults, voluntary_switches, involuntary_switches) =
+            rusage_fields(&rusage);
         let peak_memory = peak_rss.max(limited);
         if crate::reaped::observed() {
-            let count = |it: core::ffi::c_long| u64::try_from(it).unwrap_or(0);
             crate::reaped::report(&crate::reaped::Reaped {
                 pid: u32::try_from(pid).unwrap_or(0),
                 program: &self.command.program,
@@ -472,13 +457,13 @@ impl Finish {
                 executed: self.executed,
                 exited: Instant::now(),
                 sandbox: self.sandbox,
-                user: cpu(rusage.ru_utime),
-                system: cpu(rusage.ru_stime),
+                user,
+                system,
                 peak_rss,
-                minor_faults: count(rusage.ru_minflt),
-                major_faults: count(rusage.ru_majflt),
-                voluntary_switches: count(rusage.ru_nvcsw),
-                involuntary_switches: count(rusage.ru_nivcsw),
+                minor_faults,
+                major_faults,
+                voluntary_switches,
+                involuntary_switches,
                 code,
                 signal,
             });
@@ -503,17 +488,39 @@ impl Finish {
     }
 }
 
-/// A `timeval` of CPU time, as a duration: none for the negative values no kernel gives.
-fn cpu(it: libc::timeval) -> Duration {
-    let secs = u64::try_from(it.tv_sec).unwrap_or(0);
-    let micros = u32::try_from(it.tv_usec).unwrap_or(0);
+/// CPU time as a duration: none for negative values no kernel gives.
+fn cpu_duration(sec: i64, usec: i64) -> Duration {
+    let secs = u64::try_from(sec).unwrap_or(0);
+    let micros = u32::try_from(usec).unwrap_or(0);
     Duration::from_secs(secs) + Duration::from_micros(u64::from(micros))
+}
+
+/// Extracts `(peak_rss, user, system, minor_faults, major_faults, nvcsw, nivcsw)` from `rusage`.
+#[cfg(target_os = "linux")]
+fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, Duration, u64, u64, u64, u64) {
+    let count = |it: i64| u64::try_from(it).unwrap_or(0);
+    let peak_rss = count(rusage.max_rss_kb) * 1024;
+    let user = cpu_duration(rusage.user[0], rusage.user[1]);
+    let system = cpu_duration(rusage.system[0], rusage.system[1]);
+    // `rest` is `ru_ixrss`..=`ru_nivcsw`: minflt=3, majflt=4, nvcsw=11, nivcsw=12.
+    (peak_rss, user, system, count(rusage.rest[3]), count(rusage.rest[4]), count(rusage.rest[11]), count(rusage.rest[12]))
+}
+
+/// Extracts `(peak_rss, user, system, minor_faults, major_faults, nvcsw, nivcsw)` from `rusage`.
+#[cfg(target_os = "macos")]
+fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, Duration, u64, u64, u64, u64) {
+    let count = |it: i64| u64::try_from(it).unwrap_or(0);
+    let peak_rss = count(rusage.max_rss_bytes);
+    let user = cpu_duration(rusage.user.sec, i64::from(rusage.user.usec));
+    let system = cpu_duration(rusage.system.sec, i64::from(rusage.system.usec));
+    // `rest` is `ru_nswap`..=`ru_nivcsw`: nvcsw=6, nivcsw=7.
+    (peak_rss, user, system, count(rusage.minflt), count(rusage.majflt), count(rusage.rest[6]), count(rusage.rest[7]))
 }
 
 /// Reaps `pid`, waiting until it has exited: its status and what it used. The one reap of a
 /// child [`start`] made: it leaves [`unreaped`]'s list here, reaped, or found reaped already
 /// (`ECHILD`, which names the second reap as the error it is).
-pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, libc::rusage)> {
+pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix::thread::rusage)> {
     // On Linux a `wait4(WNOHANG)`, and where the child still runs, its exit waited for on the
     // thread's wait ring (`IORING_OP_WAITID`, leaving it unreaped) before that reap.
     #[cfg(target_os = "linux")]

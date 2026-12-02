@@ -103,6 +103,31 @@ impl JitConfig {
         }
     }
 
+    /// Core-scaled bounded configuration: reserves 1 core for the child/coordinator, scales
+    /// Tier-0 baseline workers up to `max_workers`, reserves >= 1 Demand worker when
+    /// `compile_workers >= 2`, and scales `max_speculative_queued` to 8x workers within `[64, 512]`
+    /// (Rule 18).
+    pub fn for_cores(avail_cores: usize, max_workers: usize, demand_bound: Nanos) -> JitConfig {
+        let cap = max_workers.clamp(1, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        let compile_workers_usize = avail_cores.saturating_sub(1).clamp(1, cap);
+        let compile_workers = u32::try_from(compile_workers_usize).unwrap_or(u32::MAX);
+        let tier_up_workers = if avail_cores <= 2 {
+            0
+        } else {
+            u32::try_from((avail_cores / 6).clamp(1, 3)).unwrap_or(3)
+        };
+        let reserve_demand_workers = if compile_workers >= 2 { 1 } else { 0 };
+        let max_speculative_queued = compile_workers_usize.saturating_mul(8).clamp(64, 512);
+        JitConfig {
+            compile_workers,
+            tier_up_workers,
+            reserve_demand_workers,
+            max_speculative_queued,
+            max_tier_up_inflight: 32,
+            demand_bound,
+        }
+    }
+
     const fn effective_reserve(self) -> usize {
         if self.compile_workers < 2 {
             return 0;
@@ -1432,7 +1457,7 @@ mod tests {
     use std::fmt;
 
     use blaze_own::{AVec, Vec};
-    use blaze_sim::{Broken, Config, Tape, controls, plants};
+    use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 
     use super::*;
 
@@ -1446,6 +1471,7 @@ mod tests {
         MissingTierUpReply { run: u32, sym: u8 },
         WorkerOverbooked { worker: u32 },
         InvalidDeadlineTimeout { asked_at: u64, failed_at: u64, bound: u64 },
+        MissingFinishSpeculative { expected: usize, got: usize },
     }
 
     impl fmt::Display for JitBroken {
@@ -1477,6 +1503,9 @@ mod tests {
                 }
                 JitBroken::InvalidDeadlineTimeout { asked_at, failed_at, bound } => {
                     write!(f, "waiter timed out early: asked_at={asked_at}, failed_at={failed_at}, bound={bound}")
+                }
+                JitBroken::MissingFinishSpeculative { expected, got } => {
+                    write!(f, "expected {expected} FinishSpeculative effects, observed {got}")
                 }
             }
         }
@@ -2126,5 +2155,332 @@ mod tests {
                 why: DemandFailWhy::Overran { bound: Nanos(150) },
             }]
         );
+    }
+
+    fn sym_u16(id: u16) -> Symbol {
+        let mut bytes = [0u8; 32];
+        let le = id.to_le_bytes();
+        bytes[0] = le[0];
+        bytes[1] = le[1];
+        Symbol(bytes)
+    }
+
+    #[test]
+    fn jit_config_for_cores_18_core_and_bounds() {
+        let bound = Nanos(180_000_000_000);
+        let mac18 = JitConfig::for_cores(18, 256, bound);
+        assert_eq!(mac18.compile_workers, 17);
+        assert_eq!(mac18.tier_up_workers, 3);
+        assert_eq!(mac18.reserve_demand_workers, 1);
+        assert_eq!(mac18.max_speculative_queued, 136);
+        assert_eq!(mac18.max_tier_up_inflight, 32);
+        assert_eq!(mac18.demand_bound, bound);
+
+        let tiny1 = JitConfig::for_cores(1, 256, bound);
+        assert_eq!(tiny1.compile_workers, 1);
+        assert_eq!(tiny1.tier_up_workers, 0);
+        assert_eq!(tiny1.reserve_demand_workers, 0);
+        assert_eq!(tiny1.max_speculative_queued, 64);
+
+        let tiny2 = JitConfig::for_cores(2, 256, bound);
+        assert_eq!(tiny2.compile_workers, 1);
+        assert_eq!(tiny2.tier_up_workers, 0);
+        assert_eq!(tiny2.reserve_demand_workers, 0);
+        assert_eq!(tiny2.max_speculative_queued, 64);
+
+        let small3 = JitConfig::for_cores(3, 256, bound);
+        assert_eq!(small3.compile_workers, 2);
+        assert_eq!(small3.tier_up_workers, 1);
+        assert_eq!(small3.reserve_demand_workers, 1);
+        assert_eq!(small3.max_speculative_queued, 64);
+
+        let server128 = JitConfig::for_cores(128, 256, bound);
+        assert_eq!(server128.compile_workers, 127);
+        assert_eq!(server128.tier_up_workers, 3);
+        assert_eq!(server128.reserve_demand_workers, 1);
+        assert_eq!(server128.max_speculative_queued, 512);
+
+        let capped = JitConfig::for_cores(18, 4, bound);
+        assert_eq!(capped.compile_workers, 4);
+        assert_eq!(capped.tier_up_workers, 3);
+        assert_eq!(capped.reserve_demand_workers, 1);
+        assert_eq!(capped.max_speculative_queued, 64);
+
+        let zero_cap = JitConfig::for_cores(0, 0, bound);
+        assert_eq!(zero_cap.compile_workers, 1);
+        assert_eq!(zero_cap.tier_up_workers, 0);
+        assert_eq!(zero_cap.reserve_demand_workers, 0);
+        assert_eq!(zero_cap.max_speculative_queued, 64);
+    }
+
+    fn eighteen_core_saturation_case(tape: &Tape, plant: JitPlant) -> Result<(), Broken<JitBroken>> {
+        let bound_ns = tape.range(100..400, "demand_bound") * 10;
+        let cfg = JitConfig::for_cores(18, 256, Nanos(bound_ns));
+        let cw = usize::try_from(cfg.compile_workers).expect("small");
+        let max_spec_workers = cw - cfg.effective_reserve();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sched = JitScheduler::new_planted(cfg, plant, alloc).map_err(harness)?;
+        let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+
+        let run = RunId(0);
+        let mut compile_busy: std::vec::Vec<Option<(Symbol, JobClass)>> = vec![None; cw];
+        let mut pending_waiters: BTreeMap<(u64, [u8; 32]), u64> = BTreeMap::new();
+        let mut answered_waiters: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
+        let mut spec_finished = 0usize;
+        let mut spec_completed_ok = 0usize;
+        let mut now = 0u64;
+        let mut next_thread = 1u64;
+
+        // 1. Saturate the 18-core pool with a PGO speculative burst (> 16 workers, up to > 136 queue).
+        let burst = u16::try_from(tape.range(24..170, "spec_burst")).expect("small");
+        for i in 0..burst {
+            now += tape.below(3, "dt_spec");
+            let weight = tape.range(1..2000, "pgo_weight");
+            effects.clear();
+            sched
+                .step(
+                    JitEvent::EnqueueSpeculative {
+                        run,
+                        symbol: sym_u16(i + 1),
+                        weight,
+                        now: Nanos(now),
+                    },
+                    &mut effects,
+                )
+                .map_err(harness)?;
+            for eff in effects.iter().copied() {
+                if let JitEffect::DispatchCompile { worker, run: _, symbol, class } = eff {
+                    let w_idx = usize::try_from(worker.0).expect("small");
+                    let slot = compile_busy
+                        .get_mut(w_idx)
+                        .ok_or_else(|| harness("invalid compile worker"))?;
+                    if slot.is_some() {
+                        return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                    }
+                    *slot = Some((symbol, class));
+                }
+            }
+            if sched.speculative_busy() > max_spec_workers {
+                return Err(broke(JitBroken::DemandStarved {
+                    compile_workers: cfg.compile_workers,
+                    busy_spec: sched.speculative_busy(),
+                    idle: sched.compile_idle_count(),
+                }));
+            }
+        }
+
+        if sched.speculative_busy() != max_spec_workers || sched.compile_idle_count() < 1 {
+            return Err(broke(JitBroken::DemandStarved {
+                compile_workers: cfg.compile_workers,
+                busy_spec: sched.speculative_busy(),
+                idle: sched.compile_idle_count(),
+            }));
+        }
+
+        // 2. Interleave fresh DemandTraps with random worker completions while saturated.
+        let mut next_demand_sym = 1000u16;
+        let interleave_steps = usize::try_from(tape.range(12..40, "interleave_steps")).expect("small");
+        for step_idx in 0..interleave_steps {
+            now += tape.below(5, "dt_step");
+            effects.clear();
+            let do_demand = step_idx == 0 || tape.one_in(4, "inject_demand");
+            if do_demand {
+                let d_sym = sym_u16(next_demand_sym);
+                next_demand_sym += 1;
+                let tid = next_thread;
+                next_thread += 1;
+                let waiter = Waiter {
+                    run,
+                    thread: ThreadId(tid),
+                    slot: Some(SlotId(u32::from(next_demand_sym))),
+                    asked_at: Nanos(now),
+                };
+                let demand_idle_before = sched.demand_busy() == 0;
+                pending_waiters.insert((tid, d_sym.0), now);
+                sched
+                    .step(JitEvent::DemandTrap { run, symbol: d_sym, waiter }, &mut effects)
+                    .map_err(harness)?;
+                let mut dispatched_demand = false;
+                for eff in effects.iter().copied() {
+                    if let JitEffect::DispatchCompile { worker, run: _, symbol, class } = eff {
+                        let w_idx = usize::try_from(worker.0).expect("small");
+                        let slot = compile_busy
+                            .get_mut(w_idx)
+                            .ok_or_else(|| harness("invalid compile worker"))?;
+                        if slot.is_some() {
+                            return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                        }
+                        *slot = Some((symbol, class));
+                        if symbol == d_sym && class == JobClass::Demand {
+                            dispatched_demand = true;
+                        }
+                    }
+                }
+                if demand_idle_before && !dispatched_demand {
+                    return Err(broke(JitBroken::DemandStarved {
+                        compile_workers: cfg.compile_workers,
+                        busy_spec: sched.speculative_busy(),
+                        idle: sched.compile_idle_count(),
+                    }));
+                }
+            } else {
+                let busy_workers: std::vec::Vec<usize> = compile_busy
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.map(|_| i))
+                    .collect();
+                if let Some(&w) = tape.pick(&busy_workers, "finish_worker") {
+                    let (s, class) = compile_busy[w].take().expect("busy");
+                    if class == JobClass::Speculative {
+                        spec_completed_ok += 1;
+                    }
+                    sched
+                        .step(
+                            JitEvent::CompileFinished {
+                                worker: JitWorkerId(u32::try_from(w).expect("small")),
+                                run,
+                                symbol: s,
+                                ok: true,
+                                now: Nanos(now),
+                            },
+                            &mut effects,
+                        )
+                        .map_err(harness)?;
+                    for eff in effects.iter().copied() {
+                        match eff {
+                            JitEffect::DispatchCompile { worker, run: _, symbol, class } => {
+                                let w_idx = usize::try_from(worker.0).expect("small");
+                                let slot = compile_busy
+                                    .get_mut(w_idx)
+                                    .ok_or_else(|| harness("invalid compile worker"))?;
+                                if slot.is_some() {
+                                    return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                                }
+                                *slot = Some((symbol, class));
+                            }
+                            JitEffect::FinishSpeculative { .. } => {
+                                spec_finished += 1;
+                            }
+                            JitEffect::WakeWaiter { run: _, symbol, waiter } => {
+                                let wk = (waiter.thread.0, symbol.0);
+                                if !answered_waiters.insert(wk) {
+                                    return Err(broke(JitBroken::DoubleAnswer {
+                                        run: run.0,
+                                        thread: waiter.thread.0,
+                                        sym: symbol.0[0],
+                                    }));
+                                }
+                                pending_waiters.remove(&wk);
+                            }
+                            JitEffect::SettleDemand { .. }
+                            | JitEffect::FailDemand { .. }
+                            | JitEffect::AbandonSpeculative { .. }
+                            | JitEffect::EvictSpeculative { .. }
+                            | JitEffect::AbandonQueued { .. }
+                            | JitEffect::ResumeBlockedDemand { .. }
+                            | JitEffect::DispatchTierUp { .. }
+                            | JitEffect::EmitTierUpReady { .. }
+                            | JitEffect::EmitTierUpSkip { .. } => {}
+                        }
+                    }
+                }
+            }
+
+            if sched.speculative_busy() > max_spec_workers {
+                return Err(broke(JitBroken::DemandStarved {
+                    compile_workers: cfg.compile_workers,
+                    busy_spec: sched.speculative_busy(),
+                    idle: sched.compile_idle_count(),
+                }));
+            }
+        }
+
+        // 3. Drain all remaining busy/queued workers to completion.
+        let mut drain_guard = 0usize;
+        while compile_busy.iter().any(Option::is_some) {
+            drain_guard += 1;
+            if drain_guard > 1_000 {
+                return Err(harness("18-core saturation drain exceeded 1000 iterations"));
+            }
+            now += 1;
+            effects.clear();
+            let w = compile_busy.iter().position(Option::is_some).expect("busy");
+            let (s, class) = compile_busy[w].take().expect("busy");
+            if class == JobClass::Speculative {
+                spec_completed_ok += 1;
+            }
+            sched
+                .step(
+                    JitEvent::CompileFinished {
+                        worker: JitWorkerId(u32::try_from(w).expect("small")),
+                        run,
+                        symbol: s,
+                        ok: true,
+                        now: Nanos(now),
+                    },
+                    &mut effects,
+                )
+                .map_err(harness)?;
+            for eff in effects.iter().copied() {
+                match eff {
+                    JitEffect::DispatchCompile { worker, run: _, symbol, class } => {
+                        let w_idx = usize::try_from(worker.0).expect("small");
+                        let slot = compile_busy
+                            .get_mut(w_idx)
+                            .ok_or_else(|| harness("invalid compile worker"))?;
+                        if slot.is_some() {
+                            return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                        }
+                        *slot = Some((symbol, class));
+                    }
+                    JitEffect::FinishSpeculative { .. } => {
+                        spec_finished += 1;
+                    }
+                    JitEffect::WakeWaiter { run: _, symbol, waiter } => {
+                        let wk = (waiter.thread.0, symbol.0);
+                        if !answered_waiters.insert(wk) {
+                            return Err(broke(JitBroken::DoubleAnswer {
+                                run: run.0,
+                                thread: waiter.thread.0,
+                                sym: symbol.0[0],
+                            }));
+                        }
+                        pending_waiters.remove(&wk);
+                    }
+                    JitEffect::SettleDemand { .. }
+                    | JitEffect::FailDemand { .. }
+                    | JitEffect::AbandonSpeculative { .. }
+                    | JitEffect::EvictSpeculative { .. }
+                    | JitEffect::AbandonQueued { .. }
+                    | JitEffect::ResumeBlockedDemand { .. }
+                    | JitEffect::DispatchTierUp { .. }
+                    | JitEffect::EmitTierUpReady { .. }
+                    | JitEffect::EmitTierUpSkip { .. } => {}
+                }
+            }
+            if sched.speculative_busy() > max_spec_workers {
+                return Err(broke(JitBroken::DemandStarved {
+                    compile_workers: cfg.compile_workers,
+                    busy_spec: sched.speculative_busy(),
+                    idle: sched.compile_idle_count(),
+                }));
+            }
+        }
+
+        if let Some((&(tid, s), _)) = pending_waiters.iter().next() {
+            return Err(broke(JitBroken::LostWaiter { run: run.0, thread: tid, sym: s[0] }));
+        }
+        if spec_finished == 0 || spec_finished != spec_completed_ok {
+            return Err(broke(JitBroken::MissingFinishSpeculative {
+                expected: spec_completed_ok,
+                got: spec_finished,
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jit_scheduler_18_core_speculative_saturation_dst() {
+        check(Config::cases(64), |tape| eighteen_core_saturation_case(tape, JitPlant::None));
     }
 }

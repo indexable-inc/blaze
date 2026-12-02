@@ -1,16 +1,17 @@
 ---
 status: plan
-summary: The grants and typed protocol every compile-time run is answered through (crates/blaze-roots, crates/blaze-comptime) and the native run's C-name system layer (crates/blaze-comptime-sys), built; the path today is wasm64 under in-process Wasmtime, so the native run is built, not wired. Left to build - the wasm hosts answering through the same host machine.
+summary: The grants and typed protocol every compile-time run is answered through (crates/blaze-roots, crates/blaze-comptime) and the native run's zero-`unsafe` instrumented `std` system layer (crates/blaze-comptime-sys), built for direct native host proc macros and build scripts plus allowlisted `unsafe` / OS confinement / micro-VM. Left to build - routing every native host sandbox through the same host machine.
 date: 2026-11-20
 ---
 # Compile-time code: grants and protocol
 
 Today blaze compiles proc-macro crates and pure-Rust build scripts itself to native host modules
-(`crates/blaze-cli/src/native_module_compile.rs`) and runs them through
-`crates/blaze-proc-macro/src/native_bridge.rs` (superseding the earlier wasm64/Wasmtime runtime).
-Native tools and C-linking build scripts are the remaining gap and go to the hypervisor micro-VM
-sandbox. This doc holds what every route shares: what a run may reach, how it asks, and what keys
-its record.
+(`crates/blaze-cli/src/native_module_compile.rs`) linked against zero-`unsafe` safe-Rust
+instrumented `std` (`crates/blaze-comptime-sys`) and runs them directly in-process via
+`crates/blaze-proc-macro/src/host.rs` and `crates/blaze-proc-macro/src/script.rs`. Code requiring
+`unsafe` (via an explicit allowlist) or native tools and C-linking build scripts runs under OS
+confinement (Seatbelt / Landlock + seccomp) or blaze's hypervisor micro-VM sandbox. This doc
+holds what every route shares: what a run may reach, how it asks, and what keys its record.
 
 Paths below are under the tree root; `pm/` is `crates/blaze-proc-macro/src`.
 
@@ -28,11 +29,10 @@ Paths below are under the tree root; `pm/` is `crates/blaze-proc-macro/src`.
   call, or refused with the real errno; a name not in the table is refused when the record is
   bound, never bound to the real C library. Its core (`sys.rs`) is a sans-IO machine over the
   guest machine.
-- The native run itself (`crates/blaze-launcher/src/comptime.rs`, `pm/native_script.rs`) and the
-  wasm-against-native adapter (`pm/comptime_equal.rs`) are built, not wired: only their tests
-  call them. There is no native proc-macro route: `pm/native_bridge.rs` (the host's
-  rust-analyzer proc-macro server) is deleted, and a proc-macro crate with no wasm module is
-  refused by name.
+- The native run itself (`crates/blaze-launcher/src/comptime.rs`, `pm/host.rs`,
+  `pm/native_script.rs`) executes blaze-compiled native modules directly under explicit grants.
+  There is no external rust-analyzer proc-macro server route, and a proc-macro crate with no
+  compiled module is refused by name.
 
 ## The grants
 
@@ -51,7 +51,7 @@ apply as well (`Event::Retired`, `Fuel { instructions, cpu_ns, calls }`). Fuel i
 so its inexactness is harmless: it decides only whether a run is stopped, and a stopped run
 leaves no record. `RLIMIT_CPU` one second above is the kernel's own wall. The seed is BLAKE3's derivation
 of the call's key; the random stream is the keyed extendable output; the clock is fixed at 0, as
-the wasm host answers today.
+the comptime host answers today.
 
 **Refusals.** A call outside the grants is answered with the error the real system gives a process
 that lacks the thing (`ENOENT` for a path, `ENOTSUP` for a thread or a socket, `EROFS` for a
@@ -72,12 +72,12 @@ clock need no entry: both are functions of the key.
 
 ## Left to build
 
-The wasm hosts (`pm/sandbox.rs` for a macro, `pm/script_sandbox.rs` for a script, and the wasm64
-host) answer their imports from their own code and build their own read lists. The design: each
-import becomes a `Call` served by blaze-comptime's host machine, so every route has one grants
-model, one refusal rule and one read list. Oracle: every expansion and script output of tempo
-byte-equal before and after, and the read lists equal under the adapter. It deletes the
-sandboxes' own answering code and read-list builders.
+The sandbox hosts (`pm/sandbox.rs` for a macro and `pm/script_sandbox.rs` for a script) still
+answer some calls from their own code and build their own read lists. The design: every call
+becomes a `Call` served by blaze-comptime's host machine, so every route has one grants model,
+one refusal rule and one read list. Oracle: every expansion and script output of tempo byte-equal
+before and after, and the read lists equal. It deletes the sandboxes' own answering code and
+read-list builders.
 
 ## Decided (owner, 2026-11-20)
 

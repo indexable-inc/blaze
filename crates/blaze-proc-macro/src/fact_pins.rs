@@ -106,18 +106,16 @@ fn owned_pin<'a>(error: FactPinsError<'_>, alloc: Alloc<'a>) -> CommandPinsError
 }
 
 /// The kernel's release, as `uname -r` prints it.
-#[allow(unsafe_code)]
 fn kernel_release<'a>(alloc: Alloc<'a>) -> Result<AString<'a>, CommandPinsError<'a>> {
-    // SAFETY: `utsname` is arrays of C chars only, so all zero bytes is a valid value; `uname`
-    // writes NUL-terminated strings into the struct it is given and keeps no pointer to it.
-    let mut name: libc::utsname = unsafe { core::mem::zeroed() };
-    // SAFETY: `name` is a live, writable `utsname` for the whole call.
-    if unsafe { libc::uname(&mut name) } != 0 {
-        return Err(CommandPinsError::KernelRelease { error: std::io::Error::last_os_error() });
-    }
+    let name = blaze_sys::posix::thread::system_name()
+        .map_err(|errno| CommandPinsError::KernelRelease { error: std::io::Error::from_raw_os_error(i32::from(errno.raw())) })?;
     let mut bytes: AVec<'a, u8> = Vec::new_in(alloc);
-    for c in name.release.iter().take_while(|c| **c != 0) {
-        bytes.push(*c as u8);
+    for &c in name.release.iter() {
+        let byte = c as u8;
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
     }
     let text = core::str::from_utf8(&bytes)
         .map_err(|_| CommandPinsError::KernelRelease { error: std::io::Error::from(std::io::ErrorKind::InvalidData) })?;

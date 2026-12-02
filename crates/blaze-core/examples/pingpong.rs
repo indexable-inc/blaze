@@ -10,21 +10,17 @@ use std::time::{Duration, Instant};
 use crate::affinity::pin;
 
 /// Pinning the calling thread to a CPU: `sched_setaffinity`, which std does not offer.
-#[allow(unsafe_code, reason = "sched_setaffinity and the cpu_set_t it reads")]
 mod affinity {
     /// The calling thread pinned to `cpu` (Linux; elsewhere nothing).
     pub(crate) fn pin(cpu: usize) {
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: `cpu_set_t` is an array of integers, valid as all-zero bytes.
-            let mut set: libc::cpu_set_t = unsafe { core::mem::zeroed() };
-            // SAFETY: `CPU_SET` indexes `set.bits` with Rust's bounds check, so a `cpu` past
-            // `CPU_SETSIZE` panics rather than writing out of bounds.
-            unsafe { libc::CPU_SET(cpu, &mut set) };
-            // SAFETY: `&set` is a live `cpu_set_t` of the size passed, read and not kept by the
-            // call.
-            let pinned = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) };
-            assert_eq!(pinned, 0, "pinning to CPU {cpu}");
+            use blaze_sys::posix::thread::{cpu_set_t, set_affinity};
+
+            let mut set = cpu_set_t::EMPTY;
+            set.insert(cpu);
+            let pinned = set_affinity(&set);
+            assert!(pinned.is_ok(), "pinning to CPU {cpu}: {pinned:?}");
         }
         #[cfg(not(target_os = "linux"))]
         let _ = cpu;

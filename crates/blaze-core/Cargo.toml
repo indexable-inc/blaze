@@ -36,13 +36,9 @@ blaze-base64.workspace = true
 # FSEvents cookie folder (`blaze_paths::checkout::FSEVENTS`).
 blaze-paths.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
-# The one home of system calls (docs/v2/plan/design/sys.md): the drivers move onto it call by
-# call, and `libc` above goes when the last has. On macOS its table of calls resolved at first
-# use (`blaze_sys::macos::cold`). On Windows its declarations of the system DLLs' exports
-# (`blaze_sys::windows`, D180).
+# The one home of system calls (docs/v2/plan/design/sys.md): direct syscalls on Linux,
+# libSystem/Mach (`blaze_sys::macos::cold`) on macOS, and system DLL declarations
+# (`blaze_sys::windows`, D180) on Windows.
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blaze-sys.workspace = true
 

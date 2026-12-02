@@ -56,12 +56,7 @@ use blaze_sys::{Errno, Fd, Timespec};
 
 use super::RunModeError;
 
-#[cfg(target_os = "macos")]
 type SignalInfo = os::siginfo_t;
-// This handler also reports signals sent by a process. The kernel-form si_addr accessor
-// requires a fault delivery, whereas the existing Linux report reads the word for either.
-#[cfg(target_os = "linux")]
-type SignalInfo = libc::siginfo_t;
 
 /// What a placement row holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

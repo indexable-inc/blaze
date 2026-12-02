@@ -76,6 +76,9 @@ pub struct GrantSpec<'a> {
     pub all: bool,
     /// Policy flag permitting `unsafe` code (`"allow_unsafe": true`).
     pub allow_unsafe: bool,
+    /// Explicit package allowlist entries (`pkg` or `pkg@version`) permitted to run `unsafe`
+    /// build scripts or proc-macros (`--allow-unsafe-script` / `"allow_unsafe_scripts": [...]`).
+    pub allow_unsafe_scripts: AVec<'a, AString<'a>>,
     /// Read any filesystem path (`"fs": "ro"` / `--grant fs=ro` / `--grant fs-read`).
     pub fs_all_ro: bool,
     /// Read and write any filesystem path (`"fs": true` / `"fs": "rw"` / `--grant fs` / `--grant fs=rw`).
@@ -343,6 +346,7 @@ impl<'a> GrantSpec<'a> {
         GrantSpec {
             all: false,
             allow_unsafe: false,
+            allow_unsafe_scripts: AVec::new_in(alloc),
             fs_all_ro: false,
             fs_all_rw: false,
             fs_all_wo: false,
@@ -463,6 +467,14 @@ impl<'a> GrantSpec<'a> {
         Ok(())
     }
 
+    /// Validates and adds one `--allow-unsafe-script=<pkg[@version]>` entry into `self`
+    /// (deduplicating repeated entries while preserving order).
+    pub fn allow_unsafe_script(&mut self, raw: &str) -> Result<(), GrantSpecError> {
+        let _ = parse_unsafe_script_entry(raw)?;
+        let alloc = self.allocator();
+        push_unique(&mut self.allow_unsafe_scripts, raw, alloc)
+    }
+
     /// Additively merges `other` into `self` (deduplicating repeated entries while preserving order).
     ///
     /// Clock merge is monotone: [`TimeGrant::Live`] dominates [`TimeGrant::Fixed`]; two fixed
@@ -483,6 +495,7 @@ impl<'a> GrantSpec<'a> {
         merge_time(&mut self.time, other.time);
 
         let alloc = self.allocator();
+        extend_unique_infallible(&mut self.allow_unsafe_scripts, &other.allow_unsafe_scripts, alloc);
         extend_unique_infallible(&mut self.fs_ro, &other.fs_ro, alloc);
         extend_unique_infallible(&mut self.fs_rw, &other.fs_rw, alloc);
         extend_unique_infallible(&mut self.fs_wo, &other.fs_wo, alloc);
@@ -496,6 +509,7 @@ impl<'a> GrantSpec<'a> {
     /// exceeds [`MAX_ARRAY_ITEMS`].
     pub fn try_merge(&mut self, other: &GrantSpec<'_>) -> Result<(), GrantSpecError> {
         let alloc = self.allocator();
+        extend_unique(&mut self.allow_unsafe_scripts, &other.allow_unsafe_scripts, alloc)?;
         extend_unique(&mut self.fs_ro, &other.fs_ro, alloc)?;
         extend_unique(&mut self.fs_rw, &other.fs_rw, alloc)?;
         extend_unique(&mut self.fs_wo, &other.fs_wo, alloc)?;
@@ -547,6 +561,9 @@ impl<'a> GrantSpec<'a> {
         }
         for prog in &self.proc {
             validate_proc_target(prog.as_str())?;
+        }
+        for entry in &self.allow_unsafe_scripts {
+            let _ = parse_unsafe_script_entry(entry.as_str())?;
         }
         let encoded_time = match self.time {
             None => None,
@@ -721,6 +738,46 @@ fn validate_fs_path(field: &'static str, path: &str) -> Result<(), GrantSpecErro
 
 fn validate_proc_target(prog: &str) -> Result<(), GrantSpecError> {
     validate_wire_value("proc", prog)
+}
+
+/// Parses and validates a single `--allow-unsafe-script` / `"allow_unsafe_scripts"` entry of the
+/// form `<pkg>` or `<pkg>@<version>`, returning `(package, Option<version>)`.
+pub fn parse_unsafe_script_entry(raw: &str) -> Result<(&str, Option<&str>), GrantSpecError> {
+    validate_wire_value("allow_unsafe_scripts", raw)?;
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(GrantSpecError::InvalidValue {
+            field: "allow_unsafe_scripts",
+            reason: "package allowlist entry must not contain whitespace",
+            got: trunc_fixed(raw),
+        });
+    }
+    let (pkg, version) = match raw.split_once('@') {
+        Some((pkg, ver)) => (pkg, Some(ver)),
+        None => (raw, None),
+    };
+    if blaze_manifest::names::package_name(pkg).is_err() {
+        return Err(GrantSpecError::InvalidValue {
+            field: "allow_unsafe_scripts",
+            reason: "invalid Cargo package name before optional `@version`",
+            got: trunc_fixed(raw),
+        });
+    }
+    if let Some(ver) = version {
+        if ver.is_empty()
+            || ver.contains('@')
+            || !ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || !ver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        {
+            return Err(GrantSpecError::InvalidValue {
+                field: "allow_unsafe_scripts",
+                reason: "invalid package version after `@` (expected `pkg@version`)",
+                got: trunc_fixed(raw),
+            });
+        }
+    }
+    Ok((pkg, version))
 }
 
 fn validate_env_pattern(entry: &str) -> Result<(), GrantSpecError> {
@@ -1077,6 +1134,14 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                 "allow_unsafe" => {
                     mark_seen(&mut seen_mask, 1 << 1, "grants", "allow_unsafe")?;
                     spec.allow_unsafe = self.parse_bool_for("allow_unsafe")?;
+                }
+                "allow_unsafe_scripts" => {
+                    mark_seen(&mut seen_mask, 1 << 8, "grants", "allow_unsafe_scripts")?;
+                    self.parse_string_array(
+                        "allow_unsafe_scripts",
+                        &mut spec.allow_unsafe_scripts,
+                        |s| parse_unsafe_script_entry(s).map(|_| ()),
+                    )?;
                 }
                 "fs" => {
                     mark_seen(&mut seen_mask, 1 << 2, "grants", "fs")?;
@@ -1817,7 +1882,8 @@ mod tests {
 
     use super::{
         GrantSpec, GrantSpecError, GrantToken, GrantsInput, LoadGrantsError, TimeGrant,
-        classify_grants_input, load_grants_spec_with, parse_grants_json, wire,
+        classify_grants_input, load_grants_spec_with, parse_grants_json, parse_unsafe_script_entry,
+        wire,
     };
 
     fn alloc() -> Alloc<'static> {
@@ -2264,5 +2330,37 @@ mod tests {
         )
         .expect_err("io error");
         assert_eq!(err, LoadGrantsError::Read("ENOENT"));
+    }
+
+    #[test]
+    fn allow_unsafe_scripts_parses_merges_and_validates() {
+        let mut spec = parse_grants_json(
+            r#"{"allow_unsafe_scripts": ["cc", "ring@0.17.8"]}"#,
+            alloc(),
+        )
+        .expect("parse allow_unsafe_scripts");
+        assert_eq!(spec.allow_unsafe_scripts.len(), 2);
+        assert_eq!(spec.allow_unsafe_scripts[0].as_str(), "cc");
+        assert_eq!(spec.allow_unsafe_scripts[1].as_str(), "ring@0.17.8");
+
+        spec.allow_unsafe_script("cc").expect("dedup cc");
+        spec.allow_unsafe_script("openssl-sys@0.9.104").expect("add pinned");
+        assert_eq!(spec.allow_unsafe_scripts.len(), 3);
+        assert_eq!(spec.allow_unsafe_scripts[2].as_str(), "openssl-sys@0.9.104");
+
+        // Compile-time policy emits no runtime `__BLAZE_GRANTS` token.
+        assert_eq!(spec.encode_wire(alloc()).expect("encode").as_str(), "1:");
+
+        assert_eq!(parse_unsafe_script_entry("cc").expect("unpinned"), ("cc", None));
+        assert_eq!(
+            parse_unsafe_script_entry("ring@0.17.8-rc.1").expect("pinned"),
+            ("ring", Some("0.17.8-rc.1"))
+        );
+        assert!(parse_unsafe_script_entry("").is_err());
+        assert!(parse_unsafe_script_entry("1bad").is_err());
+        assert!(parse_unsafe_script_entry("cc@").is_err());
+        assert!(parse_unsafe_script_entry("cc@not-a-ver").is_err());
+        assert!(parse_unsafe_script_entry("cc@1.0@2.0").is_err());
+        assert!(parse_unsafe_script_entry("cc,evil").is_err());
     }
 }

@@ -3,7 +3,6 @@
 //! calls made both ways (on Linux: our system calls against glibc's functions). Deleted with
 //! the `libc` dev-dependency (D180).
 
-#[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::offset_of;
 
@@ -43,7 +42,28 @@ fn the_layouts_are_libcs() {
 fn the_linux_layouts_are_libcs() {
     same_offsets!(utsname, libc::utsname, domainname);
     same_shape!(cpu_set_t, libc::cpu_set_t);
+    same_shape!(pthread_t, libc::pthread_t);
     same_shape!(pthread_key_t, libc::pthread_key_t);
+    same_shape!(pthread_attr_t, libc::pthread_attr_t);
+    same_shape!(pthread_mutex_t, libc::pthread_mutex_t);
+    same_shape!(pthread_cond_t, libc::pthread_cond_t);
+    same_shape!(Dl_info, libc::Dl_info);
+    same_offsets!(Dl_info, libc::Dl_info, dli_fname, dli_fbase, dli_sname, dli_saddr);
+    same_shape!(dl_phdr_info, libc::dl_phdr_info);
+    same_offsets!(
+        dl_phdr_info,
+        libc::dl_phdr_info,
+        dlpi_addr,
+        dlpi_name,
+        dlpi_phdr,
+        dlpi_phnum,
+        dlpi_adds,
+        dlpi_subs,
+        dlpi_tls_modid,
+        dlpi_tls_data
+    );
+    same_shape!(passwd, libc::passwd);
+    same_offsets!(passwd, libc::passwd, pw_name, pw_passwd, pw_uid, pw_gid, pw_gecos, pw_dir, pw_shell);
     assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
 
@@ -183,7 +203,6 @@ fn this_process_lists_its_own_socket_and_file() {
     assert_eq!(proc_fd_list_capacity(i32::MAX), Err(Errno::Srch));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_initializers_are_libcs() {
     /// A value's bytes.
@@ -209,6 +228,12 @@ fn the_constants_are_libcs() {
 fn the_linux_constants_are_libcs() {
     use crate::linux::host::Resource;
     assert_eq!(CPU_SETSIZE, libc::CPU_SETSIZE as usize);
+    assert_eq!(RTLD_LAZY, libc::RTLD_LAZY);
+    assert_eq!(RTLD_NOW, libc::RTLD_NOW);
+    assert_eq!(RTLD_NOLOAD, libc::RTLD_NOLOAD);
+    assert_eq!(RTLD_LOCAL, libc::RTLD_LOCAL);
+    assert_eq!(RTLD_GLOBAL, libc::RTLD_GLOBAL);
+    assert_eq!(_SC_GETPW_R_SIZE_MAX, libc::_SC_GETPW_R_SIZE_MAX);
     // The `*at` numbers blaze-sys's Linux wrappers already carry.
     assert_eq!(crate::linux::CWD.raw(), libc::AT_FDCWD);
     let resources: &[(Resource, u32, &str)] = &[
@@ -266,6 +291,21 @@ fn the_signatures_are_libcs() {
     let _: [unsafe extern "C" fn() -> crate::posix::types::uid_t; 2] = [getuid, libc::getuid];
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_signatures_are_libcs() {
+    let _: [unsafe extern "C" fn() -> pthread_t; 2] = [pthread_self, libc::pthread_self];
+    let _: [unsafe extern "C" fn(pthread_key_t) -> c_int; 2] = [pthread_key_delete, libc::pthread_key_delete];
+    let _: [unsafe extern "C" fn(pthread_key_t) -> *mut c_void; 2] = [pthread_getspecific, libc::pthread_getspecific];
+    let _: [unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int; 2] =
+        [pthread_setspecific, libc::pthread_setspecific];
+    let _: [unsafe extern "C" fn(c_int) -> c_long; 2] = [sysconf, libc::sysconf];
+    let _: [unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void; 2] = [dlsym, libc::dlsym];
+    let _: [unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void; 2] = [dlopen, libc::dlopen];
+    let _: [unsafe extern "C" fn() -> *mut c_char; 2] = [dlerror, libc::dlerror];
+    let _: [unsafe extern "C" fn(*mut c_void) -> c_int; 2] = [dlclose, libc::dlclose];
+}
+
 #[test]
 fn the_calls_agree_with_libcs() {
     // SAFETY: each libc call takes no memory, or a live local it writes.
@@ -274,6 +314,7 @@ fn the_calls_agree_with_libcs() {
         assert_eq!(getuid(), libc::getuid());
         assert_eq!(geteuid(), libc::geteuid());
         assert_eq!(getpid(), libc::getpid());
+        assert_eq!(getsid(0), Ok(libc::getsid(0)));
 
         let mut theirs: libc::rlimit = core::mem::zeroed();
         assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut theirs), 0);
@@ -298,7 +339,10 @@ fn the_linux_calls_agree_with_libcs() {
     // SAFETY: each libc call takes numbers and no memory.
     unsafe {
         assert_eq!(host::getpgid(0), Ok(libc::getpgid(0)));
+        assert_eq!(host::getsid(0), Ok(libc::getsid(0)));
     }
+    let (cpu, _node) = host::getcpu().expect("getcpu");
+    assert!((cpu as usize) < CPU_SETSIZE);
     // A negative group is refused before anything changes, the same as glibc's `setpgid`.
     assert_eq!(set_process_group(0, -1), Err(Errno::Inval));
     // A limit set to what it already is changes nothing and reads back the same.

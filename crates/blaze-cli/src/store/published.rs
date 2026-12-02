@@ -1293,6 +1293,7 @@ mod tests {
             (body_name, body_key),
             (lint_name, lint_key),
         ] {
+            kept.answer.by_file.entry(file_name).or_insert_with(|| OwnVec::new_in(shared)).push(name);
             kept.answer.rows.insert(
                 name,
                 Row {
@@ -1311,6 +1312,9 @@ mod tests {
                 },
             );
             kept.records.insert(name, key);
+        }
+        for members in kept.answer.by_file.values_mut() {
+            members.sort_unstable();
         }
 
         let mut tasks = TaskTable::new_in(shared);

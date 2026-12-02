@@ -47,6 +47,9 @@ use crate::sweep::{self, FromMeta, Rows};
 use crate::work::{self, Job, Unread};
 use crate::{CliError, print};
 
+/// Checkout-relative path for the latest non-certified check's causal provenance Parquet file.
+pub(crate) const CAUSAL: &str = crate::clean::CheckoutEntry::Causal.path();
+
 /// Why `engine-check` stopped, naming the thing (rule 19).
 #[derive(Debug)]
 pub enum EngineCheckError {
@@ -176,6 +179,8 @@ pub enum EngineCheckError {
     /// A crate's module tree reaches a file none of the request's outlines holds
     /// (engine_body_plan.rs `reached`): the plan's or the ready setup's gap, named (rule 3).
     Unoutlined(crate::engine_body_plan::Unoutlined),
+    /// Writing or reading `.blaze/causal.parquet` failed (`blaze-causal`).
+    Causal(blaze_causal::CausalParquetError),
 }
 
 /// The request's tables a stage looks an entry up in, each named where it lives
@@ -355,6 +360,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::ScriptClosure(why) => write!(f, "{why}"),
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
+            EngineCheckError::Causal(why) => write!(f, "causal provenance ({CAUSAL}): {why}"),
         }
     }
 }
@@ -459,8 +465,15 @@ pub(crate) fn run(
     }
 }
 
-/// `blaze why <file or file::item>` (engine_why.rs), in the checkout blaze stands in: why its
-/// task was entered, step by step back to the edit (engine_why.rs).
+#[derive(Clone, Copy)]
+enum WhyMode<'a> {
+    Summary,
+    Target(&'a str),
+}
+
+/// `blaze why [<file or file::item> | --top [N] | --wasted [N]]` (engine_why.rs), in the
+/// checkout blaze stands in: causal provenance summary or shortest causal chain from
+/// `.blaze/causal.parquet`, falling back to the stored `Kept` walk for untouched items.
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
 pub(crate) fn why(
     cx: &Cx,
@@ -476,9 +489,65 @@ pub(crate) fn why(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let target = args.get(2).filter(|word| !word.starts_with("--")).ok_or_else(|| CliError::Usage("blaze why <file or file::item>: a file's path in the checkout, or an item in it as `path::name`"))?;
-    let target = work::held_str(target, cx.frame());
-    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(target))
+    let parse_limit = |raw: &str, usage: &'static str| -> Result<usize, CliError> {
+        let n = raw.parse::<usize>().map_err(|_| CliError::Usage(usage))?;
+        if n == 0 {
+            return Err(CliError::Usage(usage));
+        }
+        Ok(n)
+    };
+    let mut direct_query: Option<crate::engine_why::WhyQuery<'static>> = None;
+    let first = args.get(2);
+    if first.is_none() {
+        direct_query = Some(crate::engine_why::WhyQuery::Summary { limit: blaze_causal::DEFAULT_SUMMARY_TOP });
+    } else if matches!(first, Some("--top" | "--wasted"))
+        || first.is_some_and(|w| w.starts_with("--top=") || w.starts_with("--wasted="))
+    {
+        let word = first.unwrap_or("");
+        let mut at = 3usize;
+        let query = if word == "--top" {
+            let limit = match args.get(at) {
+                Some(next) if !next.starts_with('-') => {
+                    at += 1;
+                    parse_limit(next, "`blaze why --top [N]` takes a positive integer")?
+                }
+                _ => blaze_causal::DEFAULT_SUMMARY_TOP,
+            };
+            crate::engine_why::WhyQuery::Top { limit }
+        } else if let Some(raw) = word.strip_prefix("--top=") {
+            crate::engine_why::WhyQuery::Top {
+                limit: parse_limit(raw, "`blaze why --top=N` takes a positive integer")?,
+            }
+        } else if word == "--wasted" {
+            let limit = match args.get(at) {
+                Some(next) if !next.starts_with('-') => {
+                    at += 1;
+                    parse_limit(next, "`blaze why --wasted [N]` takes a positive integer")?
+                }
+                _ => blaze_causal::DEFAULT_SUMMARY_TOP,
+            };
+            crate::engine_why::WhyQuery::Wasted { limit }
+        } else {
+            let raw = word.strip_prefix("--wasted=").unwrap_or("");
+            crate::engine_why::WhyQuery::Wasted {
+                limit: parse_limit(raw, "`blaze why --wasted=N` takes a positive integer")?,
+            }
+        };
+        if args.get(at).is_some() {
+            return Err(CliError::Usage("`blaze why --top [N]` and `blaze why --wasted [N]` take no extra arguments"));
+        }
+        direct_query = Some(query);
+    }
+    if let Some(query) = direct_query {
+        let frame = cx.frame();
+        let located = crate::run_package::locate(cx, fs, &crate::checkout::Checkout::Here, frame)?;
+        return Ok(crate::engine_why::query_causal(cx, &located.root, query, out)?.unwrap_or(Status::FAILED));
+    }
+    let mode = match first.filter(|word| !word.starts_with('-')) {
+        Some(target) => WhyMode::Target(work::held_str(target, cx.frame())),
+        None => WhyMode::Summary,
+    };
+    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode))
 }
 
 const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024) and bstd (edition blaze-2026.11) into the shared home store";
@@ -618,7 +687,7 @@ fn serve(
     err: &Out,
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
-    why: Option<&str>,
+    why: Option<WhyMode<'_>>,
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
@@ -626,7 +695,7 @@ fn serve(
     let check_packages: &[&str] = raw_packages.into_bump_slice();
     let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, unsafe_policy, .. } = edge;
-        let Some(target) = why else {
+        let Some(why_mode) = why else {
             let check_scope = if !check_packages.is_empty() {
                 let raw_select = crate::run_package::Select {
                     package: check_packages.last().copied(),
@@ -663,7 +732,7 @@ fn serve(
             };
             let checked = match flags.fix {
                 None => {
-                    let line = crate::run_line::LineOpts::from_env(
+                    let mut line = crate::run_line::LineOpts::from_env(
                         env,
                         err,
                         flags.color,
@@ -671,6 +740,9 @@ fn serve(
                         view,
                         flags.status_every.is_some(),
                     )?;
+                    if flags.quiet {
+                        line.live = false;
+                    }
                     let ran = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
                         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
                         let live = line.live.then_some(bg);
@@ -707,7 +779,30 @@ fn serve(
             }
             return Ok(status);
         };
-        crate::engine_why::explain(cx, fs, host, rng, root, &opts(), target, phases, out, err)
+        let target = match why_mode {
+            WhyMode::Target(target) => Some(target),
+            WhyMode::Summary => flags.dir,
+        };
+        match target {
+            None => Ok(crate::engine_why::query_causal(
+                cx,
+                root,
+                crate::engine_why::WhyQuery::Summary { limit: blaze_causal::DEFAULT_SUMMARY_TOP },
+                out,
+            )?
+            .unwrap_or(Status::FAILED)),
+            Some(target) => {
+                if let Some(status) = crate::engine_why::query_causal(
+                    cx,
+                    root,
+                    crate::engine_why::WhyQuery::Target(target),
+                    out,
+                )? {
+                    return Ok(status);
+                }
+                crate::engine_why::explain(cx, fs, host, rng, root, &opts(), target, phases, out, err)
+            }
+        }
     })?;
     if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none() {
         // One-shot native CLI `blaze check`: all commits, profile writes, and output writes are
@@ -865,19 +960,33 @@ pub(crate) struct Edge<'f> {
     pub(crate) signals: Option<bstd::procs::Asked>,
 }
 
-/// Folds [`crate::names::UnsafePolicy`] into `CrateScope`, `BodyCheck`, and `Lint` tool identities
+/// Folds [`crate::names::UnsafePolicy`] and CLI unsafe-script allowlist flags into tool identities
 /// (Rule 21) so certificates (`certifies_under(&tools)`) and task keys never collide across
-/// `--allow-unsafe` toggles, while leaving [`crate::names::UnsafePolicy::Allow`] unchanged.
+/// `--allow-unsafe` or `--allow-unsafe-script=...` toggles, while leaving default runs unchanged.
 fn tools_with_unsafe_policy(
     mut tools: blaze_engine::Tools,
     policy: crate::names::UnsafePolicy,
+    unsafe_script_cli: &[&str],
+    allow_all_unsafe_scripts: bool,
 ) -> blaze_engine::Tools {
+    let fold = |slot: &mut blaze_drive::Tool, tag: u8, entries: &[&str]| {
+        let mut h = blaze_ids::Hasher::new("blaze-cli unsafe policy tool tag 1");
+        h.update(&slot.0.0).update(&[tag]);
+        for entry in entries {
+            h.update(&u32::try_from(entry.len()).unwrap_or(u32::MAX).to_le_bytes());
+            h.update(entry.as_bytes());
+        }
+        *slot = blaze_drive::Tool(h.finish());
+    };
     if policy.forbids_non_blessed() {
         for kind in [Kind::CrateScope, Kind::BodyCheck, Kind::Lint] {
-            let slot = &mut tools.0[kind.index()];
-            let mut h = blaze_ids::Hasher::new("blaze-cli unsafe policy tool tag 1");
-            h.update(&slot.0.0).update(&[policy.tag()]);
-            *slot = blaze_drive::Tool(h.finish());
+            fold(&mut tools.0[kind.index()], policy.tag(), &[]);
+        }
+    }
+    if allow_all_unsafe_scripts || !unsafe_script_cli.is_empty() {
+        let tag = 0x80 | u8::from(allow_all_unsafe_scripts);
+        for kind in [Kind::MacroModule, Kind::Script] {
+            fold(&mut tools.0[kind.index()], tag, unsafe_script_cli);
         }
     }
     tools
@@ -896,7 +1005,7 @@ fn edge<R>(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     flags: &crate::Flags<'_>,
-    why: Option<&str>,
+    why: Option<WhyMode<'_>>,
     frame: &Frame,
     then: impl for<'f> FnOnce(Edge<'f>, &mut Phases) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
@@ -915,7 +1024,7 @@ fn edge_at<'l, R>(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     flags: &crate::Flags<'_>,
-    why: Option<&str>,
+    why: Option<WhyMode<'_>>,
     located_override: Option<crate::run_package::Located<'l>>,
     frame: &'l Frame,
     then: impl for<'f> FnOnce(Edge<'f>, &mut Phases) -> Result<R, CliError>,
@@ -962,6 +1071,10 @@ fn edge_at<'l, R>(
         },
     };
     let mut spec_allow_unsafe = false;
+    let mut unsafe_script_cli_vec: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(frame);
+    for &raw in flags.allow_unsafe_scripts.iter() {
+        unsafe_script_cli_vec.push(frame.alloc_str(raw));
+    }
     if !flags.grants_specs.is_empty() {
         let spec_erased = blaze_own::Erased::new(frame);
         for spec_raw in flags.grants_specs.iter() {
@@ -970,9 +1083,16 @@ fn edge_at<'l, R>(
             if spec.allow_unsafe {
                 spec_allow_unsafe = true;
             }
+            for entry in spec.allow_unsafe_scripts.iter() {
+                unsafe_script_cli_vec.push(frame.alloc_str(entry.as_str()));
+            }
         }
     }
-    let unsafe_policy = if is_remote && !(flags.allow_unsafe || spec_allow_unsafe) {
+    unsafe_script_cli_vec.sort_unstable();
+    unsafe_script_cli_vec.dedup();
+    let unsafe_script_cli: &[&str] = unsafe_script_cli_vec.into_bump_slice();
+    let allow_all_unsafe_scripts = flags.allow_unsafe || spec_allow_unsafe;
+    let unsafe_policy = if is_remote && !allow_all_unsafe_scripts {
         crate::names::UnsafePolicy::ForbidNonBlessed
     } else {
         crate::names::UnsafePolicy::Allow
@@ -986,6 +1106,8 @@ fn edge_at<'l, R>(
     let tools = tools_with_unsafe_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
         unsafe_policy,
+        unsafe_script_cli,
+        allow_all_unsafe_scripts,
     );
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
@@ -1128,6 +1250,8 @@ fn edge_at<'l, R>(
         driver: flags.driver,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: CheckScope::Whole,
+        unsafe_script_cli,
+        allow_all_unsafe_scripts,
     };
     // `requests` is `&'static` (the handlers' one board), so the guard moves into the edge.
     let edge = Edge {
@@ -4500,6 +4624,10 @@ pub(crate) struct Opts<'f> {
     /// Which workspace units to check (`Whole` for `blaze check` / `blaze ci`, or the selected
     /// target's transitive closure for scoped `blaze test` / `blaze run` / `blaze export`).
     pub(crate) scope: CheckScope<'f>,
+    /// Repeatable `--allow-unsafe-script=<pkg[@ver]>` + `--grants` `allow_unsafe_scripts` entries.
+    pub(crate) unsafe_script_cli: &'f [&'f str],
+    /// Global escape hatch (`--allow-unsafe` or `GrantSpec.allow_unsafe`) for unsafe build scripts/proc macros.
+    pub(crate) allow_all_unsafe_scripts: bool,
 }
 
 /// The most one request's frame takes: its blocks are taken as it is used (blaze-mem
@@ -5128,7 +5256,7 @@ fn checking<'f, 's: 'f>(
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, names_oracle, driver, ready_plant, scope: check_scope, unsafe_script_cli, allow_all_unsafe_scripts } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -6457,6 +6585,13 @@ fn checking<'f, 's: 'f>(
                     _ => None,
                 };
                 let names_scoped = preserved_names.as_ref().or(scoped.as_ref());
+                let unsafe_scripts = crate::engine_scripts::resolve_unsafe_script_policy(
+                    laid_here.as_ref().map(|l| &l.unsafe_scripts),
+                    unsafe_script_cli,
+                    allow_all_unsafe_scripts,
+                    frame,
+                )?;
+                scripts.set_unsafe_scripts(unsafe_scripts);
                 planned.extend(scripts.plan(stage, &discovered, tools, &env, names_scoped, planned_dep_probes, alloc, frame)?);
                 let no_reads = Rows::new_in(frame);
                 planned.extend(scripts.plan_reads(followed_kept.as_ref().map_or(&no_reads, |followed: &sweep::Followed<'_>| &followed.now), alloc));
@@ -7116,6 +7251,7 @@ fn checking<'f, 's: 'f>(
         let heap_printed = crate::engine_phase_mem::heap_now();
         // The answer stored, its pointer written last, all in the store's one commit after it.
         let report = finished.report;
+        let request_gen = finished.answer.serial.0;
         // The leaf rows of the checkout reads a row of the answer still reads: the scripts', and
         // the bodies' computed data includes (engine_script_reads.rs `keep_rows`). Kept while a
         // row READS the cell, not while its `Given` task has a row: a planned task always has
@@ -7312,7 +7448,7 @@ fn checking<'f, 's: 'f>(
         drop(store);
         #[cfg(not(test))]
         let store_mapped_all = false;
-        Ok(blaze_own::Box::new_in((finished.causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
+        Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, store_mapped_all), heap.alloc()))
     })?;
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
@@ -7320,7 +7456,7 @@ fn checking<'f, 's: 'f>(
     let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
-        let (causes, report, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
+        let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
         #[cfg(test)]
         let (undefined_reads, head_rows, lint_rows) = audited;
         #[cfg(not(test))]
@@ -7416,6 +7552,26 @@ fn checking<'f, 's: 'f>(
         let closed = file.close(cx, bstd::fs::Durable::No);
         appended?;
         closed?;
+        // Emit DuckDB-queryable causal provenance (`.blaze/causal.parquet`) ONLY when tasks
+        // actually ran (`report.entered > 0`): standing certificate hits pay 0 writes and 0 allocs.
+        if report.entered > 0 && !causes.is_empty() {
+            write_causal_provenance(
+                cx,
+                root,
+                request_gen,
+                phases.in_main(),
+                report.certified,
+                &causes,
+                planned.as_slice(),
+                outlined,
+                rows,
+                world,
+                &*bodies,
+                &*heads,
+                &phase_times,
+                frame,
+            )?;
+        }
         // PHASE-MEM-DEBT(CHECKED): `Checked` has no lifetime and outlives the request, so its lists
         // are on the process heap.
         let mut kept = blaze_own::Vec::new_in(heap.alloc());
@@ -11424,6 +11580,368 @@ fn profile_text<'f>(ran: &[(Phase, u32, u32)], report: &blaze_engine::Report, be
     text
 }
 
+fn causal_stage(stage: Stage) -> blaze_causal::StageKind {
+    match stage {
+        Stage::Units => blaze_causal::StageKind::Units,
+        Stage::Scripts => blaze_causal::StageKind::Scripts,
+        Stage::Outlines => blaze_causal::StageKind::Outlines,
+        Stage::Names => blaze_causal::StageKind::Names,
+        Stage::Heads => blaze_causal::StageKind::Heads,
+        Stage::Bodies => blaze_causal::StageKind::Bodies,
+        Stage::Lints => blaze_causal::StageKind::Lints,
+    }
+}
+
+fn causal_cause(cause: blaze_engine::Cause) -> blaze_causal::CauseKind {
+    match cause {
+        blaze_engine::Cause::New => blaze_causal::CauseKind::New,
+        blaze_engine::Cause::KeyMoved => blaze_causal::CauseKind::KeyMoved,
+        blaze_engine::Cause::ReadMoved { .. } => blaze_causal::CauseKind::ReadMoved,
+        blaze_engine::Cause::Owed => blaze_causal::CauseKind::Owed,
+        blaze_engine::Cause::Inline => blaze_causal::CauseKind::Inline,
+    }
+}
+
+fn causal_task_id(name: Name) -> u64 {
+    let kind = u64::try_from(name.kind.index()).unwrap_or(0);
+    blaze_hash::fold_part(blaze_hash::digest_word(&name.subject.0), kind)
+}
+
+fn causal_digest_prefix(id: &blaze_ids::ContentId) -> u64 {
+    if *id == blaze_drive::key::ABSENT {
+        return 0;
+    }
+    let b = &id.0;
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn crate_from_path(path: &str) -> &str {
+    if let Some((prefix, _)) = path.split_once("/src/") {
+        prefix.rsplit('/').next().unwrap_or(prefix)
+    } else {
+        ""
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "causal label resolver across all task kinds")]
+fn resolve_causal_label<'a>(
+    name: Name,
+    planned_files: &[(Name, Name)],
+    outlined: &[Outlined<'_>],
+    rows: &Rows<'_>,
+    world: Option<&crate::names::Names<'_>>,
+    bodies: &crate::engine_bodies::BodiesStage<'_>,
+    heads: &crate::engine_heads::HeadsStage,
+    alloc: blaze_own::Alloc<'a>,
+) -> (blaze_own::AString<'a>, blaze_own::AString<'a>) {
+    use core::fmt::Write as _;
+    let mut label = blaze_own::AString::new_in(alloc);
+    let mut krate = blaze_own::AString::new_in(alloc);
+
+    let outline_path = |file: Name| -> Option<&str> {
+        outlined
+            .binary_search_by(|one| one.name.cmp(&file))
+            .ok()
+            .and_then(|at| core::str::from_utf8(&outlined[at].path).ok())
+    };
+    let file_path = || -> Option<&str> {
+        let file = planned_files
+            .binary_search_by_key(&name, |(n, _)| *n)
+            .ok()
+            .map(|at| planned_files[at].1)?;
+        outline_path(file)
+    };
+
+    match name.kind {
+        Kind::FileItems => {
+            if let Some(path) = outline_path(name) {
+                label.push_str(path);
+                krate.push_str(crate_from_path(path));
+            }
+        }
+        Kind::BodyCheck => {
+            let path = file_path();
+            if let Some(p) = path {
+                krate.push_str(crate_from_path(p));
+            }
+            let mut item = blaze_own::AString::new_in(alloc);
+            let has_item = bodies.task_label(name, &mut item) && !item.is_empty();
+            match (path, has_item) {
+                (Some(p), true) => {
+                    if item.as_str().starts_with(p) {
+                        label.push_str(item.as_str());
+                    } else {
+                        let _ = write!(label, "{p}::{}", item.as_str());
+                    }
+                }
+                (None, true) => label.push_str(item.as_str()),
+                (Some(p), false) => {
+                    let _ = write!(label, "{p}::body ");
+                    for byte in &name.subject.0[..4] {
+                        let _ = write!(label, "{byte:02x}");
+                    }
+                }
+                (None, false) => {}
+            }
+        }
+        Kind::Signature => {
+            let path = file_path();
+            if let Some(p) = path {
+                krate.push_str(crate_from_path(p));
+            }
+            let mut item = blaze_own::AString::new_in(alloc);
+            let has_item = heads.task_label(name, &mut item) && !item.is_empty();
+            match (path, has_item) {
+                (Some(p), true) => {
+                    if item.as_str().starts_with(p) {
+                        let _ = write!(label, "{} (head)", item.as_str());
+                    } else {
+                        let _ = write!(label, "{p}::{} (head)", item.as_str());
+                    }
+                }
+                (None, true) => {
+                    let _ = write!(label, "{} (head)", item.as_str());
+                }
+                (Some(p), false) => {
+                    let _ = write!(label, "{p} (head ");
+                    for byte in &name.subject.0[..4] {
+                        let _ = write!(label, "{byte:02x}");
+                    }
+                    label.push(')');
+                }
+                (None, false) => {}
+            }
+        }
+        Kind::CrateScope => {
+            if let Some((w, at)) = world.and_then(|w| w.crate_at(name.subject).map(|at| (w, at))) {
+                let name_str = w.crate_label(at).0;
+                let _ = write!(label, "{name_str} (names)");
+                krate.push_str(name_str);
+            }
+        }
+        Kind::ImplBucket => {
+            if let Some((w, at)) = world.and_then(|w| w.crate_at(name.subject).map(|at| (w, at))) {
+                let name_str = w.crate_label(at).0;
+                let _ = write!(label, "{name_str} (impls)");
+                krate.push_str(name_str);
+            }
+        }
+        Kind::MacroModule => {
+            if let Some((w, m)) = world.and_then(|w| w.script_module(name.subject).map(|m| (w, m))) {
+                let name_str = w.crate_label(m.crate_at).0;
+                let _ = write!(label, "{name_str} (build script module)");
+                krate.push_str(name_str);
+            }
+        }
+        Kind::Script => {
+            if let Some((w, at)) = world.and_then(|w| w.script_readers(name).next().map(|at| (w, at))) {
+                let name_str = w.crate_label(at).0;
+                let _ = write!(label, "{name_str} (build script)");
+                krate.push_str(name_str);
+            }
+        }
+        Kind::Units => {
+            if let Some(path) = manifest_path(rows, name).and_then(|b| core::str::from_utf8(b).ok()) {
+                let _ = write!(label, "{path} (units)");
+                if let Some((prefix, _)) = path.rsplit_once('/') {
+                    krate.push_str(prefix.rsplit('/').next().unwrap_or(prefix));
+                }
+            }
+        }
+        Kind::UnitGraph => {
+            label.push_str("unit-graph");
+        }
+        Kind::Lint => {
+            if let Some(p) = file_path() {
+                let _ = write!(label, "{p} (lint)");
+                krate.push_str(crate_from_path(p));
+            }
+        }
+        _ => {
+            if let Some(p) = outline_path(name) {
+                label.push_str(p);
+                krate.push_str(crate_from_path(p));
+            } else if let Some((w, at)) = world.and_then(|w| w.script_readers(name).next().map(|at| (w, at))) {
+                let name_str = w.crate_label(at).0;
+                let _ = write!(label, "{name_str} (build script)");
+                krate.push_str(name_str);
+            }
+        }
+    }
+
+    if label.is_empty() {
+        let _ = write!(label, "{} ", name.kind.name());
+        for byte in &name.subject.0[..4] {
+            let _ = write!(label, "{byte:02x}");
+        }
+    }
+
+    (label, krate)
+}
+
+/// Attributes the latest non-certified run's entered tasks into a causal forest and publishes
+/// `<checkout>/.blaze/causal.parquet` atomically using `Compression::HOT`.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "causal provenance writer: each argument one stage handle")]
+fn write_causal_provenance(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    request_gen: u64,
+    wall_ns: u64,
+    certified: bool,
+    causes: &[blaze_engine::Entered],
+    planned: &[Planned],
+    outlined: &[Outlined<'_>],
+    rows: &Rows<'_>,
+    world: Option<&crate::names::Names<'_>>,
+    bodies: &crate::engine_bodies::BodiesStage<'_>,
+    heads: &crate::engine_heads::HeadsStage,
+    phase_times: &[crate::engine_times::PhaseTime],
+    frame: &Frame,
+) -> Result<(), CliError> {
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    let n = causes.len();
+
+    let mut name_to_idx: blaze_own::AVec<'_, (Name, i32)> = Vec::with_capacity_in(n, alloc);
+    for (i, one) in causes.iter().enumerate() {
+        let idx = i32::try_from(i).unwrap_or(-1);
+        name_to_idx.push((one.name, idx));
+    }
+    name_to_idx.sort_unstable_by_key(|(name, _)| *name);
+
+    let mut planned_files: blaze_own::AVec<'_, (Name, Name)> = Vec::with_capacity_in(planned.len(), alloc);
+    for one in planned.iter() {
+        planned_files.push((one.name, one.file));
+    }
+    planned_files.sort_unstable_by_key(|(name, _)| *name);
+
+    let mut slowest_durs: blaze_own::AVec<'_, (Name, u64)> = Vec::new_in(alloc);
+    let mut phase_avg_durs: blaze_own::AVec<'_, (Phase, u64)> = Vec::with_capacity_in(phase_times.len(), alloc);
+    for pt in phase_times.iter() {
+        let mut slowest_sum = 0u64;
+        let mut slowest_cnt = 0u32;
+        for &(name, dur) in pt.slowest.iter().flatten() {
+            slowest_durs.push((name, dur));
+            slowest_sum = slowest_sum.saturating_add(dur);
+            slowest_cnt = slowest_cnt.saturating_add(1);
+        }
+        let rem_cnt = pt.timed.saturating_sub(slowest_cnt);
+        let avg = if rem_cnt > 0 {
+            pt.cpu.saturating_sub(slowest_sum) / u64::from(rem_cnt)
+        } else {
+            0
+        };
+        phase_avg_durs.push((pt.phase, avg));
+    }
+    slowest_durs.sort_unstable_by_key(|(name, _)| *name);
+    phase_avg_durs.sort_unstable_by_key(|(phase, _)| *phase);
+
+    let mut labels: blaze_own::AVec<'_, blaze_own::AString<'_>> = Vec::with_capacity_in(n, alloc);
+    let mut crate_names: blaze_own::AVec<'_, blaze_own::AString<'_>> = Vec::with_capacity_in(n, alloc);
+    let mut definer_labels: blaze_own::AVec<'_, blaze_own::AString<'_>> = Vec::with_capacity_in(n, alloc);
+    let mut cell_kinds: blaze_own::AVec<'_, &'static str> = Vec::with_capacity_in(n, alloc);
+    let mut parent_idxs: blaze_own::AVec<'_, i32> = Vec::with_capacity_in(n, alloc);
+    let mut digests: blaze_own::AVec<'_, (u64, u64)> = Vec::with_capacity_in(n, alloc);
+    let mut durs: blaze_own::AVec<'_, u64> = Vec::with_capacity_in(n, alloc);
+
+    for one in causes.iter() {
+        let (label, krate) = resolve_causal_label(
+            one.name,
+            planned_files.as_slice(),
+            outlined,
+            rows,
+            world,
+            bodies,
+            heads,
+            alloc,
+        );
+        labels.push(label);
+        crate_names.push(krate);
+
+        match one.cause {
+            blaze_engine::Cause::ReadMoved { read, was, now } => {
+                let parent_idx = name_to_idx
+                    .binary_search_by_key(&read.of, |(name, _)| *name)
+                    .ok()
+                    .map_or(-1, |at| name_to_idx[at].1);
+                parent_idxs.push(parent_idx);
+                let (def_label, _) = resolve_causal_label(
+                    read.of,
+                    planned_files.as_slice(),
+                    outlined,
+                    rows,
+                    world,
+                    bodies,
+                    heads,
+                    alloc,
+                );
+                definer_labels.push(def_label);
+                cell_kinds.push(crate::engine_scope_reads::CellKind::of(&read).words());
+                digests.push((causal_digest_prefix(&was), causal_digest_prefix(&now)));
+            }
+            _ => {
+                parent_idxs.push(-1);
+                definer_labels.push(blaze_own::AString::new_in(alloc));
+                cell_kinds.push("");
+                digests.push((0, 0));
+            }
+        }
+
+        let dur_ns = if one.dur_ns > 0 {
+            one.dur_ns
+        } else if let Ok(at) = slowest_durs.binary_search_by_key(&one.name, |(name, _)| *name) {
+            slowest_durs[at].1
+        } else if let Ok(at) = phase_avg_durs.binary_search_by_key(&one.phase, |(phase, _)| *phase) {
+            phase_avg_durs[at].1
+        } else {
+            0
+        };
+        durs.push(dur_ns);
+    }
+
+    let mut inputs: blaze_own::AVec<'_, blaze_causal::TaskInput<'_>> = Vec::with_capacity_in(n, alloc);
+    for i in 0..n {
+        let one = &causes[i];
+        inputs.push(blaze_causal::TaskInput {
+            task_id: causal_task_id(one.name),
+            label: labels[i].as_str(),
+            crate_name: crate_names[i].as_str(),
+            stage: causal_stage(one.phase.stage),
+            wave: u32::from(one.phase.wave),
+            cause_kind: causal_cause(one.cause),
+            parent_idx: parent_idxs[i],
+            definer_label: definer_labels[i].as_str(),
+            cell_kind: cell_kinds[i],
+            was_digest: digests[i].0,
+            now_digest: digests[i].1,
+            identical: one.identical,
+            cells_moved: one.cells_moved,
+            start_ns: 0,
+            dur_ns: durs[i],
+            worker_id: 0,
+            failed: one.failed,
+        });
+    }
+
+    let graph = blaze_causal::attribute_causal_forest(inputs.as_slice(), alloc);
+    let meta = blaze_causal::CausalMeta::new(
+        request_gen,
+        wall_ns,
+        u32::try_from(n).unwrap_or(u32::MAX),
+        certified,
+    );
+    let bytes = blaze_causal::write_causal_parquet(&graph, &meta, alloc)
+        .map_err(EngineCheckError::Causal)?;
+    root.publish(
+        cx,
+        &Path::new(CAUSAL)?,
+        bstd::fs::Content::bytes(bytes.as_slice()),
+        bstd::fs::Durable::No,
+    )?;
+    Ok(())
+}
+
 /// A `Units` task's result: the record the planner made, published (its reads are its fetches,
 /// each a cell of an earlier wave), or its failure.
 fn publish<'a>(discovered: &crate::engine_units::Discovered<'_>, task: &Task, alloc: SharedAlloc<'a>) -> Done<'a> {
@@ -14315,6 +14833,8 @@ mod r4_tests {
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope,
+            unsafe_script_cli: &[],
+            allow_all_unsafe_scripts: false,
         };
         let mut shown = crate::print::Shown::new(
             blaze_report::frame::Caps::LINES,

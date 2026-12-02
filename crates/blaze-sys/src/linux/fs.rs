@@ -223,6 +223,18 @@ pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
     })
 }
 
+/// `pread64` into an uninitialized slice: up to `into.len()` bytes from offset `at`; 0 at the
+/// end. Returns how many leading bytes the kernel initialized.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) -> Result<usize, Errno> {
+    // SAFETY: `into` is live writable memory of `into.len()` bytes; the kernel only writes up
+    // to `into.len()` bytes and never reads from it.
+    raw::check(unsafe {
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+    })
+}
+
 /// `write`: up to `bytes.len()` bytes at the descriptor's position (its end, for
 /// `O_APPEND`). It may write fewer than asked (the caller continues). Used by
 /// `Effect::Append`, and by the panic handler's one write to [`Fd::STDERR`].

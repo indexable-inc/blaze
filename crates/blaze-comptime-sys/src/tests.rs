@@ -627,3 +627,295 @@ fn actions_destroy_reclaims_slot() {
     assert_eq!(sys.actions_dup2(a, 1, 2), Err(Errno::Inval));
     assert_eq!(sys.actions_new(), a, "freed actions slot must be reused");
 }
+
+#[test]
+fn exported_c_names_cover_every_non_own_table_row_for_host_os() {
+    fn check_os(os: Os, exported: &[&str], unexported: &[(&str, &str)]) {
+        for pair in exported.windows(2) {
+            assert!(
+                pair[0].as_bytes() < pair[1].as_bytes(),
+                "{os:?}: EXPORTED_C_NAMES not strictly sorted: {} before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        for &name in exported {
+            let row = crate::find(name, os).unwrap_or_else(|e| panic!("{os:?}: exported `{name}` missing from table: {e}"));
+            assert!(
+                !matches!(row.how, crate::How::Own | crate::How::Data),
+                "{os:?}: exported `{name}` must not be Own or Data (got {:?})",
+                row.how
+            );
+            assert!(crate::is_exported_c_name(name, os));
+            #[cfg(feature = "child")]
+            assert!(
+                crate::child::function(name).is_some(),
+                "{os:?}: exported `{name}` has no child::function implementation"
+            );
+        }
+
+        for row in crate::NAMES {
+            if !row.on.has(os) {
+                continue;
+            }
+            if row.how == crate::How::Own {
+                assert!(
+                    !crate::is_exported_c_name(row.c, os),
+                    "{os:?}: How::Own symbol `{}` must never be statically overridden",
+                    row.c
+                );
+                continue;
+            }
+            if crate::is_exported_c_name(row.c, os) {
+                continue;
+            }
+            let doc = unexported.iter().find(|(name, _)| *name == row.c);
+            assert!(
+                doc.is_some_and(|(_, why)| !why.is_empty()),
+                "{os:?}: non-Own table symbol `{}` ({:?}) missing from EXPORTED_C_NAMES and UNEXPORTED_NON_OWN_NAMES",
+                row.c,
+                row.how
+            );
+        }
+
+        for &(name, why) in unexported {
+            assert!(!why.is_empty(), "{os:?}: empty exclusion reason for `{name}`");
+            let row = crate::find(name, os).unwrap_or_else(|e| panic!("{os:?}: unexported `{name}` not in table: {e}"));
+            assert_ne!(row.how, crate::How::Own, "{os:?}: `{name}` is How::Own, not non-Own");
+            assert!(!crate::is_exported_c_name(name, os), "{os:?}: `{name}` listed as both exported and unexported");
+        }
+    }
+
+    check_os(Os::Mac, crate::EXPORTED_C_NAMES_MAC, crate::UNEXPORTED_NON_OWN_NAMES_MAC);
+    check_os(Os::Linux, crate::EXPORTED_C_NAMES_LINUX, crate::UNEXPORTED_NON_OWN_NAMES_LINUX);
+
+    let host_os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
+    assert_eq!(crate::EXPORTED_C_NAMES, crate::exported_c_names(host_os));
+    assert!(crate::is_exported_c_name("open", host_os));
+    assert!(crate::is_exported_c_name("getenv", host_os));
+    assert!(!crate::is_exported_c_name("malloc", host_os));
+    assert!(!crate::is_exported_c_name("ptrace", host_os));
+}
+
+#[test]
+fn in_memory_round_trip_open_read_stat_getenv_through_sys_and_host() {
+    let os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
+    let at_fdcwd = crate::consts(os).at_fdcwd;
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+
+    // `stat`: file, directory, and missing path.
+    sys.stat(at_fdcwd, b"a.txt").unwrap();
+    let Ret::Stat(file_stat) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else {
+        panic!("expected Ret::Stat for a.txt");
+    };
+    assert_eq!(file_stat.kind, crate::Kind::File);
+    assert_eq!(file_stat.len, 11);
+    assert_ne!(file_stat.ino, 0);
+
+    sys.stat(at_fdcwd, b"src").unwrap();
+    let Ret::Stat(dir_stat) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else {
+        panic!("expected Ret::Stat for src");
+    };
+    assert_eq!(dir_stat.kind, crate::Kind::Dir);
+    assert_eq!(dir_stat.len, 0);
+
+    sys.stat(at_fdcwd, b"missing").unwrap();
+    assert_eq!(drive(&mut sys, &mut host).unwrap().unwrap(), Err(Errno::NoEnt));
+
+    // `open` + `read` + `fstat` + `close`.
+    sys.open(at_fdcwd, b"a.txt", 0).unwrap();
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    assert!(fd.0 >= 3);
+
+    let mut buf = [0u8; 32];
+    let n = sys.read(fd, &mut buf, None).unwrap();
+    assert_eq!(&buf[..n], b"alpha bytes");
+    assert_eq!(sys.fstat(fd), Ok(file_stat));
+    sys.close(fd).unwrap();
+
+    // `getenv`: present (cached on repeat) and absent.
+    sys.getenv(b"HOME").unwrap();
+    let Ret::Env(Some(home_idx)) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else {
+        panic!("expected HOME to be present");
+    };
+    assert_eq!(sys.env_value(home_idx), Some(&b"/home\0"[..]));
+
+    // Second `getenv("HOME")` is answered from the layer's cache without re-asking Host.
+    sys.getenv(b"HOME").unwrap();
+    let Ret::Env(Some(home_idx2)) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else {
+        panic!("expected cached HOME to be present");
+    };
+    assert_eq!(sys.env_value(home_idx2), Some(&b"/home\0"[..]));
+
+    sys.getenv(b"OUT_DIR").unwrap();
+    let Ret::Env(None) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else {
+        panic!("expected OUT_DIR to be absent");
+    };
+    assert_eq!(host.env_asks, vec![String::from("HOME"), String::from("OUT_DIR")]);
+}
+
+#[cfg(feature = "child")]
+#[expect(
+    unsafe_code,
+    reason = "invoking child::function C-ABI shims against an in-memory mock Transport in round-trip test"
+)]
+mod child_transport_tests {
+    use core::cell::Cell;
+    use core::ffi::{CStr, c_char, c_int, c_void};
+    use std::vec::Vec as StdVec;
+
+    use blaze_comptime::wire::split_frame;
+    use blaze_comptime::{Nanos, WireLimits};
+    use blaze_own::{AVec, Box};
+
+    use super::{Host, heap};
+    use crate::child::{self, ChildFault, ChildOpts, Real, Transport, TransportError};
+    use crate::{Errno, Limits, Os};
+
+    std::thread_local! {
+        static MOCK_ERRNO: Cell<c_int> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn mock_errno_ptr() -> *mut c_int {
+        MOCK_ERRNO.with(Cell::as_ptr)
+    }
+
+    fn mock_errno() -> c_int {
+        MOCK_ERRNO.with(Cell::get)
+    }
+
+    unsafe extern "C" fn dummy_mmap(_: *mut c_void, _: usize, _: c_int, _: c_int, _: c_int, _: i64) -> *mut c_void {
+        usize::MAX as *mut c_void
+    }
+
+    unsafe extern "C" fn dummy_mprotect(_: *mut c_void, _: usize, _: c_int) -> c_int {
+        -1
+    }
+
+    unsafe extern "C" fn dummy_dlsym(_: *mut c_void, _: *const c_char) -> *mut c_void {
+        core::ptr::null_mut()
+    }
+
+    struct MockTransport {
+        host: Host,
+        pending: StdVec<u8>,
+    }
+
+    impl Transport for MockTransport {
+        fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+            let (body, _) = split_frame(frame, WireLimits::SHIPPED)
+                .map_err(|_| TransportError::Frame)?
+                .ok_or(TransportError::Frame)?;
+            let reply = self.host.answer(body).map_err(|_| TransportError::Frame)?;
+            self.pending = reply;
+            Ok(())
+        }
+
+        fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
+            into.clear();
+            into.extend_from_slice(&self.pending);
+            self.pending.clear();
+            Ok(())
+        }
+
+        fn now(&mut self) -> Nanos {
+            Nanos(0)
+        }
+
+        fn end(&mut self, code: i32) -> ! {
+            panic!("unexpected MockTransport::end({code})");
+        }
+
+        fn fault(&mut self, fault: ChildFault) -> ! {
+            panic!("unexpected MockTransport::fault({fault:?})");
+        }
+    }
+
+    #[test]
+    fn child_mock_transport_round_trip_open_read_stat_getenv() {
+        let os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
+        let alloc = heap();
+        let transport: &'static mut dyn Transport = Box::leak_static(Box::new_in(
+            MockTransport { host: Host::default(), pending: StdVec::new() },
+            alloc,
+        ));
+        let real = Real {
+            errno: mock_errno_ptr,
+            mmap: dummy_mmap,
+            mprotect: dummy_mprotect,
+            dlsym: dummy_dlsym,
+            default_handle: core::ptr::null_mut(),
+        };
+        child::install(ChildOpts { os, limits: Limits { page: 16384, .. }, alloc, transport, real }).unwrap();
+
+        let stat_addr = child::function("stat").unwrap();
+        let open_addr = child::function("open").unwrap();
+        let read_addr = child::function("read").unwrap();
+        let close_addr = child::function("close").unwrap();
+        let getenv_addr = child::function("getenv").unwrap();
+
+        // SAFETY: `child::c_stat` has this exact C-ABI signature.
+        let c_stat: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = unsafe { core::mem::transmute(stat_addr) };
+        // SAFETY: `child::c_open` has this exact C-ABI signature.
+        let c_open: unsafe extern "C" fn(*const c_char, c_int) -> c_int = unsafe { core::mem::transmute(open_addr) };
+        // SAFETY: `child::c_read` has this exact C-ABI signature.
+        let c_read: unsafe extern "C" fn(c_int, *mut c_void, usize) -> isize = unsafe { core::mem::transmute(read_addr) };
+        // SAFETY: `child::c_close` has this exact C-ABI signature.
+        let c_close: unsafe extern "C" fn(c_int) -> c_int = unsafe { core::mem::transmute(close_addr) };
+        // SAFETY: `child::c_getenv` has this exact C-ABI signature.
+        let c_getenv: unsafe extern "C" fn(*const c_char) -> *const c_char = unsafe { core::mem::transmute(getenv_addr) };
+
+        // `stat("a.txt")` writes OS-appropriate `struct stat` with size 11 and regular-file mode.
+        let mut st = [0u8; 144];
+        // SAFETY: `c"a.txt"` is NUL-terminated and `st` has room for both macOS (144 B) and Linux (128 B) `struct stat`.
+        let stat_rc = unsafe { c_stat(c"a.txt".as_ptr(), st.as_mut_ptr().cast()) };
+        assert_eq!(stat_rc, 0);
+        match os {
+            Os::Mac => {
+                let mode = u16::from_ne_bytes(st[4..6].try_into().unwrap());
+                let size = i64::from_ne_bytes(st[96..104].try_into().unwrap());
+                assert_eq!(mode, 0o100_444u16);
+                assert_eq!(size, 11);
+            }
+            Os::Linux => {
+                let mode = u32::from_ne_bytes(st[16..20].try_into().unwrap());
+                let size = i64::from_ne_bytes(st[48..56].try_into().unwrap());
+                assert_eq!(mode, 0o100_444u32);
+                assert_eq!(size, 11);
+            }
+        }
+
+        // `open("a.txt", 0)` -> `read` -> `close`.
+        // SAFETY: `c"a.txt"` is a valid NUL-terminated C string.
+        let fd = unsafe { c_open(c"a.txt".as_ptr(), 0) };
+        assert!(fd >= 3, "expected valid fd >= 3, got {fd}");
+        let mut buf = [0u8; 32];
+        // SAFETY: `buf` has 32 writable bytes.
+        let read_n = unsafe { c_read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(read_n, 11);
+        assert_eq!(&buf[..11], b"alpha bytes");
+        // SAFETY: `fd` was returned by `c_open`.
+        assert_eq!(unsafe { c_close(fd) }, 0);
+
+        // `open("missing", 0)` fails with `-1` and sets `ENOENT`.
+        // SAFETY: `c"missing"` is a valid NUL-terminated C string.
+        let missing_fd = unsafe { c_open(c"missing".as_ptr(), 0) };
+        assert_eq!(missing_fd, -1);
+        assert_eq!(mock_errno(), Errno::NoEnt.code(os));
+
+        // `getenv("HOME")` returns `"/home"`, `getenv("OUT_DIR")` returns NULL.
+        // SAFETY: `c"HOME"` is a valid NUL-terminated C string.
+        let home_ptr = unsafe { c_getenv(c"HOME".as_ptr()) };
+        assert!(!home_ptr.is_null());
+        // SAFETY: `c_getenv` returns a NUL-terminated string owned by the layer.
+        let home = unsafe { CStr::from_ptr(home_ptr) };
+        assert_eq!(home.to_bytes(), b"/home");
+
+        // SAFETY: `c"OUT_DIR"` is a valid NUL-terminated C string.
+        let out_dir_ptr = unsafe { c_getenv(c"OUT_DIR".as_ptr()) };
+        assert!(out_dir_ptr.is_null());
+    }
+}

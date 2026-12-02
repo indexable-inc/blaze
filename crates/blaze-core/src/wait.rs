@@ -125,10 +125,6 @@ impl<T, C: Clock, F: FnMut(Option<Duration>) -> std::io::Result<Once<T>>> retry:
 )]
 mod direct;
 #[cfg(target_os = "linux")]
-#[expect(
-    unsafe_code,
-    reason = "test support: the seccomp filter a case runs under, and io_uring_setup asked once to see it refused"
-)]
 pub mod filtered;
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "Linux's waits: io_uring_enter, one call")]
@@ -591,7 +587,7 @@ pub(crate) fn reap(
     pid: blaze_sys::posix::types::pid_t,
     deadline: Option<Deadline>,
     clock: &impl Clock,
-) -> Result<Waited<(core::ffi::c_int, libc::rusage)>, WaitError> {
+) -> Result<Waited<(core::ffi::c_int, blaze_sys::linux::Rusage)>, WaitError> {
     let plant = reaping::ReapPlant::None;
     match choice::chosen() {
         Waits::Ring => reaping::reap(what, &mut ring::Kids, pid, deadline, clock, plant),
