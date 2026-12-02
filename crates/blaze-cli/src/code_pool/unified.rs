@@ -908,10 +908,7 @@ fn emit_sota_code_record_in<'a>(
     if !extra_declared.is_empty() {
         return None;
     }
-    let view = CodeView::read(code.as_slice()).ok()?;
-    if view.positions() != 0 {
-        return None;
-    }
+    let _view = CodeView::read(code.as_slice()).ok()?;
     let record_id = blaze_blake3::hash(code.as_slice());
     Some((record_id, code))
 }
@@ -919,8 +916,11 @@ fn emit_sota_code_record_in<'a>(
 /// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
 /// worker's resettable `worker_frame`, copying only the finished record bytes into `out_arena`.
 ///
-/// Returns `None` if legalization requires extra undeclared soft-float symbols or source-position
-/// rows that cannot be pushed asynchronously.
+/// Supports both position-free and positioned (`view.positions() > 0`) functions; late-bound
+/// `core::panic::Location` `values` are resolved by the parent via `for_publication` before
+/// shipping `TierUpReady` or embedding in `BZBI01`.
+///
+/// Returns `None` if legalization requires extra undeclared soft-float symbols.
 pub(crate) fn compile_blzlir_to_sota_in<'t>(
     blzlir_bytes: &[u8],
     machine: ExportLtoMachine,
