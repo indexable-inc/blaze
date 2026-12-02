@@ -10,6 +10,7 @@ blaze-blake3	0	1	0
 blaze-cc	0	0	69
 blaze-cli	0	0	69
 blaze-cli-spec	0	0	69
+blaze-code-db	0	0	69
 blaze-deflate	0	1	0
 blaze-ed25519	0	1	0
 blaze-hash	0	1	0
@@ -18,6 +19,9 @@ blaze-ladder	0	0	69
 blaze-launcher	0	0	69
 blaze-llvm	0	0	69
 blaze-proc-macro	0	0	69
+blaze-project	0	0	69
+blaze-project-ruby	0	0	69
+blaze-project-rust	0	0	69
 blaze-remote	1	0	56
 blaze-std	4	0	69
 blaze-sys	0	1	0

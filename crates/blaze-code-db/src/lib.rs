@@ -30,17 +30,25 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+pub mod datalog;
 pub mod format;
 pub mod ingest;
 pub mod plant;
 pub mod query;
 pub mod refactor;
 pub mod store;
+pub mod sync;
 pub mod world_tree;
 
 #[cfg(test)]
 mod sim_tests;
 
+pub use datalog::{
+    Atom, ColFilter, DatalogLimits, DatalogResult, EDB_ATTESTATION, EDB_EDGE, EDB_FIELD, EDB_IMPL,
+    EDB_ITEM, EDB_ITEM_PUB, EDB_PARAM, EDB_PARAM_TY, FIRST_USER_PRED, FilterOp, PredId,
+    RelationMeta, Row, Rule, SelectSpec, SnapshotColumns, SortDir, StrId, StrInterner, Term, Val,
+    evaluate_datalog,
+};
 pub use format::{
     ATTESTATION_HEADER_SIZE, ATTESTATION_MAGIC, ATTESTATION_NAMESPACE, ATTESTATION_VERSION,
     AttestationDigest, AttestationInput, BLOB_HEADER_SIZE, BLOB_MAGIC, BLOB_VERSION, CodeDbError,
@@ -63,7 +71,8 @@ pub use ingest::{
 pub use plant::CodeDbPlant;
 pub use query::{
     AttestationDelta, AttestationSummary, BlastRadius, CallPathsResult, ContextSlice, GraphEdge,
-    IndexedItem, MovedItem, RenamedItem, TypedSemanticDiff, TypedSnapshot, UsageHit, semantic_diff,
+    IndexedItem, MovedItem, RelocatedItem, RenamedItem, SnapshotEntryMeta, TypedSemanticDiff,
+    TypedSnapshot, UsageHit, semantic_diff,
 };
 pub use refactor::{
     DbRefactorOutcome, ParamFillStrategy, RefactorMode, RefactorOp, TypedBinding, UnresolvedHole,
@@ -72,5 +81,11 @@ pub use refactor::{
 pub use store::{
     CodeDb, CodeDbConfig, CodeDbTx, StagedAsset, StagedItemOp, StagedRecord, StoredRef,
     read_asset_bytes,
+};
+pub use sync::{
+    AttestationBundleData, MergeOutcome, RecordChunkData, RecordChunkHeader, SIGNED_REF_MAGIC,
+    SIGNED_REF_NAMESPACE, SYNC_MSG_MAGIC, SemanticConflict, SignedPeerRef, SyncLimits, SyncMsg,
+    SyncPeer, SyncRejectReason, SyncStep, TrustPolicy, VerifiedPeerRef, decode_sync_msg,
+    encode_sync_msg, merge_snapshots, sign_peer_ref, verify_peer_ref, verify_peer_ref_planted,
 };
 pub use world_tree::CodeDbTree;

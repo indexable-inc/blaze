@@ -23,6 +23,9 @@ pub enum CodeDbPlant {
     /// Commit a `DbRefactor` transaction even when `UnresolvedHole`s remain: breaks the atomic
     /// two-phase `CommitIfClean` invariant.
     SkipRefactorHoleCheck,
+    /// Skip Ed25519 signature verification when receiving a `SignedPeerRef` during decentralized
+    /// Merkle sync: a forged peer ref passes verification instead of being rejected.
+    SkipPeerRefVerify,
 }
 
 impl Plants for CodeDbPlant {}
