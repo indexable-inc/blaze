@@ -392,6 +392,7 @@ blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
+blaze-code-db = { path = "crates/blaze-code-db" }
 blaze-codemod = { path = "crates/blaze-codemod" }
 blaze-columns = { path = "crates/blaze-columns" }
 blaze-comptime = { path = "crates/blaze-comptime" }
