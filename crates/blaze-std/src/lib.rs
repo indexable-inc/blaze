@@ -198,6 +198,12 @@ pub mod clock;
 pub mod code;
 /// Strict RFC 6265 HTTP `Cookie` and `Set-Cookie` parser, validator, formatter, and matcher.
 pub mod cookie;
+/// Zero-cost CPU ISA capability proofs (`Neon`) and safe register SIMD primitives.
+#[expect(
+    unsafe_code,
+    reason = "the audited `aarch64` NEON intrinsic core inside `cpu::neon_core`, gated by the unforgeable `Neon` capability proof token and fixed-size/bounds-checked array views, each with its SAFETY"
+)]
+pub mod cpu;
 /// Strict, bounded, zero-dependency RFC 4180 CSV / TSV reader and writer.
 pub mod csv;
 /// Authenticated encryption (ChaCha20-Poly1305 RFC 8439), key derivation (HKDF-SHA256 RFC 5869,
@@ -239,6 +245,8 @@ pub mod reflect;
 )]
 pub mod flat;
 pub mod fs;
+/// Zero-cost Iris/Coq-proved branded token cells (`GhostToken`, `GhostCell`; `blaze-own`).
+pub use blaze_own::ghost;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
 pub mod gpu;

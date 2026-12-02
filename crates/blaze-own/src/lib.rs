@@ -166,6 +166,7 @@ pub mod frame_flat;
 pub mod frame_sorted;
 pub mod frame_string;
 pub mod frame_vec;
+pub mod ghost;
 pub mod heap4;
 pub mod lists;
 pub mod lz77;
@@ -265,6 +266,7 @@ pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow, TextHead};
+pub use ghost::{GhostCell, GhostToken};
 pub use heap4::{Heap4, Heap4Plant};
 pub use indexed_soa::{
     BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
