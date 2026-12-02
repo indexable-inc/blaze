@@ -1062,6 +1062,9 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         key: Option<CodeKey>,
         job: SuiteRequest,
     ) -> Result<(), MultiSuiteError> {
+        if let Some(fault) = self.fault.take() {
+            return Err(MultiSuiteError::Relay(fault));
+        }
         let engine_key = key.map(|k| EngineCodeKey(k.0));
         let suite = job.suite;
         self.relay
@@ -1084,6 +1087,9 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         child: Child,
         with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal>) -> R,
     ) -> Result<Option<R>, MultiSuiteError> {
+        if let Some(fault) = self.fault.take() {
+            return Err(MultiSuiteError::Relay(fault));
+        }
         let producer = self
             .child_key
             .borrow()
@@ -1104,18 +1110,21 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         Ok(answered)
     }
 
-    /// Notifies the relay that `child` exited and withdraws any open ask.
-    pub(crate) fn exited(&self, child: Child) -> Result<(), MultiSuiteError> {
-        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-            *slot = None;
+    /// Opens (or reopens) `child`'s slot in the relay and returns a RAII [`SuiteAsker`] guard
+    /// that exits and withdraws `child` on drop.
+    ///
+    /// Fails loudly with [`RelayError::ChildAlreadyLive`] if another live [`SuiteAsker`] still
+    /// owns `child`, while allowing sequential reuse of bounded slots (such as `test_bins`'s
+    /// `MAX_CONNS` helper-binary peers) once the prior guard has dropped.
+    pub(crate) fn asker(&self, child: Child) -> Result<SuiteAsker<'_, 's, 'n>, MultiSuiteError> {
+        if let Some(fault) = self.fault.take() {
+            return Err(MultiSuiteError::Relay(fault));
         }
-        self.relay.borrow_mut().exited(self.now_time(), child).map_err(MultiSuiteError::Relay)
-    }
-
-    /// Creates a RAII [`SuiteAsker`] guard that withdraws `child` on drop.
-    #[inline]
-    pub(crate) fn asker(&self, child: Child) -> SuiteAsker<'_, 's, 'n> {
-        SuiteAsker { pool: self, child }
+        self.relay
+            .borrow_mut()
+            .reopen(self.now_time(), child)
+            .map_err(MultiSuiteError::Relay)?;
+        Ok(SuiteAsker { pool: self, child })
     }
 
     /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
@@ -1234,7 +1243,8 @@ impl MultiSuiteDriver {
             code_wait: u64::try_from(config.code_wait.as_nanos()).unwrap_or(u64::MAX),
             most_bytes: config.most_kept,
         };
-        let relay = match PoolRelay::new(Time(clock.now_ns()), opts) {
+        let start_time = Time(clock.now_ns());
+        let mut relay = match PoolRelay::new(start_time, opts) {
             Ok(relay) => relay,
             Err(err) => {
                 channels.close();
@@ -1245,6 +1255,19 @@ impl MultiSuiteDriver {
                 return Err(MultiSuiteError::Relay(err));
             }
         };
+        // Every child slot starts idle (`End::Exited`) and is explicitly opened via `SuiteAsker`
+        // (`Relay::reopen`) on spawn and closed via `Relay::exited` on drop. Both one-shot test
+        // rows and bounded reused `test_bins` helper-binary slots share this one checked lifecycle.
+        for c in 0..config.children {
+            if let Err(err) = relay.exited(start_time, Child(c)) {
+                channels.close();
+                let ending = cx.until(clock.deadline_after(INTERACTIVE_HAND_WAIT));
+                for task in tasks {
+                    let _ = task.join(&ending);
+                }
+                return Err(MultiSuiteError::Relay(err));
+            }
+        }
         let mut child_key = SVec::with_capacity_in(config.children, shared);
         child_key.resize(config.children, None);
 

@@ -34,6 +34,7 @@ struct Order {
     /// The instance asked (`None`: unkeyed, the child's own).
     key: Option<usize>,
     child: usize,
+    epoch: usize,
     at: usize,
 }
 
@@ -78,6 +79,7 @@ blaze_sim::plants! {
         DroppedWake => Invariant::Unanswered { .. },
         PublishExited => Invariant::Relay(RelayError::NotAsking { .. }),
         MakeTwice => Invariant::TwoMakes { .. },
+        NoReopen => Invariant::Relay(RelayError::ExitedChild(_)),
     }
 }
 
@@ -89,7 +91,7 @@ fn key_of(i: usize) -> CodeKey {
 fn bytes_of(order: Order) -> Vec<u8> {
     match order.key {
         Some(i) => ::alloc::vec![i as u8; 1 + i],
-        None => ::alloc::vec![0xa0, order.child as u8, order.at as u8],
+        None => ::alloc::vec![0xa0, order.child as u8, order.epoch as u8, order.at as u8],
     }
 }
 
@@ -105,6 +107,8 @@ struct Kid {
     script: Vec<Option<usize>>,
     next: usize,
     open: Option<usize>,
+    epoch: usize,
+    reopens_left: usize,
     live: bool,
 }
 
@@ -114,6 +118,7 @@ enum Move {
     Finish(usize),
     Take(usize),
     Exit(usize),
+    Reopen(usize),
 }
 
 struct Sim {
@@ -137,10 +142,11 @@ impl Sim {
 
     /// The serial driver's answer of child `child`'s ask `at`.
     fn serial(&self, child: usize, at: usize) -> Seen {
-        let key = self.kids[child].script[at];
+        let kid = &self.kids[child];
+        let key = kid.script[at];
         match key {
             Some(i) if self.refuses[i] => Seen::Refused(i),
-            _ => Seen::Made(bytes_of(Order { key, child, at })),
+            _ => Seen::Made(bytes_of(Order { key, child, epoch: kid.epoch, at })),
         }
     }
 
@@ -169,8 +175,9 @@ impl Sim {
                 let at = kid.next;
                 kid.next += 1;
                 kid.open = Some(at);
+                let epoch = kid.epoch;
                 let key = kid.script[at];
-                relayed(self.relay.ask(now, Child(child), key.map(key_of), Affinity(u32::try_from(child).unwrap_or(0)), Order { key, child, at }))?;
+                relayed(self.relay.ask(now, Child(child), key.map(key_of), Affinity(u32::try_from(child).unwrap_or(0)), Order { key, child, epoch, at }))?;
             }
             Move::Finish(j) => {
                 let (worker, _, order) = self.inflight.swap_remove(j);
@@ -197,7 +204,17 @@ impl Sim {
             }
             Move::Exit(child) => {
                 self.kids[child].live = false;
+                self.kids[child].open = None;
                 relayed(self.relay.exited(now, Child(child)))?;
+            }
+            Move::Reopen(child) => {
+                let kid = &mut self.kids[child];
+                kid.live = true;
+                kid.epoch += 1;
+                kid.next = 0;
+                kid.open = None;
+                kid.reopens_left -= 1;
+                relayed(self.relay.reopen(now, Child(child)))?;
             }
         }
         self.jobs()
@@ -207,6 +224,9 @@ impl Sim {
         into.clear();
         for (child, kid) in self.kids.iter().enumerate() {
             if !kid.live {
+                if kid.reopens_left > 0 {
+                    into.push(Move::Reopen(child));
+                }
                 continue;
             }
             if kid.open.is_none() && kid.next < kid.script.len() {
@@ -217,9 +237,18 @@ impl Sim {
             }
         }
         into.extend((0..self.inflight.len()).map(Move::Finish));
-        // Now and then a live child ends early, with its ask open or not.
+        // Now and then a live child ends early, with its ask open or not; a finished live child
+        // with reopens remaining can also exit so its slot gets reused.
         if !into.is_empty() && tape.one_in(5, "an early end is offered") {
             into.extend(self.kids.iter().enumerate().filter(|(_, kid)| kid.live).map(|(child, _)| Move::Exit(child)));
+        } else {
+            into.extend(
+                self.kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, kid)| kid.live && kid.open.is_none() && kid.next == kid.script.len() && kid.reopens_left > 0)
+                    .map(|(child, _)| Move::Exit(child)),
+            );
         }
     }
 }
@@ -235,9 +264,10 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     for _ in 0..children {
         let asks = tape.range(1..7, "a child's asks") as usize;
         let script = (0..asks).map(|_| (!tape.one_in(5, "an unkeyed ask")).then(|| tape.range(0..KEYS as u64, "the instance asked") as usize)).collect();
-        kids.push(Kid { script, next: 0, open: None, live: true });
+        let reopens_left = tape.range(0..3, "a child's slot reopens") as usize;
+        kids.push(Kid { script, next: 0, open: None, epoch: 0, reopens_left, live: true });
     }
-    let opts = Options { alloc: alloc(), hash_seed: tape.next_u64("hash seed"), children, workers, asks: 64, deadline: DEADLINE, code_wait: CODE_WAIT, most_bytes: 1 << 20 };
+    let opts = Options { alloc: alloc(), hash_seed: tape.next_u64("hash seed"), children, workers, asks: 256, deadline: DEADLINE, code_wait: CODE_WAIT, most_bytes: 1 << 20 };
     let mut relay = relayed(Relay::new(Time(0), opts))?;
     relay.plant = plant;
     let mut sim = Sim { relay, refuses, kids, inflight: Vec::new(), makes: BTreeMap::new(), now: 0 };
@@ -271,15 +301,16 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     }
 }
 
-/// The refinement and its three controls: every ask answered once with the serial driver's
-/// content, nothing to an ended child, one make a key; each plant caught by its invariant.
+/// The refinement and its four controls: every ask answered once with the serial driver's
+/// content, nothing to an ended child, one make a key, and slot reopen across sequential children;
+/// each plant caught by its invariant.
 #[test]
 fn children_asking_overlapping_instances_match_the_serial_driver() {
     controls(Config::cases(256), scenario);
 }
 
 fn one(child: usize, key: usize, at: usize) -> Order {
-    Order { key: Some(key), child, at }
+    Order { key: Some(key), child, epoch: 0, at }
 }
 
 fn made(order: Order) -> SVec<'static, u8> {
@@ -393,4 +424,410 @@ fn idle_entries_evict_fifo_under_most_bytes_and_reask_cleanly() {
     relay2.ask(Time(3), Child(1), Some(key_of(2)), Affinity(1), one(1, 2, 0)).expect("ask 2");
     let (w, _, _) = relay2.job().expect("job 2");
     assert!(matches!(relay2.made(Time(4), w, payload(2, 10)), Err(RelayError::Full { .. })), "pinned entry must not be evicted");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    Idle,
+    Live,
+    Late,
+}
+
+struct ChurnSlot {
+    phase: SlotPhase,
+    epoch: usize,
+    script: Vec<Option<usize>>,
+    next: usize,
+    open: Option<(usize, u64)>,
+}
+
+/// Multi-seed `blaze-sim` DST modeling `MultiSuitePool` + `BinServer`'s bounded slot pool
+/// (`1..=64` concurrent slots serving unbounded sequential child incarnations):
+/// interleaves concurrent spawns/reopens, keyed & unkeyed asks, in-flight worker completions,
+/// early child exits while makes are in flight, immediate slot reuse while the previous
+/// incarnation's make is still in flight, clock ticks causing `Late` timeouts, and late worker
+/// completions arriving after exit/reuse.
+fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
+    const CHURN_KEYS: usize = 12;
+    let slots_count = tape.range(1..65, "child slots") as usize;
+    let workers = tape.range(1..9, "workers") as usize;
+    let code_wait = tape.range(3..24, "code wait");
+    let total_spawns = tape.range(8..80, "total spawns") as usize;
+    let mut refuses = [false; CHURN_KEYS];
+    for r in refuses.iter_mut() {
+        *r = tape.one_in(5, "churn key refuses");
+    }
+
+    let opts = Options {
+        alloc: alloc(),
+        hash_seed: tape.next_u64("churn hash seed"),
+        children: slots_count,
+        workers,
+        asks: 4096,
+        deadline: DEADLINE,
+        code_wait,
+        most_bytes: 1 << 20,
+    };
+    let mut relay: Relay<'static, Order, Refusal> = relayed(Relay::new(Time(0), opts))?;
+    relay.plant = plant;
+    // Match `MultiSuiteDriver::start`: every slot starts closed (`End::Exited`) until opened.
+    for s in 0..slots_count {
+        relayed(relay.exited(Time(0), Child(s)))?;
+    }
+
+    let mut slots: Vec<ChurnSlot> = (0..slots_count)
+        .map(|_| ChurnSlot { phase: SlotPhase::Idle, epoch: 0, script: Vec::new(), next: 0, open: None })
+        .collect();
+    let mut inflight: Vec<(Worker, CodeKey, Order)> = Vec::new();
+    let mut makes: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut now: u64 = 1;
+    let mut spawns_left = total_spawns;
+    let mut total_answered = 0usize;
+
+    let drain_jobs = |relay: &mut Relay<'static, Order, Refusal>,
+                      inflight: &mut Vec<(Worker, CodeKey, Order)>,
+                      makes: &mut BTreeMap<usize, usize>|
+     -> Result<(), Broken<Invariant>> {
+        while let Some((worker, key, order)) = relay.job() {
+            if inflight.iter().any(|(w, ..)| *w == worker) {
+                return Err(Broken::Oracle(Invariant::WorkerTwice { worker: worker.0 }));
+            }
+            if let Some(i) = order.key {
+                let count = makes.entry(i).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    return Err(Broken::Oracle(Invariant::TwoMakes { key: i }));
+                }
+            }
+            inflight.push((worker, key, order));
+        }
+        Ok(())
+    };
+
+    // Sync any slot whose open ask expired in the relay (`expire(now)` runs inside `reopen`,
+    // `ask`, `made`, `refused`, and `tick`). Note: if `made`/`refused` already answered an ask
+    // on this turn before `expire`, `relay.ready` is true and its answer is `Made`/`Refused`,
+    // not `Late`, so we only mark `SlotPhase::Late` once `Late` is observed or `due <= now`
+    // while not answered.
+    let sync_late = |relay: &Relay<'static, Order, Refusal>, slots: &mut [ChurnSlot], now: u64| {
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if slot.phase == SlotPhase::Live
+                && let Some((_, due)) = slot.open
+                && due <= now
+                && !relay.asking(Child(idx))
+            {
+                slot.phase = SlotPhase::Late;
+            }
+        }
+    };
+
+    for _ in 0..MOST_MOVES {
+        let mut live_slots: Vec<usize> = Vec::new();
+        let mut idle_slots: Vec<usize> = Vec::new();
+        let mut askable: Vec<usize> = Vec::new();
+        let mut ready_slots: Vec<usize> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            match slot.phase {
+                SlotPhase::Idle => idle_slots.push(idx),
+                SlotPhase::Live => {
+                    live_slots.push(idx);
+                    if slot.open.is_none() && slot.next < slot.script.len() {
+                        askable.push(idx);
+                    }
+                    if relay.ready(Child(idx)) {
+                        ready_slots.push(idx);
+                    }
+                }
+                SlotPhase::Late => {
+                    live_slots.push(idx);
+                    if relay.ready(Child(idx)) {
+                        ready_slots.push(idx);
+                    }
+                }
+            }
+        }
+        if spawns_left == 0 && live_slots.is_empty() && inflight.is_empty() {
+            break;
+        }
+
+        // Build bounded action classes available in this state.
+        let mut kinds: Vec<u8> = Vec::new();
+        if spawns_left > 0 && !idle_slots.is_empty() {
+            kinds.push(0); // reopen an idle slot with a new incarnation
+        }
+        if !askable.is_empty() {
+            kinds.push(1); // live child asks next item
+        }
+        if !inflight.is_empty() {
+            kinds.push(2); // worker finishes an in-flight make
+        }
+        if !ready_slots.is_empty() {
+            kinds.push(3); // child takes ready answer
+        }
+        if !live_slots.is_empty() {
+            kinds.push(4); // child exits (cleanly, early while asking, or after Late)
+        }
+        if !live_slots.is_empty() && tape.one_in(4, "advance clock tick") {
+            kinds.push(5); // advance clock (may trigger Late expiry)
+        }
+        if kinds.is_empty() {
+            break;
+        }
+
+        let kind = kinds[tape.range(0..kinds.len() as u64, "churn move kind") as usize];
+        match kind {
+            0 => {
+                let s = idle_slots[tape.range(0..idle_slots.len() as u64, "reopen slot") as usize];
+                spawns_left -= 1;
+                let asks = tape.range(0..5, "incarnation asks") as usize;
+                let script: Vec<Option<usize>> = (0..asks)
+                    .map(|_| (!tape.one_in(4, "unkeyed churn ask")).then(|| tape.range(0..CHURN_KEYS as u64, "churn key") as usize))
+                    .collect();
+                let had_inflight_for_slot = inflight.iter().any(|(_, _, o)| o.child == s);
+                if had_inflight_for_slot {
+                    tape.reached("slot_reused_while_make_inflight");
+                }
+                let slot = &mut slots[s];
+                slot.epoch += 1;
+                slot.phase = SlotPhase::Live;
+                slot.script = script;
+                slot.next = 0;
+                slot.open = None;
+                now += 1;
+                relayed(relay.reopen(Time(now), Child(s)))?;
+                sync_late(&relay, &mut slots, now);
+            }
+            1 => {
+                let s = askable[tape.range(0..askable.len() as u64, "ask slot") as usize];
+                now += 1;
+                let slot = &mut slots[s];
+                let at = slot.next;
+                slot.next += 1;
+                let epoch = slot.epoch;
+                let key = slot.script[at];
+                slot.open = Some((at, now.saturating_add(code_wait)));
+                relayed(relay.ask(
+                    Time(now),
+                    Child(s),
+                    key.map(key_of),
+                    Affinity(u32::try_from(s).unwrap_or(0)),
+                    Order { key, child: s, epoch, at },
+                ))?;
+                sync_late(&relay, &mut slots, now);
+            }
+            2 => {
+                let j = tape.range(0..inflight.len() as u64, "finish job") as usize;
+                let (worker, _, order) = inflight.swap_remove(j);
+                now += 1;
+                match order.key {
+                    Some(i) if refuses[i] => relayed(relay.refused(Time(now), worker, Refusal(i)))?,
+                    _ => {
+                        let mut bytes = SVec::new_in(alloc());
+                        bytes.extend_from_slice(&bytes_of(order));
+                        relayed(relay.made(Time(now), worker, bytes))?;
+                    }
+                }
+                sync_late(&relay, &mut slots, now);
+            }
+            3 => {
+                let s = ready_slots[tape.range(0..ready_slots.len() as u64, "take slot") as usize];
+                let seen = relayed(relay.answer(Child(s), |reply| match reply {
+                    Reply::Made(bytes) => Seen::Made(bytes.to_vec()),
+                    Reply::Refused(Refusal(i)) => Seen::Refused(*i),
+                    Reply::Late { .. } => Seen::Late,
+                }))?
+                .ok_or_else(|| Broken::Harness(format!("ready slot {s} had no answer")))?;
+                let slot = &mut slots[s];
+                let Some((at, due)) = slot.open.take() else {
+                    return Err(Broken::Oracle(Invariant::Unasked { child: s }));
+                };
+                match seen {
+                    Seen::Late => {
+                        if now < due {
+                            return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
+                        }
+                        slot.phase = SlotPhase::Late;
+                        tape.reached("late_answer_observed");
+                    }
+                    other => {
+                        let expected = match slot.script[at] {
+                            Some(i) if refuses[i] => Seen::Refused(i),
+                            key => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
+                        };
+                        if other != expected {
+                            return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
+                        }
+                        total_answered += 1;
+                    }
+                }
+            }
+            4 => {
+                let s = live_slots[tape.range(0..live_slots.len() as u64, "exit slot") as usize];
+                let was_late = slots[s].phase == SlotPhase::Late;
+                slots[s].phase = SlotPhase::Idle;
+                slots[s].open = None;
+                now += 1;
+                relayed(relay.exited(Time(now), Child(s)))?;
+                if was_late {
+                    tape.reached("exited_after_late");
+                }
+            }
+            _ => {
+                let jump = tape.range(1..code_wait + 2, "tick jump");
+                now += jump;
+                relayed(relay.tick(Time(now)))?;
+                sync_late(&relay, &mut slots, now);
+            }
+        }
+        drain_jobs(&mut relay, &mut inflight, &mut makes)?;
+    }
+
+    // Drain any remaining live slots and in-flight worker makes cleanly.
+    while !inflight.is_empty() {
+        let (worker, _, order) = inflight.pop().expect("non-empty inflight");
+        now += 1;
+        match order.key {
+            Some(i) if refuses[i] => relayed(relay.refused(Time(now), worker, Refusal(i)))?,
+            _ => {
+                let mut bytes = SVec::new_in(alloc());
+                bytes.extend_from_slice(&bytes_of(order));
+                relayed(relay.made(Time(now), worker, bytes))?;
+            }
+        }
+        drain_jobs(&mut relay, &mut inflight, &mut makes)?;
+    }
+    for (s, slot) in slots.iter_mut().enumerate() {
+        if slot.phase != SlotPhase::Idle {
+            // Any live non-late slot with an open ask MUST now be ready (no dropped wake).
+            if slot.phase == SlotPhase::Live
+                && let Some((at, due)) = slot.open
+                && due > now
+            {
+                if !relay.ready(Child(s)) {
+                    return Err(Broken::Oracle(Invariant::Unanswered { child: s, at }));
+                }
+                let seen = relayed(relay.answer(Child(s), |reply| match reply {
+                    Reply::Made(bytes) => Seen::Made(bytes.to_vec()),
+                    Reply::Refused(Refusal(i)) => Seen::Refused(*i),
+                    Reply::Late { .. } => Seen::Late,
+                }))?
+                .ok_or_else(|| Broken::Harness(format!("slot {s} ready at drain with no answer")))?;
+                if seen != Seen::Late {
+                    let expected = match slot.script[at] {
+                        Some(i) if refuses[i] => Seen::Refused(i),
+                        key => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
+                    };
+                    if seen != expected {
+                        return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
+                    }
+                    total_answered += 1;
+                }
+            }
+            slot.phase = SlotPhase::Idle;
+            slot.open = None;
+            now += 1;
+            relayed(relay.exited(Time(now), Child(s)))?;
+        }
+    }
+    let _ = total_answered;
+    // Zero leaked child slots or dangling waits once all incarnations exit and workers drain.
+    match relay.next_wait() {
+        None => Ok(()),
+        Some(_) => Err(Broken::Oracle(Invariant::Survived)),
+    }
+}
+
+/// Up to 64 bounded child slots reused across sequential & concurrent incarnations with
+/// interleaved in-flight makes, early exits, and `Late` timeouts never fail with `ExitedChild`,
+/// never leak slots, and deliver every live child's exact serial answer.
+#[test]
+fn reused_child_slots_up_to_64_handle_concurrent_spawns_late_answers_and_churn() {
+    let cfg = Config::cases(256).must_reach(&[
+        "slot_reused_while_make_inflight",
+        "late_answer_observed",
+        "exited_after_late",
+    ]);
+    blaze_sim::check(cfg, |tape| churn_scenario(tape, Plant::None));
+}
+
+#[test]
+fn the_oracle_catches_missing_reopen_on_slot_reuse() {
+    let verdict = blaze_sim::search(Config::cases(32), |tape| churn_scenario(tape, Plant::NoReopen));
+    assert!(
+        matches!(
+            verdict,
+            blaze_sim::Verdict::Failed(ref failed)
+                if failed.failure.origin == blaze_sim::Origin::Oracle
+                    && failed.failure.text.contains("ended and was told again")
+        ),
+        "planted Plant::NoReopen must reproduce RelayError::ExitedChild (child N ended and was told again); got {verdict:?}"
+    );
+}
+
+#[test]
+fn reopen_and_exit_protocol_violations_still_fail_loudly() {
+    let opts = Options {
+        alloc: alloc(),
+        hash_seed: 42,
+        children: 2,
+        workers: 1,
+        asks: 512,
+        deadline: DEADLINE,
+        code_wait: 10,
+        most_bytes: 1 << 20,
+    };
+    let mut relay: Relay<'static, Order, Refusal> = Relay::new(Time(0), opts).expect("relay");
+
+    // Reopening a live child fails loudly.
+    assert_eq!(relay.reopen(Time(1), Child(0)), Err(RelayError::ChildAlreadyLive(Child(0))));
+    // Out-of-bounds child fails loudly.
+    assert_eq!(relay.reopen(Time(1), Child(2)), Err(RelayError::UnknownChild(Child(2))));
+
+    // Reopening a timed-out (`End::Late`) child before the driver calls `exited` fails loudly.
+    relay.ask(Time(2), Child(0), Some(key_of(1)), Affinity(0), one(0, 1, 0)).expect("ask");
+    let (w, _, order) = relay.job().expect("job");
+    relay.tick(Time(12)).expect("expire to Late");
+    assert_eq!(relay.reopen(Time(13), Child(0)), Err(RelayError::ChildAlreadyLive(Child(0))));
+    // Driver exits the Late child -> double exit STILL fails loudly, ask after exit STILL fails loudly.
+    relay.exited(Time(14), Child(0)).expect("exit after Late");
+    assert_eq!(relay.exited(Time(15), Child(0)), Err(RelayError::ExitedChild(Child(0))));
+    assert_eq!(
+        relay.ask(Time(16), Child(0), Some(key_of(2)), Affinity(0), one(0, 2, 0)),
+        Err(RelayError::ExitedChild(Child(0))),
+    );
+
+    // Reopening Child(0) while the earlier make is STILL in flight, then landing that make,
+    // must settle the cache cleanly without publishing to the idle reopened child.
+    relay.reopen(Time(17), Child(0)).expect("reopen after exit");
+    relay.made(Time(18), w, made(order)).expect("late make lands cleanly");
+    assert!(!relay.ready(Child(0)), "reopened child must not receive prior incarnation's answer");
+
+    // 128 sequential incarnations on Child(0) asking alternating keyed & unkeyed keys succeed cleanly.
+    let mut t = 19u64;
+    for epoch in 1..=128usize {
+        let key = (epoch % 3 != 0).then_some(key_of(epoch % KEYS));
+        let ord = Order { key: (epoch % 3 != 0).then_some(epoch % KEYS), child: 0, epoch, at: 0 };
+        t += 1;
+        relay.ask(Time(t), Child(0), key, Affinity(0), ord).expect("ask in epoch");
+        if let Some((worker, _, job_ord)) = relay.job() {
+            t += 1;
+            relay.made(Time(t), worker, made(job_ord)).expect("made in epoch");
+        }
+        let got = relay
+            .answer(Child(0), |r| match r {
+                Reply::Made(b) => b.to_vec(),
+                other => panic!("expected Made, got {other:?}"),
+            })
+            .expect("answer in epoch");
+        assert_eq!(got, Some(bytes_of(ord)));
+        t += 1;
+        relay.exited(Time(t), Child(0)).expect("exit epoch");
+        if epoch < 128 {
+            t += 1;
+            relay.reopen(Time(t), Child(0)).expect("reopen next epoch");
+        }
+    }
+    t += 1;
+    relay.exited(Time(t), Child(1)).expect("exit unused child 1");
+    assert_eq!(relay.next_wait(), None);
 }
