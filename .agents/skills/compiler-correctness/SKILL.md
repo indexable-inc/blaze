@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, and Blaze's unified compiler-level capability & safety model across ALL execution (`build.rs`, proc macros, `blaze run`, `blaze test`, `blaze repl`, user programs): safe Rust (0 `unsafe` in its crate closure, verified by Blaze) runs natively (`blaze-lir` -> native, zero Wasmtime/wasm64) with compiler-enforced `RunCapabilities` even on plain `std` programs via instrumented `blaze-comptime-sys` interposition + OS kernel confinement for hermetic capability sandboxing and exact file/env read-tracing at native speed, while any `unsafe` / C / FFI code is refused loudly by default unless explicitly opted in (`--allow-unsafe=<crate>` / `[workspace.metadata.blaze.unsafe]`) and still confined at the kernel boundary (Seatbelt / Landlock + seccomp), never silently falling back to unconfined execution. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, and Blaze's unified compiler-level capability & safety model across ALL execution (`build.rs`, proc macros, `blaze run`, `blaze test`, `blaze repl`, user programs): safe Rust (0 `unsafe` in its crate closure, verified by Blaze) runs natively (`blaze-lir` -> native ARM64 via `native_module_compile.rs`) with compiler-enforced `RunCapabilities` even on plain `std` programs via instrumented `blaze-comptime-sys` interposition + OS kernel confinement for hermetic capability sandboxing and exact file/env read-tracing at native speed, while any `unsafe` / C / FFI code is refused loudly by default unless explicitly opted in (`--allow-unsafe=<crate>` / `[workspace.metadata.blaze.unsafe]`) and still confined at the kernel boundary (Seatbelt / Landlock + seccomp), never silently falling back to unconfined execution. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
 ---
 
 # Compiler correctness
@@ -65,33 +65,32 @@ syntax directly and are built and tested by `blaze`.
 ## sandbox-everything (rule 9)
 
 Unified Compiler-Level Capability & Safety Model across ALL Blaze execution (`build.rs`, proc
-macros, `blaze run`, `blaze test`, `blaze repl`, and user programs — zero `wasm64`, zero Wasmtime):
-(1) **Tier 0 (`#[comptime]`)**: comptime reflection for blaze/bstd code needs no proc macros. (2)
-**Safe Rust (0 `unsafe` in crate closure, proven by Blaze's compiler safety check)**: works out of
-the box at native speed (`blaze-lir` -> native) — safe Rust cannot issue raw syscalls or bypass
-`std`, so the compiler enforces explicit `RunCapabilities` even on plain `std` (non-`bstd`) programs
-via instrumented `blaze-comptime-sys` interposition + OS kernel confinement, giving BOTH hermetic
-capability sandboxing AND exact file/env read-tracing with zero Wasmtime overhead. (3) **`unsafe` /
-C / FFI**: refused loudly by default everywhere unless explicitly opted in (`--allow-unsafe=<crate>`
-or `[workspace.metadata.blaze.unsafe]`), AND still confined at the kernel boundary (macOS Seatbelt /
-Linux Landlock + seccomp / micro-VM) with deterministic prefix maps and read tracing. Fail loudly if
-no sandbox can be made; **never** silently fall back to unconfined execution (`no-fallback`). There
-is no way out for external tools or libraries: a library or tool from outside the package is a
-pinned native input (`[workspace.metadata.blaze.native.<name>]`, docs/plan/design/native-inputs.md)
-mounted read-only at `/native/<name>`, and a spawn is answered from the pinned tool's facts or
-refused by name.
+macros, `blaze run`, `blaze test`, `blaze repl`, and user programs): (1) **Tier 0 (`#[comptime]`)**:
+comptime reflection for blaze/bstd code needs no proc macros. (2) **Safe Rust (0 `unsafe` in crate
+closure, proven by Blaze's compiler safety check)**: compiles directly to native machine code
+(`blaze-lir` -> native ARM64 via `native_module_compile.rs`) — safe Rust cannot issue raw syscalls
+or bypass `std`, so the compiler enforces explicit `RunCapabilities` even on plain `std`
+(non-`bstd`) programs via instrumented `blaze-comptime-sys` interposition + OS kernel confinement,
+giving BOTH hermetic capability sandboxing AND exact file/env read-tracing at native speed. (3)
+**`unsafe` / C / FFI**: refused loudly by default everywhere unless explicitly opted in
+(`--allow-unsafe=<crate>` or `[workspace.metadata.blaze.unsafe]`), AND still confined at the kernel
+boundary (macOS Seatbelt / Linux Landlock + seccomp / micro-VM) with deterministic prefix maps and
+read tracing. Fail loudly if no sandbox can be made; **never** silently fall back to unconfined
+execution (`no-fallback`). There is no way out for external tools or libraries: a library or tool
+from outside the package is a pinned native input (`[workspace.metadata.blaze.native.<name>]`,
+docs/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
+from the pinned tool's facts or refused by name.
 
 See [docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 
 ## proc-macros-on-wasm (rule 10)
 
-Blaze uses zero `wasm64` and zero Wasmtime for proc macros or build scripts (rule id kept stable).
-The three-tier native architecture is: (1) Tier 0: `#[comptime]` reflection for blaze/bstd code,
-which needs no proc macros; (2) Tier 1: safe proc macros and `build.rs` (zero `unsafe` in their
-crate closure, verified by Blaze) compile natively to host machine code with blaze's own front end
-and `blaze-lir` -> native back end against Blaze's own instrumented `std` (`blaze-comptime-sys`),
-giving hermetic capability sandboxing and exact file/env read-tracing at native speed with zero
-Wasmtime and zero syscall-interposition overhead; (3) Tier 2: any `build.rs` or proc macro
+Three-tier native execution for proc macros and build scripts (rule id kept stable): (1) Tier 0:
+`#[comptime]` reflection for blaze/bstd code, which needs no proc macros; (2) Tier 1: safe proc
+macros and `build.rs` (zero `unsafe` in their crate closure, verified by Blaze) compile directly to
+native machine code via `blaze-lir` -> `native_module_compile.rs` against Blaze's own instrumented
+`std` (`blaze-comptime-sys`), giving hermetic capability sandboxing and exact file/env read-tracing
+at native speed with zero syscall-interposition overhead; (3) Tier 2: any `build.rs` or proc macro
 containing `unsafe` in its crate closure or spawning native C tools (`clang`/`cc`/`cmake`) requires
 an explicit allowlist entry (refused loudly by default if not allowlisted) AND runs under hermetic
 OS confinement / micro-VM with deterministic prefix maps and read tracing (failing with a typed
