@@ -14,13 +14,19 @@ use blaze_own::{Box as OwnBox, FixedString, FixedVec, String as OwnString, Vec a
 use blaze_sim::{Broken, Config, Tape};
 
 use crate::{
-    AutoOp, BreakingDelta, CommittedGen, EnumDesc, EnumVariantDesc, FieldDesc, FieldId,
-    MigrationPlan, PrimTy, ReloadEffect, ReloadEvent, ReloadHost, ReloadLimits, ReloadPhase,
-    SchemaDesc, StateBytes, StateError, StatePlant, StateQuery, StateRoot, StateSchema, TypeDesc,
+    AlignmentPolicy, AssetId, AutoOp, BlobUpdate, BreakingDelta, CodePageState, CommittedGen,
+    ConverterEntry, ConverterSlice, EnumDesc, EnumVariantDesc, FieldDesc, FieldFlags, FieldId,
+    FnPatch, FnSigHash, GenEpoch, HotPatchLimits, HotPatchPlant, HotPatchSession, HotReloadRefused,
+    HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MigrationPlan, NoConverters, PatchAction,
+    PrimTy, RawEnumLayout, RawMigrationHooks, RawStructLayout, RawVariantLayout,
+    ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadEvent, ReloadHost,
+    ReloadLimits, ReloadPhase, SchemaDesc, SlotId, StateBytes, StateError, StateId,
+    StateLayoutUpdate, StatePlant, StateQuery, StateRoot, StateSchema, TypeDesc, TypeLayoutId,
     ValueDiffKind, VfsTxEffect, VfsTxEvent, VfsTxGate, VfsTxPhase, WideningCast,
-    build_migration_prompt_tab, diff_schemas, diff_schemas_planted, diff_state_values,
-    diff_state_values_tab, migrate_auto, migrate_auto_planted, verify_synthesized_migration,
-    verify_synthesized_migration_planted,
+    build_migration_prompt_tab, diff_raw_layout, diff_raw_layout_planted, diff_raw_layout_strict,
+    diff_schemas, diff_schemas_planted, diff_state_values, diff_state_values_tab, migrate_auto,
+    migrate_auto_planted, migrate_raw_layout, migrate_raw_layout_planted,
+    verify_synthesized_migration, verify_synthesized_migration_planted,
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -1147,4 +1153,1165 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
 #[test]
 fn dst_controls_catch_all_nine_state_plants() {
     blaze_sim::controls(Config::cases(128), run_state_dst);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Comptime Reflection Bridge, Raw-Layout Migration & Atomic Slot-Patch Unit Tests
+// ------------------------------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ReflectedStateV1 {
+    tick: u64,
+    score: u32,
+    active: u8,
+}
+
+impl HotState for ReflectedStateV1 {
+    const TYPE_NAME: &'static str = "ReflectedState";
+    const LAYOUT_FLAGS: LayoutFlags = LayoutFlags::POD;
+    const REFLECTED_FIELDS: &'static [ReflectedFieldInfo] = &[
+        ReflectedFieldInfo::of_prim::<u64>(
+            "tick",
+            0,
+            core::mem::offset_of!(ReflectedStateV1, tick),
+            PrimTy::U64,
+            FieldFlags::POD,
+        ),
+        ReflectedFieldInfo::of_prim::<u32>(
+            "score",
+            1,
+            core::mem::offset_of!(ReflectedStateV1, score),
+            PrimTy::U32,
+            FieldFlags::POD,
+        ),
+        ReflectedFieldInfo::of_prim::<u8>(
+            "active",
+            2,
+            core::mem::offset_of!(ReflectedStateV1, active),
+            PrimTy::U8,
+            FieldFlags::POD,
+        ),
+    ];
+}
+
+#[repr(align(16))]
+struct AlignedBuf<const N: usize>([u8; N]);
+
+fn raw_field<A: Allocator + Copy>(
+    name: &str,
+    type_id: TypeLayoutId,
+    offset: usize,
+    size: usize,
+    align: usize,
+    flags: FieldFlags,
+    alloc: A,
+) -> LayoutFieldDesc<A> {
+    LayoutFieldDesc {
+        name: OwnString::from_str_in(name, alloc),
+        type_id,
+        offset,
+        size,
+        align,
+        flags,
+    }
+}
+
+fn align_up(offset: usize, align: usize) -> usize {
+    let rem = offset % align;
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+fn pack_raw_layout<A: Allocator + Copy>(
+    name: &str,
+    flags: LayoutFlags,
+    specs: &[(&str, TypeLayoutId, usize, usize, FieldFlags)],
+    alloc: A,
+) -> RawStructLayout<A> {
+    let mut max_align = 1usize;
+    let mut cursor = 0usize;
+    let mut fields = OwnVec::new_in(alloc);
+    for &(fname, type_id, size, align, fflags) in specs {
+        if align > max_align {
+            max_align = align;
+        }
+        cursor = align_up(cursor, align);
+        fields.push(raw_field(fname, type_id, cursor, size, align, fflags, alloc));
+        cursor += size;
+    }
+    let total_size = align_up(cursor, max_align);
+    RawStructLayout::try_new(OwnString::from_str_in(name, alloc), total_size, max_align, flags, fields)
+        .expect("packed raw layout valid")
+}
+
+#[test]
+fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
+    let h = heap();
+    let alloc = h.alloc();
+
+    // 1. `HotState::raw_layout` builds verified layout from `ReflectedFieldInfo`.
+    let raw = ReflectedStateV1::raw_layout(alloc).expect("raw_layout");
+    assert_eq!(raw.name.as_str(), "ReflectedState");
+    assert_eq!(raw.size, core::mem::size_of::<ReflectedStateV1>());
+    assert_eq!(raw.align, core::mem::align_of::<ReflectedStateV1>());
+    assert_eq!(raw.fields.len(), 3);
+    assert_eq!(raw.fields[0].offset, core::mem::offset_of!(ReflectedStateV1, tick));
+    assert_eq!(raw.fields[1].offset, core::mem::offset_of!(ReflectedStateV1, score));
+    assert_eq!(raw.fields[2].offset, core::mem::offset_of!(ReflectedStateV1, active));
+
+    // Deterministic layout_id across repeated builds.
+    let raw2 = ReflectedStateV1::raw_layout(alloc).expect("raw_layout 2");
+    assert_eq!(raw.layout_id, raw2.layout_id);
+
+    // 2. `HotStateSlot<T>` enforces active borrow guard before replacement.
+    let mut slot = HotStateSlot::new(
+        ReflectedStateV1 { tick: 1, score: 10, active: 1 },
+        GenEpoch(1),
+    );
+    slot.acquire_borrow();
+    assert!(matches!(
+        slot.replace_at_epoch(ReflectedStateV1 { tick: 2, score: 20, active: 1 }, GenEpoch(2)),
+        Err(HotReloadRefused::ActiveBorrowConflict { active_borrows: 1, .. })
+    ));
+    slot.release_borrow();
+    let prev = slot
+        .replace_at_epoch(ReflectedStateV1 { tick: 2, score: 20, active: 1 }, GenEpoch(2))
+        .expect("replace succeeds");
+    assert_eq!(prev.tick, 1);
+    assert_eq!(slot.get().tick, 2);
+    assert_eq!(slot.epoch(), GenEpoch(2));
+
+    // 3. `SchemaDesc::from_reflected_fields` matches `state_schema!` hash byte-for-byte.
+    let reflected_simple = [
+        ReflectedSchemaField {
+            name: "counter",
+            id: None,
+            ty: TypeDesc::Prim(PrimTy::U32),
+            default: None,
+            renamed_from: None,
+        },
+        ReflectedSchemaField {
+            name: "legacy",
+            id: None,
+            ty: TypeDesc::Prim(PrimTy::U32),
+            default: None,
+            renamed_from: None,
+        },
+    ];
+    let from_reflect = SchemaDesc::from_reflected_fields("SimpleV1", 1, &reflected_simple, alloc)
+        .expect("from_reflected_fields");
+    assert_eq!(from_reflect.hash, SimpleV1::SCHEMA_HASH);
+
+    // 4. `RawEnumLayout::try_new` validates discriminant & variants and hashes deterministically.
+    let mut variants = OwnVec::new_in(alloc);
+    variants.push(RawVariantLayout {
+        name: OwnString::from_str_in("Idle", alloc),
+        discriminant: 0,
+        payload_offset: 0,
+        fields: OwnVec::new_in(alloc),
+    });
+    let mut running_fields = OwnVec::new_in(alloc);
+    running_fields.push(raw_field(
+        "speed",
+        TypeLayoutId::of_prim(PrimTy::F32),
+        4,
+        4,
+        4,
+        FieldFlags::POD,
+        alloc,
+    ));
+    variants.push(RawVariantLayout {
+        name: OwnString::from_str_in("Running", alloc),
+        discriminant: 1,
+        payload_offset: 4,
+        fields: running_fields,
+    });
+    let enum_layout =
+        RawEnumLayout::try_new(OwnString::from_str_in("AnimState", alloc), 8, 4, 0, 1, variants)
+            .expect("enum layout");
+    assert_ne!(enum_layout.layout_id.0, 0);
+
+    // 5. Malformed layouts refused loudly up front.
+    assert!(matches!(
+        RawStructLayout::try_new(
+            OwnString::from_str_in("BadAlign", alloc),
+            8,
+            3,
+            LayoutFlags::NONE,
+            OwnVec::new_in(alloc),
+        ),
+        Err(HotReloadRefused::AlignmentUnsupported { align: 3, .. })
+    ));
+
+    let mut dup_fields = OwnVec::new_in(alloc);
+    dup_fields.push(raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 0, 4, 4, FieldFlags::POD, alloc));
+    dup_fields.push(raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD, alloc));
+    assert!(matches!(
+        RawStructLayout::try_new(
+            OwnString::from_str_in("Dup", alloc),
+            8,
+            4,
+            LayoutFlags::NONE,
+            dup_fields,
+        ),
+        Err(HotReloadRefused::DuplicateFieldName { .. })
+    ));
+
+    let mut overlap_fields = OwnVec::new_in(alloc);
+    overlap_fields.push(raw_field("a", TypeLayoutId::of_prim(PrimTy::U64), 0, 8, 8, FieldFlags::POD, alloc));
+    overlap_fields.push(raw_field("b", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD, alloc));
+    assert!(matches!(
+        RawStructLayout::try_new(
+            OwnString::from_str_in("Overlap", alloc),
+            8,
+            8,
+            LayoutFlags::NONE,
+            overlap_fields,
+        ),
+        Err(HotReloadRefused::OverlappingFields { .. })
+    ));
+
+    let mut oob_fields = OwnVec::new_in(alloc);
+    oob_fields.push(raw_field("big", TypeLayoutId::of_prim(PrimTy::U64), 4, 8, 4, FieldFlags::POD, alloc));
+    assert!(matches!(
+        RawStructLayout::try_new(
+            OwnString::from_str_in("Oob", alloc),
+            8,
+            8,
+            LayoutFlags::NONE,
+            oob_fields,
+        ),
+        Err(HotReloadRefused::FieldOutOfBounds { end: 12, struct_size: 8, .. })
+    ));
+}
+
+struct TrackingHooks {
+    default_fill: u8,
+    fail_on_init_idx: Option<u32>,
+    init_calls: usize,
+    convert_calls: usize,
+    rollback_calls: usize,
+    drop_calls: usize,
+    dropped_bytes_sum: u64,
+}
+
+impl TrackingHooks {
+    fn new(default_fill: u8) -> Self {
+        Self {
+            default_fill,
+            fail_on_init_idx: None,
+            init_calls: 0,
+            convert_calls: 0,
+            rollback_calls: 0,
+            drop_calls: 0,
+            dropped_bytes_sum: 0,
+        }
+    }
+}
+
+impl RawMigrationHooks for TrackingHooks {
+    fn default_init(
+        &mut self,
+        init_idx: u32,
+        field_name: &str,
+        dst: &mut [u8],
+    ) -> Result<(), HotReloadRefused> {
+        self.init_calls += 1;
+        if self.fail_on_init_idx == Some(init_idx) {
+            return Err(HotReloadRefused::init_hook_failed(
+                "TestStruct",
+                field_name,
+                "injected init failure",
+            ));
+        }
+        dst.fill(self.default_fill.wrapping_add(u8::try_from(init_idx & 0xff).unwrap_or(0)));
+        Ok(())
+    }
+
+    fn convert_field(
+        &mut self,
+        converter_idx: u32,
+        field_name: &str,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), HotReloadRefused> {
+        self.convert_calls += 1;
+        if converter_idx == 1 && src.len() == 4 && dst.len() == 8 {
+            let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            dst.copy_from_slice(&u64::from(v).to_le_bytes());
+            Ok(())
+        } else {
+            Err(HotReloadRefused::convert_hook_failed(
+                "TestStruct",
+                field_name,
+                "unsupported converter",
+            ))
+        }
+    }
+
+    fn rollback_new_field(&mut self, _field_name: &str, dst: &mut [u8]) {
+        self.rollback_calls += 1;
+        dst.fill(0);
+    }
+
+    fn drop_removed(&mut self, _drop_idx: u32, _field_name: &str, src: &[u8]) {
+        self.drop_calls += 1;
+        for &b in src {
+            self.dropped_bytes_sum = self.dropped_bytes_sum.wrapping_add(u64::from(b));
+        }
+    }
+}
+
+#[test]
+fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
+    let h = heap();
+    let alloc = h.alloc();
+
+    let ty_u32 = TypeLayoutId::of_prim(PrimTy::U32);
+    let ty_u64 = TypeLayoutId::of_prim(PrimTy::U64);
+    let ty_u8 = TypeLayoutId::of_prim(PrimTy::U8);
+    let ty_handle = TypeLayoutId::const_from_name("OwnedHandle");
+    let ty_nonnull = TypeLayoutId::const_from_name("NonNull<u8>");
+
+    // V1: { a: u8, b: u64, c: u32, old_owned: OwnedHandle(NEEDS_DROP) }
+    let old = pack_raw_layout(
+        "Player",
+        LayoutFlags::NONE,
+        &[
+            ("a", ty_u8, 1, 1, FieldFlags::POD),
+            ("b", ty_u64, 8, 8, FieldFlags::POD),
+            ("c", ty_u32, 4, 4, FieldFlags::POD),
+            ("old_owned", ty_handle, 8, 8, FieldFlags::NEEDS_DROP),
+        ],
+        alloc,
+    );
+    // V2: reordered, c converted u32 -> u64, added zeroable `z: u32`, added `def_h: OwnedHandle(HAS_DEFAULT|NEEDS_DROP)`, dropped `old_owned`.
+    let new = pack_raw_layout(
+        "Player",
+        LayoutFlags::NONE,
+        &[
+            ("b", ty_u64, 8, 8, FieldFlags::POD),
+            ("c", ty_u64, 8, 8, FieldFlags::POD),
+            ("a", ty_u8, 1, 1, FieldFlags::POD),
+            ("z", ty_u32, 4, 4, FieldFlags::ZEROABLE),
+            ("def_h", ty_handle, 8, 8, FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)),
+        ],
+        alloc,
+    );
+
+    // Without converter: strictly refused with FieldTypeChanged!
+    assert!(matches!(
+        diff_raw_layout_strict(&old, &new, alloc),
+        Err(HotReloadRefused::FieldTypeChanged { old_type, new_type, .. })
+            if old_type == ty_u32 && new_type == ty_u64
+    ));
+
+    // With explicit converter (u32 -> u64): plan succeeds!
+    let convs = ConverterSlice {
+        entries: &[ConverterEntry { old_type: ty_u32, new_type: ty_u64, converter_idx: 1 }],
+    };
+    let plan = diff_raw_layout(&old, &new, &convs, alloc).expect("diff with converter");
+    assert!(!plan.is_noop);
+
+    let mut old_aligned = AlignedBuf([0u8; 64]);
+    {
+        let old_init = &mut old_aligned.0[..old.size];
+        old_init[old.fields[0].offset] = 0xAB;
+        old_init[old.fields[1].offset..old.fields[1].offset + 8]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        old_init[old.fields[2].offset..old.fields[2].offset + 4]
+            .copy_from_slice(&12345u32.to_le_bytes());
+        old_init[old.fields[3].offset..old.fields[3].offset + 8].copy_from_slice(&[7u8; 8]);
+    }
+    let old_buf = &old_aligned.0[..old.size];
+
+    // Strict alignment check catches misaligned destination slice!
+    let mut unaligned_raw = [0u8; 65];
+    let mis_dst = &mut unaligned_raw[1..1 + new.size];
+    let mut hooks = TrackingHooks::new(0x55);
+    assert!(matches!(
+        migrate_raw_layout(old_buf, mis_dst, &plan, AlignmentPolicy::Strict, &mut hooks, alloc),
+        Err(HotReloadRefused::BufferAlignmentMismatch { .. })
+    ));
+    assert_eq!(hooks.drop_calls, 0);
+
+    // Execute cleanly on properly aligned buffers.
+    let mut new_aligned = AlignedBuf([0xFFu8; 64]);
+    let new_buf = &mut new_aligned.0[..new.size];
+    let rep = migrate_raw_layout(
+        old_buf,
+        new_buf,
+        &plan,
+        AlignmentPolicy::Strict,
+        &mut hooks,
+        alloc,
+    )
+    .expect("migrate succeeds");
+    assert_eq!(rep.copied_fields, 2);
+    assert_eq!(rep.converted_fields, 1);
+    assert_eq!(rep.zero_inited_fields, 1);
+    assert_eq!(rep.default_inited_fields, 1);
+    assert_eq!(rep.dropped_fields, 1);
+    assert_eq!(hooks.drop_calls, 1);
+    assert_eq!(hooks.dropped_bytes_sum, 56); // 8 * 7
+    assert_eq!(
+        &new_buf[new.fields[0].offset..new.fields[0].offset + 8],
+        &0x1122_3344_5566_7788u64.to_le_bytes()
+    );
+    assert_eq!(
+        &new_buf[new.fields[1].offset..new.fields[1].offset + 8],
+        &12345u64.to_le_bytes()
+    );
+    assert_eq!(new_buf[new.fields[2].offset], 0xAB);
+    assert_eq!(&new_buf[new.fields[3].offset..new.fields[3].offset + 4], &[0u8; 4]);
+    assert_eq!(&new_buf[new.fields[4].offset..new.fields[4].offset + 8], &[0x55u8; 8]);
+
+    // Added non-zeroable field without HAS_DEFAULT -> refused loudly!
+    let bad_add = pack_raw_layout(
+        "Player",
+        LayoutFlags::NONE,
+        &[
+            ("a", ty_u8, 1, 1, FieldFlags::POD),
+            ("ptr", ty_nonnull, 8, 8, FieldFlags::NONE),
+        ],
+        alloc,
+    );
+    assert!(matches!(
+        diff_raw_layout_strict(&old, &bad_add, alloc),
+        Err(HotReloadRefused::AddedFieldNeedsDefault { .. })
+    ));
+
+    // Immovable struct: no-op allowed, layout change refused loudly!
+    let immov_v1 = pack_raw_layout(
+        "Pinned",
+        LayoutFlags::IMMOVABLE,
+        &[("x", ty_u64, 8, 8, FieldFlags::POD)],
+        alloc,
+    );
+    let immov_v2 = pack_raw_layout(
+        "Pinned",
+        LayoutFlags::IMMOVABLE,
+        &[
+            ("x", ty_u64, 8, 8, FieldFlags::POD),
+            ("y", ty_u32, 4, 4, FieldFlags::POD),
+        ],
+        alloc,
+    );
+    assert!(diff_raw_layout_strict(&immov_v1, &immov_v1, alloc).expect("noop").is_noop);
+    assert!(matches!(
+        diff_raw_layout_strict(&immov_v1, &immov_v2, alloc),
+        Err(HotReloadRefused::ImmovableTypeChanged { .. })
+    ));
+
+    // Rollback on failing second init hook: first newly constructed NEEDS_DROP field rolled back,
+    // 0 DropRemoved invoked on old_buf, old_buf untouched!
+    let two_inits = pack_raw_layout(
+        "Player",
+        LayoutFlags::NONE,
+        &[
+            ("a", ty_u8, 1, 1, FieldFlags::POD),
+            ("h1", ty_handle, 8, 8, FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)),
+            ("h2", ty_handle, 8, 8, FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)),
+        ],
+        alloc,
+    );
+    let rb_plan = diff_raw_layout_strict(&old, &two_inits, alloc).expect("rb plan");
+    let mut rb_hooks = TrackingHooks::new(0x33);
+    rb_hooks.fail_on_init_idx = Some(1);
+    let mut rb_dst = AlignedBuf([0xEEu8; 64]);
+    let old_snapshot = *old_aligned.0.as_slice().first_chunk::<64>().expect("64");
+    let err = migrate_raw_layout(
+        old_buf,
+        &mut rb_dst.0[..two_inits.size],
+        &rb_plan,
+        AlignmentPolicy::Strict,
+        &mut rb_hooks,
+        alloc,
+    );
+    assert!(matches!(err, Err(HotReloadRefused::InitHookFailed { .. })));
+    assert_eq!(rb_hooks.rollback_calls, 1);
+    assert_eq!(rb_hooks.drop_calls, 0);
+    assert_eq!(old_aligned.0, old_snapshot);
+    assert!(rb_dst.0[..two_inits.size].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
+    let h = heap();
+    let alloc = h.alloc();
+
+    let ty_u32 = TypeLayoutId::of_prim(PrimTy::U32);
+    let ty_u64 = TypeLayoutId::of_prim(PrimTy::U64);
+    let sig_leaf = FnSigHash::from_types("Rust", &[ty_u32], ty_u32, false);
+    let sig_leaf_bad = FnSigHash::from_types("Rust", &[ty_u64], ty_u32, false);
+    let sig_caller = FnSigHash::from_types("Rust", &[ty_u32, ty_u32], ty_u64, false);
+
+    let mut session = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    let leaf_page0 = session
+        .register_slot(SlotId(1), "leaf_fn", sig_leaf, ContentId([1u8; 32]), 64, &[])
+        .expect("reg leaf");
+    let caller_page0 = session
+        .register_slot(
+            SlotId(2),
+            "caller_fn",
+            sig_caller,
+            ContentId([2u8; 32]),
+            128,
+            &[SlotId(1)],
+        )
+        .expect("reg caller");
+
+    let st_v1 = pack_raw_layout(
+        "SimState",
+        LayoutFlags::NONE,
+        &[("tick", ty_u64, 8, 8, FieldFlags::POD)],
+        alloc,
+    );
+    let st_v2 = pack_raw_layout(
+        "SimState",
+        LayoutFlags::NONE,
+        &[
+            ("tick", ty_u64, 8, 8, FieldFlags::POD),
+            ("bonus", ty_u32, 4, 4, FieldFlags::POD),
+        ],
+        alloc,
+    );
+    session.register_state(StateId(0), st_v1).expect("reg state");
+    session
+        .register_asset(AssetId(10), "pbr.wgsl", ContentId([0x10; 32]))
+        .expect("reg asset");
+
+    // 1. ABI signature mismatch refused loudly; session unchanged!
+    let mut bad_sig = ReloadDelta::new_in(alloc);
+    bad_sig.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("leaf_fn", alloc),
+        sig_hash: sig_leaf_bad,
+        code_hash: ContentId([9u8; 32]),
+        code_bytes_len: 64,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    assert!(matches!(
+        session.plan_reload(&bad_sig, &NoConverters, alloc),
+        Err(HotReloadRefused::SignatureChanged { .. })
+    ));
+    assert_eq!(session.current_epoch(), GenEpoch(0));
+    assert_eq!(session.slot(SlotId(1)).expect("slot 1").code_hash, ContentId([1u8; 32]));
+
+    // 2. Editing `leaf_fn` WITHOUT updating inlining `caller_fn` refused with StaleInlinedCaller!
+    let mut stale_inliner = ReloadDelta::new_in(alloc);
+    stale_inliner.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("leaf_fn", alloc),
+        sig_hash: sig_leaf,
+        code_hash: ContentId([3u8; 32]),
+        code_bytes_len: 80,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    assert!(matches!(
+        session.plan_reload(&stale_inliner, &NoConverters, alloc),
+        Err(HotReloadRefused::StaleInlinedCaller { callee_slot: SlotId(1), .. })
+    ));
+    assert_eq!(session.current_epoch(), GenEpoch(0));
+
+    // 3. Pin an active frame on `leaf_page0`, then perform valid atomic reload of both fns + state + shader!
+    let frame = session.enter_slot_frame(SlotId(1)).expect("enter frame");
+    assert_eq!(frame.page_id(), leaf_page0);
+
+    let mut good = ReloadDelta::new_in(alloc);
+    good.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("leaf_fn", alloc),
+        sig_hash: sig_leaf,
+        code_hash: ContentId([3u8; 32]),
+        code_bytes_len: 80,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    let mut caller_inlines = OwnVec::new_in(alloc);
+    caller_inlines.push(SlotId(1));
+    good.fn_patches.push(FnPatch {
+        slot_id: SlotId(2),
+        fn_name: OwnString::from_str_in("caller_fn", alloc),
+        sig_hash: sig_caller,
+        code_hash: ContentId([4u8; 32]),
+        code_bytes_len: 144,
+        inlined_callees: caller_inlines,
+    });
+    good.state_updates.push(StateLayoutUpdate { state_id: StateId(0), new_layout: st_v2 });
+    good.blob_updates.push(BlobUpdate {
+        asset_id: AssetId(10),
+        new_hash: ContentId([0x20; 32]),
+    });
+
+    let batch = session.plan_reload(&good, &NoConverters, alloc).expect("valid reload");
+    assert_eq!(batch.telemetry.generation, GenEpoch(1));
+    assert_eq!(batch.telemetry.fns_swapped, 2);
+    assert_eq!(batch.telemetry.states_migrated, 1);
+    assert_eq!(batch.telemetry.blobs_updated, 1);
+    // `caller_page0` has 0 callers -> retired immediately; `leaf_page0` has 1 active caller -> NOT retired!
+    assert_eq!(batch.telemetry.retired_pages, 1);
+    assert_eq!(session.page(caller_page0).expect("caller page").state, CodePageState::Retired);
+    assert_eq!(session.page(leaf_page0).expect("leaf page").state, CodePageState::PendingRetire);
+
+    // Verify strict action ordering: MapCodePage -> MigrateState -> SwapSlotAtomic* -> UpdateComptimeBlob -> RetireCodePage.
+    assert!(matches!(batch.actions[0], PatchAction::MapCodePage { .. }));
+    assert!(matches!(batch.actions[1], PatchAction::MigrateState { state_id: StateId(0), .. }));
+    assert!(matches!(batch.actions[2], PatchAction::SwapSlotAtomic { slot_id: SlotId(1), .. }));
+    assert!(matches!(batch.actions[3], PatchAction::SwapSlotAtomic { slot_id: SlotId(2), .. }));
+    assert!(matches!(batch.actions[4], PatchAction::UpdateComptimeBlob { asset_id: AssetId(10), .. }));
+    assert!(matches!(
+        batch.actions[5],
+        PatchAction::RetireCodePage { page_id, .. } if page_id == caller_page0
+    ));
+
+    // Reclaiming while frame is still active yields 0 retired pages.
+    assert!(session.reclaim_quiescent_pages(alloc).expect("reclaim").is_empty());
+
+    // Once active frame exits, `leaf_page0` cleanly retires!
+    session.exit_frame(frame).expect("exit frame");
+    let reclaimed = session.reclaim_quiescent_pages(alloc).expect("reclaim 2");
+    assert_eq!(reclaimed.len(), 1);
+    assert!(matches!(
+        reclaimed[0],
+        PatchAction::RetireCodePage { page_id, .. } if page_id == leaf_page0
+    ));
+    assert_eq!(session.page(leaf_page0).expect("leaf page").state, CodePageState::Retired);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Rule 43 Planted-Bug 256-Seed DST for Raw Layout Migration & Atomic Slot-Patch Session
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HotPatchBroken {
+    FnSigMismatchMustBeRefused,
+    ExactDropCountNoLeaks,
+    RollbackMustNotDropOldFields,
+    ImmovableTypeMustBeRefused,
+    AddedNonZeroableNeedsDefault,
+    NoRetireWhileCallerActive,
+    InlinedCallerMustBeInvalidated,
+    FailedReloadLeavesLiveSlotsUntouched,
+    SurvivingFieldBytesMustMatchModel,
+    HarnessError { context: &'static str, error: Option<HotReloadRefused> },
+}
+
+impl fmt::Display for HotPatchBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HotPatchBroken::FnSigMismatchMustBeRefused => {
+                f.write_str("HotPatchSession accepted an ABI-mismatched FnSigHash")
+            }
+            HotPatchBroken::ExactDropCountNoLeaks => {
+                f.write_str("migrate_raw_layout drop count diverged from removed NEEDS_DROP field count")
+            }
+            HotPatchBroken::RollbackMustNotDropOldFields => {
+                f.write_str("migrate_raw_layout dropped removed old fields before init/convert rollback completed")
+            }
+            HotPatchBroken::ImmovableTypeMustBeRefused => {
+                f.write_str("diff_raw_layout permitted relocating an IMMOVABLE struct or field")
+            }
+            HotPatchBroken::AddedNonZeroableNeedsDefault => {
+                f.write_str("diff_raw_layout zero-initialized an added non-zeroable field lacking HAS_DEFAULT")
+            }
+            HotPatchBroken::NoRetireWhileCallerActive => {
+                f.write_str("HotPatchSession emitted RetireCodePage while active_callers > 0")
+            }
+            HotPatchBroken::InlinedCallerMustBeInvalidated => {
+                f.write_str("HotPatchSession swapped edited callee without updating its inlining caller")
+            }
+            HotPatchBroken::FailedReloadLeavesLiveSlotsUntouched => {
+                f.write_str("HotPatchSession mutated live slots despite a refused reload batch")
+            }
+            HotPatchBroken::SurvivingFieldBytesMustMatchModel => {
+                f.write_str("migrated raw buffer bytes diverged from pure reference model")
+            }
+            HotPatchBroken::HarnessError { context, error: Some(err) } => {
+                write!(f, "hot-patch DST harness error ({context}): {err}")
+            }
+            HotPatchBroken::HarnessError { context, error: None } => {
+                write!(f, "hot-patch DST harness error ({context})")
+            }
+        }
+    }
+}
+
+blaze_sim::plants! {
+    impl HotPatchPlant breaks HotPatchBroken {
+        None,
+        SkipFnSigCheck => HotPatchBroken::FnSigMismatchMustBeRefused,
+        SkipDropRemoved => HotPatchBroken::ExactDropCountNoLeaks,
+        DropRemovedBeforeInit => HotPatchBroken::RollbackMustNotDropOldFields,
+        AllowImmovableMigration => HotPatchBroken::ImmovableTypeMustBeRefused,
+        ZeroInitNonZeroable => HotPatchBroken::AddedNonZeroableNeedsDefault,
+        RetireActiveCodePage => HotPatchBroken::NoRetireWhileCallerActive,
+        SkipInlinedCallerCheck => HotPatchBroken::InlinedCallerMustBeInvalidated,
+        MutateSlotsOnFailedReload => HotPatchBroken::FailedReloadLeavesLiveSlotsUntouched,
+    }
+}
+
+const DST_FIELD_NAMES: [&str; 12] = [
+    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11",
+];
+
+#[derive(Clone, Copy)]
+struct ModelField {
+    name_idx: usize,
+    type_id: TypeLayoutId,
+    size: usize,
+    align: usize,
+    flags: FieldFlags,
+    bytes: [u8; 8],
+}
+
+fn field_type_for_size(size: usize, needs_drop: bool) -> (TypeLayoutId, usize) {
+    match (size, needs_drop) {
+        (1, false) => (TypeLayoutId::of_prim(PrimTy::U8), 1),
+        (2, false) => (TypeLayoutId::of_prim(PrimTy::U16), 2),
+        (4, false) => (TypeLayoutId::of_prim(PrimTy::U32), 4),
+        (8, false) => (TypeLayoutId::of_prim(PrimTy::U64), 8),
+        (4, true) => (TypeLayoutId::const_from_name("Owned4"), 4),
+        _ => (TypeLayoutId::const_from_name("Owned8"), 8),
+    }
+}
+
+fn build_model_layout<A: Allocator + Copy>(
+    name: &str,
+    fields: &[ModelField],
+    alloc: A,
+) -> RawStructLayout<A> {
+    let mut specs: OwnVec<(&str, TypeLayoutId, usize, usize, FieldFlags), A> = OwnVec::new_in(alloc);
+    for mf in fields {
+        specs.push((DST_FIELD_NAMES[mf.name_idx], mf.type_id, mf.size, mf.align, mf.flags));
+    }
+    pack_raw_layout(name, LayoutFlags::NONE, specs.as_slice(), alloc)
+}
+
+fn fill_model_buf<A: Allocator>(layout: &RawStructLayout<A>, fields: &[ModelField], buf: &mut [u8]) {
+    buf.fill(0);
+    for (lf, mf) in layout.fields.as_slice().iter().zip(fields.iter()) {
+        buf[lf.offset..lf.offset + lf.size].copy_from_slice(&mf.bytes[..mf.size]);
+    }
+}
+
+fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<HotPatchBroken>> {
+    let h = heap();
+    let alloc = h.alloc();
+
+    let generations = tape.int_in(20usize..=26, "generations");
+    let seed_fill = tape.int_in(1u8..=200, "seed_fill");
+    let active_frames_to_hold = tape.int_in(1usize..=3, "active_frames");
+    let immovable_at_field = tape.bool("immovable_at_field");
+
+    // ------------------------------------------------------------------------
+    // Part A: 20+ Generation Raw-Layout Evolution against Pure Reference Model
+    // Proves: surviving bytes exact, exact DropRemoved count (0 leaks, 0 double-drops).
+    // ------------------------------------------------------------------------
+    let mut model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+    // Start with 4 deterministic fields (mix of POD + NEEDS_DROP).
+    for idx in 0..4usize {
+        let needs_drop = idx % 2 == 1;
+        let size = if needs_drop { 8 } else { 1usize << (idx % 4) };
+        let (type_id, align) = field_type_for_size(size, needs_drop);
+        let flags = if needs_drop {
+            FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)
+        } else {
+            FieldFlags::POD
+        };
+        let mut bytes = [0u8; 8];
+        for (bi, slot) in bytes[..size].iter_mut().enumerate() {
+            *slot = seed_fill.wrapping_add(u8::try_from((idx * 13 + bi * 7) & 0xff).unwrap_or(1));
+        }
+        model.push(ModelField { name_idx: idx, type_id, size, align, flags, bytes });
+    }
+
+    let mut cur_layout = build_model_layout("EvolvingState", model.as_slice(), alloc);
+    let mut cur_storage = AlignedBuf([0u8; 256]);
+    fill_model_buf(&cur_layout, model.as_slice(), &mut cur_storage.0[..cur_layout.size]);
+
+    let mut expected_total_drops = 0usize;
+    let mut actual_total_drops = 0usize;
+
+    for gen_idx in 0..generations {
+        let mut next_model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+        let mut removed_needs_drop = 0usize;
+
+        // Decide which existing fields survive vs get removed (keep at least 1 field).
+        for (i, mf) in model.as_slice().iter().enumerate() {
+            let remove = model.len() > 2 && tape.int_in(0u8..=4, "remove_field") == 0;
+            if remove && (i > 0 || !next_model.is_empty()) {
+                if mf.flags.needs_drop() {
+                    removed_needs_drop += 1;
+                }
+            } else {
+                next_model.push(*mf);
+            }
+        }
+
+        // Possibly add 1..=2 new fields not currently in `next_model`.
+        let add_count = tape.int_in(0usize..=2, "add_count");
+        for _ in 0..add_count {
+            if next_model.len() >= DST_FIELD_NAMES.len() {
+                break;
+            }
+            let cand_idx = tape.int_in(0usize..=(DST_FIELD_NAMES.len() - 1), "add_name_idx");
+            if model.as_slice().iter().any(|f| f.name_idx == cand_idx)
+                || next_model.as_slice().iter().any(|f| f.name_idx == cand_idx)
+            {
+                continue;
+            }
+            let is_default = tape.bool("add_has_default");
+            let needs_drop = is_default && tape.bool("add_needs_drop");
+            let size_choice = tape.int_in(0usize..=3, "add_size");
+            let size = if needs_drop {
+                if size_choice % 2 == 0 { 4 } else { 8 }
+            } else {
+                1usize << size_choice
+            };
+            let (type_id, align) = field_type_for_size(size, needs_drop);
+            let flags = if is_default {
+                if needs_drop {
+                    FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)
+                } else {
+                    FieldFlags::HAS_DEFAULT
+                }
+            } else {
+                FieldFlags::POD
+            };
+            next_model.push(ModelField {
+                name_idx: cand_idx,
+                type_id,
+                size,
+                align,
+                flags,
+                bytes: [0u8; 8],
+            });
+        }
+
+        // Shuffle field declaration order to exercise arbitrary reorderings & padding shifts!
+        if next_model.len() >= 2 {
+            let swaps = tape.int_in(1usize..=next_model.len(), "reorder_swaps");
+            for _ in 0..swaps {
+                let a = tape.int_in(0usize..=(next_model.len() - 1), "swap_a");
+                let b = tape.int_in(0usize..=(next_model.len() - 1), "swap_b");
+                next_model.as_mut_slice().swap(a, b);
+            }
+        }
+
+        let next_layout = build_model_layout("EvolvingState", next_model.as_slice(), alloc);
+        let plan = diff_raw_layout_planted(&cur_layout, &next_layout, &NoConverters, alloc, plant)
+            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "diff", error: Some(e) }))?;
+
+        // Update expected bytes in `next_model` for added fields matching `TrackingHooks` / zero-init.
+        let fill_byte = seed_fill.wrapping_add(u8::try_from(gen_idx & 0xff).unwrap_or(0));
+        let mut init_cursor = 0u32;
+        for mf in next_model.as_mut_slice() {
+            let existed = model.as_slice().iter().any(|old_f| old_f.name_idx == mf.name_idx);
+            if !existed {
+                if mf.flags.has_default() {
+                    let b = fill_byte.wrapping_add(u8::try_from(init_cursor & 0xff).unwrap_or(0));
+                    mf.bytes[..mf.size].fill(b);
+                    init_cursor += 1;
+                } else {
+                    mf.bytes[..mf.size].fill(0);
+                }
+            }
+        }
+
+        let mut next_storage = AlignedBuf([0xCCu8; 256]);
+        let mut hooks = TrackingHooks::new(fill_byte);
+        let report = migrate_raw_layout_planted(
+            &cur_storage.0[..cur_layout.size],
+            &mut next_storage.0[..next_layout.size],
+            &plan,
+            AlignmentPolicy::Strict,
+            &mut hooks,
+            alloc,
+            plant,
+        )
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "migrate", error: Some(e) }))?;
+
+        expected_total_drops += removed_needs_drop;
+        actual_total_drops += hooks.drop_calls;
+
+        if hooks.drop_calls != removed_needs_drop || report.dropped_fields != removed_needs_drop {
+            return Err(Broken::Oracle(HotPatchBroken::ExactDropCountNoLeaks));
+        }
+
+        // Verify EVERY field's exact bytes in `next_storage` match `next_model`!
+        for (lf, mf) in next_layout.fields.as_slice().iter().zip(next_model.as_slice().iter()) {
+            if &next_storage.0[lf.offset..lf.offset + lf.size] != &mf.bytes[..mf.size] {
+                return Err(Broken::Oracle(HotPatchBroken::SurvivingFieldBytesMustMatchModel));
+            }
+        }
+
+        cur_layout = next_layout;
+        cur_storage = next_storage;
+        model = next_model;
+    }
+
+    if actual_total_drops != expected_total_drops {
+        return Err(Broken::Oracle(HotPatchBroken::ExactDropCountNoLeaks));
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Failing Init Hook Rollback Invariant (catches `DropRemovedBeforeInit`)
+    // ------------------------------------------------------------------------
+    let ty_owned = TypeLayoutId::const_from_name("Owned8");
+    let ty_u32 = TypeLayoutId::of_prim(PrimTy::U32);
+    let rb_old = pack_raw_layout(
+        "RbState",
+        LayoutFlags::NONE,
+        &[
+            ("keep", ty_u32, 4, 4, FieldFlags::POD),
+            ("drop_me", ty_owned, 8, 8, FieldFlags::NEEDS_DROP),
+        ],
+        alloc,
+    );
+    let rb_new = pack_raw_layout(
+        "RbState",
+        LayoutFlags::NONE,
+        &[
+            ("keep", ty_u32, 4, 4, FieldFlags::POD),
+            ("new_ok", ty_owned, 8, 8, FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)),
+            ("new_fail", ty_owned, 8, 8, FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP)),
+        ],
+        alloc,
+    );
+    let rb_plan = diff_raw_layout_planted(&rb_old, &rb_new, &NoConverters, alloc, plant)
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "rb_diff", error: Some(e) }))?;
+    let rb_old_buf = AlignedBuf([0x42u8; 64]);
+    let mut rb_new_buf = AlignedBuf([0x99u8; 64]);
+    let mut rb_hooks = TrackingHooks::new(0x11);
+    rb_hooks.fail_on_init_idx = Some(1);
+    let rb_res = migrate_raw_layout_planted(
+        &rb_old_buf.0[..rb_old.size],
+        &mut rb_new_buf.0[..rb_new.size],
+        &rb_plan,
+        AlignmentPolicy::Strict,
+        &mut rb_hooks,
+        alloc,
+        plant,
+    );
+    if !matches!(rb_res, Err(HotReloadRefused::InitHookFailed { .. }))
+        || rb_hooks.drop_calls != 0
+        || rb_hooks.rollback_calls != 1
+    {
+        return Err(Broken::Oracle(HotPatchBroken::RollbackMustNotDropOldFields));
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: Adversarial Incompatible Mutations (catches `AllowImmovableMigration`, `ZeroInitNonZeroable`)
+    // ------------------------------------------------------------------------
+    let (im_struct_flags, im_field_flags) = if immovable_at_field {
+        (LayoutFlags::NONE, FieldFlags::IMMOVABLE)
+    } else {
+        (LayoutFlags::IMMOVABLE, FieldFlags::POD)
+    };
+    let im_old = pack_raw_layout(
+        "Immov",
+        im_struct_flags,
+        &[("pin", ty_owned, 8, 8, im_field_flags)],
+        alloc,
+    );
+    let im_new = pack_raw_layout(
+        "Immov",
+        im_struct_flags,
+        &[
+            ("pin", ty_owned, 8, 8, im_field_flags),
+            ("extra", ty_u32, 4, 4, FieldFlags::POD),
+        ],
+        alloc,
+    );
+    let im_res = diff_raw_layout_planted(&im_old, &im_new, &NoConverters, alloc, plant);
+    if !matches!(im_res, Err(HotReloadRefused::ImmovableTypeChanged { .. })) {
+        return Err(Broken::Oracle(HotPatchBroken::ImmovableTypeMustBeRefused));
+    }
+
+    let nz_old = pack_raw_layout("NonZeroTest", LayoutFlags::NONE, &[("x", ty_u32, 4, 4, FieldFlags::POD)], alloc);
+    let nz_new = pack_raw_layout(
+        "NonZeroTest",
+        LayoutFlags::NONE,
+        &[
+            ("x", ty_u32, 4, 4, FieldFlags::POD),
+            ("nn", TypeLayoutId::const_from_name("NonNull<u8>"), 8, 8, FieldFlags::NONE),
+        ],
+        alloc,
+    );
+    let nz_res = diff_raw_layout_planted(&nz_old, &nz_new, &NoConverters, alloc, plant);
+    if !matches!(nz_res, Err(HotReloadRefused::AddedFieldNeedsDefault { .. })) {
+        return Err(Broken::Oracle(HotPatchBroken::AddedNonZeroableNeedsDefault));
+    }
+
+    // ------------------------------------------------------------------------
+    // Part D: `HotPatchSession` Slot-Patch, FnSigHash, Inlining & Code-Page Quiescence
+    // Catches: `SkipFnSigCheck`, `SkipInlinedCallerCheck`, `MutateSlotsOnFailedReload`, `RetireActiveCodePage`
+    // ------------------------------------------------------------------------
+    let ty_u64 = TypeLayoutId::of_prim(PrimTy::U64);
+    let sig_a = FnSigHash::from_types("Rust", &[ty_u32], ty_u32, false);
+    let sig_a_bad = FnSigHash::from_types("Rust", &[ty_u64], ty_u32, false);
+    let sig_b = FnSigHash::from_types("Rust", &[ty_u32], ty_u64, false);
+
+    let mut session = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    let page_a0 = session
+        .register_slot(SlotId(1), "fn_a", sig_a, ContentId([1u8; 32]), 64, &[])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reg a", error: Some(e) }))?;
+    let _page_b0 = session
+        .register_slot(SlotId(2), "fn_b", sig_b, ContentId([2u8; 32]), 96, &[SlotId(1)])
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reg b", error: Some(e) }))?;
+    session
+        .register_state(StateId(1), nz_old.clone())
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reg st", error: Some(e) }))?;
+
+    // D1. FnSigHash mismatch MUST be refused.
+    let mut bad_sig_delta = ReloadDelta::new_in(alloc);
+    bad_sig_delta.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("fn_a", alloc),
+        sig_hash: sig_a_bad,
+        code_hash: ContentId([0xAA; 32]),
+        code_bytes_len: 64,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    if !matches!(
+        session.plan_reload_planted(&bad_sig_delta, &NoConverters, alloc, plant),
+        Err(HotReloadRefused::SignatureChanged { .. })
+    ) {
+        return Err(Broken::Oracle(HotPatchBroken::FnSigMismatchMustBeRefused));
+    }
+
+    // D2. Editing `fn_a` without invalidating inliner `fn_b` MUST be refused.
+    let mut stale_caller_delta = ReloadDelta::new_in(alloc);
+    stale_caller_delta.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("fn_a", alloc),
+        sig_hash: sig_a,
+        code_hash: ContentId([0xBB; 32]),
+        code_bytes_len: 64,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    if !matches!(
+        session.plan_reload_planted(&stale_caller_delta, &NoConverters, alloc, plant),
+        Err(HotReloadRefused::StaleInlinedCaller { .. })
+    ) {
+        return Err(Broken::Oracle(HotPatchBroken::InlinedCallerMustBeInvalidated));
+    }
+
+    // D3. Valid fn patches paired with a failing state update MUST leave live slots 100% untouched!
+    let mut partial_fail = ReloadDelta::new_in(alloc);
+    partial_fail.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("fn_a", alloc),
+        sig_hash: sig_a,
+        code_hash: ContentId([0xCC; 32]),
+        code_bytes_len: 64,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    let mut b_inlines = OwnVec::new_in(alloc);
+    b_inlines.push(SlotId(1));
+    partial_fail.fn_patches.push(FnPatch {
+        slot_id: SlotId(2),
+        fn_name: OwnString::from_str_in("fn_b", alloc),
+        sig_hash: sig_b,
+        code_hash: ContentId([0xDD; 32]),
+        code_bytes_len: 96,
+        inlined_callees: b_inlines,
+    });
+    // Type change on `x` (u32 -> u64) with NoConverters -> refused!
+    let bad_state = pack_raw_layout(
+        "NonZeroTest",
+        LayoutFlags::NONE,
+        &[("x", ty_u64, 8, 8, FieldFlags::POD)],
+        alloc,
+    );
+    partial_fail
+        .state_updates
+        .push(StateLayoutUpdate { state_id: StateId(1), new_layout: bad_state });
+    let fail_res = session.plan_reload_planted(&partial_fail, &NoConverters, alloc, plant);
+    if fail_res.is_ok()
+        || session.slot(SlotId(1)).map(|s| s.code_hash) != Some(ContentId([1u8; 32]))
+        || session.slot(SlotId(2)).map(|s| s.code_hash) != Some(ContentId([2u8; 32]))
+        || session.current_epoch() != GenEpoch(0)
+    {
+        return Err(Broken::Oracle(HotPatchBroken::FailedReloadLeavesLiveSlotsUntouched));
+    }
+
+    // D4. Active caller frames prevent premature code-page retirement!
+    let mut held_frames = OwnVec::new_in(alloc);
+    for _ in 0..active_frames_to_hold {
+        let tok = session
+            .enter_slot_frame(SlotId(1))
+            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "enter", error: Some(e) }))?;
+        held_frames.push(tok);
+    }
+
+    let mut ok_delta = ReloadDelta::new_in(alloc);
+    ok_delta.fn_patches.push(FnPatch {
+        slot_id: SlotId(1),
+        fn_name: OwnString::from_str_in("fn_a", alloc),
+        sig_hash: sig_a,
+        code_hash: ContentId([0x11; 32]),
+        code_bytes_len: 72,
+        inlined_callees: OwnVec::new_in(alloc),
+    });
+    let mut b_inlines2 = OwnVec::new_in(alloc);
+    b_inlines2.push(SlotId(1));
+    ok_delta.fn_patches.push(FnPatch {
+        slot_id: SlotId(2),
+        fn_name: OwnString::from_str_in("fn_b", alloc),
+        sig_hash: sig_b,
+        code_hash: ContentId([0x22; 32]),
+        code_bytes_len: 100,
+        inlined_callees: b_inlines2,
+    });
+    let batch = session
+        .plan_reload_planted(&ok_delta, &NoConverters, alloc, plant)
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "ok_reload", error: Some(e) }))?;
+
+    // Check `page_a0` was NOT retired while `held_frames` are still active!
+    let retired_a0_early = batch.actions.as_slice().iter().any(|act| {
+        matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
+    });
+    if retired_a0_early {
+        while let Some(tok) = held_frames.pop() {
+            let _ = tok.release();
+        }
+        return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
+    }
+
+    // Drain frames one by one; only after the LAST frame exits may `page_a0` retire!
+    while let Some(tok) = held_frames.pop() {
+        let remaining = held_frames.len();
+        session
+            .exit_frame(tok)
+            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "exit", error: Some(e) }))?;
+        let reclaimed = session
+            .reclaim_quiescent_pages_planted(alloc, plant)
+            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reclaim", error: Some(e) }))?;
+        let retired_now = reclaimed.as_slice().iter().any(|act| {
+            matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
+        });
+        if remaining > 0 && retired_now {
+            while let Some(rem) = held_frames.pop() {
+                let _ = rem.release();
+            }
+            return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
+        }
+        if remaining == 0 && !retired_now {
+            return Err(Broken::Oracle(HotPatchBroken::HarnessError {
+                context: "expected page_a0 to retire once active_callers reached 0",
+                error: None,
+            }));
+        }
+    }
+
+    Ok(())
+}
+
+/// Rule 43 (`dst-not-review`): 256-seed DST proving raw-layout multi-generation migration,
+/// rollback-safe drops, ABI `FnSigHash` checks, inlined-caller invalidation, and code-page
+/// epoch quiescence across all 8 planted bugs.
+#[test]
+fn dst_controls_catch_all_eight_hot_patch_plants() {
+    blaze_sim::controls(Config::cases(256), run_hot_patch_dst);
 }

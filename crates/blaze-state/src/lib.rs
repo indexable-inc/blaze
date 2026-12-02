@@ -19,7 +19,9 @@
 #![forbid(unsafe_code)]
 
 pub mod diff;
+pub mod layout;
 pub mod migrate;
+pub mod patch;
 pub mod plant;
 pub mod reload;
 pub mod root;
@@ -40,11 +42,27 @@ pub use diff::{
     AutoOp, AutoPlan, BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan, MigrationPromptSpec,
     SchemaDiffReport, WideningCast, diff_schemas, diff_schemas_planted,
 };
+pub use layout::{
+    AlignmentPolicy, ConverterEntry, ConverterRegistry, ConverterSlice, FieldFlags,
+    HotReloadRefused, HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MAX_LAYOUT_FIELDS,
+    MAX_LAYOUT_VARIANTS, NoConverters, PodOnlyHooks, RAW_PLAN_DOMAIN, RawEnumLayout, RawFieldOp,
+    RawMigrationHooks, RawMigrationPlan, RawMigrationReport, RawStructLayout, RawVariantLayout,
+    ReflectedFieldInfo, TYPE_LAYOUT_DOMAIN, TypeLayoutId, VerifiedRawBuf, VerifiedRawBufMut,
+    compute_raw_layout_id, diff_raw_layout, diff_raw_layout_planted, diff_raw_layout_strict,
+    migrate_raw_layout, migrate_raw_layout_planted, migrate_raw_layout_verified,
+    migrate_raw_layout_verified_planted,
+};
 pub use migrate::{
     MigratedSnapshot, VerifiedMigration, build_migration_prompt_tab, migrate_auto,
     migrate_auto_planted, verify_synthesized_migration, verify_synthesized_migration_planted,
 };
-pub use plant::StatePlant;
+pub use patch::{
+    AssetEntry, AssetId, BlobUpdate, CallerFrameToken, CodePageMeta, CodePageState, FN_SIG_DOMAIN,
+    FnPatch, FnSigHash, GenEpoch, HotPatchBatch, HotPatchLimits, HotPatchPlan, HotPatchSession,
+    LiveStateEntry, PageId, PatchAction, ReloadDelta, ReloadTelemetry, SlotEntry, SlotGuard,
+    SlotId, StagedReload, StateId, StateLayoutUpdate,
+};
+pub use plant::{HotPatchPlant, StatePlant};
 pub use reload::{
     FinishedTurn, ReloadBatch, ReloadEffect, ReloadEvent, ReloadHost, ReloadLimits, ReloadPhase,
     StagedJitToken, TurnPermit,
@@ -54,8 +72,8 @@ pub use root::{
     diff_state_values, diff_state_values_tab,
 };
 pub use schema::{
-    EnumDesc, EnumVariantDesc, FIELD_ID_DOMAIN, FieldDesc, FieldId, PrimTy, SchemaDesc,
-    StateBytes, StateFieldType, StateSchema, StateValueCodec, TypeDesc,
+    EnumDesc, EnumVariantDesc, FIELD_ID_DOMAIN, FieldDesc, FieldId, PrimTy, ReflectedSchemaField,
+    SchemaDesc, StateBytes, StateFieldType, StateSchema, StateValueCodec, TypeDesc,
 };
 pub use vfs_tx::{
     CommittedGen, TxLease, VfsGeneration, VfsTxEffect, VfsTxEvent, VfsTxGate, VfsTxPhase,
