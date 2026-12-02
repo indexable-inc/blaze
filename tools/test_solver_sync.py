@@ -1,6 +1,6 @@
-"""tools/v2/solver_sync.py's series bookkeeping and replay, on synthetic trees and no network.
+"""tools/solver_sync.py's series bookkeeping and replay, on synthetic trees and no network.
 
-  uv run --frozen python -m unittest tools/v2/test_solver_sync.py
+  uv run --frozen python -m unittest tools/test_solver_sync.py
 """
 
 import json
@@ -13,7 +13,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent / "typed-input" / "src"))
+sys.path.insert(0, str(HERE / "typed-input" / "src"))
 
 import solver_sync  # noqa: E402
 import typed_input  # noqa: E402

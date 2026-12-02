@@ -588,7 +588,7 @@ impl<'f> Rows<'f> {
     }
 
     /// Removes all [`LeafKind::HomeListing`] rows from `self` when no `MacroModule` lookup failed
-    /// during the command, so newly self-compiled modules in shared `~/.blaze/v2/*/modules` never
+    /// during the command, so newly self-compiled modules in shared `~/.blaze/*/modules` never
     /// invalidate certificates or `Stood` across workspaces.
     pub(crate) fn remove_home_listings(&mut self) {
         self.rows.retain(|leaf| leaf.kind != LeafKind::HomeListing);

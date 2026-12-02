@@ -6,7 +6,7 @@
 //! The rule. The Reference, "Type coercions", "Unsized Coercions": "Additionally, a type
 //! `Foo<T>` can implement `CoerceUnsized<Foo<U>>` when `T` implements `Unsize<U>` or
 //! `CoerceUnsized<Foo<U>>`. This allows it to provide an unsized coercion to `Foo<U>`." The
-//! pinned library (nightly-2026-10-27's source; the shelf under ~/.blaze/v2/toolchain holds it
+//! pinned library (nightly-2026-10-27's source; the shelf under ~/.blaze/toolchain holds it
 //! only as blobs) says which types do:
 //! - core/src/pin.rs: `impl<Ptr, U> CoerceUnsized<Pin<U>> for Pin<Ptr> where Ptr:
 //!   CoerceUnsized<U> + PinSafePointer, U: PinSafePointer,`

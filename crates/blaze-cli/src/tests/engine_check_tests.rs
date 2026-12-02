@@ -625,12 +625,12 @@ fn engine_check_keys_an_outline_and_its_bodies_by_their_edition() {
     assert!(now.stages[blaze_engine::Stage::Outlines.index()].entered >= 1, "the file is outlined again\n{}", entries(&now));
 }
 
-/// The profile the last request wrote (`.blaze/v2/profile.txt` in the checkout).
+/// The profile the last request wrote (`.blaze/profile.txt` in the checkout).
 pub(super) fn profile(io: &Io) -> std::string::String {
     profile_in(io, "ws")
 }
 
-/// The profile the last request in the checkout at `dir` wrote (its own `.blaze/v2/profile.txt`:
+/// The profile the last request in the checkout at `dir` wrote (its own `.blaze/profile.txt`:
 /// a second worktree's request writes in its checkout, never in `ws`).
 pub(super) fn profile_in(io: &Io, dir: &str) -> std::string::String {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");

@@ -13,7 +13,7 @@
 //!
 //! The script's module is written here byte by byte (no rustc, rule 1): a WASI command whose
 //! `_start` writes `cargo:rustc-cfg=from_script\n` to standard output, and its record is put in
-//! the home's module store (`<home>/.blaze/v2/build-script/modules/<dir>/{identity,module.wasm}`,
+//! the home's module store (`<home>/.blaze/build-script/modules/<dir>/{identity,module.wasm}`,
 //! found by blaze-proc-macro script_unit.rs `module_of` by name, version and features). The
 //! module reads no file, so the run is not a hole (scripts.rs `run`).
 //!

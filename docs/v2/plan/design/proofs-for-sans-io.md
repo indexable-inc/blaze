@@ -269,7 +269,7 @@ statement it was checked against. The models hir-ty-lean generated stay checked 
 
 Until the translation is proved: every translated function is run two ways on the same
 drawn arguments, as the executable Lean model and as built code, and the whole results are
-compared (harness/v2/lean_differential.py does this for one function today). Running only the
+compared (harness/lean_differential.py does this for one function today). Running only the
 built theorem function would test the code and say nothing of the model.
 
 ### 7. Controls

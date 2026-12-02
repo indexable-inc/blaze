@@ -1,6 +1,6 @@
 //! Findings placed when printed (drive.md; rule 71): a finding holds its item's
 //! start and an item-relative range; its frame (or line) is drawn here by blaze-report, from the
-//! file's text, and nowhere else. And the profile (rule 17): written to `.blaze/v2/profile.txt`
+//! file's text, and nowhere else. And the profile (rule 17): written to `.blaze/profile.txt`
 //! on every command, its summary line on stderr under `--stats`.
 
 use blaze_drive::condition::OVER_CAP_RULE;

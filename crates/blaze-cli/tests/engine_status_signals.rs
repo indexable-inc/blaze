@@ -7,7 +7,7 @@
 //!
 //! Expected line: `STATUS SIGNALS: status after <a> ms, stopped <b> ms after SIGTERM, exit 143`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 //! Nothing here formats into the global heap: text goes to files by `write!` and is searched
 //! in a buffer on the stack.
 

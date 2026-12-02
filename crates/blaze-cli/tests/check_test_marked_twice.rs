@@ -18,7 +18,7 @@
 //!
 //! Expected line: `TEST MARKED TWICE: twice <status> (<n> warning), both <not 0>`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

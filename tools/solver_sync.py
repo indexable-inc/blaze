@@ -5,7 +5,7 @@ commit, with blaze's patch series (`vendor/<crate>/PATCHES.md`) replayed on top
 (`docs/v2/plan/design/end-state.md`, D175). `harness/toolchain_bump.py` runs it on every
 bump.
 
-    python3 tools/v2/solver_sync.py '{"nightly": "nightly-2026-10-27"}'
+    python3 tools/solver_sync.py '{"nightly": "nightly-2026-10-27"}'
 
 Input (inline JSON, a file's path, or `-`):
 - `nightly`: the nightly to move to, `nightly-YYYY-MM-DD`. It must be the one `pins/toolchain`
@@ -242,7 +242,7 @@ def replace_tree(src: Path, dst: Path) -> None:
 def sync(given: Input) -> None:
     if not NIGHTLY.fullmatch(given.nightly):
         raise Failed(f"field nightly is nightly-YYYY-MM-DD, not {given.nightly!r}")
-    root = Path(given.root) if given.root else Path(__file__).resolve().parents[2]
+    root = Path(given.root) if given.root else Path(__file__).resolve().parents[1]
     # The given root's pin, by path (harness/toolchain_pins.py reads its own checkout's).
     pinned = (root / "pins" / "toolchain").read_text().strip()
     if pinned != given.nightly:

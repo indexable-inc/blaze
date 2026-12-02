@@ -18,7 +18,7 @@ blaze crate links Rust's std"), and its progress meter (docs/v2/plan/design/sys.
     blaze run -q -p scripts --bin nostd -- '{"command": "list"}'
     blaze run -q -p scripts --bin nostd -- selftest
 
-`harness/v2/nostd.json` is the ban list. Banned everywhere in `crates/` but the system layer
+`harness/nostd.json` is the ban list. Banned everywhere in `crates/` but the system layer
 (`sys`: crates/blaze-sys) are `libc::` and Rust std's file, network, thread, process and clock
 paths (`banned`). A module that still names one is listed in `not_yet_moved` with why; a listed
 path is a file or a directory (a whole crate that has not started). The list only shrinks: it
@@ -38,7 +38,7 @@ The input is one JSON object:
                          `#![no_std]`. Prints what is left, by row
               list       prints every file that names a banned path, with its counts
     root      the checkout (".")
-    bans      the ban list, under root ("harness/v2/nostd.json")
+    bans      the ban list, under root ("harness/nostd.json")
 
 It reads source text, the lock file and the list; it builds nothing. A use is found by its
 text (`libc::`, `std::fs`, a `std::{.. fs ..}` group), outside comments and outside tests (a
@@ -161,7 +161,7 @@ impl Input for Args {
         Ok(Args {
             command: f.one_of("command", &["check", "progress", "list"], None)?,
             root: f.str("root", Some("."))?,
-            bans: f.str("bans", Some("harness/v2/nostd.json"))?,
+            bans: f.str("bans", Some("harness/nostd.json"))?,
         })
     }
 }

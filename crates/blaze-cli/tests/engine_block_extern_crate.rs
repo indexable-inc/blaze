@@ -25,7 +25,7 @@
 //! Expected line: `BLOCK EXTERN CRATE: clean 0 errors, planted <n> errors, in the block's fn
 //! <a>, through the macro <b>; <profile line>`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

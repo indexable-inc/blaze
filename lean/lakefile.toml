@@ -49,12 +49,12 @@ name = "BlazeStd"
 srcDir = "../crates/blaze-std/lean"
 globs = ["BlazeStd.+"]
 
-# The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/v2/lean_differential.py.
+# The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]
 name = "fnv1a_model"
 root = "Blaze.Tests.Fnv1aMain"
 
-# The semantics of MIR over the embedded golden bodies, for harness/v2/mir_semantics.py.
+# The semantics of MIR over the embedded golden bodies, for harness/mir_semantics.py.
 [[lean_exe]]
 name = "mir_run"
 root = "Blaze.Mir.Main"

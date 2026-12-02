@@ -4,7 +4,7 @@
 //!   edit moves the units' source and with it the certificate. [`Lockfile::read`] plans it once
 //!   a command, and only when the layout was read. Each unit's key is a `Fetch` subject, asked
 //!   for by the `UnitGraph` task only once the graph reaches it (graph.rs).
-//! - **The records.** One file a unit, `<home>/.blaze/v2/sources/<64 hex key>`, outside the
+//! - **The records.** One file a unit, `<home>/.blaze/sources/<64 hex key>`, outside the
 //!   packs: tempo's are hundreds of MiB, and a pack is merged and read whole. One store a
 //!   machine, so a second project or worktree fetches and adopts nothing another holds.
 //!   Whichever place gave the bytes (cargo's archive or the registry), the record is written
@@ -119,7 +119,7 @@ impl From<SourcesDirError> for CliError {
     }
 }
 
-/// The sources store's folder as the machine names it, `<home>/.blaze/v2/sources`, in `frame`:
+/// The sources store's folder as the machine names it, `<home>/.blaze/sources`, in `frame`:
 /// for the readers that map a record in place (graph.rs `Mapped`) and the reservations' driver.
 /// `None` when no home is set.
 pub(crate) fn sources_native<'f>(env: &FetchEnv<'_>, frame: &'f Frame) -> Option<bstd::mem::String<&'f Frame>> {
@@ -1371,7 +1371,7 @@ mod net {
         kept: HashMap<u32, blaze_own::Vec<u8, SharedAlloc<'static>>>,
         /// The records' driver for reservations, made at the first.
         disk: Option<blaze_core::Native>,
-        /// The sources store's folder as the machine names it (`<home>/.blaze/v2/sources`).
+        /// The sources store's folder as the machine names it (`<home>/.blaze/sources`).
         sources: std::string::String,
         /// `SSL_CERT_FILE` and `SSL_CERT_DIR` as the command was given them (rule 75).
         cert_file: Option<std::ffi::OsString>,

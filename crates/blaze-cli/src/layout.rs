@@ -29,7 +29,7 @@ use crate::clean::Place;
 /// Which `blaze clean` removes a row's folder.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
-    /// `blaze clean`: the checkout's `.blaze/v2` whole, once each name in it is one of
+    /// `blaze clean`: the checkout's `.blaze` whole, once each name in it is one of
     /// clean.rs `CheckoutEntry`.
     Checkout,
     /// `blaze clean --store` (and `--all`): the home's store root whole (with no flag, only its

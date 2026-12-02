@@ -574,7 +574,7 @@ fn write_warm_file(cx: &Cx, dir: &Dir<ReadWrite>, path: &str, bytes: &[u8], fram
 }
 
 /// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024) + `bstd`
-/// (edition `blaze-2026.11`) into the shared `~/.blaze/v2` store and refreshes
+/// (edition `blaze-2026.11`) into the shared `~/.blaze` store and refreshes
 /// `tool-base.<PINNED>.<TRIPLE>.<tools>` so every fresh project and worktree reuses them.
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
 pub(crate) fn warm_toolchain(
@@ -4532,7 +4532,7 @@ fn check_and_open<R>(
 
 /// `--stats`'s line on stderr, from what the check counted: "blaze: E of T task(s) entered, P
 /// record(s) put, G page(s) written, certificate stood|missed; M ms in main;
-/// .blaze/v2/profile.txt". The profile holds the rest.
+/// .blaze/profile.txt". The profile holds the rest.
 pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
     let certificate = if checked.certified { "stood" } else { "missed" };
     let ms = in_main_ns / 1_000_000;
@@ -5258,7 +5258,7 @@ fn request_mem_of(slot: &core::cell::OnceCell<crate::engine_phase_mem::RequestMe
     slot.get().ok_or_else(|| CliError::Text { what: "the request's arena was not initialized" })
 }
 
-/// Whether writing `.blaze/v2/profile.txt` needs to check/create `.blaze/.gitignore`.
+/// Whether writing `.blaze/profile.txt` needs to check/create `.blaze/.gitignore`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckoutIgnore {
     Ensure,

@@ -111,7 +111,7 @@ fn look(error: FsError) -> CliError {
 }
 
 /// Every store of another form in the store root `root` beneath `blaze`: [`STORE_ROOT`] beneath
-/// the home's `.blaze` (store.rs), or `.blaze/v2/store` beneath the home (clean.rs).
+/// the home's `.blaze` (store.rs), or `.blaze/store` beneath the home (clean.rs).
 pub(crate) fn list(cx: &Cx, blaze: &Dir<ReadWrite>, root: &Path) -> Result<OtherForms, CliError> {
     let mut out = OtherForms { found: [None; OTHER_FORMS_MOST], len: 0 };
     let Some(entries) = blaze.entries(cx, root).map_err(look)? else { return Ok(out) };

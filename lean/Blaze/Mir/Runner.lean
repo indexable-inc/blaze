@@ -2,7 +2,7 @@ import Blaze.Mir.Run
 
 /-!
 The semantics as a program: reads calls from standard input, one a line, runs each and prints
-its outcome in a fixed form. harness/v2/mir_semantics.py compares these lines with what
+its outcome in a fixed form. harness/mir_semantics.py compares these lines with what
 blaze's MIR evaluator and the code blaze built say.
 
 A line is `<program> <function> <fuel> <argument>..`: the program by its name in the table

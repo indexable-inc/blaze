@@ -24,7 +24,7 @@
 //! Expected line: `DEPENDENCY TEXTS: cold 3, repeat 3, edited <not 0>, undone 3` (0 for 3 once
 //! `BORROWS_ARE_ERRORS` is true).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 #[path = "support/switch.rs"]

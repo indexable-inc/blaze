@@ -1,9 +1,9 @@
 //! `blaze clean [dir] [--store]` (end-state.md D157: a user is never stuck on the store).
 //!
-//! With no flag it removes the checkout's own state, `<dir>/.blaze/v2`, and the home's stores of
-//! OTHER FORMS (D160: `<HOME>/.blaze/v2/store/f<N>s<M>` of forms not this blaze's, and the
-//! legacy layout's files directly in `v2/store`: store/forms.rs), which this blaze never reads;
-//! `--store` removes the home's whole store root, `<HOME>/.blaze/v2/store`, every form in it.
+//! With no flag it removes the checkout's own state, `<dir>/.blaze`, and the home's stores of
+//! OTHER FORMS (D160: `<HOME>/.blaze/store/f<N>s<M>` of forms not this blaze's, and the
+//! legacy layout's files directly in `store`: store/forms.rs), which this blaze never reads;
+//! `--store` removes the home's whole store root, `<HOME>/.blaze/store`, every form in it.
 //! `--all` is `--store` and every folder of layout.rs's `Scope::All` (the derived caches), and
 //! says each folder of the home it keeps and why. Every folder it removes is a row of the one
 //! layout table (layout.rs), found by that row's exact path ([`walk`]), and each is checked
@@ -13,13 +13,13 @@
 //! command makes it again. It removes only what it can show is blaze's, and refuses by name
 //! otherwise (rule 3, rule 19):
 //!
-//! - the checkout's `.blaze` and `.blaze/v2` must be folders, not links, and `.blaze/v2` must hold
-//!   only names blaze writes there ([`CHECKOUT_ENTRIES`]): a folder that holds anything else (a
-//!   checkout that is the home, whose `.blaze/v2` holds the store and the toolchain shelf) is
-//!   refused naming the entry, and nothing is removed;
+//! - the checkout's `.blaze` must be a folder, not a link, and must hold only names blaze writes
+//!   there ([`CHECKOUT_ENTRIES`], or a legacy `v2/` folder holding only those): a folder that
+//!   holds anything else (a checkout that is the home, whose `.blaze` holds the store and the
+//!   toolchain shelf) is refused naming the entry, and nothing is removed;
 //! - the store must be a folder, not a link, holding blaze's cache directory tag
 //!   (blaze-cas `CACHEDIR_TAG`, its first two lines equal to `CACHEDIR_SIGNATURE`'s). Its
-//!   siblings under the home's `.blaze/v2` (the toolchain shelf, the sources, the old `own` and
+//!   siblings under the home's `.blaze` (the toolchain shelf, the sources, the old `own` and
 //!   `shared`) are never looked at.
 //!
 //! Bounded (rule 18): a tree deeper than [`DEPTH_MOST`] is refused naming the folder, a listing
@@ -55,7 +55,7 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// THE ONE LIST of what blaze writes under a checkout's `.blaze/v2` ([`CHECKOUT_STATE`]). Each
+/// THE ONE LIST of what blaze writes under a checkout's `.blaze` ([`CHECKOUT_STATE`]). Each
 /// writer names its file from here ([`CheckoutEntry::path`]: print.rs `PROFILE`, engine_start.rs
 /// `START_PROFILE`, store.rs `OLD_CHECKOUT`), and `clean` accepts exactly these names
 /// ([`CHECKOUT_ENTRIES`]), so a file a writer names is one `clean` knows: a new one is a new
@@ -150,6 +150,11 @@ pub const CHECKOUT_ENTRIES: [&str; CheckoutEntry::ALL.len()] = {
     names
 };
 
+/// Legacy pre-flatten checkout state subdirectory (`.blaze/v2`) written by older `blaze`
+/// binaries. Accepted by [`checkout_state`] only when it is a real folder (never a link) and
+/// every entry inside it is in [`CHECKOUT_ENTRIES`].
+const LEGACY_V2_DIR: &str = "v2";
+
 /// The checkout's state, beneath the checkout.
 pub const CHECKOUT_STATE: &str = blaze_paths::checkout::STATE;
 
@@ -178,7 +183,7 @@ pub enum CleanError {
     Link { place: Place, path: Path },
     /// Something other than a folder where blaze keeps one.
     NotAFolder { place: Place, path: Path },
-    /// A name under the checkout's `.blaze/v2` that blaze does not write there.
+    /// A name under the checkout's `.blaze` that blaze does not write there.
     Unknown { path: Path },
     /// The store's folder does not hold blaze's cache directory tag (`why`).
     NotTheStore { path: Path, why: &'static str },
@@ -223,7 +228,7 @@ impl fmt::Display for CleanError {
                     f.write_str(if i == 0 { " " } else { ", " })?;
                     f.write_str(name)?;
                 }
-                f.write_str("), so the folder is not blaze's alone; nothing was removed")
+                f.write_str(", or a legacy v2/ folder holding only those), so the folder is not blaze's alone; nothing was removed")
             }
             CleanError::NotTheStore { path, why } => write!(f, "blaze clean --store: the home's {path} {why}, so it is not blaze's store; nothing was removed"),
             CleanError::Special { place, path } => write!(f, "blaze clean: {place}{path} is a FIFO, socket, device or unknown entry, never one of blaze's files; removal stopped there"),
@@ -352,7 +357,7 @@ pub fn run_with<'w>(cx: &Cx, fs: &bstd::fs::Fs, words: impl Iterator<Item = &'w 
 
 /// [`run`] on the words after `clean`, the home `HOME` names, and optional shared-store cleanup
 /// capabilities so `blaze clean` without `--store` unroots this checkout's stored answers from
-/// `<HOME>/.blaze/v2/store` without disturbing other checkouts.
+/// `<HOME>/.blaze/store` without disturbing other checkouts.
 pub(crate) fn run_with_store<'w>(
     cx: &Cx,
     fs: &bstd::fs::Fs,
@@ -388,7 +393,7 @@ pub(crate) fn run_with_store<'w>(
     let mut not_blazes = None;
     let mut home_root_dir = None;
     // The home's store root, when HOME names one and it is blaze's (its cache directory tag):
-    // `--store` removes it whole; `--all` also removes derived caches under `.blaze/v2/`;
+    // `--store` removes it whole; `--all` also removes derived caches under `.blaze/`;
     // without either, only stores of other forms go (D160).
     let held = match home {
         None if with_store => return Err(crate::CliError::Clean(CleanError::NoHome)),
@@ -555,12 +560,32 @@ fn walk(cx: &Cx, dir: &Dir<ReadWrite>, row: &crate::layout::Row) -> Result<Optio
     }
 }
 
-/// The checkout's `.blaze/v2` (layout.rs `CHECKOUT`), when it is there and blaze's: `root` is
+/// The checkout's `.blaze` (layout.rs `CHECKOUT`), when it is there and blaze's: `root` is
 /// the checkout. `None` when there is nothing to remove.
+///
+/// A legacy `v2` subdirectory written by pre-flatten `blaze` binaries is accepted only when it
+/// is a real folder (never a link) and every entry inside it is in [`CHECKOUT_ENTRIES`].
 pub fn checkout_state(cx: &Cx, root: &Dir<ReadWrite>) -> Result<Option<Found>, CleanError> {
     let Some(found) = walk(cx, root, &crate::layout::CHECKOUT)? else { return Ok(None) };
     let Some(entries) = root.entries(cx, &found.path)? else { return Ok(None) };
-    for (i, (name, _)) in entries.iter().enumerate() {
+    for (i, (name, kind)) in entries.iter().enumerate() {
+        if name == LEGACY_V2_DIR {
+            let v2_path = entries.path(i)?;
+            match kind {
+                EntryKind::Dir => {
+                    if let Some(v2_entries) = root.entries(cx, &v2_path)? {
+                        for (j, (v2_name, _)) in v2_entries.iter().enumerate() {
+                            if !CHECKOUT_ENTRIES.contains(&v2_name) {
+                                return Err(CleanError::Unknown { path: v2_entries.path(j)? });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                EntryKind::Link => return Err(CleanError::Link { place: Place::Checkout, path: v2_path }),
+                _ => return Err(CleanError::Unknown { path: v2_path }),
+            }
+        }
         if !CHECKOUT_ENTRIES.contains(&name) {
             return Err(CleanError::Unknown { path: entries.path(i)? });
         }
@@ -737,7 +762,7 @@ mod store_root_tests {
     use bstd::test::BUDGET;
 
     /// Verifies `blaze clean --store` invoked from a subdirectory checkout (where `fs.root()` is
-    /// the checkout directory, NOT `/`) actually removes `<HOME>/.blaze/v2/store` instead of
+    /// the checkout directory, NOT `/`) actually removes `<HOME>/.blaze/store` instead of
     /// silently skipping it via `fs.root().stat(HOME)`.
     #[test]
     fn clean_store_from_subdirectory_checkout_removes_home_store() {

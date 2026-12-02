@@ -4,7 +4,7 @@
 //! Resolves a remote GitHub target through [`blaze_fetch::github::RemoteResolveMachine`] over
 //! `blaze-http` (HTTPS only, bounded deadline [`blaze_fetch::Limits::REAL`]`::ask_ns`, single try
 //! per D172), checks the machine-wide content-addressed checkout cache at
-//! `<home>/.blaze/v2/remote-checkouts/<40-hex-sha>` before downloading, and on a miss unpacks the
+//! `<home>/.blaze/remote-checkouts/<40-hex-sha>` before downloading, and on a miss unpacks the
 //! codeload tarball into a process-unique staging directory, writes [`COMPLETE_SENTINEL`], and
 //! atomically renames it into place.
 //!
@@ -38,7 +38,7 @@ use crate::CliError;
 use crate::run_package::Located;
 
 /// Machine-wide cache of content-addressed remote repository checkouts, beneath the user's home
-/// (`<home>/.blaze/v2/remote-checkouts/<40-hex-commit-sha>`).
+/// (`<home>/.blaze/remote-checkouts/<40-hex-commit-sha>`).
 pub(crate) const REMOTE_CHECKOUTS: &str = blaze_paths::home::REMOTE_CHECKOUTS;
 
 /// Sentinel file written into a staged checkout directory only after every entry in the tarball
@@ -120,7 +120,7 @@ impl fmt::Display for RemoteCheckoutError {
 
 impl core::error::Error for RemoteCheckoutError {}
 
-/// Pure path helper returning `.blaze/v2/remote-checkouts/<40-hex>` in `alloc`.
+/// Pure path helper returning `.blaze/remote-checkouts/<40-hex>` in `alloc`.
 pub(crate) fn checkout_rel_dir<'a>(sha_hex: &str, alloc: Alloc<'a>) -> AString<'a> {
     let mut out = AString::with_capacity_in(REMOTE_CHECKOUTS.len() + 1 + sha_hex.len(), alloc);
     out.push_str(REMOTE_CHECKOUTS);
@@ -129,7 +129,7 @@ pub(crate) fn checkout_rel_dir<'a>(sha_hex: &str, alloc: Alloc<'a>) -> AString<'
     out
 }
 
-/// Pure path helper returning `.blaze/v2/remote-checkouts/.stage-<40-hex>-<pid>-<seq>` in `alloc`.
+/// Pure path helper returning `.blaze/remote-checkouts/.stage-<40-hex>-<pid>-<seq>` in `alloc`.
 pub(crate) fn stage_rel_dir<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> AString<'a> {
     let mut out = AString::with_capacity_in(REMOTE_CHECKOUTS.len() + 8 + sha_hex.len() + 32, alloc);
     let _ = write!(out, "{REMOTE_CHECKOUTS}/.stage-{sha_hex}-{pid}-{seq}");
@@ -166,7 +166,7 @@ fn make_path(raw: &str, alloc: Alloc<'static>) -> Result<Path, RemoteCheckoutErr
 
 /// Resolves a remote GitHub specifier (`github:owner/repo[@rev]`,
 /// `https://github.com/owner/repo[/tree/<ref>|/commit/<40-hex>]`), ensures its immutable commit
-/// checkout exists under `<home>/.blaze/v2/remote-checkouts/<40-hex>`, and returns a [`Located`]
+/// checkout exists under `<home>/.blaze/remote-checkouts/<40-hex>`, and returns a [`Located`]
 /// workspace root ready for `blaze run`, `blaze check`, or `blaze test`.
 #[expect(clippy::too_many_arguments, reason = "explicit capability arguments handed down from main.rs (rule 75)")]
 pub(crate) fn prepare<'f>(
@@ -205,7 +205,7 @@ pub(crate) fn prepare_inner<'f>(
     })?;
     let is_floating = !matches!(spec.rev, RemoteRev::Commit(_));
 
-    // Validate and open `<home>/.blaze/v2/remote-checkouts` before opening any network socket.
+    // Validate and open `<home>/.blaze/remote-checkouts` before opening any network socket.
     let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
         home: None,
         why: owned_str("set HOME to use remote GitHub checkouts", alloc),
@@ -455,7 +455,7 @@ fn materialize_tarball(
         return Err(RemoteCheckoutError::Fs { path: full, error });
     }
 
-    // Atomically publish `<stage_leaf>` -> `<sha_hex>` inside `<home>/.blaze/v2/remote-checkouts`.
+    // Atomically publish `<stage_leaf>` -> `<sha_hex>` inside `<home>/.blaze/remote-checkouts`.
     let final_leaf_path = make_path(sha_hex, alloc)?;
     match checkouts_dir.rename_replacing_unsynced(cx, &stage_leaf_path, &final_leaf_path, Unsynced::No) {
         Ok(()) => Ok(()),
@@ -478,7 +478,7 @@ fn materialize_tarball(
 }
 
 /// Ensures every directory component of `checkouts_dir`'s base path exists under its tree root so
-/// `make_dir` inside `checkouts_dir` never fails on a missing `.blaze/v2/remote-checkouts` parent.
+/// `make_dir` inside `checkouts_dir` never fails on a missing `.blaze/remote-checkouts` parent.
 fn ensure_checkouts_root(
     cx: &Cx,
     checkouts_dir: &Dir<ReadWrite>,
@@ -1085,7 +1085,7 @@ mod tests {
         let err = io.need_err().expect("sim err");
         let frame = Frame::new(Tag::Other).expect("frame");
 
-        // Pre-populate `<home>/.blaze/v2/remote-checkouts/<SHA_40>/Cargo.toml` and sentinel.
+        // Pre-populate `<home>/.blaze/remote-checkouts/<SHA_40>/Cargo.toml` and sentinel.
         let checkouts = fs
             .home(&cx, TEST_HOME, &Path::new(REMOTE_CHECKOUTS).expect("checkouts path"))
             .expect("open sim checkouts dir");

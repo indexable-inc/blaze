@@ -4,7 +4,7 @@
 //!
 //! A record is kept while its producer belongs to a live binary. The roster is the fact that
 //! says which binaries those are: one file a binary that ran,
-//! `<home>/.blaze/v2/roster/<hex16 of H(exe path)>`, holding the binary's path, its linker
+//! `<home>/.blaze/roster/<hex16 of H(exe path)>`, holding the binary's path, its linker
 //! build id and the day it last ran (days since 1970, from the clock the caller passes in:
 //! rule 75). It is beside the packs and never in a key.
 //!

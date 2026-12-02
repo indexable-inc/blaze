@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use support::fresh_home;
 
-/// The names and lengths in the owner's one store, `~/.blaze/v2/store`, read only: a test compares
+/// The names and lengths in the owner's one store, `~/.blaze/store`, read only: a test compares
 /// them before and after to show it wrote nothing there. Another blaze the owner runs at the
 /// same moment would change them too: the assertion names what changed.
 fn real_shared_listing() -> Vec<(String, u64)> {
@@ -116,7 +116,7 @@ fn export_is_no_command_and_names_build() {
 }
 
 /// Run with `HOME` at an empty temporary folder (its toolchain shelf hard-linked in): the run
-/// passes, its one store lands in that folder, and the owner's `~/.blaze/v2/store` lists
+/// passes, its one store lands in that folder, and the owner's `~/.blaze/store` lists
 /// the same names and lengths before and after (read only). Expected: passes; with `HOME`
 /// left to the owner's, the last assertion fails ("the temporary home's shared store").
 #[test]

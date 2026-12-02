@@ -1,5 +1,5 @@
 //! `blaze gc [--max-gb <N> | --max-bytes <N>] [--dry-run] [--all-formats] [--background]`:
-//! bounded disk-space maintenance for the global plain store under `<HOME>/.blaze/v2/store`.
+//! bounded disk-space maintenance for the global plain store under `<HOME>/.blaze/store`.
 //!
 //! - Compacts/sweeps segments and runs root-level LRU eviction (down to the 75% low watermark
 //!   whenever committed and live bytes exceed the 85% high watermark of the budget, default
@@ -301,7 +301,7 @@ pub(crate) fn gc_lock_is_free(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> Result<boo
     Ok(try_acquire_gc_lock(cx, blaze_dir)?.is_some())
 }
 
-/// Acquires the non-blocking exclusive GC lock at `<HOME>/.blaze/v2/store/gc.lock`.
+/// Acquires the non-blocking exclusive GC lock at `<HOME>/.blaze/store/gc.lock`.
 /// Returns `Ok(None)` when another GC process already holds the lock.
 pub(crate) fn try_acquire_gc_lock(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> Result<Option<ExclusiveLock<bstd::io::LentDriver>>, CliError> {
     let store_root = Path::new(STORE_ROOT)?;
@@ -971,7 +971,7 @@ pub(crate) fn should_sweep_run(
     }
 }
 
-/// Probes whether a live telemetry viewer currently holds `LOCK_SH` on `<HOME>/.blaze/v2/runs/viewer.lock`.
+/// Probes whether a live telemetry viewer currently holds `LOCK_SH` on `<HOME>/.blaze/runs/viewer.lock`.
 /// Fast path: 1 `stat` syscall returning `false` when `viewer.lock` does not exist (never creates it).
 pub(crate) fn viewer_lock_is_held(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> bool {
     let frame = cx.frame();
@@ -1525,7 +1525,7 @@ pub(crate) trait RunsFolder {
     fn remove(&self, name: &str) -> bool;
 }
 
-/// `<HOME>/.blaze/v2/runs/` on the file system.
+/// `<HOME>/.blaze/runs/` on the file system.
 struct RunsOnDisk<'a> {
     cx: &'a Cx,
     blaze_dir: &'a Dir<ReadWrite>,

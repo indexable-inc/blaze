@@ -22,7 +22,7 @@
 //!   start-list / closed-groups digest, launcher geometry, host page size, ISA/OS, format version).
 //! - Stored in the command's CAS under [`ReservedTag::Image`] (`Namespace::LOCAL`) via pointer +
 //!   content record and rooted under [`crate::store::roots::WarmBootImage`] (`boot.<id>`).
-//! - Materialized atomically at `<home>/.blaze/v2/run/records/<64hex>.bzbi` for direct read-only
+//! - Materialized atomically at `<home>/.blaze/run/records/<64hex>.bzbi` for direct read-only
 //!   `mmap` by `blaze-launcher` via `BLAZE_LAUNCH_IMAGE`.
 
 use core::fmt;
@@ -306,7 +306,7 @@ impl ImageKey {
         ContentId::of(ROOT_DOMAIN, &self.0.0)
     }
 
-    /// File name under `<home>/.blaze/v2/run/records/`: `<64hex>.bzbi`.
+    /// File name under `<home>/.blaze/run/records/`: `<64hex>.bzbi`.
     pub(crate) fn file_name(self) -> [u8; 69] {
         let digits: [u8; 64] = blaze_hex::encode_array(&self.0.0);
         let mut out = [0u8; 69];
@@ -2210,7 +2210,7 @@ pub(crate) fn save_cas<D: Driver>(
     Ok((ptr, rec))
 }
 
-/// Ensures the materialized `.bzbi` file for `key` exists in `records_dir` (`.blaze/v2/run/records`),
+/// Ensures the materialized `.bzbi` file for `key` exists in `records_dir` (`.blaze/run/records`),
 /// writing `bytes` atomically if absent.
 pub(crate) fn materialize_file(
     cx: &Cx,

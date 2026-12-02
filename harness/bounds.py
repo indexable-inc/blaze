@@ -22,8 +22,8 @@ sentence and a fenced block with the info string `bound` holding one JSON object
 A block that is not one such object stops the run, naming the file and line: a bound nobody can
 read is not a bound that passes.
 
-    uv run --frozen python harness/v2/bounds.py '{"root": "."}'
-    uv run --frozen python harness/v2/bounds.py selftest
+    uv run --frozen python harness/bounds.py '{"root": "."}'
+    uv run --frozen python harness/bounds.py selftest
 
 prints every bound found (name, bound, budget, unit, where).
 """

@@ -1,5 +1,5 @@
 //! The home's forms (AGENTS.md scope: "An old home after an upgrade is detected, reported and
-//! rebuilt; nothing is migrated"). Everything under `.blaze/v2` is derived data. A record is
+//! rebuilt; nothing is migrated"). Everything under `.blaze` is derived data. A record is
 //! found by a key that holds every form's magic (`tools`), so a record of another form is never
 //! fetched, only made again. A file at a fixed path (`last`, `leaves`) is checked by its magic:
 //! another form is reported in one line and rebuilt. Bytes that claim this build's form and are

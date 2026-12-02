@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Every speed-of-light bound blaze is held to, one machine-read block each, read by harness/v2/bounds.py; no program measures the two kept today, so neither is held yet.
+summary: Every speed-of-light bound blaze is held to, one machine-read block each, read by harness/bounds.py; no program measures the two kept today, so neither is held yet.
 date: 2026-11-26
 ---
 # Bounds
@@ -11,9 +11,9 @@ budget is the bound × 1.1 (a rate: ÷ 1.1). More than 10% off is a bug
 ([plan.md](../plan.md#rules)).
 
 A bound counts only when a program measures it. Each is one `bound` block here, with the
-arithmetic in the sentence above it; `harness/v2/bounds.py` reads the blocks. Prose
+arithmetic in the sentence above it; `harness/bounds.py` reads the blocks. Prose
 bounds nobody can run are not kept: to hold a component to its bound, add its block and the
-program that prints the number (the block's fields are in `harness/v2/bounds.py`).
+program that prints the number (the block's fields are in `harness/bounds.py`).
 
 ## proof
 

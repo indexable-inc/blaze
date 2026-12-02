@@ -8,13 +8,13 @@ own build directory, which no hello-world sees (it has no build script). So a ro
 offered to nobody as "the tree" until this passes on it, and it runs before any test table
 (agents/howto: real-smoke).
 
-The workspace is `harness/v2/smoke`: crossbeam-utils and crossbeam-deque (build scripts blaze
+The workspace is `harness/real_smoke`: crossbeam-utils and crossbeam-deque (build scripts blaze
 proves pure), serde with derive and serde_json (a proc macro and a build script), getrandom,
 parking_lot, and a local `-sys` crate whose build script compiles C with `cc` (no bindgen). The
 program prints one line that holds the value `answer()` returns, so each step's proof is the
 line of that step's sources.
 
-    python3 -I harness/v2/real_smoke.py '{"blaze": "/root/wt/round/inst-e5f0d2abe", "work": "/root/wt/round/smoke", "tmpfs": "/dev/shm/round-smoke"}'
+    python3 -I harness/real_smoke.py '{"blaze": "/root/wt/round/inst-e5f0d2abe", "work": "/root/wt/round/smoke", "tmpfs": "/dev/shm/round-smoke"}'
 
 The input is one JSON object (`Input`), unknown fields refused:
 
@@ -63,11 +63,11 @@ import ran
 from ran import Command, Proof
 
 STEPS = ("cold", "noop", "edit", "edition")
-# What the blaze-edition member prints (harness/v2/smoke/edition/src/main.rs).
+# What the blaze-edition member prints (harness/real_smoke/edition/src/main.rs).
 EDITION = "smoke-edition: bstd built under blaze"
 # The member's path to bstd from where the workspace lives in the repository.
-BSTD = "../../../../crates/blaze-std"
-SOURCE = Path(os.path.dirname(os.path.abspath(__file__))) / "smoke"
+BSTD = "../../../crates/blaze-std"
+SOURCE = Path(os.path.dirname(os.path.abspath(__file__))) / "real_smoke"
 
 
 @dataclass(frozen=True)
@@ -99,7 +99,7 @@ def filesystem(path: Path) -> str:
 
 
 def line(x: int) -> str:
-    """What the program prints when `answer()` returns `x` (harness/v2/smoke/src/main.rs)."""
+    """What the program prints when `answer()` returns `x` (harness/real_smoke/src/main.rs)."""
     return f'smoke {{"x":{x},"y":2}} CachePadded {{ value: Point {{ x: {x}, y: 2 }} }} 1'
 
 
@@ -124,7 +124,7 @@ def place(name: str, root: Path, asked: Input) -> bool:
     manifest = member.read_text()
     if manifest.count(BSTD) != 1:
         sys.exit(f"{member} does not name bstd as {BSTD}: real_smoke.py rewrites that path in the copy")
-    member.write_text(manifest.replace(BSTD, str(SOURCE.parents[2] / "crates/blaze-std")))
+    member.write_text(manifest.replace(BSTD, str(SOURCE.parents[1] / "crates/blaze-std")))
     env = {"HOME": str(home), "PATH": asked.path, "TERM": "dumb", "LANG": "C.UTF-8"}
     main = project / "src/main.rs"
     good = True

@@ -1,7 +1,7 @@
 {
   "axioms": ["propext", "Classical.choice", "Quot.sound"],
   "allow": [
-    {"path": "lean/Blaze/Tests/Fnv1aMain.lean", "word": "partial def", "why": "the loop over standard input of the compiled model harness/v2/lean_differential.py runs; no theorem is about it"}
+    {"path": "lean/Blaze/Tests/Fnv1aMain.lean", "word": "partial def", "why": "the loop over standard input of the compiled model harness/lean_differential.py runs; no theorem is about it"}
   ],
   "theorems": [
     {"name": "BlazeGraph.Ledger.fnv1a_from_returns", "package": "core", "module": "BlazeGraph.Ledger", "says": "With more fuel than bytes, the functional model of blaze_graph::ledger::fnv1a_from returns FNV-1a's fold of the seed over the bytes.", "row": "V5"},

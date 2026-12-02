@@ -9,7 +9,7 @@ This is the specification of the pass's direct form. The Rust pass also takes a 
 that reads a place the statement just before assigned a constant; that form is not here: it
 turns a `move` of the place into no read at all, so the two programs' states differ in a
 moved-out local, and its proof needs a simulation up to moved-out locals (the doc says so).
-`harness/v2/mir_semantics.py validate` reports a body where the Rust pass did more.
+`harness/mir_semantics.py validate` reports a body where the Rust pass did more.
 -/
 
 namespace Blaze.Mir.Opt

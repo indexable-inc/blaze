@@ -19,11 +19,11 @@ fn dev_of(path: &Path) -> Option<blaze_sys::posix::types::dev_t> {
 /// A fresh folder for one test, outside the owner's home, holding `home/` (the `HOME` the
 /// process is given) and whatever the test copies beside it. Nothing a test starts reads or
 /// writes the real `~/.blaze` (2026-11-16: this test wrote a 24 MB pack into the owner's
-/// `~/.blaze/v2/shared` at every run, and failed on what other runs had left there). The
+/// `~/.blaze/shared` at every run, and failed on what other runs had left there). The
 /// toolchain's shelf, which only the owner's home has, is made visible by hard links of its
 /// files (no bytes copied when on the same volume; falling back to copying on cross-device
 /// `EXDEV` because Linux `openat2(RESOLVE_NO_SYMLINKS)` refuses symlinks; the shelf is only ever
-/// read): `<home>/.blaze/v2/toolchain`.
+/// read): `<home>/.blaze/toolchain`.
 pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let (tmp, owner_home) = (std::env::temp_dir(), with_shelf.then(|| PathBuf::from(std::env::var_os("HOME").expect("the owner's HOME, to find the toolchain's shelf"))));
     let real = owner_home.as_ref().map(|h| h.join(blaze_paths::home::TOOLCHAIN));

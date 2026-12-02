@@ -4,7 +4,7 @@ import BlazeModel.blaze_graph.ledger.fnv1a_from
 /-!
 The model of `blaze_graph::ledger::fnv1a_from`, compiled: reads a line of decimal numbers (the
 seed, then each byte) and prints what the model gives, `fail` or `div`. What
-harness/v2/lean_differential.py runs against the function blaze built.
+harness/lean_differential.py runs against the function blaze built.
 -/
 
 open Blaze

@@ -25,7 +25,7 @@
 //! depth) and the next step is the names record of module `b0a388..` in tempo_evm.
 //!
 //! macOS only: Linux has no test sandbox. Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! `$HOME/.blaze/toolchain` (linked into a fresh home).
 //!
 //! Run: `cargo test -p blaze-cli --test check_expansion_match_block -- --ignored`.
 

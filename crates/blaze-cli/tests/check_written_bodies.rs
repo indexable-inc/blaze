@@ -24,7 +24,7 @@
 //!
 //! Expected line: `WRITTEN BODIES CLI: 2 E0308 printed (the written main, outer::mid::deep)`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

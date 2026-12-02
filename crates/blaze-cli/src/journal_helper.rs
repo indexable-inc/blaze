@@ -7,7 +7,7 @@
 //!
 //! **Its life** (rule 70: a helper has an expiry and holds only what the journal rebuilds):
 //! the stream started and caught up, the core made with its first place issued behind a flush,
-//! then the socket (`<HOME>/.blaze/v2/journal/<16 hex of the checkout's key>.sock`, in a
+//! then the socket (`<HOME>/.blaze/journal/<16 hex of the checkout's key>.sock`, in a
 //! folder made the user's alone: journal_wire/helper.rs `SOCKET_FOLDER`, `socket_path`) bound:
 //! a command that connects finds a helper that can answer. Then, one connection at a time
 //! (an ask is one flush; commands of one checkout seldom overlap, and one waiting is bounded

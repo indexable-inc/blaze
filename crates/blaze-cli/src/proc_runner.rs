@@ -416,8 +416,8 @@ mod with_sandbox {
     }
 
     /// The runner for `names`' world: each proc-macro crate of a unit registered by its module
-    /// identity, its module read from `<home>/.blaze/v2` (a missing one kept for its calls),
-    /// expansion records kept under `<home>/.blaze/v2/proc-macro/expansions`, and each calling
+    /// identity, its module read from `<home>/.blaze` (a missing one kept for its calls),
+    /// expansion records kept under `<home>/.blaze/proc-macro/expansions`, and each calling
     /// crate's sandbox package built lazily on first proc-macro call in that crate.
     pub(crate) fn make(cx: &bstd::cx::Cx, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         let home = side.place.home.ok_or(MakeError::NoHome)?;

@@ -2144,7 +2144,7 @@ mod tests {
     ///   responds to a `BLZP` `HAVE` probe with `HAS`, and serves `GET /v1/crate/<sha256>`.
     /// - A client with an empty sources store and empty local cargo cache fetches `lan_demo`
     ///   through `crate::fetch::run`, receiving the verified `.crate` from the loopback peer,
-    ///   verifying SHA-256, and writing a valid `BLZFPK03` record into `<HOME>/.blaze/v2/sources`.
+    ///   verifying SHA-256, and writing a valid `BLZFPK03` record into `<HOME>/.blaze/sources`.
     #[test]
     fn loopback_peer_serves_verified_crate_to_client_fetch() {
         let lib = b"pub fn from_lan() -> u32 { 7 }\n";
@@ -2162,7 +2162,7 @@ mod tests {
     /// End-to-end loopback security test:
     /// - A corrupted loopback peer flips a byte of the `.crate` before serving it.
     /// - The client's SHA-256 verification catches the corruption, bans the peer, NEVER writes
-    ///   corrupted bytes into `<HOME>/.blaze/v2/sources`, and falls through cleanly.
+    ///   corrupted bytes into `<HOME>/.blaze/sources`, and falls through cleanly.
     #[test]
     fn corrupted_loopback_peer_is_rejected_and_never_stored() {
         let name = "blaze_nonexistent_corrupt_peer_test_crate_99999";

@@ -13,8 +13,8 @@
 //! the request computes the record locally. That is not a fallback (remote-read.md, "Not
 //! fetched"): the local computation is the record's definition and the origin a cache of it.
 //!
-//! THE OLD HOME. The stand-in's folders (the home's `.blaze/v2/shared` and `.blaze/v2/own`, a
-//! checkout's `.blaze/v2/packs`) are an old form: looked for once (a root records the look),
+//! THE OLD HOME. The stand-in's folders (the home's `.blaze/shared` and `.blaze/own`, a
+//! checkout's `.blaze/packs`) are an old form: looked for once (a root records the look),
 //! reported by name ([`old_home`]), never read, migrated or deleted; their records are made
 //! again (rule 26).
 

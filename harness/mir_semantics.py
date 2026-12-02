@@ -1,9 +1,9 @@
 """mir_semantics.py: the Lean semantics of MIR held to the tree (the differential harness
 and the proved transformations; docs/v2/plan/design/formal-verification.md, "The semantics of MIR").
 
-    uv run --frozen python harness/v2/mir_semantics.py differential '{"blaze": "target/release/blaze"}'
-    uv run --frozen python harness/v2/mir_semantics.py validate '{"blaze": "target/release/blaze"}'
-    uv run --frozen python harness/v2/mir_semantics.py selftest
+    uv run --frozen python harness/mir_semantics.py differential '{"blaze": "target/release/blaze"}'
+    uv run --frozen python harness/mir_semantics.py validate '{"blaze": "target/release/blaze"}'
+    uv run --frozen python harness/mir_semantics.py selftest
 
 `differential` (V6) draws small Rust programs in the subset and asks three things what each
 call of each returns: the Lean semantics (`lean/Blaze/Mir`, `run` on the body
