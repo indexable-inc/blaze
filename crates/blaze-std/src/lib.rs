@@ -1231,4 +1231,9 @@ pub(crate) enum Plant {
     /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
     /// ones: the bound not checked.
     AncestorsUnbounded,
+    /// A publish's temporary file is named by the world's counter alone, without its per-world
+    /// nonce: two processes running the same calls share it (fs.rs `beside`).
+    SharedTemporary,
+    /// `Dir::publish_new` renames over what its path holds rather than linking beside it.
+    ReplaceOnPublish,
 }
