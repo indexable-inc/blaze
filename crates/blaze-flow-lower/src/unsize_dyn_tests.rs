@@ -1609,3 +1609,138 @@ fn issue_1609_hrtb_fn_and_dyn_unsize_closes_25860() {
         assert!(res.lines.is_empty(), "POSITIVE #1609 (ok_row_dyn): must pass borrowck cleanly: {:?}", res.lines);
     }
 }
+
+/// Regression test for `OneRule { why: Malformed { node: PTy(0), why: NoParamOrigin } }` on
+/// `blaze_scope::cells::Cells<'a, N>::make_modules_in<F: ScopeFacts<Name = N>>`:
+///
+/// The caller owns `Param(0) = N` and `Param(1) = F` with `where F: ScopeFacts<Name = N>`, and
+/// calls `with_decls(facts, |d| { ... })` where `with_decls<F: ScopeFacts, C: for<'x, 'y> FnOnce(&'x Decls<'y, F::Name>)>(facts: &F, f: C)`.
+/// Neither `facts: &F` nor the closure's captures mention `N` (`Param(0)`): `N` enters
+/// `blaze-borrow` ONLY through normalizing `<F as ScopeFacts>::Name` (via `owner`'s `bounds`) and
+/// through the closure's signature `|d: &Decls<'_, N>|`. `seed_owner_params` MUST create `ρ_N`
+/// before calling `blaze-borrow`, so `wf(args_tuple)` and `wf(fin)` discharge `ρ_N: '!x` cleanly
+/// without `Bad::NoParamOrigin`.
+#[test]
+fn closure_sig_and_owner_proj_bound_seed_param_origins() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, vec![], &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, vec![], &[]);
+    fx.lang(LangItem::Copy, copy);
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let fn_once = fx.tr("FnOnce", 2, vec![], &["Output"]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    let u8_ = fx.u8();
+    let unit = fx.unit();
+    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], vec![]);
+
+    let scope_facts = fx.tr("ScopeFacts", 1, vec![], &["Name"]);
+    let decls_k = fx.strukt("Decls", 1, &[("tag", u8_)]);
+    let decls_p0 = fx.adt(decls_k, &[p0]); // Decls<'_, N>
+    let r_decls_p0 = fx.r(Mutbl::Not, decls_p0);
+
+    // `with_decls<F: ScopeFacts, C: for<'x, 'y> FnOnce(&'x Decls<'y, <F as ScopeFacts>::Name>) -> ()>(facts: &F, f: C)`
+    let alias_f_name = fx.alias(scope_facts, "Name", &[p0]); // in `with_decls`, Param(0) = F, Param(1) = C
+    let decls_f_name = fx.adt(decls_k, &[alias_f_name]);
+    let r_decls_f_name = fx.r(Mutbl::Not, decls_f_name);
+    let r_p0 = fx.r(Mutbl::Not, p0);
+    let r_p1 = fx.r(Mutbl::Not, p1);
+    let args_wd = fx.tuple(&[r_decls_f_name]);
+    let b_wd_sf = fx.bound(scope_facts, &[p0]);
+    let b_wd_fn = fx.bound(fn_once, &[p1, args_wd]);
+    let b_wd_out = fx.proj(fn_once, &[p1, args_wd], "Output", unit);
+    let fn_with_decls = fx.func("with_decls", 2, &[r_p0, p1], unit, vec![b_wd_sf, b_wd_fn, b_wd_out]);
+
+    // Caller `make_modules_in<'a, N, F: ScopeFacts<Name = N>>(facts: &F)`
+    // Note: `N` (`Param(0)`) is NOT in `facts: &F` (`Param(1)`) or in the closure's captures!
+    let b_caller_sf = fx.bound(scope_facts, &[p1]);
+    let b_caller_name = fx.proj(scope_facts, &[p1], "Name", p0);
+    let fn_caller = fx.func("make_modules_in", 2, &[r_p1], unit, vec![b_caller_sf, b_caller_name]);
+
+    // Subject-first clause types for `decls.clause` created before `fx.finish()`.
+    let wd_sf_list = fx.list(&[p0]);
+    let clause_wd_sf = fx.ty(PNode::ExTrait(scope_facts, wd_sf_list));
+    let wd_fn_list = fx.list(&[p1, args_wd]);
+    let clause_wd_fn = fx.ty(PNode::ExTrait(fn_once, wd_fn_list));
+    let clause_wd_out = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: wd_fn_list, term: unit });
+    let caller_sf_list = fx.list(&[p1]);
+    let clause_caller_sf = fx.ty(PNode::ExTrait(scope_facts, caller_sf_list));
+    let clause_caller_name = fx.ty(PNode::ExProj { trait_: scope_facts, name: Name::of("Name"), args: caller_sf_list, term: p0 });
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(decls_k, 1);
+    decls.trait_(scope_facts, 0);
+    decls.alias(scope_facts, "Name", 0);
+    decls.trait_(fn_once, 0);
+    decls.alias(fn_once, "Output", 0);
+
+    let l0 = Region::Late { binder: 0, var: 0 };
+    let l1 = Region::Late { binder: 0, var: 1 };
+    decls.func(
+        fn_with_decls,
+        FnHead {
+            lifetimes: 1,
+            late: &[0],
+            outlives: &[],
+            inputs: &[r_p0, p1],
+            output: unit,
+            slots: &[P0],
+        },
+    );
+    decls.clause(fn_with_decls, 0, 0, clause_wd_sf, &[]);
+    decls.clause(fn_with_decls, 1, 2, clause_wd_fn, &[l0, l1]);
+    decls.clause(fn_with_decls, 2, 2, clause_wd_out, &[l0, l1]);
+
+    decls.func(
+        fn_caller,
+        FnHead {
+            lifetimes: 1,
+            late: &[],
+            outlives: &[],
+            inputs: &[r_p1],
+            output: unit,
+            slots: &[P0],
+        },
+    );
+    decls.clause(fn_caller, 0, 0, clause_caller_sf, &[]);
+    decls.clause(fn_caller, 1, 0, clause_caller_name, &[]);
+
+    let mut facts = UnsizeFacts::new();
+    facts.closure_bodies_checked = true;
+    facts.adts.push((decls_k, 1, false));
+    facts.traits.push((scope_facts, 0));
+    facts.aliases.push((scope_facts, Name::of("Name"), 0));
+    facts.traits.push((fn_once, 0));
+    facts.aliases.push((fn_once, Name::of("Output"), 0));
+    facts.fn_traits = [None, None, Some(fn_once)];
+
+    // Body: `with_decls(facts, |d| { let typed: &Decls<'_, N> = d; let _ = typed.tag; })`
+    let mut b = Bb::new();
+    let facts_p = b.param("facts");
+    let d_p = b.bind("d");
+    let ld = b.local(d_p);
+    let typed_p = b.bind("typed");
+    let s_bind = b.let_(typed_p, Some(r_decls_p0), ld);
+    let lt = b.local(typed_p);
+    let tag = b.bool();
+    b.exprs[tag.ix()] = blaze_typeck::Expr::Field { base: lt, name: Name::of("tag") };
+    let st = b.semi(tag);
+    let cl_body = b.block(&[s_bind, st], None);
+    let cl = b.closure(&[d_p], cl_body);
+    let wd = b.path(&["with_decls"]);
+    let lf = b.local(facts_p);
+    let call = b.call(wd, &[lf, cl]);
+    let root = b.block(&[], Some(call));
+    let mut view = b.view(fn_caller, root);
+    view.types = fx.t.view();
+    let mut ck = region_fixture::checked(&fx, &view);
+    let res = region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)
+        .expect("make_modules_in shape must NOT refuse with NoParamOrigin");
+    assert!(
+        res.lines.is_empty(),
+        "POSITIVE (make_modules_in): closure over normalized `<F as ScopeFacts>::Name = N` must pass borrowck cleanly: {:?}",
+        res.lines,
+    );
+}

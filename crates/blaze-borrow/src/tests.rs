@@ -3637,3 +3637,115 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
         );
     }
 }
+
+/// Regression test for nested invariant HRTB `dyn` inside an `FnOnce` signature (`paths_case` in
+/// `blaze-own`): `written(|put: &mut dyn for<'s> FnMut(&'s u8)| ...)` relates
+/// `&'a mut (dyn for<'s> FnMut(&'s u8) + 'a)` against `&'b mut (dyn for<'s> FnMut(&'s u8) + 'b)`
+/// under `BinderCtx::Dynamic(Variance::In)`. Even with `no_bound_pair = true` for the outer `Fn`
+/// signature (#1609), invariant nested binders MUST still allow bijective `bound_pair`
+/// alpha-renaming instead of refusing with `Refused::HigherRanked`.
+#[test]
+fn fn_trait_with_nested_invariant_hrtb_dyn_allows_alpha_renaming() {
+    const T_FN_MUT: ItemKey = ItemKey(0x9201);
+    const T_FN_ONCE: ItemKey = ItemKey(0x9202);
+    const F_WRITTEN: ItemKey = ItemKey(0x9203);
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let unit = t.n(PNode::Tuple(List::EMPTY));
+    let r_u8 = t.r(u8_);
+    let p0 = t.param(0); // F
+    let tup_ru8_l = t.list(&[r_u8]);
+    let tup_ru8 = t.n(PNode::Tuple(tup_ru8_l));
+    let ex_fn_mut = t.extrait(T_FN_MUT, &[tup_ru8]);
+    let dyn_l = t.list(&[ex_fn_mut]);
+    let dyn_fn_mut = t.n(PNode::Dynamic(dyn_l));
+    let rmut_dyn = t.n(PNode::Ref(Mutbl::Mut, dyn_fn_mut));
+    let args_l = t.list(&[rmut_dyn]);
+    let args_tup = t.n(PNode::Tuple(args_l));
+    let fn_clause = t.extrait(T_FN_ONCE, &[p0, args_tup]);
+    let proj_clause = t.exproj(T_FN_ONCE, OUTPUT, &[p0, args_tup], unit);
+    let closure_sig_ty = t.fnptr(&[rmut_dyn, unit]);
+    let closure_ty = t.n(PNode::Closure { owner: OWNER, ordinal: 0, args: List::EMPTY });
+
+    let facts = Facts::default()
+        .trait_(T_FN_MUT, 0)
+        .trait_(T_FN_ONCE, 0)
+        .alias(T_FN_ONCE, OUTPUT, 0);
+    struct BodyCols<'a> {
+        inner: Columns<'a>,
+        closure_ty: PTy,
+    }
+    impl RegionTypes for BodyCols<'_> {
+        fn count(&self, t: PTy) -> Result<SlotCount, Unknown> {
+            if t == self.closure_ty { Ok(SlotCount::new(0)) } else { self.inner.count(t) }
+        }
+        fn node(&self, t: PTy) -> Result<PNode, Unknown> { self.inner.node(t) }
+        fn own(&self, t: PTy) -> Result<SlotCount, Unknown> {
+            if t == self.closure_ty { Ok(SlotCount::new(0)) } else { self.inner.own(t) }
+        }
+        fn kids(&self, t: PTy) -> Result<Kids<'_>, Unknown> {
+            if t == self.closure_ty { Ok(Kids::None) } else { self.inner.kids(t) }
+        }
+        fn variance(&self, t: PTy, at: Pos) -> Result<Variance, Unknown> {
+            if t == self.closure_ty { Ok(Variance::In) } else { self.inner.variance(t, at) }
+        }
+        fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
+            self.inner.adt_variances(adt)
+        }
+    }
+    let cols = BodyCols { inner: Columns::new(t.t.view(), &facts, &facts), closure_ty };
+
+    struct Sel;
+    impl Selected for Sel {
+        fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
+        fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_ONCE || trait_ == T_FN_MUT }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    // Closure signature column for `for<'a> fn(&'a mut (dyn for<'s> FnMut(&'s u8) + 'a)) -> ()`:
+    // slots = [ref_mut_r = Late(0,0), dyn_obj_r = Late(0,0), fn_mut_arg_r = Late(1,0)].
+    const CSIG_COL: &[Region] = &[
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 1, var: 0 },
+    ];
+    struct Own {
+        sig_ty: PTy,
+    }
+    impl Owner for Own {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, _: u32) -> Option<Origin> { None }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn closure_sig(&self, ordinal: u32) -> Option<crate::ClosureSig<'_>> {
+            (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: 0, col: CSIG_COL })
+        }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
+    }
+
+    let w_params = params(0, &[]);
+    let w_inputs = [ty(p0, NONE)];
+    const GOAL_COL: &[Region] = &[
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 1, var: 0 },
+    ];
+    let w_clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause, GOAL_COL), binders: 1 },
+        ClauseIn::ProjOf { proj: ty(proj_clause, GOAL_COL), binders: 1 },
+    ];
+    let w_sig = Sig { item: F_WRITTEN, params: ParamsView::of(&w_params), inputs: &w_inputs, output: ty(unit, NONE), clauses: &w_clauses };
+    let own = Own { sig_ty: closure_sig_ty };
+    let (res, _) = run(
+        &cols,
+        &Sel,
+        &own,
+        0,
+        Callee::Fn(w_sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(closure_ty, 0, 0)] },
+        &[arg(closure_ty, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res, Ok(()), "POSITIVE (paths_case): nested invariant HRTB dyn inside FnOnce must alpha-rename cleanly: {res:?}");
+}

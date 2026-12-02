@@ -1275,12 +1275,19 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 p.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: a, unguarded: false }));
             }
         }
-        // Each `&mut` borrow into a whole local ([`Pass::lends`]).
+        // Each `&mut` borrow into a whole local ([`Pass::lends`]). Peel synthetic `Proj::Fields`
+        // partial-borrow views back to the owning struct place so a linear value handed to a
+        // `&mut self.{...}` method conservatively fills the lent struct.
         for row in flow.stmts.iter() {
             if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind
                 && flow.places[dest.index()].parent.is_none()
             {
-                p.lends.push((flow.places[dest.index()].local.index() as u32, place));
+                let mut target = place;
+                while let Some(Proj::Fields(_)) = flow.places[target.index()].proj {
+                    let Some(up) = flow.places[target.index()].parent else { break };
+                    target = up;
+                }
+                p.lends.push((flow.places[dest.index()].local.index() as u32, target));
             }
         }
         p.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
@@ -1378,7 +1385,14 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             match value {
-                Value::Borrow { kind: blaze_flow::BorrowKind::Shared, place, .. } => self.refs.push((dest.index() as u32, None, place)),
+                Value::Borrow { kind: blaze_flow::BorrowKind::Shared, place, .. } => {
+                    let mut target = place;
+                    while let Some(Proj::Fields(_)) = flow.places[target.index()].proj {
+                        let Some(up) = flow.places[target.index()].parent else { break };
+                        target = up;
+                    }
+                    self.refs.push((dest.index() as u32, None, target));
+                }
                 Value::Use(Operand::Copy(src) | Operand::Move(src)) => {
                     if let Some(q) = self.referent(src) {
                         self.refs.push((dest.index() as u32, None, q));
