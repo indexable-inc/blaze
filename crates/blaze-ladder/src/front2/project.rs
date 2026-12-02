@@ -491,7 +491,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 | PNode::Dynamic(l)
                 | PNode::Closure { args: l, .. }
                 | PNode::Coroutine { args: l, .. } => push_list(l, &mut work),
-                PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                     work.push(t);
                 }
                 PNode::Array(a, b) | PNode::Future(_, a, b) => {

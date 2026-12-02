@@ -1766,6 +1766,9 @@ fn execute_single_doctest(
             }
             (DoctestKind::NoRun, Ok(Status::OK)) => CaseVerdict::Passed,
             (DoctestKind::NoRun, Ok(_)) => CaseVerdict::Failed(first_diagnostic_summary(&captured, "no_run doctest failed to compile")),
+            (DoctestKind::Run | DoctestKind::ShouldPanic, Ok(_)) => {
+                CaseVerdict::NotRun("internal error: runnable doctest entered check-only path".to_owned())
+            }
             (_, Err(error)) => {
                 let msg = format!("blaze check error: {error}");
                 bstd::error::ignored(error, DoctestIgnore::ReportedInNotRun);
