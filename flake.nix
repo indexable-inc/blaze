@@ -57,7 +57,7 @@
               cat > $out/bin/blaze <<EOF
               #!${pkgs.runtimeShell}
               set -eu
-              shelf="\''${BLAZE_HOME:-\$HOME/.blaze}/v2/toolchain"
+              shelf="\''${BLAZE_HOME:-\$HOME/.blaze}/toolchain"
               mkdir -p "\$shelf"
               for record in $out/share/blaze/toolchain/*; do
                 name=\''${record##*/}

@@ -26,16 +26,24 @@ run_bounded() {
   fi
 }
 
+# Newer blaze releases (post-v0.20261127.1) use `--aot-experimental` for standalone AOT executables
+# (replacing the removed `--standalone` flag).
+if blaze build --help 2>&1 | grep -q -- '--aot-experimental'; then
+  aot_flag="--aot-experimental"
+else
+  aot_flag="--standalone"
+fi
+
 bins=$("$here/bins.sh" "$job")
 fresh="$dir.new"
 rm -rf "$fresh"
 mkdir -p "$fresh"
 while IFS= read -r name; do
   [ -n "$name" ] || continue
-  if ! run_bounded 600 blaze build --standalone -p scripts --bin "$name" -o "$fresh/$name"; then
-    die "blaze build --standalone -p scripts --bin $name failed"
+  if ! run_bounded 600 blaze build "$aot_flag" -p scripts --bin "$name" -o "$fresh/$name"; then
+    die "blaze build $aot_flag -p scripts --bin $name failed"
   fi
-  [ -x "$fresh/$name" ] || die "blaze build --standalone produced no executable at $fresh/$name"
+  [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"
 done <<< "$bins"
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"

@@ -439,8 +439,8 @@ fn frame_format_and_from_slice_match_std() -> Result<(), Broke> {
     {
         let arena = test_arena.arena();
         let (name, n) = ("naïve", 42_u64);
-        let by_value = crate::frame_format!(arena, "{name}-{n}:{:>4}", n * 2);
-        let by_ref = crate::frame_format!(&arena, "{name}-{n}:{:>4}", n * 2);
+        let by_value = frame_format!(arena, "{name}-{n}:{:>4}", n * 2);
+        let by_ref = frame_format!(&arena, "{name}-{n}:{:>4}", n * 2);
         let want = format!("{name}-{n}:{:>4}", n * 2);
         same("frame_format! of an arena", by_value.chars(), want.chars())?;
         same("frame_format! of a borrowed arena", by_ref.chars(), want.chars())?;
@@ -448,7 +448,7 @@ fn frame_format_and_from_slice_match_std() -> Result<(), Broke> {
     test_arena.reset();
     {
         let arena = test_arena.arena();
-        let literal = crate::frame_format!(arena, "no arguments");
+        let literal = frame_format!(arena, "no arguments");
         same("a literal's capacity", [literal.capacity(), test_arena.used()].into_iter(), [12, 12].into_iter())?;
     }
     test_arena.reset();

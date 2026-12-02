@@ -1759,6 +1759,7 @@ fn ahead_of_closed_places_only_verified_closed_groups_with_fresh_head() {
     out2.clear();
     needs2.serve(&mut lazy, &need(Needed::Symbol(symbol_of(A))), &mut out2).expect("placed A served");
     assert_eq!(calls.get(), 0, "placed closed group A must not recompile");
+    drop(lazy);
 
     // Control 2 (invalidation): when VerifiedClosedContents is empty (closed_crates_digest moved),
     // ZERO groups are placed from Held::Other.

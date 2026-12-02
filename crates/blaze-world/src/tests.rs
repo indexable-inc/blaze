@@ -375,6 +375,10 @@ fn std_carries_its_build_script_cfg() {
     assert!(std.cfg.contains(&("backtrace_in_libstd", None)), "std's cfg: {:?}", std.cfg);
     let core = &tc.crates()[tc.core().unwrap_or_else(|| panic!("no core"))];
     assert!(!core.cfg.contains(&("backtrace_in_libstd", None)), "core's cfg: {:?}", core.cfg);
+    // All three supported native host targets carry `backtrace_in_libstd` for std.
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        assert_eq!(crate::toolchain::std_script_cfg_for_test(triple), Some(&["backtrace_in_libstd"][..]), "missing STD_SCRIPT_CFG row for {triple}");
+    }
 }
 
 #[test]

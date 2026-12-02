@@ -69,7 +69,7 @@ pub enum TestFilter {
 }
 
 /// Composable query AST allocated in `A`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum QueryExpr<A: Allocator> {
     /// `a | b` — set union.
     Union(Box<QueryExpr<A>, A>, Box<QueryExpr<A>, A>),
@@ -96,6 +96,28 @@ pub enum QueryExpr<A: Allocator> {
     /// `tests(...)` — tests classified by determinism (`All`, `Pure`, `DetSim`, `NonDet`).
     Tests(TestFilter),
 }
+
+impl<A: Allocator> PartialEq for QueryExpr<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (QueryExpr::Union(a1, b1), QueryExpr::Union(a2, b2))
+            | (QueryExpr::Intersect(a1, b1), QueryExpr::Intersect(a2, b2))
+            | (QueryExpr::Diff(a1, b1), QueryExpr::Diff(a2, b2)) => **a1 == **a2 && **b1 == **b2,
+            (QueryExpr::Pkg(a), QueryExpr::Pkg(b))
+            | (QueryExpr::Sigs(a), QueryExpr::Sigs(b))
+            | (QueryExpr::Fields(a), QueryExpr::Fields(b))
+            | (QueryExpr::Item(a), QueryExpr::Item(b))
+            | (QueryExpr::Callers(a), QueryExpr::Callers(b)) => a.as_str() == b.as_str(),
+            (QueryExpr::Deps(a), QueryExpr::Deps(b))
+            | (QueryExpr::Rdeps(a), QueryExpr::Rdeps(b)) => **a == **b,
+            (QueryExpr::Changed, QueryExpr::Changed) => true,
+            (QueryExpr::Tests(a), QueryExpr::Tests(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Allocator> Eq for QueryExpr<A> {}
 
 impl<A: Allocator> QueryExpr<A> {
     /// Returns `true` if evaluating this expression requires scanning `.rs` source files.

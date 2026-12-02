@@ -284,6 +284,8 @@ fn plan(tape: &Tape) -> std::vec::Vec<(u8, u8, u8)> {
         .collect() // alloc: a test plan, in blaze-sim's std Vec
 }
 
+/// The invariant: every CDP answer reaches only its asker once, every live request is answered,
+/// and a dropped connection's ids are never freed prematurely.
 #[test]
 fn every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered() {
     blaze_sim::check(Config::DEFAULT, |tape| {

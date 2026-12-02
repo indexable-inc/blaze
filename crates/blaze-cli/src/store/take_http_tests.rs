@@ -136,6 +136,7 @@ fn over_http(world: &super::tests::World, cx: &Cx, lent: &CommandLent, lies: boo
     let mut served = Served { origin: HttpOrigin::new(cx, at, &clock), listener: &mut listener, root: &root, lies, served: 0, failed: None };
     let taken = take_from(&mut served, named.check.named_keys(), set_id(), lent, TOOLCHAIN, &clock, TakePlant::NONE);
     let (requests, failed) = (served.served, served.failed.take());
+    drop(served);
     let _ = listener.close(cx);
     assert_eq!(failed, None, "the test's server");
     (taken, requests)

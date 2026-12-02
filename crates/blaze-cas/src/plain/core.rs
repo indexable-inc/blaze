@@ -4197,7 +4197,7 @@ impl<A: Allocator + Clone> Plain<A> {
             false,
             |i| {
                 let (key, bytes, crc) = items.get(i).copied().unwrap_or((Key(ContentId([0; 32])), &[], 0));
-                Entry { key: key.0, tag: index, at: 0, len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), crc }
+                Entry { key: key.0, tag: index, at: 0, len: bytes.len().saturate::<u32>(), crc }
             },
             par,
         );
@@ -9556,7 +9556,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if ctx == Ctx::Flip || self.head_made {
                 return Err(StoreError::Head {
                     what: format::HEAD_CUT,
-                    at: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                    at: bytes.len().widen_to::<u64>(),
                 });
             }
             self.head_made = true;
@@ -9641,7 +9641,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         };
         let most = self.tiers().segment_most();
-        let manifest = (u64::try_from(bytes.len()).ok() == Some(u64::from(slot.manifest_len))
+        let manifest = (bytes.len().widen_to::<u64>() == u64::from(slot.manifest_len)
             && crc32c::crc32c(bytes) == slot.manifest_crc)
             .then(|| Manifest::decode(bytes, most))
             .transpose();
@@ -9678,7 +9678,7 @@ impl<A: Allocator + Clone> Plain<A> {
             // and a Truncate to the length it has is no change).
             effects.push(Effect::Truncate {
                 file: self.head.share(),
-                len: u64::try_from(HEAD_LEN).unwrap_or(u64::MAX),
+                len: HEAD_LEN.widen_to::<u64>(),
                 tag: self.tag(HEAD_MAKE, 1),
             });
         } else if index == 1 {
@@ -9724,7 +9724,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
                 };
                 let current_log = self.slot.map(|it| it.log);
-                let footer_len = u64::try_from(FOOTER).unwrap_or(u64::MAX);
+                let footer_len = FOOTER.widen_to::<u64>();
                 let mut left = 0;
                 self.listed.clear();
                 for (name, meta) in listed {
@@ -9747,7 +9747,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         file: file.share(),
                         at: meta.len - footer_len,
                         len: FOOTER,
-                        tag: self.tag(FOOTER_READ, u32::try_from(self.listed.len()).unwrap_or(u32::MAX)),
+                        tag: self.tag(FOOTER_READ, self.listed.len().saturate::<u32>()),
                     });
                     self.listed.push((file, id));
                     left += 1;
@@ -9766,7 +9766,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 };
                 *left -= 1;
                 let left = *left;
-                let Some((file, id)) = usize::try_from(index).ok().and_then(|i| self.listed.get(i)) else {
+                let Some((file, id)) = self.listed.get(index.widen_to::<usize>()) else {
                     return Err(StoreError::Unasked { op: FOOTER_READ, index, phase: "reading orphan footer" });
                 };
                 let id = *id;
@@ -9835,9 +9835,8 @@ impl<A: Allocator + Clone> Plain<A> {
         let Phase::Sealing { left, ids } = &mut self.phase else {
             return Err(StoreError::Unasked { op: BARRIER, index, phase: phase_name });
         };
-        let id = usize::try_from(index)
-            .ok()
-            .and_then(|i| ids.get(i))
+        let id = ids
+            .get(index.widen_to::<usize>())
             .map(|it| it.0)
             .ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
         *left -= 1;
@@ -9865,7 +9864,7 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         *left -= 1;
         let (left, then) = (*left, *then);
-        let Some(removing_file) = usize::try_from(index).ok().and_then(|i| self.removing.get(i)) else {
+        let Some(removing_file) = self.removing.get(index.widen_to::<usize>()) else {
             return Err(StoreError::Unasked { op: REMOVE, index, phase: "removing" });
         };
         if let Some(why) = io("unlinking a file retired past its grace period", removing_file, done) {
@@ -9913,14 +9912,14 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(why);
                 }
                 let pieces = core::mem::replace(&mut writing.pieces, empty_pieces);
-                writing.left = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
+                writing.left = pieces.len().saturate::<u32>();
                 let file = writing.file.share();
                 for (i, (at, bytes)) in pieces.into_iter().enumerate() {
                     effects.push(Effect::WriteAt {
                         file: file.share(),
                         at,
                         bytes,
-                        tag: self.tag(SEG_PIECE, u32::try_from(i).unwrap_or(u32::MAX)),
+                        tag: self.tag(SEG_PIECE, i.saturate::<u32>()),
                     });
                 }
                 // A streamed copy's or streamed commit's first chunks, behind its header.

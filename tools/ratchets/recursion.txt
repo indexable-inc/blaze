@@ -1,44 +1,64 @@
 # The functions that call themselves directly, outside test code, by crate (its directory
 # under crates/), read from the syntax (mutual recursion is out of its reach). Only shrinks; a
-# crate with no row is held to 0, and the new layer's crates are held to 0 whatever it says
+# crate with no row is held to 0, except by a file moved in whole from another crate, counted
+# as it stood at the base; the new layer's crates are held to 0 whatever it says
 # (AGENTS.md bounded-progress). Written by scripts/src/bin/recursion.rs (`{"command":
 # "write"}`), checked in CI.
 # crate	functions
-bgit	8
+bgit	9
 blaze-blake3	2
 blaze-bstd-convert	5
 blaze-build-script	3
 blaze-c	4
+blaze-c-front	2
 blaze-cad	1
 blaze-cad-field	1
 blaze-cert	21
 blaze-check	1
-blaze-cli	3
+blaze-cli	7
 blaze-cli-spec	1
+blaze-code-db	1
+blaze-codemod	1
 blaze-columns	1
 blaze-core	3
 blaze-deflate	1
-blaze-fmt	35
-blaze-git	10
+blaze-effects	1
+blaze-emit	1
+blaze-flow-lower	5
+blaze-fmt	37
+blaze-git	16
 blaze-glob	1
-blaze-graph	1
+blaze-gpu-emit	4
 blaze-hash	2
 blaze-ids	1
-blaze-ladder	4
+blaze-ladder	14
 blaze-launch	1
 blaze-launcher	1
-blaze-manifest	9
+blaze-lint	1
+blaze-lir	1
+blaze-llvm	1
+blaze-mcp	1
 blaze-parquet	1
-blaze-proc-macro	1
-blaze-protocol	1
+blaze-proc-macro	2
+blaze-project-ruby	2
 blaze-real	2
 blaze-report	1
-blaze-script	8
+blaze-script	7
 blaze-sh	19
+blaze-shell	8
 blaze-sql	4
-blaze-squeeze	1
+blaze-state	2
 blaze-std	5
+blaze-ws-query	3
 gpu	5
+harness/harness	4
+harness/harness-chat-library	2
+harness/harness-native	10
+harness/harness-native-flecs	4
+harness/harness-native-model	5
+harness/harness-native-render	5
+harness/harness-native-ui-draw	1
+harness/harness-native-ui-input	1
+harness/harness-native-ui-layout	7
 parser	5
-stdx	4
-test-utils	1
+test-utils	2

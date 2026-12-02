@@ -236,6 +236,8 @@ fn plan(tape: &Tape) -> Vec<(u8, bool)> {
         .collect() // alloc: a test plan
 }
 
+/// The invariant: the host never writes a slot the app may sample, and the app ends on the
+/// newest published picture.
 #[test]
 fn the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture() {
     blaze_sim::check(Config::DEFAULT, |tape| {

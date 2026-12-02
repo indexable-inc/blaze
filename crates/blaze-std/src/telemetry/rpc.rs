@@ -129,7 +129,7 @@ impl ExecMode {
 }
 
 /// Identity and timing metadata of the profiled process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ProcessMeta<A: Allocator> {
     pub pid: u32,
     pub program: String<A>,
@@ -137,6 +137,18 @@ pub struct ProcessMeta<A: Allocator> {
     pub started_unix_secs: u64,
     pub uptime_ns: u64,
 }
+
+impl<A: Allocator> PartialEq for ProcessMeta<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.program == other.program
+            && self.mode == other.mode
+            && self.started_unix_secs == other.started_unix_secs
+            && self.uptime_ns == other.uptime_ns
+    }
+}
+
+impl<A: Allocator> Eq for ProcessMeta<A> {}
 
 impl<A: Allocator> ProcessMeta<A> {
     pub fn clone_in<B: Allocator>(&self, alloc: B) -> ProcessMeta<B> {
@@ -151,7 +163,7 @@ impl<A: Allocator> ProcessMeta<A> {
 }
 
 /// One self-contained profile snapshot (shared schema for live RPC and `.cbor` archive files).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StoredSnapshot<A: Allocator> {
     pub id: u64,
     pub captured_unix_secs: u64,
@@ -161,6 +173,20 @@ pub struct StoredSnapshot<A: Allocator> {
     pub summary: ProfileSummary<A>,
     pub advice: Vec<Advice<A>, A>,
 }
+
+impl<A: Allocator> PartialEq for StoredSnapshot<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.captured_unix_secs == other.captured_unix_secs
+            && self.meta == other.meta
+            && self.level == other.level
+            && self.sampler_enabled == other.sampler_enabled
+            && self.summary == other.summary
+            && self.advice.as_slice() == other.advice.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for StoredSnapshot<A> {}
 
 impl<A: Allocator> StoredSnapshot<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> StoredSnapshot<B> {
@@ -181,7 +207,7 @@ impl<A: Allocator> StoredSnapshot<A> {
 }
 
 /// Client-to-agent telemetry RPC request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum RpcRequest<A: Allocator> {
     Status,
     SetProfiling { enabled: bool, level: Option<Level>, sampler: Option<bool> },
@@ -192,8 +218,34 @@ pub enum RpcRequest<A: Allocator> {
     Annotate { tag: String<A>, note: String<A> },
 }
 
+impl<A: Allocator> PartialEq for RpcRequest<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (RpcRequest::Status, RpcRequest::Status) => true,
+            (
+                RpcRequest::SetProfiling { enabled: e1, level: l1, sampler: s1 },
+                RpcRequest::SetProfiling { enabled: e2, level: l2, sampler: s2 },
+            ) => e1 == e2 && l1 == l2 && s1 == s2,
+            (
+                RpcRequest::Snapshot { reset: r1, include_advice: a1 },
+                RpcRequest::Snapshot { reset: r2, include_advice: a2 },
+            ) => r1 == r2 && a1 == a2,
+            (RpcRequest::ListSnapshots { limit: l1 }, RpcRequest::ListSnapshots { limit: l2 }) => l1 == l2,
+            (RpcRequest::GetSnapshot { id: i1 }, RpcRequest::GetSnapshot { id: i2 }) => i1 == i2,
+            (RpcRequest::Analyze { id: i1 }, RpcRequest::Analyze { id: i2 }) => i1 == i2,
+            (
+                RpcRequest::Annotate { tag: t1, note: n1 },
+                RpcRequest::Annotate { tag: t2, note: n2 },
+            ) => t1 == t2 && n1 == n2,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Allocator> Eq for RpcRequest<A> {}
+
 /// Compact metadata row returned by [`RpcRequest::ListSnapshots`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SnapshotMeta<A: Allocator> {
     pub id: u64,
     pub captured_unix_secs: u64,
@@ -203,8 +255,25 @@ pub struct SnapshotMeta<A: Allocator> {
     pub top_advice: Option<String<A>>,
 }
 
+impl<A: Allocator> PartialEq for SnapshotMeta<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.captured_unix_secs == other.captured_unix_secs
+            && self.program == other.program
+            && self.mode == other.mode
+            && self.wall_ns == other.wall_ns
+            && match (&self.top_advice, &other.top_advice) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl<A: Allocator> Eq for SnapshotMeta<A> {}
+
 /// Live status payload returned by [`RpcRequest::Status`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StatusReply<A: Allocator> {
     pub meta: ProcessMeta<A>,
     pub profiling_enabled: bool,
@@ -215,8 +284,22 @@ pub struct StatusReply<A: Allocator> {
     pub snapshots_kept: u32,
 }
 
+impl<A: Allocator> PartialEq for StatusReply<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.meta == other.meta
+            && self.profiling_enabled == other.profiling_enabled
+            && self.level == other.level
+            && self.sampler_enabled == other.sampler_enabled
+            && self.generation == other.generation
+            && self.custom_metrics == other.custom_metrics
+            && self.snapshots_kept == other.snapshots_kept
+    }
+}
+
+impl<A: Allocator> Eq for StatusReply<A> {}
+
 /// Agent-to-client telemetry RPC response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum RpcResponse<A: Allocator> {
     Status(StatusReply<A>),
     ProfilingSet { enabled: bool, level: Level, sampler: bool, generation: u64 },
@@ -226,6 +309,32 @@ pub enum RpcResponse<A: Allocator> {
     Annotated { at_ns: u64 },
     Error { code: u32, message: String<A> },
 }
+
+impl<A: Allocator> PartialEq for RpcResponse<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (RpcResponse::Status(a), RpcResponse::Status(b)) => a == b,
+            (
+                RpcResponse::ProfilingSet { enabled: e1, level: l1, sampler: s1, generation: g1 },
+                RpcResponse::ProfilingSet { enabled: e2, level: l2, sampler: s2, generation: g2 },
+            ) => e1 == e2 && l1 == l2 && s1 == s2 && g1 == g2,
+            (RpcResponse::Snapshot(a), RpcResponse::Snapshot(b)) => a == b,
+            (RpcResponse::Snapshots(a), RpcResponse::Snapshots(b)) => a.as_slice() == b.as_slice(),
+            (
+                RpcResponse::Analysis { snapshot_id: i1, advice: a1 },
+                RpcResponse::Analysis { snapshot_id: i2, advice: a2 },
+            ) => i1 == i2 && a1.as_slice() == a2.as_slice(),
+            (RpcResponse::Annotated { at_ns: a }, RpcResponse::Annotated { at_ns: b }) => a == b,
+            (
+                RpcResponse::Error { code: c1, message: m1 },
+                RpcResponse::Error { code: c2, message: m2 },
+            ) => c1 == c2 && m1 == m2,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Allocator> Eq for RpcResponse<A> {}
 
 // ---- Length-prefixed framing ----------------------------------------------------------------
 

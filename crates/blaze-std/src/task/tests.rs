@@ -941,7 +941,7 @@ fn lost_searcher_starvation_model_and_planted_control() {
     }
 
     fn explore(plant: IdlePlant) -> (u32, u32) {
-        let mut stack: blaze_own::Vec<([u8; MAX_STEPS], usize), Global> = blaze_own::Vec::new_in(Global);
+        let mut stack: blaze_own::Vec<([u8; MAX_STEPS], usize), TestHeap> = blaze_own::Vec::new_in(TestHeap);
         stack.push(([0u8; MAX_STEPS], 0));
         let mut completed = 0u32;
         let mut deadlocks = 0u32;

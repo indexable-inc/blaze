@@ -29,6 +29,7 @@ use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
     StateId, StateNode, Stopped, Turn,
 };
+use blaze_int::Int;
 use blaze_own::Share;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
@@ -204,7 +205,7 @@ impl<'io, 'a> CasRecordPublishMachine<'io, 'a, NoPlant> {
     /// Creates a production [`CasRecordPublishMachine`] with zero planted bugs.
     #[inline]
     pub fn new(opts: CasPublishOpts<'io, 'a>) -> Self {
-        let bytes = u64::try_from(opts.record_buf.len()).unwrap_or(u64::MAX);
+        let bytes = opts.record_buf.len().widen_to::<u64>();
         Self {
             dir: opts.dir,
             key: opts.key,
@@ -223,7 +224,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> CasRecordPublishMachine<'io, 'a, P> {
     /// Creates a [`CasRecordPublishMachine`] carrying a planted-bug seam for DST controls.
     #[inline]
     pub fn with_plant(opts: CasPublishOpts<'io, 'a>, plant: P) -> Self {
-        let bytes = u64::try_from(opts.record_buf.len()).unwrap_or(u64::MAX);
+        let bytes = opts.record_buf.len().widen_to::<u64>();
         Self {
             dir: opts.dir,
             key: opts.key,

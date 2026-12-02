@@ -57,6 +57,11 @@ fn std_script_cfg<'w>(triple: &'w str) -> Result<&'static [&'static str], WorldE
     STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms).ok_or(WorldError::NoStdScriptCfg { triple })
 }
 
+#[cfg(test)]
+pub(crate) fn std_script_cfg_for_test(triple: &str) -> Option<&'static [&'static str]> {
+    STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms)
+}
+
 /// Which toolchain crates the PROGRAM's own units need beyond core and alloc
 /// ([`crate::needs`]): Rust's std for a unit given it, bstd for a blaze-edition one,
 /// `proc_macro` for a proc macro. A toolchain crate's own need is its row's edges

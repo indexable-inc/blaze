@@ -640,6 +640,15 @@ impl<'b, R: PodRow> Clone for RowSlice<'b, R> {
 
 impl<'b, R: PodRow> Copy for RowSlice<'b, R> {}
 
+impl<'b, R: PodRow> PartialEq for RowSlice<'b, R> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.bytes == other.bytes
+    }
+}
+
+impl<'b, R: PodRow> Eq for RowSlice<'b, R> {}
+
 impl<'b, R: PodRow> fmt::Debug for RowSlice<'b, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowSlice")
@@ -756,6 +765,15 @@ impl<'b, R: SortedPodRow> Clone for SortedRowSlice<'b, R> {
 
 impl<'b, R: SortedPodRow> Copy for SortedRowSlice<'b, R> {}
 
+impl<'b, R: SortedPodRow> PartialEq for SortedRowSlice<'b, R> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+impl<'b, R: SortedPodRow> Eq for SortedRowSlice<'b, R> {}
+
 impl<'b, R: SortedPodRow> fmt::Debug for SortedRowSlice<'b, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SortedRowSlice")
@@ -859,7 +877,7 @@ pub trait FieldSpec {
     /// Field type stored on the owned/borrowed input builder struct.
     type Input<'a>;
     /// Field state stored inside `View<'b>` (`()` for scalars; zero-copy slices for trailing sections).
-    type ViewField<'b>: Copy;
+    type ViewField<'b>: Copy + PartialEq + Eq;
     /// Return type of the generated getter on `View<'b>`.
     type GetterOut<'b>;
 
@@ -1736,7 +1754,7 @@ macro_rules! blaze_record {
         }
 
         /// Zero-copy view over an encoded record buffer.
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         $vis struct $view<'b> {
             __blaze_record_bytes: &'b [u8],
             __blaze_record_verified: bool,
