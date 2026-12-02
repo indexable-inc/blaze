@@ -951,11 +951,16 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
             }
         }
         for a in tx.staged_assets.as_slice() {
-            if let Some(slot) =
-                new_assets.as_mut_slice().iter_mut().find(|x| x.rel_path.as_str() == a.rel_path.as_str())
-            {
-                slot.content_id = a.content_id;
-                slot.byte_len = a.byte_len;
+            let mut found_idx = None;
+            for i in 0..new_assets.len() {
+                if new_assets[i].rel_path.as_str() == a.rel_path.as_str() {
+                    found_idx = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = found_idx {
+                new_assets[i].content_id = a.content_id;
+                new_assets[i].byte_len = a.byte_len;
             } else {
                 let s = a.rel_path.try_clone_in(alloc).map_err(|_| CodeDbError::AllocFailure)?;
                 let item = StagedAsset { rel_path: s, content_id: a.content_id, byte_len: a.byte_len };
@@ -1016,7 +1021,20 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
         );
         if let Some(bv) = base_view {
             for o in bv.origin_map() {
-                origin_slices.try_push(alloc, o).map_err(|_| CodeDbError::AllocFailure)?;
+                let touched_mod = tx.staged_items.as_slice().iter().any(|op| match op {
+                    StagedItemOp::Put { module_path, .. }
+                    | StagedItemOp::Remove { module_path, .. } => {
+                        module_path.as_str() == o.rel_path
+                    }
+                });
+                let touched_asset = tx
+                    .staged_assets
+                    .as_slice()
+                    .iter()
+                    .any(|a| a.rel_path.as_str() == o.rel_path);
+                if !touched_mod && !touched_asset {
+                    origin_slices.try_push(alloc, o).map_err(|_| CodeDbError::AllocFailure)?;
+                }
             }
         }
 

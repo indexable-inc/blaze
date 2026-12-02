@@ -672,6 +672,7 @@ impl Driver {
                 Event::Need { .. } => return Err(Error::Unserved { what: "a stub's need" }),
                 Event::Frame(_) => return Err(Error::Unserved { what: "a frame of the daemon's" }),
                 Event::Closed(_) => return Err(Error::Unserved { what: "the socket's end" }),
+                Event::Flush => {}
                 Event::Stop => return Err(Error::Unserved { what: "the word to stop" }),
             }
         }

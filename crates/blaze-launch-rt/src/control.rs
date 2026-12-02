@@ -427,6 +427,7 @@ impl Control<'_, '_> {
             Event::Need { slot, thread, row } => self.need(slot, thread, row)?,
             Event::Frame(item) => self.tell(&item)?,
             Event::Closed(why) => return Err(ControlError::Closed(why)),
+            Event::Flush => {}
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -622,7 +623,7 @@ impl Control<'_, '_> {
                     stub_wait::say_no_code(slot.0, "the launcher's control thread was stopped");
                     self.driver.waiters().answer(row, Answer::Lost);
                 }
-                Event::Frame(_) | Event::Closed(_) | Event::Stop => {}
+                Event::Frame(_) | Event::Closed(_) | Event::Flush | Event::Stop => {}
             }
         }
         let result = match (self.lost, failed) {

@@ -349,6 +349,14 @@ pub enum CodeDbError {
     Refactor { what: &'static str },
     /// Requested item was not found in the target snapshot.
     MissingItem { key: ItemKey },
+    /// Peer signer public key is not trusted by the local [`crate::sync::TrustPolicy`].
+    UntrustedSigner,
+    /// Peer ref sequence number went backwards (replay / rollback rejected).
+    StaleRefSequence { last_seq: u64, received_seq: u64 },
+    /// Decentralized sync protocol or wire framing error.
+    Sync { what: &'static str },
+    /// Datalog query engine error (unstratifiable cycle or bounded budget exceeded).
+    Datalog { what: &'static str },
 }
 
 impl From<BlockError> for CodeDbError {
@@ -412,6 +420,17 @@ impl fmt::Display for CodeDbError {
             CodeDbError::MissingItem { key } => {
                 write!(f, "blaze-code-db: item {key:x} not found")
             }
+            CodeDbError::UntrustedSigner => {
+                f.write_str("blaze-code-db: peer signer pubkey not in TrustPolicy")
+            }
+            CodeDbError::StaleRefSequence { last_seq, received_seq } => {
+                write!(
+                    f,
+                    "blaze-code-db: stale peer ref sequence {received_seq} <= {last_seq}"
+                )
+            }
+            CodeDbError::Sync { what } => write!(f, "blaze-code-db sync error: {what}"),
+            CodeDbError::Datalog { what } => write!(f, "blaze-code-db datalog error: {what}"),
         }
     }
 }

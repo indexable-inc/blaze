@@ -25,13 +25,22 @@ use super::{LONGEST_FRAME, RecordId, WireError, id};
 use crate::Slot;
 
 /// Schema version of the background SOTA tier-up wire.
-pub const TIER_UP_SCHEMA: u32 = 1;
+pub const TIER_UP_SCHEMA: u32 = 2;
 
 /// Default call count at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
-pub const TIER_UP_CALL_THRESHOLD: u32 = 256;
+pub const TIER_UP_CALL_THRESHOLD: u32 = 64;
 
 /// Hard bound on concurrent in-flight background SOTA tier-up compilations (Rule 18).
 pub const MAX_INFLIGHT_TIERUP: usize = 32;
+
+/// Hard bound on `(slot: u32, calls: u32)` entries carried in one [`TierUpUp::Heat`] frame (Rule 18).
+pub const MAX_HEAT_ENTRIES: usize = 16_384;
+
+/// Byte length of one packed `(slot: u32, calls: u32)` entry in [`TierUpUp::Heat`].
+pub const HEAT_ENTRY_LEN: usize = 8;
+
+/// Hard byte bound on [`TierUpUp::Heat::entries`].
+pub const MAX_HEAT_BYTES: usize = MAX_HEAT_ENTRIES * HEAT_ENTRY_LEN;
 
 const UNSIGNED: u8 = 0;
 const BYTES: u8 = 2;
@@ -57,8 +66,20 @@ pub struct TierUpReady<'a> {
 
 /// Messages sent from the running child launcher to the parent over descriptor 3.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TierUpUp {
+pub enum TierUpUp<'a> {
     Request(TierUpRequest),
+    /// Real observed call counts `(slot: u32 LE, calls: u32 LE)` flushed on child exit so
+    /// persisted `BPG1` ranks truly hot functions accurately instead of flat cold weights.
+    Heat { entries: &'a [u8] },
+}
+
+/// Decodes packed little-endian `(Slot, calls)` pairs from [`TierUpUp::Heat::entries`].
+pub fn iter_heat_entries(entries: &[u8]) -> impl Iterator<Item = (Slot, u32)> + '_ {
+    entries.chunks_exact(HEAT_ENTRY_LEN).map(|chunk| {
+        let slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let calls = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        (Slot(slot), calls)
+    })
 }
 
 /// Messages sent from the parent to the running child launcher over descriptor 3.
@@ -191,7 +212,7 @@ fn tier_up_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
     Ok((msg_id, from))
 }
 
-impl TierUpUp {
+impl<'a> TierUpUp<'a> {
     /// Encodes one framed tier-up message onto the end of `out`.
     pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         tier_up_frame(id, out, |to| match *self {
@@ -203,11 +224,16 @@ impl TierUpUp {
                 to.text("symbol");
                 to.bytes(&symbol.0);
             }
+            TierUpUp::Heat { entries } => {
+                to.variant("TierUpHeat", 1);
+                to.text("entries");
+                to.bytes(entries);
+            }
         })
     }
 
     /// Decodes one frame's item (from [`super::split`]) into `(id, TierUpUp)`.
-    pub fn decode(item: &[u8]) -> Result<(u64, TierUpUp), WireError> {
+    pub fn decode(item: &'a [u8]) -> Result<(u64, TierUpUp<'a>), WireError> {
         let (msg_id, mut from) = tier_up_envelope(item)?;
         from.map(1, "a body, a map of one variant")?;
         let named = from.at();
@@ -219,6 +245,19 @@ impl TierUpUp {
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
                 TierUpUp::Request(TierUpRequest { slot, symbol })
+            }
+            "TierUpHeat" => {
+                from.map(1, "TierUpHeat, a map of 1")?;
+                from.key("entries")?;
+                let entries_at = from.at();
+                let entries = from.bytes()?;
+                if !entries.len().is_multiple_of(HEAT_ENTRY_LEN) || entries.len() > MAX_HEAT_BYTES {
+                    return Err(WireError::Range {
+                        at: entries_at,
+                        what: "tier-up heat entries must be a bounded multiple of 8 bytes",
+                    });
+                }
+                TierUpUp::Heat { entries }
             }
             _ => return Err(WireError::Variant { at: named }),
         };
@@ -403,5 +442,28 @@ mod tests {
         empty.encode(2, &mut buf).expect("encode empty");
         let (empty_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpDown::decode(empty_item), Err(WireError::Range { .. })));
+
+        // TierUpUp::Heat round-trips packed (slot, calls) pairs and rejects misaligned lengths.
+        let mut heat_bytes = [0u8; 16];
+        heat_bytes[0..4].copy_from_slice(&5u32.to_le_bytes());
+        heat_bytes[4..8].copy_from_slice(&42u32.to_le_bytes());
+        heat_bytes[8..12].copy_from_slice(&99u32.to_le_bytes());
+        heat_bytes[12..16].copy_from_slice(&64u32.to_le_bytes());
+        let heat = TierUpUp::Heat { entries: &heat_bytes };
+        buf.clear();
+        heat.encode(12, &mut buf).expect("encode TierUpHeat");
+        let (item, took) = split(&buf).expect("split").expect("whole");
+        assert_eq!(took, buf.len());
+        assert!(is_tier_up_frame(item));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(TierUpUp::decode(item), Ok((12, heat)));
+        let decoded: alloc::vec::Vec<(Slot, u32)> = iter_heat_entries(&heat_bytes).collect();
+        assert_eq!(decoded, alloc::vec![(Slot(5), 42), (Slot(99), 64)]);
+
+        let bad_heat = TierUpUp::Heat { entries: &[1, 2, 3] };
+        buf.clear();
+        bad_heat.encode(13, &mut buf).expect("encode bad heat");
+        let (bad_item, _) = split(&buf).expect("split").expect("whole");
+        assert!(matches!(TierUpUp::decode(bad_item), Err(WireError::Range { .. })));
     }
 }

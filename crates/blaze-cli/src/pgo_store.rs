@@ -23,18 +23,19 @@ use blaze_own::{AVec, Alloc, Vec};
 
 use crate::store::plain_place::StoreAlloc;
 
-const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 1";
-const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 1";
+const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 2";
+const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 2";
 
-/// Weight awarded to each function observed executing during one JIT run: strictly above
-/// `export_lto::STATIC_STRAIGHT_LINE_WEIGHT` = 10 so executed functions rank above unexecuted
-/// cold code, while its `7/8` exponential-decay fixed point (`25 / (1/8) = 200`, integer floor
-/// `193`) stays strictly below `PGO_SOTA_PROMOTE_THRESHOLD = 400` so cold functions never creep
-/// into proactive SOTA promotion across repeated runs.
-const JIT_EXECUTED_BODY_WEIGHT: u64 = 25;
+/// Maximum per-run body weight awarded to a cold function whose observed call count stayed below
+/// `TIER_UP_CALL_THRESHOLD`: its `7/8` exponential-decay steady-state fixed point
+/// (`48 / (1/8) = 384`, integer floor `377`) stays strictly below `PGO_SOTA_PROMOTE_THRESHOLD = 400`
+/// so cold functions never creep into proactive SOTA promotion across repeated runs, while hotter
+/// cold functions still rank strictly above colder ones.
+pub(crate) const MAX_COLD_CALL_WEIGHT: u64 = 48;
 
-/// Weight awarded to each function promoted to SOTA (or observed hot) during one JIT run so
-/// cross-run PGO prioritizes hot functions for speculative compile and proactive SOTA promotion.
+/// Weight awarded to each function promoted to SOTA (or crossing `TIER_UP_CALL_THRESHOLD`) during
+/// one JIT run so cross-run PGO prioritizes hot functions for speculative compile and proactive
+/// SOTA promotion.
 pub(crate) const JIT_HOT_BODY_WEIGHT: u64 = 1000;
 
 /// Minimum decayed `BPG1` body weight eligible for PGO-guided startup JIT warm-up.
@@ -43,6 +44,21 @@ pub(crate) const PGO_WARMUP_MIN_WEIGHT: u64 = 1;
 /// Minimum decayed `BPG1` body weight for proactive startup Tier-1 SOTA promotion without
 /// waiting for `TIER_UP_CALL_THRESHOLD` runtime calls.
 pub(crate) const PGO_SOTA_PROMOTE_THRESHOLD: u64 = 400;
+
+/// Converts an observed per-run call count (`calls > 0`) into a bounded `BPG1` body weight:
+/// - `0` -> `0` (not executed; not recorded)
+/// - `1..TIER_UP_CALL_THRESHOLD` -> `min(calls, MAX_COLD_CALL_WEIGHT)` (monotonic real heat,
+///   steady-state `< PGO_SOTA_PROMOTE_THRESHOLD`)
+/// - `>= TIER_UP_CALL_THRESHOLD` -> `JIT_HOT_BODY_WEIGHT` (`1000`)
+pub(crate) fn weight_for_calls(calls: u32) -> u64 {
+    if calls == 0 {
+        0
+    } else if calls >= blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD {
+        JIT_HOT_BODY_WEIGHT
+    } else {
+        u64::from(calls).min(MAX_COLD_CALL_WEIGHT)
+    }
+}
 
 /// Cross-run exponential decay (`7/8`, matching `blaze_ladder::run::make_one::export_lto`).
 const PGO_DECAY_NUM: u64 = 7;
@@ -91,28 +107,25 @@ pub(crate) fn load_pgo<'m, D: Driver>(
     Ok(Some((rec_key, held.bytes)))
 }
 
-/// Sans-IO merge of newly executed JIT function symbols onto an optional prior `BPG1` record,
-/// returning the canonical sealed `BPG1` bytes.
-pub(crate) fn merge_jit_symbols<'a>(
+/// Sans-IO merge of real observed per-run call counts (`call_counts`: `(symbol, calls)` where
+/// `calls > 0`) and hot/SOTA-promoted symbols (`JIT_HOT_BODY_WEIGHT`) onto an optional prior
+/// `BPG1` record using `7/8` exponential decay, returning canonical sealed `BPG1` bytes.
+pub(crate) fn merge_jit_call_counts<'a>(
     existing_bpg1: Option<&[u8]>,
-    executed_symbols: &[[u8; 32]],
-    alloc: Alloc<'a>,
-) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
-    merge_jit_weighted(existing_bpg1, executed_symbols, &[], alloc)
-}
-
-/// Sans-IO weighted merge of executed cold symbols (`JIT_EXECUTED_BODY_WEIGHT`) and hot/SOTA-
-/// promoted symbols (`JIT_HOT_BODY_WEIGHT`) onto an optional prior `BPG1` record using `7/8`
-/// exponential decay, returning canonical sealed `BPG1` bytes.
-pub(crate) fn merge_jit_weighted<'a>(
-    existing_bpg1: Option<&[u8]>,
-    executed_symbols: &[[u8; 32]],
+    call_counts: &[([u8; 32], u32)],
     hot_symbols: &[[u8; 32]],
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
     let mut weights: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
-    for &sym in executed_symbols {
-        weights.insert(sym, JIT_EXECUTED_BODY_WEIGHT);
+    for &(sym, calls) in call_counts {
+        let w = weight_for_calls(calls);
+        if w == 0 {
+            continue;
+        }
+        let prev = weights.get(&sym).copied().unwrap_or(0);
+        if w > prev {
+            weights.insert(sym, w);
+        }
     }
     for &sym in hot_symbols {
         weights.insert(sym, JIT_HOT_BODY_WEIGHT);
@@ -164,34 +177,23 @@ pub(crate) fn hot_symbols_in<'a>(
     Ok(map)
 }
 
-/// Records executed function symbols from a finished JIT run into the program's persisted `BPG1`
-/// CAS profile, returning `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
-#[allow(dead_code, reason = "retained for unit tests; own_process calls record_jit_pgo_weighted")]
-pub(crate) fn record_jit_pgo<D: Driver>(
+/// Records real observed per-slot call counts (`call_counts`) and hot/SOTA-promoted symbols
+/// (`JIT_HOT_BODY_WEIGHT`) from a finished JIT run into the program's persisted `BPG1` CAS
+/// profile, returning `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
+pub(crate) fn record_jit_pgo_call_counts<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr_key: &CasKey,
-    executed_symbols: &[[u8; 32]],
-    alloc: Alloc<'_>,
-) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
-    record_jit_pgo_weighted(lent, ptr_key, executed_symbols, &[], alloc)
-}
-
-/// Records executed (`JIT_EXECUTED_BODY_WEIGHT`) and hot/SOTA-promoted (`JIT_HOT_BODY_WEIGHT`)
-/// symbols from a finished JIT run into the program's persisted `BPG1` CAS profile, returning
-/// `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
-pub(crate) fn record_jit_pgo_weighted<D: Driver>(
-    lent: &Lent<D, StoreAlloc>,
-    ptr_key: &CasKey,
-    executed_symbols: &[[u8; 32]],
+    call_counts: &[([u8; 32], u32)],
     hot_symbols: &[[u8; 32]],
     alloc: Alloc<'_>,
 ) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
-    if executed_symbols.is_empty() && hot_symbols.is_empty() {
+    let any_positive = call_counts.iter().any(|&(_, calls)| calls > 0);
+    if !any_positive && hot_symbols.is_empty() {
         return Ok(None);
     }
     let existing = load_pgo(lent, ptr_key)?.map(|(_, bytes)| bytes);
-    let encoded =
-        merge_jit_weighted(existing, executed_symbols, hot_symbols, alloc).map_err(PgoStoreError::Decode)?;
+    let encoded = merge_jit_call_counts(existing, call_counts, hot_symbols, alloc)
+        .map_err(PgoStoreError::Decode)?;
     let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
     let tag = ReservedTag::Drive.tag();
     // A failed read of the pointer is the store's error, not "points elsewhere". A pointer whose
@@ -230,28 +232,37 @@ mod tests {
 
         let sym_a = [0xAA; 32];
         let sym_b = [0xBB; 32];
-        let (p1, r1) = record_jit_pgo(&lent, &ptr, &[sym_a], alloc).expect("write 1").expect("some");
+        let (p1, r1) = record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25)], &[], alloc)
+            .expect("write 1")
+            .expect("some");
         assert_eq!(p1, ptr);
         let (loaded_r1, bytes1) = load_pgo(&lent, &ptr).expect("load 1").expect("present");
         assert_eq!(loaded_r1, r1);
         let t1 = PgoSiteTable::decode(bytes1, alloc).expect("decode 1");
-        assert_eq!(t1.body_weight(BodyId(sym_a)), JIT_EXECUTED_BODY_WEIGHT);
+        assert_eq!(t1.body_weight(BodyId(sym_a)), 25);
         assert_eq!(t1.body_weight(BodyId(sym_b)), 0);
 
-        // Second run executes sym_a and sym_b: sym_a decays (25 * 7 / 8 = 21) + 25 = 46, sym_b = 25.
-        let (_, r2) = record_jit_pgo(&lent, &ptr, &[sym_a, sym_b], alloc).expect("write 2").expect("some");
+        // Second run executes sym_a (25 calls) and sym_b (10 calls):
+        // sym_a decays (25 * 7 / 8 = 21) + 25 = 46, sym_b = 10.
+        let (_, r2) = record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25), (sym_b, 10)], &[], alloc)
+            .expect("write 2")
+            .expect("some");
         assert_ne!(r2, r1);
         let (_, bytes2) = load_pgo(&lent, &ptr).expect("load 2").expect("present");
         let t2 = PgoSiteTable::decode(bytes2, alloc).expect("decode 2");
         assert!(t2.body_weight(BodyId(sym_a)) > t2.body_weight(BodyId(sym_b)));
-        assert_eq!(t2.body_weight(BodyId(sym_b)), JIT_EXECUTED_BODY_WEIGHT);
+        assert_eq!(t2.body_weight(BodyId(sym_b)), 10);
+
+        // Zero-call symbols are never recorded.
+        let zero_only = record_jit_pgo_call_counts(&lent, &ptr, &[(sym_b, 0)], &[], alloc).expect("zero");
+        assert!(zero_only.is_none());
 
         // Corrupt BPG1 bytes must be refused cleanly (Rule 3).
         let mut corrupt = Vec::new_in(alloc);
         corrupt.extend_from_slice(bytes2);
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xFF;
-        assert!(merge_jit_symbols(Some(corrupt.as_slice()), &[sym_a], alloc).is_err());
+        assert!(merge_jit_call_counts(Some(corrupt.as_slice()), &[(sym_a, 1)], &[], alloc).is_err());
     }
 
     #[test]
@@ -274,29 +285,38 @@ mod tests {
 
         let shape = ContentId::of("pgo weighted shape", b"weighted");
         let ptr = pgo_ptr_key(shape);
-        let cold_sym = [0x11; 32];
+        let cold_low = [0x10; 32];
+        let cold_high = [0x11; 32];
         let hot_sym = [0x22; 32];
 
-        // Record cold_sym executed (25) and hot_sym promoted (1000, deduplicated even when in both).
-        let (_, rec1) = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym, hot_sym], &[hot_sym], alloc)
-            .expect("write weighted")
-            .expect("some");
+        // Real call counts rank hotter cold functions strictly above colder ones, and hot_sym >= 400.
+        let (_, rec1) = record_jit_pgo_call_counts(
+            &lent,
+            &ptr,
+            &[(cold_low, 3), (cold_high, 40), (hot_sym, 64)],
+            &[hot_sym],
+            alloc,
+        )
+        .expect("write weighted")
+        .expect("some");
         let (loaded_rec, bytes1) = load_pgo(&lent, &ptr).expect("load").expect("present");
         assert_eq!(loaded_rec, rec1);
 
         let weights = hot_symbols_in(bytes1, alloc).expect("hot_symbols_in");
-        assert_eq!(weights.get(&cold_sym).copied(), Some(JIT_EXECUTED_BODY_WEIGHT));
+        assert_eq!(weights.get(&cold_low).copied(), Some(3));
+        assert_eq!(weights.get(&cold_high).copied(), Some(40));
         assert_eq!(weights.get(&hot_sym).copied(), Some(JIT_HOT_BODY_WEIGHT));
+        assert!(weights.get(&cold_high).copied().unwrap_or(0) > weights.get(&cold_low).copied().unwrap_or(0));
         assert!(weights.get(&hot_sym).copied().unwrap_or(0) >= PGO_SOTA_PROMOTE_THRESHOLD);
-        assert!(weights.get(&cold_sym).copied().unwrap_or(0) < PGO_SOTA_PROMOTE_THRESHOLD);
+        assert!(weights.get(&cold_high).copied().unwrap_or(0) < PGO_SOTA_PROMOTE_THRESHOLD);
 
-        // Second run executes only cold_sym: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400),
-        // cold_sym decays 25 * 7 / 8 + 25 = 46.
-        let _ = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym], &[], alloc).expect("write 2");
+        // Second run executes cold_high (40 calls) only: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400),
+        // cold_high decays 40 * 7 / 8 + 40 = 75.
+        let _ = record_jit_pgo_call_counts(&lent, &ptr, &[(cold_high, 40)], &[], alloc).expect("write 2");
         let (_, bytes2) = load_pgo(&lent, &ptr).expect("load 2").expect("present");
         let weights2 = hot_symbols_in(bytes2, alloc).expect("hot_symbols_in 2");
         assert_eq!(weights2.get(&hot_sym).copied(), Some(875));
-        assert_eq!(weights2.get(&cold_sym).copied(), Some(46));
+        assert_eq!(weights2.get(&cold_high).copied(), Some(75));
 
         // Corrupt bytes refused by `hot_symbols_in`.
         assert!(hot_symbols_in(&bytes2[..bytes2.len() - 1], alloc).is_err());
@@ -307,13 +327,21 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let cold_sym = [0x33; 32];
         let hot_sym = [0x44; 32];
+        let sub_threshold_calls = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD - 1;
 
-        // Run 1: both execute; only `hot_sym` is hot (`JIT_HOT_BODY_WEIGHT`).
-        let mut bpg1 = merge_jit_weighted(None, &[cold_sym, hot_sym], &[hot_sym], alloc).expect("run 1");
+        // Run 1: both execute; only `hot_sym` crosses threshold / is promoted (`JIT_HOT_BODY_WEIGHT`).
+        let mut bpg1 = merge_jit_call_counts(
+            None,
+            &[(cold_sym, sub_threshold_calls), (hot_sym, blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD)],
+            &[hot_sym],
+            alloc,
+        )
+        .expect("run 1");
 
-        // Runs 2..=50: both execute cold only (`hot_sym` decays without re-promoting).
+        // Runs 2..=50: cold_sym executes at `threshold - 1` every run (`hot_sym` decays).
         for run in 2..=50usize {
-            bpg1 = merge_jit_weighted(Some(bpg1.as_slice()), &[cold_sym], &[], alloc).expect("merge");
+            bpg1 = merge_jit_call_counts(Some(bpg1.as_slice()), &[(cold_sym, sub_threshold_calls)], &[], alloc)
+                .expect("merge");
             let weights = hot_symbols_in(bpg1.as_slice(), alloc).expect("decode");
             let cold_w = weights.get(&cold_sym).copied().unwrap_or(0);
             let hot_w = weights.get(&hot_sym).copied().unwrap_or(0);
@@ -322,8 +350,8 @@ mod tests {
                 "run {run}: cold executed weight {cold_w} must stay strictly below PGO_SOTA_PROMOTE_THRESHOLD ({PGO_SOTA_PROMOTE_THRESHOLD})"
             );
             assert!(
-                cold_w <= 200,
-                "run {run}: cold executed weight {cold_w} must stay bounded by steady-state ceiling 200"
+                cold_w <= 384,
+                "run {run}: cold executed weight {cold_w} must stay bounded by steady-state ceiling 384"
             );
             if run <= 7 {
                 assert!(

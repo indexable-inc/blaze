@@ -1547,6 +1547,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-project"
+version = "0.0.0"
+dependencies = [
+ "blaze-code-db",
+ "blaze-id",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-project-ruby"
+version = "0.0.0"
+dependencies = [
+ "blaze-code-db",
+ "blaze-git",
+ "blaze-id",
+ "blaze-item-merkle",
+ "blaze-own",
+ "blaze-project",
+ "blaze-std",
+]
+
+[[package]]
+name = "blaze-project-rust"
+version = "0.0.0"
+dependencies = [
+ "blaze-code-db",
+ "blaze-id",
+ "blaze-item-merkle",
+ "blaze-own",
+ "blaze-project",
+ "blaze-std",
+ "blaze-surface",
+]
+
+[[package]]
 name = "blaze-query"
 version = "0.0.0"
 

@@ -12,7 +12,6 @@ crates/blaze-cad	library product (D183): the CAD library a program imports; no i
 crates/blaze-cad-cloth	library product: garment CAD and cloth physics over blaze-cad-*; no in-tree user
 crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
 crates/blaze-cert	UNKNOWN: trait-goal certificates (certificates.md; runtime.md rows V1, X2); neither blaze-solve nor the check names it
-crates/blaze-code-db	library product: pure `#![no_std]` sans-IO transactional item-Merkle code database over `bstd::block`, verified by DSTs pending CLI/IDE wiring
 crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
@@ -24,6 +23,8 @@ crates/blaze-mcp	library product: thin `#![no_std]` sans-IO stdio MCP JSON-RPC 2
 crates/blaze-native-macro	library product (Arch-2): `#![no_std]` sans-IO 2-tier native macro and build-script ABI (`BZNM01`), verified by in-crate tests pending driver wiring
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
 crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
+crates/blaze-project-ruby	library product (Code DB PR-2): `#![no_std]` sans-IO Ruby projection and self-contained interactive HTML5 semantic diff viewer over `blaze-project` and `blaze-code-db`, pending CLI wiring
+crates/blaze-project-rust	library product (Code DB PR-2): `#![no_std]` sans-IO deterministic Rust `.rs` projection (`--preserve-untouched`) and `parse_back` delta mapper over `blaze-project` and `blaze-code-db`, pending CLI wiring
 crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
 crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product
 crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies

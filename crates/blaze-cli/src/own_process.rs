@@ -58,7 +58,8 @@ use blaze_launch::Slot;
 use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
 use blaze_launch::wire::run::{Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::tier_up::{
-    MAX_INFLIGHT_TIERUP, TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame,
+    MAX_INFLIGHT_TIERUP, TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp,
+    is_tier_up_frame, iter_heat_entries,
 };
 use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
 use blaze_mem::Arena;
@@ -82,7 +83,7 @@ use bstd::procs::{
     RunFault, RunSpec, Spawner, Started, Streams, Waited,
 };
 
-use crate::boot_image::{FLAG_SOTA_PROMOTED, SotaOverride};
+use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_SOTA, SotaOverride, sota_digest_of};
 use crate::code_pool::{
     BLZLIR02_MAGIC, CodePool, CompileError, CompileRequest, CompileSuccess, DepBodyIrPool,
     DepBodyIrRecord, PoolClock, RunCratesSource, TierUpOutcome, TierUpWork, TieredJitError,
@@ -439,6 +440,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut boot_image_reused = false;
     let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
     let mut loaded_sota_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+    let mut loaded_no_tierup_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
     let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
     let shared = heap.shared();
     let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
@@ -479,16 +481,49 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             None
                         }
                     };
-                    let existing_has_sota = existing.as_ref().is_some_and(|(_, _, view)| {
-                        view.header.entry_symbol == today_head.line.symbol.0
-                            && view.header.geometry == geom
-                            && (view.header.flags & FLAG_SOTA_PROMOTED) != 0
+                    let existing_view = existing.as_ref().and_then(|(_, _, view)| {
+                        (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
+                            .then_some(view)
                     });
-                    // SOTA-first pre-spawn `BZBI01`: if no SOTA-promoted slab exists yet, check
-                    // CAS for SOTA records across the start list and pre-build the SOTA `BZBI01`
-                    // slab BEFORE spawning the child so run #1 already mmap-boots SOTA code.
-                    if existing.is_none() || !existing_has_sota {
+                    // Fast pre-spawn check: if `existing` already embeds SOTA records, inspect ONLY
+                    // the tiny hot PGO set (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) to see if CAS
+                    // gained a newly promoted SOTA record not yet marked `SLOT_FLAG_SOTA` in `existing`
+                    // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 SOTA slots,
+                    // scan CAS across `placed` so Run #1/#2 already mmap-boots SOTA code.
+                    let mut should_scan_sota = existing_view.is_none()
+                        || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
+                    if !should_scan_sota
+                        && let (Some(view), Some(weights)) = (existing_view, pgo_weights.as_ref())
+                    {
+                        let mut existing_sota: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+                        let mut existing_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+                        record_loaded_slot_flags(view, &mut existing_sota, &mut existing_no_tierup);
+                        for group in placed.iter() {
+                            let row = group.code();
+                            if weights.get(&row.symbol.0).copied().unwrap_or(0)
+                                >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+                                && !existing_sota.contains_key(&row.symbol.0)
+                                && !existing_no_tierup.contains_key(&row.symbol.0)
+                                && matches!(
+                                    load_sota_cas_for_machine(
+                                        lent,
+                                        row.symbol.0,
+                                        row.key.0.0,
+                                        builder.isa,
+                                        machine.features,
+                                    ),
+                                    Ok(Some(_))
+                                )
+                            {
+                                should_scan_sota = true;
+                                break;
+                            }
+                        }
+                    }
+                    if should_scan_sota {
                         let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                        let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                        let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for group in placed.iter() {
                             let row = group.code();
                             if pre_sota.contains_key(&row.symbol.0) {
@@ -501,25 +536,35 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 builder.isa,
                                 machine.features,
                             ) {
-                                Ok(Some((p, r, sota_bytes)))
-                                    if CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0) =>
-                                {
-                                    pre_sota_cas_keys.push((p, r));
-                                    pre_sota.insert(
+                                Ok(Some((p, r, sota_bytes))) => {
+                                    if let Some(values) = resolve_sota_values_slice(
+                                        &mut lazy,
                                         row.symbol.0,
-                                        SotaOverride {
-                                            record_id: blaze_blake3::hash(sota_bytes),
-                                            code_bytes: sota_bytes,
-                                            values: &[],
-                                        },
-                                    );
+                                        sota_bytes,
+                                        frame,
+                                        &mut val_scratch,
+                                    ) {
+                                        let rec_id = blaze_blake3::hash(sota_bytes);
+                                        pre_sota_cas_keys.push((p, r));
+                                        sota_sig_entries.push((row.symbol.0, rec_id));
+                                        pre_sota.insert(
+                                            row.symbol.0,
+                                            SotaOverride { record_id: rec_id, code_bytes: sota_bytes, values },
+                                        );
+                                    }
                                 }
-                                Ok(_) => {}
+                                Ok(None) => {}
                                 Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
                             }
                         }
-                        let should_build = existing.is_none() || !pre_sota.is_empty();
-                        if should_build && !placed.is_empty() {
+                        let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
+                        let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
+                        let sota_changed = existing_view.is_none_or(|v| {
+                            new_sota_count > 0
+                                && (v.header.sota_slot_count != new_sota_count
+                                    || v.header.sota_digest != new_sota_digest)
+                        });
+                        if (existing_view.is_none() || sota_changed) && !placed.is_empty() {
                             let (img_front, img_store) = lazy.image_sources();
                             let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
                             let mut img_buf = Vec::new_in(alloc);
@@ -529,6 +574,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 img_front,
                                 img_store,
                                 sota_arg,
+                                None,
                                 geom,
                                 false,
                                 alloc,
@@ -546,9 +592,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         })();
                                         match saved {
                                             Ok((ptr, rec)) => {
-                                                if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                                                    record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
-                                                }
+                                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
                                                 needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                                                 lazy.note_boot_image_loaded(placed.as_slice());
                                                 boot_image_keys.push((img_key.root_id(), ptr, rec));
@@ -571,9 +615,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         && view.header.entry_symbol == today_head.line.symbol.0
                         && view.header.geometry == geom
                     {
-                        if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                            record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
-                        }
+                        record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
                         needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                         lazy.note_boot_image_loaded(placed.as_slice());
                         boot_image_keys.push((img_key.root_id(), ptr, rec));
@@ -672,9 +714,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             native_library,
                         );
                         let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                        let mut lookup_sota = |code: start_list::Row| {
+                        let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+                        for code in combined_owned
+                            .iter()
+                            .map(|og| og.code)
+                            .chain(unchanged_ws.iter().map(|(og, _)| og.code))
+                        {
                             if pre_sota.contains_key(&code.symbol.0) {
-                                return;
+                                continue;
                             }
                             match load_sota_cas_for_machine(
                                 lent,
@@ -683,28 +730,28 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 builder.isa,
                                 machine.features,
                             ) {
-                                Ok(Some((p, r, sota_bytes)))
-                                    if CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0) =>
-                                {
-                                    pre_sota_cas_keys.push((p, r));
-                                    pre_sota.insert(
+                                Ok(Some((p, r, sota_bytes))) => {
+                                    if let Some(values) = resolve_sota_values_slice(
+                                        &mut lazy,
                                         code.symbol.0,
-                                        SotaOverride {
-                                            record_id: blaze_blake3::hash(sota_bytes),
-                                            code_bytes: sota_bytes,
-                                            values: &[],
-                                        },
-                                    );
+                                        sota_bytes,
+                                        frame,
+                                        &mut val_scratch,
+                                    ) {
+                                        pre_sota_cas_keys.push((p, r));
+                                        pre_sota.insert(
+                                            code.symbol.0,
+                                            SotaOverride {
+                                                record_id: blaze_blake3::hash(sota_bytes),
+                                                code_bytes: sota_bytes,
+                                                values,
+                                            },
+                                        );
+                                    }
                                 }
-                                Ok(_) => {}
+                                Ok(None) => {}
                                 Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
                             }
-                        };
-                        for og in combined_owned.iter() {
-                            lookup_sota(og.code);
-                        }
-                        for (og, _) in unchanged_ws.iter() {
-                            lookup_sota(og.code);
                         }
                         let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
                         let name_buf = overlay_key.file_name();
@@ -724,6 +771,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 img_front,
                                 img_store,
                                 sota_arg,
+                                None,
                                 geom,
                                 true,
                                 alloc,
@@ -741,16 +789,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         })();
                                         match saved {
                                             Ok((ptr, rec)) => {
-                                                if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                                                    let mut combined_codes = Vec::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
-                                                    for og in combined_owned.iter() {
-                                                        combined_codes.push(og.code);
-                                                    }
-                                                    for (og, _) in unchanged_ws.iter() {
-                                                        combined_codes.push(og.code);
-                                                    }
-                                                    record_loaded_sota_symbols_rows(&view, combined_codes.iter().copied(), &mut loaded_sota_symbols, alloc);
-                                                }
+                                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
                                                 needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
                                                 placed.extend_from_slice(closed_groups.as_slice());
                                                 lazy.note_boot_image_loaded(placed.as_slice());
@@ -800,13 +839,44 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     None
                                 }
                             };
-                            let existing_has_sota = existing.as_ref().is_some_and(|(_, _, view)| {
-                                view.header.entry_symbol == fresh_head.line.symbol.0
-                                    && view.header.geometry == geom
-                                    && (view.header.flags & FLAG_SOTA_PROMOTED) != 0
+                            let existing_view = existing.as_ref().and_then(|(_, _, view)| {
+                                (view.header.entry_symbol == fresh_head.line.symbol.0 && view.header.geometry == geom)
+                                    .then_some(view)
                             });
-                            if existing.is_none() || !existing_has_sota {
+                            let mut should_scan_closed = existing_view.is_none()
+                                || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
+                            if !should_scan_closed
+                                && let (Some(view), Some(weights)) = (existing_view, pgo_weights.as_ref())
+                            {
+                                let mut existing_sota: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+                                let mut existing_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+                                record_loaded_slot_flags(view, &mut existing_sota, &mut existing_no_tierup);
+                                for g in closed_groups.iter() {
+                                    let row = g.code();
+                                    if weights.get(&row.symbol.0).copied().unwrap_or(0)
+                                        >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+                                        && !existing_sota.contains_key(&row.symbol.0)
+                                        && !existing_no_tierup.contains_key(&row.symbol.0)
+                                        && matches!(
+                                            load_sota_cas_for_machine(
+                                                lent,
+                                                row.symbol.0,
+                                                row.key.0.0,
+                                                builder.isa,
+                                                machine.features,
+                                            ),
+                                            Ok(Some(_))
+                                        )
+                                    {
+                                        should_scan_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if should_scan_closed {
                                 let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                                let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                                let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                 for g in closed_groups.iter() {
                                     let row = g.code();
                                     if pre_sota.contains_key(&row.symbol.0) {
@@ -819,24 +889,39 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         builder.isa,
                                         machine.features,
                                     ) {
-                                        Ok(Some((p, r, sota_bytes)))
-                                            if CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0) =>
-                                        {
-                                            pre_sota_cas_keys.push((p, r));
-                                            pre_sota.insert(
+                                        Ok(Some((p, r, sota_bytes))) => {
+                                            if let Some(values) = resolve_sota_values_slice(
+                                                &mut lazy,
                                                 row.symbol.0,
-                                                SotaOverride {
-                                                    record_id: blaze_blake3::hash(sota_bytes),
-                                                    code_bytes: sota_bytes,
-                                                    values: &[],
-                                                },
-                                            );
+                                                sota_bytes,
+                                                frame,
+                                                &mut val_scratch,
+                                            ) {
+                                                let rec_id = blaze_blake3::hash(sota_bytes);
+                                                pre_sota_cas_keys.push((p, r));
+                                                sota_sig_entries.push((row.symbol.0, rec_id));
+                                                pre_sota.insert(
+                                                    row.symbol.0,
+                                                    SotaOverride {
+                                                        record_id: rec_id,
+                                                        code_bytes: sota_bytes,
+                                                        values,
+                                                    },
+                                                );
+                                            }
                                         }
-                                        Ok(_) => {}
+                                        Ok(None) => {}
                                         Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
                                     }
                                 }
-                                if existing.is_none() || !pre_sota.is_empty() {
+                                let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
+                                let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
+                                let sota_changed = existing_view.is_none_or(|v| {
+                                    new_sota_count > 0
+                                        && (v.header.sota_slot_count != new_sota_count
+                                            || v.header.sota_digest != new_sota_digest)
+                                });
+                                if existing_view.is_none() || sota_changed {
                                     let (img_front, img_store) = lazy.image_sources();
                                     let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
                                     let mut img_buf = Vec::new_in(alloc);
@@ -846,6 +931,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         img_front,
                                         img_store,
                                         sota_arg,
+                                        None,
                                         geom,
                                         true,
                                         alloc,
@@ -863,9 +949,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 })();
                                                 match saved {
                                                     Ok((ptr, rec)) => {
-                                                        if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                                                            record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
-                                                        }
+                                                        record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
                                                         needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
                                                         placed.extend_from_slice(closed_groups.as_slice());
                                                         lazy.note_boot_image_loaded(placed.as_slice());
@@ -898,9 +982,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 && view.header.entry_symbol == fresh_head.line.symbol.0
                                 && view.header.geometry == geom
                             {
-                                if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                                    record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
-                                }
+                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
                                 needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
                                 placed.extend_from_slice(closed_groups.as_slice());
                                 lazy.note_boot_image_loaded(placed.as_slice());
@@ -1066,6 +1148,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // Non-comptime runs opt into background SOTA tier-up (`TierUpDown::Enable` appended after
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
     let mut promoted_sota: ByHash<[u8; 32], SotaPromoted<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut newly_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+    let mut observed_heat: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
     let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
@@ -1110,7 +1194,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 pgo_weights.as_ref(),
                 &mut startup_spec_jobs,
                 &loaded_sota_symbols,
+                &loaded_no_tierup_symbols,
                 &mut promoted_sota,
+                &mut newly_no_tierup,
+                &mut observed_heat,
                 &mut sota_cas_keys,
                 &mut blzlir_cas_keys,
                 &mut pending_typed_batches,
@@ -1245,7 +1332,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && boot_image_path.is_some()
         && listed == run_parent::ListHeld::Today
         && start_tally.resolved == 0
-        && promoted_sota.is_empty();
+        && promoted_sota.is_empty()
+        && newly_no_tierup.is_empty();
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
     // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
     let mut bytes = blaze_own::Vec::new_in(alloc);
@@ -1261,10 +1349,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && encoded_list.is_ok()
         && let Some(geom) = boot_geom
     {
-        let (img_front, img_store) = lazy.image_sources();
         let mut sota_overrides: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+        let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+        let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
         for (&sym, &prom) in promoted_sota.iter() {
-            sota_overrides.insert(sym, SotaOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values: &[] });
+            if let Some(values) =
+                resolve_sota_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
+            {
+                sota_sig_entries.push((sym, prom.record_id));
+                sota_overrides.insert(
+                    sym,
+                    SotaOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values },
+                );
+            }
         }
         for group in needs.first().groups() {
             let sym = group.code.symbol.0;
@@ -1278,26 +1375,36 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 builder.isa,
                 machine.features,
             ) {
-                Ok(Some((ptr, rec, sota_bytes)))
-                    if CodeView::read(sota_bytes).is_ok_and(|view| view.positions() == 0) =>
-                {
-                    sota_cas_keys.push((ptr, rec));
-                    sota_overrides.insert(
-                        sym,
-                        SotaOverride {
-                            record_id: blaze_blake3::hash(sota_bytes),
-                            code_bytes: sota_bytes,
-                            values: &[],
-                        },
-                    );
+                Ok(Some((ptr, rec, sota_bytes))) => {
+                    if let Some(values) =
+                        resolve_sota_values_slice(&mut lazy, sym, sota_bytes, frame, &mut val_scratch)
+                    {
+                        let rec_id = blaze_blake3::hash(sota_bytes);
+                        sota_cas_keys.push((ptr, rec));
+                        sota_sig_entries.push((sym, rec_id));
+                        sota_overrides.insert(
+                            sym,
+                            SotaOverride { record_id: rec_id, code_bytes: sota_bytes, values },
+                        );
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
             }
         }
+        let (img_front, img_store) = lazy.image_sources();
         let has_sota = !sota_overrides.is_empty();
         let sota_arg = has_sota.then_some(&sota_overrides);
-        let newly_promoted = !promoted_sota.is_empty();
+        let mut all_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for &sym in loaded_no_tierup_symbols.keys().chain(newly_no_tierup.keys()) {
+            if !sota_overrides.contains_key(&sym) {
+                all_no_tierup.insert(sym, ());
+            }
+        }
+        let no_tierup_arg = (!all_no_tierup.is_empty()).then_some(&all_no_tierup);
+        let has_new_no_tierup = !newly_no_tierup.is_empty();
+        let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
+        let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
         // 1. Full `Held::Today` warm-boot image (preferring SOTA records over -O0 when available).
         let full_key = crate::boot_image::ImageKey::full(
             &today.certificate,
@@ -1309,14 +1416,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         );
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
-                let existing_has_sota = match crate::boot_image::ImageView::read(existing) {
-                    Ok(view) => (view.header.flags & FLAG_SOTA_PROMOTED) != 0,
+                let existing_matches_sota = match crate::boot_image::ImageView::read(existing) {
+                    Ok(view) => {
+                        view.header.sota_slot_count == new_sota_count
+                            && view.header.sota_digest == new_sota_digest
+                    }
                     Err(why) => {
                         bstd::error::ignored(why, Ignore::KeptAfterRun);
                         false
                     }
                 };
-                if has_sota && (!existing_has_sota || newly_promoted) {
+                if (has_sota && !existing_matches_sota) || has_new_no_tierup {
                     let mut img_buf = Vec::new_in(alloc);
                     let upgraded: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
                         if !crate::boot_image::build_from_groups_with_sota(
@@ -1325,6 +1435,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             img_front,
                             img_store,
                             sota_arg,
+                            no_tierup_arg,
                             geom,
                             false,
                             alloc,
@@ -1369,6 +1480,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         img_front,
                         img_store,
                         sota_arg,
+                        no_tierup_arg,
                         geom,
                         false,
                         alloc,
@@ -1411,14 +1523,26 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     );
                     match crate::boot_image::load_cas(lent, closed_key) {
                         Ok(Some((ptr, rec, existing))) => {
-                            let existing_has_sota = match crate::boot_image::ImageView::read(existing) {
-                                Ok(view) => (view.header.flags & FLAG_SOTA_PROMOTED) != 0,
+                            let mut closed_sig: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                            for g in closed_groups.iter() {
+                                let sym = g.code().symbol.0;
+                                if let Some(ov) = sota_overrides.get(&sym) {
+                                    closed_sig.push((sym, ov.record_id));
+                                }
+                            }
+                            let closed_sota_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
+                            let closed_sota_digest = sota_digest_of(&mut closed_sig);
+                            let existing_matches_closed = match crate::boot_image::ImageView::read(existing) {
+                                Ok(view) => {
+                                    view.header.sota_slot_count == closed_sota_count
+                                        && view.header.sota_digest == closed_sota_digest
+                                }
                                 Err(why) => {
                                     bstd::error::ignored(why, Ignore::KeptAfterRun);
                                     false
                                 }
                             };
-                            if has_sota && (!existing_has_sota || newly_promoted) {
+                            if (closed_sota_count > 0 && !existing_matches_closed) || has_new_no_tierup {
                                 let mut img_buf = Vec::new_in(alloc);
                                 let upgraded: Result<Option<(CasKey, CasKey)>, crate::boot_image::BootImageError> = (|| {
                                     if !crate::boot_image::build_from_today_groups_with_sota(
@@ -1427,6 +1551,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         img_front,
                                         img_store,
                                         sota_arg,
+                                        no_tierup_arg,
                                         geom,
                                         true,
                                         alloc,
@@ -1471,6 +1596,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     img_front,
                                     img_store,
                                     sota_arg,
+                                    no_tierup_arg,
                                     geom,
                                     true,
                                     alloc,
@@ -1639,28 +1765,47 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // A clean run stays quiet on stderr so its output is the program's alone (`run_output.rs`);
     // the profile always records `{tally}`.
     let _ = tally;
-    // Persist cross-run weighted `BPG1` PGO profile from the functions observed executing during
-    // this run (giving SOTA-promoted / hot bodies `JIT_HOT_BODY_WEIGHT` so warm runs proactively
-    // promote them), rooting both the pointer and the record under the program's CAS root.
-    // On a 100% warm hit with an existing `BPG1` record, executed + hot sets are unchanged, so
-    // skip decoding/merging/re-writing `BPG1` while keeping both keys rooted under `walked`.
+    // Persist cross-run weighted `BPG1` PGO profile from real observed per-slot call counts
+    // (`observed_heat`) and SOTA-promoted / hot bodies (`JIT_HOT_BODY_WEIGHT`), rooting both the
+    // pointer and the record under the program's CAS root.
+    // On a 100% warm hit with an existing `BPG1` record and no newly hot symbols, skip rewriting
+    // `BPG1` while keeping both keys rooted under `walked`.
     if let Some(pgo_key) = overrides.pgo_key {
+        let observed_new_hot = observed_heat.iter().any(|(sym, &calls)| {
+            calls >= TIER_UP_CALL_THRESHOLD
+                && pgo_weights.as_ref().and_then(|m| m.get(sym).copied()).unwrap_or(0)
+                    < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+        });
         if warm_boot_unchanged
+            && !observed_new_hot
             && let Some(rec_key) = existing_pgo_rec
         {
             walked.push(pgo_key);
             walked.push(rec_key);
         } else {
-            let mut executed = Vec::new_in(alloc);
-            for group in needs.first().groups() {
-                executed.push(group.code.symbol.0);
+            let mut call_counts: AVec<'_, ([u8; 32], u32)> = Vec::with_capacity_in(observed_heat.len(), alloc);
+            for (&sym, &calls) in observed_heat.iter() {
+                if calls > 0 {
+                    call_counts.push((sym, calls));
+                }
             }
-            match crate::pgo_store::record_jit_pgo_weighted(lent, &pgo_key, executed.as_slice(), hot_sota_symbols.as_slice(), alloc) {
+            match crate::pgo_store::record_jit_pgo_call_counts(
+                lent,
+                &pgo_key,
+                call_counts.as_slice(),
+                hot_sota_symbols.as_slice(),
+                alloc,
+            ) {
                 Ok(Some((ptr_key, rec_key))) => {
                     walked.push(ptr_key);
                     walked.push(rec_key);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(rec_key) = existing_pgo_rec {
+                        walked.push(pgo_key);
+                        walked.push(rec_key);
+                    }
+                }
                 Err(why) => {
                     let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its PGO profile was not kept: {why}", ran.status));
                     bstd::error::ignored(why, Ignore::KeptAfterRun);
@@ -2100,9 +2245,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
             self.isa,
             self.machine.features,
         ) {
-            Ok(Some((ptr, rec, sota_bytes)))
-                if CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0) =>
-            {
+            Ok(Some((ptr, rec, sota_bytes))) if CodeView::read(sota_bytes).is_ok() => {
                 let rec_id = blaze_blake3::hash(sota_bytes);
                 self.loaded_sota_records.borrow_mut().insert(rec_id, sota_bytes);
                 self.loaded_sota_keys.borrow_mut().push((ptr, rec));
@@ -2162,33 +2305,77 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     }
 }
 
-/// Records symbols whose `BZBI01` slot already holds a SOTA-promoted `CodeRecord` (differing from
-/// the `-O0` start-list record id) so redundant tier-up requests are skipped.
-fn record_loaded_sota_symbols(
-    view: &crate::boot_image::ImageView<'_>,
-    groups: &[start_list::TodayGroup<'_>],
-    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
-    alloc: Alloc<'_>,
-) {
-    record_loaded_sota_symbols_rows(view, groups.iter().map(start_list::TodayGroup::code), loaded_sota, alloc);
+/// Hard bound on draining already-dispatched in-flight Tier-1 SOTA compiles after the child
+/// exits (Rule 18). Zero time is spent when `tier_up_in_flight == 0` (e.g. 100%-warm runs).
+const POST_EXIT_TIER_UP_DRAIN: Duration = Duration::from_millis(250);
+
+/// Resolves late-bound `core::panic::Location` source-position values for a SOTA `CodeRecord`
+/// into `out` via `lazy.resolve_sota_positions`. Returns `true` immediately with `out` empty when
+/// `view.positions() == 0` (zero `names()` work); returns `false` if `sota_bytes` is malformed or
+/// any position site cannot be resolved.
+fn resolve_sota_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    symbol: [u8; 32],
+    sota_bytes: &[u8],
+    out: &mut AVec<'_, u8>,
+) -> bool {
+    let Ok(view) = CodeView::read(sota_bytes) else {
+        return false;
+    };
+    out.clear();
+    let count = view.positions();
+    if count == 0 {
+        return true;
+    }
+    let Some(want_bytes) = count.checked_mul(4) else {
+        return false;
+    };
+    match lazy.resolve_sota_positions(symbol, sota_bytes, out) {
+        Ok(()) if out.len() == want_bytes => true,
+        Ok(()) => {
+            out.clear();
+            false
+        }
+        Err(why) => {
+            out.clear();
+            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            false
+        }
+    }
 }
 
-fn record_loaded_sota_symbols_rows(
-    view: &crate::boot_image::ImageView<'_>,
-    rows: impl Iterator<Item = start_list::Row>,
-    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
-    alloc: Alloc<'_>,
-) {
-    let mut o0_records: ByHash<[u8; 32], [u8; 32], Alloc<'_>> = ByHash::new_in(alloc);
-    for row in rows {
-        o0_records.insert(row.symbol.0, row.record.0);
+/// Like [`resolve_sota_values_in`], copying non-empty resolved position bytes into `frame` so
+/// `SotaOverride.values` borrows cleanly from the command's arena.
+fn resolve_sota_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    symbol: [u8; 32],
+    sota_bytes: &[u8],
+    frame: &'f Frame,
+    scratch: &mut AVec<'_, u8>,
+) -> Option<&'f [u8]> {
+    if !resolve_sota_values_in(lazy, symbol, sota_bytes, scratch) {
+        return None;
     }
+    if scratch.is_empty() {
+        Some(&[])
+    } else {
+        Some(frame.alloc_slice_copy(scratch.as_slice()))
+    }
+}
+
+/// Records symbols whose `BZBI01` v2 slot carries [`SLOT_FLAG_SOTA`] or [`SLOT_FLAG_NO_TIERUP`]
+/// so redundant tier-up requests and front-end boots are skipped in O(N) without hashing `-O0` records.
+fn record_loaded_slot_flags(
+    view: &crate::boot_image::ImageView<'_>,
+    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+    loaded_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+) {
     for i in 0..view.slot_count() {
         let entry = view.slot(i);
-        if let Some(&o0_rec) = o0_records.get(&entry.symbol)
-            && entry.record_id != o0_rec
-        {
+        if (entry.flags & SLOT_FLAG_SOTA) != 0 {
             loaded_sota.insert(entry.symbol, ());
+        } else if (entry.flags & SLOT_FLAG_NO_TIERUP) != 0 {
+            loaded_no_tierup.insert(entry.symbol, ());
         }
     }
 }
@@ -2454,6 +2641,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
     pending_dep_bzir: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     next_row: usize,
+    tier_up_in_flight: usize,
 }
 
 impl<'s, 'p, 'n, 'h, 'b, 't> LiveTieredPool<'_, 's, 'p, 'n, 'h, 'b, 't>
@@ -2615,21 +2803,32 @@ where
         let Some(pool) = self.pool.as_ref() else {
             return Ok(false);
         };
-        pool.dispatch_tier_up(worker, work)
-            .map_err(|err| tiered_jit_error(symbol, err, self.heap.shared()))
+        let dispatched = pool
+            .dispatch_tier_up(worker, work)
+            .map_err(|err| tiered_jit_error(symbol, err, self.heap.shared()))?;
+        if dispatched {
+            self.tier_up_in_flight = self.tier_up_in_flight.saturating_add(1);
+        }
+        Ok(dispatched)
     }
 
     fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
-        self.pool.as_ref().and_then(TieredJitPool::try_recv_tier_up)
+        let got = self.pool.as_ref().and_then(TieredJitPool::try_recv_tier_up);
+        if got.is_some() {
+            self.tier_up_in_flight = self.tier_up_in_flight.saturating_sub(1);
+        }
+        got
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
 fn append_tier_up_ready(
     seq: &mut u64,
     slot: Slot,
     symbol: [u8; 32],
     record_id: [u8; 32],
     code_bytes: &[u8],
+    values: &[u8],
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
 ) {
@@ -2639,7 +2838,7 @@ fn append_tier_up_ready(
         symbol: WireSymbol(symbol),
         record: RecordId(record_id),
         code_record: code_bytes,
-        values: &[],
+        values,
     });
     let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
     if msg.encode(*seq, &mut buf).is_ok() && buf.len() <= max_wire_len {
@@ -2693,7 +2892,10 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, F: Front<Maker = run_parent::Verif
     pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'a>>>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
+    observed_heat: &mut ByHash<[u8; 32], u32, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
@@ -2832,6 +3034,7 @@ where
                     pending_typed: pending_typed_batches,
                     pending_dep_bzir,
                     next_row: 0,
+                    tier_up_in_flight: 0,
                 };
 
                 let result = drive_tiered(
@@ -2852,7 +3055,10 @@ where
                     pgo_weights,
                     startup_spec_jobs,
                     loaded_sota_symbols,
+                    loaded_no_tierup_symbols,
                     promoted_sota,
+                    newly_no_tierup,
+                    observed_heat,
                     sota_cas_keys,
                     blzlir_cas_keys,
                     alloc,
@@ -2860,8 +3066,13 @@ where
 
                 // Persist any SOTA / BLZLIR02 / worker typed-batch records finished while the child
                 // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
+                // When Tier-1 SOTA jobs were actually dispatched in flight (`tier_up_in_flight > 0`),
+                // close worker inboxes first and drain `tier_up_done` up to `POST_EXIT_TIER_UP_DRAIN`
+                // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist SOTA!
+                let mut remaining_tier_up = live_pool.tier_up_in_flight;
                 if let Some(pool) = live_pool.pool.take() {
-                    while let Some(done) = pool.try_recv_tier_up() {
+                    let mut persist_done = |done: TierUpOutcome<'t>, remaining: &mut usize| {
+                        *remaining = remaining.saturating_sub(1);
                         if let Some((lir_key, lir_bytes)) = done.built_lir {
                             lazy.image_sources().0.persist_blzlir_bytes(
                                 CodeSymbol(done.symbol),
@@ -2878,6 +3089,36 @@ where
                             }
                             if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
                                 promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
+                            } else if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
+                                newly_no_tierup.insert(done.symbol, ());
+                            }
+                        } else if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
+                            newly_no_tierup.insert(done.symbol, ());
+                        }
+                    };
+                    while let Some(done) = pool.try_recv_tier_up() {
+                        persist_done(done, &mut remaining_tier_up);
+                    }
+                    if remaining_tier_up > 0 && result.is_ok() {
+                        pool.close_inboxes();
+                        let drain_end = pool_clock.deadline_after(POST_EXIT_TIER_UP_DRAIN);
+                        while remaining_tier_up > 0 {
+                            let _ = pool.serve_procs();
+                            while let Some(done) = pool.try_recv_tier_up() {
+                                persist_done(done, &mut remaining_tier_up);
+                            }
+                            if remaining_tier_up == 0 {
+                                break;
+                            }
+                            let now_drain = clock.now().since_start();
+                            if drain_end.passed(now_drain) {
+                                break;
+                            }
+                            let rem = drain_end.left(now_drain);
+                            match pool.recv_tier_up_slice(rem.min(Duration::from_millis(20))) {
+                                Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
+                                Ok(None) => {}
+                                Err(()) => break,
                             }
                         }
                     }
@@ -2981,6 +3222,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     machine: ExportLtoMachine,
     shared: SharedAlloc<'static>,
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
     sota_verified_identical: &mut ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
@@ -2997,6 +3240,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
 {
     if weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
         || loaded_sota_symbols.contains_key(&sym)
+        || loaded_no_tierup_symbols.contains_key(&sym)
+        || newly_no_tierup.contains_key(&sym)
         || sota_verified_identical.contains_key(&sym)
         || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
         || promoted_sota.contains_key(&sym)
@@ -3014,18 +3259,31 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
             None
         }
     };
+    let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
     if let Some((p, r, cached_bytes)) = cached
-        && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
+        && resolve_sota_values_in(lazy, sym, cached_bytes, &mut val_scratch)
     {
         sota_cas_keys.push((p, r));
         let record_id = blaze_blake3::hash(cached_bytes);
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             sota_verified_identical.insert(sym, ());
+            if !loaded_no_tierup_symbols.contains_key(&sym) {
+                newly_no_tierup.insert(sym, ());
+            }
             return;
         }
         promoted_sota.insert(sym, SotaPromoted { record_id, code_bytes: cached_bytes });
         out_flush.compact(out);
-        append_tier_up_ready(tier_up_seq, slot, sym, record_id, cached_bytes, alloc, out);
+        append_tier_up_ready(
+            tier_up_seq,
+            slot,
+            sym,
+            record_id,
+            cached_bytes,
+            val_scratch.as_slice(),
+            alloc,
+            out,
+        );
     } else if let Some(dispatch) =
         prepare_tier_up_dispatch(slot, sym, base_key.0.0, lazy, lent, isa, machine, shared, blzlir_cas_keys)
     {
@@ -3041,6 +3299,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
             },
             out_effects,
         );
+    } else if !loaded_no_tierup_symbols.contains_key(&sym) {
+        newly_no_tierup.insert(sym, ());
     }
 }
 
@@ -3063,7 +3323,10 @@ fn drive_tiered<'r, 'a, 'm, 't, C, S, F, StoreD, P>(
     pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'a>>>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
+    observed_heat: &mut ByHash<[u8; 32], u32, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     alloc: Alloc<'a>,
@@ -3345,6 +3608,8 @@ where
                                                 machine,
                                                 shared,
                                                 loaded_sota_symbols,
+                                                loaded_no_tierup_symbols,
+                                                newly_no_tierup,
                                                 &mut sota_verified_identical,
                                                 promoted_sota,
                                                 sota_cas_keys,
@@ -3456,16 +3721,22 @@ where
                                 if open
                                     && let Some(&prom) = promoted_sota.get(&symbol.0)
                                 {
+                                    let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                     out_flush.compact(out);
-                                    append_tier_up_ready(
-                                        &mut tier_up_seq,
-                                        Slot(slot.0),
-                                        symbol.0,
-                                        prom.record_id,
-                                        prom.code_bytes,
-                                        alloc,
-                                        out,
-                                    );
+                                    if resolve_sota_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
+                                        append_tier_up_ready(
+                                            &mut tier_up_seq,
+                                            Slot(slot.0),
+                                            symbol.0,
+                                            prom.record_id,
+                                            prom.code_bytes,
+                                            val_scratch.as_slice(),
+                                            alloc,
+                                            out,
+                                        );
+                                    } else {
+                                        append_tier_up_skip(&mut tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
+                                    }
                                 }
                             }
                             JitEffect::EmitTierUpSkip { slot, symbol, .. } => {
@@ -3545,6 +3816,8 @@ where
             &|sym| {
                 needs.symbol_slot_key(sym).is_none()
                     || loaded_sota_symbols.contains_key(sym)
+                    || loaded_no_tierup_symbols.contains_key(sym)
+                    || newly_no_tierup.contains_key(sym)
                     || sota_verified_identical.contains_key(sym)
                     || promoted_sota.contains_key(sym)
             },
@@ -3563,6 +3836,8 @@ where
                 machine,
                 shared,
                 loaded_sota_symbols,
+                loaded_no_tierup_symbols,
+                newly_no_tierup,
                 &mut sota_verified_identical,
                 promoted_sota,
                 sota_cas_keys,
@@ -3642,12 +3917,18 @@ where
                 }
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                     sota_verified_identical.insert(done.symbol, ());
+                    if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
+                        newly_no_tierup.insert(done.symbol, ());
+                    }
                     false
                 } else {
                     promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
                     true
                 }
             } else {
+                if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
+                    newly_no_tierup.insert(done.symbol, ());
+                }
                 false
             };
             let _ = sched.step(
@@ -3735,8 +4016,25 @@ where
                                 let (_, up) = TierUpUp::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
                                 match up {
+                                    TierUpUp::Heat { entries } => {
+                                        for (slot, calls) in iter_heat_entries(entries) {
+                                            if calls == 0 {
+                                                continue;
+                                            }
+                                            if let Some(sym) = needs.slot_symbol(slot) {
+                                                let prev = observed_heat.get(&sym.0).copied().unwrap_or(0);
+                                                if calls > prev {
+                                                    observed_heat.insert(sym.0, calls);
+                                                }
+                                            }
+                                        }
+                                    }
                                     TierUpUp::Request(req) => {
                                         let sym = req.symbol.0;
+                                        let prev_calls = observed_heat.get(&sym).copied().unwrap_or(0);
+                                        if TIER_UP_CALL_THRESHOLD > prev_calls {
+                                            observed_heat.insert(sym, TIER_UP_CALL_THRESHOLD);
+                                        }
                                         let priority = pgo_weights
                                             .and_then(|m| m.get(&sym).copied())
                                             .unwrap_or(u64::from(TIER_UP_CALL_THRESHOLD));
@@ -3753,16 +4051,24 @@ where
                                                 &mut effects,
                                             );
                                         } else if let Some(&prom) = promoted_sota.get(&sym) {
-                                            append_tier_up_ready(
-                                                &mut tier_up_seq,
-                                                req.slot,
-                                                sym,
-                                                prom.record_id,
-                                                prom.code_bytes,
-                                                alloc,
-                                                out,
-                                            );
+                                            let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+                                            if resolve_sota_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
+                                                append_tier_up_ready(
+                                                    &mut tier_up_seq,
+                                                    req.slot,
+                                                    sym,
+                                                    prom.record_id,
+                                                    prom.code_bytes,
+                                                    val_scratch.as_slice(),
+                                                    alloc,
+                                                    out,
+                                                );
+                                            } else {
+                                                append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
+                                            }
                                         } else if loaded_sota_symbols.contains_key(&sym)
+                                            || loaded_no_tierup_symbols.contains_key(&sym)
+                                            || newly_no_tierup.contains_key(&sym)
                                             || sota_verified_identical.contains_key(&sym)
                                             || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
                                         {
@@ -3781,13 +4087,17 @@ where
                                                     None
                                                 }
                                             };
+                                            let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                             if let Some((p, r, cached_bytes)) = cached
-                                                && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
+                                                && resolve_sota_values_in(lazy, sym, cached_bytes, &mut val_scratch)
                                             {
                                                 sota_cas_keys.push((p, r));
                                                 let record_id = blaze_blake3::hash(cached_bytes);
                                                 if needs.published_record(&sym) == Some(RecordId(record_id)) {
                                                     sota_verified_identical.insert(sym, ());
+                                                    if !loaded_no_tierup_symbols.contains_key(&sym) {
+                                                        newly_no_tierup.insert(sym, ());
+                                                    }
                                                     append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                                 } else {
                                                     promoted_sota.insert(
@@ -3800,6 +4110,7 @@ where
                                                         sym,
                                                         record_id,
                                                         cached_bytes,
+                                                        val_scratch.as_slice(),
                                                         alloc,
                                                         out,
                                                     );
@@ -3828,6 +4139,9 @@ where
                                                     &mut effects,
                                                 );
                                             } else {
+                                                if !loaded_no_tierup_symbols.contains_key(&sym) {
+                                                    newly_no_tierup.insert(sym, ());
+                                                }
                                                 append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                             }
                                         } else {
@@ -5038,6 +5352,7 @@ mod tests {
                 until: Deadline::at(Duration::from_secs(30)),
                 grace: Duration::from_secs(2),
             };
+            let mut observed_heat = ByHash::new_in(alloc);
             let mut child = SimChild::new(&acts, seed, ProcId(99));
             let ran = drive_tiered(
                 &mut child,
@@ -5057,7 +5372,10 @@ mod tests {
                 None,
                 &mut startup_spec,
                 &loaded_sota,
+                &ByHash::new_in(alloc),
                 &mut promoted_sota,
+                &mut ByHash::new_in(alloc),
+                &mut observed_heat,
                 &mut sota_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
@@ -5176,6 +5494,7 @@ mod tests {
             until: Deadline::at(Duration::from_secs(30)),
             grace: Duration::from_secs(2),
         };
+        let mut observed_heat = ByHash::new_in(alloc);
         let ran = drive_tiered(
             &mut pgo_child,
             &mut needs,
@@ -5194,7 +5513,10 @@ mod tests {
             Some(&pgo_weights),
             &mut startup_spec,
             &loaded_sota,
+            &ByHash::new_in(alloc),
             &mut promoted_sota,
+            &mut ByHash::new_in(alloc),
+            &mut observed_heat,
             &mut sota_cas_keys,
             &mut blzlir_cas_keys,
             alloc,
@@ -5252,6 +5574,7 @@ mod tests {
             Act::Await { answers: 3 },
             Act::Exit { after: ms(1), status: 0 },
         ];
+        let mut observed_heat = ByHash::new_in(alloc);
         let mut fail_child = SimChild::new(&fail_acts, 9, ProcId(101));
         let err = drive_tiered(
             &mut fail_child,
@@ -5271,7 +5594,10 @@ mod tests {
             None,
             &mut startup_spec,
             &loaded_sota,
+            &ByHash::new_in(alloc),
             &mut promoted_sota,
+            &mut ByHash::new_in(alloc),
+            &mut observed_heat,
             &mut sota_cas_keys,
             &mut blzlir_cas_keys,
             alloc,
@@ -5381,7 +5707,7 @@ mod tests {
         // Valid BPG1 profile loads cleanly.
         let hot = [0x44; 32];
         let cold = [0x55; 32];
-        let _ = crate::pgo_store::record_jit_pgo_weighted(&lent, &ptr, &[cold], &[hot], alloc)
+        let _ = crate::pgo_store::record_jit_pgo_call_counts(&lent, &ptr, &[(cold, 12)], &[hot], alloc)
             .expect("record valid BPG1");
         let loaded = load_pgo_weights_in(&lent, Some(&ptr), alloc)
             .expect("valid BPG1")
@@ -5751,6 +6077,7 @@ mod tests {
                 until: Deadline::at(Duration::from_secs(30)),
                 grace: Duration::from_secs(2),
             };
+            let mut observed_heat = ByHash::new_in(alloc);
             let mut child = SimChild::new(&acts, seed, ProcId(200));
             let ran = drive_tiered(
                 &mut child,
@@ -5770,7 +6097,10 @@ mod tests {
                 Some(&pgo_weights),
                 &mut startup_spec,
                 &loaded_sota,
+                &ByHash::new_in(alloc),
                 &mut promoted_sota,
+                &mut ByHash::new_in(alloc),
+                &mut observed_heat,
                 &mut sota_cas_keys,
                 &mut blzlir_cas_keys,
                 alloc,
@@ -6069,6 +6399,7 @@ mod tests {
             grace: Duration::from_secs(2),
         };
 
+        let mut observed_heat = ByHash::new_in(alloc);
         let ran = drive_tiered(
             &mut child,
             &mut needs,
@@ -6087,7 +6418,10 @@ mod tests {
             Some(&pgo_weights),
             &mut startup_spec,
             &loaded_sota,
+            &ByHash::new_in(alloc),
             &mut promoted_sota,
+            &mut ByHash::new_in(alloc),
+            &mut observed_heat,
             &mut sota_cas_keys,
             &mut blzlir_cas_keys,
             alloc,

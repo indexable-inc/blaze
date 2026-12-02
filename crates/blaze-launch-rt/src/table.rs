@@ -49,6 +49,9 @@ pub enum Event {
     Frame(Vec<u8>),
     /// The daemon's socket ended, and why.
     Closed(String),
+    /// Main returned and requests a synchronous flush of hot counters & real call-count heat
+    /// before process exit.
+    Flush,
     /// The control thread is to return.
     Stop,
 }
@@ -97,6 +100,8 @@ pub struct Shared {
     native_inits_base: AtomicU64,
     native_inits_at: AtomicU64,
     native_inits_count: AtomicU32,
+    /// Generation counter incremented + woken by the control thread after completing [`Event::Flush`].
+    flush_done: AtomicU64,
 }
 
 /// The id of the thread, once it began as a [`Mutator`]; else 0. The language's thread-local
@@ -136,6 +141,7 @@ impl Shared {
             native_inits_base: AtomicU64::new(0),
             native_inits_at: AtomicU64::new(0),
             native_inits_count: AtomicU32::new(0),
+            flush_done: AtomicU64::new(0),
         }
     }
 
@@ -251,6 +257,34 @@ impl Shared {
     /// Tells the control thread to return from its loop.
     pub fn stop(&self) {
         self.send(Event::Stop);
+    }
+
+    /// Signals completion of an [`Event::Flush`] request from the control thread.
+    pub(crate) fn mark_flushed(&self) {
+        self.flush_done.fetch_add(1, Ordering::Release);
+        blaze_core::wait::wake_shared(&self.flush_done);
+    }
+
+    /// Asks the control thread to flush hot counters & call-count heat to the parent socket and
+    /// waits up to `timeout` (Rule 18 bounded) for the flush write to finish before `exit`.
+    pub(crate) fn flush_and_wait(&self, timeout: core::time::Duration) {
+        let before = self.flush_done.load(Ordering::Acquire);
+        self.send(Event::Flush);
+        let clock = Monotonic::new();
+        let deadline = Deadline::after(clock.now(), timeout);
+        while self.flush_done.load(Ordering::Acquire) == before {
+            if blaze_core::wait::wait_shared(
+                "run mode: flush hot counters before exit (table::Shared::flush_and_wait)",
+                &self.flush_done,
+                before as u32,
+                deadline,
+                &clock,
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
     }
 
     /// A thread that is about to be started: loads the epoch, announces the birth, and gives

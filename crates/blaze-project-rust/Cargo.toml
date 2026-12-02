@@ -1,0 +1,29 @@
+[package]
+name = "blaze-project-rust"
+description = "Pure `#![no_std]`, zero-unsafe, sans-IO deterministic Rust `.rs` projection (`BZMD01`/`BZMT01`/`BZMN01`), `--preserve-untouched` origin-map mode, and `parse_back` delta mapper over `blaze-project` and `blaze-code-db`."
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-code-db.workspace = true
+blaze-id.workspace = true
+blaze-item-merkle.workspace = true
+blaze-own.workspace = true
+blaze-project.workspace = true
+blaze-surface.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-std.workspace = true
+
+[lints]
+workspace = true

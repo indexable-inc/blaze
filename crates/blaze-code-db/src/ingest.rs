@@ -483,26 +483,55 @@ fn parse_rust_file_into<'id, A: Allocator>(
             )
         };
 
+        let s_crate = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, crate_name)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_module = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, rel_path)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_item = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, item_name_slice)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_vis = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, vis_slice)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_trait = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, impl_trait_slice)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_self_ty = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, impl_self_slice)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let s_raw = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, full_text)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+
         let parsed = ParsedItem {
             key,
             kind: merkle_kind,
-            crate_name: UnmanagedString::try_from_str_in(alloc, crate_name)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            module_path: UnmanagedString::try_from_str_in(alloc, rel_path)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            item_name: UnmanagedString::try_from_str_in(alloc, item_name_slice)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            visibility: UnmanagedString::try_from_str_in(alloc, vis_slice)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            impl_trait: UnmanagedString::try_from_str_in(alloc, impl_trait_slice)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            impl_self_ty: UnmanagedString::try_from_str_in(alloc, impl_self_slice)
-                .map_err(|_| CodeDbError::AllocFailure)?,
+            crate_name: LinearGuard::dismiss(s_crate),
+            module_path: LinearGuard::dismiss(s_module),
+            item_name: LinearGuard::dismiss(s_item),
+            visibility: LinearGuard::dismiss(s_vis),
+            impl_trait: LinearGuard::dismiss(s_trait),
+            impl_self_ty: LinearGuard::dismiss(s_self_ty),
             disambiguator: item.disambiguator,
             surface_bytes: LinearGuard::dismiss(surface_bytes),
             body_bytes: LinearGuard::dismiss(body_bytes),
-            raw_full_text: UnmanagedString::try_from_str_in(alloc, full_text)
-                .map_err(|_| CodeDbError::AllocFailure)?,
+            raw_full_text: LinearGuard::dismiss(s_raw),
         };
 
         let item_global_idx = items_out.len();
@@ -513,11 +542,18 @@ fn parse_rust_file_into<'id, A: Allocator>(
         item_indices.try_push(alloc, item_global_idx).map_err(|_| CodeDbError::AllocFailure)?;
     }
 
+    let mod_crate = LinearGuard::new(
+        UnmanagedString::try_from_str_in(alloc, crate_name)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |s: UnmanagedString<'id>| s.free(alloc),
+    );
+    let mod_rel = LinearGuard::new(
+        UnmanagedString::try_from_str_in(alloc, rel_path).map_err(|_| CodeDbError::AllocFailure)?,
+        move |s: UnmanagedString<'id>| s.free(alloc),
+    );
     Ok(ParsedModule {
-        crate_name: UnmanagedString::try_from_str_in(alloc, crate_name)
-            .map_err(|_| CodeDbError::AllocFailure)?,
-        rel_path: UnmanagedString::try_from_str_in(alloc, rel_path)
-            .map_err(|_| CodeDbError::AllocFailure)?,
+        crate_name: LinearGuard::dismiss(mod_crate),
+        rel_path: LinearGuard::dismiss(mod_rel),
         edition: edition_to_u8(edition),
         inner_attrs: LinearGuard::dismiss(inner_attrs),
         ordered_prelude: LinearGuard::dismiss(ordered_prelude),
@@ -858,7 +894,25 @@ fn topological_encode_order<'id, A: Allocator>(
     emitted.try_resize(alloc, item_count, false).map_err(|_| CodeDbError::AllocFailure)?;
 
     let mut head = 0usize;
-    while head < queue.len() {
+    while order.len() < item_count {
+        if head == queue.len() {
+            // Break one mutual-recursion cycle deterministically (lowest remaining in-degree,
+            // preferring later items so callees are emitted before callers!) and resume Kahn.
+            let mut best: Option<(u32, usize)> = None;
+            for idx in (0..item_count).rev() {
+                if !emitted[idx] {
+                    let deg = in_deg[idx];
+                    if best.is_none_or(|(bdeg, _)| deg < bdeg) {
+                        best = Some((deg, idx));
+                    }
+                }
+            }
+            if let Some((_, pick)) = best {
+                queue.try_push(alloc, pick).map_err(|_| CodeDbError::AllocFailure)?;
+            } else {
+                break;
+            }
+        }
         let u = queue[head];
         head += 1;
         if emitted[u] {
@@ -878,13 +932,6 @@ fn topological_encode_order<'id, A: Allocator>(
                     queue.try_push(alloc, reader).map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
-        }
-    }
-
-    // Any remaining nodes belong to mutual-recursion cycles: emit deterministically by index.
-    for (idx, &done) in emitted.as_slice().iter().enumerate() {
-        if !done {
-            order.try_push(alloc, idx).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
