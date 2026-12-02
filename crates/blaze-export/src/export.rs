@@ -900,6 +900,9 @@ pub fn program_delta_inputs_digest(program: &ProgramIn<'_>, alloc: Alloc<'_>) ->
                         h.update(&[2]);
                         h.update(&index.to_le_bytes());
                     }
+                    NativeFixTo::DsoHandle => {
+                        h.update(&[3]);
+                    }
                 }
             }
             h.update(&u64::try_from(img.tls.len()).unwrap_or(u64::MAX).to_le_bytes());
