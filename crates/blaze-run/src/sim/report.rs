@@ -101,6 +101,16 @@ fn the_summary_says_each_count() {
     assert_eq!(
         text,
         "FAILED m::b: panicked\n\
+         FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 on checkout 0300000000000000\n\
+         FLAKY m::b: passed on checkout 0100000000000000, panicked on checkout 0200000000000000\n\
+         test result: FAILED. ran 3: 2 passed, 1 failed; 2 reused from kept results; 1 not kept (1 read the real \
+         clock); 1 ignored; 1 benches not run; 2 filtered out; 2 flaky\n\
+         note  1 test not cached (read the real clock) · pass --verbose to list\n"
+    );
+    let verbose_text = render(Style::text_verbose(80, false), &entries(), &findings(), 2);
+    assert_eq!(
+        verbose_text,
+        "FAILED m::b: panicked\n\
          not kept n::c: read the real clock\n\
          FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 on checkout 0300000000000000\n\
          FLAKY m::b: passed on checkout 0100000000000000, panicked on checkout 0200000000000000\n\

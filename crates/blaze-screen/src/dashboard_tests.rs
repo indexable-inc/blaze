@@ -581,7 +581,7 @@ fn throughput_ring_and_sparkline_are_deterministic() {
 
 #[test]
 fn started_says_and_finish_leave_alt_screen_and_clear_osc94() {
-    assert_eq!(LEAVE_ALT_EMERGENCY, b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0;0\x07");
+    assert_eq!(LEAVE_ALT_EMERGENCY, b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
 
     let snap = sample_18_worker_snapshot();
     let direct_term = truecolor_terminal(true, false);
@@ -596,9 +596,9 @@ fn started_says_and_finish_leave_alt_screen_and_clear_osc94() {
     let leave = s1.frame().expect("LeaveAltScreen on Says");
     assert_eq!(leave, StatusFrame::LeaveAltScreen);
     let raw_direct = encode_frame(&leave, &direct_term);
-    assert_eq!(raw_direct.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0;0\x07");
+    assert_eq!(raw_direct.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
     let raw_tmux = encode_frame(&leave, &tmux_term);
-    assert_eq!(raw_tmux.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1bPtmux;\x1b\x1b]9;4;0;0\x07\x1b\\");
+    assert_eq!(raw_tmux.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1bPtmux;\x1b\x1b]9;4;0\x07\x1b\\");
     let raw_pipe = encode_frame(&leave, &Terminal::PIPE);
     assert_eq!(raw_pipe.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l");
     assert!(!s1.is_drawn() && !s1.in_alt_screen());

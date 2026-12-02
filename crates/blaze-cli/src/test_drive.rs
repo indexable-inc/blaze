@@ -800,6 +800,201 @@ impl<D: blaze_core::Driver> Answers for CacheAnswers<'_, '_, '_, D> {
     }
 }
 
+/// Suite summary metadata recorded during `prepare_suites_with_opts` for the live `TestTui`.
+#[derive(Clone, Copy)]
+struct SuiteTuiMeta<'a> {
+    package: &'a str,
+    target: &'a str,
+    total: u32,
+}
+
+/// Thin zero-allocation driver bridge feeding `TestLoop` start/completion events into
+/// `blaze_screen::TestTui` and publishing `Step::TestTui` snapshots to `Watch`.
+struct TestTuiBridge<'w, 'a> {
+    tui: blaze_screen::TestTui,
+    watch: &'w dyn Watch,
+    locations: &'a [Location],
+    suite_meta: &'a [SuiteTuiMeta<'a>],
+    began_ns: u64,
+    seen_entries: usize,
+    seen_not_run: usize,
+    seen_not_built: usize,
+}
+
+impl<'w, 'a> TestTuiBridge<'w, 'a> {
+    fn new(
+        watch: &'w dyn Watch,
+        locations: &'a [Location],
+        suite_meta: &'a [SuiteTuiMeta<'a>],
+        worker_slots: u16,
+        began_ns: u64,
+        machine: &TestLoop<'_, '_>,
+    ) -> Self {
+        let mut target_buf = blaze_screen::LineBuf::<{ blaze_screen::SUITE_NAME_BYTES }>::new();
+        let first_pkg = suite_meta.first().map(|m| m.package).unwrap_or("");
+        let same_pkg = !first_pkg.is_empty() && suite_meta.iter().all(|m| m.package == first_pkg);
+        if same_pkg {
+            let _ = target_buf.write_str(first_pkg);
+        } else if !suite_meta.is_empty() {
+            let _ = write!(target_buf, "{} suites", suite_meta.len());
+        }
+        let mut tui = blaze_screen::TestTui::new(blaze_screen::TestTuiOpts {
+            caps: blaze_screen::Caps { live: true, cols: 140, rows: 24, unicode: true },
+            worker_slots,
+            target: target_buf.as_str(),
+        });
+        for meta in suite_meta {
+            let mut label = blaze_screen::LineBuf::<{ blaze_screen::SUITE_NAME_BYTES }>::new();
+            let _ = write!(label, "{}/{}", meta.package, meta.target);
+            let _ = tui.register_suite(label.as_str(), meta.total);
+        }
+        // Seed initial reused / ignored counts settled during `prepare_suites_with_opts`.
+        for entry in machine.entries() {
+            let suite_idx = machine
+                .owner_of_test(entry.test)
+                .and_then(|s| u8::try_from(s.0).ok())
+                .unwrap_or(0);
+            match entry.outcome {
+                blaze_run::plan::Outcome::Cached(_) => tui.seed_suite_counts(suite_idx, 1, 0),
+                blaze_run::plan::Outcome::Ignored | blaze_run::plan::Outcome::Bench => {
+                    tui.seed_suite_counts(suite_idx, 0, 1);
+                }
+                blaze_run::plan::Outcome::Passed { .. } | blaze_run::plan::Outcome::Failed { .. } => {}
+            }
+        }
+        watch.see(blaze_screen::Step::TestTui(tui.snapshot()));
+        Self {
+            tui,
+            watch,
+            locations,
+            suite_meta,
+            began_ns,
+            seen_entries: machine.entries().len(),
+            seen_not_run: machine.not_run().len(),
+            seen_not_built: machine.not_built_len(),
+        }
+    }
+
+    fn elapsed_ms(&self, now: Nanos) -> u64 {
+        now.0.saturating_sub(self.began_ns) / 1_000_000
+    }
+
+    fn strip_suite_prefix<'s>(&self, suite_idx: u8, path: &'s str) -> &'s str {
+        let Some(meta) = self.suite_meta.get(usize::from(suite_idx)) else {
+            return path;
+        };
+        if let Some(after_pkg) = path.strip_prefix(meta.package).and_then(|s| s.strip_prefix('/'))
+            && let Some(after_tgt) = after_pkg.strip_prefix(meta.target).and_then(|s| s.strip_prefix('/'))
+        {
+            return after_tgt;
+        }
+        path
+    }
+
+    fn slot_elapsed_ms(&self, suite_idx: u8, name: &str, now_ms: u64) -> u64 {
+        self.tui
+            .snapshot()
+            .executing()
+            .iter()
+            .find(|slot| {
+                slot.kind == blaze_screen::RunningSlotKind::Test
+                    && slot.suite_idx == suite_idx
+                    && slot.name.as_str() == name
+            })
+            .map_or(0, |slot| now_ms.saturating_sub(slot.started_at_ms))
+    }
+
+    fn on_start(&mut self, now: Nanos, row: u32, path: &str) {
+        let now_ms = self.elapsed_ms(now);
+        let suite_idx = usize::try_from(row)
+            .ok()
+            .and_then(|i| self.locations.get(i))
+            .and_then(|loc| u8::try_from(loc.suite.0).ok())
+            .unwrap_or(0);
+        let name = self.strip_suite_prefix(suite_idx, path);
+        self.tui.test_started(now_ms, suite_idx, name);
+        self.watch.see(blaze_screen::Step::TestTui(self.tui.snapshot()));
+    }
+
+    fn sync_finished(&mut self, now: Nanos, machine: &TestLoop<'_, '_>) {
+        let now_ms = self.elapsed_ms(now);
+        let mut changed = false;
+
+        let entries = machine.entries();
+        if entries.len() > self.seen_entries {
+            for entry in &entries[self.seen_entries..] {
+                let suite_idx = machine
+                    .owner_of_test(entry.test)
+                    .and_then(|s| u8::try_from(s.0).ok())
+                    .unwrap_or(0);
+                let name = self.strip_suite_prefix(suite_idx, entry.path);
+                let duration_ms = self.slot_elapsed_ms(suite_idx, name, now_ms);
+                let outcome = match entry.outcome {
+                    blaze_run::plan::Outcome::Passed { kept, .. } => {
+                        blaze_screen::TestOutcome::Pass { duration_ms, not_cached: kept.is_err() }
+                    }
+                    blaze_run::plan::Outcome::Failed { why, .. } => {
+                        blaze_screen::TestOutcome::Fail { duration_ms, reason: failure_short_label(why) }
+                    }
+                    blaze_run::plan::Outcome::Cached(_) => blaze_screen::TestOutcome::Cached,
+                    blaze_run::plan::Outcome::Ignored | blaze_run::plan::Outcome::Bench => {
+                        blaze_screen::TestOutcome::Ignored
+                    }
+                };
+                self.tui.test_finished(now_ms, suite_idx, name, outcome);
+                changed = true;
+            }
+            self.seen_entries = entries.len();
+        }
+
+        let not_run = machine.not_run();
+        if not_run.len() > self.seen_not_run {
+            for row in &not_run[self.seen_not_run..] {
+                let suite_idx = machine
+                    .owner_of_test(row.test)
+                    .and_then(|s| u8::try_from(s.0).ok())
+                    .unwrap_or(0);
+                let name = self.strip_suite_prefix(suite_idx, row.path);
+                self.tui.test_finished(now_ms, suite_idx, name, blaze_screen::TestOutcome::NotRun { reason: row.why });
+                changed = true;
+            }
+            self.seen_not_run = not_run.len();
+        }
+
+        let not_built_len = machine.not_built_len();
+        if not_built_len > self.seen_not_built {
+            for idx in self.seen_not_built..not_built_len {
+                if let Some((test, path, group)) = machine.not_built_at(idx) {
+                    let suite_idx = machine
+                        .owner_of_test(test)
+                        .and_then(|s| u8::try_from(s.0).ok())
+                        .unwrap_or(0);
+                    let name = self.strip_suite_prefix(suite_idx, path);
+                    self.tui.test_finished(now_ms, suite_idx, name, blaze_screen::TestOutcome::NotRun { reason: group });
+                    changed = true;
+                }
+            }
+            self.seen_not_built = not_built_len;
+        }
+
+        if changed {
+            self.watch.see(blaze_screen::Step::TestTui(self.tui.snapshot()));
+        }
+    }
+}
+
+fn failure_short_label(why: blaze_run::plan::Failure) -> &'static str {
+    match why {
+        blaze_run::plan::Failure::Panicked => "panicked",
+        blaze_run::plan::Failure::DidNotPanic => "did not panic",
+        blaze_run::plan::Failure::PanicTextMissing => "panic text mismatch",
+        blaze_run::plan::Failure::Signal { .. } => "killed by signal",
+        blaze_run::plan::Failure::Refused => "sandbox refused",
+        blaze_run::plan::Failure::TimedOut { .. } => "timed out",
+        blaze_run::plan::Failure::NoReport { .. } => "exited without report",
+    }
+}
+
 /// Continue driving an already-begun [`TestLoop`] whose initial `Effect::Look`s have been
 /// resolved and whose pending `Effect::Run`s are in `out`.
 #[expect(clippy::too_many_arguments, reason = "the driver's edge: each argument one seam of it")]
@@ -815,6 +1010,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     read_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>>,
     on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>) -> Result<(), DriveError>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
+    mut tui: Option<&mut TestTuiBridge<'_, '_>>,
     alloc: Alloc<'a>,
 ) -> Result<Status, DriveError> {
     let mut effects: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
@@ -843,11 +1039,19 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
                             let mut line = String::new_in(alloc);
                             writeln!(line, "blaze test: {why}").map_err(|_| DriveError::Print)?;
                             machine.row_detail(*row, line.into_bytes());
-                            machine.step(Event::CannotRun { test: *test, why: CannotRun::EntryRefused }, runner.zygotes().now(), &mut out)?;
+                            let now = runner.zygotes().now();
+                            machine.step(Event::CannotRun { test: *test, why: CannotRun::EntryRefused }, now, &mut out)?;
+                            if let Some(t) = tui.as_deref_mut() {
+                                t.sync_finished(now, machine);
+                            }
                         }
                         None => {
                             on_run(*row, cache)?;
                             runner.effect(&effect)?;
+                            if let Some(t) = tui.as_deref_mut() {
+                                let path = machine.path_of_row(*row).unwrap_or("");
+                                t.on_start(runner.zygotes().now(), *row, path);
+                            }
                         }
                     }
                 }
@@ -872,6 +1076,9 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
         }
         let mut answers = CacheAnswers { cache, sink: entered_sink, read_sink };
         runner.step(machine, &mut answers, &mut out)?;
+        if let Some(t) = tui.as_deref_mut() {
+            t.sync_finished(runner.zygotes().now(), machine);
+        }
         if runner.terminated()? {
             let stopped = runner.abort()?;
             return Err(DriveError::Interrupted { stopped });
@@ -4082,12 +4289,14 @@ pub(crate) struct DirtySuites<'a, 'm, D: blaze_core::Driver> {
     machine: TestLoop<'a, 'a>,
     pending_runs: AVec<'a, Effect<'a>>,
     locations: &'a [Location],
+    suite_meta: &'a [SuiteTuiMeta<'a>],
     dirty_suites: &'a [bool],
     steps_left: usize,
     most: usize,
     alloc: Alloc<'a>,
     grants_wire: Option<&'a str>,
     backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    nocapture: bool,
 }
 
 impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
@@ -4105,6 +4314,12 @@ impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
         backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
     ) -> Self {
         self.backing_heads = backing_heads;
+        self
+    }
+
+    /// Disables live alt-screen TUI when `--nocapture` lets test processes write directly to stdout/stderr.
+    pub(crate) fn with_nocapture(mut self, nocapture: bool) -> Self {
+        self.nocapture = nocapture;
         self
     }
 
@@ -4252,6 +4467,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     let select = blaze_run::plan::Plan::new(config.plan, alloc).map_err(LoopError::from)?;
     let mut locations_bump: Vec<Location, blaze_own::Bump<'a>> = Vec::new_in(bump);
     let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::new_in(bump);
+    let mut suite_meta_bump: Vec<SuiteTuiMeta<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);
     let mut rows = Vec::new_in(alloc);
     let mut row_meta: AVec<'a, (TestId, SuiteId, bool, bool)> = Vec::new_in(alloc);
     let mut filtered = 0u32;
@@ -4267,6 +4483,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         };
         #[cfg(not(test))]
         let effective_grants = spec.grants_digest;
+        let mut suite_selected = 0u32;
         for at in 0..tests.len() {
             let mut row = asked(unit, record_row(tests, at)?, &spec.builder, effective_grants, args);
             // Custom harnesses receive the raw arguments themselves.
@@ -4281,14 +4498,17 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
                 let _ = write!(path, "{}/{}/{}", unit.package, unit.target, row.path);
                 row.path = path.into_bump_str();
             }
+            suite_selected = suite_selected.saturating_add(1);
             row_meta.push((row.test, suite_id, row.ignore.is_some(), row.bench));
             rows.push(row);
             owners_bump.push(suite_id);
             locations_bump.push(Location { suite: suite_id, row: u32::try_from(at).map_err(|_| DriveError::TooManyRows { count: tests.len() })? });
         }
+        suite_meta_bump.push(SuiteTuiMeta { package: unit.package, target: unit.target, total: suite_selected });
     }
     let owners: &'a [SuiteId] = owners_bump.into_bump_slice();
     let locations: &'a [Location] = locations_bump.into_bump_slice();
+    let suite_meta: &'a [SuiteTuiMeta<'a>] = suite_meta_bump.into_bump_slice();
     cache.set_owners(rows.as_slice(), owners);
 
     let most = STEPS_FIXED.saturating_add(STEPS_PER_TEST.saturating_mul(rows.len()));
@@ -4386,12 +4606,14 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         machine,
         pending_runs,
         locations,
+        suite_meta,
         dirty_suites: dirty_bump.into_bump_slice(),
         steps_left: most.saturating_sub(steps_used),
         most,
         alloc,
         grants_wire: None,
         backing_heads: None,
+        nocapture: false,
     }))
 }
 
@@ -4459,7 +4681,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                     run_dirty(
                         &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                         tables, watch, make_watch, frame, self.alloc, Some((pool, bin_suite_base, bin_child_base)), &mut self.machine, self.pending_runs,
-                        self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
+                        self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, &mut self.cache, self.grants_wire, &mut print,
                     )
                 })
             }
@@ -4468,7 +4690,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                 run_dirty(
                     &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                     tables, watch, make_watch, frame, self.alloc, no_pool, &mut self.machine, self.pending_runs,
-                    self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
+                    self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, &mut self.cache, self.grants_wire, &mut print,
                 )
             }
         }?;
@@ -4710,7 +4932,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &ReadableRunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
     alloc: Alloc<'a>, pool: Option<(&'p MultiSuitePool<'s, 'n>, u32, usize)>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
-    steps_left: usize, most: usize, locations: &[Location], cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
+    steps_left: usize, most: usize, locations: &[Location], suite_meta: &[SuiteTuiMeta<'a>], nocapture: bool, cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     grants_wire: Option<&str>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
 ) -> Result<Status, DriveError> {
@@ -4880,6 +5102,16 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let mut on_run = |flat: u32, active_cache: &mut crate::test_cache::TestCache<'a, 'm, D>| {
         load_suite_verified_once(flat, active_cache, locations, verified_loaded.as_mut_slice(), suite_caches.as_slice())
     };
+    let mut tui_bridge = if watch.paths()
+        && config.style.format == blaze_run::report::Format::Text
+        && !config.list
+        && !nocapture
+    {
+        let worker_slots = u16::try_from(config.plan.width).unwrap_or(u16::MAX);
+        Some(TestTuiBridge::new(watch, locations, suite_meta, worker_slots, now().0, machine))
+    } else {
+        None
+    };
     let status = drive_pending(
         machine,
         pending_runs,
@@ -4892,6 +5124,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         &read_sink,
         &mut on_run,
         print,
+        tui_bridge.as_mut(),
         alloc,
     );
     watch.see(blaze_screen::Step::Says);
@@ -5632,6 +5865,7 @@ mod zero_spawn_tests {
                     &read_sink,
                     &mut on_run,
                     &mut cold_print,
+                    None,
                     dirty1.alloc,
                 );
                 let status = bstd::test::expect_ok(cold_status);
@@ -5821,6 +6055,7 @@ mod zero_spawn_tests {
             &read_sink,
             &mut on_run,
             &mut print,
+            None,
             heap,
         );
         // Matched by variant with the rest bound: `matches!` left a must-handle `DriveError` unread.
@@ -6004,7 +6239,7 @@ mod zero_spawn_tests {
                 let mut runner = Runner::new(pool, &cfg.plan, TestHost::Macos, dirty.alloc);
                 let mut refuse = NoRefusal;
                 let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
-                let res = drive_pending(&mut dirty.machine, dirty.pending_runs, dirty.steps_left, dirty.most, &mut runner, &mut refuse, &mut dirty.cache, &entered_sink, &read_sink, &mut on_run, &mut print, dirty.alloc);
+                let res = drive_pending(&mut dirty.machine, dirty.pending_runs, dirty.steps_left, dirty.most, &mut runner, &mut refuse, &mut dirty.cache, &entered_sink, &read_sink, &mut on_run, &mut print, None, dirty.alloc);
                 assert!(res.is_ok(), "cold drive failed: {res:?}");
                 assert_eq!(runs.spawns.get(), 2);
             }
