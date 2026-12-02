@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF export), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF export), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -96,19 +96,22 @@ gate, and Rule-68 release smoke (`proof-before-merge`) pass on that exact commit
 
 ## one-directory-for-lanes (rule 36)
 
-All lanes work in one directory: the integration checkout on the Mac, on the integration branch.
-There is no worktree per lane. Every lane edits there, within the paths its brief gives it, and
-commits its own piece; a dedicated verifier/builder subagent builds and tests once on behalf of the
-root coordinator and admits each piece (`fan-out-write-only`, `agents-are-a-cost`). A lane's paths
-are new files, or the files of one area (one crate, one module) that no other lane touches; a brief
-that would have two lanes edit one area's old code in place is split differently, or the rewrite
-gets a fresh core beside the old code (`agents-are-a-cost`). A lane says when its piece is ready to
-be built and what test shows it; until then its half-written files must not break the build for the
-others (add new code beside the old and switch over last, or keep it behind a module that is not yet
-referenced). Two lanes never write the same file: the brief's paths say who owns what, and a lane
-that needs a line in another's file asks the coordinator; two pieces that must rewrite one file are
-one lane's, or run one after the other. Never `git stash`: it takes every lane's uncommitted changes
-in the directory, and its one stack is shared by the whole repository.
+Prefer all lanes working in one directory: the integration checkout on the Mac, on the integration
+branch. There is no worktree per lane; the one narrow exception is a single temporary parallel
+worktree when the primary checkout is locked by an active integration, smoke, or merge pass, which
+must be removed immediately on merge (`clean-up-lane`). Every lane edits there, within the paths its
+brief gives it, and commits its own piece; a dedicated verifier/builder subagent builds and tests
+once on behalf of the root coordinator and admits each piece (`fan-out-write-only`,
+`agents-are-a-cost`). A lane's paths are new files, or the files of one area (one crate, one module)
+that no other lane touches; a brief that would have two lanes edit one area's old code in place is
+split differently, or the rewrite gets a fresh core beside the old code (`agents-are-a-cost`). A
+lane says when its piece is ready to be built and what test shows it; until then its half-written
+files must not break the build for the others (add new code beside the old and switch over last, or
+keep it behind a module that is not yet referenced). Two lanes never write the same file: the
+brief's paths say who owns what, and a lane that needs a line in another's file asks the
+coordinator; two pieces that must rewrite one file are one lane's, or run one after the other. Never
+`git stash`: it takes every lane's uncommitted changes in the directory, and its one stack is shared
+by the whole repository.
 
 ## clean-up-lane (rule 39)
 
@@ -146,16 +149,17 @@ delegation purposeful (an agent costs its whole context, so write crisp interfac
 owned paths, contracts, and checks, and never start an idle fleet just to summarise). Once a
 research/planning subagent sketches the blueprint, immediately fan out independent pieces in
 parallel as write-only coding lanes (`sota-first`, `fan-out-write-only`): one lane per piece on
-strictly disjoint files in one directory (`one-directory-for-lanes`, no worktrees, no stopping
-between plan and code), writing the entire ideal end-state in one sweep with zero intermediate
-per-lane builds, checks, tests, or profiles. Then spawn a dedicated **verifier/builder subagent** to
-build, check, test, smoke, and land the combined tree all at once at the end (write-only coding
-lanes still run zero builds) and clean up. There is no cap on the number of lanes: what limits them
-is disjoint files. A lane that finds itself appending to a list every other lane appends to has
-found a duplicated fact: say so, and the list becomes one declaration. Do not give one lane a
-numbered list of pieces that do not depend on each other, and do not stage intermediate piecemeal
-waves when the full ideal end-state can be written in one parallel sweep. When you say a piece is
-"queued", "next" or "when a lane frees up", and nothing it needs is missing, start it instead.
+strictly disjoint files in one directory (`one-directory-for-lanes`, no per-lane worktrees, no
+stopping between plan and code), writing the entire ideal end-state in one sweep with zero
+intermediate per-lane builds, checks, tests, or profiles. Then spawn a dedicated **verifier/builder
+subagent** to build, check, test, smoke, and land the combined tree all at once at the end
+(write-only coding lanes still run zero builds) and clean up. There is no cap on the number of
+lanes: what limits them is disjoint files. A lane that finds itself appending to a list every other
+lane appends to has found a duplicated fact: say so, and the list becomes one declaration. Do not
+give one lane a numbered list of pieces that do not depend on each other, and do not stage
+intermediate piecemeal waves when the full ideal end-state can be written in one parallel sweep.
+When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is missing,
+start it instead.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -239,9 +243,11 @@ cause.
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
 
-- All lanes write in one directory (how-to `agents/howto/H12.json`), with no worktree per lane, in
-  new files or one area's files, with the edit tools or `ast-grep` only; a lane writes and commits
-  and runs nothing else, and the main agent builds once and admits; never `git stash`.
+- Prefer all lanes writing in one directory (how-to `agents/howto/H12.json`), with no worktree per
+  lane (at most one temporary parallel worktree when the primary checkout is locked by an active
+  integration/smoke/merge pass, removed immediately on merge), in new files or one area's files,
+  with the edit tools or `ast-grep` only; a lane writes and commits and runs nothing else, and the
+  main agent builds once and admits; never `git stash`.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); Linux-only work runs in CI.
