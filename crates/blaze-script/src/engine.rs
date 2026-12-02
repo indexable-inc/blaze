@@ -100,10 +100,10 @@ pub const HELP_LISTS: &[&str] = &[
     "debug sql",
 ];
 
-/// The checkout: `harness/v2/..` as the Python's `ROOT` was, this crate's `../..`.
+/// The checkout root: walks upward from this crate's `CARGO_MANIFEST_DIR` to the workspace
+/// root marker (`Cargo.toml` + `crates/`), regardless of crate nesting depth.
 pub fn root() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::canonicalize(&here).unwrap_or(here)
+    crate::repo_root()
 }
 
 /// The pinned nightly (`pins/toolchain`, read at compile time by blaze-pins).

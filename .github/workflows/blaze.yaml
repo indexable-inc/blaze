@@ -44,7 +44,7 @@ jobs:
             exit 0
           fi
           files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --jq '.files[].filename' 2>/dev/null || echo "__code__")
-          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|vendor/|library/|pins/|scripts/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$|\.clippy\.toml$)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|crates/|apps/|vendor/|library/|pins/|scripts/|tools/astlog/|\.cargo/|\.github/|Cargo\.toml$|Cargo\.lock$|\.rustfmt\.toml$|\.clippy\.toml$)'; then
             echo "tier=$EVENT_TIER" >> "$GITHUB_OUTPUT"
           else
             echo "tier=none" >> "$GITHUB_OUTPUT"
@@ -92,7 +92,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: lean/.lake
-          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/*/lean/**/*.lean', 'lean/lakefile.toml') }}
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
           restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
       - name: elan 4.2.4 and the pinned Lean
         run: |

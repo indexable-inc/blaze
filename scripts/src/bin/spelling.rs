@@ -47,7 +47,7 @@ use blaze_own::Alloc;
 use blaze_script::{
     fail,
     input::{self, Fields, Input, InputError},
-    ratchet::{self, Counts, CrateScope, Hit, Members, Policy, Run, Tests},
+    ratchet::{self, Counts, CrateScope, Hit, Policy, Run, Tests, Workspaces},
 };
 
 const SCRIPT: &str = "spelling";
@@ -202,9 +202,9 @@ fn sites(rule: Rule, text: &str, alloc: Alloc<'_>) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// The manifest of `krate` (its directory under crates/) names bstd as a dependency.
-fn on_bstd(root: &Path, krate: &str) -> bool {
-    let Some(text) = blaze_script::read_text(&root.join("crates").join(krate).join("Cargo.toml")) else { return false };
+/// The manifest at `dir` (path from `root`) names bstd as a dependency.
+fn manifest_on_bstd(root: &Path, dir: &str) -> bool {
+    let Some(text) = blaze_script::read_text(&root.join(dir).join("Cargo.toml")) else { return false };
     text.split('\n').any(|line| {
         let key = line.trim_start();
         key.starts_with("bstd ") || key.starts_with("bstd=") || key.starts_with("bstd.") || key.starts_with("blaze-std ") || key.starts_with("blaze-std=") || key.starts_with("blaze-std.")
@@ -229,39 +229,63 @@ fn count(lint: &Lint, root: &Path, tests: &Tests, alloc: Alloc<'_>) -> Counts<St
                 },
             )
         }
-        Held::Everywhere | Held::OnBstd => every_file(lint.rule, root, alloc),
+        Held::Everywhere => every_file(lint.rule, root, false, alloc),
+        Held::OnBstd => every_file(lint.rule, root, true, alloc),
     };
     match lint.held {
         Held::Compiler | Held::CompilerAndEngine => {
             let engine = matches!(lint.held, Held::CompilerAndEngine);
-            counts.retain(|krate, _| compiler(krate) || (engine && krate == "blaze-cli"));
+            counts.retain(|krate, _| {
+                let leaf = krate.rsplit('/').next().unwrap_or(krate);
+                compiler(leaf) || (engine && leaf == "blaze-cli")
+            });
         }
-        Held::OnBstd => counts.retain(|krate, _| on_bstd(root, krate)),
-        Held::Everywhere => {}
+        Held::OnBstd | Held::Everywhere => {}
     }
     counts
 }
 
-/// The file `parts` is one a compiler-crate lint reads: under a compiler crate, or (`engine`)
-/// blaze-cli's `src/engine*.rs`.
+/// The file `parts` is one a compiler-crate lint reads: under a compiler crate (at any nesting
+/// depth under `crates/`), or (`engine`) blaze-cli's `src/engine*.rs`.
 fn held_file(parts: &[String], engine: bool) -> bool {
-    match parts {
-        [_, krate, ..] if compiler(krate) => true,
-        [_, krate, src, file] if engine && krate == "blaze-cli" && src == "src" => file.starts_with("engine"),
-        _ => false,
+    let crate_seg = parts
+        .iter()
+        .position(|p| matches!(p.as_str(), "src" | "tests" | "benches" | "examples" | "build.rs"))
+        .and_then(|idx| idx.checked_sub(1))
+        .and_then(|idx| parts.get(idx))
+        .map(String::as_str);
+    if let Some(krate) = crate_seg {
+        if compiler(krate) {
+            return true;
+        }
+        if engine && krate == "blaze-cli" {
+            if let [.., k, src, file] = parts {
+                if k == "blaze-cli" && src == "src" && file.starts_with("engine") {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 /// Every member's `.rs` file, test code too: the count of a rule that reads tests.
-fn every_file(rule: Rule, root: &Path, alloc: Alloc<'_>) -> Counts<String> {
-    let manifest = root.join("Cargo.toml");
-    let Some(text) = blaze_script::read_text(&manifest) else { fail(SCRIPT, &format!("{} could not be read", manifest.display())) };
-    let members = Members::of(&text);
+fn every_file(rule: Rule, root: &Path, only_bstd: bool, alloc: Alloc<'_>) -> Counts<String> {
+    let members = Workspaces::load(SCRIPT, root);
     let mut manifests = BTreeMap::new();
+    let mut pkg_cache = BTreeMap::new();
+    let mut bstd_cache: BTreeMap<String, bool> = BTreeMap::new();
     let mut counts: Counts<String> = BTreeMap::new();
     for parts in ratchet::rust_files(root) {
-        if parts.len() < 2 || !members.holds(&parts[..2].join("/")) {
+        if parts.len() < 2 || !members.holds_file(&parts) {
             continue;
+        }
+        if only_bstd {
+            let Some(dir) = ratchet::crate_dir_of(root, &parts, &mut manifests) else { continue };
+            let uses_bstd = *bstd_cache.entry(dir.clone()).or_insert_with(|| manifest_on_bstd(root, &dir));
+            if !uses_bstd {
+                continue;
+            }
         }
         let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
         let Some(text) = blaze_script::read_text(&full) else { fail(SCRIPT, &format!("{} could not be read", full.display())) };
@@ -269,7 +293,7 @@ fn every_file(rule: Rule, root: &Path, alloc: Alloc<'_>) -> Counts<String> {
         if found.is_empty() {
             continue;
         }
-        let krate = ratchet::crate_of(root, &parts, &mut manifests);
+        let krate = ratchet::package_of(root, &parts, &mut pkg_cache);
         let path = parts.join("/");
         let row = counts.entry(krate).or_default();
         row.extend(found.into_iter().map(|(line, what)| Hit { path: path.clone(), line, what }));
@@ -323,6 +347,18 @@ fn selftest(alloc: Alloc<'_>) {
     expect(sites(Rule::CoreAssertEq, asserted, alloc).len() == 1, "core's assert in a test is a site, bstd's is not");
     expect(held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true), "an engine module is held");
     expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true), "blaze-cli's other files are not");
+    expect(
+        held_file(&["crates".into(), "blaze".into(), "cli".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true),
+        "a nested 4-level engine module is held",
+    );
+    expect(
+        !held_file(&["crates".into(), "blaze".into(), "cli".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true),
+        "a nested 4-level blaze-cli main is not",
+    );
+    expect(
+        held_file(&["crates".into(), "blaze".into(), "front".into(), "blaze-scope".into(), "src".into(), "lib.rs".into()], false),
+        "a nested 4-level compiler crate is held",
+    );
     println!("{SCRIPT} selftest: ok");
 }
 

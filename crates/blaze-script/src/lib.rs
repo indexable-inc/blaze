@@ -363,6 +363,26 @@ unsafe extern "C" {
     fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
 }
 
+/// Finds the repository root by walking upward from `start` until a directory containing both
+/// a root `Cargo.toml` and `crates/` is found. Works regardless of how deeply a crate is nested
+/// under `crates/` (`crates/<name>`, `crates/<cat>/<name>`, `crates/<cat>/<group>/<name>`).
+pub fn repo_root_from(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+/// The checkout root from this crate's `CARGO_MANIFEST_DIR`, walking upward to the workspace
+/// root marker (`Cargo.toml` + `crates/`) so crate nesting depth is never hardcoded.
+pub fn repo_root() -> PathBuf {
+    let start = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let found = repo_root_from(start).unwrap_or_else(|| start.join("../.."));
+    std::fs::canonicalize(&found).unwrap_or(found)
+}
+
 /// A new empty directory under the system's temporary directory, removed with all it holds
 /// when this is dropped: Python's `tempfile.TemporaryDirectory(prefix=...)`. blaze's one
 /// (`blaze_core::temp`, rule `blaze::tmp_path`); `new`'s `Err` names the directory.
@@ -432,5 +452,24 @@ mod tests {
         assert_eq!(utc_of(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_of(1_762_819_200 + 3_661), "2025-11-11T01:01:01Z");
         assert_eq!(utc_of(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn repo_root_walks_up_from_any_nesting_depth() {
+        let tmp = TempDir::new("blaze-script-root-").unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        for nested in [
+            "crates/flat-crate",
+            "crates/std/blaze-std",
+            "crates/blaze/front/blaze-scope",
+            "crates/apps/harness/harness",
+        ] {
+            let dir = root.join(nested);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert_eq!(repo_root_from(&dir).as_deref(), Some(root));
+        }
+        let live = repo_root();
+        assert!(live.join("Cargo.toml").is_file() && live.join("crates").is_dir());
     }
 }

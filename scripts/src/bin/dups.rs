@@ -2144,9 +2144,10 @@ fn collect_sources(
     keep_test_files: bool,
     tests: &Tests,
 ) -> Vec<(SourceFile, Vec<bool>)> {
-    let workspace_members = fs::read_to_string(root.join("Cargo.toml"))
-        .ok()
-        .map(|text| ratchet::Members::of(&text));
+    let workspace_members = fs::read_to_string(root.join("Cargo.toml")).ok().map(|text| {
+        let apps_text = fs::read_to_string(root.join(ratchet::APPS_MANIFEST)).ok();
+        ratchet::Workspaces::of(&text, apps_text.as_deref())
+    });
     let mut all_paths: Vec<Vec<String>> = Vec::new();
     for dir in dirs {
         let top = root.join(dir);
@@ -2157,21 +2158,20 @@ fn collect_sources(
     }
     all_paths.sort();
 
-    // Filter `crates/` to workspace members when Cargo.toml lists them (honoring globs & exclude).
+    // Filter `crates/` to workspace members when Cargo.toml lists them (honoring multi-segment globs & exclude).
     if let Some(ref members) = workspace_members {
-        if !members.globs.is_empty() {
+        if !members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty()) {
             all_paths.retain(|parts| {
                 if parts.first().map(String::as_str) != Some("crates") || parts.len() < 2 {
                     return true;
                 }
-                let prefix = format!("{}/{}", parts[0], parts[1]);
-                members.holds(&prefix)
+                members.holds_file(parts)
             });
         }
     }
 
     let known: BTreeSet<String> = all_paths.iter().map(|p| p.join("/")).collect();
-    let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
+    let mut manifests: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
     let mut work: Vec<(Vec<String>, String, String, PathBuf)> = Vec::with_capacity(all_paths.len());
     for parts in all_paths {
         let rel = parts.join("/");
@@ -2305,18 +2305,8 @@ fn module_files(parts: &[String], name: &str) -> Vec<String> {
     vec![format!("{prefix}{name}.rs"), format!("{prefix}{name}/mod.rs")]
 }
 
-fn crate_name_of(root: &Path, parts: &[String], cache: &mut BTreeMap<Vec<String>, bool>) -> String {
-    let mut dir = parts[..parts.len().saturating_sub(1)].to_vec();
-    while dir.len() >= 2 {
-        let has = *cache.entry(dir.clone()).or_insert_with(|| {
-            dir.iter().fold(root.to_path_buf(), |p, s| p.join(s)).join("Cargo.toml").is_file()
-        });
-        if has {
-            return if dir[0] == "crates" { dir[1..].join("/") } else { dir.join("/") };
-        }
-        dir.pop();
-    }
-    parts.first().cloned().unwrap_or_else(|| "root".to_owned())
+fn crate_name_of(root: &Path, parts: &[String], cache: &mut BTreeMap<Vec<String>, Option<String>>) -> String {
+    ratchet::package_of(root, parts, cache)
 }
 
 /// Intern tokens across all extracted items and precompute 5-gram shingles + diversity.

@@ -3374,6 +3374,45 @@ fn selftest() {
         "crate excluded from both workspaces must still be refused",
     );
 
+    // 8. Nested hierarchical workspace globs (`crates/blaze/*/*`, `crates/std/*`, `../crates/apps/*/*`).
+    let nested_tmp = TempDir::new("kb-nested-ws-selftest-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let nested_root = nested_tmp.path();
+    selftest_write(
+        &nested_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/blaze/*/*\", \"crates/std/*\"]\n",
+    );
+    selftest_write(
+        &nested_root.join("apps/Cargo.toml"),
+        "[workspace]\nmembers = [\"../crates/apps/*/*\", \"../crates/poc/*\"]\nexclude = [\"../crates/apps/harness/vendor\"]\n",
+    );
+    selftest_write(
+        &nested_root.join("crates/blaze/front/blaze-scope/Cargo.toml"),
+        "[package]\nname = \"blaze-scope\"\n",
+    );
+    selftest_write(
+        &nested_root.join("crates/std/blaze-std/Cargo.toml"),
+        "[package]\nname = \"blaze-std\"\n",
+    );
+    selftest_write(
+        &nested_root.join("crates/apps/harness/harness/Cargo.toml"),
+        "[package]\nname = \"harness\"\n",
+    );
+    selftest_write(
+        &nested_root.join("crates/apps/harness/vendor/Cargo.toml"),
+        "[package]\nname = \"vendor-excluded\"\n",
+    );
+    selftest_write(
+        &nested_root.join("crates/poc/blaze-cad/Cargo.toml"),
+        "[package]\nname = \"blaze-cad\"\n",
+    );
+    let nested_crates = load_workspace_crates(nested_root).unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(
+        SCRIPT,
+        nested_crates == BTreeSet::from(["blaze-cad".to_owned(), "blaze-scope".to_owned(), "blaze-std".to_owned(), "harness".to_owned()]),
+        &format!("nested 3- and 4-level workspace crates mismatch: {nested_crates:?}"),
+    );
+
+    drop(nested_tmp);
     drop(dual_tmp);
     drop(prune_tmp);
     drop(tmp);

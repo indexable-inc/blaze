@@ -272,30 +272,9 @@ fn expand_member_dirs(
     manifest_text: &str,
 ) -> Result<BTreeSet<String>, String> {
     let members = Members::of_in(ws_dir, manifest_text);
-    let mut out = BTreeSet::new();
-    for glob in &members.globs {
-        let glob = glob.trim_end_matches('/');
-        let Some(parent) = glob.strip_suffix("/*") else {
-            if members.holds(glob) {
-                out.insert(glob.to_owned());
-            }
-            continue;
-        };
-        let parent_path = root.join(parent);
-        let entries = std::fs::read_dir(&parent_path)
-            .map_err(|e| format!("{parent} could not be read: {e}"))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("{parent}: {e}"))?;
-            let dir = format!("{parent}/{}", entry.file_name().to_string_lossy());
-            if entry.file_type().is_ok_and(|it| it.is_dir())
-                && entry.path().join("Cargo.toml").is_file()
-                && members.holds(&dir)
-            {
-                out.insert(dir);
-            }
-        }
-    }
-    Ok(out)
+    members
+        .expand_dirs(root)
+        .map_err(|e| format!("{ws_dir} workspace members could not be expanded: {e}"))
 }
 
 fn count_ledger_rows(root: &Path, rel: &str) -> Result<usize, String> {
@@ -390,7 +369,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
         ..Inventory::default()
     };
     for dir in &dirs {
-        if dir.starts_with("crates/harness/") {
+        if dir.starts_with("crates/harness/") || dir.starts_with("crates/apps/harness/") {
             inv.harness += 1;
         } else if dir.starts_with("crates/") {
             inv.crates += 1;
@@ -1467,6 +1446,31 @@ std-allow-rust = ["h-app"]
     let dual_checked = check_reality(dual_tmp.path());
     expect(SCRIPT, dual_checked == Ok(dual_lines), &format!("dual-workspace write passes check: {dual_checked:?}"));
 
+    // Multi-segment `*` globs (`crates/blaze/*/*`, `crates/std/*`, `../crates/apps/*/*`).
+    let nested_tmp = TempDir::new("reality-nested-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let w1_nested = "[workspace]\nmembers = [\"crates/blaze/*/*\", \"crates/std/*\"]\n";
+    let w2_nested = "[workspace]\nmembers = [\"../crates/apps/*/*\", \"../crates/poc/*\"]\nexclude = [\"../crates/apps/harness/vendor\"]\n";
+    for rel in [
+        "crates/blaze/front/blaze-scope/Cargo.toml",
+        "crates/std/blaze-std/Cargo.toml",
+        "crates/apps/harness/harness/Cargo.toml",
+        "crates/apps/harness/vendor/Cargo.toml",
+        "crates/poc/blaze-cad/Cargo.toml",
+    ] {
+        let full = nested_tmp.path().join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, "[package]\nname = \"x\"\n").unwrap();
+    }
+    let w1_expanded = expand_member_dirs(nested_tmp.path(), "", w1_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let w2_expanded = expand_member_dirs(nested_tmp.path(), "apps", w2_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(
+        SCRIPT,
+        w1_expanded == BTreeSet::from(["crates/blaze/front/blaze-scope".to_owned(), "crates/std/blaze-std".to_owned()])
+            && w2_expanded == BTreeSet::from(["crates/apps/harness/harness".to_owned(), "crates/poc/blaze-cad".to_owned()]),
+        &format!("multi-segment glob expansion mismatch: w1={w1_expanded:?}, w2={w2_expanded:?}"),
+    );
+
+    drop(nested_tmp);
     drop(dual_tmp);
     drop(tmp);
     println!("{SCRIPT} selftest: ok");
