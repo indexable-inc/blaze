@@ -19,6 +19,7 @@ use core::fmt::Write as _;
 
 use blaze_report::{palette::Token, terminal::Terminal};
 
+use crate::core_meter::{CoreUtilization, write_core_meter};
 use crate::run_line::{LineBuf, WorkKind};
 
 /// Maximum build phases shown in the pipeline bar.
@@ -360,6 +361,8 @@ pub struct DashboardSnapshot {
     pub viewer_url: FixedStr<URL_BYTES>,
     /// Optional top root-cause / stall hint (empty = omitted).
     pub top_root_cause: FixedStr<ROOT_CAUSE_BYTES>,
+    /// Live per-core CPU and per-worker-slot utilization telemetry (`CoreUtilization::EMPTY` = omitted).
+    pub core_util: CoreUtilization,
 }
 
 impl DashboardSnapshot {
@@ -387,6 +390,7 @@ impl DashboardSnapshot {
         warnings: 0,
         viewer_url: FixedStr::EMPTY,
         top_root_cause: FixedStr::EMPTY,
+        core_util: CoreUtilization::EMPTY,
     };
 
     pub fn push_phase(&mut self, phase: PhaseProgress) -> bool {
@@ -1132,13 +1136,27 @@ pub(crate) fn encode_dashboard(
 
     // Row 0: Header title + right-aligned elapsed / cores / RSS.
     emit_row(&mut row_idx, out, &mut |row| render_header_title(row, frame, terminal))?;
-    // Row 1: Full-width 1/8th-block bar + done/total (pct%) + rate/s + sparkline + cache%.
+    // Row 1: Full-width 1/8th-block bar + progress counts + rate/s + sparkline + cache%.
     emit_row(&mut row_idx, out, &mut |row| render_header_progress(row, frame, terminal))?;
-    // Row 2: Header horizontal divider.
+    // Optional Row 2: Shared live per-core CPU / worker utilization meter (when populated).
+    if !frame.snapshot.core_util.is_empty() && total_rows >= 14 && row_idx < total_rows {
+        out.write_str("\r\n")?;
+        write_core_meter(
+            &frame.snapshot.core_util,
+            budget,
+            layout == LayoutMode::Wide,
+            frame.unicode,
+            terminal,
+            out,
+        )?;
+        out.write_str("\x1b[K")?;
+        row_idx += 1;
+    }
+    // Header horizontal divider.
     emit_row(&mut row_idx, out, &mut |row| render_rule(row, terminal, frame.unicode, None))?;
-    // Row 3: Phase pipeline bar (compact when cols < 110).
+    // Phase pipeline bar (never chops stage names mid-word).
     emit_row(&mut row_idx, out, &mut |row| render_phase_pipeline(row, frame, terminal))?;
-    // Row 4: Top pane divider (`┬` junction in Wide mode, plain rule in Medium mode).
+    // Top pane divider (`┬` junction in Wide mode, plain rule in Medium mode).
     let top_junction = if layout == LayoutMode::Wide {
         Some((wide_left, if frame.unicode { '┬' } else { '+' }))
     } else {
@@ -1293,7 +1311,12 @@ fn render_header_title(
     Ok(())
 }
 
-/// Row 1: Full-width 1/8th-block bar + `done/total (pct%)` + `rate/s` + sparkline + `cache hit%`.
+/// Row 1: Full-width 1/8th-block bar + honest progress counts + `rate/s` + sparkline + `cache hit%`.
+///
+/// When downstream stages are still unplanned (`progress_cap < 100`), overall progress `%` is
+/// explicitly separated from the active stage / planned-so-far counts (e.g.
+/// `70% overall · names 7565/7760` or `70% · names 7565/7760`) so the two numbers never look
+/// mathematically contradictory.
 fn render_header_progress(
     row: &mut RowWriter<'_>,
     frame: &DashboardFrame<'_>,
@@ -1301,11 +1324,38 @@ fn render_header_progress(
 ) -> fmt::Result {
     let snap = frame.snapshot;
     let pct = frame.progress_percent();
+    let sep = if frame.unicode { " · " } else { " - " };
 
-    let mut counts = LineBuf::<32>::new();
+    let mut counts = LineBuf::<64>::new();
     if snap.total > 0 {
         let clamped = snap.done.min(snap.total);
-        write!(counts, "{clamped}/{} ({pct}%)", snap.total)?;
+        if frame.progress_cap < 100 {
+            let overall_tag = if frame.cols >= 95 { " overall" } else { "" };
+            let active_phase = snap
+                .phases()
+                .iter()
+                .rev()
+                .find(|p| matches!(p.state, PhaseState::Active | PhaseState::Blocked) && !p.name.is_empty());
+            match active_phase {
+                Some(p) if p.total > 0 => {
+                    write!(
+                        counts,
+                        "{pct}%{overall_tag}{sep}{} {}/{}",
+                        p.name.as_str(),
+                        p.done.min(p.total),
+                        p.total
+                    )?;
+                }
+                Some(p) => {
+                    write!(counts, "{pct}%{overall_tag}{sep}{} {clamped}/{}", p.name.as_str(), snap.total)?;
+                }
+                None => {
+                    write!(counts, "{pct}%{overall_tag}{sep}{clamped}/{}", snap.total)?;
+                }
+            }
+        } else {
+            write!(counts, "{clamped}/{} ({pct}%)", snap.total)?;
+        }
     } else {
         counts.write_str(snap.verb)?;
     }
@@ -1393,16 +1443,72 @@ fn render_rule(
     }
 }
 
-/// Row 3: Phase pipeline bar (`✓ fetch › ⚠ build.rs › ▶ bodies 412/538 › ◦ codegen › ◦ link`).
-/// Switches to compact form (omitting per-phase counts/timers) when `cols < 110`.
+/// Computes the exact display width of one stage chip (`<glyph> <name>`).
+fn phase_chip_cols(phase: &PhaseProgress, unicode: bool) -> usize {
+    str_cols(phase.state.glyph(unicode)) + 1 + str_cols(phase.name.as_str())
+}
+
+/// Formats a collapsed prefix/suffix stage chip (`✓ ×3` / `ok x3`, `◦ ×2` / `. x2`).
+fn format_collapsed_phase(state: PhaseState, count: usize, unicode: bool) -> Result<LineBuf<16>, fmt::Error> {
+    let mut buf = LineBuf::<16>::new();
+    let mult = if unicode { '×' } else { 'x' };
+    write!(buf, "{} {mult}{count}", state.glyph(unicode))?;
+    Ok(buf)
+}
+
+/// Computes total display width of a slice of visible stages with optional collapsed leading/trailing
+/// chips and separator width `sep_w`.
+fn pipeline_total_cols(
+    phases: &[PhaseProgress],
+    prefix_chip_w: Option<usize>,
+    suffix_chip_w: Option<usize>,
+    sep_w: usize,
+    unicode: bool,
+) -> usize {
+    let mut total = 0usize;
+    let mut parts = 0usize;
+    if let Some(w) = prefix_chip_w {
+        total += w;
+        parts += 1;
+    }
+    for phase in phases {
+        if parts > 0 {
+            total += sep_w;
+        }
+        total += phase_chip_cols(phase, unicode);
+        parts += 1;
+    }
+    if let Some(w) = suffix_chip_w {
+        if parts > 0 {
+            total += sep_w;
+        }
+        total += w;
+    }
+    total
+}
+
+/// Phase pipeline bar (`✓ fetch › ⚠ build.rs › ▶ bodies 412/538 › ◦ codegen › ◦ link`).
+///
+/// Progressively compacts on narrow widths so stage names NEVER chop mid-word:
+/// 1. Wide (`cols >= 110`): all stages with optional per-stage counts/timers when room guarantees
+///    every remaining stage name still fits whole.
+/// 2. Standard: all stages without per-stage counts/timers.
+/// 3. Collapsed completed prefix: leading `>= 2` Done stages compact to `✓ ×K › ...`.
+/// 4. Tight separator (`›` / `>`): removes spaces around separators.
+/// 5. Collapsed trailing pending suffix (`◦ ×M`): keeps active stages intact on ultra-narrow rows.
+/// 6. Strict whole-stage fit guard: never emits a separator + partial stage word.
 fn render_phase_pipeline(
     row: &mut RowWriter<'_>,
     frame: &DashboardFrame<'_>,
     terminal: &Terminal,
 ) -> fmt::Result {
     let phases = frame.snapshot.phases();
-    let sep = if frame.unicode { " › " } else { " > " };
-    let compact = frame.cols < 110;
+    let sep_wide = if frame.unicode { " › " } else { " > " };
+    let sep_tight = if frame.unicode { "›" } else { ">" };
+    let sep_wide_w = str_cols(sep_wide);
+    let sep_tight_w = str_cols(sep_tight);
+    let want_details = frame.cols >= 110;
+
     row.write_plain(" ")?;
     if phases.is_empty() {
         let glyph = PhaseState::Active.glyph(frame.unicode);
@@ -1411,11 +1517,104 @@ fn render_phase_pipeline(
         return row.write_painted(terminal, Token::Emphasis, frame.snapshot.verb);
     }
 
-    for (i, phase) in phases.iter().enumerate() {
-        if i > 0 {
-            if row.remaining() < str_cols(sep) + 3 {
-                break;
+    let avail = row.remaining();
+    let full_w = pipeline_total_cols(phases, None, None, sep_wide_w, frame.unicode);
+
+    // Count consecutive leading Done stages (leaving at least one stage visible if all are Done).
+    let raw_prefix_done = phases.iter().take_while(|p| p.state == PhaseState::Done).count();
+    let collapse_prefix = if raw_prefix_done >= 2 {
+        raw_prefix_done.min(phases.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let prefix_chip = if collapse_prefix >= 2 {
+        Some(format_collapsed_phase(PhaseState::Done, collapse_prefix, frame.unicode)?)
+    } else {
+        None
+    };
+    let prefix_chip_w = prefix_chip.as_ref().map(|b| str_cols(b.as_str()));
+    let after_prefix = &phases[collapse_prefix..];
+
+    // Count consecutive trailing Pending stages in `after_prefix` (keeping at least 1 stage).
+    let raw_suffix_pending = after_prefix.iter().rev().take_while(|p| p.state == PhaseState::Pending).count();
+    let collapse_suffix = if raw_suffix_pending >= 2 {
+        raw_suffix_pending.min(after_prefix.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let suffix_chip = if collapse_suffix >= 2 {
+        Some(format_collapsed_phase(PhaseState::Pending, collapse_suffix, frame.unicode)?)
+    } else {
+        None
+    };
+    let suffix_chip_w = suffix_chip.as_ref().map(|b| str_cols(b.as_str()));
+    let middle_only = &after_prefix[..after_prefix.len().saturating_sub(collapse_suffix)];
+
+    // Select the cleanest compaction tier that fits all stage names whole inside `avail`.
+    let (use_prefix, use_suffix, sep, sep_w, visible, show_details) = if full_w <= avail {
+        (false, false, sep_wide, sep_wide_w, phases, want_details)
+    } else if prefix_chip_w.is_some()
+        && pipeline_total_cols(after_prefix, prefix_chip_w, None, sep_wide_w, frame.unicode) <= avail
+    {
+        (true, false, sep_wide, sep_wide_w, after_prefix, false)
+    } else if pipeline_total_cols(phases, None, None, sep_tight_w, frame.unicode) <= avail {
+        (false, false, sep_tight, sep_tight_w, phases, false)
+    } else if prefix_chip_w.is_some()
+        && pipeline_total_cols(after_prefix, prefix_chip_w, None, sep_tight_w, frame.unicode) <= avail
+    {
+        (true, false, sep_tight, sep_tight_w, after_prefix, false)
+    } else if suffix_chip_w.is_some()
+        && pipeline_total_cols(
+            middle_only,
+            if prefix_chip_w.is_some() { prefix_chip_w } else { None },
+            suffix_chip_w,
+            sep_tight_w,
+            frame.unicode,
+        ) <= avail
+    {
+        (prefix_chip_w.is_some(), true, sep_tight, sep_tight_w, middle_only, false)
+    } else {
+        // Ultra-narrow fallback: anchor at the first active/blocked phase (or after collapsed
+        // prefix) and only emit whole stages that fit completely.
+        let active_start = after_prefix
+            .iter()
+            .position(|p| matches!(p.state, PhaseState::Active | PhaseState::Blocked))
+            .unwrap_or(0);
+        let slice = &after_prefix[active_start..];
+        let keep_prefix = active_start == 0 && prefix_chip_w.is_some();
+        (keep_prefix, false, sep_tight, sep_tight_w, slice, false)
+    };
+
+    let mut emitted = 0usize;
+    if use_prefix
+        && let Some(ref chip) = prefix_chip
+    {
+        let cw = str_cols(chip.as_str());
+        if row.remaining() >= cw {
+            row.write_painted(terminal, Token::Success, chip.as_str())?;
+            emitted += 1;
+        }
+    }
+
+    for (idx, phase) in visible.iter().enumerate() {
+        let chip_w = phase_chip_cols(phase, frame.unicode);
+        let need_sep = emitted > 0;
+        let needed = chip_w + if need_sep { sep_w } else { 0 };
+        if needed > row.remaining() {
+            if emitted == 0 {
+                // Only if even the very first single stage exceeds the entire terminal width.
+                let glyph = phase.state.glyph(frame.unicode);
+                let token = phase.state.token();
+                row.write_painted(terminal, token, glyph)?;
+                if row.remaining() > 1 {
+                    row.write_plain(" ")?;
+                    let rem = row.remaining();
+                    row.write_painted_trunc(terminal, Token::Emphasis, phase.name.as_str(), rem, frame.unicode)?;
+                }
             }
+            break;
+        }
+        if need_sep {
             row.write_painted(terminal, Token::Dim, sep)?;
         }
         let glyph = phase.state.glyph(frame.unicode);
@@ -1430,19 +1629,29 @@ fn render_phase_pipeline(
         row.write_painted(terminal, token, glyph)?;
         row.write_plain(" ")?;
         row.write_painted(terminal, name_token, name)?;
+        emitted += 1;
 
-        if !compact {
+        if show_details {
+            // Reserve exact columns required by all subsequent stage names so a detail chip can
+            // NEVER push a later stage name off the right edge.
+            let rest = &visible[idx + 1..];
+            let tail_needed = if rest.is_empty() {
+                0
+            } else {
+                sep_w + pipeline_total_cols(rest, None, None, sep_w, frame.unicode)
+            };
+            let spare = row.remaining().saturating_sub(tail_needed);
             match phase.state {
                 PhaseState::Active | PhaseState::Blocked if phase.total > 0 => {
                     let mut detail = LineBuf::<32>::new();
                     write!(detail, " {}/{}", phase.done.min(phase.total), phase.total)?;
-                    if row.remaining() >= str_cols(detail.as_str()) {
+                    if spare >= str_cols(detail.as_str()) {
                         row.write_painted(terminal, Token::Dim, detail.as_str())?;
                     }
                 }
                 PhaseState::Done if phase.elapsed_ms >= 100 => {
                     let t = format_timer(phase.elapsed_ms)?;
-                    if row.remaining() >= 1 + str_cols(t.as_str()) {
+                    if spare >= 1 + str_cols(t.as_str()) {
                         row.write_plain(" ")?;
                         row.write_painted(terminal, Token::Dim, t.as_str())?;
                     }
@@ -1451,6 +1660,21 @@ fn render_phase_pipeline(
             }
         }
     }
+
+    if use_suffix
+        && let Some(ref chip) = suffix_chip
+    {
+        let cw = str_cols(chip.as_str());
+        let need_sep = emitted > 0;
+        let needed = cw + if need_sep { sep_w } else { 0 };
+        if needed <= row.remaining() {
+            if need_sep {
+                row.write_painted(terminal, Token::Dim, sep)?;
+            }
+            row.write_painted(terminal, Token::Dim, chip.as_str())?;
+        }
+    }
+
     Ok(())
 }
 

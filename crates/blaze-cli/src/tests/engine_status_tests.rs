@@ -493,7 +493,13 @@ fn dashboard_snapshot_captures_all_workers_seven_phases_and_slowest_items() {
         "fast < 200 ms item must not enter slowest ring"
     );
 
-    // Verify the snapshot renders cleanly into a wide 160x40 dashboard frame showing all 20 workers.
+    // Verify per-worker-slot sliding-window busy tracking on `core_util` (20/24 active).
+    assert_eq!(snap.core_util.worker_slot_count, 24);
+    assert_eq!(snap.core_util.active_count(), 20);
+    assert_eq!(snap.core_util.aggregate_pct(), 83);
+
+    // Verify the snapshot renders cleanly into a wide 160x40 dashboard frame showing all 20 workers
+    // and the shared live worker/core utilization meter strip.
     let mut status = blaze_screen::RunStatus::new(blaze_screen::RunStatusOpts {
         caps: blaze_screen::Caps { live: true, cols: 160, rows: 40, unicode: true },
         command: blaze_screen::Command::Check,
@@ -504,6 +510,8 @@ fn dashboard_snapshot_captures_all_workers_seven_phases_and_slowest_items() {
     let mut out = blaze_screen::LineBuf::<32768>::new();
     blaze_screen::encode_status(&frame, &blaze_report::terminal::Terminal::PIPE, &mut out).expect("160x40 fits");
     let rendered = out.as_str();
+    assert!(rendered.contains("workers ["), "core/worker meter strip rendered:\n{rendered}");
+    assert!(rendered.contains("83%"), "worker saturation pct rendered:\n{rendered}");
     assert!(rendered.contains("WORKERS (20/24)"), "workers header:\n{rendered}");
     assert!(rendered.contains("worker_crate_00::body_00"), "all 16 blaze workers rendered:\n{rendered}");
     assert!(rendered.contains("worker_crate_15::body_15"), "slowest blaze worker rendered:\n{rendered}");

@@ -22,6 +22,7 @@ use core::fmt;
 
 use crate::caps::Caps;
 use crate::command::Command;
+use crate::core_meter::CoreUtilization;
 use crate::dashboard::{DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, ThroughputRing};
 use crate::test_tui::{TestTuiFrame, TestTuiLayout, TestTuiSnapshot, compact_inline_rows};
 
@@ -493,6 +494,13 @@ struct StoredTestTui {
     recorded_at_ms: u64,
 }
 
+/// Active and total worker slot counts currently observed by [`RunStatus`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerCounts {
+    pub active: u16,
+    pub total: u16,
+}
+
 /// The live status's core (the module's doc). Times are the injected clock's milliseconds since
 /// the command began; a time earlier than one already seen is taken as that one.
 #[derive(Clone, Debug)]
@@ -509,6 +517,8 @@ pub struct RunStatus {
     dashboard: Option<StoredDashboard>,
     /// Live `blaze test` TUI snapshot when running tests.
     test_tui: Option<StoredTestTui>,
+    /// Latest live per-core CPU and per-worker-slot utilization telemetry.
+    core_util: CoreUtilization,
     /// 24-bucket throughput ring tracking recent items/s and sparkline history.
     throughput: ThroughputRing,
     /// Total worker pool size / cores from [`Step::Workers`] or [`DashboardSnapshot`].
@@ -555,6 +565,7 @@ impl RunStatus {
             activity: None,
             dashboard: None,
             test_tui: None,
+            core_util: CoreUtilization::EMPTY,
             throughput: ThroughputRing::EMPTY,
             total_workers: 0,
             target: [0; TARGET_BYTES],
@@ -616,6 +627,50 @@ impl RunStatus {
     /// The 24-bucket throughput ring accumulated from [`Step::Dashboard`] snapshots.
     pub fn throughput(&self) -> &ThroughputRing {
         &self.throughput
+    }
+
+    /// Updates live per-core CPU / worker-slot utilization telemetry and merges it into any
+    /// active dashboard or Test TUI snapshot.
+    pub fn set_core_utilization(&mut self, util: CoreUtilization) {
+        let mut merged = self.core_util;
+        merged.merge_from(&util);
+        if merged != self.core_util {
+            self.core_util = merged;
+            self.changed = true;
+        }
+        if let Some(stored) = &mut self.dashboard {
+            let mut next = stored.snapshot.core_util;
+            next.merge_from(&self.core_util);
+            if next != stored.snapshot.core_util {
+                stored.snapshot.core_util = next;
+                self.changed = true;
+            }
+        }
+        if let Some(stored) = &mut self.test_tui {
+            let mut next = stored.snapshot.core_util;
+            next.merge_from(&self.core_util);
+            if next != stored.snapshot.core_util {
+                stored.snapshot.core_util = next;
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Returns active and total worker slot counts when a dashboard or Test TUI is live.
+    pub fn worker_counts(&self) -> Option<WorkerCounts> {
+        if let Some(stored) = &self.dashboard {
+            let total = if stored.snapshot.total_workers > 0 {
+                stored.snapshot.total_workers
+            } else {
+                self.total_workers.max(stored.snapshot.active_workers)
+            };
+            return Some(WorkerCounts { active: stored.snapshot.active_workers, total });
+        }
+        if let Some(stored) = &self.test_tui {
+            let total = stored.snapshot.worker_slots.max(stored.snapshot.running_count);
+            return Some(WorkerCounts { active: stored.snapshot.running_count, total });
+        }
+        None
     }
 
     /// One event, at `now_ms`.
@@ -701,8 +756,17 @@ impl RunStatus {
                 if snapshot.total_workers > 0 {
                     self.total_workers = snapshot.total_workers;
                 }
-                self.throughput.record(self.now, snapshot.done);
-                self.dashboard = Some(StoredDashboard { snapshot: *snapshot, recorded_at_ms: self.now });
+                let mut snap = *snapshot;
+                if !snap.core_util.is_empty() {
+                    self.core_util.merge_from(&snap.core_util);
+                }
+                if !self.core_util.is_empty() {
+                    let mut merged = self.core_util;
+                    merged.merge_from(&snap.core_util);
+                    snap.core_util = merged;
+                }
+                self.throughput.record(self.now, snap.done);
+                self.dashboard = Some(StoredDashboard { snapshot: snap, recorded_at_ms: self.now });
                 self.test_tui = None;
                 self.activity = None;
                 self.progress = None;
@@ -712,6 +776,14 @@ impl RunStatus {
                 let mut snap = *snapshot;
                 snap.jit_made = snap.jit_made.max(self.made);
                 snap.jit_found = snap.jit_found.max(self.found);
+                if !snap.core_util.is_empty() {
+                    self.core_util.merge_from(&snap.core_util);
+                }
+                if !self.core_util.is_empty() {
+                    let mut merged = self.core_util;
+                    merged.merge_from(&snap.core_util);
+                    snap.core_util = merged;
+                }
                 if let Some(prev) = &self.test_tui {
                     if !snap.jit_active {
                         snap.jit_active = prev.snapshot.jit_active;

@@ -27,6 +27,7 @@ use core::fmt::Write as _;
 use blaze_report::{palette::Token, terminal::Terminal};
 
 use crate::caps::Caps;
+use crate::core_meter::{CoreUtilization, write_core_meter};
 use crate::dashboard::{FixedStr, bar_eighths};
 use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
@@ -479,6 +480,8 @@ pub struct TestTuiSnapshot {
     pub extra_failures: u16,
     pub recent: [RecentTestRow; MAX_RECENT_COMPLETED],
     pub recent_count: u8,
+    /// Live per-core CPU and per-worker-slot utilization telemetry (`CoreUtilization::EMPTY` = omitted).
+    pub core_util: CoreUtilization,
 }
 
 impl TestTuiSnapshot {
@@ -509,6 +512,7 @@ impl TestTuiSnapshot {
         extra_failures: 0,
         recent: [RecentTestRow::EMPTY; MAX_RECENT_COMPLETED],
         recent_count: 0,
+        core_util: CoreUtilization::EMPTY,
     };
 
     /// Completed tests across all suites.
@@ -953,6 +957,14 @@ impl TestTui {
         }
     }
 
+    /// Updates live per-core CPU / worker-slot utilization telemetry on the snapshot.
+    pub fn set_core_utilization(&mut self, util: CoreUtilization) {
+        if self.snapshot.core_util != util {
+            self.snapshot.core_util = util;
+            self.changed = true;
+        }
+    }
+
     /// Borrows the current snapshot (ready to pass to [`crate::Step::TestTui`]).
     pub fn snapshot(&self) -> &TestTuiSnapshot {
         &self.snapshot
@@ -1221,7 +1233,21 @@ pub fn encode_test_tui_frame(
     emit_row(&mut row_idx, out, &mut |row| render_header_title(row, frame, terminal))?;
     // Row 1: Full-width progress bar + passed / failed / reused / running / not cached.
     emit_row(&mut row_idx, out, &mut |row| render_header_progress(row, frame, terminal))?;
-    // Row 2: Top pane divider (`┬` in Wide mode, plain rule in Medium mode).
+    // Optional Row 2: Shared live per-core CPU / worker utilization meter (when populated).
+    if !frame.snapshot.core_util.is_empty() && total_rows >= 12 && row_idx < total_rows {
+        out.write_str("\r\n")?;
+        write_core_meter(
+            &frame.snapshot.core_util,
+            budget,
+            layout == TestTuiLayout::Wide,
+            frame.unicode,
+            terminal,
+            out,
+        )?;
+        out.write_str("\x1b[K")?;
+        row_idx += 1;
+    }
+    // Top pane divider (`┬` in Wide mode, plain rule in Medium mode).
     let top_junction = if layout == TestTuiLayout::Wide {
         Some((wide_left, if frame.unicode { '┬' } else { '+' }))
     } else {
@@ -2620,5 +2646,42 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_tui_renders_shared_core_meter_for_1_to_128_cores_without_overflow() {
+        let term = rich_terminal(true);
+        for core_count in [1usize, 8, 18, 64, 128] {
+            let mut loads = [0u8; crate::MAX_CORES];
+            for (i, slot) in loads.iter_mut().take(core_count).enumerate() {
+                *slot = u8::try_from((i * 17 + 11) % 101).unwrap_or(50);
+            }
+            let util = CoreUtilization::from_os_pct(&loads[..core_count]);
+
+            for cols in [60u16, 80, 100, 140] {
+                let mut tui = sample_tui(cols, 24, true);
+                tui.set_core_utilization(util);
+                let action = tui.frame(600).expect("frame at 600ms");
+                let mut raw = LineBuf::<ENCODED_CAP>::new();
+                encode_test_tui_action(&action, &term, &mut raw).expect("fits");
+                assert!(!raw.as_str().contains("\x1b[2J"));
+                let plain = strip_escapes(raw.as_str());
+                let mut row_count = 0usize;
+                for (r_idx, line) in plain.as_str().split("\r\n").enumerate() {
+                    let w = blaze_unicode::str_width(line);
+                    assert!(
+                        w < usize::from(cols),
+                        "test_tui cores={core_count} cols={cols} row {r_idx} overflow {w}: {line:?}"
+                    );
+                    row_count += 1;
+                }
+                assert_eq!(row_count, 24);
+                let core_row = plain.as_str().split("\r\n").nth(2).expect("core meter row");
+                assert!(
+                    core_row.contains("cores [") && core_row.contains('%'),
+                    "test_tui cores={core_count} cols={cols} missing core meter: {core_row:?}"
+                );
+            }
+        }
     }
 }

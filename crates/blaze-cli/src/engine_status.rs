@@ -274,6 +274,25 @@ pub(crate) struct StageProgress {
     pub(crate) known: u64,
 }
 
+/// Cold-path sliding-window worker-slot duty cycle state held on [`Board`].
+#[derive(Clone, Copy)]
+struct WorkerDutyState {
+    tracker: blaze_screen::WorkerDutyTracker,
+    last_sample_ms: u64,
+    initialized: bool,
+}
+
+impl WorkerDutyState {
+    const EMPTY: Self = Self {
+        tracker: blaze_screen::WorkerDutyTracker::EMPTY,
+        last_sample_ms: 0,
+        initialized: false,
+    };
+}
+
+/// Minimum interval (ms) between sliding-window shifts in [`WorkerDutyState`].
+const WORKER_DUTY_SAMPLE_MS: u64 = 200;
+
 /// What the workers and the driver say as they go (the module's doc). Times are ns since the
 /// command's start, as [`Board::now`] reads them.
 pub(crate) struct Board<'r> {
@@ -291,6 +310,8 @@ pub(crate) struct Board<'r> {
     warnings: CachePadded<AtomicU32>,
     /// Top-[`TOP_SLOWEST`] completed slow items (`>= SLOW_ITEM_MIN_NS`, cold path only).
     slowest: Lock<SlowestRing>,
+    /// Sliding-window per-worker-slot busy percentage (cold path only, updated on snapshot ticks).
+    worker_duty: Lock<WorkerDutyState>,
     /// Each stage's end-of-stage memory (`at_end`) and ended phases' arenas (`phase_mem`,
     /// engine_phase_mem.rs).
     stage_stats: Lock<StageStats>,
@@ -427,6 +448,7 @@ impl<'r> Board<'r> {
             errors: CachePadded::new(AtomicU32::new(0)),
             warnings: CachePadded::new(AtomicU32::new(0)),
             slowest: Lock::new("engine.status.slowest", SlowestRing::EMPTY),
+            worker_duty: Lock::new("engine.status.worker_duty", WorkerDutyState::EMPTY),
             stage_stats: Lock::new(
                 "engine.status.stage_stats",
                 StageStats {
@@ -1145,6 +1167,22 @@ pub(crate) fn fill_dashboard_snapshot(
     out.progress_cap = check_progress_cap(board).min(10).saturating_mul(10);
     out.active_workers = u16::try_from(total_active).unwrap_or(u16::MAX);
     out.total_workers = board.workers();
+    // Update Blaze's own per-worker-slot sliding-window busy % on the cold snapshot path so
+    // live saturation is always tracked even when OS CPU sampling is unavailable.
+    let pool_slots = usize::from(out.total_workers.max(out.active_workers)).min(blaze_screen::MAX_WORKERS);
+    if pool_slots > 0 {
+        let mut duty = board.worker_duty.lock();
+        if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
+            duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
+            duty.last_sample_ms = out.elapsed_ms;
+            duty.initialized = true;
+        }
+        let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
+        let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
+        if wn > 0 {
+            out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+        }
+    }
     if let Some((rss, peak)) = blaze_core::own_footprint() {
         out.rss_bytes = rss;
         out.peak_rss_bytes = peak;

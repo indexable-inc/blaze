@@ -95,11 +95,13 @@ mod errno;
 mod flags;
 pub mod cpu;
 pub mod effects;
+pub mod per_core;
 pub mod tty;
 mod types;
 
 pub use cpu::{CpuError, CpuFeatures};
 pub use errno::Errno;
+pub use per_core::{CoreTicks, MAX_CORES, compute_per_core_pct, parse_linux_proc_stat, sample_per_core_ticks};
 pub use types::{Fd, Path, Timespec, WindowSize};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
