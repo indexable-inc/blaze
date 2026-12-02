@@ -44,7 +44,7 @@ impl Kind {
     }
 }
 
-/// How a table or array came to be, which decides what may add to it later (TOML 1.0's
+/// How a table or array came to be, which decides what may add to it later (TOML 1.1's
 /// rules, as makepad/relax's reader states them).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
