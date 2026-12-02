@@ -1129,9 +1129,11 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
     };
 
     let mut inst_kept = filled(len, true, &alloc);
+    let mut flags_and = filled(len, u8::MAX, &alloc);
     let mut table = ScopedENodes::new(len, &alloc);
-    let mut mem_known: Vec<(u32, i32, u16, u8, u32), A> = Vec::new_in(alloc);
-    let mut mem_saved: Vec<(u32, i32, u16, u8, u32), A> = Vec::new_in(alloc);
+    // `(ptr, off, ty, align, range, val)` for sound store-to-load forwarding & load GVN.
+    let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), A> = Vec::new_in(alloc);
+    let mut mem_saved: Vec<(u32, i32, u16, u8, u32, u32), A> = Vec::new_in(alloc);
 
     let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &reached, &dom, &alloc);
 
@@ -1183,10 +1185,20 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let Some((raw_ptr, raw_off)) = extra_pair(&view, at) else { continue };
                             let Some(ptr) = stand_of(&stands, raw_ptr) else { continue };
                             let off = raw_off.cast_signed();
-                            let align = view.mem_attrs(inst).map_or(0, |m| m.align);
-                            if let Some(&(_, _, _, prev_align, prev_v)) = mem_known
+                            let mem_attrs = view.mem_attrs(inst);
+                            let align = mem_attrs.map_or(0, |m| m.align);
+                            let range = mem_attrs.map_or(0, |m| m.range);
+                            // Only forward from a prior load/store whose validity `range` metadata
+                            // is absent (`0`) or identical to `inst`'s, preventing poison/UB
+                            // leakage from a narrower-ranged load into a wider/unrestricted load.
+                            if let Some(&(_, _, _, prev_align, _, prev_v)) = mem_known
                                 .iter()
-                                .find(|&&(p, o, t, _, _)| p == ptr && o == off && t == ty.0)
+                                .find(|&&(p, o, t, _, prev_range, _)| {
+                                    p == ptr
+                                        && o == off
+                                        && t == ty.0
+                                        && (prev_range == 0 || prev_range == range)
+                                })
                             {
                                 set_at(&mut stands, inst, prev_v);
                                 copy_const(&mut known_const, inst, prev_v);
@@ -1199,7 +1211,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                 continue;
                             }
                             if mem_known.len() < 32 {
-                                mem_known.push((ptr, off, ty.0, align, usize_u32(inst)));
+                                mem_known.push((ptr, off, ty.0, align, range, usize_u32(inst)));
                             }
                             continue;
                         }
@@ -1213,7 +1225,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let align = view.mem_attrs(inst).map_or(0, |m| m.align);
                             // Conservative alias flush, then record exact forwarded store.
                             mem_known.clear();
-                            mem_known.push((ptr, off, val_ty, align, val));
+                            mem_known.push((ptr, off, val_ty, align, 0, val));
                             continue;
                         }
                         Op::Load
@@ -1392,6 +1404,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: op as u8, ty: ty.0, cond: 0, a, b: 0, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, inst as u32) {
                                 stands[inst] = prev;
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 known_const[inst] = known_const[prev as usize];
                                 stats.gvn_hits += 1;
                             }
@@ -1723,6 +1738,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a: ka, b: kb, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 copy_const(&mut known_const, inst, prev);
                                 if is_trap_free_div_rem_const(op, cb, mask) {
                                     set_at(&mut inst_kept, inst, false);
@@ -1845,6 +1863,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a, b: 0, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 copy_const(&mut known_const, inst, prev);
                                 stats.gvn_hits += 1;
                             }
@@ -1867,6 +1888,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a, b: 0, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 stats.gvn_hits += 1;
                             }
                         }
@@ -1889,6 +1913,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a, b: 0, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 copy_const(&mut known_const, inst, prev);
                                 stats.gvn_hits += 1;
                             }
@@ -1907,6 +1934,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a, b, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 stats.gvn_hits += 1;
                             }
                         }
@@ -1990,6 +2020,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: op as u8, ty: ty.0, cond: kcond, a: ka, b: kb, c: 0 };
                             if let Some(prev) = table.get_or_insert(key, inst as u32) {
                                 stands[inst] = prev;
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 known_const[inst] = known_const[prev as usize];
                                 stats.gvn_hits += 1;
                             }
@@ -2052,6 +2085,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             let key = ENodeKey { op: inst_op_byte(&view, inst), ty: ty.0, cond: 0, a: c, b: t, c: f };
                             if let Some(prev) = table.get_or_insert(key, usize_u32(inst)) {
                                 set_at(&mut stands, inst, prev);
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 copy_const(&mut known_const, inst, prev);
                                 stats.gvn_hits += 1;
                             }
@@ -2131,6 +2167,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                 if let Some(st) = stands.get_mut(inst) {
                                     *st = prev;
                                 }
+                                if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                    *m &= flags.0;
+                                }
                                 let kc = known_const.get(u32_ix(prev)).copied().flatten();
                                 if let Some(slot) = known_const.get_mut(inst) {
                                     *slot = kc;
@@ -2185,6 +2224,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                     if let Some(st) = stands.get_mut(inst) {
                                         *st = prev;
                                     }
+                                    if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                        *m &= flags.0;
+                                    }
                                     stats.gvn_hits += 1;
                                 }
                             }
@@ -2209,6 +2251,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                 if let Some(prev) = table.get_or_insert(key, inst_id) {
                                     if let Some(st) = stands.get_mut(inst) {
                                         *st = prev;
+                                    }
+                                    if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                        *m &= flags.0;
                                     }
                                     stats.gvn_hits += 1;
                                 }
@@ -2250,6 +2295,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                                     if let Some(st) = stands.get_mut(inst) {
                                         *st = prev;
                                     }
+                                    if let Some(m) = flags_and.get_mut(u32_ix(prev)) {
+                                        *m &= flags.0;
+                                    }
                                     stats.gvn_hits += 1;
                                 }
                             }
@@ -2262,13 +2310,20 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
         }
     }
 
-    // Flatten `stands` chains so `rebuild` sees direct leaders.
+    // Flatten `stands` chains so `rebuild` sees direct leaders, propagating intersected
+    // promise-flag masks (`andIRFlags`) onto the root leader.
     for i in 0..len {
         let mut cur = stands[i];
         while stands[cur as usize] != cur {
             cur = stands[cur as usize];
         }
         stands[i] = cur;
+        if cur as usize != i {
+            let mask_i = flags_and[i];
+            if let Some(root_mask) = flags_and.get_mut(cur as usize) {
+                *root_mask &= mask_i;
+            }
+        }
     }
 
     let edit = Edit {
@@ -2280,6 +2335,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
         devirt: filled(len, NONE, &alloc),
         merge_next: filled(blocks, NONE, &alloc),
         fma_fuse,
+        flags_and,
     };
     let rewritten = rebuild(view, &edit, alloc)?;
     let cleaned = dead(rewritten.view(), alloc)?;

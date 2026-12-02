@@ -401,21 +401,16 @@ fn machine_callee<W: World, C: TypeCtx>(machine: &Machine<'_, '_, '_, '_, W, C>,
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Enforce declared partial-borrow view boundaries (`&self.{a, mut b}`, `&T.{a, mut b}`,
-    /// `&self.{.. - b}`, `&self.{}`) inside the current body (`rules/fallback.rs` `end_sequence`).
+    /// `&self.{.. - b}`, `&self.{}`) inside the current body and at view-typed call sites
+    /// (`rules/fallback.rs` `end_sequence`).
     ///
-    /// Fast path: returns `Ok(())` in O(1) for every body whose signature has no view parameters.
+    /// Fast path: skips body field/escape passes when the owner has no partial-view parameters,
+    /// and skips call checking whenever neither the caller nor the callee uses partial views.
     pub(crate) fn check_view_types(&mut self) -> Result<(), Stop> {
-        let Some(owner_sig) = self.reads.fn_sig(self.body.owner)? else {
-            return Ok(());
-        };
-        if owner_sig.param_views.is_empty() {
-            return Ok(());
+        let mut param_views: Vec<(u16, FieldView), Alloc<'a>> = Vec::new_in(self.alloc);
+        if let Some(owner_sig) = self.reads.fn_sig(self.body.owner)? {
+            param_views.extend_from_slice(owner_sig.param_views);
         }
-
-        // Copy `(param_idx, view)` into scratch so we don't hold a borrow on `self.reads`.
-        let mut param_views: Vec<(u16, FieldView), Alloc<'a>> =
-            Vec::with_capacity_in(owner_sig.param_views.len(), self.alloc);
-        param_views.extend_from_slice(owner_sig.param_views);
 
         // Build active `(PatId, FieldView, Option<ItemKey>, Ty)` bindings for view-typed parameters.
         let mut bindings: Vec<(PatId, FieldView, Option<ItemKey>, Ty), Alloc<'a>> =
@@ -441,75 +436,64 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             bindings.push((bind, view, adt_key, struct_ty));
         }
+
+        // Check if any call in the body invokes a callee with view-typed parameters so callers
+        // holding whole `&mut S` / `&S` are STILL checked for view narrowing and pairwise
+        // overlapping view conflicts (`&S.{a}` + `&S.{mut a}` on the same base place).
+        let mut any_view_callee = false;
         if bindings.is_empty() {
-            return Ok(());
+            for (ix, &node) in self.body.exprs.iter().enumerate() {
+                if matches!(node, Expr::MethodCall { .. } | Expr::Call { .. })
+                    && let Some(k) = machine_callee(self, ExprId(ix as u32))
+                    && let Some(sig) = self.reads.fn_sig(k)?
+                    && !sig.param_views.is_empty()
+                {
+                    any_view_callee = true;
+                    break;
+                }
+            }
+            if !any_view_callee {
+                return Ok(());
+            }
         }
 
-        // Propagate view bindings across simple local aliases: `let y = x;`, `let y = &*x;`, `let y = &mut *x;`.
+        // Track simple local alias roots `(lhs_pat, root_pat)` across `let y = x;` / `let y = &*x;`
+        // so pairwise call-site conflict checks see through local reborrows/aliases.
+        let mut alias_roots: Vec<(PatId, PatId), Alloc<'a>> = Vec::new_in(self.alloc);
         for stmt in self.body.stmts {
             if let Stmt::Let { pat, init: Some(init), .. } = *stmt
                 && let Some(lhs_pat) = simple_bind_pat(&self.body, pat)
                 && let Some((src_pat, forced_shared)) = peel_local_for_arg(&self.body, init)
-                && let Some(&(_, src_view, adt_key, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == src_pat)
             {
-                let aliased_view = if forced_shared {
-                    FieldView::shared(src_view.readable)
-                } else {
-                    src_view
-                };
-                bindings.push((lhs_pat, aliased_view, adt_key, struct_ty));
+                let root = alias_roots
+                    .iter()
+                    .find(|&&(p, _)| p == src_pat)
+                    .map_or(src_pat, |&(_, r)| r);
+                alias_roots.push((lhs_pat, root));
+                if let Some(&(_, src_view, adt_key, struct_ty)) =
+                    bindings.iter().find(|&&(p, _, _, _)| p == src_pat)
+                {
+                    let aliased_view = if forced_shared {
+                        FieldView::shared(src_view.readable)
+                    } else {
+                        src_view
+                    };
+                    bindings.push((lhs_pat, aliased_view, adt_key, struct_ty));
+                }
             }
         }
 
-        // Compute mutable-place expressions using `mut_places::mutable_roots`.
         let n = self.body.exprs.len();
-        let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
-        for _ in 0..n {
-            mutable.push(MUT_UNUSED);
-        }
-        let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
-        self.mutable_roots(&mut roots)?;
-        while let Some(root) = roots.pop() {
-            let mut x = root;
-            let mut how = MUT_DIRECT;
-            loop {
-                let node = self.body.expr(x)?;
-                let Some(slot) = mutable.get_mut(x.ix()) else {
-                    return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(x))));
-                };
-                if *slot >= how {
-                    break;
-                }
-                *slot = how;
-                match node {
-                    Expr::Paren(base)
-                    | Expr::Field { base, .. }
-                    | Expr::TupleField { base, .. }
-                    | Expr::Index { base, .. } => x = base,
-                    Expr::Unary { op: UnOp::Deref, operand } => {
-                        let &op_ty = self
-                            .expr_ty
-                            .get(operand.ix())
-                            .ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
-                        let t = self.try_structurally_resolve(op_ty)?;
-                        if matches!(self.view(t), TyView::Ptr(..)) {
-                            how = MUT_THROUGH_RAW;
-                        }
-                        x = operand;
-                    }
-                    _ => break,
-                }
-            }
-        }
-
-        // Track which `ExprId`s are legally consumed as the base of a field access, a checked call
-        // argument, or an alias initializer so we can catch whole-struct escapes (like `*self = ...`
-        // or returning a partial view as whole `&Self`).
         let mut consumed_local_use: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
-        for _ in 0..n {
-            consumed_local_use.push(false);
+        if !bindings.is_empty() {
+            for _ in 0..n {
+                consumed_local_use.push(false);
+            }
         }
         let mark_chain = |body: &BodyView<'_>, start: ExprId, flags: &mut [bool]| {
+            if flags.is_empty() {
+                return;
+            }
             let mut cur = start;
             for _ in 0..16 {
                 if let Some(slot) = flags.get_mut(cur.ix()) {
@@ -524,71 +508,114 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         };
 
-        // Mark alias initializers as consumed.
-        for stmt in self.body.stmts {
-            if let Stmt::Let { pat, init: Some(init), .. } = *stmt
-                && simple_bind_pat(&self.body, pat).is_some()
-                && let Some((src_pat, _)) = peel_local_for_arg(&self.body, init)
-                && bindings.iter().any(|&(p, _, _, _)| p == src_pat)
-            {
-                mark_chain(&self.body, init, &mut consumed_local_use);
+        if !bindings.is_empty() {
+            // Compute mutable-place expressions using `mut_places::mutable_roots`.
+            let mut mutable: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
+            for _ in 0..n {
+                mutable.push(MUT_UNUSED);
             }
-        }
+            let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+            self.mutable_roots(&mut roots)?;
+            while let Some(root) = roots.pop() {
+                let mut x = root;
+                let mut how = MUT_DIRECT;
+                loop {
+                    let node = self.body.expr(x)?;
+                    let Some(slot) = mutable.get_mut(x.ix()) else {
+                        return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(x))));
+                    };
+                    if *slot >= how {
+                        break;
+                    }
+                    *slot = how;
+                    match node {
+                        Expr::Paren(base)
+                        | Expr::Field { base, .. }
+                        | Expr::TupleField { base, .. }
+                        | Expr::Index { base, .. } => x = base,
+                        Expr::Unary { op: UnOp::Deref, operand } => {
+                            let &op_ty = self
+                                .expr_ty
+                                .get(operand.ix())
+                                .ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
+                            let t = self.try_structurally_resolve(op_ty)?;
+                            if matches!(self.view(t), TyView::Ptr(..)) {
+                                how = MUT_THROUGH_RAW;
+                            }
+                            x = operand;
+                        }
+                        _ => break,
+                    }
+                }
+            }
 
-        // Pass 1: check every field access `base.f` / `base.0` through a view-bound local.
-        for (ix, &node) in self.body.exprs.iter().enumerate() {
-            let (base, field_name) = match node {
-                Expr::Field { base, name } => (base, Some(name)),
-                Expr::TupleField { base, index } => (base, Some(Name::of_index(index))),
-                _ => continue,
-            };
-            let Some(pat) = peel_local_for_field(&self.body, base) else { continue };
-            let Some(&(_, view, adt_key, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) else {
-                continue;
-            };
-            mark_chain(&self.body, base, &mut consumed_local_use);
-            let e = ExprId(ix as u32);
-            let Some(&(_, _, field_idx)) = self.fields.iter().rev().find(|&&(fe, _, _)| fe == e) else {
-                continue;
-            };
-            let Ok(f16) = u16::try_from(field_idx) else {
-                let name = match field_name {
-                    Some(nm) => nm,
-                    None => Name::of_index(field_idx),
+            // Mark alias initializers as consumed.
+            for stmt in self.body.stmts {
+                if let Stmt::Let { pat, init: Some(init), .. } = *stmt
+                    && simple_bind_pat(&self.body, pat).is_some()
+                    && let Some((src_pat, _)) = peel_local_for_arg(&self.body, init)
+                    && bindings.iter().any(|&(p, _, _, _)| p == src_pat)
+                {
+                    mark_chain(&self.body, init, &mut consumed_local_use);
+                }
+            }
+
+            // Pass 1: check every field access `base.f` / `base.0` through a view-bound local.
+            for (ix, &node) in self.body.exprs.iter().enumerate() {
+                let (base, field_name) = match node {
+                    Expr::Field { base, name } => (base, Some(name)),
+                    Expr::TupleField { base, index } => (base, Some(Name::of_index(index))),
+                    _ => continue,
                 };
-                self.diag(DiagCode::ViewFieldOutside, At::Expr(e), About::found_named(struct_ty, name));
-                continue;
-            };
-            let is_mut = mutable[ix] == MUT_DIRECT;
-            match view.check_field_access(f16, is_mut) {
-                Ok(()) => {}
-                Err(ViewError::FieldOutsideView { .. }) => {
+                let Some(pat) = peel_local_for_field(&self.body, base) else { continue };
+                let Some(&(_, view, adt_key, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) else {
+                    continue;
+                };
+                mark_chain(&self.body, base, &mut consumed_local_use);
+                let e = ExprId(ix as u32);
+                let Some(&(_, _, field_idx)) = self.fields.iter().rev().find(|&&(fe, _, _)| fe == e) else {
+                    continue;
+                };
+                let Ok(f16) = u16::try_from(field_idx) else {
                     let name = match field_name {
                         Some(nm) => nm,
-                        None => match adt_key {
-                            Some(k) => adt_field_name(self, k, f16)?,
-                            None => Name::of_index(field_idx),
-                        },
+                        None => Name::of_index(field_idx),
                     };
                     self.diag(DiagCode::ViewFieldOutside, At::Expr(e), About::found_named(struct_ty, name));
-                }
-                Err(ViewError::MutatingSharedField { .. }) => {
-                    let name = match field_name {
-                        Some(nm) => nm,
-                        None => match adt_key {
-                            Some(k) => adt_field_name(self, k, f16)?,
-                            None => Name::of_index(field_idx),
-                        },
-                    };
-                    self.diag(DiagCode::ViewMutatingShared, At::Expr(e), About::found_named(struct_ty, name));
-                }
-                Err(_) => {
-                    self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(e), About::found(struct_ty));
+                    continue;
+                };
+                let is_mut = mutable[ix] == MUT_DIRECT;
+                match view.check_field_access(f16, is_mut) {
+                    Ok(()) => {}
+                    Err(ViewError::FieldOutsideView { .. }) => {
+                        let name = match field_name {
+                            Some(nm) => nm,
+                            None => match adt_key {
+                                Some(k) => adt_field_name(self, k, f16)?,
+                                None => Name::of_index(field_idx),
+                            },
+                        };
+                        self.diag(DiagCode::ViewFieldOutside, At::Expr(e), About::found_named(struct_ty, name));
+                    }
+                    Err(ViewError::MutatingSharedField { .. }) => {
+                        let name = match field_name {
+                            Some(nm) => nm,
+                            None => match adt_key {
+                                Some(k) => adt_field_name(self, k, f16)?,
+                                None => Name::of_index(field_idx),
+                            },
+                        };
+                        self.diag(DiagCode::ViewMutatingShared, At::Expr(e), About::found_named(struct_ty, name));
+                    }
+                    Err(_) => {
+                        self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(e), About::found(struct_ty));
+                    }
                 }
             }
         }
 
-        // Pass 2: check every call / method call passing a view-bound local as an argument.
+        // Pass 2: check every call / method call passing a view-bound local OR calling a
+        // view-typed callee, verifying BOTH narrowing AND pairwise non-conflict on shared bases!
         for (ix, &node) in self.body.exprs.iter().enumerate() {
             let e = ExprId(ix as u32);
             let (recv_opt, args_list) = match node {
@@ -601,9 +628,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(k) => self.reads.fn_sig(k)?,
                 None => None,
             };
-            let arg_exprs = self.body.expr_list(args_list)?;
 
-            // Collect `(param_idx, arg_expr)` pairs.
+            // Copy callee's param views & formal mutabilities before mutating `self`.
+            let mut want_views: Vec<(u16, FieldView), Alloc<'a>> = Vec::new_in(self.alloc);
+            let mut formal_mut: Vec<bool, Alloc<'a>> = Vec::new_in(self.alloc);
+            if let Some(sig) = callee_sig {
+                want_views.extend_from_slice(sig.param_views);
+                for &inp in sig.inputs {
+                    let is_mut_ref = matches!(sig.types.node(inp), Ok(PNode::Ref(Mutbl::Mut, _)));
+                    formal_mut.push(is_mut_ref);
+                }
+            }
+            if bindings.is_empty() && want_views.is_empty() {
+                continue;
+            }
+
+            let arg_exprs = self.body.expr_list(args_list)?;
             let mut pairs: Vec<(u16, ExprId), Alloc<'a>> =
                 Vec::with_capacity_in(arg_exprs.len() + usize::from(recv_opt.is_some()), self.alloc);
             if let Some(r) = recv_opt {
@@ -616,29 +656,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
 
-            // Copy callee's param views & formal mutabilities before mutating `self`.
-            let mut want_views: Vec<(u16, FieldView), Alloc<'a>> = Vec::new_in(self.alloc);
-            let mut formal_mut: Vec<bool, Alloc<'a>> = Vec::new_in(self.alloc);
-            if let Some(sig) = callee_sig {
-                want_views.extend_from_slice(sig.param_views);
-                for &inp in sig.inputs {
-                    let is_mut_ref = matches!(sig.types.node(inp), Ok(PNode::Ref(Mutbl::Mut, _)));
-                    formal_mut.push(is_mut_ref);
-                }
-            }
+            // Track `(root_pat, arg_expr, want_view, adt_key, struct_ty)` for pairwise conflict checks.
+            let mut call_views: Vec<(PatId, ExprId, FieldView, Option<ItemKey>, Ty), Alloc<'a>> =
+                Vec::with_capacity_in(pairs.len(), self.alloc);
 
             for &(param_idx, arg_expr) in &pairs {
                 let Some((pat, forced_shared)) = peel_local_for_arg(&self.body, arg_expr) else {
                     continue;
                 };
-                let Some(&(_, raw_have, adt_key, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) else {
-                    continue;
-                };
-                mark_chain(&self.body, arg_expr, &mut consumed_local_use);
+                let root_pat = alias_roots
+                    .iter()
+                    .find(|&&(p, _)| p == pat)
+                    .map_or(pat, |&(_, r)| r);
 
-                let have = if forced_shared { FieldView::shared(raw_have.readable) } else { raw_have };
-                let want = match want_views.iter().find(|&&(idx, _)| idx == param_idx) {
-                    Some(&(_, v)) => v,
+                let want_explicit = want_views.iter().find(|&&(idx, _)| idx == param_idx).map(|&(_, v)| v);
+                let want = match want_explicit {
+                    Some(v) => v,
                     None => {
                         if formal_mut.get(param_idx as usize).copied().unwrap_or(false) {
                             FieldView::WHOLE_MUT
@@ -647,7 +680,49 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                 };
-                if !have.can_narrow_to(&want) {
+
+                let (raw_have, adt_key, struct_ty, is_bound_view) =
+                    if let Some(&(_, rh, ak, sty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) {
+                        mark_chain(&self.body, arg_expr, &mut consumed_local_use);
+                        (rh, ak, sty, true)
+                    } else if want_explicit.is_some() || !want_views.is_empty() {
+                        let pty = self.pat_ty.get(pat.ix()).copied().unwrap_or(self.common.err);
+                        let resolved = self.try_structurally_resolve(pty)?;
+                        let (rh, ak, sty) = match self.view(resolved) {
+                            TyView::Ref(mutbl, inner) => {
+                                let inner = self.try_structurally_resolve(inner)?;
+                                let ak = match self.view(inner) {
+                                    TyView::Adt(k, _) => Some(k),
+                                    _ => None,
+                                };
+                                let rh = if mutbl == Mutbl::Mut {
+                                    FieldView::WHOLE_MUT
+                                } else {
+                                    FieldView::WHOLE_SHARED
+                                };
+                                (rh, ak, inner)
+                            }
+                            TyView::Adt(k, _) => {
+                                let pat_mut = matches!(
+                                    self.body.pats.get(pat.ix()),
+                                    Some(Pat::Bind { ann, .. }) if ann.mutable
+                                );
+                                let rh = if pat_mut {
+                                    FieldView::WHOLE_MUT
+                                } else {
+                                    FieldView::WHOLE_SHARED
+                                };
+                                (rh, Some(k), resolved)
+                            }
+                            _ => continue,
+                        };
+                        (rh, ak, sty, false)
+                    } else {
+                        continue;
+                    };
+
+                let have = if forced_shared { FieldView::shared(raw_have.readable) } else { raw_have };
+                if (is_bound_view || want_explicit.is_some()) && !have.can_narrow_to(&want) {
                     if want.is_whole() {
                         self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(arg_expr), About::found(struct_ty));
                     } else if let Some(missing) = want.readable.difference(have.readable).first_set() {
@@ -674,20 +749,51 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(arg_expr), About::found(struct_ty));
                     }
                 }
+
+                call_views.push((root_pat, arg_expr, want, adt_key, struct_ty));
+            }
+
+            // Pairwise aliasing conflict check across arguments sharing the same root place:
+            // two views conflict iff either's `writable` set overlaps the other's `readable` set
+            // (covering both `&S.{mut a} + &S.{mut a}` and `&S.{a} + &S.{mut a}`).
+            for i in 0..call_views.len() {
+                let (root_a, _, want_a, _, _) = call_views[i];
+                for &(root_b, arg_b, want_b, adt_b, sty_b) in call_views.get(i + 1..).unwrap_or(&[]) {
+                    if root_a != root_b {
+                        continue;
+                    }
+                    let overlap = want_a
+                        .writable
+                        .intersect(want_b.readable)
+                        .union(want_b.writable.intersect(want_a.readable));
+                    if let Some(conflict_field) = overlap.first_set() {
+                        let name = match adt_b {
+                            Some(k) => adt_field_name(self, k, conflict_field)?,
+                            None => Name::of_index(u32::from(conflict_field)),
+                        };
+                        self.diag(
+                            DiagCode::ViewConflict,
+                            At::Expr(arg_b),
+                            About::found_named(sty_b, name),
+                        );
+                    }
+                }
             }
         }
 
         // Pass 3: catch unconsumed uses of a partial-view local (whole-struct `*self = ...`,
         // returning `self` as whole `&Self`, escaping into a tuple/closure, etc.).
-        for (ix, &node) in self.body.exprs.iter().enumerate() {
-            if consumed_local_use[ix] {
-                continue;
-            }
-            if let Expr::Local(pat) = node
-                && let Some(&(_, view, _, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat)
-                && !view.is_whole()
-            {
-                self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(ExprId(ix as u32)), About::found(struct_ty));
+        if !bindings.is_empty() {
+            for (ix, &node) in self.body.exprs.iter().enumerate() {
+                if consumed_local_use[ix] {
+                    continue;
+                }
+                if let Expr::Local(pat) = node
+                    && let Some(&(_, view, _, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat)
+                    && !view.is_whole()
+                {
+                    self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(ExprId(ix as u32)), About::found(struct_ty));
+                }
             }
         }
 

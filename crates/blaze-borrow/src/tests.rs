@@ -3890,3 +3890,57 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         rec.subsets,
     );
 }
+
+/// Adversarial lifetime-laundering exploit: passing `fn(&'static str)` where `for<'r> fn(&'r str)`
+/// is expected MUST constrain the rigid `Placeholder` `'r` to outlive `'static` (`'r: 'static`),
+/// which the borrow checker rejects as an unproven outlives requirement!
+#[test]
+fn adversarial_hrtb_fn_ptr_lifetime_laundering_rejected() {
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let str_t = t.n(PNode::Str);
+    let ref_str = t.r(str_t);
+    let fp_ty = t.fnptr(&[ref_str, unit]);
+
+    let facts = Facts::default();
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    // Callee: `fn takes_hrtb(f: for<'r> fn(&'r str))`
+    // Slot 0 of `for<'r> fn(&'r str)` is `Region::Late { binder: 0, var: 0 }`.
+    const F_TAKES_HRTB: ItemKey = ItemKey(0xAD01);
+    const L0: &[Region] = &[Region::Late { binder: 0, var: 0 }];
+    let params_w = params(0, &[]);
+    let inputs_w = [ty(fp_ty, L0)];
+    let sig_w = Sig {
+        item: F_TAKES_HRTB,
+        params: ParamsView::of(&params_w),
+        inputs: &inputs_w,
+        output: ty(unit, NONE),
+        clauses: &[],
+    };
+
+    // Caller passes `g: fn(&'a str)` (slot 0 = origin 0) where `for<'r> fn(&'r str)` is wanted.
+    // Under contravariance of `fn(&'r str)`, `Placeholder('r)` MUST outlive origin 0 (`ph: 0`),
+    // which rejects passing `fn(&'static str)` or any concrete non-universal lifetime as `for<'r> fn(&'r str)`.
+    let (res, rec) = run(
+        &cols,
+        &Sel::default(),
+        &Own::default(),
+        1,
+        Callee::Fn(sig_w),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[] },
+        &[arg(fp_ty, 0, 1)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res, Ok(()));
+    assert!(
+        !rec.placeholders.is_empty(),
+        "supertype `for<'r> fn(&'r str)` MUST instantiate a rigid Placeholder"
+    );
+    let ph = rec.placeholders[0];
+    assert!(
+        rec.subsets.contains(&(ph, 0)),
+        "contravariant HRTB check MUST emit `Placeholder('r): caller_origin` (rejecting fn(&'static str) -> for<'r> fn(&'r str)), got subsets={:?}",
+        rec.subsets
+    );
+}

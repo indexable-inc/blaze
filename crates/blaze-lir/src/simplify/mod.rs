@@ -126,6 +126,8 @@ pub use validate::{
 pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_vectorize_loops_with_width, vectorize_iv_div_loops};
 
 #[cfg(test)]
+mod diff_fuzz_tests;
+#[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
 mod sound_tests;

@@ -2188,6 +2188,7 @@ fn fold_terminators<A: Allocator + Copy>(
         devirt: filled(len, NONE, &alloc),
         merge_next: filled(blocks, NONE, &alloc),
         fma_fuse: filled(len, None, &alloc),
+        flags_and: filled(len, u8::MAX, &alloc),
     };
     rebuild(view, &edit, alloc)
 }
