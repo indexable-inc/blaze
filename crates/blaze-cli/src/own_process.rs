@@ -83,7 +83,7 @@ use bstd::map::UnmanagedMap;
 use bstd::mem::Frame;
 use bstd::path::Path;
 use bstd::procs::{
-    ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
+    ChannelError, ForegroundGuard, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
     RunFault, RunSpec, Spawner, Started, Streams, WakePipe, Waited,
 };
 
@@ -3300,7 +3300,7 @@ where
     };
     lazy.watch().see(Step::Started);
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
-    let mut held = Held::hold().map_err(LoopError::Signals)?;
+    let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
 
     let shared = heap.shared();
     let isa = builder.isa;

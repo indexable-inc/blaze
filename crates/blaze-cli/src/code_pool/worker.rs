@@ -1056,6 +1056,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     }
 
     loop {
+        if bstd::procs::CancelToken::active().is_cancelled() {
+            return EpochEnd::Done;
+        }
         let job = match carry.take() {
             Some(j) => j,
             None => match jobs.recv(wcx) {
@@ -1388,6 +1391,9 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     let mut encoded_buf: AVec<'static, u8> = Vec::new_in(tables);
 
     loop {
+        if bstd::procs::CancelToken::active().is_cancelled() {
+            return EpochEnd::Done;
+        }
         let job = match carry.take() {
             Some(j) => j,
             None => match inbox.recv(wcx) {
@@ -1909,6 +1915,9 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
     let mut reset_at = SUITE_FRAME_RESET_AT;
 
     loop {
+        if bstd::procs::CancelToken::active().is_cancelled() {
+            return EpochEnd::Done;
+        }
         let (job, allow_retry) = match carry.take() {
             Some(j) => (j, false),
             None => match inbox.recv(wcx) {

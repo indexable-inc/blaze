@@ -417,6 +417,7 @@ pub(crate) fn run_with(
         let _reclaimed = lent.reclaim_dead_leases(pid_check);
         summary.bytes_before = lent.total_bytes();
         for attempt in 0..=GC_CONFLICT_RETRIES_MOST {
+            crate::check_cancelled()?;
             let ran = if opts.background {
                 lent.compact(remaining_slices)
             } else {
@@ -470,6 +471,7 @@ pub(crate) fn run_with(
         // BLAKE3 re-hashing. Up to 2 passes: pass 1 stamps any earlier-boot segments checked
         // during `map_all` onto the current boot; pass 2 barrier-seals them.
         for _ in 0..2u8 {
+            crate::check_cancelled()?;
             let sealed = if opts.background {
                 lent.seal()
             } else {

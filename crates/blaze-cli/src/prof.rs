@@ -313,6 +313,7 @@ pub(crate) fn run(
             let mut live_count = 0usize;
             if let Ok(entries) = live_dir.own_entries(cx) {
                 for i in 0..entries.len() {
+                    crate::check_cancelled()?;
                     let name = entries.name(i);
                     let Some(pid) = name.strip_suffix(".sock") else { continue };
                     match rpc_roundtrip(cx, clock, &live_dir, pid, &RpcRequest::Status, PROBE_WAIT, frame) {

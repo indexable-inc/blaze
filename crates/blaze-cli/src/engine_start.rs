@@ -372,6 +372,7 @@ pub(crate) fn command(
         let bg_live = if line.live { Some(bg) } else { None };
         check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
+            crate::check_cancelled()?;
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {

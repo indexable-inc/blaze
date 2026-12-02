@@ -116,6 +116,7 @@ pub(crate) fn command(
             )?;
 
             for rel in candidate_paths.as_slice() {
+                crate::check_cancelled()?;
                 let display_owned = make_display_path(display_prefix.as_ref(), rel.as_str(), frame);
                 process_one_file(
                     cx,
@@ -136,6 +137,7 @@ pub(crate) fn command(
 
     if apply {
         for (rel, plan) in plan_paths.as_slice().iter().zip(plans.as_slice().iter()) {
+            crate::check_cancelled()?;
             target_dir.publish_unsynced(
                 cx,
                 rel,

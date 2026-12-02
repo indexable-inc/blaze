@@ -31,7 +31,7 @@ use blaze_typeck::ItemKey;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
-use bstd::procs::{ChannelError, WakePipe};
+use bstd::procs::{By, CancelToken, ChannelError, WakePipe};
 use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned};
 use bstd::task::{Scope, Task, TaskError};
 
@@ -110,6 +110,9 @@ pub(crate) trait BatchWalkHost<G, B> {
     fn finish_row(&mut self, done: CompileOutcome<B>) -> Result<(), Self::Error>;
     fn format_row_label(&self, row: usize, out: &mut Label);
     fn infra_error(&self, msg: fmt::Arguments<'_>) -> Self::Error;
+    fn cancelled(&self, by: By) -> Self::Error {
+        self.infra_error(format_args!("code_pool walk interrupted by {}", by.name()))
+    }
     fn poll_coordinator(&mut self, _cx: &Cx) {}
 }
 
@@ -178,6 +181,9 @@ impl BatchWalkDriver {
         if max_workers == 0 {
             let slots = ActiveWorkerSlots::new_in(1, reporter.is_active(), shared);
             while *next_row < host.total_rows() {
+                if let Some(by) = CancelToken::active().reason() {
+                    return Err(host.cancelled(by));
+                }
                 let row = *next_row;
                 *next_row += 1;
                 let now_ms = if slots.is_enabled() { reporter.now_ms(clock) } else { 0 };
@@ -255,6 +261,9 @@ impl BatchWalkDriver {
             if active_workers == 0 {
                 let inline_slots = ActiveWorkerSlots::new_in(1, reporter.is_active(), shared);
                 while *next_row < host.total_rows() {
+                    if let Some(by) = CancelToken::active().reason() {
+                        return Err(host.cancelled(by));
+                    }
                     let row = *next_row;
                     *next_row += 1;
                     let now_ms =
@@ -305,6 +314,9 @@ impl BatchWalkDriver {
                 || scheduler.in_flight() > 0
                 || scheduler.queued() > 0
             {
+                if let Some(by) = CancelToken::active().reason() {
+                    return Err(host.cancelled(by));
+                }
                 if let Err(err) =
                     procs_relay.poll_coordinator(cx, pool_clock, config.hand_wait, procs)
                 {

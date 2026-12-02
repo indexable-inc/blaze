@@ -308,12 +308,28 @@ impl DeadlineFd {
     }
 
     /// Waits for `events` by `deadline`, returning the `revents` set when ready or `None` on
-    /// deadline.
+    /// deadline or when the process's active [`crate::interrupt::CommandInterrupt`] self-pipe
+    /// wakes.
     fn poll_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
-        let mut poll = [PollFd::new(Fd::new(self.fd.as_raw_fd()), events)];
-        // wakes: the kernel, when the peer writes, reads or closes, or the deadline.
-        match crate::wait::readable(self.what, &mut poll, deadline.finite(), clock) {
-            Ok(Waited::Ready(_)) => Ok(Some(poll[0].found())),
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        let mut poll = [
+            PollFd::new(Fd::new(self.fd.as_raw_fd()), events),
+            PollFd::new(Fd::new(interrupt_fd.unwrap_or(-1)), PollEvents::IN),
+        ];
+        let count = if interrupt_fd.is_some() { 2 } else { 1 };
+        // wakes: the kernel, when the peer writes, reads or closes, a stop signal rings the
+        // command interrupt self-pipe, or the deadline.
+        match crate::wait::readable(self.what, &mut poll[..count], deadline.finite(), clock) {
+            Ok(Waited::Ready(_)) => {
+                let rev = poll[0].found();
+                if rev != PollEvents::NONE {
+                    Ok(Some(rev))
+                } else {
+                    // Woken by command interrupt self-pipe: return promptly so caller observes
+                    // cancellation immediately without sleeping to the full deadline.
+                    Ok(None)
+                }
+            }
             Ok(Waited::Deadline) => Ok(None),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
@@ -446,8 +462,9 @@ impl Channel {
     }
 
     /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
-    /// `want_write`) AND an optional [`WakePipe`] (`PollEvents::IN` on its read end). Returns
-    /// `(ready, woken)` where `woken` is `true` when `wake` signaled.
+    /// `want_write`), an optional [`WakePipe`] (`PollEvents::IN` on its read end), and the
+    /// process's active [`crate::interrupt::CommandInterrupt`] self-pipe (`wake_fd`). Returns
+    /// `(ready, woken)` where `woken` is `true` when `wake` or the command interrupt pipe signaled.
     pub fn wait_ready_or_wake(
         &self,
         want_read: bool,
@@ -463,14 +480,35 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        if (events == PollEvents::NONE && wake.is_none()) || deadline.passed(clock.now()) {
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        if (events == PollEvents::NONE && wake.is_none() && interrupt_fd.is_none()) || deadline.passed(clock.now()) {
             return Ok((ChannelReady::default(), false));
         }
         let ch_fd = PollFd::new(Fd::new(self.end.fd.as_raw_fd()), events);
-        let wake_raw = wake.map_or(-1, |w| w.read.as_raw_fd());
-        let mut poll = [ch_fd, PollFd::new(Fd::new(wake_raw), PollEvents::IN)];
-        let count = if wake.is_some() { 2 } else { 1 };
-        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, or `deadline`.
+        let mut poll = [
+            ch_fd,
+            PollFd::new(Fd::new(-1), PollEvents::IN),
+            PollFd::new(Fd::new(-1), PollEvents::IN),
+        ];
+        let mut count = 1usize;
+        let wake_slot = if let Some(w) = wake {
+            poll[count] = PollFd::new(Fd::new(w.read.as_raw_fd()), PollEvents::IN);
+            let slot = count;
+            count += 1;
+            Some(slot)
+        } else {
+            None
+        };
+        let interrupt_slot = if let Some(fd) = interrupt_fd {
+            poll[count] = PollFd::new(Fd::new(fd), PollEvents::IN);
+            let slot = count;
+            count += 1;
+            Some(slot)
+        } else {
+            None
+        };
+        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, a stop
+        // signal rings the command interrupt self-pipe, or `deadline`.
         match crate::wait::readable(self.end.what, &mut poll[..count], deadline.finite(), clock) {
             Ok(Waited::Ready(_)) => {
                 let rev = poll[0].found();
@@ -479,8 +517,9 @@ impl Channel {
                     readable: want_read && (rev.contains(PollEvents::IN) || hup),
                     writable: want_write && (rev.contains(PollEvents::OUT) || hup),
                 };
-                let woken = wake.is_some() && poll[1].found().contains(PollEvents::IN);
-                Ok((ready, woken))
+                let worker_woken = wake_slot.is_some_and(|s| poll[s].found().contains(PollEvents::IN));
+                let interrupt_woken = interrupt_slot.is_some_and(|s| poll[s].found().contains(PollEvents::IN));
+                Ok((ready, worker_woken || interrupt_woken))
             }
             Ok(Waited::Deadline) => Ok((ChannelReady::default(), false)),
             Err(error) => Err(ChannelError::Os {

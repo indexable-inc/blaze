@@ -291,11 +291,14 @@ impl Requests {
     }
 
     /// Nothing asked: a new hold's start.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.stop.store(0, Ordering::Release);
         self.status.store(0, Ordering::Release);
     }
 }
+
+#[cfg(unix)]
+pub(crate) use self::native::{release_holder, try_acquire_holder};
 
 #[cfg(unix)]
 pub use self::native::{Asked, Held};
@@ -314,8 +317,18 @@ mod native {
     /// lock-free store, async-signal-safe), read and cleared by [`Held::take_terminate`].
     static TERMINATE: AtomicBool = AtomicBool::new(false);
 
-    /// A [`Held`] lives.
+    /// A [`Held`], [`Asked`], or [`crate::interrupt::CommandInterrupt`] lives.
     static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Acquires the process-wide signal-holder lock; returns `false` if already held.
+    pub(crate) fn try_acquire_holder() -> bool {
+        HELD.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Releases the process-wide signal-holder lock.
+    pub(crate) fn release_holder() {
+        HELD.store(false, Ordering::Release);
+    }
 
     /// SIGTERM's handler while held: notes it, nothing else (signal-safety(7): only
     /// async-signal-safe work in a handler; a lock-free atomic store is).

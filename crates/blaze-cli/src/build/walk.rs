@@ -1081,6 +1081,10 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 self.heap,
             )
         }
+
+        fn cancelled(&self, by: bstd::procs::By) -> CliError {
+            box_err(ExportCliError::Interrupted(by), self.heap)
+        }
     }
 
     let mut host = ExportWalkHost {

@@ -228,6 +228,10 @@ pub(crate) trait Zygotes {
     fn terminated(&mut self) -> Result<bool, RunError> {
         Ok(false)
     }
+    /// The specific stop signal observed (default: `By::Interrupt` when unspecified).
+    fn stopped_by(&self) -> Option<bstd::procs::By> {
+        None
+    }
 }
 
 /// The driver's answers for a run whose report counted.
@@ -607,6 +611,11 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     /// Whether the underlying process pool observed a termination signal (SIGINT/SIGTERM).
     pub(crate) fn terminated(&mut self) -> Result<bool, RunError> {
         self.zygotes.terminated()
+    }
+
+    /// Which signal triggered termination (`SIGINT` or `SIGTERM`), if observed.
+    pub(crate) fn stopped_by(&self) -> bstd::procs::By {
+        self.zygotes.stopped_by().unwrap_or(bstd::procs::By::Interrupt)
     }
 
     /// Stops and reaps only the currently-running children on command termination (SIGINT/SIGTERM),

@@ -355,6 +355,10 @@ pub enum CliError {
     Export(blaze_own::Box<build::ExportCliError, blaze_own::Alloc<'static>>),
     /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
     ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
+    /// The command was stopped by `SIGINT` or `SIGTERM` (`bstd::procs::CommandInterrupt`).
+    Interrupted(bstd::procs::By),
+    /// Installing the process-wide [`bstd::procs::CommandInterrupt`] signal guard failed.
+    Signals(bstd::procs::SignalError),
 }
 
 // THE ERROR IS SMALL: a debug build reserves a `Result<_, CliError>` and its `?` residual for
@@ -455,7 +459,38 @@ impl fmt::Display for CliError {
             CliError::ShellAssets(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
+            CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
+            CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
+    }
+}
+
+/// Checks whether the command's unified [`bstd::procs::CommandInterrupt`] token has been cancelled
+/// by `SIGINT` or `SIGTERM`.
+#[inline]
+pub(crate) fn check_cancelled() -> Result<(), CliError> {
+    match bstd::procs::CancelToken::active().reason() {
+        Some(by) => Err(CliError::Interrupted(by)),
+        None => Ok(()),
+    }
+}
+
+/// Extracts the stopping signal from any `CliError` variant representing a graceful signal
+/// cancellation across all commands (`check`, `build`, `run`, `test`, `warm-toolchain`, `gc`,
+/// `store`, `ci`, `prof`, `codemod`).
+pub(crate) fn interrupted_by(error: &CliError) -> Option<bstd::procs::By> {
+    match error {
+        CliError::Interrupted(by) => Some(*by),
+        CliError::EngineCheck(engine_check::EngineCheckError::Stopped { by, .. }) => Some(*by),
+        CliError::Test(err) => match err.as_ref() {
+            test_drive::DriveError::Interrupted { by, .. } => Some(*by),
+            _ => None,
+        },
+        CliError::Export(err) => match err.as_ref() {
+            build::ExportCliError::Interrupted(by) => Some(*by),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -944,6 +979,46 @@ mod process_name_tests {
         assert_eq!(as_str(&build_process_name("0.20261128.0", 15)), "blaze-261128.0");
         assert_eq!(as_str(&build_process_name("0.2.0", 15)), "blaze-0.2.0");
     }
+
+    #[test]
+    fn interrupted_by_maps_all_command_cancel_errors_to_posix_exit_codes() {
+        use bstd::procs::By;
+        let heap = blaze_own::testing::heap().alloc();
+
+        fn exit_code(err: crate::CliError) -> Option<u8> {
+            let code = crate::interrupted_by(&err).map(|b| 128 + b.number());
+            bstd::error::ignored(err, crate::Ignore::Interrupted);
+            code
+        }
+
+        assert_eq!(exit_code(crate::CliError::Interrupted(By::Interrupt)), Some(130));
+        assert_eq!(exit_code(crate::CliError::Interrupted(By::Terminate)), Some(143));
+        assert_eq!(
+            exit_code(crate::CliError::EngineCheck(
+                crate::engine_check::EngineCheckError::Stopped {
+                    by: By::Interrupt,
+                    stage: None,
+                    at_ms: 12,
+                },
+            )),
+            Some(130)
+        );
+        assert_eq!(
+            exit_code(crate::CliError::Test(blaze_own::Box::new_in(
+                crate::test_drive::DriveError::Interrupted { by: By::Interrupt, stopped: 2 },
+                heap,
+            ))),
+            Some(130)
+        );
+        assert_eq!(
+            exit_code(crate::CliError::Export(blaze_own::Box::new_in(
+                crate::build::ExportCliError::Interrupted(By::Interrupt),
+                heap,
+            ))),
+            Some(130)
+        );
+        assert_eq!(exit_code(crate::CliError::Usage("bad flag")), None);
+    }
 }
 
 /// The run's telemetry level, chosen before the runtime starts (D178): `--stats` among the
@@ -964,6 +1039,8 @@ enum Ignore {
     SaidOnStderr,
     /// A failed stderr write, met while saying an error that is returned instead.
     ErrorReturned,
+    /// The command stopped cleanly due to `SIGINT`/`SIGTERM` and exits with `128 + signum`.
+    Interrupted,
 }
 
 impl bstd::error::Why for Ignore {
@@ -971,12 +1048,16 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
+            Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
         }
     }
 }
 
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
 fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
+    // ONE unified DRY `CommandInterrupt` installed at command entry across ALL `blaze` commands
+    // (Rule 30). Restores all signal dispositions and closes its self-pipe on drop.
+    let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
     let heap = heap.root();
     let clock = io.need_clock()?;
     let mut phases = Phases::new(clock.clone());
@@ -1001,6 +1082,14 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // `Ran` is made only from `Program`, whose every constructor is a manifest refusal; a trap
     // in the program's own process is the run loop's words, run_loop.rs `LoopError`.)
     match command(cx, &args, &fs, env.as_ref(), net.as_ref(), &host, clock, &mut rng, &out, &err, &mut phases, heap) {
+        Err(error) if interrupted_by(&error).is_some() => {
+            let by = interrupted_by(&error).unwrap_or(bstd::procs::By::Interrupt);
+            if err.is_terminal() {
+                let _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
+            }
+            bstd::error::ignored(error, Ignore::Interrupted);
+            Ok(Status(128 + by.number()))
+        }
         Err(error) if matches!(error, CliError::UsageText(_) | CliError::NoSuchCommand { .. }) => {
             let exit = if starts_a_program { Status(program::NOT_RUN) } else { Status::FAILED };
             match try_write_cli_parse_error(cx, &args, env.as_ref(), &err) {
@@ -1613,6 +1702,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Missing(_)
         | CliError::EnvName(_)
         | CliError::EnvNotAllowed(_) => "io_error",
+        CliError::Interrupted(_) => "interrupted",
         CliError::Changed { .. }
         | CliError::MacroFiles(_)
         | CliError::Leaves(_)
@@ -1637,7 +1727,8 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Lints(_)
         | CliError::Peer(_)
         | CliError::Inspect(_)
-        | CliError::ShellAssets(_) => "command_error",
+        | CliError::ShellAssets(_)
+        | CliError::Signals(_) => "command_error",
     }
 }
 

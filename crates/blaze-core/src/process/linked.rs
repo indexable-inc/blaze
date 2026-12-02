@@ -247,6 +247,9 @@ pub struct LinkedChild {
     #[cfg(target_os = "macos")]
     watch: OwnedFd,
     listed: super::Listed,
+    /// Auto-registered PGID slot (`-pid`) in [`crate::interrupt`] when `own_group` is true;
+    /// cleared before `reap()` so a reused PID is never signalled.
+    interrupt_pgid: Option<crate::interrupt::ChildPgidGuard>,
 }
 
 /// `command` started linked as `link` says: its descriptors given, its group its own where
@@ -397,6 +400,8 @@ impl LinkedChild {
     /// Reaps it, which has exited or was killed: how it ended. Takes the child: once reaped its
     /// pid may be another's, so nothing may signal or wait for it after this.
     fn reap_now(mut self) -> Result<Exit, LinkError> {
+        // Clear interrupt PGID registration BEFORE reaping so a reused PID is never signalled.
+        drop(self.interrupt_pgid.take());
         let (status, _used) = super::reap(self.pid).map_err(|error| self.error(LinkOp::Reap, os_of(&error)))?;
         // Reaped: the drop below kills nothing.
         self.reaped = true;
@@ -416,12 +421,14 @@ impl Drop for LinkedChild {
     /// an error: a reap that fails leaves it listed, abandoned, for a stall report to name.
     fn drop(&mut self) {
         if self.reaped {
+            drop(self.interrupt_pgid.take());
             return;
         }
         let target = if self.own_group { -self.pid } else { self.pid };
         // The pid is unreaped (`reaped` is false), so it and its group are this process's
         // child's. Drop cannot return the kill's error; the reap below says whether it ended.
         _ = signal::kill(target, SIGKILL);
+        drop(self.interrupt_pgid.take());
         if super::reap(self.pid).is_ok() {
             self.reaped = true;
         }

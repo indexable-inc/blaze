@@ -66,8 +66,8 @@ pub(crate) const TOP_SLOWEST: usize = blaze_screen::MAX_SLOWEST;
 pub(crate) const SLOW_ITEM_MIN_NS: u64 = 200_000_000;
 /// From a stop asked to the process ended, at most (the brief's 2 s).
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(2);
-/// The watcher's wake: a tenth of [`STOP_BOUND`].
-const TICK: Duration = Duration::from_millis(100);
+/// The watcher's wake: responsive enough for live TUI updates and prompt signal observation.
+const TICK: Duration = Duration::from_millis(25);
 /// The status text's most bytes, on the watcher's stack.
 const TEXT: usize = 32 << 10;
 /// The watcher's context's scratch.
