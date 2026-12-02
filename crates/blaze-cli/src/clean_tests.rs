@@ -300,8 +300,9 @@ fn the_checkout_list_is_the_writers_list() {
 }
 
 /// `run`'s writer (engine_start.rs `write_start_profile`, which every `run` and `test` calls after
-/// its start, well or not) and the check's profile, then `clean`: both are blaze's, removed, and
-/// the clean succeeds. Before the one list, `start.txt` was refused by name after any `run`.
+/// its start, well or not — also ensuring `.blaze/.gitignore` exists) and the check's profile,
+/// then `clean`: all three are blaze's, removed, and the clean succeeds. Before the one list,
+/// `start.txt` was refused by name after any `run`.
 #[test]
 fn clean_after_run_removes_the_starts_profile() {
     let io = world(&[("ws/Cargo.toml", "[package]\n"), ("ws/src/main.rs", "fn main() {}\n")]);
@@ -318,7 +319,7 @@ fn clean_after_run_removes_the_starts_profile() {
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, after a run:\n{said}");
     expect_ok(result);
-    assert!(said.starts_with(&format!("removed {}: 2 files, ", WS_BLAZE.as_str())), "{said}");
+    assert!(said.starts_with(&format!("removed {}: 3 files, ", WS_BLAZE.as_str())), "{said}");
     assert!(!there(&io, WS_BLAZE.as_str()));
     assert!(there(&io, "ws/src/main.rs"));
 }

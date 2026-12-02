@@ -25,10 +25,13 @@ so the report (`--stats`) says which item took the time and whether it was busy 
 sampler stack or a guess from a log is a lead. Whenever proposing or reporting an algorithmic
 runtime or memory improvement, state what was wrong in the old algorithm (e.g. `O(N^2)` rescan,
 dense matrix over a sparse graph, or repeated per-instance work) and the exact replacement
-algorithm/data structure and its complexity alongside the before and after spans. Every throughput
-or latency number reported (a benchmark, a commit, a PR, a reply) names its core count and is stated
-per core (`MB/s/core`, `GB/s/core`, `ops/s/core`, `ns/op/core`); an aggregate shows both (`38.7 GB/s
-across 18 cores = 2.15 GB/s/core`), never a bare `MB/s` that hides whether the run was 1 core or 18.
+algorithm/data structure and its complexity alongside the before and after spans. **Always label
+cache state explicitly:** every reported timing, build, test run, or benchmark MUST state whether it
+is **cold** (fresh store/target), **warm no-op**, or **incremental** (naming what was edited), never
+an unlabeled bare duration. Every throughput or latency number reported (a benchmark, a commit, a
+PR, a reply) also names its core count and is stated per core (`MB/s/core`, `GB/s/core`,
+`ops/s/core`, `ns/op/core`); an aggregate shows both (`38.7 GB/s across 18 cores = 2.15 GB/s/core`),
+never a bare `MB/s` that hides whether the run was 1 core or 18.
 
 ## incremental-first (rule 60)
 

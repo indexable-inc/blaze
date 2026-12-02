@@ -3016,7 +3016,7 @@ pub fn canonicalize_instance_key<'a>(
     })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 1";
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 2";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its resolved signature
@@ -3252,23 +3252,38 @@ pub fn analyze_witness_free_text<'a>(
     }
     pos += 2; // past `fn <name>`
 
-    // Extract own generic parameter names from `<...>`.
-    let mut own_names: AVec<'_, Option<&str>> = Vec::with_capacity_in(own_count, scratch);
+    // Extract own generic parameter names, declaration indices, and inline bound spans from `<...>`.
+    let mut own_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(own_count, scratch);
+    let mut gen_span: Option<(usize, usize)> = None;
     if pos < toks.len() && toks[pos].0 == "<" {
-        let Some(gen_end) = parse_own_generic_names(toks.as_slice(), pos, &mut own_names) else {
+        let gen_start = pos;
+        let Some(gen_end) = parse_own_generic_names(toks.as_slice(), gen_start, &mut own_params) else {
             fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
             return Ok(usage);
         };
+        gen_span = Some((gen_start, gen_end));
         pos = gen_end + 1;
     }
-    if own_names.len() != own_count {
+    if own_params.len() != own_count {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
-    for (idx, name_opt) in own_names.iter().enumerate() {
-        if name_opt.is_none() {
+    for (idx, param) in own_params.iter().enumerate() {
+        let Some(t_name) = param.name else {
             usage[parent_count + idx] |= ParamUse::CONST_PARAM;
+            continue;
+        };
+        if let Some((gen_start, gen_end)) = gen_span {
+            let suffix = &toks[param.decl_idx + 1..param.suffix_end];
+            let mentioned_elsewhere = (gen_start + 1..gen_end)
+                .any(|k| k != param.decl_idx && toks[k].0 == t_name);
+            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
+                usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+            }
         }
+    }
+    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+        return Ok(usage);
     }
 
     // Parse parameter list `(...)` aligned with `sig.inputs`.
@@ -3307,6 +3322,23 @@ pub fn analyze_witness_free_text<'a>(
     if body_start <= params_end || toks[params_end + 1..body_start].iter().any(|(t, _)| *t == "{") {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
+    }
+    // Any own type param mentioned in the `where` clause may participate in trait bounds,
+    // associated-type projections, or coercion/drop obligations (`I: IntoIterator<Item = P>`,
+    // `F: FnOnce() -> C`, `U: Into<T>`, `T: Drop`), so keep it Concrete.
+    if let Some(where_rel) = toks[params_end + 1..body_start].iter().position(|(t, _)| *t == "where") {
+        let where_toks = &toks[params_end + 1 + where_rel + 1..body_start];
+        for (idx, param) in own_params.iter().enumerate() {
+            let Some(t_name) = param.name else {
+                continue;
+            };
+            if where_toks.iter().any(|(t, _)| *t == t_name) {
+                usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+            }
+        }
+        if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+            return Ok(usage);
+        }
     }
     let body = &toks[body_start + 1..body_end];
 
@@ -3361,7 +3393,7 @@ pub fn analyze_witness_free_text<'a>(
         if level == CanonLevel::Concrete {
             continue;
         }
-        let Some(t_name) = own_names[p - parent_count] else {
+        let Some(t_name) = own_params[p - parent_count].name else {
             usage[p] |= ParamUse::CONST_PARAM;
             continue;
         };
@@ -3480,7 +3512,7 @@ pub fn analyze_witness_free_text<'a>(
                     idx,
                     is_raw,
                     parent_count,
-                    own_names.as_slice(),
+                    own_params.as_slice(),
                     usage.as_slice(),
                     output_thin_ptr,
                 ) {
@@ -3569,7 +3601,12 @@ fn witness_free_walk_sig_ty(
             }
             PNode::Adt(k, l) => {
                 let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
-                let next_ctx = if ctx == WalkCtx::Phantom || (allow_phantom && ctx == WalkCtx::ByValue && phantom_data == Some(k)) {
+                let is_direct_phantom = allow_phantom
+                    && ctx == WalkCtx::ByValue
+                    && phantom_data == Some(k)
+                    && args.len() == 1
+                    && matches!(tys.node(args[0]), Ok(PNode::Param(_)));
+                let next_ctx = if is_direct_phantom {
                     WalkCtx::Phantom
                 } else {
                     WalkCtx::Concrete
@@ -3582,17 +3619,22 @@ fn witness_free_walk_sig_ty(
             | PNode::Record(_, l)
             | PNode::Union(l)
             | PNode::FnPtr(l, _)
-            | PNode::FnDef(_, l)
-            | PNode::Alias { args: l, .. }
+            | PNode::FnDef(_, l) => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                for &child in items {
+                    stack.push((child, next_ctx));
+                }
+            }
+            PNode::Alias { args: l, .. }
             | PNode::Opaque(_, l)
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l)
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. } => {
                 let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
                 for &child in items {
-                    stack.push((child, next_ctx));
+                    stack.push((child, WalkCtx::Concrete));
                 }
             }
             PNode::Array(elem, len) => {
@@ -3617,17 +3659,15 @@ fn witness_free_walk_sig_ty(
                 stack.push((cty, next_ctx));
             }
             PNode::ExProj { args, term, .. } => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
                 let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
                 for &child in items {
-                    stack.push((child, next_ctx));
+                    stack.push((child, WalkCtx::Concrete));
                 }
-                stack.push((term, next_ctx));
+                stack.push((term, WalkCtx::Concrete));
             }
             PNode::Future(_, a, b) => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((a, next_ctx));
-                stack.push((b, next_ctx));
+                stack.push((a, WalkCtx::Concrete));
+                stack.push((b, WalkCtx::Concrete));
             }
         }
     }
@@ -3677,10 +3717,51 @@ fn find_matching_open_brace(toks: &[(&str, parser::SyntaxKind)], close_idx: usiz
     None
 }
 
+#[derive(Clone, Copy)]
+struct OwnGenericParam<'t> {
+    name: Option<&'t str>,
+    decl_idx: usize,
+    suffix_end: usize,
+}
+
+fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
+    use parser::SyntaxKind;
+
+    if suffix.is_empty() {
+        return true;
+    }
+    if suffix[0].0 != ":" {
+        return false;
+    }
+    let mut i = 1usize;
+    let mut saw_bound = false;
+    while i < suffix.len() {
+        if saw_bound {
+            if suffix[i].0 != "+" {
+                return false;
+            }
+            i += 1;
+            if i == suffix.len() {
+                return true;
+            }
+        }
+        if suffix[i].1 == SyntaxKind::LIFETIME_IDENT {
+            i += 1;
+            saw_bound = true;
+        } else if suffix[i].0 == "?" && suffix.get(i + 1).map(|(t, _)| *t) == Some("Sized") {
+            i += 2;
+            saw_bound = true;
+        } else {
+            return false;
+        }
+    }
+    saw_bound
+}
+
 fn parse_own_generic_names<'t>(
     toks: &[(&'t str, parser::SyntaxKind)],
     open_angle: usize,
-    out: &mut AVec<'_, Option<&'t str>>,
+    out: &mut AVec<'_, OwnGenericParam<'t>>,
 ) -> Option<usize> {
     use parser::SyntaxKind;
 
@@ -3692,14 +3773,21 @@ fn parse_own_generic_names<'t>(
     let mut bracket_depth: usize = 0;
     let mut brace_depth: usize = 0;
     let mut at_param_start = true;
+    let mut open_last_param: Option<usize> = None;
     let mut i = open_angle + 1;
     while i < toks.len() {
         let (t, kind) = toks[i];
         if angle_depth == 1 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
             if t == ">" && !matches!(toks[i - 1].0, "-" | "=") {
+                if let Some(idx) = open_last_param.take() {
+                    out[idx].suffix_end = i;
+                }
                 return Some(i);
             }
             if t == "," {
+                if let Some(idx) = open_last_param.take() {
+                    out[idx].suffix_end = i;
+                }
                 at_param_start = true;
                 i += 1;
                 continue;
@@ -3715,11 +3803,13 @@ fn parse_own_generic_names<'t>(
                     i += 1;
                     continue;
                 } else if t == "const" {
-                    out.push(None);
+                    out.push(OwnGenericParam { name: None, decl_idx: i, suffix_end: i });
                     i += 1;
                     continue;
                 } else if kind == SyntaxKind::IDENT {
-                    out.push(Some(t));
+                    let idx = out.len();
+                    out.push(OwnGenericParam { name: Some(t), decl_idx: i, suffix_end: i });
+                    open_last_param = Some(idx);
                     i += 1;
                     continue;
                 } else {
@@ -3740,6 +3830,9 @@ fn parse_own_generic_names<'t>(
             {
                 angle_depth = angle_depth.checked_sub(1)?;
                 if angle_depth == 0 {
+                    if let Some(idx) = open_last_param.take() {
+                        out[idx].suffix_end = i;
+                    }
                     return Some(i);
                 }
             }
@@ -3847,17 +3940,43 @@ fn is_let_discard_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
 }
 
 fn is_let_discard_prefix(body: &[(&str, parser::SyntaxKind)], end_idx: usize) -> bool {
+    use parser::SyntaxKind;
+
+    if end_idx >= body.len() {
+        return false;
+    }
+    // Walk backwards over a strict cast chain `<path> (as (* (const | mut))? <path>)*`
+    // and require it to begin immediately after a statement-leading `let _ =`.
     let mut k = end_idx;
-    while k > 0 {
-        if matches!(body[k].0, ";" | "{" | "}" | "(" | ")" | "[" | "]" | ",") {
+    loop {
+        if body[k].1 != SyntaxKind::IDENT {
             return false;
         }
-        if k >= 3 && body[k - 3].0 == "let" && body[k - 2].0 == "_" && body[k - 1].0 == "=" {
-            return true;
+        while k >= 3
+            && body[k - 1].0 == ":"
+            && body[k - 2].0 == ":"
+            && body[k - 3].1 == SyntaxKind::IDENT
+        {
+            k -= 3;
         }
-        k -= 1;
+        if k >= 2 && body[k - 1].0 == ":" && body[k - 2].0 == ":" {
+            k -= 2;
+        }
+        if k >= 3 && body[k - 3].0 == "let" && body[k - 2].0 == "_" && body[k - 1].0 == "=" {
+            return k == 3 || matches!(body[k - 4].0, ";" | "{" | "}");
+        }
+        if k >= 4
+            && body[k - 3].0 == "as"
+            && body[k - 2].0 == "*"
+            && matches!(body[k - 1].0, "const" | "mut")
+        {
+            k -= 4;
+        } else if k >= 2 && body[k - 1].0 == "as" {
+            k -= 2;
+        } else {
+            return false;
+        }
     }
-    false
 }
 
 fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
@@ -3899,7 +4018,7 @@ fn is_safe_ptr_cast_chain(
     var_idx: usize,
     start_is_raw: bool,
     parent_count: usize,
-    own_names: &[Option<&str>],
+    own_params: &[OwnGenericParam<'_>],
     usage: &[ParamUse],
     output_thin_ptr: Option<(usize, bool)>,
 ) -> bool {
@@ -3956,10 +4075,10 @@ fn is_safe_ptr_cast_chain(
             return true;
         }
         // Check if `pt` is a non-Concrete candidate own type param of this function.
-        let found_param = own_names
+        let found_param = own_params
             .iter()
             .enumerate()
-            .find_map(|(idx, n)| (*n == Some(pt)).then_some(parent_count + idx));
+            .find_map(|(idx, p)| (p.name == Some(pt)).then_some(parent_count + idx));
         let Some(qp) = found_param else {
             return false;
         };
@@ -7411,6 +7530,7 @@ mod tests {
         let mut t = PortableTys::new_in(alloc);
         let p0 = t.intern(PNode::Param(0)).unwrap();
         let p1 = t.intern(PNode::Param(1)).unwrap();
+        let p3 = t.intern(PNode::Param(3)).unwrap();
         let ref_p0 = t.intern(PNode::Ref(Mutbl::Not, p0)).unwrap();
         let ref_p1 = t.intern(PNode::Ref(Mutbl::Not, p1)).unwrap();
         let ptr_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
@@ -7422,6 +7542,8 @@ mod tests {
         let bool_ty = t.intern(PNode::Bool).unwrap();
         let p0_list = t.intern_list(&[p0]).unwrap();
         let phantom_p0 = t.intern(PNode::Adt(phantom_k, p0_list)).unwrap();
+        let ptr_p0_list = t.intern_list(&[ptr_p0]).unwrap();
+        let phantom_ptr_p0 = t.intern(PNode::Adt(phantom_k, ptr_p0_list)).unwrap();
 
         let t_view = t.view();
         fn mk_sig<'a>(
@@ -7633,5 +7755,144 @@ mod tests {
         )
         .unwrap();
         assert_eq!(u_byval[0].level(), CanonLevel::Concrete, "by-value param is not witness-free");
+
+        // Regression 1: Inline assoc-type bound (`B` bound inline & referenced in `I`'s bound).
+        let in_exact = [p1];
+        let s_exact = mk_sig(t_view, 0, 2, &in_exact, u64_ty);
+        let u_exact = analyze_witness_free_text(
+            &s_exact,
+            Abi::Rust,
+            false,
+            "fn exact<B: AsRef<[u8]>, I: IntoIterator<Item = B>>(it: I) -> u64 { helper(it) }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_exact[0].level(), CanonLevel::Concrete, "inline-bounded B must stay Concrete");
+        assert_eq!(u_exact[1].level(), CanonLevel::Concrete, "inline-bounded I must stay Concrete");
+
+        // Regression 2: Unbounded `B` referenced in another param's inline bound (`Item = B`).
+        let u_exact2 = analyze_witness_free_text(
+            &s_exact,
+            Abi::Rust,
+            false,
+            "fn exact2<B, I: IntoIterator<Item = B>>(it: I) -> u64 { helper(it) }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_exact2[0].level(), CanonLevel::Concrete, "B referenced in I's inline bound must stay Concrete");
+        assert_eq!(u_exact2[1].level(), CanonLevel::Concrete, "I with inline bound must stay Concrete");
+
+        // Regression 3: `where`-clause assoc-type bound (`I: IntoIterator<Item = P>, P: AsRef<[u8]>`).
+        let in_compile = [p0];
+        let s_compile = mk_sig(t_view, 0, 2, &in_compile, u64_ty);
+        let u_compile = analyze_witness_free_text(
+            &s_compile,
+            Abi::Rust,
+            false,
+            "fn compile<I, P>(patterns: I) -> u64 where I: IntoIterator<Item = P>, P: AsRef<[u8]> { build_trie(patterns) }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_compile[0].level(), CanonLevel::Concrete, "where-bounded I must stay Concrete");
+        assert_eq!(u_compile[1].level(), CanonLevel::Concrete, "where-bounded P must stay Concrete");
+
+        // Regression 4: `where`-clause `FnOnce() -> C` on an impl method (`parent_count = 2`).
+        let in_with_ctx = [p0, p3];
+        let mut s_with_ctx = mk_sig(t_view, 2, 2, &in_with_ctx, u64_ty);
+        s_with_ctx.self_param = true;
+        let u_with_ctx = analyze_witness_free_text(
+            &s_with_ctx,
+            Abi::Rust,
+            true,
+            "fn with_context<C, F>(self, context: F) -> u64 where C: Display + Send + Sync + 'static, F: FnOnce() -> C { ext_context(context()) }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_with_ctx[2].level(), CanonLevel::Concrete, "where-bounded C in FnOnce() -> C must stay Concrete");
+        assert_eq!(u_with_ctx[3].level(), CanonLevel::Concrete, "where-bounded F must stay Concrete");
+
+        // Regression 5: `OpaquePtr` + inline `Deref<Target = T>` coercion and `where U: Into<T>, T: Drop`.
+        let in_deref_sel = [bool_ty, ref_p0, ref_p1];
+        let s_deref_sel = mk_sig(t_view, 0, 2, &in_deref_sel, ref_p0);
+        let u_deref_sel = analyze_witness_free_text(
+            &s_deref_sel,
+            Abi::Rust,
+            false,
+            "fn f<T, U: Deref<Target = T>>(c: bool, p: &T, q: &U) -> &T { if c { p } else { q } }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_deref_sel[0].level(), CanonLevel::Concrete, "T referenced in U: Deref<Target = T> must stay Concrete");
+        assert_eq!(u_deref_sel[1].level(), CanonLevel::Concrete, "U: Deref<Target = T> must stay Concrete");
+
+        let in_where_drop = [ref_p0, p1];
+        let s_where_drop = mk_sig(t_view, 0, 2, &in_where_drop, usize_ty);
+        let u_where_drop = analyze_witness_free_text(
+            &s_where_drop,
+            Abi::Rust,
+            false,
+            "fn f<T, U>(p: &T, u: U) -> usize where U: Into<T>, T: Drop { let _ = u.into(); p as *const T as usize }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_where_drop[0].level(), CanonLevel::Concrete, "T in where U: Into<T>, T: Drop must stay Concrete");
+        assert_eq!(u_where_drop[1].level(), CanonLevel::Concrete, "U in where U: Into<T> must stay Concrete");
+
+        // Regression 6: Nested `PhantomData<*const T>` passed to callee must stay Concrete.
+        let in_nested_phantom = [phantom_ptr_p0, u64_ty];
+        let s_nested_phantom = mk_sig(t_view, 0, 1, &in_nested_phantom, u64_ty);
+        let u_nested_phantom = analyze_witness_free_text(
+            &s_nested_phantom,
+            Abi::Rust,
+            false,
+            "fn sneaky_nested<T>(p: PhantomData<*const T>, x: u64) -> u64 { reflect(p); x }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(
+            u_nested_phantom[0].level(),
+            CanonLevel::Concrete,
+            "nested PhantomData<*const T> must stay Concrete"
+        );
+
+        // Regression 7: `let _ = q == p as *const T;` must not be accepted as a discard cast chain.
+        let u_let_eq = analyze_witness_free_text(
+            &s_ptr_addr,
+            Abi::Rust,
+            false,
+            "fn f<T>(p: &T) -> usize { let _ = q == p as *const T; 0 }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_let_eq[0].level(), CanonLevel::Concrete, "let _ = q == p as *const T must stay Concrete");
+
+        // Regression 8 (positive control): trivial `?Sized` bound still canonicalizes to `OpaquePtr`.
+        let u_unsized = analyze_witness_free_text(
+            &s_ptr_addr,
+            Abi::Rust,
+            false,
+            "fn ptr_addr_unsized<T: ?Sized>(p: &T) -> usize { p as *const T as usize }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_unsized[0].level(), CanonLevel::OpaquePtr, "trivial T: ?Sized bound must stay OpaquePtr");
     }
 }

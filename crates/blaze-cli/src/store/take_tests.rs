@@ -790,7 +790,10 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
         None,
         SingleflightConfig::USUAL,
     );
-    assert!(matches!(res1, Err(TakeError::Pack(_))), "tampered pack index must be refused, got {res1:?}");
+    assert!(
+        matches!(res1, Err(TakeError::Read(Unfetched::Refused(Refused::Digest { .. })))),
+        "tampered pack index must be refused with Refused::Digest, got {res1:?}"
+    );
 
     // 2. Restore pack index, corrupt 1 byte of a wire segment `segz-<hex64>` -> refused!
     dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&pack_sealed.bytes)).expect("restore pack");

@@ -3,7 +3,7 @@
 //! `struct statfs`, macOS's `getattrlistbulk`, clones and `fcntl` structs, Linux's
 //! `posix_fadvise`, `posix_fallocate` and `mount`, the extended attributes, and the typed calls
 //! the shared (`cfg(unix)`) code uses on both systems: [`stat_fd`], [`stat_at`],
-//! [`change_mode`], [`rename_at`], [`unlink_at`].
+//! [`change_mode`], [`change_mode_at`], [`rename_at`], [`unlink_at`].
 
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
@@ -440,6 +440,19 @@ pub fn change_mode(fd: Fd, mode: mode_t) -> Result<(), Errno> {
     return said(unsafe { crate::macos::cold::fchmod(fd.raw(), mode) }).map(drop);
 }
 
+/// `fchmodat(dir, path, mode, 0)`: the permissions of `path` under `dir` set without opening the
+/// path (so it works on Unix domain sockets and other non-openable nodes). [`Errno::NoEnt`],
+/// [`Errno::Perm`], [`Errno::NotDir`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn change_mode_at(dir: Fd, path: Path<'_>, mode: mode_t) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::fchmodat(dir, path, mode);
+    // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep.
+    #[cfg(target_os = "macos")]
+    return said(unsafe { crate::macos::cold::fchmodat(dir.raw(), path.as_ptr().cast(), mode, 0) }).map(drop);
+}
+
 /// `fchmod` (sys/stat.h), from the table of calls found at first use. On Linux the call is
 /// `crate::linux::fchmod`; on both, [`change_mode`].
 /// replaces libc::fchmod
@@ -447,7 +460,8 @@ pub fn change_mode(fd: Fd, mode: mode_t) -> Result<(), Errno> {
 pub use crate::macos::cold::fchmod;
 
 /// `fchmodat` (sys/stat.h), from the table of calls found at first use:
-/// `int fchmodat(int dir, const char *path, mode_t mode, int flags)`.
+/// `int fchmodat(int dir, const char *path, mode_t mode, int flags)`. On Linux the call is
+/// `crate::linux::fchmodat`; on both, [`change_mode_at`].
 /// replaces libc::fchmodat
 #[cfg(target_os = "macos")]
 pub use crate::macos::cold::fchmodat;

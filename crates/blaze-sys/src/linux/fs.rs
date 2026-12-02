@@ -1123,6 +1123,20 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
     raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), mode as usize) }).map(|_| ())
 }
 
+/// `fchmodat`: the permission bits of `path` (in `dir`) set to `mode` (`0o7777` at most), without
+/// opening the path (so it works on Unix domain sockets and other non-openable nodes).
+/// replaces libc::syscall(libc::SYS_fchmodat) (as blaze_sys::linux::fchmodat(dir: Fd, Path, mode); returns Result<(), Errno>)
+/// replaces libc::SYS_fchmodat
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
+    // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
+    raw::check(unsafe {
+        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr() as usize, mode as usize)
+    })
+    .map(|_| ())
+}
+
 /// One of the two times a [`utimensat`] sets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileTime {

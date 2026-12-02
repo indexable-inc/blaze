@@ -72,6 +72,7 @@
 //! replaces libc::SYS_symlinkat: nr::SYMLINKAT; replaces libc::syscall(libc::SYS_symlinkat) by linux::symlinkat
 //! replaces libc::SYS_readlinkat: nr::READLINKAT; replaces libc::syscall(libc::SYS_readlinkat) by linux::readlinkat
 //! replaces libc::SYS_fchmod: nr::FCHMOD; replaces libc::syscall(libc::SYS_fchmod) by linux::fchmod
+//! replaces libc::SYS_fchmodat: nr::FCHMODAT; replaces libc::syscall(libc::SYS_fchmodat) by linux::fchmodat
 //! replaces libc::SYS_utimensat: nr::UTIMENSAT; replaces libc::syscall(libc::SYS_utimensat) by linux::utimensat
 //! replaces libc::SYS_fstatfs: nr::FSTATFS; replaces libc::syscall(libc::SYS_fstatfs) by linux::fstatfs
 //! replaces libc::SYS_statfs: nr::STATFS; replaces libc::syscall(libc::SYS_statfs) by linux::task::statfs
@@ -228,6 +229,7 @@ numbers! {
     SYMLINKAT           = 266,    36;
     READLINKAT          = 267,    78;
     FCHMOD              = 91,     52;
+    FCHMODAT            = 268,    53;
     UTIMENSAT           = 280,    88;
     FSTATFS             = 138,    44;
     FLOCK               = 73,     32;

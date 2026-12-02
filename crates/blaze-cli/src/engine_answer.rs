@@ -2803,7 +2803,7 @@ pub(crate) fn insert_changed_reader_bloom(
     bloom: blaze_engine::ModBloom,
 ) -> Result<bool, PagesError> {
     let want = (bloom != blaze_engine::ModBloom::ALL).then_some(bloom);
-    if answer.work().is_some()
+    if (answer.work().is_some() || answer.stored().is_some())
         && let Some(last) = stored
     {
         let prev = last.reader_bloom(cell, reader)?;

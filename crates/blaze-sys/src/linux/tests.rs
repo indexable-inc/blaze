@@ -125,6 +125,7 @@ fn the_number_table_is_libcs() {
         ("SYMLINKAT", libc::SYS_symlinkat),
         ("READLINKAT", libc::SYS_readlinkat),
         ("FCHMOD", libc::SYS_fchmod),
+        ("FCHMODAT", libc::SYS_fchmodat),
         ("UTIMENSAT", libc::SYS_utimensat),
         ("FSTATFS", libc::SYS_fstatfs),
         ("FLOCK", libc::SYS_flock),

@@ -23,13 +23,13 @@ use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{CodeRecord, CodeView, NO_TARGET, PositionPart, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
 use blaze_core::lock::Lock as BlazeLock;
 use blaze_emit::{Isa, Os};
-use blaze_export::{Data, DataPlace, DataWord, Entry, Function, Panic as ExportPanic, Platform, ProgramIn, SequentialExportRunner, Tier, TlsRuntime};
+use blaze_export::{Data, DataPlace, DataWord, Entry, ExportRunner, Function, Panic as ExportPanic, Platform, ProgramIn, SequentialExportRunner, Tier, TlsRuntime};
 use blaze_fetch::{FileBytes, PackView};
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
-use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Grant, Pending, RowKind, Scratch as WalkScratch, Stepped, Walk};
-use blaze_ladder::code_records::{Builder, CodeStore, MemoryStore, Settings, TierName, make_getter_entry, statics};
+use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Grant, Make, Pending, Read as BodyRead, RowKind, Scratch as WalkScratch, Stepped, Walk, each_item};
+use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, EntryView, MemoryStore, Settings, StoreError, TierName, make_getter_entry, statics};
 use blaze_ladder::crates::DirShelf;
 use blaze_ladder::front2::body_host::Sourced;
 use blaze_ladder::front2::keys::checker_of;
@@ -117,21 +117,98 @@ fn native_sysroot_dir_name<'a>(
 /// acquires this lock.
 static SYSROOT_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+type SharedEntryBytes = OwnArc<[u8], SharedAlloc<'static>>;
+
+struct SharedNativeCodeInner {
+    entries: Map<CodeKey, SharedEntryBytes, FixedState, SharedAlloc<'static>>,
+    pointers: Map<CodeKey, CodeKey, FixedState, SharedAlloc<'static>>,
+    verified: Set<(CodeKey, CodeKey), FixedState, SharedAlloc<'static>>,
+}
+
+/// Thread-safe, wave-scoped cache of pure host-toolchain (`core`/`alloc`/`std`/`proc_macro`)
+/// compiled [`CodeRecord`] entries shared across all build scripts and proc macros compiled in
+/// the same command wave (dropped when the wave ends; zero cross-command state, Rule 51).
+struct SharedNativeCodeCache {
+    inner: BlazeLock<SharedNativeCodeInner>,
+    shared: SharedAlloc<'static>,
+}
+
+impl SharedNativeCodeCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            inner: BlazeLock::new(
+                "native_compile.wave.shared_code",
+                SharedNativeCodeInner {
+                    entries: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    pointers: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    verified: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                },
+            ),
+            shared,
+        }
+    }
+
+    fn get_entry(&self, key: CodeKey) -> Option<SharedEntryBytes> {
+        let guard = self.inner.lock();
+        guard.entries.get(&key).map(OwnArc::clone)
+    }
+
+    fn pointed(&self, key: CodeKey) -> Option<CodeKey> {
+        let guard = self.inner.lock();
+        guard.pointers.get(&key).copied()
+    }
+
+    fn is_verified(&self, key: CodeKey, under: CodeKey) -> bool {
+        let guard = self.inner.lock();
+        guard.verified.contains(&(key, under))
+    }
+
+    fn put(&self, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock();
+        if let Some(existing) = guard.entries.get(&key) {
+            return if existing.as_ref() == bytes {
+                Ok(())
+            } else {
+                Err(StoreError::TwoValues { key })
+            };
+        }
+        let stored = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(bytes, self.shared);
+        guard.entries.insert(key, stored);
+        Ok(())
+    }
+
+    fn point(&self, key: CodeKey, content: CodeKey) {
+        let mut guard = self.inner.lock();
+        guard.pointers.insert(key, content);
+        guard.verified.insert((key, content));
+    }
+}
+
 /// Active-wave shared front-end handle held via `Weak` ONLY while at least one
 /// `native_module_compile` call in the same command wave is running (Rule 51, Rule 70): when the
 /// last concurrent build-script / proc-macro compile finishes, strong count hits 0 and 100% of
 /// memory is reclaimed immediately before `Stage::Names` begins.
 pub(crate) struct NativeWaveCache {
     shared_front: SharedLazyFrontHandle,
+    /// Shared compiled host-toolchain (`CodeClass::Toolchain`) code records reused across all
+    /// build scripts and proc macros in this active command wave (Rule 21, Rule 51).
+    shared_code: SharedNativeCodeCache,
     /// Lazily initialized [`ScriptRuntime`] reused across all dependency build-script runs in this
     /// active command wave (dropped when the wave ends; zero cross-command state, Rule 51).
     script_runtime: BlazeLock<Option<(PathBuf, Arc<ScriptRuntime>)>>,
 }
 
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<SharedNativeCodeCache>();
+    assert_sync::<NativeWaveCache>();
+};
+
 impl NativeWaveCache {
     fn new_in(shared: SharedAlloc<'static>) -> Self {
         Self {
             shared_front: Arc::new_in(SharedLazyFront::new_in(shared), shared),
+            shared_code: SharedNativeCodeCache::new_in(shared),
             script_runtime: BlazeLock::new("native_compile.wave.script_runtime", None),
         }
     }
@@ -3361,9 +3438,9 @@ fn compile_unit_in<'a>(
     let records: &'a Records<'a> =
         frame.alloc(Records::new(keys_slice, worker_load, log, frame, alloc));
 
-    let worker_budget = worker_budget_override.unwrap_or_else(|| {
-        usize::try_from(cx.workers()).unwrap_or(1).min(8)
-    });
+    let worker_budget = worker_budget_override
+        .unwrap_or_else(|| usize::try_from(cx.workers()).unwrap_or(1))
+        .clamp(1, crate::parallel_walk::MAX_WORKERS);
 
     let bytes = emit_native_from_records(
         cx,
@@ -3393,23 +3470,499 @@ fn compile_unit_in<'a>(
     Ok(CompiledNative { bytes, macros: exported_macros })
 }
 
-/// Ephemeral `BodyIds` for on-demand self-compilation: every row is unkeyed and lowered directly
-/// into the in-memory `MemoryStore` + `entries` slab (zero persistent CAS dependency).
-struct UnkeyedBodyIds;
+const NATIVE_TC_FACT_DOMAIN: &str = "blaze-cli native wave toolchain fact 1";
+const NATIVE_TC_DIGEST_DOMAIN: &str = "blaze-cli native wave toolchain digest 1";
+const NATIVE_TC_BODY_DOMAIN: &str = "blaze-cli native wave toolchain body 1";
+const NATIVE_PROG_CRATE_FACT_DOMAIN: &str = "blaze-cli native wave program crate fact 1";
 
-impl BodyIds for UnkeyedBodyIds {
+#[inline]
+fn item_crate_prefix(item: ItemKey) -> [u8; 8] {
+    let b = item.0.to_be_bytes();
+    [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+/// [`BodyIds`] for on-demand native build-script and proc-macro self-compilation (Rule 21):
+///
+/// - **Host toolchain crates (`krate` in `lang_crates`, i.e. `krate >= tc_base`)** receive
+///   deterministic keys covering `(host_triple, tc_id, producers, builder.edition, crate_key, item)`
+///   with one immutable wave-scoped `toolchain_read`, so compiled `core`/`alloc`/`std`/`proc_macro`
+///   machine code is shared across every build script and proc macro in the wave.
+/// - **Non-toolchain crates (`krate < tc_base`: build script, proc macro, host deps, shim)** stay
+///   unkeyed (`reads: &[]`), so they are always compiled fresh per module with zero stale-cache risk.
+struct NativeToolchainBodyIds<'a> {
+    /// Sorted by 8-byte crate prefix: `(prefix, crate_key, is_toolchain)`.
+    crates: AVec<'a, ([u8; 8], CrateItemKey, bool)>,
+    tc_id: ToolchainId,
+    producers_digest: ContentId,
+    toolchain_read: BodyRead,
+}
+
+impl<'a> NativeToolchainBodyIds<'a> {
+    fn new(
+        keys: &[CrateItemKey],
+        lang_crates: &[usize],
+        tc_id: ToolchainId,
+        producers: &Producers,
+        builder: &Builder,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let mut crates: AVec<'a, ([u8; 8], CrateItemKey, bool)> =
+            OwnVec::with_capacity_in(keys.len(), alloc);
+        for (idx, &key) in keys.iter().enumerate() {
+            let is_tc = lang_crates.contains(&idx);
+            crates.push((key.prefix(), key, is_tc));
+        }
+        crates.sort_unstable_by_key(|&(prefix, _, _)| prefix);
+
+        let mut prod_h = blaze_ids::Hasher::new(NATIVE_TC_DIGEST_DOMAIN);
+        prod_h.part(crate::graph::TRIPLE.as_bytes());
+        prod_h.part(&tc_id.0);
+        prod_h.id(producers.get::<blaze_ids::producer::Names>().id());
+        prod_h.id(producers.get::<blaze_ids::producer::Expander>().id());
+        prod_h.id(producers.get::<blaze_ids::producer::Lowering>().id());
+        prod_h.id(producers.get::<CodeBuilder>().id());
+        prod_h.id(producers.get::<blaze_ids::producer::Whole>().id());
+        let blaze_ed = match builder.edition.blaze {
+            None => 0u8,
+            Some(ed) => 1u8.saturating_add(ed as u8),
+        };
+        prod_h.part(&[builder.edition.syntax as u8, blaze_ed]);
+        let producers_digest = prod_h.finish();
+
+        let toolchain_read = BodyRead {
+            fact: ContentId::of(NATIVE_TC_FACT_DOMAIN, b"native host toolchain").0,
+            digest: producers_digest.0,
+        };
+        Self { crates, tc_id, producers_digest, toolchain_read }
+    }
+
+    #[inline]
+    fn crate_row(&self, item: ItemKey) -> Option<(CrateItemKey, bool)> {
+        let prefix = item_crate_prefix(item);
+        let idx = self.crates.binary_search_by_key(&prefix, |&(p, _, _)| p).ok()?;
+        let &(_, key, is_tc) = self.crates.get(idx)?;
+        Some((key, is_tc))
+    }
+}
+
+impl BodyIds for NativeToolchainBodyIds<'_> {
     fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        if let Some((crate_key, true)) = self.crate_row(item) {
+            let mut h = blaze_ids::Hasher::new(NATIVE_TC_BODY_DOMAIN);
+            h.id(&self.producers_digest);
+            h.part(&self.tc_id.0);
+            h.id(&crate_key.0);
+            h.part(&item.0.to_be_bytes());
+            return Some(BodyId {
+                key: h.finish(),
+                reads: core::slice::from_ref(&self.toolchain_read),
+            });
+        }
         let mut key = [0u8; 32];
         key[..16].copy_from_slice(&item.0.to_be_bytes());
         Some(BodyId { key: blaze_ids::ContentId(key), reads: &[] })
     }
 
-    fn today(&self, _fact: &[u8; 32]) -> Option<[u8; 32]> {
-        None
+    fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+        (*fact == self.toolchain_read.fact).then_some(self.toolchain_read.digest)
     }
 
-    fn crate_fact(&self, _item: ItemKey) -> Option<blaze_ladder::body_ids::Read> {
-        None
+    fn crate_fact(&self, item: ItemKey) -> Option<BodyRead> {
+        match self.crate_row(item) {
+            Some((_, true)) => Some(self.toolchain_read),
+            Some((crate_key, false)) => Some(BodyRead {
+                fact: ContentId::of(NATIVE_PROG_CRATE_FACT_DOMAIN, &crate_key.0.0).0,
+                digest: crate_key.0.0,
+            }),
+            None => {
+                let prefix = item_crate_prefix(item);
+                Some(BodyRead {
+                    fact: ContentId::of(NATIVE_PROG_CRATE_FACT_DOMAIN, &prefix).0,
+                    digest: ContentId::of(NATIVE_PROG_CRATE_FACT_DOMAIN, &item.0.to_be_bytes()).0,
+                })
+            }
+        }
+    }
+
+    fn class(&self, item: ItemKey) -> CodeClass {
+        match self.crate_row(item) {
+            Some((_, true)) => CodeClass::Toolchain,
+            _ => CodeClass::Program,
+        }
+    }
+}
+
+#[inline]
+fn is_overridable_outside_symbol(name: &str) -> bool {
+    name == "getenv" || name == "rust_begin_unwind" || name.starts_with("__rust_")
+}
+
+fn datum_has_overridable_outside(datum: &DatumView<'_>) -> bool {
+    for i in 0..datum.targets() {
+        let t = datum.target(i);
+        if t.space.is_outside()
+            && datum.name(t.symbol).is_some_and(is_overridable_outside_symbol)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `entry` (already classified `CodeClass::Toolchain` by `Walk`) touches ONLY
+/// host-toolchain items across its read list and references no shim-overridable outside symbol
+/// (`getenv`, `rust_begin_unwind`, `__rust_*`), making it 100% sound to share across all build
+/// scripts and proc macros in the same wave (Rule 21).
+fn is_pure_wave_toolchain_entry(entry: &[u8], ids: &dyn BodyIds) -> bool {
+    if entry.starts_with(&statics::STATIC_ENTRY_MAGIC[..]) {
+        let Ok(view) = statics::StaticEntryView::read(entry) else {
+            return false;
+        };
+        if datum_has_overridable_outside(&view.datum) {
+            return false;
+        }
+        let mut ok = true;
+        let vt_ok = view
+            .each_vtable(
+                |_, datum| {
+                    if datum_has_overridable_outside(&datum) {
+                        ok = false;
+                    }
+                    Ok::<(), ()>(())
+                },
+                |_| (),
+            )
+            .is_ok();
+        return vt_ok && ok;
+    }
+    let Ok(view) = EntryView::read(entry) else {
+        return false;
+    };
+    let record = view.record;
+    for i in 0..record.targets() {
+        let t = record.target(i);
+        if t.space.is_outside()
+            && record.name(t.symbol).is_some_and(is_overridable_outside_symbol)
+        {
+            return false;
+        }
+    }
+    let mut vt_ok = true;
+    if view
+        .each_vtable(
+            |_, datum| {
+                if datum_has_overridable_outside(&datum) {
+                    vt_ok = false;
+                }
+                Ok::<(), ()>(())
+            },
+            |_| (),
+        )
+        .is_err()
+        || !vt_ok
+    {
+        return false;
+    }
+    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    for row in view.reads() {
+        let Ok((question, _)) = row else {
+            return false;
+        };
+        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let Some(q_name) = question.get(9..) else {
+            return false;
+        };
+        let mut all_tc = true;
+        if each_item(q_name, |item| {
+            if is_drop_impl && item == ItemKey(0) {
+                return;
+            }
+            if all_tc && ids.class(item) != CodeClass::Toolchain {
+                all_tc = false;
+            }
+        })
+        .is_err()
+            || !all_tc
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-compile [`CodeStore`] layering a private `MemoryStore` (for `CodeClass::Program` /
+/// non-shareable entries) over the wave's [`SharedNativeCodeCache`] (for pure host-toolchain
+/// entries), pinning shared hits into `frame` so [`CodeStore::get`] returns `&[u8]` with zero
+/// `unsafe`.
+struct WaveCodeStore<'s, 'a> {
+    local: MemoryStore<'static>,
+    shared: Option<&'s SharedNativeCodeCache>,
+    ids: &'s NativeToolchainBodyIds<'a>,
+    pinned: RefCell<Map<CodeKey, &'a [u8], FixedState, Alloc<'a>>>,
+    shared_puts: Set<CodeKey, FixedState, Alloc<'a>>,
+    frame: &'a Frame,
+}
+
+impl<'s, 'a> WaveCodeStore<'s, 'a> {
+    fn new(
+        shared: Option<&'s SharedNativeCodeCache>,
+        ids: &'s NativeToolchainBodyIds<'a>,
+        frame: &'a Frame,
+        alloc: Alloc<'a>,
+        heap_alloc: Alloc<'static>,
+    ) -> Self {
+        Self {
+            local: MemoryStore::new_in(heap_alloc),
+            shared,
+            ids,
+            pinned: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })),
+            shared_puts: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            frame,
+        }
+    }
+
+    #[inline]
+    fn shared_cache(&self) -> Option<&'s SharedNativeCodeCache> {
+        self.shared
+    }
+
+    #[inline]
+    fn get_pinned(&self, key: CodeKey) -> Option<&'a [u8]> {
+        self.pinned.borrow().get(&key).copied()
+    }
+}
+
+impl CodeStore for WaveCodeStore<'_, '_> {
+    fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
+        if let Some(&bytes) = self.pinned.borrow().get(&key) {
+            return Ok(Some(bytes));
+        }
+        if let Some(bytes) = self.local.get(key)? {
+            return Ok(Some(bytes));
+        }
+        if let Some(shared) = self.shared
+            && let Some(arc) = shared.get_entry(key)
+        {
+            let slice = self.frame.alloc_slice_copy(arc.as_ref());
+            self.pinned.borrow_mut().insert(key, slice);
+            return Ok(Some(slice));
+        }
+        Ok(None)
+    }
+
+    fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        if class == CodeClass::Toolchain
+            && let Some(shared) = self.shared
+            && is_pure_wave_toolchain_entry(bytes, self.ids)
+        {
+            shared.put(key, bytes)?;
+            self.shared_puts.insert(key);
+            return Ok(());
+        }
+        self.local.put(class, key, bytes)
+    }
+
+    fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, StoreError> {
+        if let Some(target) = self.local.pointed(key)? {
+            return Ok(Some(target));
+        }
+        Ok(self.shared.and_then(|shared| shared.pointed(key)))
+    }
+
+    fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
+        if class == CodeClass::Toolchain
+            && let Some(shared) = self.shared
+            && self.shared_puts.contains(&content)
+        {
+            shared.point(key, content);
+            return Ok(());
+        }
+        self.local.point(class, key, content)
+    }
+}
+
+/// [`Make`] wrapper for [`Walk::begin`] that accepts already-verified pure host-toolchain entries
+/// from [`SharedNativeCodeCache`] in O(1) without constructing a coordinator `RecordsProgram` or
+/// re-verifying immutable toolchain read lists serially on the coordinator thread.
+struct WaveVerifier<'m, 'r, 's> {
+    maker: &'m mut Maker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
+    shared: Option<&'s SharedNativeCodeCache>,
+}
+
+impl Make for WaveVerifier<'_, '_, '_> {
+    type Error = RunError;
+    type Grant = SelfCompileGrant;
+
+    fn make(
+        &mut self,
+        grant: &Self::Grant,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.maker.make(grant, tabled, name, entry)
+    }
+
+    fn make_static(
+        &mut self,
+        grant: &Self::Grant,
+        item: ItemKey,
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.maker.make_static(grant, item, entry)
+    }
+
+    fn make_thread_local(
+        &mut self,
+        grant: &Self::Grant,
+        item: ItemKey,
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.maker.make_thread_local(grant, item, entry)
+    }
+
+    fn verify(
+        &mut self,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
+        self.maker.verify(tabled, name, entry)
+    }
+
+    fn verify_keyed(
+        &mut self,
+        key: CodeKey,
+        under: CodeKey,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
+        if self.shared.is_some_and(|cache| cache.is_verified(key, under)) {
+            return Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds));
+        }
+        self.maker.verify_keyed(key, under, tabled, name, entry)
+    }
+}
+
+/// `Cx::scope`-backed parallel [`ExportRunner`] for self-compiled native build-script executables
+/// (`export_par`) and proc-macro shared libraries (`export_dylib_par`): fans out fold hashing,
+/// text copy + ARM64 relocation patching, segment writes, and Mach-O ad-hoc SHA-256 page signing
+/// with zero `unsafe` and bit-for-bit deterministic output (Rule 25).
+struct NativeExportRunner<'c> {
+    cx: &'c bstd::cx::Cx,
+    workers: core::num::NonZeroU32,
+    shared: SharedAlloc<'static>,
+}
+
+impl ExportRunner for NativeExportRunner<'_> {
+    fn for_each_chunk_mut<T: Send, F>(&self, out: &mut [T], min_chunk: usize, f: F)
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let min_chunk = min_chunk.max(1);
+        let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
+        if active <= 1 || out.len() <= min_chunk {
+            if !out.is_empty() {
+                f(0, out);
+            }
+            return;
+        }
+        let max_chunks = (out.len() / min_chunk).max(1);
+        let num_chunks = active.min(max_chunks);
+        if num_chunks <= 1 {
+            f(0, out);
+            return;
+        }
+        let chunk_len = out.len().div_ceil(num_chunks);
+        let f_ref = &f;
+        let scope = self.cx.scope();
+        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+        let mut handles = OwnVec::with_capacity_in(num_chunks, self.shared);
+        let mut rest = out;
+        let mut start = 0usize;
+        while !rest.is_empty() {
+            let take = chunk_len.min(rest.len());
+            let (head, tail) = rest.split_at_mut(take);
+            let chunk_start = start;
+            handles.push(scope.may_overlap(
+                "native export: link chunk worker",
+                1 << 20,
+                move |_worker_cx: &bstd::cx::Cx| -> Result<(), core::convert::Infallible> {
+                    f_ref(chunk_start, head);
+                    Ok(())
+                },
+            ));
+            start = start.saturating_add(take);
+            rest = tail;
+        }
+        for handle in handles {
+            let _ = handle.join(self.cx);
+        }
+        let _ = scope.join(self.cx);
+    }
+
+    fn map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        let num_parts = splits.len().saturating_sub(1);
+        let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
+        if active <= 1 || num_parts <= 1 {
+            SequentialExportRunner.map_splits_mut(buf, splits, results, f);
+            return;
+        }
+        let num_workers = active.min(num_parts);
+        let parts_per_worker = num_parts.div_ceil(num_workers);
+        let f_ref = &f;
+        let scope = self.cx.scope();
+        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+        let mut handles = OwnVec::with_capacity_in(num_workers, self.shared);
+        let mut rest_buf = buf;
+        let mut rest_res = results;
+        let mut w_start = 0usize;
+        while w_start < num_parts {
+            let w_end = w_start.saturating_add(parts_per_worker).min(num_parts);
+            let byte_start = splits.get(w_start).copied().unwrap_or(0);
+            let byte_end = splits.get(w_end).copied().unwrap_or(byte_start);
+            let byte_len = byte_end.saturating_sub(byte_start);
+            let res_len = w_end.saturating_sub(w_start);
+            let (buf_head, buf_tail) = rest_buf.split_at_mut(byte_len);
+            let (res_head, res_tail) = rest_res.split_at_mut(res_len);
+            let part_splits = &splits[w_start..=w_end];
+            let base_part = w_start;
+            handles.push(scope.may_overlap(
+                "native export: link reloc worker",
+                1 << 20,
+                move |_worker_cx: &bstd::cx::Cx| -> Result<(), core::convert::Infallible> {
+                    let mut cur_buf = buf_head;
+                    let mut prev = part_splits.first().copied().unwrap_or(0);
+                    for (local_i, &end) in part_splits.iter().skip(1).enumerate() {
+                        let len = end.saturating_sub(prev);
+                        let (part_slice, tail) = cur_buf.split_at_mut(len);
+                        let val = f_ref(base_part + local_i, part_slice);
+                        if let Some(slot) = res_head.get_mut(local_i) {
+                            *slot = Some(val);
+                        }
+                        cur_buf = tail;
+                        prev = end;
+                    }
+                    Ok(())
+                },
+            ));
+            rest_buf = buf_tail;
+            rest_res = res_tail;
+            w_start = w_end;
+        }
+        for handle in handles {
+            let _ = handle.join(self.cx);
+        }
+        let _ = scope.join(self.cx);
     }
 }
 
@@ -3647,16 +4200,17 @@ fn push_datum<'a>(
     Ok(())
 }
 
-enum WalkRowResult {
+enum WalkRowResult<'a> {
     Entry(OwnVec<u8, SharedAlloc<'static>>),
+    Pinned(&'a [u8]),
     Stub(OwnVec<u8, SharedAlloc<'static>>),
 }
 
-struct NativeSelfWalkHost<'w, 'r> {
+struct NativeSelfWalkHost<'w, 's, 'r, 'a> {
     walk: &'w mut Walk<'static>,
     records: &'r Records<'r>,
-    ids: &'w UnkeyedBodyIds,
-    codes: &'w mut MemoryStore<'static>,
+    ids: &'s NativeToolchainBodyIds<'a>,
+    codes: &'w mut WaveCodeStore<'s, 'a>,
     builder: &'w Builder,
     maker: &'w mut Maker<'r, SelfCompileGrant, SharedTyping<AlwaysCheck>>,
     shared_front: &'w SharedLazyFrontHandle,
@@ -3664,12 +4218,12 @@ struct NativeSelfWalkHost<'w, 'r> {
     root_count: usize,
     done: usize,
     pending: OwnVec<Option<Pending>, SharedAlloc<'static>>,
-    results: OwnVec<Option<WalkRowResult>, SharedAlloc<'static>>,
+    results: OwnVec<Option<WalkRowResult<'a>>, SharedAlloc<'static>>,
     shared: SharedAlloc<'static>,
     heap: &'static blaze_own::Heap,
 }
 
-impl NativeSelfWalkHost<'_, '_> {
+impl NativeSelfWalkHost<'_, '_, '_, '_> {
     fn ensure_row_slots(&mut self) {
         let total = self.walk.len();
         while self.pending.len() < total {
@@ -3679,9 +4233,23 @@ impl NativeSelfWalkHost<'_, '_> {
             self.results.push(None);
         }
     }
+
+    fn record_found(&mut self, row: usize, key: CodeKey) {
+        if let Some(pinned) = self.codes.get_pinned(key) {
+            if let Some(slot) = self.results.get_mut(row) {
+                *slot = Some(WalkRowResult::Pinned(pinned));
+            }
+        } else if let Ok(Some(bytes)) = self.codes.get(key) {
+            let mut owned = OwnVec::with_capacity_in(bytes.len(), self.shared);
+            owned.extend_from_slice(bytes);
+            if let Some(slot) = self.results.get_mut(row) {
+                *slot = Some(WalkRowResult::Entry(owned));
+            }
+        }
+    }
 }
 
-impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHost<'_, '_> {
+impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHost<'_, '_, '_, '_> {
     type Error = SelfCompileError;
 
     fn total_rows(&self) -> usize {
@@ -3701,6 +4269,8 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
         if let Some(prog) = self.maker.program() {
             prog.attach_shared(self.shared_front);
         }
+        let shared_cache = self.codes.shared_cache();
+        let mut verifier = WaveVerifier { maker: self.maker, shared: shared_cache };
         let begun = self
             .walk
             .begin(
@@ -3709,7 +4279,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                 self.codes,
                 self.builder,
                 &self.builder.producer,
-                self.maker,
+                &mut verifier,
                 &EntryForm,
                 WALK_MOST,
                 self.scratch,
@@ -3717,14 +4287,8 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
             .map_err(|e| SelfCompileError::Failed(std::format!("native walk begin: {e}")))?;
         match begun {
             Begun::Stepped(one) => {
-                if let Stepped::Found(key) = one.stepped
-                    && let Ok(Some(bytes)) = self.codes.get(key)
-                {
-                    let mut owned = OwnVec::with_capacity_in(bytes.len(), self.shared);
-                    owned.extend_from_slice(bytes);
-                    if let Some(slot) = self.results.get_mut(row) {
-                        *slot = Some(WalkRowResult::Entry(owned));
-                    }
+                if let Stepped::Found(key) = one.stepped {
+                    self.record_found(row, key);
                 }
                 self.done = self.done.saturating_add(1);
                 Ok(())
@@ -3773,6 +4337,8 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
         self.ensure_row_slots();
         let tabled = self.walk.tabled(row);
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
+        let shared_cache = self.codes.shared_cache();
+        let mut verifier = WaveVerifier { maker: self.maker, shared: shared_cache };
         let begun = self
             .walk
             .begin(
@@ -3781,7 +4347,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
                 self.codes,
                 self.builder,
                 &self.builder.producer,
-                self.maker,
+                &mut verifier,
                 &EntryForm,
                 WALK_MOST,
                 self.scratch,
@@ -3789,14 +4355,8 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
             .map_err(|e| SelfCompileError::Failed(std::format!("native walk begin: {e}")))?;
         match begun {
             Begun::Stepped(one) => {
-                if let Stepped::Found(key) = one.stepped
-                    && let Ok(Some(bytes)) = self.codes.get(key)
-                {
-                    let mut owned = OwnVec::with_capacity_in(bytes.len(), self.shared);
-                    owned.extend_from_slice(bytes);
-                    if let Some(slot) = self.results.get_mut(row) {
-                        *slot = Some(WalkRowResult::Entry(owned));
-                    }
+                if let Stepped::Found(key) = one.stepped {
+                    self.record_found(row, key);
                 }
                 self.done = self.done.saturating_add(1);
                 Ok(crate::parallel_walk::NativeBegin::Done)
@@ -3847,13 +4407,7 @@ impl crate::parallel_walk::NativeWalkHost<SelfCompileGrant, ()> for NativeSelfWa
             }
             Ok(crate::parallel_walk::NativeWorkerSuccess::VerifiedHit { under, .. }) => {
                 let _ = self.walk.abandon::<RunError>(pend);
-                if let Ok(Some(bytes)) = self.codes.get(under) {
-                    let mut owned = OwnVec::with_capacity_in(bytes.len(), self.shared);
-                    owned.extend_from_slice(bytes);
-                    if let Some(slot) = self.results.get_mut(row) {
-                        *slot = Some(WalkRowResult::Entry(owned));
-                    }
-                }
+                self.record_found(row, under);
                 self.done = self.done.saturating_add(1);
                 Ok(())
             }
@@ -3934,9 +4488,9 @@ fn emit_native_from_records<'a, 'p>(
     };
 
     let mut walk = Walk::new_in(heap_alloc);
-    let mut codes = MemoryStore::new_in(heap_alloc);
+    let ids = NativeToolchainBodyIds::new(keys, lang_crates, tc_id, producers, &builder, alloc);
+    let mut codes = WaveCodeStore::new(wave.map(|w| &w.shared_code), &ids, frame, alloc, heap_alloc);
     let mut walk_scratch = WalkScratch::new_in(heap_alloc);
-    let ids = UnkeyedBodyIds;
 
     let (entry, personality, maker_entry, maker_start, shim_override, dylib_exports) = match mode {
         CompileMode::BuildScript => {
@@ -4113,90 +4667,90 @@ fn emit_native_from_records<'a, 'p>(
         };
         let symbol = walk.symbol(row);
         let kind = walk.kind(row);
-        match res {
+        let copied_entry: &'a [u8] = match res {
             WalkRowResult::Stub(stub_bytes) => {
                 let copied: &'a [u8] = bump.alloc_slice_copy(stub_bytes.as_slice());
                 let view = CodeView::read(copied)
                     .map_err(|why| SelfCompileError::Failed(std::format!("decode stub code record: {why}")))?;
                 functions.push(Function { symbol, record: view, tier: Tier::Fast });
+                continue;
             }
-            WalkRowResult::Entry(entry_bytes) => {
-                let copied_entry: &'a [u8] = bump.alloc_slice_copy(entry_bytes.as_slice());
-                let rec_bytes = statics::entry_record(copied_entry)
-                    .map_err(|why| SelfCompileError::Failed(std::format!("decode entry record: {why}")))?;
-                match kind {
-                    RowKind::Instance => {
-                        let raw_view = CodeView::read(rec_bytes)
-                            .map_err(|why| SelfCompileError::Failed(std::format!("decode code record: {why}")))?;
-                        if !has_tls && code_touches_tls(&raw_view, tls_getter_sym, tls_desc_sym) {
-                            has_tls = true;
-                        }
-                        let view = materialize_positionless(
-                            raw_view,
-                            |item, site| records.source_position(item, site, alloc),
-                            bump,
-                        )?;
-                        functions.push(Function { symbol, record: view, tier: Tier::Fast });
-                        statics::each_vtable_datum(
-                            copied_entry,
-                            |vtable_sym, datum_bytes| {
-                                push_datum(
-                                    &mut data,
-                                    &mut seen_data,
-                                    Target { space: Space::Vtable, symbol: vtable_sym },
-                                    datum_bytes,
-                                    bump,
-                                )
-                            },
-                            |why| SelfCompileError::Failed(std::format!("decode vtable entry: {why}")),
-                        )?;
-                    }
-                    RowKind::Static => {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            Target { space: Space::Static, symbol },
-                            rec_bytes,
-                            bump,
-                        )?;
-                        statics::each_vtable_datum(
-                            copied_entry,
-                            |vtable_sym, datum_bytes| {
-                                push_datum(
-                                    &mut data,
-                                    &mut seen_data,
-                                    Target { space: Space::Vtable, symbol: vtable_sym },
-                                    datum_bytes,
-                                    bump,
-                                )
-                            },
-                            |why| SelfCompileError::Failed(std::format!("decode static vtable entry: {why}")),
-                        )?;
-                    }
-                    RowKind::ThreadLocal => {
-                        has_tls = true;
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            Target { space: Space::Tls, symbol },
-                            rec_bytes,
-                            bump,
-                        )?;
-                        statics::each_vtable_datum(
-                            copied_entry,
-                            |vtable_sym, datum_bytes| {
-                                push_datum(
-                                    &mut data,
-                                    &mut seen_data,
-                                    Target { space: Space::Vtable, symbol: vtable_sym },
-                                    datum_bytes,
-                                    bump,
-                                )
-                            },
-                            |why| SelfCompileError::Failed(std::format!("decode tls vtable entry: {why}")),
-                        )?;
-                    }
+            WalkRowResult::Entry(entry_bytes) => bump.alloc_slice_copy(entry_bytes.as_slice()),
+            WalkRowResult::Pinned(pinned) => *pinned,
+        };
+        let rec_bytes = statics::entry_record(copied_entry)
+            .map_err(|why| SelfCompileError::Failed(std::format!("decode entry record: {why}")))?;
+        match kind {
+            RowKind::Instance => {
+                let raw_view = CodeView::read(rec_bytes)
+                    .map_err(|why| SelfCompileError::Failed(std::format!("decode code record: {why}")))?;
+                if !has_tls && code_touches_tls(&raw_view, tls_getter_sym, tls_desc_sym) {
+                    has_tls = true;
                 }
+                let view = materialize_positionless(
+                    raw_view,
+                    |item, site| records.source_position(item, site, alloc),
+                    bump,
+                )?;
+                functions.push(Function { symbol, record: view, tier: Tier::Fast });
+                statics::each_vtable_datum(
+                    copied_entry,
+                    |vtable_sym, datum_bytes| {
+                        push_datum(
+                            &mut data,
+                            &mut seen_data,
+                            Target { space: Space::Vtable, symbol: vtable_sym },
+                            datum_bytes,
+                            bump,
+                        )
+                    },
+                    |why| SelfCompileError::Failed(std::format!("decode vtable entry: {why}")),
+                )?;
+            }
+            RowKind::Static => {
+                push_datum(
+                    &mut data,
+                    &mut seen_data,
+                    Target { space: Space::Static, symbol },
+                    rec_bytes,
+                    bump,
+                )?;
+                statics::each_vtable_datum(
+                    copied_entry,
+                    |vtable_sym, datum_bytes| {
+                        push_datum(
+                            &mut data,
+                            &mut seen_data,
+                            Target { space: Space::Vtable, symbol: vtable_sym },
+                            datum_bytes,
+                            bump,
+                        )
+                    },
+                    |why| SelfCompileError::Failed(std::format!("decode static vtable entry: {why}")),
+                )?;
+            }
+            RowKind::ThreadLocal => {
+                has_tls = true;
+                push_datum(
+                    &mut data,
+                    &mut seen_data,
+                    Target { space: Space::Tls, symbol },
+                    rec_bytes,
+                    bump,
+                )?;
+                statics::each_vtable_datum(
+                    copied_entry,
+                    |vtable_sym, datum_bytes| {
+                        push_datum(
+                            &mut data,
+                            &mut seen_data,
+                            Target { space: Space::Vtable, symbol: vtable_sym },
+                            datum_bytes,
+                            bump,
+                        )
+                    },
+                    |why| SelfCompileError::Failed(std::format!("decode tls vtable entry: {why}")),
+                )?;
             }
         }
     }
@@ -4242,6 +4796,11 @@ fn emit_native_from_records<'a, 'p>(
         producer: Some(MODULE_PRODUCER),
     };
 
+    let export_workers = core::num::NonZeroU32::new(
+        u32::try_from(worker_budget).unwrap_or(1).max(1),
+    )
+    .unwrap_or(core::num::NonZeroU32::MIN);
+    let export_runner = NativeExportRunner { cx, workers: export_workers, shared: shared_alloc };
     let mut out_bytes: AVec<'static, u8> = OwnVec::new_in(heap_alloc);
     match dylib_exports {
         Some(exports) => {
@@ -4254,7 +4813,7 @@ fn emit_native_from_records<'a, 'p>(
                 &install_name,
                 &mut out_bytes,
                 heap_alloc,
-                &SequentialExportRunner,
+                &export_runner,
             )
             .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro native dylib export failed: {e}")))?;
         }
@@ -4265,7 +4824,7 @@ fn emit_native_from_records<'a, 'p>(
                 platform,
                 &mut out_bytes,
                 heap_alloc,
-                &SequentialExportRunner,
+                &export_runner,
             )
             .map_err(|e| SelfCompileError::Failed(std::format!("build-script native executable export failed: {e}")))?;
         }

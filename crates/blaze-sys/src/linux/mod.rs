@@ -64,7 +64,7 @@ pub use fs::{
     is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pwrite, read, renameat2, statx,
     sync_file_range, unlinkat, write,
 };
-pub use fs::{FileTime, LockOp, Statfs, fchmod, flock, fstatfs, linkat, readlinkat, symlinkat, utimensat};
+pub use fs::{FileTime, LockOp, Statfs, fchmod, fchmodat, flock, fstatfs, linkat, readlinkat, symlinkat, utimensat};
 pub use fs::{FileHandle, MAX_HANDLE_SZ, name_to_handle_at, open_by_handle_at};
 pub use fs::write_from_address;
 pub use landlock::{

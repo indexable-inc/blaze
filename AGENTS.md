@@ -71,7 +71,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
 
 ### Speed and tracing (skill `perf-and-tracing`)
-- **16. slow-is-p0-traced**: Slow/large is P0: spawn a subagent at once to trace & fix from first principles; quote per core.
+- **16. slow-is-p0-traced**: Slow/large is P0: trace & fix at root; quote cold vs warm vs incremental + core count.
 - **60. incremental-first**: Incremental+lints > remote/P2P > mem > cold > GC > disk; never design at crate granularity.
 - **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
 
@@ -82,7 +82,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Break & delete replaced APIs/legacy modules completely; LLMs make whole-tree refactors fast/atomic.
 - **30. one-concept-one-home**: DRY: one home per concept, path, constant & helper (`tools/homes.txt`); gate checks enforce it.
-- **54. guard-the-cause**: 5-Whys on any surprise, bulky refactor or manual boilerplate: fix the primitive/class, sweep tree.
+- **54. guard-the-cause**: 5-Whys before refactoring: never bend code around a tool/symptom; fix the root cause class.
 - **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **73. type-then-lint-then-rule**: Prevent mistakes by newtype/proof types first, then lints with fixes; a prompt rule comes last.

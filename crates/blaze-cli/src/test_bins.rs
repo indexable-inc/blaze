@@ -1026,7 +1026,10 @@ impl<'a, 'h> BinServer<'a, 'h> {
         })?;
         // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir:
         // a refused chmod stops the suite, named, never serves on a wider socket.
-        chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables)?;
+        chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables).map_err(|err| match err {
+            BinStubError::Stub { path, errno } => BinStubError::Socket { path, errno },
+            other => other,
+        })?;
 
         let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
         blaze_hex::encode_append(store.as_bytes(), &mut store_hex);
@@ -1535,7 +1538,10 @@ fn create_private_socket_dir(nonce: u64, tables: Alloc<'static>) -> Result<Priva
             .map_err(|errno| BinStubError::Socket { path: owned_text(dir.as_str(), tables), errno })
     })?;
     let guard = PrivateSocketDir { dir, socket, tables };
-    chmod_path(guard.dir.as_str(), 0o700, tables)?;
+    chmod_path(guard.dir.as_str(), 0o700, tables).map_err(|err| match err {
+        BinStubError::Stub { path, errno } => BinStubError::Socket { path, errno },
+        other => other,
+    })?;
     Ok(guard)
 }
 
@@ -1614,15 +1620,12 @@ fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> 
 }
 
 fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'static>) -> Result<(), BinStubError> {
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-    use blaze_sys::posix::proc::change_mode;
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::change_mode_at;
 
     with_cstr(path, tables, |cstr| {
-        let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })?;
-        change_mode(fd.fd(), mode)
-            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })?;
-        Ok(())
+        change_mode_at(CWD, blaze_sys::Path::new(cstr), mode)
+            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })
     })
 }
 
@@ -2662,5 +2665,34 @@ mod dst_tests {
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=9:11\n").expect("patch general");
         resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE).expect("general resign");
         verify_all_pages(macho.as_slice());
+    }
+
+    #[test]
+    fn chmod_path_succeeds_on_unix_domain_socket() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut nonce_bytes = [0u8; 8];
+        blaze_sys::posix::io::getentropy(&mut nonce_bytes).expect("getentropy");
+        let nonce = u64::from_le_bytes(nonce_bytes);
+        let sock_dir_guard = create_private_socket_dir(nonce, alloc).expect("create private socket dir");
+        let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 8)
+            .expect("listen on unix domain socket");
+        chmod_path(sock_dir_guard.socket.as_str(), 0o600, alloc)
+            .expect("chmod_path must succeed on a Unix domain socket without openat (EOPNOTSUPP/ENXIO)");
+        let mode = with_cstr(sock_dir_guard.socket.as_str(), alloc, |cstr| {
+            let st = blaze_sys::posix::proc::stat_at(
+                blaze_sys::posix::io::CWD,
+                blaze_sys::Path::new(cstr),
+                0,
+            )
+            .map_err(|errno| BinStubError::Socket {
+                path: owned_text(sock_dir_guard.socket.as_str(), alloc),
+                errno,
+            })?;
+            Ok(st.st_mode)
+        })
+        .expect("stat_at socket");
+        assert_eq!(mode & 0o777, 0o600, "socket permissions must be locked to 0o600");
+        drop(listener);
+        drop(sock_dir_guard);
     }
 }
