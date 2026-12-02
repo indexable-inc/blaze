@@ -1552,7 +1552,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-code-db",
  "blaze-id",
- "blaze-item-merkle",
  "blaze-own",
 ]
 

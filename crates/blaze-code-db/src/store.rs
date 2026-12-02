@@ -951,11 +951,16 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
             }
         }
         for a in tx.staged_assets.as_slice() {
-            if let Some(slot) =
-                new_assets.as_mut_slice().iter_mut().find(|x| x.rel_path.as_str() == a.rel_path.as_str())
-            {
-                slot.content_id = a.content_id;
-                slot.byte_len = a.byte_len;
+            let mut found_idx = None;
+            for i in 0..new_assets.len() {
+                if new_assets[i].rel_path.as_str() == a.rel_path.as_str() {
+                    found_idx = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = found_idx {
+                new_assets[i].content_id = a.content_id;
+                new_assets[i].byte_len = a.byte_len;
             } else {
                 let s = a.rel_path.try_clone_in(alloc).map_err(|_| CodeDbError::AllocFailure)?;
                 let item = StagedAsset { rel_path: s, content_id: a.content_id, byte_len: a.byte_len };

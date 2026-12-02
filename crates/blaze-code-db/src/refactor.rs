@@ -333,11 +333,18 @@ fn execute_refactor_with_verifier<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A
             .map_err(|_| CodeDbError::AllocFailure)?;
         // Infer crate name from items in this module or default crate name.
         let cname = crate_name_for_module(&old_typed, m.rel_path).unwrap_or("workspace");
+        let wf_crate = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, cname).map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let wf_rel = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, m.rel_path)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
         let wf = WorkingFile {
-            crate_name: UnmanagedString::try_from_str_in(alloc, cname)
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            rel_path: UnmanagedString::try_from_str_in(alloc, m.rel_path)
-                .map_err(|_| CodeDbError::AllocFailure)?,
+            crate_name: LinearGuard::dismiss(wf_crate),
+            rel_path: LinearGuard::dismiss(wf_rel),
             bytes: LinearGuard::dismiss(bvec),
         };
         if let Err(r) = working.try_push(alloc, wf) {
@@ -348,11 +355,19 @@ fn execute_refactor_with_verifier<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A
     for a in sv.assets() {
         let content = read_asset_bytes(db, None, a.content_id, alloc)?;
         let content = LinearGuard::new(content, move |v| v.free(alloc));
+        let wf_crate = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, "workspace")
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
+        let wf_rel = LinearGuard::new(
+            UnmanagedString::try_from_str_in(alloc, a.rel_path)
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |s: UnmanagedString<'id>| s.free(alloc),
+        );
         let wf = WorkingFile {
-            crate_name: UnmanagedString::try_from_str_in(alloc, "workspace")
-                .map_err(|_| CodeDbError::AllocFailure)?,
-            rel_path: UnmanagedString::try_from_str_in(alloc, a.rel_path)
-                .map_err(|_| CodeDbError::AllocFailure)?,
+            crate_name: LinearGuard::dismiss(wf_crate),
+            rel_path: LinearGuard::dismiss(wf_rel),
             bytes: LinearGuard::dismiss(content),
         };
         if let Err(r) = working.try_push(alloc, wf) {
@@ -616,11 +631,19 @@ fn apply_refactor_op<'id, A: Allocator>(
                 bvec.try_extend_from_slice(alloc, full_item.as_bytes())
                     .map_err(|_| CodeDbError::AllocFailure)?;
                 bvec.try_push(alloc, b'\n').map_err(|_| CodeDbError::AllocFailure)?;
+                let wf_crate = LinearGuard::new(
+                    UnmanagedString::try_from_str_in(alloc, meta.crate_name)
+                        .map_err(|_| CodeDbError::AllocFailure)?,
+                    move |s: UnmanagedString<'id>| s.free(alloc),
+                );
+                let wf_rel = LinearGuard::new(
+                    UnmanagedString::try_from_str_in(alloc, dest_module)
+                        .map_err(|_| CodeDbError::AllocFailure)?,
+                    move |s: UnmanagedString<'id>| s.free(alloc),
+                );
                 let wf = WorkingFile {
-                    crate_name: UnmanagedString::try_from_str_in(alloc, meta.crate_name)
-                        .map_err(|_| CodeDbError::AllocFailure)?,
-                    rel_path: UnmanagedString::try_from_str_in(alloc, dest_module)
-                        .map_err(|_| CodeDbError::AllocFailure)?,
+                    crate_name: LinearGuard::dismiss(wf_crate),
+                    rel_path: LinearGuard::dismiss(wf_rel),
                     bytes: LinearGuard::dismiss(bvec),
                 };
                 if let Err(r) = working.try_push(alloc, wf) {
@@ -753,19 +776,25 @@ fn apply_refactor_op<'id, A: Allocator>(
                     }
                 };
 
+                let chosen_arg = LinearGuard::new(
+                    chosen_arg,
+                    move |opt: Option<UnmanagedString<'id>>| {
+                        if let Some(s) = opt {
+                            s.free(alloc);
+                        }
+                    },
+                );
+
                 let csrc = working_str(&working[cwi])?;
                 let call_spans = LinearGuard::new(
                     find_call_sites_in_item(csrc, cmeta.item_name, fn_name, alloc)?,
                     move |v: UnmanagedVec<'id, (usize, usize)>| v.free(alloc),
                 );
                 if call_spans.is_empty() {
-                    if let Some(arg) = chosen_arg {
-                        arg.free(alloc);
-                    }
                     continue;
                 }
 
-                if let Some(arg_str) = chosen_arg {
+                if let Some(arg_str) = LinearGuard::dismiss(chosen_arg) {
                     let arg_guard = LinearGuard::new(arg_str, move |s| s.free(alloc));
                     let rewritten = LinearGuard::new(
                         edit_call_args_in_item(
@@ -787,13 +816,21 @@ fn apply_refactor_op<'id, A: Allocator>(
                         let bindings_guard = LinearGuard::new(bindings, move |v| {
                             v.free_elements_with(alloc)
                         });
+                        let hole_param = LinearGuard::new(
+                            UnmanagedString::try_from_str_in(alloc, name)
+                                .map_err(|_| CodeDbError::AllocFailure)?,
+                            move |s: UnmanagedString<'id>| s.free(alloc),
+                        );
+                        let hole_ty = LinearGuard::new(
+                            UnmanagedString::try_from_str_in(alloc, ty)
+                                .map_err(|_| CodeDbError::AllocFailure)?,
+                            move |s: UnmanagedString<'id>| s.free(alloc),
+                        );
                         let hole = UnresolvedHole {
                             caller_key: u.key,
                             call_span: (cs as u32, ce as u32),
-                            param_name: UnmanagedString::try_from_str_in(alloc, name)
-                                .map_err(|_| CodeDbError::AllocFailure)?,
-                            expected_ty: UnmanagedString::try_from_str_in(alloc, ty)
-                                .map_err(|_| CodeDbError::AllocFailure)?,
+                            param_name: LinearGuard::dismiss(hole_param),
+                            expected_ty: LinearGuard::dismiss(hole_ty),
                             in_scope_bindings: LinearGuard::dismiss(bindings_guard),
                         };
                         if let Err(r) = holes.try_push(alloc, hole) {
@@ -1685,9 +1722,17 @@ fn push_binding<'id, A: Allocator>(
     ty: &str,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), CodeDbError> {
+    let b_name = LinearGuard::new(
+        UnmanagedString::try_from_str_in(alloc, name).map_err(|_| CodeDbError::AllocFailure)?,
+        move |s: UnmanagedString<'id>| s.free(alloc),
+    );
+    let b_ty = LinearGuard::new(
+        UnmanagedString::try_from_str_in(alloc, ty).map_err(|_| CodeDbError::AllocFailure)?,
+        move |s: UnmanagedString<'id>| s.free(alloc),
+    );
     let entry = TypedBinding {
-        name: UnmanagedString::try_from_str_in(alloc, name).map_err(|_| CodeDbError::AllocFailure)?,
-        ty: UnmanagedString::try_from_str_in(alloc, ty).map_err(|_| CodeDbError::AllocFailure)?,
+        name: LinearGuard::dismiss(b_name),
+        ty: LinearGuard::dismiss(b_ty),
     };
     if let Err(r) = out.try_push(alloc, entry) {
         r.value.free(alloc);

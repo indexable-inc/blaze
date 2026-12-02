@@ -1056,13 +1056,15 @@ impl<'id, P: Planted<CodeDbPlant>> SyncPeer<'id, P> {
 
                 let canonical_name = verified.canonical_ref_name(alloc)?;
                 let target = verified.snapshot();
-                if let Some(existing) = self
-                    .pending_refs
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|p| p.canonical_name.as_str() == canonical_name.as_str())
-                {
-                    existing.snapshot = target;
+                let mut found_idx = None;
+                for i in 0..self.pending_refs.len() {
+                    if self.pending_refs[i].canonical_name.as_str() == canonical_name.as_str() {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = found_idx {
+                    self.pending_refs[i].snapshot = target;
                     canonical_name.free(alloc);
                 } else {
                     let entry = PendingPeerRef { canonical_name, snapshot: target };

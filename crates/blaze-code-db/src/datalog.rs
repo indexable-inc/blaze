@@ -1254,7 +1254,8 @@ fn populate_edbs<'a, 'id, A: Allocator>(
         }
     }
 
-    for t in tables.as_mut_slice().iter_mut().take(8) {
+    for i in 0..8 {
+        let t = &mut tables[i];
         t.sort_unstable();
         dedup_rows(t);
         if t.len() > limits.max_rows_per_relation {

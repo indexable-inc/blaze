@@ -2402,14 +2402,20 @@ fn dead_helper(clock: &Clock) -> u64 {
             Atom::pos(BAD_P, &[Term::Var(0)]),
             &[Atom::pos(EDB_ITEM_PUB, &[Term::Var(0)]), Atom::neg(BAD_P, &[Term::Var(0)])],
         )];
-        let err = evaluate_datalog(
+        match evaluate_datalog(
             &cols,
             StrInterner::new(),
             &bad_rules,
             DatalogLimits::DEFAULT,
             &alloc,
-        );
-        assert!(matches!(err, Err(CodeDbError::Datalog { .. })));
+        ) {
+            Ok(r) => {
+                r.free(&alloc);
+                panic!("expected unstratifiable negative cycle to be rejected");
+            }
+            Err(CodeDbError::Datalog { .. }) => {}
+            Err(other) => panic!("expected CodeDbError::Datalog, got {other:?}"),
+        }
     });
     counting.assert_empty();
 }

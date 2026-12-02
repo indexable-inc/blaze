@@ -16,7 +16,6 @@ doctest = false
 [dependencies]
 blaze-code-db.workspace = true
 blaze-id.workspace = true
-blaze-item-merkle.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]

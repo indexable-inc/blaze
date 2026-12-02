@@ -27,6 +27,7 @@ use blaze_item_merkle::{
 use blaze_own::planted::Planted;
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec};
 use bstd::block::BlockIoExt;
+use bstd::brand::{BucketCounts, UnmanagedBuckets};
 
 use crate::format::{
     AttestationDigest, CodeDbError, CommandVerdict, ModuleDigest, RecordKind, SandboxPolicy,
@@ -246,21 +247,19 @@ pub enum AttestationDelta {
 }
 
 /// Packed-slice / SoA item-grained semantic diff between two [`TypedSnapshot`]s (reusing
-/// `blaze_item_merkle`, zero stored allocators).
+/// `blaze_item_merkle` and [`bstd::brand::UnmanagedBuckets`], zero stored allocators).
 ///
 /// Stores all 5 [`ItemKey`] buckets (`body_only_changed`, `surface_changed`, `added`, `removed`,
-/// `invalidated_dependents`) in **one contiguous `UnmanagedVec<'id, ItemKey>`** indexed by
-/// `[u32; 6]` section boundaries (each accessor is an O(1) zero-copy `&[ItemKey]` slice!), and
-/// packs `moved` + `renamed` into **one side-table** that performs **zero allocations** in the
-/// common case (0 moves/renames).
+/// `invalidated_dependents`) in **one [`UnmanagedBuckets<'id, ItemKey, 5>`]** (each accessor is an
+/// O(1) zero-copy `&[ItemKey]` slice!), and packs `moved` + `renamed` into **one side-table** that
+/// performs **zero allocations** in the common case (0 moves/renames).
 #[blaze::linear]
 #[derive(Debug)]
 pub struct TypedSemanticDiff<'id> {
     pub unchanged: usize,
-    /// Single contiguous buffer: `[0..b1]` body_only, `[b1..b2]` surface_changed,
-    /// `[b2..b3]` added, `[b3..b4]` removed, `[b4..b5]` invalidated_dependents.
-    keys: UnmanagedVec<'id, ItemKey>,
-    section_bounds: [u32; 6],
+    /// Single-allocation 5-bucket table: `[0]` body_only, `[1]` surface_changed,
+    /// `[2]` added, `[3]` removed, `[4]` invalidated_dependents.
+    keys: UnmanagedBuckets<'id, ItemKey, 5>,
     /// Single contiguous side-table: `[0..moved_end]` moved, `[moved_end..]` renamed.
     /// Allocates 0 bytes when there are no moves or renames.
     relocated: UnmanagedVec<'id, RelocatedItem>,
@@ -269,41 +268,34 @@ pub struct TypedSemanticDiff<'id> {
 }
 
 impl<'id> TypedSemanticDiff<'id> {
-    #[inline]
-    fn key_slice(&self, section: usize) -> &[ItemKey] {
-        let start = self.section_bounds[section] as usize;
-        let end = self.section_bounds[section + 1] as usize;
-        self.keys.as_slice().get(start..end).unwrap_or(&[])
-    }
-
     /// Items whose body changed while their surface digest stayed bit-identical (0 caller invalidation).
     #[inline]
     pub fn body_only_changed(&self) -> &[ItemKey] {
-        self.key_slice(0)
+        self.keys.bucket(0)
     }
 
     /// Items whose public/typed surface changed.
     #[inline]
     pub fn surface_changed(&self) -> &[ItemKey] {
-        self.key_slice(1)
+        self.keys.bucket(1)
     }
 
     /// Newly added items (excluding moves/renames).
     #[inline]
     pub fn added(&self) -> &[ItemKey] {
-        self.key_slice(2)
+        self.keys.bucket(2)
     }
 
     /// Removed items (excluding moves/renames).
     #[inline]
     pub fn removed(&self) -> &[ItemKey] {
-        self.key_slice(3)
+        self.keys.bucket(3)
     }
 
     /// Transitive dependents invalidated by `surface_changed` / `removed` items.
     #[inline]
     pub fn invalidated_dependents(&self) -> &[ItemKey] {
-        self.key_slice(4)
+        self.keys.bucket(4)
     }
 
     /// Items moved across modules keeping name, kind, and surface digest.
@@ -323,7 +315,7 @@ impl<'id> TypedSemanticDiff<'id> {
     /// Returns `true` when zero items changed, moved, were renamed, added, or removed.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.relocated.is_empty() && self.section_bounds[4] == 0
+        self.relocated.is_empty() && self.keys.ends()[3] == 0
     }
 
     /// Frees all owned buffers in `alloc` (at most 2 buffers; 1 when no moves/renames).
@@ -333,7 +325,6 @@ impl<'id> TypedSemanticDiff<'id> {
         let TypedSemanticDiff {
             unchanged: _,
             keys,
-            section_bounds: _,
             relocated,
             moved_end: _,
             attestation_delta: _,
@@ -1606,46 +1597,45 @@ pub fn semantic_diff<'id, A: Allocator>(
         }
     }
 
-    // Pack all 5 `ItemKey` buckets into ONE single contiguous allocation!
+    // Pack all 5 `ItemKey` buckets into ONE single-allocation `UnmanagedBuckets<'id, ItemKey, 5>`!
     let rem_added_count = matched_added.as_slice().iter().filter(|&&m| !m).count();
     let rem_removed_count = matched_removed.as_slice().iter().filter(|&&m| !m).count();
-    let total_keys = merkle_diff.body_only_changed.len()
-        + true_surface_changed.len()
-        + rem_added_count
-        + rem_removed_count
-        + inv.invalidated_dependents.len();
+    let counts = BucketCounts::<5>::from_array([
+        u32::try_from(merkle_diff.body_only_changed.len())
+            .map_err(|_| CodeDbError::LengthOverflow)?,
+        u32::try_from(true_surface_changed.len()).map_err(|_| CodeDbError::LengthOverflow)?,
+        u32::try_from(rem_added_count).map_err(|_| CodeDbError::LengthOverflow)?,
+        u32::try_from(rem_removed_count).map_err(|_| CodeDbError::LengthOverflow)?,
+        u32::try_from(inv.invalidated_dependents.len())
+            .map_err(|_| CodeDbError::LengthOverflow)?,
+    ]);
 
-    let mut keys = LinearGuard::new(
-        if total_keys == 0 { UnmanagedVec::new() } else { alloc_vec(alloc, total_keys)? },
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
+    let mut writer = LinearGuard::new(
+        counts
+            .try_begin_unmanaged::<ItemKey, A>(alloc)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |w| w.abort(alloc),
     );
-    let mut section_bounds = [0u32; 6];
-
-    keys.try_extend_from_slice(alloc, merkle_diff.body_only_changed.as_slice())
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    section_bounds[1] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-
-    keys.try_extend_from_slice(alloc, true_surface_changed.as_slice())
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    section_bounds[2] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-
+    for &k in merkle_diff.body_only_changed.as_slice() {
+        writer.push(0, k);
+    }
+    for &k in true_surface_changed.as_slice() {
+        writer.push(1, k);
+    }
     for (ai, &k) in merkle_diff.added.as_slice().iter().enumerate() {
         if !matched_added[ai] {
-            keys.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+            writer.push(2, k);
         }
     }
-    section_bounds[3] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-
     for (ri, &k) in merkle_diff.removed.as_slice().iter().enumerate() {
         if !matched_removed[ri] {
-            keys.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+            writer.push(3, k);
         }
     }
-    section_bounds[4] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-
-    keys.try_extend_from_slice(alloc, inv.invalidated_dependents.as_slice())
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    section_bounds[5] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    for &k in inv.invalidated_dependents.as_slice() {
+        writer.push(4, k);
+    }
+    let keys = LinearGuard::dismiss(writer).finish(alloc);
 
     let attestation_delta = match (old.attestation_digest(), new.attestation_digest()) {
         (None, None) => AttestationDelta::Unchanged(None),
@@ -1657,8 +1647,7 @@ pub fn semantic_diff<'id, A: Allocator>(
 
     Ok(TypedSemanticDiff {
         unchanged: merkle_diff.unchanged + extra_unchanged,
-        keys: LinearGuard::dismiss(keys),
-        section_bounds,
+        keys,
         relocated: LinearGuard::dismiss(relocated),
         moved_end,
         attestation_delta,

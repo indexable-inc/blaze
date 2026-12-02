@@ -86,6 +86,24 @@ crates/blaze-cli/src/test_cache.rs	VERIFIED_MAGIC	none
 crates/blaze-cli/src/test_cache.rs	VERIFIED_VERSION	test decode_verified_refuses_previous_v1_layout
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
 crates/blaze-code/src/record.rs	MAGIC	none
+crates/blaze-code-db/src/format.rs	ATTESTATION_MAGIC	none
+crates/blaze-code-db/src/format.rs	ATTESTATION_VERSION	none
+crates/blaze-code-db/src/format.rs	BLOB_MAGIC	none
+crates/blaze-code-db/src/format.rs	BLOB_VERSION	none
+crates/blaze-code-db/src/format.rs	INDEX_MAGIC	none
+crates/blaze-code-db/src/format.rs	INDEX_VERSION	none
+crates/blaze-code-db/src/format.rs	MODULE_MAGIC	none
+crates/blaze-code-db/src/format.rs	MODULE_VERSION	none
+crates/blaze-code-db/src/format.rs	REFS_MAGIC	none
+crates/blaze-code-db/src/format.rs	REFS_VERSION	none
+crates/blaze-code-db/src/format.rs	SNAPSHOT_MAGIC	none
+crates/blaze-code-db/src/format.rs	SNAPSHOT_VERSION	none
+crates/blaze-code-db/src/format.rs	SUPERBLOCK_MAGIC	none
+crates/blaze-code-db/src/format.rs	SUPERBLOCK_VERSION	none
+crates/blaze-code-db/src/ingest.rs	ITEM_META_MAGIC	none
+crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
+crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
+crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
 crates/blaze-drive/src/answers.rs	LAST_MAGIC	none
 crates/blaze-drive/src/answers.rs	PAGE_MAGIC	none
