@@ -41,7 +41,7 @@ use bstd::mem::Frame;
 use bstd::path::{Path, PathError};
 
 use crate::code_store::HomeCodeStore;
-use crate::run_ids::RunIds;
+use crate::run_ids::ReadableRunIds;
 use crate::run_parent::{Codes, Needs, ParentError, Tally, WireOut, wire_out};
 use crate::store::CommandLent;
 use crate::test_cache::EnteredFn;
@@ -811,7 +811,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
 struct RealBackend<'r, 'a, 'h> {
     bins: &'r [BinRuntime<'a, 'h>],
     cx: &'r Cx,
-    ids: &'r RunIds<'h>,
+    ids: &'r ReadableRunIds<'h>,
     lent: &'r CommandLent,
     watch: &'r dyn Watch,
     tables: Alloc<'static>,
@@ -1311,7 +1311,7 @@ impl<'a, 'h> BinServer<'a, 'h> {
     pub(crate) fn pump(
         &mut self,
         cx: &Cx,
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         lent: &CommandLent,
         watch: &dyn Watch,
     ) -> Result<bool, BinServeError> {

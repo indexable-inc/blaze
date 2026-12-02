@@ -32,7 +32,7 @@ use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::engine_check::{Standing, check_for_start};
 use crate::engine_records::EngineRecords;
 use crate::phases::Phases;
-use crate::run_ids::{RunIds, RunIdsError};
+use crate::run_ids::{ReadableRunIds, RunIds, RunIdsError};
 use crate::{CliError, program, run_names, run_package};
 
 /// Why engine_start.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
@@ -1074,7 +1074,7 @@ pub(crate) fn body_ids<'a, 'r: 'a, 'm: 'a>(
     asked: &'a crate::run_ids::Asked,
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
-) -> Result<RunIds<'a>, CliError> {
+) -> Result<ReadableRunIds<'a>, CliError> {
     let (ids, _, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
     Ok(ids)
 }
@@ -1090,7 +1090,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     asked: &'a crate::run_ids::Asked,
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
-) -> Result<(RunIds<'a>, Option<blaze_engine::pages::Root<'static>>, Option<blaze_own::AVec<'a, blaze_typeck::ItemKey>>), CliError> {
+) -> Result<(ReadableRunIds<'a>, Option<blaze_engine::pages::Root<'static>>, Option<blaze_own::AVec<'a, blaze_typeck::ItemKey>>), CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
@@ -1989,7 +1989,7 @@ fn run_program_with(
     };
     if overrides.pgo_key.is_none() {
         let workspace_id = workspace_anchor_id(list, alloc);
-        let pgo_shape = crate::engine_export::build_program_shape(picked, workspace_id, list.key(at));
+        let pgo_shape = crate::build::build_program_shape(picked, workspace_id, list.key(at));
         overrides.pgo_key = Some(crate::pgo_store::pgo_ptr_key(pgo_shape));
     }
     // The units' record: the entry's crate list, as the effect's `units` key was.

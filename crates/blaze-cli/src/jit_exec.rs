@@ -63,8 +63,8 @@ pub(crate) fn command(
 
     let manifest = JitBuildManifest::decode_hex(manifest_hex, erased.handle()).map_err(|why| {
         CliError::Export(blaze_own::Box::new_in(
-            crate::engine_export::ExportCliError::JitManifest {
-                shown: crate::engine_export::owned_fmt_err(format_args!("{why}"), frame, heap.alloc()),
+            crate::build::ExportCliError::JitManifest {
+                shown: crate::build::owned_fmt_err(format_args!("{why}"), frame, heap.alloc()),
             },
             heap.alloc(),
         ))

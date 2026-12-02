@@ -103,7 +103,7 @@ pub(crate) fn run<'h>(
     // the body ids (run_ids.rs) made on the first function stepped: main.rs's, each called at
     // most once (run_parent.rs `CommandFront`).
     names: &mut dyn FnMut() -> Result<(blaze_ladder::run::make_one::NamesRecords<'h>, crate::run_names::RunCrates<'h>), crate::run_parent::ParentError>,
-    ids: &mut dyn FnMut() -> Result<crate::run_ids::RunIds<'h>, crate::run_parent::ParentError>,
+    ids: &mut dyn FnMut() -> Result<crate::run_ids::ReadableRunIds<'h>, crate::run_parent::ParentError>,
     // What the run reads each body's checked columns from, besides the ids: the check's typed
     // records, by kind (engine_body_record.rs `TypedFrom`, run_parent.rs `RunMaker`).
     typed: crate::engine_body_record::TypedFrom<'h>,

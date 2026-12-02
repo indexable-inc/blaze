@@ -4599,7 +4599,7 @@ mod tests {
         use blaze_toolchain::ToolchainId;
         use crate::run_ids::{
             Answer as IdsAnswer, Asked as IdsAsked, BodyFacts, BodyReads, BodyScratch, ByNeed, Checked,
-            CrateTable, Most, Place, Proof, ProofFold, ReadsFrom, RunIdsError, Seen, Today, Unread,
+            CrateTable, Most, Place, Proof, ProofFold, ReadableRunIds, ReadsFrom, RunIdsError, Seen, Today, Unread,
             WorkspaceBody,
         };
         use crate::run_names::TestRows;
@@ -4689,7 +4689,7 @@ mod tests {
             asked: &'a IdsAsked,
             alloc: Alloc<'a>,
             bump: blaze_own::Bump<'a>,
-        ) -> RunIds<'a> {
+        ) -> ReadableRunIds<'a> {
             let file = Name::file(b"src/lib.rs");
             let mut bodies = Vec::with_capacity_in(N_FNS, alloc);
             for i in 0..N_FNS {
@@ -4862,7 +4862,7 @@ mod tests {
         use blaze_toolchain::ToolchainId;
         use crate::run_ids::{
             Answer as IdsAnswer, Asked as IdsAsked, BodyFacts, BodyReads, BodyScratch, ByNeed, Checked,
-            CrateTable, Most, Place, Proof, ProofFold, ReadsFrom, ReuseOracle, RunIdsError, Seen,
+            CrateTable, Most, Place, Proof, ProofFold, ReadableRunIds, ReadsFrom, ReuseOracle, RunIdsError, Seen,
             Today, Unread, WorkspaceBody,
         };
         use crate::run_names::TestRows;
@@ -4943,7 +4943,7 @@ mod tests {
             asked: &'a IdsAsked,
             alloc: Alloc<'a>,
             bump: blaze_own::Bump<'a>,
-        ) -> RunIds<'a> {
+        ) -> ReadableRunIds<'a> {
             let file = Name::file(b"src/lib.rs");
             let mut bodies = Vec::with_capacity_in(N_FNS, alloc);
             for i in 0..N_FNS {

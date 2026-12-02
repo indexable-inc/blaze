@@ -347,8 +347,8 @@ pub(crate) struct TypedFrom<'h> {
 
 impl<'h> TypedFrom<'h> {
     /// The reader over the run's body ids `ids` (a second view of the parent's table, no row
-    /// copied: run_ids.rs `RunIds` is `Copy`).
-    pub(crate) fn over(self, ids: crate::run_ids::RunIds<'h>) -> StoreTyped<'h> {
+    /// copied: run_ids.rs `ReadableRunIds` is `Copy`).
+    pub(crate) fn over(self, ids: crate::run_ids::ReadableRunIds<'h>) -> StoreTyped<'h> {
         StoreTyped {
             from: self,
             ids,
@@ -361,7 +361,7 @@ impl<'h> TypedFrom<'h> {
     /// `Send + Sync` worker-side handle over the standing answer's `Records` and immutable
     /// [`IdsLookup`](crate::run_ids::IdsLookup), paired per-worker with the suite's
     /// [`StoreSnapshot`](crate::store::StoreSnapshot) (zero lock contention on reads).
-    pub(crate) fn sync_over(self, ids: crate::run_ids::RunIds<'h>) -> SyncTypedFrom<'h> {
+    pub(crate) fn sync_over(self, ids: crate::run_ids::ReadableRunIds<'h>) -> SyncTypedFrom<'h> {
         SyncTypedFrom { records: self.records, ids: ids.lookup() }
     }
 }
@@ -572,7 +572,7 @@ impl SnapshotTyped<'_> {
 /// owner's (typed.rs, "Body-local items").
 pub(crate) struct StoreTyped<'h> {
     from: TypedFrom<'h>,
-    ids: crate::run_ids::RunIds<'h>,
+    ids: crate::run_ids::ReadableRunIds<'h>,
     kept_program: blaze_own::Vec<blaze_cas::Key, blaze_own::Alloc<'static>>,
     kept_toolchain: blaze_own::Vec<blaze_cas::Key, blaze_own::Alloc<'static>>,
     persist_error: Option<blaze_cas::plain::LentError>,

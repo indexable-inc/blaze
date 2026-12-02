@@ -1224,7 +1224,18 @@ impl<'r> RunSdk<'r> {
     }
 }
 
+/// Zero-cost proof that `Store::map_all` has been called on the standing store before reading
+/// cold or uncommitted segments (Rules 73, 74).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoreMapped(());
+
 impl<'r, 'm> Standing<'r, 'm> {
+    /// Maps all store segments and returns the zero-cost [`StoreMapped`] proof token (Rules 73, 74).
+    pub(crate) fn map_all(&mut self, cx: &Cx) -> Result<StoreMapped, CliError> {
+        self.store.map_all(cx)?;
+        Ok(StoreMapped(()))
+    }
+
     /// Returns a `Copy` lazy SDK handle borrowing only immutable fields of `Standing` so
     /// start-time `RunProcs` can resolve the exact same macOS SDK snapshot as `check`.
     pub(crate) fn sdk_for_procs(&self) -> RunSdk<'r> {
@@ -1248,7 +1259,7 @@ impl<'r, 'm> Standing<'r, 'm> {
     /// signatures. Returns `Ok(None)` when `list` has no closed dependency crates or no snapshot.
     pub(crate) fn frozen_heads_for(
         &self,
-        list: &blaze_world::crate_list::CrateList<'static>,
+        list: &blaze_world::crate_list::CrateList<'_>,
     ) -> Result<Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>, CliError> {
         let crates = crate::engine_seeds::closed_crates_from_answer(list, self.names, self.heap.shared());
         if !crates.iter().any(|one| one.closed && one.names_at.is_some()) {
