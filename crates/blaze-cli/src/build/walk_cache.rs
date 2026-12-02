@@ -283,8 +283,26 @@ pub(super) fn checkpoint_export_roots<D: blaze_core::Driver>(
         }
         (Ok(_), Err(why)) => return Err(box_err(ExportCliError::KeepRoots { class: "toolchain code", why }, heap)),
     }
+    let sentinel = CodeKey(blaze_ids::ContentId([0; 32]));
+    let gen_before_commit = lent.generation();
     if lent.needs_commit() {
-        lent.commit().map_err(|why| box_err(ExportCliError::KeepStore { class: "store commit", why }, heap))?;
+        codes
+            .commit_and_pin(sentinel)
+            .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
+        // If `commit_and_pin` adopted an external manifest flip (e.g. concurrent `blaze gc`
+        // swept an unrooted pre-existing `BLZLIR02` or `BLZLRS01` segment between the initial
+        // `ensure_persisted` and the closing root commit), restore any swept pinned entries and
+        // commit them before `run_export_lto_phase` reads them (Rules 3, 51).
+        if lent.generation() > gen_before_commit.saturating_add(1) {
+            let restored = codes
+                .ensure_persisted()
+                .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
+            if restored > 0 && lent.needs_commit() {
+                codes
+                    .commit_and_pin(sentinel)
+                    .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1416,35 +1434,32 @@ impl ExportPutFlusher {
         Self { batch: if batch == 0 { 1 } else { batch }, unflushed_puts: 0 }
     }
 
-    /// Records `added` newly staged puts and commits `lent` once `unflushed_puts >= self.batch`.
-    /// Returns `Ok(true)` when a `lent.commit()` was performed, `Ok(false)` otherwise.
+    /// Records `added` newly staged puts and commits + pins `codes` once `unflushed_puts >= self.batch`.
+    /// Returns `Ok(true)` when a commit was performed, `Ok(false)` otherwise.
     pub(super) fn record_and_maybe_flush<D: blaze_core::Driver>(
         &mut self,
         added: usize,
-        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    ) -> Result<bool, blaze_cas::plain::LentError> {
+        codes: &mut HomeCodeStore<'_, D>,
+    ) -> Result<bool, blaze_ladder::code_records::StoreError> {
         self.unflushed_puts = self.unflushed_puts.saturating_add(added);
         if self.unflushed_puts < self.batch {
             return Ok(false);
         }
-        self.flush(lent)
+        self.flush(codes)
     }
 
-    /// Commits any staged puts in `lent` when `unflushed_puts > 0` and resets `unflushed_puts`.
-    /// Returns `Ok(true)` when a `lent.commit()` was performed, `Ok(false)` otherwise.
+    /// Commits any staged puts through `codes.commit_and_pin_if_needed` (so both `BLZLRS01` stubs
+    /// and `BLZLIR02` pre-LTO payloads are pinned into `lent_entries` before concurrent GC can
+    /// sweep an unrooted segment) when `unflushed_puts > 0` and resets `unflushed_puts`.
+    /// Returns `Ok(true)` when a commit was performed, `Ok(false)` otherwise.
     pub(super) fn flush<D: blaze_core::Driver>(
         &mut self,
-        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    ) -> Result<bool, blaze_cas::plain::LentError> {
+        codes: &mut HomeCodeStore<'_, D>,
+    ) -> Result<bool, blaze_ladder::code_records::StoreError> {
         if self.unflushed_puts == 0 {
             return Ok(false);
         }
-        let committed = if lent.needs_commit() {
-            lent.commit()?;
-            true
-        } else {
-            false
-        };
+        let committed = codes.commit_and_pin_if_needed(CodeKey(blaze_ids::ContentId([0; 32])))?;
         self.unflushed_puts = 0;
         Ok(committed)
     }

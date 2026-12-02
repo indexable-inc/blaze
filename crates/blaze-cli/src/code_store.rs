@@ -82,6 +82,11 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
     /// Test-only switch for the DST planted-bug control (`SkipLentEntries`).
     #[cfg(test)]
     use_lent_entries: bool,
+    /// Test-only switch for the DST planted-bug control (`SkipLirPinning`): skips pinning
+    /// `BLZLIR02` payloads in `put_lir_payload` / `has_and_reach_code`, reproducing the
+    /// mid-walk concurrent-GC `MissingBuiltLir` bug.
+    #[cfg(test)]
+    pin_lir_payloads: bool,
 }
 
 /// The most keys one run's code may reach: one index's (blaze-cas `INDEX_KEYS_MOST`); one more
@@ -104,6 +109,8 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             pending_puts: OwnVec::new_in(alloc),
             #[cfg(test)]
             use_lent_entries: true,
+            #[cfg(test)]
+            pin_lir_payloads: true,
         }
     }
 
@@ -120,7 +127,10 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         Ok(())
     }
 
-    fn commit_and_pin(&mut self, key: CodeKey) -> Result<(), StoreError> {
+    /// Commits `self.lent` and pins every key in `self.pending_puts` (both `BLZLRS01` / `BZCE`
+    /// entries and `BLZLIR02` pre-LTO payloads) into `self.lent_entries` so concurrent GC
+    /// sweeping an unrooted mid-walk segment can always be restored by [`Self::ensure_persisted`].
+    pub(crate) fn commit_and_pin(&mut self, key: CodeKey) -> Result<(), StoreError> {
         self.lent.commit().map_err(|error| refused(key, error))?;
         self.commits += 1;
         let mut idx = 0usize;
@@ -133,11 +143,27 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         Ok(())
     }
 
+    /// Commits and pins `self.pending_puts` only when `self.lent.needs_commit()` is true.
+    pub(crate) fn commit_and_pin_if_needed(&mut self, key: CodeKey) -> Result<bool, StoreError> {
+        if !self.lent.needs_commit() {
+            return Ok(false);
+        }
+        self.commit_and_pin(key)?;
+        Ok(true)
+    }
+
     /// Test-only control (rule 23): disables `lent_entries` lookup so the DST oracle proves
     /// mid-walk manifest adoption after concurrent GC causes `MissingEntry` without it.
     #[cfg(test)]
     pub(crate) fn disable_lent_entries_for_test(&mut self) {
         self.use_lent_entries = false;
+    }
+
+    /// Test-only control (rule 23): disables pinning `BLZLIR02` payloads in `put_lir_payload` and
+    /// `has_and_reach_code`, reproducing mid-walk concurrent-GC `MissingBuiltLir` without it.
+    #[cfg(test)]
+    pub(crate) fn disable_lir_pinning_for_test(&mut self) {
+        self.pin_lir_payloads = false;
     }
 
     /// Ensures every cached content entry and pointer observed by this handle is still present in
@@ -257,39 +283,58 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     }
 
     /// Persists a `BLZLIR02` pre-LTO payload under [`ReservedTag::Code`] (`Namespace::PUBLIC` iff
-    /// `class == CodeClass::Toolchain && TRUSTED_BUILDER`, else `Namespace::LOCAL`), committing if
-    /// the arena passed `COMMIT_BYTES`, and roots it under `class` (`keep_program` or
-    /// `keep_toolchain`) matching `Walk::end`'s exact classification (Rules 21, 51).
+    /// `class == CodeClass::Toolchain && TRUSTED_BUILDER`, else `Namespace::LOCAL`), committing
+    /// via [`Self::commit_and_pin`] if the arena passed `COMMIT_BYTES`, pinning the payload into
+    /// `lent_entries` / `pending_puts` so concurrent GC cannot sweep it before closing roots land,
+    /// and rooting it under `class` (`keep_program` or `keep_toolchain`) matching `Walk::end`'s
+    /// exact classification (Rules 21, 51).
     pub(crate) fn put_lir_payload(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        #[cfg(test)]
+        let pin = self.pin_lir_payloads;
+        #[cfg(not(test))]
+        let pin = true;
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.lent.commit().map_err(|error| refused(key, error))?;
-            self.commits += 1;
+            if pin {
+                self.commit_and_pin(key)?;
+            } else {
+                self.lent.commit().map_err(|error| refused(key, error))?;
+                self.commits += 1;
+            }
         }
+        let cas = CasKey(key.0);
         let ns = if class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER {
             Namespace::PUBLIC
         } else {
             Namespace::LOCAL
         };
-        let wrote = self.lent.put(&CasKey(key.0), ns, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
-        if wrote == Put::Same {
-            match self.lent.get_committed(&CasKey(key.0)).map_err(|error| refused(key, error))? {
-                CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
-                    self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
-                }
-                CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
+        let wrote = self.lent.put(&cas, ns, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
+        if pin {
+            if wrote == Put::Same {
+                self.pin_committed(key, cas)?;
+            } else {
+                self.pending_puts.push(cas);
             }
         }
-        self.wrote(class, key, &[CasKey(key.0)])
+        self.wrote(class, key, &[cas])
     }
 
     /// O(1) index-only check whether `key` exists under [`ReservedTag::Code`]: when present,
-    /// records `key` as reached so closing GC roots keep the payload alive, and returns `Ok(true)`.
-    /// Returns `Ok(false)` when absent or filed under another tag.
+    /// records `key` as reached so closing GC roots keep the payload alive, pins its committed
+    /// mmap slice in `lent_entries` so concurrent GC sweeping an unrooted segment before
+    /// `checkpoint_export_roots` can be restored by [`Self::ensure_persisted`], and returns
+    /// `Ok(true)`. Returns `Ok(false)` when absent or filed under another tag.
     pub(crate) fn has_and_reach_code(&self, key: CodeKey) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        let pin = self.pin_lir_payloads;
+        #[cfg(not(test))]
+        let pin = true;
         let cas = CasKey(key.0);
         match self.lent.tag_of(&cas).map_err(|error| refused(key, error))? {
             Some(tag) if ReservedTag::Code.is(tag) => {
                 self.reach(key, &[cas])?;
+                if pin {
+                    self.pin_committed(key, cas)?;
+                }
                 Ok(true)
             }
             Some(_) | None => Ok(false),
