@@ -85,6 +85,9 @@ fn inline(out: &[u8]) -> Result<Inline, std::string::String> {
                         publishes += 1;
                     }
                     Down::Promote { record, .. } => names.push(record),
+                    Down::PatchSlot { binds, .. } => {
+                        names.extend(binds.iter().map(|b| b.record));
+                    }
                     _ => {}
                 }
             }

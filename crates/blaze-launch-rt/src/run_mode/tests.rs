@@ -197,6 +197,8 @@ fn carry(
             Act::Statics => panic!("this simulation's parent sends no static"),
             Act::ThreadLocals => panic!("this simulation's parent sends no thread-local"),
             Act::Hook { slot, kind } => mode.hook(slot, kind, memory).expect("hook"),
+            Act::HotPatch => mode.apply_hot_patch(source, memory, plant).expect("hot patch"),
+            Act::UpdateBlob => mode.apply_update_blob(memory).expect("update blob"),
         }
     }
     acts.clear();

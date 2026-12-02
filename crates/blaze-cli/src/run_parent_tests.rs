@@ -81,6 +81,9 @@ pub(super) fn frames(bytes: &[u8]) -> std::vec::Vec<std::string::String> {
             Down::Hooks { slot, kind } => format!("Hooks {} {kind:?}", slot.0),
             Down::Promote { slot, record, inlined, .. } => format!("Promote {} {} {}", slot.0, record.0[0], inlined.len()),
             Down::Bytes { record, at, total, part } => format!("Bytes {} {at} {total} {}", record.0[0], part.len()),
+            Down::SlotSig { pairs } => format!("SlotSig {}", pairs.len()),
+            Down::PatchSlot { txn, binds, together } => format!("PatchSlot {} {} {together}", txn.0, binds.len()),
+            Down::UpdateBlob { asset_id, bytes } => format!("UpdateBlob {asset_id} {}", bytes.len()),
         });
         at += len;
     }

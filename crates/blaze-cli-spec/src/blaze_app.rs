@@ -399,6 +399,17 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
+    FlagSpec {
+        long: "live",
+        help: "Watch workspace sources and atomically hot-patch edited functions in the running process",
+        ..
+    },
+    FlagSpec {
+        long: "hot",
+        help: "Alias for --live (watch and hot-patch edited functions in place)",
+        hidden: true,
+        ..
+    },
     FlagSpec { long: "open", help: "Open Explore viewer in browser", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
@@ -2103,5 +2114,27 @@ mod tests {
         .expect("gib plain");
         assert!(!gib_rich.as_str().contains("Did you mean") && !gib_rich.as_str().contains("╭─ fix"));
         assert!(!gib_plain.as_str().contains("Did you mean") && !gib_plain.as_str().contains("fix:"));
+    }
+
+    #[test]
+    fn run_accepts_live_and_hot_flags_and_other_commands_refuse_them() {
+        let alloc = blaze_own::Alloc::global();
+        match parse_in(&BLAZE_APP, &["run", "--live", "--", "--flag"], alloc) {
+            Ok(ParseOutcome::Matched(m)) => {
+                assert!(m.flag("live"));
+                assert!(!m.flag("hot"));
+                assert_eq!(m.passthrough(), ["--flag"]);
+            }
+            other => panic!("expected matched `run --live`, got {other:?}"),
+        }
+        match parse_in(&BLAZE_APP, &["run", "--hot"], alloc) {
+            Ok(ParseOutcome::Matched(m)) => {
+                assert!(m.flag("hot"));
+            }
+            other => panic!("expected matched `run --hot`, got {other:?}"),
+        }
+        assert!(parse_in(&BLAZE_APP, &["check", "--live"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--live"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["build", "--hot"], alloc).is_err());
     }
 }

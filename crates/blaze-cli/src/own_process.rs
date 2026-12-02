@@ -1198,6 +1198,26 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             if enable_msg.encode(0, &mut enable_buf).is_ok() {
                 ahead.extend_from_slice(enable_buf.as_slice());
             }
+            let mut live_session = if launch.live {
+                match crate::hot_reload::LiveReloadSession::open(std::path::Path::new(".")) {
+                    Ok(session) => {
+                        let _ = launch.err.line(
+                            &cx,
+                            format_args!(
+                                "[blaze live] watching {} path(s) — save any .rs file to hot-reload (Ctrl-C to exit)",
+                                session.watched_count()
+                            ),
+                        );
+                        Some(session)
+                    }
+                    Err(why) => {
+                        let _ = launch.err.line(&cx, format_args!("{why}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let ran = run_program_tiered(
                 &cx,
                 env,
@@ -1224,6 +1244,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 &mut pending_typed_batches,
                 &mut pending_dep_bzir,
                 &mut hit_program_bzir,
+                live_session.as_mut(),
                 alloc,
             );
             if let Err(why) = lazy.withdraw_all_in_flight() {
@@ -3630,6 +3651,7 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
     pending_dep_bzir: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     hit_program_bzir: &mut AVec<'a, CasKey>,
+    mut live_reload: Option<&mut crate::hot_reload::LiveReloadSession>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
@@ -3781,7 +3803,7 @@ where
                     tier_up_in_flight: 0,
                 };
 
-                let result = drive_tiered(
+                let result = drive_tiered_with_live(
                     child,
                     needs,
                     lazy,
@@ -3802,6 +3824,7 @@ where
                     brand_alloc,
                     sota_cas_keys,
                     blzlir_cas_keys,
+                    live_reload.as_deref_mut().map(|s| (s, cx, err_stream)),
                     alloc,
                 );
                 split_driver.finish();
@@ -4676,6 +4699,66 @@ where
 
 #[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, TieredPool, and JitDock")]
 fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
+    child: C,
+    needs: &mut Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    ahead: &[u8],
+    bounds: &Bounds,
+    signals: &mut S,
+    inbox: &mut AVec<'a, u8>,
+    out: &mut WireOut<Alloc<'a>>,
+    lent: &'m Lent<StoreD, StoreAlloc>,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    jit_config: JitConfig,
+    pool: &mut P,
+    dock: &mut D,
+    shared: SharedAlloc<'static>,
+    startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
+    tier_table: &mut SymbolTierTable<'id, 't>,
+    brand_alloc: &BrandedAlloc<'id, BA>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<Ran, LoopError>
+where
+    'm: 't,
+    C: RunChild,
+    S: ParentSignals,
+    F: Front,
+    StoreD: Driver,
+    P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
+    D: JitDock,
+    BA: Allocator,
+{
+    drive_tiered_with_live(
+        child,
+        needs,
+        lazy,
+        ahead,
+        bounds,
+        signals,
+        inbox,
+        out,
+        lent,
+        isa,
+        machine,
+        jit_config,
+        pool,
+        dock,
+        shared,
+        startup_spec_jobs,
+        tier_table,
+        brand_alloc,
+        sota_cas_keys,
+        blzlir_cas_keys,
+        None,
+        alloc,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, TieredPool, JitDock, and optional live hot-reload session")]
+fn drive_tiered_with_live<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     mut child: C,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
@@ -4696,6 +4779,7 @@ fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     brand_alloc: &BrandedAlloc<'id, BA>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    mut live_reload: Option<(&mut crate::hot_reload::LiveReloadSession, &Cx, &bstd::out::Out)>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
@@ -4942,13 +5026,72 @@ where
             drain_effects!(now_ns);
         }
 
-        // 4. Advance `JitScheduler` deadline clock (Rule 18 bounded demand wait).
+        // 4. Advance `JitScheduler` deadline clock (Rule 18 bounded demand wait) and poll live
+        //    hot-reload file watcher (`blaze run --live` / `--hot`).
         let _ = sched.step(JitEvent::Tick { now: now_ns }, &mut effects);
         drain_effects!(now_ns);
+        if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
+            if open {
+                out_flush.compact(out);
+                let _ = live.sync_published_slots(needs, out, &mut tier_up_seq);
+            }
+            match live.poll_ready_batch(now_ns.0) {
+                Ok(Some(batch)) if !batch.paths.is_empty() => {
+                    match live.inspect_batch_changes(&batch) {
+                        Ok(changed_fns) => {
+                            for (path, fn_name, sig_changed) in changed_fns {
+                                if sig_changed {
+                                    let _ = live_err.line(
+                                        live_cx,
+                                        format_args!(
+                                            "[blaze live] hot-reload refused ({fn_name} in {}): signature changed — live process untouched",
+                                            path.display()
+                                        ),
+                                    );
+                                } else {
+                                    let _ = live_err.line(
+                                        live_cx,
+                                        format_args!(
+                                            "[blaze live] change detected in {} ({fn_name}) [gen #{}]",
+                                            path.display(),
+                                            live.generation()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(syntax_err) => {
+                            // Rule 3: report exact compile error without killing live child.
+                            let _ = live_err.line(
+                                live_cx,
+                                format_args!("[blaze live] compile error: {syntax_err}"),
+                            );
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(why) => {
+                    let _ = live_err.line(live_cx, format_args!("{why}"));
+                }
+            }
+        }
 
-        // 5. Run deadline, signal relay, and live split-pane PTY/SIGWINCH/dock pump.
+        // 5. Run deadline, signal relay, CommandInterrupt Ctrl-C check, and live split-pane pump.
         let now = child.now();
         dock.pump(elapsed_ms_of(now), signals.take_winch());
+        if live_reload.is_some()
+            && let Some(by) = bstd::procs::CancelToken::active().reason()
+        {
+            let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+            let killed = child.kill().map_err(LoopError::Child)?;
+            dock.finish();
+            return Ok(Ran {
+                status: 128u8.saturating_add(by.number()),
+                served,
+                torn,
+                terminated: true,
+            });
+        }
         if bounds.until.passed(now) {
             let killed = child.kill().map_err(LoopError::Child)?;
             dock.finish();
@@ -4982,11 +5125,20 @@ where
 
         let write_bound = out_flush.write_bound(bounds.write);
         let has_wake_pipe = pool.wake_pipe().is_some();
-        let poll_tick = if sched.has_inflight() && !has_wake_pipe {
+        let poll_tick = if live_reload.is_some() {
+            bounds.tick.min(Duration::from_millis(25))
+        } else if sched.has_inflight() && !has_wake_pipe {
             bounds.tick.min(ACTIVE_POLL_TICK)
         } else {
             bounds.tick
         };
+        let live_dl = live_reload
+            .as_ref()
+            .and_then(|(live, _, _)| live.next_deadline_ns())
+            .map_or(Deadline::NEVER, |dl_ns| {
+                let cur_ns = nanos_of(now);
+                Deadline::after(now, Duration::from_nanos(dl_ns.saturating_sub(cur_ns.0)))
+            });
         let demand_dl = sched.next_deadline().map_or(Deadline::NEVER, |dl| {
             let cur_ns = nanos_of(now);
             Deadline::after(now, Duration::from_nanos(dl.0.saturating_sub(cur_ns.0)))
@@ -4997,7 +5149,8 @@ where
             .min(grace_end)
             .min(write_bound)
             .min(demand_dl)
-            .min(dock_dl);
+            .min(dock_dl)
+            .min(live_dl);
 
         if open {
             let mut try_recv = true;
@@ -5189,6 +5342,14 @@ where
                                             append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                         }
                                     }
+                                }
+                                served = served.saturating_add(1);
+                            } else if blaze_launch::wire::run::is_hot_patch_frame(item) {
+                                let (_, reply) = blaze_launch::wire::run::HotPatchUp::decode(item)
+                                    .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
+                                if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
+                                    let status_line = live.on_child_reply(reply, msg_now_ns.0);
+                                    let _ = live_err.line(live_cx, format_args!("[blaze live] {status_line}"));
                                 }
                                 served = served.saturating_add(1);
                             } else {

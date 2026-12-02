@@ -309,6 +309,9 @@ pub(crate) fn command(
     if command != Command::Run && flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
     }
+    if command != Command::Run && flags.live {
+        return Err(CliError::Usage("--live / --hot is `blaze run`'s"));
+    }
     if command != Command::Run && flags.quiet {
         return Err(CliError::Usage("-q / --quiet is `blaze run`'s"));
     }
@@ -357,6 +360,7 @@ pub(crate) fn command(
         err,
         select,
         open: flags.open,
+        live: flags.live,
         grants: &flags.grants,
         grants_specs: &flags.grants_specs,
         raw_grants: &flags.raw_grants,

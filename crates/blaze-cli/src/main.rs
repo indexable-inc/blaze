@@ -79,6 +79,8 @@ mod codemod_command;
 mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
 mod host_grants;
+// Live incremental hot-reload watcher & atomic slot-patching driver (`blaze run --live` / `--hot`).
+mod hot_reload;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
 mod own_process;
 // The run parent's sans-IO half; its driver loop waits on the bstd surface its head names.
@@ -588,6 +590,9 @@ pub(crate) struct Flags<'a> {
     pub(crate) test_bins: std::vec::Vec<&'a str>,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
+    /// `--live` (alias `--hot`): watch workspace sources and atomically hot-patch edited functions
+    /// in the already-running child process without restarting it.
+    pub(crate) live: bool,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
@@ -651,6 +656,7 @@ impl<'a> Flags<'a> {
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
             open: blaze_run::viewer::OpenExplore::No,
+            live: false,
             quiet: false,
             output: None,
             target: None,
@@ -686,6 +692,7 @@ impl<'a> Flags<'a> {
             || self.aot_experimental
             || self.opt_all
             || self.compile_all
+            || self.live
             || !self.allow_unsafe_scripts.is_empty()
             || !self.program.is_empty();
         if !has_extra {
@@ -744,6 +751,9 @@ impl<'a> Flags<'a> {
         }
         if self.compile_all {
             out.push_str(" --compile-all");
+        }
+        if self.live {
+            out.push_str(" --live");
         }
         for &spec in &self.allow_unsafe_scripts {
             out.push_str(" --allow-unsafe-script=");
@@ -942,6 +952,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("open") {
         flags.open = blaze_run::viewer::OpenExplore::Open;
+    }
+    if parsed.flag("live") || parsed.flag("hot") {
+        flags.live = true;
     }
     if parsed.flag("quiet") {
         flags.quiet = true;
@@ -3159,6 +3172,17 @@ mod tests {
         let parsed = flags(&open_run).expect("--open run flags");
         assert_eq!(parsed.open, OpenExplore::Open);
         assert_eq!(parsed.program, ["--open"]);
+
+        let live_run = args_of(&["blaze", "run", "--live"]);
+        assert!(flags(&live_run).expect("--live run flags").live);
+
+        let hot_run = args_of(&["blaze", "run", "--hot", "--", "--hot"]);
+        let parsed_hot = flags(&hot_run).expect("--hot run flags");
+        assert!(parsed_hot.live);
+        assert_eq!(parsed_hot.program, ["--hot"]);
+
+        let check_live = args_of(&["blaze", "check", "--live"]);
+        assert!(flags(&check_live).is_err(), "`blaze check --live` must be refused");
 
         let open_check = args_of(&["blaze", "check", "--open"]);
         match flags(&open_check) {
