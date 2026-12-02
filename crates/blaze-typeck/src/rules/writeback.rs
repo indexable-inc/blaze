@@ -70,6 +70,8 @@ struct TailMetadata<'a> {
     undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
     index_mut: Vec<ExprId, Alloc<'a>>,
     bounds_elided: Vec<ExprId, Alloc<'a>>,
+    call_using_args: Vec<crate::columns::ResolvedUsingArg, Alloc<'a>>,
+    local_region_owners: Vec<(PatId, PatId), Alloc<'a>>,
     coroutine_witnesses: Vec<(ExprId, crate::columns::CoroutineWitness), Alloc<'a>>,
     inferred_output: Option<PTy>,
 }
@@ -1193,6 +1195,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         bounds_elided.sort_unstable();
         bounds_elided.dedup();
+        let mut call_using_args: Vec<crate::columns::ResolvedUsingArg, Alloc<'a>> =
+            Vec::with_capacity_in(self.call_using_args.len(), alloc);
+        for i in 0..self.call_using_args.len() {
+            let (call, ordinal, binding, pass, target_ty) = self.call_using_args[i];
+            let exported = self.export(ex, target_ty, At::Expr(call))?;
+            let exported = self.canonicalize_futures(&mut ex.out, exported)?;
+            call_using_args.push(crate::columns::ResolvedUsingArg {
+                call,
+                ordinal,
+                binding,
+                pass,
+                target_ty: exported,
+            });
+        }
+        call_using_args.sort_unstable_by_key(|a| (a.call, a.ordinal));
+        let mut local_region_owners: Vec<(PatId, PatId), Alloc<'a>> =
+            Vec::with_capacity_in(self.local_region_owners.len(), alloc);
+        local_region_owners.extend_from_slice(&self.local_region_owners);
+        local_region_owners.sort_unstable_by_key(|&(pat, _)| pat);
+        local_region_owners.dedup_by_key(|(pat, _)| *pat);
         let mut coroutine_witnesses = Vec::with_capacity_in(self.futures.len(), alloc);
         coroutine_witnesses.extend(self.futures.iter().map(|f| (f.expr, f.witness)));
         coroutine_witnesses.sort_unstable_by_key(|r| r.0);
@@ -1203,7 +1225,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             None => None,
         };
-        Ok(TailMetadata { findings, undecided, index_mut, bounds_elided, coroutine_witnesses, inferred_output })
+        Ok(TailMetadata {
+            findings,
+            undecided,
+            index_mut,
+            bounds_elided,
+            call_using_args,
+            local_region_owners,
+            coroutine_witnesses,
+            inferred_output,
+        })
     }
 
     /// `resolve_type_vars_in_body`: the record, or the needs when writeback's own reads met a
@@ -1248,6 +1279,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             suspends: self.suspends,
             index_mut: tail.index_mut,
             bounds_elided: tail.bounds_elided,
+            call_using_args: tail.call_using_args,
+            local_region_owners: tail.local_region_owners,
             suggests,
             hidden,
             promoted,

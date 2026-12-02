@@ -67,6 +67,12 @@ pub trait ParentSignals {
     /// Whether a SIGTERM came by `now` that the parent has not acted on: reading it clears it.
     /// SIGINT and SIGQUIT never show here: they are ignored while held.
     fn take_terminate(&mut self, now: Duration) -> bool;
+
+    /// Whether a SIGWINCH (terminal window resize) came that the parent has not acted on:
+    /// reading it clears it.
+    fn take_winch(&mut self) -> bool {
+        false
+    }
 }
 
 /// What the parent does on this turn of its loop ([`Relay::turn`]).
@@ -314,6 +320,10 @@ mod native {
     /// lock-free store, async-signal-safe), read and cleared by [`Held::take_terminate`].
     static TERMINATE: AtomicBool = AtomicBool::new(false);
 
+    /// A SIGWINCH came while held and was not taken yet. Written by [`on_winch`] (a lock-free
+    /// store, async-signal-safe), read and cleared by [`Held::take_winch`].
+    static WINCH: AtomicBool = AtomicBool::new(false);
+
     /// A [`Held`] lives.
     static HELD: AtomicBool = AtomicBool::new(false);
 
@@ -321,6 +331,11 @@ mod native {
     /// async-signal-safe work in a handler; a lock-free atomic store is).
     extern "C" fn on_terminate(_: c_int) {
         TERMINATE.store(true, Ordering::Release);
+    }
+
+    /// SIGWINCH's handler while held: notes a terminal resize, nothing else.
+    extern "C" fn on_winch(_: c_int) {
+        WINCH.store(true, Ordering::Release);
     }
 
     /// A bug a test plants in [`Held`]: [`Plant::None`] but in the test's own control.
@@ -340,6 +355,8 @@ mod native {
         /// ignored already (this process was started with SIGTERM ignored, so it stays so: the
         /// one who started it asked for that).
         terminate: Option<Action>,
+        /// SIGWINCH's disposition before, restored on drop.
+        winch: Action,
         plant: Plant,
     }
 
@@ -376,6 +393,7 @@ mod native {
                 return Err(SignalError::AlreadyHeld);
             }
             TERMINATE.store(false, Ordering::Release);
+            WINCH.store(false, Ordering::Release);
             let ignore = disposition(sig::SIG_IGN);
             let interrupt = match sigaction(sig::SIGINT, Some(&ignore)) {
                 Ok(old) => old,
@@ -406,7 +424,17 @@ mod native {
                     Some(sigaction(sig::SIGTERM, Some(&catch)).map_err(undo)?)
                 }
             };
-            Ok(Held { interrupt, quit, terminate, plant })
+            let catch_winch = disposition(on_winch as extern "C" fn(c_int) as sighandler_t);
+            let winch = match sigaction(sig::SIGWINCH, Some(&catch_winch)) {
+                Ok(old) => old,
+                Err(error) => {
+                    if let Some(term) = &terminate {
+                        put_back(sig::SIGTERM, term);
+                    }
+                    return Err(undo(error));
+                }
+            };
+            Ok(Held { interrupt, quit, terminate, winch, plant })
         }
     }
 
@@ -424,10 +452,15 @@ mod native {
         fn take_terminate(&mut self, _now: core::time::Duration) -> bool {
             TERMINATE.swap(false, Ordering::AcqRel)
         }
+
+        fn take_winch(&mut self) -> bool {
+            WINCH.swap(false, Ordering::AcqRel)
+        }
     }
 
     impl Drop for Held {
         fn drop(&mut self) {
+            put_back(sig::SIGWINCH, &self.winch);
             if let Some(terminate) = &self.terminate {
                 put_back(sig::SIGTERM, terminate);
             }
@@ -435,6 +468,7 @@ mod native {
                 put_back(sig::SIGQUIT, &self.quit);
             }
             put_back(sig::SIGINT, &self.interrupt);
+            WINCH.store(false, Ordering::Release);
             TERMINATE.store(false, Ordering::Release);
             HELD.store(false, Ordering::Release);
         }

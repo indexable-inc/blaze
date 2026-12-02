@@ -118,12 +118,13 @@ pub fn find_direct_func_addr_site(view: View<'_>, call_inst: usize) -> Option<(R
 }
 
 /// If `call_inst` is an `Op::CallIndirect` whose callee pointer is loaded from a vtable slot
-/// (`Op::Load(vt_ptr, byte_off)`), returns `Some((known_vtable_ref, byte_off, sig_id))`:
+/// (`Op::Load(vt_ptr, byte_off)`), returns `Some((vt_ptr_val, known_vtable_ref, byte_off, sig_id))`:
+/// - `vt_ptr_val` is the SSA value index of the base vtable pointer (unwrapped through `Freeze`),
 /// - `known_vtable_ref = Some(ref_id)` when `vt_ptr` is `Op::DataAddr(ref_id)` with
 ///   `RefKind::Vtable` (exact concrete vtable -> unconditionally devirtualizable!),
 /// - `known_vtable_ref = None` when `vt_ptr` is dynamic and `byte_off >= 24 && byte_off % 8 == 0`
-///   (standard Rust `dyn Trait` method slot offset past the 3-word header).
-pub fn find_vtable_load_site(view: View<'_>, call_inst: usize) -> Option<(Option<RefId>, i32, SigId)> {
+///   (standard Rust `dyn Trait` / `using` capability method slot offset past the 3-word header).
+pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, Option<RefId>, i32, SigId)> {
     if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect {
         return None;
     }
@@ -146,14 +147,21 @@ pub fn find_vtable_load_site(view: View<'_>, call_inst: usize) -> Option<(Option
         if let Some(rec) = view.refs.get(vt_ref.index())
             && RefKind::from_word(rec.kind) == Some(RefKind::Vtable)
         {
-            return Some((Some(vt_ref), byte_off, sig_id));
+            return Some((base_val, Some(vt_ref), byte_off, sig_id));
         }
     }
     // Dynamic vtable pointer: method slots begin after the 3-word header (`drop_in_place`, `size`, `align`).
     if byte_off >= 24 {
-        return Some((None, byte_off, sig_id));
+        return Some((base_val, None, byte_off, sig_id));
     }
     None
+}
+
+/// If `call_inst` is an `Op::CallIndirect` whose callee pointer is loaded from a vtable slot
+/// (`Op::Load(vt_ptr, byte_off)`), returns `Some((known_vtable_ref, byte_off, sig_id))`.
+#[inline]
+pub fn find_vtable_load_site(view: View<'_>, call_inst: usize) -> Option<(Option<RefId>, i32, SigId)> {
+    find_vtable_load_base(view, call_inst).map(|(_, known_vt, off, sig)| (known_vt, off, sig))
 }
 
 /// Unconditionally rewrites provably single-target `Op::CallIndirect` sites into direct `Op::Call`
@@ -243,12 +251,26 @@ pub struct IndirectTarget {
     pub hit_percent: u8,
     /// Optional second hot callee `(callee2, hit_percent2)` for bimorphic `dyn Trait` call sites.
     pub secondary: Option<(RefId, u8)>,
+    /// Optional expected vtable reference (`RefKind::Vtable`) for `callee`: when present on a
+    /// vtable-load call site, emits `if vtable == data_addr(vtable) { direct_call(); }` so the
+    /// hot path avoids waiting on the vtable load!
+    pub vtable: Option<RefId>,
+    /// Optional expected vtable reference (`RefKind::Vtable`) for `secondary`.
+    pub secondary_vtable: Option<RefId>,
 }
 
 impl IndirectTarget {
     /// Constructs a monomorphic indirect-call target observation.
     pub const fn monomorphic(call_inst: u32, callee: RefId, sig: SigId, hit_percent: u8) -> Self {
-        Self { call_inst, callee, sig, hit_percent, secondary: None }
+        Self {
+            call_inst,
+            callee,
+            sig,
+            hit_percent,
+            secondary: None,
+            vtable: None,
+            secondary_vtable: None,
+        }
     }
 
     /// Constructs a bimorphic (`2-target`) indirect-call target observation for `dyn Trait` sites.
@@ -260,7 +282,29 @@ impl IndirectTarget {
         hit2: u8,
         sig: SigId,
     ) -> Self {
-        Self { call_inst, callee: callee1, sig, hit_percent: hit1, secondary: Some((callee2, hit2)) }
+        Self {
+            call_inst,
+            callee: callee1,
+            sig,
+            hit_percent: hit1,
+            secondary: Some((callee2, hit2)),
+            vtable: None,
+            secondary_vtable: None,
+        }
+    }
+
+    /// Attaches an expected `RefKind::Vtable` guard for the primary target.
+    #[inline]
+    pub const fn with_vtable(mut self, vtable: RefId) -> Self {
+        self.vtable = Some(vtable);
+        self
+    }
+
+    /// Attaches an expected `RefKind::Vtable` guard for the secondary target.
+    #[inline]
+    pub const fn with_secondary_vtable(mut self, vtable: RefId) -> Self {
+        self.secondary_vtable = Some(vtable);
+        self
     }
 
     /// Total percentage covered by the guarded direct target(s).
@@ -471,17 +515,39 @@ fn devirt_one<A: Allocator + Copy>(
             }
             let loc = at(view.locs, ci, 0);
             let fp_emit = EmitVal::resolve(&val_map, fp_val);
+            let vtable_base_emit = find_vtable_load_base(view, ci).map(|(vt_val, _, _, _)| {
+                EmitVal::resolve(&val_map, vt_val)
+            });
+            let valid_vtable = |vt_opt: Option<RefId>| -> Option<RefId> {
+                let vt = vt_opt?;
+                let ok = view
+                    .refs
+                    .get(vt.index())
+                    .and_then(|rec| RefKind::from_word(rec.kind))
+                    == Some(RefKind::Vtable);
+                (ok && vtable_base_emit.is_some()).then_some(vt)
+            };
+            let vt1_guard = valid_vtable(target.vtable);
+            let vt2_guard = valid_vtable(target.secondary_vtable);
             let mut args_emit: Vec<EmitVal, A> = Vec::with_capacity_in(argc, alloc);
             for k in 0..argc {
                 args_emit.push(EmitVal::resolve(&val_map, at(view.extra, extra_at + 3 + k, 0)));
             }
 
-            // Guard 1: `fp == func_addr(callee1)` (direct pointer equality preserves provenance and evaluates cleanly).
-            let expected_fp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, target.callee.0, loc);
+            // Guard 1: prefer `vtable == data_addr(EXPECTED_VTABLE)` when this is a `&dyn Trait` /
+            // `using` vtable-load call with a unique expected vtable (removes vtable load from the
+            // hot critical path!); otherwise guard `fp == func_addr(callee1)`.
+            let (lhs1, expected1) = if let (Some(vt_ref), Some(vt_emit)) = (vt1_guard, vtable_base_emit) {
+                let exp = push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt_ref.0, loc);
+                (vt_emit, exp)
+            } else {
+                let exp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, target.callee.0, loc);
+                (fp_emit, exp)
+            };
             let cmp_at = u32_of(func.extra.len());
             func.extra.push(int_cond_word(IntCond::Eq));
-            push_emit_val(&mut func, fp_emit, &mut fixups);
-            func.extra.push(expected_fp);
+            push_emit_val(&mut func, lhs1, &mut fixups);
+            func.extra.push(expected1);
             let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
             let br_at = u32_of(func.extra.len());
             func.extra.push(is_hot);
@@ -516,10 +582,16 @@ fn devirt_one<A: Allocator + Copy>(
             if let Some((callee2, _)) = secondary {
                 func.block_starts.push(u32_of(func.ops.len()));
                 func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-                let exp2 = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee2.0, loc);
+                let (lhs2, exp2) = if let (Some(vt_ref2), Some(vt_emit)) = (vt2_guard, vtable_base_emit) {
+                    let exp = push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt_ref2.0, loc);
+                    (vt_emit, exp)
+                } else {
+                    let exp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee2.0, loc);
+                    (fp_emit, exp)
+                };
                 let cmp2_at = u32_of(func.extra.len());
                 func.extra.push(int_cond_word(IntCond::Eq));
-                push_emit_val(&mut func, fp_emit, &mut fixups);
+                push_emit_val(&mut func, lhs2, &mut fixups);
                 func.extra.push(exp2);
                 let is_hot2 = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp2_at, loc);
                 let br2_at = u32_of(func.extra.len());

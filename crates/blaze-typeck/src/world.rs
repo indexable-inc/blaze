@@ -292,6 +292,17 @@ impl ConstParams<'_> {
     }
 }
 
+/// One `using` capability parameter declared on a function signature (`using alloc: &Alloc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UsingParam {
+    /// Capability parameter name (`alloc` in `using alloc: &Alloc`).
+    pub name: Name,
+    /// Whether `mut` was written on the `using` parameter (`using mut a: Alloc`).
+    pub mutbl: Mutbl,
+    /// 0-based index into `FnSig::inputs` (always trailing: `explicit_input_count()..inputs.len()`).
+    pub param_index: u32,
+}
+
 /// A fn item's signature (a method's too), in its own portable table.
 #[derive(Clone, Copy, Debug)]
 pub struct FnSig<'w> {
@@ -318,9 +329,28 @@ pub struct FnSig<'w> {
     /// value arguments, as the attribute lists them; empty for every other fn
     /// (rules/legacy_const.rs). `inputs` hold only the real parameters.
     pub legacy_const_generics: &'w [u32],
+    /// Trailing `using` capability parameters (corresponding to `inputs[explicit_input_count()..]`).
+    pub using_params: &'w [UsingParam],
+    /// True when `using {}` (explicitly empty / pure / sans-IO capability set) was written.
+    pub explicit_empty_using: bool,
+    /// Explicit region name attached to the return type (`-> Ast in out`), if any.
+    pub return_region: Option<Name>,
+    /// Explicit region names attached to input parameters `(param_index, region_name)`.
+    pub param_regions: &'w [(u32, Name)],
+    /// Declared (or inferred) partial-borrow field views per parameter index (`(param_idx, view)`),
+    /// sorted by `param_idx`; empty for functions without view-typed parameters.
+    pub param_views: &'w [(u16, blaze_ty::view_ty::FieldView)],
     pub inputs: &'w [PTy],
     pub output: PTy,
     pub types: PTys<'w>,
+}
+
+impl FnSig<'_> {
+    /// Number of user-written explicit parameters (`inputs.len() - using_params.len()`).
+    #[inline]
+    pub const fn explicit_input_count(&self) -> usize {
+        self.inputs.len().saturating_sub(self.using_params.len())
+    }
 }
 
 /// A where-clause, its types in the answer's table.
@@ -1562,6 +1592,38 @@ impl Tabled for FnSig<'_> {
         for &i in self.legacy_const_generics {
             h.u32(i);
         }
+        h.u64(self.using_params.len() as u64);
+        for u in self.using_params {
+            h.u64(u.name.0);
+            h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
+            h.u32(u.param_index);
+        }
+        h.tag(u8::from(self.explicit_empty_using));
+        match self.return_region {
+            Some(r) => {
+                h.tag(1);
+                h.u64(r.0);
+            }
+            None => h.tag(0),
+        }
+        h.u64(self.param_regions.len() as u64);
+        for &(idx, r) in self.param_regions {
+            h.u32(idx);
+            h.u64(r.0);
+        }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
+        }
         h.u64(self.inputs.len() as u64);
     }
 }
@@ -2415,6 +2477,38 @@ impl ContentHash for FnSig<'_> {
         h.u64(self.legacy_const_generics.len() as u64);
         for &i in self.legacy_const_generics {
             h.u32(i);
+        }
+        h.u64(self.using_params.len() as u64);
+        for u in self.using_params {
+            h.u64(u.name.0);
+            h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
+            h.u32(u.param_index);
+        }
+        h.tag(u8::from(self.explicit_empty_using));
+        match self.return_region {
+            Some(r) => {
+                h.tag(1);
+                h.u64(r.0);
+            }
+            None => h.tag(0),
+        }
+        h.u64(self.param_regions.len() as u64);
+        for &(idx, r) in self.param_regions {
+            h.u32(idx);
+            h.u64(r.0);
+        }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
         }
         self.inputs.hash_into(h);
         h.u32(self.output.0);

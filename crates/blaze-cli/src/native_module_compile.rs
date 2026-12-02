@@ -2767,8 +2767,58 @@ fn scan_host_feature_rows<'a, 'tc>(
     Ok(rows)
 }
 
+/// Orders `(served_unit, build_script_unit)` pairs from `unit_order` so every upstream `links`
+/// producer's build script runs strictly before any downstream build script that reads its
+/// `DEP_<LINKS>_*` metadata (Issue #2894). Also pulls in any transitive `links_closure` producer
+/// scripts whose served unit is in `graph`.
+fn order_dep_build_scripts(
+    graph: &UnitGraph<'_>,
+    unit_order: &[UnitId],
+    root_unit: UnitId,
+    mode: CompileMode,
+) -> Result<std::vec::Vec<(UnitId, UnitId)>, SelfCompileError> {
+    let mut dep_scripts: std::vec::Vec<(UnitId, UnitId)> = std::vec::Vec::new();
+    let mut seen_scripts: std::collections::HashSet<UnitId> = std::collections::HashSet::new();
+    for &uid in unit_order.iter().rev() {
+        if uid == root_unit && mode == CompileMode::BuildScript {
+            continue;
+        }
+        if let Some(bs_id) = graph.units.get(uid.index()).and_then(|u| u.build_script) {
+            dep_scripts.push((uid, bs_id));
+            seen_scripts.insert(bs_id);
+        }
+    }
+    if dep_scripts.is_empty() {
+        return Ok(dep_scripts);
+    }
+    // Pull in any transitive `links_closure` producer build scripts not already listed.
+    let initial_len = dep_scripts.len();
+    for i in 0..initial_len {
+        let bs_id = dep_scripts[i].1;
+        for (up_bs, _, _) in script_unit::links_closure(graph, bs_id) {
+            if seen_scripts.insert(up_bs)
+                && let Some(serves) = script_unit::served(graph, up_bs)
+            {
+                dep_scripts.push((serves, up_bs));
+            }
+        }
+    }
+    if dep_scripts.len() <= 1 {
+        return Ok(dep_scripts);
+    }
+    let topo = script_unit::links_order(graph)
+        .map_err(|e| SelfCompileError::Failed(std::format!("dep build-script links order: {e}")))?;
+    let mut rank: HashMap<UnitId, usize> = HashMap::with_capacity(topo.len());
+    for (pos, bs_id) in topo.into_iter().enumerate() {
+        rank.insert(bs_id, pos);
+    }
+    dep_scripts.sort_by_key(|&(_, bs_id)| rank.get(&bs_id).copied().unwrap_or(usize::MAX));
+    Ok(dep_scripts)
+}
+
 /// Runs a dependency crate's native build script on the host target so crates like `proc-macro2`
-/// under `serde_derive` receive their exact `rustc-cfg` atoms and `OUT_DIR` files during compilation.
+/// under `serde_derive` receive their exact `rustc-cfg` atoms, `OUT_DIR` files, and upstream
+/// `DEP_<LINKS>_*` metadata during compilation.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on host target")]
 fn run_dep_build_script(
     cx: &bstd::cx::Cx,
@@ -2786,8 +2836,9 @@ fn run_dep_build_script(
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
     tc_feature_rows: &[blaze_build_script::probe::Row],
+    given: &[script_unit::GivenRun<'_>],
     depth: u8,
-) -> Result<std::vec::Vec<u8>, SelfCompileError> {
+) -> Result<(std::vec::Vec<u8>, Tree, ScriptRoot), SelfCompileError> {
     let host = crate::graph::TRIPLE;
     let _ = ensure_build_script_unit(
         cx,
@@ -2951,6 +3002,34 @@ fn run_dep_build_script(
     }
     side_cfg.sort();
     side_cfg.dedup();
+    let served = script_unit::served_links(graph, bs_id, given)
+        .map_err(|e| std::format!("dep build script {} links: {e}", unit.name.as_str()))?;
+    let (deps_owned, dep_views) = if served.deps.is_empty() {
+        (OwnVec::new_in(alloc), blaze_proc_macro::script_sandbox::dep_mount::DepViews::none())
+    } else {
+        let producer_refs: std::vec::Vec<(&str, &blaze_proc_macro::script_sandbox::dep_mount::DepProducer)> =
+            served.producers.iter().map(|(links, producer)| (*links, producer)).collect();
+        let file_area = store.join("build-script").join("files");
+        let viewed = blaze_proc_macro::script_sandbox::dep_mount::view_with_area(
+            &tree,
+            Some(file_area.as_path()),
+            &producer_refs,
+            &served.deps,
+            alloc,
+        )
+        .map_err(|e| std::format!("dep build script {} links view: {e}", unit.name.as_str()))?;
+        (viewed.values, viewed.views)
+    };
+    let mut dep_meta: AVec<'_, blaze_build_script::env::DepMetadata<'_>> = OwnVec::with_capacity_in(served.deps.len(), alloc);
+    for (dep, value) in served.deps.iter().zip(deps_owned.iter()) {
+        dep_meta.push(blaze_build_script::env::DepMetadata {
+            links: dep.links,
+            key: dep.key,
+            value: value.as_str(),
+        });
+    }
+    let kept_tree = blaze_own::Share::share(&tree);
+    let kept_root = blaze_own::Share::share(&root);
     let prepared = script_unit::prepare_viewing_on(
         &rt,
         &setting,
@@ -2959,8 +3038,8 @@ fn run_dep_build_script(
         Some(side_cfg.as_slice()),
         tree,
         root,
-        &[],
-        blaze_proc_macro::script_sandbox::dep_mount::DepViews::none(),
+        dep_meta.as_slice(),
+        dep_views,
         alloc,
     )
     .map_err(|e| std::format!("prepare dep build script {}: {e}", unit.name.as_str()))?;
@@ -2972,7 +3051,7 @@ fn run_dep_build_script(
     }
     let mut encoded: AVec<'_, u8> = OwnVec::new_in(alloc);
     ran.outputs.encode(&mut encoded);
-    Ok(encoded.as_slice().to_vec())
+    Ok((encoded.as_slice().to_vec(), kept_tree, kept_root))
 }
 
 #[expect(clippy::too_many_arguments, reason = "compile closure driver over host graph, lock, checkout, members, probes, and mode")]
@@ -3883,32 +3962,59 @@ fn compile_unit_in<'a, 'tc: 'a>(
         OwnVec::new_in(alloc)
     };
     let mut dep_script_bytes: HashMap<UnitId, &[u8]> = HashMap::new();
-    for &uid in unit_order.iter().rev() {
-        if uid == root_unit && mode == CompileMode::BuildScript {
+    let mut ran_by_script: HashMap<UnitId, (&[u8], Tree, ScriptRoot)> = HashMap::new();
+    let ordered_dep_scripts = order_dep_build_scripts(graph, unit_order, root_unit, mode)?;
+    for (uid, bs_id) in ordered_dep_scripts {
+        if let Some((slice, _, _)) = ran_by_script.get(&bs_id) {
+            dep_script_bytes.insert(uid, *slice);
             continue;
         }
-        if let Some(bs_id) = graph.units.get(uid.index()).and_then(|u| u.build_script) {
-            let encoded = run_dep_build_script(
-                cx,
-                clock,
-                store,
-                graph,
-                lock,
-                checkout,
-                members,
-                producers,
-                heap,
-                dep_probes,
-                crate::engine_status::SlotHandle::NONE,
-                bs_id,
-                &tc_cfg_owned,
-                &tc_names,
-                tc_feature_rows.as_slice(),
-                depth,
-            )?;
-            let slice: &[u8] = bump.alloc_slice_copy(&encoded);
-            dep_script_bytes.insert(uid, slice);
+        let closure = script_unit::links_closure(graph, bs_id);
+        let mut given: std::vec::Vec<script_unit::GivenRun<'_>> = std::vec::Vec::with_capacity(closure.len());
+        for (input_bs, links, direct) in &closure {
+            let Some((bytes, up_tree, up_root)) = ran_by_script.get(input_bs) else {
+                let reader_pkg = graph.units.get(bs_id.index()).map_or("?", |u| u.name.as_str());
+                let up_pkg = graph.units.get(input_bs.index()).map_or("?", |u| u.name.as_str());
+                return Err(SelfCompileError::Failed(std::format!(
+                    "dep build script {reader_pkg} missing upstream links producer {up_pkg} (links = {links})"
+                )));
+            };
+            let outputs = OutputsRef::open(bytes).map_err(|e| {
+                SelfCompileError::Failed(std::format!(
+                    "open upstream dep build-script record for links `{links}`: {e:?}"
+                ))
+            })?;
+            given.push(script_unit::GivenRun {
+                script: *input_bs,
+                links,
+                outputs,
+                tree: blaze_own::Share::share(up_tree),
+                root: blaze_own::Share::share(up_root),
+                direct: *direct,
+            });
         }
+        let (encoded, kept_tree, kept_root) = run_dep_build_script(
+            cx,
+            clock,
+            store,
+            graph,
+            lock,
+            checkout,
+            members,
+            producers,
+            heap,
+            dep_probes,
+            crate::engine_status::SlotHandle::NONE,
+            bs_id,
+            &tc_cfg_owned,
+            &tc_names,
+            tc_feature_rows.as_slice(),
+            &given,
+            depth,
+        )?;
+        let slice: &[u8] = bump.alloc_slice_copy(&encoded);
+        ran_by_script.insert(bs_id, (slice, kept_tree, kept_root));
+        dep_script_bytes.insert(uid, slice);
     }
 
     // 3. Open fetched package packs for non-member crates in `unit_order`.
@@ -6650,5 +6756,156 @@ mod tests {
 
         let follower_budget = worker.join().expect("follower joins");
         assert_eq!(follower_budget, 6);
+    }
+
+    #[test]
+    fn order_dep_build_scripts_orders_upstream_links_before_downstream_and_refuses_cycle() {
+        use blaze_manifest::lock::LockId;
+        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mk_unit = |pkg: u32,
+                       name: &str,
+                       kind: UnitKind<'static>,
+                       deps: &[(&str, u32)],
+                       build_script: Option<u32>,
+                       links: Option<&str>| {
+            let mut d = OwnVec::new_in(alloc);
+            for &(dn, du) in deps {
+                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(root, alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: d,
+                build_script: build_script.map(UnitId),
+                links: links.map(|l| Text::from_str_in(l, alloc)),
+            }
+        };
+
+        // 0: mac (proc-macro) -> reader (1)
+        // 1: reader (lib, bs=2) -> meta (3)
+        // 2: reader build.rs
+        // 3: meta (lib, links="meta", bs=4)
+        // 4: meta build.rs
+        let mut units = OwnVec::new_in(alloc);
+        units.push(mk_unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)], None, None));
+        units.push(mk_unit(1, "reader", UnitKind::Lib, &[("meta", 3)], Some(2), None));
+        units.push(mk_unit(1, "reader", UnitKind::BuildScript, &[], None, None));
+        units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
+        units.push(mk_unit(2, "meta", UnitKind::BuildScript, &[], None, None));
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        // Even when `unit_order` puts `meta` before `reader` (so `unit_order.iter().rev()` visits
+        // `reader` first!), `order_dep_build_scripts` must place `meta` (4) strictly before `reader` (2).
+        let unit_order = [UnitId(0), UnitId(3), UnitId(1)];
+        let ordered = super::order_dep_build_scripts(&graph, &unit_order, UnitId(0), CompileMode::ProcMacro)
+            .expect("topological order");
+        assert_eq!(ordered, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
+
+        // Also works when `meta` wasn't directly listed in `unit_order`: transitive `links_closure`
+        // pulls `meta` (3, 4) in before `reader` (1, 2).
+        let partial_order = [UnitId(0), UnitId(1)];
+        let pulled = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
+            .expect("pulls transitive links producer");
+        assert_eq!(pulled, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
+    }
+
+    #[test]
+    fn dep_build_script_links_propagate_dep_meta_version_and_refuse_missing_upstream() {
+        use blaze_build_script::env::{Given, PackageFacts};
+        use blaze_build_script::instr::OutputLimits;
+        use blaze_build_script::{Outputs, OutputsRef};
+        use blaze_expand::seen::SeenRoot;
+        use blaze_manifest::lock::LockId;
+        use blaze_proc_macro::script_sandbox::ScriptRoot;
+        use blaze_proc_macro::script_unit;
+        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mk_unit = |pkg: u32,
+                       name: &str,
+                       kind: UnitKind<'static>,
+                       deps: &[(&str, u32)],
+                       build_script: Option<u32>,
+                       links: Option<&str>| {
+            let mut d = OwnVec::new_in(alloc);
+            for &(dn, du) in deps {
+                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(root, alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: d,
+                build_script: build_script.map(UnitId),
+                links: links.map(|l| Text::from_str_in(l, alloc)),
+            }
+        };
+
+        let mut units = OwnVec::new_in(alloc);
+        units.push(mk_unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)], None, None));
+        units.push(mk_unit(1, "reader", UnitKind::Lib, &[("meta", 3)], Some(2), None));
+        units.push(mk_unit(1, "reader", UnitKind::BuildScript, &[], None, None));
+        units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
+        units.push(mk_unit(2, "meta", UnitKind::BuildScript, &[], None, None));
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        // Upstream `meta/build.rs` emits `cargo:version=1`.
+        let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).expect("meta outputs");
+        let mut meta_bytes: AVec<'_, u8> = OwnVec::new_in(alloc);
+        meta_out.encode(&mut meta_bytes);
+        let meta_ref = OutputsRef::open(meta_bytes.as_slice()).expect("open meta record");
+
+        // Missing upstream `links` run must be refused (Rule 3: never silently run with DEP_* unset).
+        assert!(
+            script_unit::served_links(&graph, UnitId(2), &[]).is_err(),
+            "reader build script without upstream meta run must fail served_links"
+        );
+
+        let closure = script_unit::links_closure(&graph, UnitId(2));
+        assert_eq!(closure, std::vec![(UnitId(4), "meta", true)]);
+
+        let given = [script_unit::GivenRun {
+            script: UnitId(4),
+            links: "meta",
+            outputs: meta_ref,
+            tree: blaze_proc_macro::script_sandbox::mem_tree(core::iter::empty(), "meta-0.1.0", None),
+            root: ScriptRoot::package(),
+            direct: true,
+        }];
+        let served = script_unit::served_links(&graph, UnitId(2), &given).expect("served_links");
+        let env = blaze_build_script::env(
+            &Given {
+                package: PackageFacts { name: "reader", version: "0.1.0", meta: None, links: None },
+                seen: SeenRoot::Package,
+                features: &[],
+                target_cfg: &[],
+                target: crate::graph::TRIPLE,
+                host: crate::graph::TRIPLE,
+                deps: &served.deps,
+            },
+            alloc,
+        );
+        assert_eq!(env.get("DEP_META_VERSION"), Some("1"), "DEP_META_VERSION must propagate into reader build.rs");
     }
 }

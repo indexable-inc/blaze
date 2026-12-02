@@ -1251,6 +1251,8 @@ pub(crate) fn empty_record(a: Alloc<'_>) -> Checked<'_> {
         undecided: blaze_own::Vec::new_in(a),
         inferred_output: None,
         suspends: false,
+        call_using_args: blaze_own::Vec::new_in(a),
+        local_region_owners: blaze_own::Vec::new_in(a),
     }
 }
 
@@ -1398,5 +1400,10 @@ pub(crate) fn empty_view(owner: ItemKey, types: PTys<'_>) -> BodyView<'_> {
         requires: &[],
         ensures: &[],
         ensures_ret: None,
+        region_stmts: &[],
+        with_stmts: &[],
+        with_blocks: &[],
+        pat_regions: &[],
+        expr_regions: &[],
     }
 }

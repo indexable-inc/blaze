@@ -205,8 +205,8 @@ impl fmt::Display for CaptureGap {
 /// auto-trait witness and every reader of the filed places see the widened capture alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaptureWiden {
-    /// A pattern's scrutinee or a struct update's base is a place strictly above a captured
-    /// place (not the shared reference whose target it holds): only parts of it are held.
+    /// A pattern's scrutinee is a place strictly above a captured place (not the shared reference
+    /// whose target it holds): only parts of it are held.
     Above,
     /// A by-value use strictly below a by-value captured place: a move of a part of the field.
     MoveBelow,
@@ -300,7 +300,7 @@ pub(crate) struct CapturePlaces<'a> {
     /// The scrutinee expression currently being matched by [`Machine::walk_pat`], if any.
     pat_ctx: Option<ExprId>,
     uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>), Alloc<'a>>,
-    /// The owner's places a pattern is matched against or a struct update takes fields of.
+    /// The owner's places a pattern is matched against.
     scrutinees: Vec<PlaceRef, Alloc<'a>>,
     /// The owner's places a pattern binding moves out (not a plain `let x = place;`).
     pat_moves: Vec<PlaceRef, Alloc<'a>>,
@@ -1186,9 +1186,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// The struct update's taken fields, each `base.f` consumed (`walk_struct_expr`).
+    ///
+    /// Unlike a pattern scrutinee, `base` is NOT pushed onto `cp.scrutinees`: RFC 2229 captures
+    /// only the taken fields `base.f` (not `base` or its root binding), and `blaze-flow-lower`,
+    /// `blaze-build`, and `blaze-body-lower` read each taken field directly from the closure's
+    /// captured places when `base` itself is `Cover::Above`.
     fn fru(&mut self, cp: &mut CapturePlaces<'a>, expr: ExprId, base: ExprId) -> Result<(), Halt> {
         let Some(place) = self.cat(cp, base, true)? else { return Ok(()) };
-        cp.scrutinees.push(place);
         let start = cp.fru_ix.partition_point(|r| r.0 < expr);
         let end = cp.fru_ix.partition_point(|r| r.0 <= expr);
         let limit = self.arena_cap();

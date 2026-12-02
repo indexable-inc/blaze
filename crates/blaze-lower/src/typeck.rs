@@ -513,6 +513,16 @@ pub struct TypeckBody<'a> {
     pub coroutine: Option<tc::CoroutineKind>,
     /// The `super let` statements, ascending (super_let.rs).
     pub super_lets: AVec<'a, StmtId>,
+    /// The `region r = expr;` statements, ascending (super_let.rs).
+    pub region_stmts: AVec<'a, StmtId>,
+    /// Synthetic `let` statements from `with name = expr { ... }`, ascending (super_let.rs).
+    pub with_stmts: AVec<'a, StmtId>,
+    /// `Expr::Block` nodes from `with name = expr { ... }`, ascending (super_let.rs).
+    pub with_blocks: AVec<'a, ExprId>,
+    /// Explicit `T in r` region tags on `let` / pattern annotations, sorted by `(PatId, Name)`.
+    pub pat_regions: AVec<'a, (PatId, Name)>,
+    /// Explicit `T in r` region tags on expression annotations (casts, etc.), sorted by `(ExprId, Name)`.
+    pub expr_regions: AVec<'a, (ExprId, Name)>,
     /// Every const term of the body left a hole ([`ConstGap`]), in the order met. Not empty:
     /// the body is checked, never checked clean.
     pub const_gaps: AVec<'a, ConstGap>,
@@ -616,6 +626,11 @@ impl<'a> TypeckBody<'a> {
             requires: &self.requires,
             ensures: &self.ensures,
             ensures_ret: self.ensures_ret,
+            region_stmts: &self.region_stmts,
+            with_stmts: &self.with_stmts,
+            with_blocks: &self.with_blocks,
+            pat_regions: &self.pat_regions,
+            expr_regions: &self.expr_regions,
         }
     }
 }
@@ -1601,7 +1616,10 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::Ref { mutbl, operand, raw: true } => tc::Expr::RawRef { mutbl, operand },
             Expr::Ref { mutbl, operand, raw: false } => tc::Expr::Ref { mutbl, operand },
             Expr::OutRef { operand } => tc::Expr::OutRef { operand },
-            Expr::Cast { operand, ty } => tc::Expr::Cast { operand, ty: self.ty(ty)? },
+            Expr::Cast { operand, ty } => {
+                self.record_expr_type_regions(e, ty)?;
+                tc::Expr::Cast { operand, ty: self.ty(ty)? }
+            }
             Expr::Tuple { elems } => tc::Expr::Tuple { elems: self.exprs(elems)? },
             Expr::Array { elems } => tc::Expr::Array { elems: self.exprs(elems)? },
             Expr::Repeat { elem, len } => {
@@ -2024,6 +2042,9 @@ impl Conv<'_, '_, '_, '_, '_> {
         Ok(match self.v.stmt(s)? {
             Stmt::Let { pat, ty, init, else_ } => {
                 let lowered_ty = self.opt_ty(ty)?;
+                if let Some(tid) = ty {
+                    self.record_pat_type_regions(pat, tid)?;
+                }
                 if let (Some(tid), Some(init_e)) = (ty, init) {
                     self.record_let_fn_ptr_regions(tid, init_e)?;
                 }
@@ -2033,6 +2054,120 @@ impl Conv<'_, '_, '_, '_, '_> {
             Stmt::Item { .. } => tc::Stmt::Item,
         })
     }
+
+    /// Collects all `region` names from any `TypeRef::InRegion { ty, region }` inside `root`,
+    /// recording them for every binding pattern inside `pat` (or `pat` itself).
+    fn record_pat_type_regions(&mut self, pat: PatId, root: TypeId) -> Result<(), Refused> {
+        let mut names = [Name(0); 16];
+        let count = collect_type_regions(self.v, root, &mut names)?;
+        if count == 0 {
+            return Ok(());
+        }
+        // Record against the root pattern and any direct binding sub-patterns (e.g. `let x: T in r`).
+        let mut pstack = [PatId(0); 32];
+        let mut sp = 1usize;
+        pstack[0] = pat;
+        let mut steps = 0usize;
+        while sp > 0 && steps < 128 {
+            sp -= 1;
+            steps += 1;
+            let p = pstack[sp];
+            for &nm in &names[..count] {
+                self.out.pat_regions.push((p, nm));
+            }
+            match self.v.pat(p)? {
+                Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } | Pat::Box(s) => {
+                    if sp < pstack.len() {
+                        pstack[sp] = s;
+                        sp += 1;
+                    }
+                }
+                Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+                    for &id in self.v.ids(elems)? {
+                        if sp < pstack.len() {
+                            pstack[sp] = PatId(id);
+                            sp += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn record_expr_type_regions(&mut self, expr: ExprId, root: TypeId) -> Result<(), Refused> {
+        let mut names = [Name(0); 16];
+        let count = collect_type_regions(self.v, root, &mut names)?;
+        for &nm in &names[..count] {
+            self.out.expr_regions.push((expr, nm));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded iterative walk over `TypeRef` extracting all `region` names from any
+/// `TypeRef::InRegion { ty, region }` inside `root` (including generic arguments, tuples,
+/// arrays, slices, references, and unions).
+pub fn collect_type_regions(v: &View<'_>, root: TypeId, out: &mut [Name]) -> Result<usize, BadRow> {
+    let mut stack = [TypeId(0); 64];
+    let mut sp = 1usize;
+    stack[0] = root;
+    let mut count = 0usize;
+    let mut steps = 0usize;
+    while sp > 0 && steps < 512 && count < out.len() {
+        sp -= 1;
+        steps += 1;
+        let tid = stack[sp];
+        match v.ty(tid)? {
+            TypeRef::InRegion { ty, region } => {
+                let nm = Name(v.name(region)?);
+                if !out[..count].contains(&nm) && count < out.len() {
+                    out[count] = nm;
+                    count += 1;
+                }
+                if sp < stack.len() {
+                    stack[sp] = ty;
+                    sp += 1;
+                }
+            }
+            TypeRef::Ref { inner, .. }
+            | TypeRef::Ptr { inner, .. }
+            | TypeRef::Slice(inner)
+            | TypeRef::Array { elem: inner, .. }
+            | TypeRef::For { inner, .. }
+            | TypeRef::Pat { base: inner, .. } => {
+                if sp < stack.len() {
+                    stack[sp] = inner;
+                    sp += 1;
+                }
+            }
+            TypeRef::Tuple(l) | TypeRef::Union(l) => {
+                for &id in v.ids(l)? {
+                    if sp < stack.len() {
+                        stack[sp] = TypeId(id);
+                        sp += 1;
+                    }
+                }
+            }
+            TypeRef::Path(p) => {
+                let path = v.path(p)?;
+                for &row in v.rows(path.segments)? {
+                    let seg = Segment::decode(row)?;
+                    for &arg_row in v.rows(seg.args)? {
+                        if let GenericArg::Type(t) = GenericArg::decode(arg_row)? {
+                            if sp < stack.len() {
+                                stack[sp] = t;
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(count)
 }
 
 /// Converts the body record `view` (filed as `owner`) to blaze-typeck's form, its written
@@ -2103,6 +2238,11 @@ pub fn to_typeck<'a>(
         pat_editions: Vec::new_in(alloc),
         coroutine: None,
         super_lets: crate::super_let::super_lets(view, alloc),
+        region_stmts: crate::super_let::region_stmts(view, alloc),
+        with_stmts: crate::super_let::with_stmts(view, alloc),
+        with_blocks: crate::super_let::with_blocks(view, alloc),
+        pat_regions: Vec::new_in(alloc),
+        expr_regions: Vec::new_in(alloc),
         const_gaps: Vec::new_in(alloc),
         record_expr_schemas: Vec::new_in(alloc),
         closure_param_regions: Vec::new_in(alloc),
@@ -2198,6 +2338,10 @@ pub fn to_typeck<'a>(
         c.out.stmts.push(s);
     }
     c.out.closure_param_regions.sort_unstable();
+    c.out.pat_regions.sort_unstable();
+    c.out.pat_regions.dedup();
+    c.out.expr_regions.sort_unstable();
+    c.out.expr_regions.dedup();
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(&mut c.out, alloc);
     }

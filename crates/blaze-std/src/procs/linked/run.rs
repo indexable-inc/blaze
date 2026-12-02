@@ -29,7 +29,7 @@ use core::alloc::Allocator;
 use core::{fmt, time::Duration};
 
 pub use blaze_core::linked::{
-    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, Read, WakePipe, Write, whole_messages},
+    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write, whole_messages},
     run::{Input, Output, ParentDeath, Streams},
 };
 use blaze_core::{
@@ -230,6 +230,21 @@ pub trait RunChild: Sized {
         deadline: Deadline,
     ) -> Result<(ChannelReady, bool), RunError> {
         self.wait_ready(want_read, want_write, deadline).map(|r| (r, false))
+    }
+
+    /// Waits up to `deadline` multiplexed over this child's channel, an optional [`WakePipe`],
+    /// and an optional extra readable descriptor (e.g. a child PTY master fd). Default delegates
+    /// to [`RunChild::wait_ready_or_wake`] for simulated children.
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        _extra_read: Option<blaze_sys::Fd>,
+        deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
+        let (channel, woken) = self.wait_ready_or_wake(want_read, want_write, wake, deadline)?;
+        Ok(PollReady { channel, woken, extra_readable: false })
     }
 
     /// How it ended, by `deadline` (it is reaped, and only what it left is given), or the child
@@ -575,10 +590,22 @@ impl RunChild for Served {
         wake: Option<&WakePipe>,
         deadline: Deadline,
     ) -> Result<(ChannelReady, bool), RunError> {
+        let res = self.wait_ready_or_wake_fd(want_read, want_write, wake, None, deadline)?;
+        Ok((res.channel, res.woken))
+    }
+
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        extra_read: Option<blaze_sys::Fd>,
+        deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
-        match self.channel.wait_ready_or_wake(want_read, want_write, wake, until, &DriverClock(&rest.io)) {
-            Ok((ready, woken)) if !ready.readable && !ready.writable && !woken && task_first => {
+        match self.channel.wait_ready_or_wake_fd(want_read, want_write, wake, extra_read, until, &DriverClock(&rest.io)) {
+            Ok(res) if !res.channel.readable && !res.channel.writable && !res.woken && !res.extra_readable && task_first => {
                 Err(rest.stopped(RunStep::Recv, until))
             }
             Ok(res) => Ok(res),

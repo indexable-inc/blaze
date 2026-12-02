@@ -30,6 +30,7 @@ struct World {
     methods: [ItemKey; 3],
     /// `Fn`, `FnMut`, `FnOnce`.
     traits: [ItemKey; 3],
+    copy: ItemKey,
     /// `struct D { x: u64 }`'s item, its host `Drop` fn (counts in [`DROPS`]), `fn mk_d() -> D`
     /// (host: `D { x: 5 }`) and the `drop_in_place` lang fn.
     d: ItemKey,
@@ -137,7 +138,7 @@ fn open_world() -> World {
     let s = fx.strukt("S", 0, &[("a", u8_), ("b", u64_), ("c", u8_)]);
     let st = fx.adt(s, &[]);
     let mk_s = fx.func("mk_s", 0, &[], st, Vec::new());
-    World { fx, main, methods: [call, call_mut, call_once], traits: [fn_, fn_mut, fn_once], d, drop_d, mk_d, dip, drops, s, mk_s }
+    World { fx, main, methods: [call, call_mut, call_once], traits: [fn_, fn_mut, fn_once], copy, d, drop_d, mk_d, dip, drops, s, mk_s }
 }
 
 /// One fn item's body: its item, its builder, its root and its literals.
@@ -1575,5 +1576,158 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
             Ok(_) => panic!("uncaptured non-ZST read by value must fail"),
         };
         assert!(matches!(err, crate::BuildError::Malformed { what: "a local used before its binding" }), "got {err}");
+    }
+}
+
+/// Issue #2914 (`fluxc`): a struct-update (FRU) closure `|| Settings { replaced: 2, ..job.settings }`
+/// captures ONLY the taken field (`job.settings.kept`) rather than widening to `job`, so:
+/// 1. Copy taken field: `job.owned` (`D`) can be moved & dropped BEFORE calling `update()`, and
+///    `update()` loads `job.settings.kept` directly from the closure's projected environment.
+///    `d_before * 1000 + res.kept * 10 + res.replaced == 1402`, 1 closure, 1 total drop.
+/// 2. Non-Copy taken field (`D`): `h.other` (`D`) is dropped before calling `update()`, and
+///    calling `update()` moves `h.inner.kept` (`D`) out of the closure env into `res` (marking the
+///    env slot moved so `h.inner.kept` is dropped EXACTLY ONCE when `res` leaves scope, never
+///    double-dropped by `update` or `h`). `d1 * 1000 + d2 * 100 + v == 1257`, 1 closure, 2 drops.
+#[test]
+fn issue_2914_fru_closure_runs_and_drops_disjoint_field() {
+    let mut w = open_world();
+    let u64_ = w.fx.ty(PNode::Uint(UintTy::U64));
+    let dt = w.fx.adt(w.d, &[]);
+    let copy_tr = w.copy;
+
+    let settings_k = w.fx.strukt("Settings", 0, &[("kept", u64_), ("replaced", u64_)]);
+    let settings_ty = w.fx.adt(settings_k, &[]);
+    w.fx.imp("copy_settings", 0, settings_ty, Some((copy_tr, &[])), &[], std::vec![]);
+    let _job_k = w.fx.strukt("Job", 0, &[("settings", settings_ty), ("owned", dt)]);
+
+    let nc_k = w.fx.strukt("Nc", 0, &[("kept", dt), ("replaced", u64_)]);
+    let nc_ty = w.fx.adt(nc_k, &[]);
+    let _holder_k = w.fx.strukt("Holder", 0, &[("inner", nc_ty), ("other", dt)]);
+    w.fx.finish();
+
+    // Case 1: Copy taken field (`Settings { replaced: 2, ..job.settings }`).
+    {
+        let mut b = Bb::new();
+        let mut lits = StdVec::new();
+        let forty = lit(&mut b, &mut lits, 40);
+        let one = lit(&mut b, &mut lits, 1);
+        let s_lit = b.struct_lit(&["Settings"], &[("kept", forty), ("replaced", one)], None);
+        let mk_d_path = b.path(&["mk_d"]);
+        let d_val = b.call(mk_d_path, &[]);
+        let job_lit = b.struct_lit(&["Job"], &[("settings", s_lit), ("owned", d_val)], None);
+        let job = b.bind("job");
+        let s0 = b.let_(job, None, job_lit);
+
+        // `let update = || Settings { replaced: 2, ..job.settings };`
+        let ljob = b.local(job);
+        let base = named_field(&mut b, ljob, "settings");
+        let two = lit(&mut b, &mut lits, 2);
+        let fru = b.struct_lit(&["Settings"], &[("replaced", two)], Some(base));
+        let clo = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, clo);
+
+        // `{ let _moved = job.owned; }` — drops `job.owned` BEFORE calling `update()`!
+        let ljob2 = b.local(job);
+        let owned = named_field(&mut b, ljob2, "owned");
+        let moved = b.bind("moved");
+        let s_mv = b.let_(moved, None, owned);
+        let drop_blk = b.block(&[s_mv], None);
+        let s2 = b.semi(drop_blk);
+
+        // `let d_before: u64 = drops();`
+        let (s3, d_before) = let_drops(&mut b, "d_before");
+
+        // `let res = update();`
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let res = b.bind("res");
+        let s4 = b.let_(res, None, call_upd);
+
+        // `d_before * 1000 + res.kept * 10 + res.replaced`
+        let ld = b.local(d_before);
+        let k1000 = lit(&mut b, &mut lits, 1000);
+        let p0 = bin(&mut b, BinOp::Mul, ld, k1000);
+        let lres1 = b.local(res);
+        let kept = named_field(&mut b, lres1, "kept");
+        let k10 = lit(&mut b, &mut lits, 10);
+        let p1 = bin(&mut b, BinOp::Mul, kept, k10);
+        let lres2 = b.local(res);
+        let replaced = named_field(&mut b, lres2, "replaced");
+        let sum01 = bin(&mut b, BinOp::Add, p0, p1);
+        let out = bin(&mut b, BinOp::Add, sum01, replaced);
+        let root = b.block(&[s0, s1, s2, s3, s4], Some(out));
+
+        assert_eq!(run_counting(&w, &b, root, &lits), (1402, 1, 1));
+    }
+
+    // Case 2: Non-Copy taken field (`Nc { replaced: 7, ..h.inner }`).
+    {
+        let mut b = Bb::new();
+        let mut lits = StdVec::new();
+        let mk1 = b.path(&["mk_d"]);
+        let d1_val = b.call(mk1, &[]);
+        let one = lit(&mut b, &mut lits, 1);
+        let nc_lit = b.struct_lit(&["Nc"], &[("kept", d1_val), ("replaced", one)], None);
+        let mk2 = b.path(&["mk_d"]);
+        let d2_val = b.call(mk2, &[]);
+        let h_lit = b.struct_lit(&["Holder"], &[("inner", nc_lit), ("other", d2_val)], None);
+        let h = b.bind("h");
+        let s0 = b.let_(h, None, h_lit);
+
+        // `let update = || Nc { replaced: 7, ..h.inner };`
+        let lh = b.local(h);
+        let base = named_field(&mut b, lh, "inner");
+        let seven = lit(&mut b, &mut lits, 7);
+        let fru = b.struct_lit(&["Nc"], &[("replaced", seven)], Some(base));
+        let clo = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, clo);
+
+        // `{ let _moved = h.other; }` — drops `h.other` BEFORE calling `update()`.
+        let lh2 = b.local(h);
+        let other = named_field(&mut b, lh2, "other");
+        let moved = b.bind("moved");
+        let s_mv = b.let_(moved, None, other);
+        let drop_blk = b.block(&[s_mv], None);
+        let s2 = b.semi(drop_blk);
+
+        // `let d1: u64 = drops();` (must be 1)
+        let (s3, d1) = let_drops(&mut b, "d1");
+
+        // `let v: u64 = { let res = update(); res.kept.x * 10 + res.replaced };`
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let res = b.bind("res");
+        let s_res = b.let_(res, None, call_upd);
+        let lres1 = b.local(res);
+        let kept = named_field(&mut b, lres1, "kept");
+        let kept_x = named_field(&mut b, kept, "x");
+        let k10 = lit(&mut b, &mut lits, 10);
+        let scaled_x = bin(&mut b, BinOp::Mul, kept_x, k10);
+        let lres2 = b.local(res);
+        let replaced = named_field(&mut b, lres2, "replaced");
+        let inner_tail = bin(&mut b, BinOp::Add, scaled_x, replaced);
+        let inner_blk = b.block(&[s_res], Some(inner_tail));
+        let v = b.bind("v");
+        let u64_b = b.ty(PNode::Uint(UintTy::U64));
+        let s4 = b.let_(v, Some(u64_b), inner_blk);
+
+        // `let d2: u64 = drops();` (must be 2: `res.kept` dropped at end of `inner_blk`)
+        let (s5, d2) = let_drops(&mut b, "d2");
+
+        // `d1 * 1000 + d2 * 100 + v` == 1 * 1000 + 2 * 100 + 57 = 1257, total drops = 2!
+        let ld1 = b.local(d1);
+        let k1000 = lit(&mut b, &mut lits, 1000);
+        let p0 = bin(&mut b, BinOp::Mul, ld1, k1000);
+        let ld2 = b.local(d2);
+        let k100 = lit(&mut b, &mut lits, 100);
+        let p1 = bin(&mut b, BinOp::Mul, ld2, k100);
+        let lv = b.local(v);
+        let sum01 = bin(&mut b, BinOp::Add, p0, p1);
+        let out = bin(&mut b, BinOp::Add, sum01, lv);
+        let root = b.block(&[s0, s1, s2, s3, s4, s5], Some(out));
+
+        assert_eq!(run_counting(&w, &b, root, &lits), (1257, 1, 2));
     }
 }

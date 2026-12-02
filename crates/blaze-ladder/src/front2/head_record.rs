@@ -224,7 +224,9 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
 /// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
 /// 52: `TraitFlags::DROP_WITH` (bit 8) records `#[blaze::drop_with]` on trait heads.
-pub const VERSION: u32 = 52;
+/// 53: `FnHead` carries `using_params`, `explicit_empty_using`, `return_region`, and `param_regions`.
+/// 54: `FnHead` carries `param_views` (`Vec<(u16, FieldView)>`) and `MissOf::ViewField`.
+pub const VERSION: u32 = 54;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1356,6 +1358,11 @@ fn encode_into_scratch<'b>(
             o.body.extend_from_slice(&head.effects.to_bytes());
             o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
             o.body.extend_from_slice(&head.consumes_params.to_le_bytes());
+            o.count(head.param_views.len(), "a fn's parameter views")?;
+            for &(idx, view) in &head.param_views {
+                o.body.extend_from_slice(&idx.to_le_bytes());
+                o.body.extend_from_slice(&view.to_bytes());
+            }
             o.count(head.effect_type_params.len(), "a fn's type-parameter effect bounds")?;
             for &(idx, row) in &head.effect_type_params {
                 o.u32(idx);
@@ -1364,6 +1371,22 @@ fn encode_into_scratch<'b>(
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
+            }
+            o.count(head.using_params.len(), "a fn's `using` capability parameters")?;
+            for up in &head.using_params {
+                o.name(up.name);
+                o.byte(mutbl_tag(up.mutbl));
+                o.u32(up.param_index);
+            }
+            o.flag(head.explicit_empty_using);
+            o.opt(head.return_region, |o, r| {
+                o.name(r);
+                Ok(())
+            })?;
+            o.count(head.param_regions.len(), "a fn's parameter region annotations")?;
+            for &(idx, reg) in &head.param_regions {
+                o.u32(idx);
+                o.name(reg);
             }
             o.lib(head.module);
             o.scope(&head.params, &head.consts, &head.bounds, head.self_)?;
@@ -1385,6 +1408,7 @@ fn encode_into_scratch<'b>(
                 o.byte(match m.of {
                     MissOf::Type => 0,
                     MissOf::Trait => 1,
+                    MissOf::ViewField => 2,
                 });
             }
             K_FN
@@ -3620,6 +3644,11 @@ impl<'r> In<'r, '_, '_, '_> {
             .ok_or(E::Shape { what: "a fn's declared effect row" })?;
         let linear_type_params = u64::from_le_bytes(self.array("a fn's linear type parameters")?);
         let consumes_params = u64::from_le_bytes(self.array("a fn's consumed parameters")?);
+        let param_views = self.own("a fn's parameter views", |r| {
+            let idx = u16::from_le_bytes(r.array("a parameter view's index")?);
+            let view = tc::FieldView::from_bytes(r.array("a parameter view's field masks")?);
+            Ok((idx, view))
+        })?;
         let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
             let idx = r.u32("an effect-bounded type parameter's index")?;
             let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
@@ -3627,6 +3656,19 @@ impl<'r> In<'r, '_, '_, '_> {
             Ok((idx, row))
         })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
+        let using_params = self.own("a fn's `using` capability parameters", |r| {
+            let name = r.name("a `using` parameter's name")?;
+            let mutbl = mutbl_of(r.u8("a `using` parameter's mutability")?)?;
+            let param_index = r.u32("a `using` parameter's index")?;
+            Ok(tc::UsingParam { name, mutbl, param_index })
+        })?;
+        let explicit_empty_using = self.flag("a fn's explicit empty `using {}` flag")?;
+        let return_region = self.opt("a fn's return region annotation", |r| r.name("a return region name"))?;
+        let param_regions = self.own("a fn's parameter region annotations", |r| {
+            let idx = r.u32("a parameter region's index")?;
+            let reg = r.name("a parameter region's name")?;
+            Ok((idx, reg))
+        })?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
         let self_assoc = self.named_tys_own("a fn's `Self` associated types")?;
@@ -3649,10 +3691,15 @@ impl<'r> In<'r, '_, '_, '_> {
                 effects,
                 linear_type_params,
                 consumes_params,
+                param_views,
                 effect_type_params,
                 legacy_const_generics,
                 inputs,
                 output,
+                using_params,
+                explicit_empty_using,
+                return_region,
+                param_regions,
                 has_body,
                 module,
                 params,
@@ -3677,6 +3724,7 @@ impl<'r> In<'r, '_, '_, '_> {
             let of = match r.u8("a signature miss's kind")? {
                 0 => MissOf::Type,
                 1 => MissOf::Trait,
+                2 => MissOf::ViewField,
                 _ => return Err(E::Shape { what: "a signature miss of no known kind" }),
             };
             Ok(HeadMiss { at, words, of })
@@ -4124,8 +4172,13 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.effects == h2.effects, "a fn's declared effect row");
             need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
             need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
+            need!(h1.param_views[..] == h2.param_views[..], "a fn's parameter views");
             need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
+            need!(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters");
+            need!(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag");
+            need!(h1.return_region == h2.return_region, "a fn's return region annotation");
+            need!(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
             need!(h1.consts[..] == h2.consts[..], "a fn's const parameters");
@@ -6403,10 +6456,15 @@ mod region_tests {
             effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
             linear_type_params: 0b01,
             consumes_params: 0b01,
+            param_views: Vec::new_in(a()),
             effect_type_params,
             legacy_const_generics: Vec::new_in(a()),
             inputs: Vec::new_in(a()),
             output: t.s,
+            using_params: Vec::new_in(a()),
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: Vec::new_in(a()),
             has_body: true,
             module: lib_key,
             params: Vec::new_in(a()),

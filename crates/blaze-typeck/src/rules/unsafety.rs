@@ -792,6 +792,11 @@ mod tests {
                 requires: &[],
                 ensures: &[],
                 ensures_ret: None,
+                region_stmts: &[],
+                with_stmts: &[],
+                with_blocks: &[],
+                pat_regions: &[],
+                expr_regions: &[],
             }
         }
 

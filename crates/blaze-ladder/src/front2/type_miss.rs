@@ -108,11 +108,13 @@ impl TypeMiss {
     }
 }
 
-/// What a head's miss failed to name: a written type (E0412) or a bound's trait (E0405).
+/// What a head's miss failed to name: a written type (E0412), a bound's trait (E0405), or an
+/// invalid/unknown/duplicate field in a `.{...}` view type annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissOf {
     Type,
     Trait,
+    ViewField,
 }
 
 impl MissOf {
@@ -121,6 +123,7 @@ impl MissOf {
         match self {
             MissOf::Type => tc::DiagCode::UnresolvedType,
             MissOf::Trait => tc::DiagCode::UnresolvedTrait,
+            MissOf::ViewField => tc::DiagCode::ViewUnknownField,
         }
     }
 }

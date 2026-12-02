@@ -241,6 +241,22 @@ pub struct Member<'a> {
     pub patched_from: Vec<Text<'a>, Alloc<'a>>,
 }
 
+/// A `[patch.<source>]` entry in the root manifest whose `path` is absolute or leaves the
+/// layout's anchor: recorded rather than quietly skipped so the unit graph can name it if
+/// reached ([`blaze_unit_graph::UnitError::PathOutsideAnchor`]).
+#[derive(Clone)]
+pub struct OutsidePatch<'a> {
+    /// The `[patch.<source>]` table key (e.g. `"crates-io"` or a git URL).
+    pub source: Text<'a>,
+    /// The dependency key as written in the patch table.
+    pub key: Text<'a>,
+    /// The package name (`package = ".."`, else `key`).
+    pub package: Text<'a>,
+    /// The `path` string as written in the manifest (relative to the root's folder, or absolute).
+    pub path: Text<'a>,
+    pub span: Span,
+}
+
 /// A workspace's layout.
 pub struct Units<'a> {
     /// Every manifest read, by [`ManifestId`]: its anchor-relative path.
@@ -253,6 +269,9 @@ pub struct Units<'a> {
     /// excluded path dependencies of workspace members, and their transitive normal/build path
     /// dependencies, sorted by directory; empty unless read with [`Layout::with_path_packages`].
     pub path_packages: Vec<Member<'a>, Alloc<'a>>,
+    /// Root `[patch.*]` entries whose `path` is absolute or leaves the layout's anchor, sorted
+    /// by `(source, package, path)`; empty unless read with [`Layout::with_path_packages`].
+    pub outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>>,
     /// The resolver as written: the root's `workspace.resolver`, else the root package's
     /// `package.resolver`; `None` when neither is written (the default is by edition, which
     /// the feature rules decide, not the reader).
@@ -687,6 +706,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         // dependencies of workspace members, and their transitive normal/build path dependencies.
         let mut path_found: Vec<(Found<'l, 'a>, Option<&'l RawWorkspace<'a>>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
         let mut patch_sources: SortedMap<Text<'a>, Vec<Text<'a>, Alloc<'a>>, Alloc<'a>> = SortedMap::new_in(alloc);
+        let mut outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>> = Vec::new_in(alloc);
         if self.layout.path_packages {
             // `seen_paths` maps dir -> `required` (`true` once visited as a required path or
             // successfully read, `false` if skipped while missing as an optional transitive patch
@@ -701,14 +721,23 @@ impl<'l, 'a> Passing<'l, 'a> {
             let mut visit: Vec<(Text<'a>, bool), Alloc<'a>> = Vec::new_in(alloc);
             if let Some(root_raw) = root_raw {
                 for (source_key, patch) in root_raw.patches.iter() {
-                    if let Some(path) = &patch.path
-                        && let Some(joined) = join(&root_dir, path, alloc)
-                    {
-                        let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
-                        if !entry.iter().any(|existing| existing.as_str() == source_key.as_str()) {
-                            entry.push(source_key.clone_in(alloc));
+                    if let Some(path) = &patch.path {
+                        if let Some(joined) = join(&root_dir, path, alloc) {
+                            let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
+                            if !entry.iter().any(|existing| existing.as_str() == source_key.as_str()) {
+                                entry.push(source_key.clone_in(alloc));
+                            }
+                            visit.push((joined, false));
+                        } else {
+                            let package = patch.package.as_ref().unwrap_or(&patch.key);
+                            outside_patches.push(OutsidePatch {
+                                source: source_key.clone_in(alloc),
+                                key: patch.key.clone_in(alloc),
+                                package: package.clone_in(alloc),
+                                path: path.clone_in(alloc),
+                                span: patch.span,
+                            });
                         }
-                        visit.push((joined, false));
                     }
                 }
             }
@@ -800,6 +829,10 @@ impl<'l, 'a> Passing<'l, 'a> {
             return Ok(None);
         }
         path_packages.sort_unstable_by(|a, b| a.dir.as_str().cmp(b.dir.as_str()));
+        outside_patches.sort_unstable_by(|a, b| {
+            (a.source.as_str(), a.package.as_str(), a.path.as_str())
+                .cmp(&(b.source.as_str(), b.package.as_str(), b.path.as_str()))
+        });
         let mut manifests = Vec::with_capacity_in(self.layout.manifests.len(), alloc);
         for (path, _) in self.layout.manifests.iter() {
             manifests.push(path.clone_in(alloc));
@@ -810,7 +843,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             (None, None) => None,
         };
         let root_edition = out.iter().find(|member| member.manifest == root_id).map(|member| member.edition);
-        Ok(Some(Units { manifests, root: root_id, members: out, path_packages, resolver, root_edition }))
+        Ok(Some(Units { manifests, root: root_id, members: out, path_packages, outside_patches, resolver, root_edition }))
     }
 
     /// The root: its directory, manifest and `[workspace]` (`None` for a start in no

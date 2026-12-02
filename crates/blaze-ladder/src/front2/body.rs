@@ -234,6 +234,23 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
             Some(CtorKind::Braces) | None => V::Nothing,
         })
     }
+    /// Maps a resolved value target to the pattern lowering's [`blaze_lower::ValueName`], loading
+    /// an ADT head if needed for unit vs tuple constructors.
+    fn target_value_name(&mut self, target: crate::resolve::Target) -> blaze_lower::ValueName {
+        use crate::resolve::Kind;
+        use blaze_lower::ValueName as V;
+        let answer = match target.kind {
+            Kind::Const => Ok(V::Const),
+            Kind::Static => Ok(V::Static),
+            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
+            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
+            _ => Ok(V::Nothing),
+        };
+        answer.unwrap_or_else(|fail| {
+            self.failed = Some(fail);
+            V::Need
+        })
+    }
 }
 
 impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S> {
@@ -242,7 +259,6 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
     /// [`super::glob_uses::by_uses`], where the rules are quoted; its shape as
     /// [`Self::value_name`] gives a module's. A refusal there is the body's, by its name.
     fn value_name_by_uses(&mut self, view: &blaze_lower::View<'_>, name: &str, uses: &[blaze_lower::block_uses::BlockUse<'_>], locals: &[&str]) -> Option<blaze_lower::ValueName> {
-        use crate::resolve::Kind;
         use blaze_lower::ValueName as V;
         if self.failed.is_some() {
             return Some(V::Need);
@@ -261,24 +277,107 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
                 return Some(V::Need);
             }
         };
-        let answer = match target.kind {
-            Kind::Const => Ok(V::Const),
-            Kind::Static => Ok(V::Static),
-            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
-            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
-            _ => Ok(V::Nothing),
-        };
-        Some(answer.unwrap_or_else(|fail| {
-            self.failed = Some(fail);
-            V::Need
-        }))
+        Some(self.target_value_name(target))
     }
 
     fn value_name(&mut self, name: &str) -> blaze_lower::ValueName {
-        use crate::resolve::{Kind, Ns, ResolveError};
+        use super::locals::LocalKind;
+        use crate::resolve::{Ns, ResolveError};
         use blaze_lower::ValueName as V;
         if self.failed.is_some() {
             return V::Need;
+        }
+        // A nested fn/const/static's own CST contains no enclosing block `use`s or local items,
+        // so `block_uses::ask` falls through here for bare identifier patterns (e.g. `CurDir`
+        // inside a nested `fn` under `use std::path::Component::{CurDir, Normal};`). Search
+        // enclosing blocks (named `use`, glob `use`, local `const`/`static`/ctor/`fn`) before
+        // falling back to `self.module`.
+        if let Some((enclosing, scope)) = self.store.locals.head(self.owner).map(|h| (h.enclosing, h.scope)) {
+            let alloc = self.store.work_alloc();
+            let prefix = super::scope_table::value_prefix(
+                &Paths { names: self.names },
+                &self.store.locals,
+                enclosing,
+                self.module,
+                Some(scope),
+                name,
+                true,
+                Ns::Value,
+                None,
+                alloc,
+            );
+            enum Found<'n> {
+                None,
+                Target(crate::resolve::Target),
+                Row(super::locals::Row<'n>),
+                Gap(super::locals::LocalGap),
+            }
+            let found = match prefix {
+                Err(gap) => Found::Gap(gap),
+                Ok((_, Some(hit))) => Found::Target(hit.target),
+                Ok((Some(row), None)) => Found::Row(row),
+                Ok((None, None)) => Found::None,
+            };
+            match found {
+                Found::Gap(gap) => {
+                    self.failed = Some(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range))));
+                    return V::Need;
+                }
+                Found::Target(target) => return self.target_value_name(target),
+                Found::Row(row) => match row.kind {
+                    LocalKind::Const => return V::Const,
+                    LocalKind::Static => return V::Static,
+                    LocalKind::Fn => return V::Nothing,
+                    LocalKind::Struct => {
+                        if let Some(m) = row.module {
+                            match (Paths { names: self.names }).path(m, false, &[name], Ns::Value) {
+                                Ok(t) if super::source::NamesSource::is_ctor(self.names, t.key) => {
+                                    return self.target_value_name(t);
+                                }
+                                Ok(_) | Err(ResolveError::Path(_)) => {}
+                                Err(e @ ResolveError::NoText { .. }) => {
+                                    self.failed = Some(ValuesFail::Resolve(e));
+                                    return V::Need;
+                                }
+                            }
+                        }
+                    }
+                    LocalKind::Use => {
+                        let resolved = match super::world_paths::expand_local_use(
+                            self.names,
+                            &self.store.locals,
+                            enclosing,
+                            self.module,
+                            row,
+                            &[],
+                            alloc,
+                        ) {
+                            Err(gap) => Err(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range)))),
+                            Ok(expanded) => match (Paths { names: self.names }).path_with(
+                                expanded.module,
+                                expanded.dollar,
+                                expanded.abs,
+                                &expanded.segments,
+                                Ns::Value,
+                            ) {
+                                Ok(t) if t.consumed as usize == expanded.segments.len() => Ok(Some(t)),
+                                Ok(_) | Err(ResolveError::Path(_)) => Ok(None),
+                                Err(e @ ResolveError::NoText { .. }) => Err(ValuesFail::Resolve(e)),
+                            },
+                        };
+                        match resolved {
+                            Ok(Some(t)) => return self.target_value_name(t),
+                            Ok(None) => return V::Nothing,
+                            Err(fail) => {
+                                self.failed = Some(fail);
+                                return V::Need;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Found::None => {}
+            }
         }
         let target = match (Paths { names: self.names }).path(self.module, false, &[name], Ns::Value) {
             Ok(t) => t,
@@ -289,17 +388,7 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
                 return V::Need;
             }
         };
-        let answer = match target.kind {
-            Kind::Const => Ok(V::Const),
-            Kind::Static => Ok(V::Static),
-            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
-            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
-            _ => Ok(V::Nothing),
-        };
-        answer.unwrap_or_else(|fail| {
-            self.failed = Some(fail);
-            V::Need
-        })
+        self.target_value_name(target)
     }
 }
 

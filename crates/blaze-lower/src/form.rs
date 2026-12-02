@@ -653,7 +653,7 @@ impl WherePred {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypeRef {
     Path(PathIdx),
-    Ref { mutbl: Mutbl, lifetime: Option<NameIdx>, inner: TypeId },
+    Ref { mutbl: Mutbl, lifetime: Option<NameIdx>, inner: TypeId, view: Option<RowIdx> },
     /// Write-only definite-initialization output reference: `&out T`, `&'a out T`, `&out [T]`.
     OutRef { lifetime: Option<NameIdx>, inner: TypeId },
     Ptr { mutbl: Mutbl, inner: TypeId },
@@ -685,6 +685,10 @@ pub enum TypeRef {
     /// A structural type set / error union (`#![blaze::error_unions]`): `A | B | C`.
     /// Each element of the list is a member [`TypeId`].
     Union(List),
+    /// A region-qualified type (`T in r`, e.g. `Vec<u32> in tmp`, `Ast in out`).
+    /// Carries zero runtime overhead: layout/ABI equals `ty`, while `region` tags the
+    /// lexical region or capability binding owning the value.
+    InRegion { ty: TypeId, region: NameIdx },
     /// What the lowering cannot make (counted in `unhandled`).
     Error,
 }
@@ -705,8 +709,13 @@ impl TypeRef {
         let n = Node::of(0);
         match self {
             TypeRef::Path(p) => Node { a: p.0, ..n.with(0) },
-            TypeRef::Ref { mutbl, lifetime, inner } => {
-                Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(1 | mut_bit(mutbl) << 8) }
+            TypeRef::Ref { mutbl, lifetime, inner, view } => {
+                Node {
+                    a: inner.0,
+                    b: opt(lifetime.map(|l| l.0)),
+                    c: opt(view.map(|v| v.0)),
+                    ..n.with(1 | mut_bit(mutbl) << 8)
+                }
             }
             TypeRef::Ptr { mutbl, inner } => Node { a: inner.0, ..n.with(2 | mut_bit(mutbl) << 8) },
             TypeRef::Tuple(l) => Node { a: l.start, b: l.len, ..n.with(3) },
@@ -733,6 +742,7 @@ impl TypeRef {
             TypeRef::Record(l) => Node { a: l.start, b: l.len, ..n.with(15) },
             TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
             TypeRef::OutRef { lifetime, inner } => Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(17) },
+            TypeRef::InRegion { ty, region } => Node { a: ty.0, b: region.0, ..n.with(18) },
         }
     }
 
@@ -740,7 +750,12 @@ impl TypeRef {
         let m = mutbl(n.flags & (1 << 8) != 0);
         Ok(match n.flags & 0xff {
             0 => TypeRef::Path(PathIdx(n.a)),
-            1 => TypeRef::Ref { mutbl: m, lifetime: unopt(n.b).map(NameIdx), inner: TypeId(n.a) },
+            1 => TypeRef::Ref {
+                mutbl: m,
+                lifetime: unopt(n.b).map(NameIdx),
+                inner: TypeId(n.a),
+                view: unopt(n.c).map(RowIdx),
+            },
             2 => TypeRef::Ptr { mutbl: m, inner: TypeId(n.a) },
             3 => TypeRef::Tuple(list(n.a, n.b)),
             4 => TypeRef::Array { elem: TypeId(n.a), len: ConstIdx(n.b) },
@@ -769,6 +784,7 @@ impl TypeRef {
             15 => TypeRef::Record(list(n.a, n.b)),
             16 => TypeRef::Union(list(n.a, n.b)),
             17 => TypeRef::OutRef { lifetime: unopt(n.b).map(NameIdx), inner: TypeId(n.a) },
+            18 => TypeRef::InRegion { ty: TypeId(n.a), region: NameIdx(n.b) },
             _ => return Err(bad("types", n.tag)),
         })
     }
@@ -1050,18 +1066,23 @@ impl Expr {
             2 => E::Local { pat: PatId(n.a), path: PathIdx(n.b) },
             3 => E::Path(PathIdx(n.a)),
             4 => E::Paren(ExprId(n.a)),
-            5 => E::Block {
-                stmts: list(n.a, n.b),
-                tail: opt_expr(n.c),
-                scope: ScopeId(n.d),
-                kind: match n.flags {
-                    0 => BlockKind::Plain,
-                    1 => BlockKind::Unsafe,
-                    2 => BlockKind::Const,
-                    3 => BlockKind::Try,
-                    _ => return Err(err),
-                },
-            },
+            5 => {
+                if n.flags & !0x1ff != 0 {
+                    return Err(err);
+                }
+                E::Block {
+                    stmts: list(n.a, n.b),
+                    tail: opt_expr(n.c),
+                    scope: ScopeId(n.d),
+                    kind: match n.flags & 0xff {
+                        0 => BlockKind::Plain,
+                        1 => BlockKind::Unsafe,
+                        2 => BlockKind::Const,
+                        3 => BlockKind::Try,
+                        _ => return Err(err),
+                    },
+                }
+            }
             6 => E::If { cond: ExprId(n.a), then: ExprId(n.b), else_: opt_expr(n.c) },
             7 => E::Let { pat: PatId(n.a), init: ExprId(n.b) },
             8 => E::Match {
@@ -1353,6 +1374,8 @@ pub(crate) const ROW_ASM_OPERAND: u16 = 23;
 /// `clobber_abi` string (`asm.rs`).
 pub(crate) const ROW_ASM_OPTIONS: u16 = 24;
 pub(crate) const ROW_ASM_CLOBBER: u16 = 25;
+pub(crate) const ROW_VIEW: u16 = 26;
+pub(crate) const ROW_VIEW_FIELD: u16 = 27;
 
 macro_rules! check_tag {
     ($n:expr, $tag:expr, $column:expr) => {
@@ -1566,10 +1589,19 @@ pub struct Param {
     pub variadic: bool,
     /// Its attributes, rows of [`Attr`].
     pub attrs: List,
+    /// True when this parameter was declared in a `using` capability clause.
+    pub is_using: bool,
+    /// Name written on a `using` parameter (`alloc` in `using alloc: &Alloc`).
+    pub using_name: Option<NameIdx>,
+    /// Whether `mut` was written on a `using` parameter (`using mut alloc: Alloc`).
+    pub using_mut: bool,
+    /// Optional `#![blaze::views]` clause on `&self.{...}` / `&mut self.{...}`, a row of [`ViewClause`].
+    pub view: Option<RowIdx>,
 }
 
 impl Param {
     pub(crate) fn encode(self) -> Node {
+        debug_assert!(!(self.is_using && self.view.is_some()), "a param cannot be both `using` and a `&self.{{...}}` view");
         let kind = match self.self_kind {
             SelfKind::No => 0,
             SelfKind::Value => 1,
@@ -1577,18 +1609,26 @@ impl Param {
             SelfKind::Ref(Mutbl::Mut) => 3,
             SelfKind::Typed => 4,
         };
+        let extra = if self.is_using { opt(self.using_name.map(|n| n.0)) } else { opt(self.view.map(|v| v.0)) };
         Node {
             a: opt(self.pat.map(|p| p.0)),
             b: opt(self.ty.map(|t| t.0)),
             c: opt(self.lifetime.map(|l| l.0)),
             d: self.attrs.start,
             e: self.attrs.len,
-            ..Node::of(ROW_PARAM).with(kind | (self.variadic as u16) << 4)
+            f: extra,
+            ..Node::of(ROW_PARAM).with(
+                kind
+                    | (self.variadic as u16) << 4
+                    | (self.is_using as u16) << 5
+                    | (self.using_mut as u16) << 6,
+            )
         }
     }
 
     pub fn decode(n: Node) -> Result<Param, BadRow> {
         check_tag!(n, ROW_PARAM, "params");
+        let is_using = n.flags & (1 << 5) != 0;
         Ok(Param {
             pat: unopt(n.a).map(PatId),
             ty: unopt(n.b).map(TypeId),
@@ -1603,7 +1643,71 @@ impl Param {
             lifetime: unopt(n.c).map(NameIdx),
             variadic: n.flags & (1 << 4) != 0,
             attrs: list(n.d, n.e),
+            is_using,
+            using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
+            using_mut: n.flags & (1 << 6) != 0,
+            view: if is_using { None } else { unopt(n.f).map(RowIdx) },
         })
+    }
+}
+
+/// How one field entry is written inside a view clause `.{...}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewFieldKind {
+    /// Bare field name (`a`): inherits outer reference mutability (`Shared` for `&`, `Mut` for `&mut`).
+    Default,
+    /// Explicitly mutable field (`mut b` or `uniq b`): grants exclusive access even inside `&self.{a, mut b}`.
+    Mut,
+    /// Excluded field (`- b` inside `.. - b`): omitted from a complement view.
+    Exclude,
+}
+
+/// One field entry inside a [`ViewClause`] (`ROW_VIEW_FIELD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewField {
+    pub name: NameIdx,
+    pub kind: ViewFieldKind,
+}
+
+impl ViewField {
+    pub(crate) fn encode(self) -> Node {
+        let k = match self.kind {
+            ViewFieldKind::Default => 0,
+            ViewFieldKind::Mut => 1,
+            ViewFieldKind::Exclude => 2,
+        };
+        Node { a: self.name.0, ..Node::of(ROW_VIEW_FIELD).with(k) }
+    }
+
+    pub fn decode(n: Node) -> Result<ViewField, BadRow> {
+        check_tag!(n, ROW_VIEW_FIELD, "view fields");
+        let kind = match n.flags & 0x3 {
+            0 => ViewFieldKind::Default,
+            1 => ViewFieldKind::Mut,
+            2 => ViewFieldKind::Exclude,
+            _ => return Err(bad("view fields", n.tag)),
+        };
+        Ok(ViewField { name: NameIdx(n.a), kind })
+    }
+}
+
+/// A parsed field-view clause `.{a, mut b}` / `.{.. - b}` / `.{}` (`ROW_VIEW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewClause {
+    /// Rows of [`ViewField`] in source order.
+    pub fields: List,
+    /// Whether `..` (complement view over all fields of the struct) was written.
+    pub exclude: bool,
+}
+
+impl ViewClause {
+    pub(crate) fn encode(self) -> Node {
+        Node { a: self.fields.start, b: self.fields.len, ..Node::of(ROW_VIEW).with(self.exclude as u16) }
+    }
+
+    pub fn decode(n: Node) -> Result<ViewClause, BadRow> {
+        check_tag!(n, ROW_VIEW, "view clauses");
+        Ok(ViewClause { fields: list(n.a, n.b), exclude: n.flags & 1 != 0 })
     }
 }
 

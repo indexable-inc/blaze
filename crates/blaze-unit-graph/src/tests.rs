@@ -1636,6 +1636,147 @@ version = \"0.0.0\"
 }
 
 #[test]
+fn outside_patch_refuses_when_unanswered_and_resolves_when_answered_and_registry_cannot_escape() {
+    use crate::input::OutsidePatch;
+
+    const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "cfg-if",
+ "inner",
+ "remote",
+]
+
+[[package]]
+name = "cfg-if"
+version = "1.0.4"
+
+[[package]]
+name = "inner"
+version = "0.1.0"
+
+[[package]]
+name = "remote"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+dependencies = [
+ "inner",
+]
+"#;
+    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
+    let app_id = lock.named("app").next().expect("app");
+    let cfg_if_id = lock.named("cfg-if").next().expect("cfg-if");
+    let inner_id = lock.named("inner").next().expect("inner");
+    let remote_id = lock.named("remote").next().expect("remote");
+    let make_pkg = |name: &str, deps: Vs<Dep<'static>>| Package {
+        name: t(name),
+        edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
+        lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
+        bins: Vec::new_in(a()),
+        extras: Vec::new_in(a()),
+        build: None,
+        links: None,
+        features: Vec::new_in(a()),
+        deps,
+        meta: crate::PackageMeta::unstated(a()),
+        patched_from: Vec::new_in(a()),
+    };
+    let dep_line = |key: &str, source: DepSource<'static>| Dep {
+        key: t(key),
+        package: t(key),
+        kind: DepKind::Normal,
+        platform: None,
+        optional: false,
+        default_features: true,
+        features: Vec::new_in(a()),
+        source,
+    };
+    let target = mac();
+    let ask = || {
+        let mut roots = Vec::new_in(a());
+        roots.push(app_id);
+        Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false }
+    };
+
+    // 1. Unanswered `[patch.crates-io]` outside anchor refuses with `UnitError::PathOutsideAnchor`
+    //    naming `[patch.crates-io]`, package, and path (never falling through to `StoreSources`).
+    let asked = ask();
+    let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
+    res.outside_patch(OutsidePatch { source: t("crates-io"), package: t("cfg-if"), path: t("../vendor/cfg-if") });
+    res.member(
+        app_id,
+        make_pkg(
+            "app",
+            vec_t![
+                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
+                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+            ],
+        ),
+    )
+    .expect("app");
+    res.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
+    res.package(remote_id, Some(make_pkg("remote", vec_t![]))).expect("remote");
+    match res.pass() {
+        Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
+            assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../vendor/cfg-if"));
+        }
+        Err(other) => panic!("expected PathOutsideAnchor for outside [patch.crates-io], got {other}"),
+        Ok(Pass::Need(ids)) => panic!("expected PathOutsideAnchor, got Need({} ids)", ids.len()),
+        Ok(Pass::Done(_) | Pass::Partial(_)) => panic!("expected PathOutsideAnchor, got Done/Partial"),
+    }
+
+    // 2. Local package with answered `DepSource::OutsideAnchor` (`../../../libs/inner`) AND
+    //    answered `[patch.crates-io]` (`cfg-if`) resolves cleanly!
+    res.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
+    let graph = match res.pass().expect("pass with answered external path packages") {
+        Pass::Done(graph) => graph,
+        Pass::Need(ids) => panic!("unexpected Need: {ids:?}"),
+        Pass::Partial(partial) => panic!("unexpected Partial: {partial:?}"),
+    };
+    let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
+    assert!(names.contains(&"cfg-if"), "cfg-if unit missing: {names:?}");
+    assert!(names.contains(&"inner"), "inner unit missing: {names:?}");
+
+    // 3. Security invariant: a fetched Registry package with `DepSource::OutsideAnchor` MUST
+    //    NEVER resolve to a local `LockSource::Path` package, even when that local package IS
+    //    answered in `Resolution`.
+    let asked = ask();
+    let mut sec = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
+    sec.member(
+        app_id,
+        make_pkg(
+            "app",
+            vec_t![
+                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                dep_line("inner", DepSource::Path),
+                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+            ],
+        ),
+    )
+    .expect("app");
+    sec.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
+    sec.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
+    sec.package(
+        remote_id,
+        Some(make_pkg("remote", vec_t![dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
+    )
+    .expect("remote");
+    match sec.pass() {
+        Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
+            assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("remote", "inner", "../../../libs/inner"));
+        }
+        Err(other) => panic!("registry crate must NOT escape its archive via OutsideAnchor, got {other}"),
+        Ok(Pass::Need(ids)) => panic!("registry crate must NOT escape its archive, got Need({} ids)", ids.len()),
+        Ok(Pass::Done(_) | Pass::Partial(_)) => panic!("registry crate must NOT escape its archive, got Done/Partial"),
+    }
+}
+
+#[test]
 fn disambiguates_same_name_git_deps_patched_to_different_paths() {
     const LOCK: &str = r#"version = 4
 

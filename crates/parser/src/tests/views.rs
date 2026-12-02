@@ -1,4 +1,5 @@
-//! `#![blaze::views]`'s view of a receiver, `&self.{a, b}` (`grammar/params.rs`, `self_view`).
+//! `#![blaze::views]`'s view syntax on receivers (`&self.{a, mut b}`, `&self.{.. - b}`) and
+//! arbitrary reference types (`&T.{a, mut b}`, `&mut T.{a, b}`, `&T.{.. - b}`).
 
 use super::{has_run, parse_lines};
 use crate::Edition;
@@ -6,19 +7,54 @@ use crate::Edition;
 /// The fields of a view are `NAME_REF`s in the `SELF_PARAM`, after `self`, its `.` and `{`.
 #[test]
 fn a_receiver_takes_a_view_of_fields() {
-    for text in ["impl S { fn f(&self.{a, b}) {} }", "impl S { fn f(&'a mut self.{a,}, x: u8) {} }"]
-    {
+    for text in [
+        "impl S { fn f(&self.{a, b}) {} }",
+        "impl S { fn f(&'a mut self.{a,}, x: u8) {} }",
+        "impl S { fn f(&self.{a, mut b}) {} }",
+        "impl S { fn f(&self.{}) {} }",
+        "impl S { fn f(&self.{.. - b}) {} }",
+        "impl S { fn f(&mut self.{.. - a, - b}) {} }",
+        "impl S { fn f(&self.{.. - a, mut b}) {} }",
+    ] {
         let (tree, errors) = parse_lines(text, Edition::CURRENT);
         assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
-        assert!(has_run(&tree, &["SELF_KW \"self\"", "DOT \".\"", "L_CURLY \"{\""]), "{tree:#?}");
-        assert!(has_run(&tree, &["NAME_REF", "IDENT \"a\""]), "{text}: {tree:#?}");
+        assert!(has_run(&tree, &["SELF_KW \"self\"", "DOT \".\"", "L_CURLY \"{\""]), "{text}: {tree:#?}");
     }
 }
 
-/// A receiver without a view parses as it does in Rust.
+/// Arbitrary reference types `&T.{...}` and `&mut T.{...}` accept the same view syntax.
+#[test]
+fn ref_type_takes_a_view_of_fields() {
+    for text in [
+        "fn f(s: &S.{a, b}) {}",
+        "fn f(s: &S.{a, mut b}) {}",
+        "fn f(s: &mut S.{a, b}) {}",
+        "fn f<'a>(s: &'a S.{.. - b}) {}",
+        "fn f(s: &mut S.{.. - a, - b}) {}",
+        "fn f(s: &S.{}) {}",
+        "fn f(s: &S.{0, mut 1}) {}",
+    ] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+        assert!(has_run(&tree, &["DOT \".\"", "L_CURLY \"{\""]), "{text}: {tree:#?}");
+    }
+    let (tree, errors) = parse_lines("fn f(s: &S.{a, mut b}) {}", Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(has_run(&tree, &["MUT_KW \"mut\"", "WHITESPACE \" \"", "NAME_REF", "IDENT \"b\""]), "{tree:#?}");
+    let (tree, errors) = parse_lines("fn f(s: &S.{.. - b}) {}", Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(
+        has_run(&tree, &["DOT2 \"..\"", "WHITESPACE \" \"", "MINUS \"-\"", "WHITESPACE \" \"", "NAME_REF", "IDENT \"b\""]),
+        "{tree:#?}"
+    );
+}
+
+/// A receiver or reference type without a view parses as it does in Rust.
 #[test]
 fn a_receiver_without_a_view_is_unchanged() {
-    let (tree, errors) = parse_lines("impl S { fn f(&self) { self.a; } }", Edition::CURRENT);
-    assert_eq!(errors, Vec::<String>::new(), "{tree:#?}");
-    assert!(!has_run(&tree, &["SELF_KW \"self\"", "DOT \".\"", "L_CURLY \"{\""]), "{tree:#?}");
+    for text in ["impl S { fn f(&self) { self.a; } }", "fn g(s: &S, m: &mut S) { let _ = (s, m); }"] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
+        assert!(!has_run(&tree, &["DOT \".\"", "L_CURLY \"{\""]), "{text}: {tree:#?}");
+    }
 }

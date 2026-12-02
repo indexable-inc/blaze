@@ -173,6 +173,32 @@ pub type FruFields<'a> = Soa<(ExprId, u32, PTy), Alloc<'a>>;
 /// generics, evaluated at the expression's type arguments). Each such field also has its
 /// [`FruFields`] row (its type). Read with [`Checked::default_fields_of`].
 pub type DefaultFields<'a> = Soa<(ExprId, u32, ItemKey), Alloc<'a>>;
+/// How an implicit `using` capability argument is passed from a local binding to a callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsingPassMode {
+    /// Pass the binding directly by copy/move (e.g. `&T -> &T`, `CopyT -> CopyT`).
+    CopyLocal,
+    /// Borrow an owned local (`&local` for `Mutbl::Not`, `&mut local` for `Mutbl::Mut`).
+    Borrow { mutbl: Mutbl },
+    /// Reborrow a `&mut T` local (`&*local` for `Mutbl::Not`, `&mut *local` for `Mutbl::Mut`).
+    Reborrow { mutbl: Mutbl },
+}
+
+/// One resolved implicit `using` capability argument threaded at a call or method call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResolvedUsingArg {
+    /// The call or method call expression (`Expr::Call` or `Expr::MethodCall`).
+    pub call: ExprId,
+    /// 0-based ordinal within the callee's `using_params` (in trailing ABI order).
+    pub ordinal: u32,
+    /// The active lexical binding (`PatId`) supplying the capability.
+    pub binding: PatId,
+    /// How `binding` is adapted to match the callee's required capability type.
+    pub pass: UsingPassMode,
+    /// The callee's required capability type (in `Checked::types`).
+    pub target_ty: PTy,
+}
+
 /// The record of one body.
 pub struct Checked<'a> {
     /// Every type the record names.
@@ -260,6 +286,13 @@ pub struct Checked<'a> {
     /// omits `AssertKind::Bounds` and emits `StmtKind::Assume` → `Op::Assume` (zero runtime
     /// bounds checks). Read with [`Checked::is_bounds_elided`].
     pub bounds_elided: Vec<ExprId, Alloc<'a>>,
+    /// Resolved implicit `using` capability arguments threaded at call/method sites, sorted by
+    /// `(call, ordinal)`. Read with [`Checked::call_using_args_of`].
+    pub call_using_args: Vec<ResolvedUsingArg, Alloc<'a>>,
+    /// Mapping `(value_pat, region_pat)` recording the lexical region/allocator binding owning a
+    /// local binding (from explicit `T in r` or unique-region inference), sorted by `value_pat`.
+    /// Read by Auto-`DropWith<C>` elaboration (`front2/drop_with.rs`) to target the exact region.
+    pub local_region_owners: Vec<(PatId, PatId), Alloc<'a>>,
     /// The typed lints' findings (rules/args_inline.rs `args-inline`), sorted: no type error,
     /// so a body with findings and no `diags` still lowers and builds; each has no level
     /// (rule 81) and an item-relative range (rule 71).
@@ -398,6 +431,23 @@ impl<'a> Checked<'a> {
         self.bounds_elided.binary_search(&e).is_ok()
     }
 
+    /// Resolved implicit `using` capability arguments for call/method expression `e`, in trailing
+    /// ABI order.
+    #[inline]
+    pub fn call_using_args_of(&self, e: ExprId) -> &[ResolvedUsingArg] {
+        let lo = self.call_using_args.partition_point(|a| a.call < e);
+        let hi = self.call_using_args.partition_point(|a| a.call <= e);
+        &self.call_using_args[lo..hi]
+    }
+
+    /// The owning region/allocator binding `PatId` for local binding `p` (from `T in r` or
+    /// unique-region inference), if any.
+    #[inline]
+    pub fn local_region_owner_of(&self, p: PatId) -> Option<PatId> {
+        let idx = self.local_region_owners.binary_search_by_key(&p, |&(k, _)| k).ok()?;
+        Some(self.local_region_owners[idx].1)
+    }
+
     /// How pattern `p` matches or narrows a structural union, if applicable.
     pub fn union_pat_of(&self, p: PatId) -> Option<UnionPat> {
         let at = self.union_pats.column::<0>().binary_search(&p).ok()?;
@@ -446,6 +496,8 @@ impl<'a> Checked<'a> {
             && soa3_eq(&self.default_fields, &other.default_fields)
             && self.index_mut == other.index_mut
             && self.bounds_elided == other.bounds_elided
+            && self.call_using_args == other.call_using_args
+            && self.local_region_owners == other.local_region_owners
             && self.findings == other.findings
             && self.undecided == other.undecided
             && self.inferred_output == other.inferred_output
@@ -489,6 +541,8 @@ impl<'a> core::fmt::Debug for Checked<'a> {
             .field("default_fields", &self.default_fields)
             .field("index_mut", &self.index_mut)
             .field("bounds_elided", &self.bounds_elided)
+            .field("call_using_args", &self.call_using_args)
+            .field("local_region_owners", &self.local_region_owners)
             .field("findings", &self.findings)
             .field("undecided", &self.undecided)
             .field("inferred_output", &self.inferred_output)

@@ -1824,22 +1824,23 @@ impl<'f> NamesWorld<'f> {
         self.placed
     }
 
-    /// Each build-script run the world's crates read: (its `Script` subject, as the world named
-    /// it, its build-script unit, the side of the crates that read it), sorted by subject, each
-    /// once. The runs a `Script` part can name (scripts.rs `Scripts::open`), no unit of the graph
-    /// walked beyond them; the list's runs table is written from it.
+    /// Each build-script run the world's crates read — plus every transitive `links_closure`
+    /// producer run on the reader's `Side` (Issue #2894): (its `Script` subject, as the world
+    /// named it, its build-script unit, the side of the crates that read it), sorted by subject,
+    /// each once. The runs a `Script` part can name (scripts.rs `Scripts::open`), no unit of the
+    /// graph walked beyond them; the list's runs table is written from it.
     pub(crate) fn script_runs<A: core::alloc::Allocator>(&self, alloc: A) -> blaze_own::Vec<(ContentId, blaze_unit_graph::UnitId, blaze_world::Side), A> {
-        let mut runs = blaze_own::Vec::with_capacity_in(self.scripts.len(), alloc);
-        for (at, name) in self.scripts.iter() {
-            let krate = &self.world.crates[*at];
-            let blaze_world::Origin::Unit(unit) = krate.origin else { continue };
-            if let Some(script) = self.graph.units.get(unit.index()).and_then(|unit| unit.build_script) {
-                runs.push((name.subject, script, krate.side));
-            }
-        }
-        runs.sort_unstable_by_key(|(subject, script, _)| (*subject, *script));
-        runs.dedup_by_key(|(subject, _, _)| *subject);
-        runs
+        collect_script_runs_with_links(
+            self.graph,
+            self.scripts.iter().filter_map(|(at, name)| {
+                let krate = &self.world.crates[*at];
+                let blaze_world::Origin::Unit(unit) = krate.origin else { return None };
+                let script = self.graph.units.get(unit.index()).and_then(|unit| unit.build_script)?;
+                Some((name.subject, script, krate.side))
+            }),
+            self.heap,
+            alloc,
+        )
     }
 
     /// The build-script module lookup of `subject` whole (its package, version and features:
@@ -2139,9 +2140,39 @@ impl Names<'_> {
     }
 
     /// Each `Script` run's (subject, the reading crate's world key, its placement): its part
-    /// source's inputs (scripts.rs `parts`).
+    /// source's inputs (scripts.rs `parts`). Includes any transitive `links_closure` producer run
+    /// recorded in the crate list's runs table that has no direct crate row on that side
+    /// (Issue #2894), so the scripts stage plans every `links` producer before its readers.
     pub(crate) fn script_keys(&self) -> impl Iterator<Item = (ContentId, ContentId, crate::scripts::RanAs)> + '_ {
-        self.scripts.iter().zip(self.script_placed.iter()).map(|((at, name), ran_as)| (name.subject, self.list.key(*at).0, *ran_as))
+        let direct = self
+            .scripts
+            .iter()
+            .zip(self.script_placed.iter())
+            .map(|((at, name), ran_as)| (name.subject, self.list.key(*at).0, *ran_as));
+        let extra = self.list.runs().filter_map(move |run| {
+            let subject = ContentId(run.subject);
+            if self.scripts.iter().any(|(_, name)| name.subject == subject) {
+                return None;
+            }
+            Some((subject, links_producer_run_key(&run), crate::scripts::RanAs::Native))
+        });
+        direct.chain(extra)
+    }
+
+    /// The module lookup needed by `script`, whether read directly by a crate row in `world.crates`
+    /// or reached as a transitive `links_closure` producer on another side (Issue #2894).
+    pub(crate) fn script_module_for_run(&self, script: Name) -> Option<ModuleAt> {
+        if let Some(module) = self.script_readers(script).next().and_then(|at| self.script_module_of(at)) {
+            return Some(module);
+        }
+        let run = self.script_run(script.subject)?;
+        self.modules
+            .iter()
+            .find(|module| {
+                self.list.package(module.crate_at) == run.name
+                    && self.list.version(module.crate_at) == run.version
+            })
+            .copied()
     }
 
     /// The `Script` part's name (kind byte, subject) of the crate at world index `at`, when its
@@ -2645,6 +2676,49 @@ struct ComputedScript {
     features: &'static [&'static str],
     files: Option<&'static str>,
     deps: Option<&'static str>,
+}
+
+/// Collects `(subject, build_script_unit, side)` for every directly-read script run plus every
+/// transitive `links_closure` producer script on the reader's `Side` (Issue #2894), sorted by
+/// `(subject, script)` and deduplicated by `subject`.
+fn collect_script_runs_with_links<A: core::alloc::Allocator>(
+    graph: &blaze_unit_graph::UnitGraph<'_>,
+    initial: impl IntoIterator<Item = (ContentId, blaze_unit_graph::UnitId, blaze_world::Side)>,
+    heap: Alloc<'_>,
+    alloc: A,
+) -> blaze_own::Vec<(ContentId, blaze_unit_graph::UnitId, blaze_world::Side), A> {
+    let mut runs = blaze_own::Vec::new_in(alloc);
+    for (subject, script, side) in initial {
+        runs.push((subject, script, side));
+        for (input, _, _) in blaze_proc_macro::script_unit::links_closure(graph, script).iter() {
+            if let Some(producer) = crate::scripts::name_of(graph, *input, side, heap.clone()) {
+                runs.push((producer.subject, *input, side));
+            }
+        }
+    }
+    runs.sort_unstable_by_key(|(subject, script, _)| (*subject, *script));
+    runs.dedup_by_key(|(subject, _, _)| *subject);
+    runs
+}
+
+/// Deterministic crate-key surrogate for a transitive `links_closure` producer `RunRow` that has
+/// no direct crate row in `world.crates` on its `Side` (Rule 21, Issue #2894).
+fn links_producer_run_key(run: &blaze_world::crate_list::RunRow<'_>) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::new("blaze-cli links producer script key 1");
+    hasher.update(&run.subject);
+    hasher.update(&run.unit.to_le_bytes());
+    hasher.update(&[match run.side {
+        blaze_world::Side::Target => 0,
+        blaze_world::Side::Macro => 1,
+    }]);
+    for field in [run.name, run.version] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    for producer in run.producers() {
+        hasher.update(&producer);
+    }
+    hasher.finish()
 }
 
 /// Evaluates `compute(script_id)` at most once per unique `script_id` across all crate targets
@@ -3211,6 +3285,75 @@ mod unresolved_tests {
         // deps digest is the lookup's own input (`ScriptModule::deps`), so it is the digest that
         // must move here.
         assert_ne!(d_v1, d_v2, "native script deps_digest must change when host-only path build-dep changes");
+    }
+
+    #[test]
+    fn collect_script_runs_with_links_includes_transitive_links_producers_on_reader_side() {
+        use blaze_manifest::lock::LockId;
+        use blaze_own::Vec as OwnVec;
+        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mk_unit = |pkg: u32,
+                       name: &str,
+                       kind: UnitKind<'static>,
+                       deps: &[(&str, u32)],
+                       build_script: Option<u32>,
+                       links: Option<&str>| {
+            let mut d = OwnVec::new_in(alloc);
+            for &(dn, du) in deps {
+                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(root, alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: d,
+                build_script: build_script.map(UnitId),
+                links: links.map(|l| Text::from_str_in(l, alloc)),
+            }
+        };
+
+        // Issue #2894 shape:
+        // 0: wit-bindgen-rust (lib, bs=1) -> prettyplease (2)
+        // 1: wit-bindgen-rust build.rs
+        // 2: prettyplease (lib, links="prettyplease02", bs=3) -> base (4)
+        // 3: prettyplease build.rs
+        // 4: base (lib, links="base01", bs=5)
+        // 5: base build.rs
+        let mut units = OwnVec::new_in(alloc);
+        units.push(mk_unit(0, "wit-bindgen-rust", UnitKind::Lib, &[("prettyplease", 2)], Some(1), None));
+        units.push(mk_unit(0, "wit-bindgen-rust", UnitKind::BuildScript, &[], None, None));
+        units.push(mk_unit(1, "prettyplease", UnitKind::Lib, &[("base", 4)], Some(3), Some("prettyplease02")));
+        units.push(mk_unit(1, "prettyplease", UnitKind::BuildScript, &[], None, None));
+        units.push(mk_unit(2, "base", UnitKind::Lib, &[], Some(5), Some("base01")));
+        units.push(mk_unit(2, "base", UnitKind::BuildScript, &[], None, None));
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        for side in [blaze_world::Side::Target, blaze_world::Side::Macro] {
+            let reader_sub = crate::scripts::name_of(&graph, UnitId(1), side, alloc).expect("reader subject").subject;
+            let mid_sub = crate::scripts::name_of(&graph, UnitId(3), side, alloc).expect("prettyplease subject").subject;
+            let base_sub = crate::scripts::name_of(&graph, UnitId(5), side, alloc).expect("base subject").subject;
+
+            // Only `wit-bindgen-rust` is in the initial `world.crates` scripts list; both direct
+            // (`prettyplease`) and transitive (`base`) `links_closure` producers must be included
+            // on the reader's `Side`, sorted by subject and deduplicated.
+            let runs = super::collect_script_runs_with_links(&graph, [(reader_sub, UnitId(1), side)], alloc, alloc);
+            assert_eq!(runs.len(), 3, "must include reader + direct + transitive links producers on {side:?}");
+            assert!(runs.contains(&(reader_sub, UnitId(1), side)));
+            assert!(runs.contains(&(mid_sub, UnitId(3), side)));
+            assert!(runs.contains(&(base_sub, UnitId(5), side)));
+            assert!(runs.windows(2).all(|w| w[0].0 < w[1].0), "runs must be strictly sorted by subject");
+        }
     }
 }
 

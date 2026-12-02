@@ -172,6 +172,8 @@ pub mod sig {
     pub const TRAIT_ALIAS: u32 = 1 << 12;
     /// A parameter list ending in `...`.
     pub const VARIADIC: u32 = 1 << 13;
+    /// Explicitly empty capability clause (`using {}`: pure / no ambient capabilities).
+    pub const EXPLICIT_EMPTY_USING: u32 = 1 << 14;
 }
 
 // Frame flags.
@@ -269,6 +271,8 @@ pub(crate) enum V {
     SpecRequires,
     /// `ensures(...)` expression list in `ids`: `id` is start, `node.a` is len.
     SpecEnsures,
+    /// `using {}`: explicitly empty capability clause on a function signature.
+    EmptyUsing,
 }
 
 /// What a placed list holds.
@@ -277,6 +281,7 @@ pub(crate) enum L {
     Exprs,
     Arms,
     Params,
+    UsingParams,
     GArgs,
     Bounds,
     GParams,
@@ -485,12 +490,24 @@ fn is_type(kind: SyntaxKind) -> bool {
             | PATTERN_TYPE
             | RECORD_TYPE
             | UNION_TYPE
+            | IN_REGION_TYPE
             | UNSAFE_BINDER_TYPE
     )
 }
 
 fn is_binder(kind: SyntaxKind) -> bool {
-    matches!(kind, LET_STMT | MATCH_ARM | PARAM_LIST | FOR_EXPR | LET_EXPR | RET_TYPE)
+    matches!(
+        kind,
+        LET_STMT
+            | REGION_STMT
+            | MATCH_ARM
+            | PARAM_LIST
+            | USING_CLAUSE
+            | WITH_EXPR
+            | FOR_EXPR
+            | LET_EXPR
+            | RET_TYPE
+    )
 }
 
 fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
@@ -1233,6 +1250,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.coros.push(F_ASYNC);
                 self.top_mut().flags |= F_CORO;
             }
+            WITH_EXPR if kind == BLOCK_EXPR => {
+                self.activate(p.pending);
+            }
             _ => {}
         }
     }
@@ -1240,7 +1260,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn on_enter(&mut self, kind: SyntaxKind) {
         let depth = self.frames.len() - 1;
         match kind {
-            STMT_LIST => {
+            STMT_LIST | WITH_EXPR => {
                 let parent = self.scopes.last().copied();
                 let id = idx(self.out.scopes.len());
                 self.out
@@ -1338,7 +1358,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     return true;
                 }
                 depth == self.root_depth.wrapping_add(3)
-                    && matches!(p.kind, PARAM | SELF_PARAM)
+                    && matches!(p.kind, PARAM | SELF_PARAM | USING_PARAM)
                     && is_type(kind)
                     && self.frames.get(self.root_depth).is_some_and(|r| r.kind == FN)
             }
@@ -1754,14 +1774,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             REF_TYPE => {
                 let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
-                let is_out = self.has_tok(f, OUT_KW);
-                let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
+                let is_out = self.has_tok_before_view(f, OUT_KW);
+                let mutbl = if self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW) {
+                    Mutbl::Mut
+                } else {
+                    Mutbl::Not
+                };
                 let inner = self.first(f, V::Type);
+                let view = self.extract_view(f);
                 self.done(f);
                 if is_out {
                     self.type_of(inner, r, |inner| TypeRef::OutRef { lifetime, inner });
                 } else {
-                    self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner });
+                    self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner, view });
                 }
             }
             PTR_TYPE => {
@@ -1880,6 +1905,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let members = self.put_ids(f, V::Type);
                 self.done(f);
                 let t = self.put_type(TypeRef::Union(members), r);
+                self.push(V::Type, t.0, r);
+            }
+            IN_REGION_TYPE => {
+                let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let region = self.first(f, V::Name).map(|v| NameIdx(v.id));
+                self.done(f);
+                let t = match (ty, region) {
+                    (Some(ty), Some(region)) => TypeRef::InRegion { ty, region },
+                    _ => TypeRef::Error,
+                };
+                let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
             UNSAFE_BINDER_TYPE => {
@@ -2026,7 +2062,71 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let variadic = self.has_tok(f, DOT3);
                 self.done(f);
-                let p = Param { pat, ty, self_kind: SelfKind::No, lifetime: None, variadic, attrs };
+                let p = Param {
+                    pat,
+                    ty,
+                    self_kind: SelfKind::No,
+                    lifetime: None,
+                    variadic,
+                    attrs,
+                    is_using: false,
+                    using_name: None,
+                    using_mut: false,
+                    view: None,
+                };
+                self.push_node(V::Row(ROW_PARAM), p.encode(), r);
+            }
+            USING_CLAUSE => {
+                let has_braces = self.has_tok(f, L_CURLY);
+                let l = self.put_rows(f, ROW_PARAM);
+                self.done(f);
+                let parent = self.frames.last().copied();
+                if matches!(parent.map(|p| p.kind), Some(FN))
+                    && self.mode == Mode::Body
+                    && self.frames.len() == self.root_depth + 1
+                {
+                    self.activate(f.pending);
+                } else {
+                    self.pending.truncate(f.pending as usize);
+                }
+                if l.len == 0 && has_braces {
+                    self.push(V::EmptyUsing, NONE, r);
+                } else if l.len > 0 {
+                    self.push_list(L::UsingParams, l, r);
+                }
+            }
+            USING_PARAM => {
+                let name_val = self.first(f, V::Name);
+                let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let is_mut = self.has_tok(f, MUT_KW);
+                self.done(f);
+                let using_name = name_val.map(|v| NameIdx(v.id));
+                let pat = if self.mode == Mode::Body {
+                    if let Some(nv) = name_val {
+                        let nidx = NameIdx(nv.id);
+                        let ann = BindAnn { by_ref: None, mutable: is_mut };
+                        let p = self.put_pat(Pat::Bind { ann, name: nidx, sub: None, shadows: None, ty: None }, nv.range);
+                        let hash = self.local_key(nidx);
+                        self.push_pending(hash, p);
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let p = Param {
+                    pat,
+                    ty,
+                    self_kind: SelfKind::No,
+                    lifetime: None,
+                    variadic: false,
+                    attrs: List { start: 0, len: 0 },
+                    is_using: true,
+                    using_name,
+                    using_mut: is_mut,
+                    view: None,
+                };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
             SELF_PARAM => self.self_param(f, r),
@@ -2210,6 +2310,63 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
+            }
+            REGION_STMT => {
+                let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
+                let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+                let init = self.first(f, V::Expr).map(|v| ExprId(v.id));
+                self.done(f);
+                let pat = pat.unwrap_or_else(|| self.put_pat(Pat::Missing, r));
+                let s = self.put_stmt(Stmt::Let { pat, ty, init, else_: None });
+                if let Some(row) = self.out.stmts.get_mut(s.0 as usize) {
+                    row.flags |= crate::super_let::LET_REGION;
+                }
+                self.activate(f.pending);
+                self.push(V::Stmt, s.0, r);
+            }
+            WITH_BINDING => {
+                let name_val = self.first(f, V::Name);
+                let init = self.first(f, V::Expr).map(|v| ExprId(v.id));
+                let is_mut = self.has_tok(f, MUT_KW);
+                self.done(f);
+                let pat = if let Some(nv) = name_val {
+                    let nidx = NameIdx(nv.id);
+                    let ann = BindAnn { by_ref: None, mutable: is_mut };
+                    let p = self.put_pat(Pat::Bind { ann, name: nidx, sub: None, shadows: None, ty: None }, nv.range);
+                    let hash = self.local_key(nidx);
+                    self.push_pending(hash, p);
+                    p
+                } else {
+                    self.put_pat(Pat::Missing, r)
+                };
+                let s = self.put_stmt(Stmt::Let { pat, ty: None, init, else_: None });
+                if let Some(row) = self.out.stmts.get_mut(s.0 as usize) {
+                    row.flags |= crate::super_let::LET_WITH;
+                }
+                self.push(V::Stmt, s.0, r);
+            }
+            WITH_EXPR => {
+                let scope = ScopeId(self.scopes.last().copied().unwrap_or(0));
+                let origin = self.origin_of_block(r.start);
+                if let Some(s) = self.out.scopes.get_mut(scope.0 as usize) {
+                    origin.write(s);
+                }
+                let mut ids: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());
+                let mut tail = None;
+                for v in &self.vals[f.base as usize..] {
+                    match v.v {
+                        V::Stmt => ids.push(v.id),
+                        V::Expr => tail = Some(ExprId(v.id)),
+                        _ => {}
+                    }
+                }
+                self.done(f);
+                let stmts = self.put_ids_of(&ids);
+                let e = self.put_expr(Expr::Block { stmts, tail, scope, kind: BlockKind::Plain }, r);
+                if let Some(row) = self.out.exprs.get_mut(e.0 as usize) {
+                    row.flags |= crate::super_let::BLOCK_WITH;
+                }
+                self.push(V::Expr, e.0, r);
             }
             LET_ELSE => {
                 let e = self.first(f, V::Expr);
@@ -3239,13 +3396,92 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push_list(L::Params, l, r);
     }
 
+    /// Whether frame `f` has token `k` BEFORE any `.{...}` view clause (so per-field `mut`
+    /// inside `&self.{a, mut b}` or `&T.{a, mut b}` never makes the outer reference `Mut`).
+    fn has_tok_before_view(&self, f: &Frame, k: SyntaxKind) -> bool {
+        let vals = &self.vals[f.base as usize..];
+        for (i, v) in vals.iter().enumerate() {
+            if v.v == V::Tok(DOT) && vals.get(i + 1).is_some_and(|next| next.v == V::Tok(L_CURLY)) {
+                break;
+            }
+            if v.v == V::Tok(k) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extracts an optional `.{...}` view clause (`&self.{a, mut b}`, `&T.{.. - b}`, `&T.{}`)
+    /// from frame `f`'s child values, writing `ViewField` rows and one `ViewClause` row.
+    fn extract_view(&mut self, f: &Frame) -> Option<RowIdx> {
+        let base = f.base as usize;
+        let len = self.vals.len();
+        let mut dot_pos = None;
+        for i in base..len.saturating_sub(1) {
+            if self.vals[i].v == V::Tok(DOT) && self.vals[i + 1].v == V::Tok(L_CURLY) {
+                dot_pos = Some(i);
+                break;
+            }
+        }
+        let start = dot_pos?;
+        let clause_start = self.vals[start].range.start;
+        let mut clause_end = self.vals[start + 1].range.end;
+        let mut exclude = false;
+        let mut pending_minus = false;
+        let mut pending_mut = false;
+        let mut entries: AVec<'_, (Node, Range)> = Vec::new_in(self.vals.allocator().clone());
+        for i in (start + 2)..len {
+            let v = self.vals[i];
+            match v.v {
+                V::Tok(R_CURLY) => {
+                    clause_end = v.range.end;
+                    break;
+                }
+                V::Tok(DOT2) => {
+                    exclude = true;
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                V::Tok(MINUS) => {
+                    pending_minus = true;
+                    pending_mut = false;
+                }
+                V::Tok(MUT_KW) | V::Tok(UNIQ_KW) => {
+                    pending_mut = true;
+                    pending_minus = false;
+                }
+                V::Tok(COMMA) => {
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                V::NameRef(_) => {
+                    let kind = if pending_minus {
+                        ViewFieldKind::Exclude
+                    } else if pending_mut {
+                        ViewFieldKind::Mut
+                    } else {
+                        ViewFieldKind::Default
+                    };
+                    entries.push((ViewField { name: NameIdx(v.id), kind }.encode(), v.range));
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                _ => {}
+            }
+        }
+        let fields = self.put_rows_of(&entries);
+        let clause = ViewClause { fields, exclude };
+        Some(self.put_row(clause.encode(), Range::new(clause_start, clause_end)))
+    }
+
     fn self_param(&mut self, f: &Frame, r: Range) {
         let attrs = self.put_rows(f, ROW_ATTR);
-        let amp = self.has_tok(f, AMP);
-        let mutable = self.has_tok(f, MUT_KW) || (amp && self.has_tok(f, UNIQ_KW));
+        let amp = self.has_tok_before_view(f, AMP);
+        let mutable = self.has_tok_before_view(f, MUT_KW) || (amp && self.has_tok_before_view(f, UNIQ_KW));
         let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
         let name = self.first(f, V::Name);
         let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+        let view = self.extract_view(f);
         self.done(f);
         let self_kind = match (amp, ty) {
             (true, _) => SelfKind::Ref(if mutable { Mutbl::Mut } else { Mutbl::Not }),
@@ -3260,7 +3496,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let pat = self.put_pat(Pat::Bind { ann, name, sub: None, shadows: None, ty: None }, r);
         let hash = self.local_key(name);
         self.push_pending(hash, pat);
-        let p = Param { pat: Some(pat), ty, self_kind, lifetime, variadic: false, attrs };
+        let p = Param {
+            pat: Some(pat),
+            ty,
+            self_kind,
+            lifetime,
+            variadic: false,
+            attrs,
+            is_using: false,
+            using_name: None,
+            using_mut: false,
+            view,
+        };
         self.push_node(V::Row(ROW_PARAM), p.encode(), r);
     }
 
@@ -3819,6 +4066,23 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let generics = self.list_of(f, L::GParams).map(|l| l.0);
         let where_ = self.list_of(f, L::Where).map(|l| l.0);
         let params = self.list_of(f, L::Params).map(|l| l.0);
+        let using_params = self.list_of(f, L::UsingParams).map(|l| l.0);
+        let empty_using = self.first(f, V::EmptyUsing).is_some();
+        let params = match (params, using_params) {
+            (Some(p), Some(u)) if u.len > 0 => {
+                let mut merged: AVec<'_, (Node, Range)> =
+                    Vec::with_capacity_in((p.len + u.len) as usize, self.vals.allocator().clone());
+                for i in p.start as usize..(p.start + p.len) as usize {
+                    merged.push((self.out.rows[i], self.out.row_ranges[i]));
+                }
+                for i in u.start as usize..(u.start + u.len) as usize {
+                    merged.push((self.out.rows[i], self.out.row_ranges[i]));
+                }
+                Some(self.put_rows_of(&merged))
+            }
+            (None, Some(u)) if u.len > 0 => Some(u),
+            (p, _) => p,
+        };
         let ret = self.first(f, V::Ret).map(|v| v.id);
         let abi = self.first(f, V::Abi);
         let fields = self
@@ -3865,6 +4129,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         if params.is_some_and(|p| self.variadic(p)) {
             flags |= sig::VARIADIC;
+        }
+        if empty_using {
+            flags |= sig::EXPLICIT_EMPTY_USING;
         }
         let h = &mut self.out.head;
         h[head::SYNTAX] = f.kind as u32;
@@ -3960,6 +4227,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         match f.kind {
             FN => {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
+                let using_params = self.list_of(f, L::UsingParams).map(|l| l.0);
                 let body = self.first(f, V::Expr);
                 let ret = self.first(f, V::Ret).map_or(NONE, |v| v.id);
                 let ret_pat = self.first(f, V::RetPat).map_or(NONE, |v| v.id);
@@ -4007,6 +4275,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 for i in params.start..params.start + params.len {
                     let p = Param::decode(self.out.rows[i as usize]).expect("a parameter row this lowering wrote");
                     pats.push(opt(p.pat.map(|p| p.0)));
+                }
+                if let Some(using_params) = using_params {
+                    for i in using_params.start..using_params.start + using_params.len {
+                        let p = Param::decode(self.out.rows[i as usize]).expect("a using parameter row this lowering wrote");
+                        pats.push(opt(p.pat.map(|p| p.0)));
+                    }
                 }
                 let (root, pats) = if f.flags & F_ASYNC != 0 {
                     self.async_fn(&pats, ExprId(body.id), r)

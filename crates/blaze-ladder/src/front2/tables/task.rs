@@ -2814,6 +2814,9 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CalleeFacts> {
         self.flow.callee(item)
     }
+    fn callee_param_view(&self, callee: blaze_typeck::ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.flow.callee_param_view(callee, param)
+    }
     fn field(&self, adt: blaze_typeck::ItemKey, variant: u32, name: blaze_typeck::Name) -> Option<u32> {
         self.flow.field(adt, variant, name)
     }
@@ -3765,12 +3768,21 @@ mod kept_body_tests {
             body: blaze_body::Verified<'a>,
             tys: blaze_typeck::PTys<'a>,
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
+            body_params: &[blaze_typeck::PatId],
+            local_region_owners: &[(blaze_typeck::PatId, blaze_typeck::PatId)],
             alloc: Alloc<'a>,
             arena: &'a blaze_mem::Frame,
         ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
             let drop_with_plans = crate::front2::drop_with::compute_body_drop_with_plans(
-                program, fn_index, body, tys, proj, alloc,
+                program,
+                fn_index,
+                body,
+                tys,
+                proj,
+                body_params,
+                local_region_owners,
+                alloc,
             )
             .unwrap_or_else(|_| AVec::new_in(alloc));
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
@@ -4556,7 +4568,17 @@ mod kept_body_tests {
                                         (false, s)
                                     })?;
                                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                    let df = FlowDropFacts::build(&*program, i, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                    let df = FlowDropFacts::build(
+                                        &*program,
+                                        i,
+                                        kept.verified(),
+                                        kept.tys(),
+                                        &proj,
+                                        function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                                        done.local_region_owners.as_slice(),
+                                        out_alloc,
+                                        &drop_frame,
+                                    ).map_err(|e| {
                                         let mut s = AString::new_in(out_alloc);
                                         let _ = write!(s, "drop_facts closure `{}`#{}: {e:?}", function.path, of.ordinal);
                                         (false, s)
@@ -4680,7 +4702,17 @@ mod kept_body_tests {
                                     (false, s)
                                 })?;
                                 let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                let df = FlowDropFacts::build(&*program, i, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                let df = FlowDropFacts::build(
+                                    &*program,
+                                    i,
+                                    kept.verified(),
+                                    kept.tys(),
+                                    &proj,
+                                    function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                                    done.local_region_owners.as_slice(),
+                                    out_alloc,
+                                    &drop_frame,
+                                ).map_err(|e| {
                                     let mut s = AString::new_in(out_alloc);
                                     let _ = write!(s, "drop_facts `{}`: {e:?}", function.path);
                                     (false, s)
@@ -4950,7 +4982,17 @@ mod kept_body_tests {
                     proj_ok += 1;
 
                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                    let df = match FlowDropFacts::build(program, i, kept.verified(), kept.tys(), &proj, alloc, &drop_frame) {
+                    let df = match FlowDropFacts::build(
+                        program,
+                        i,
+                        kept.verified(),
+                        kept.tys(),
+                        &proj,
+                        function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                        done.local_region_owners.as_slice(),
+                        alloc,
+                        &drop_frame,
+                    ) {
                         Ok(df) => df,
                         Err(e) => {
                             let _ = writeln!(report, "  MOVES_ERR {}::{}: {:?}", rung.name, function.path, e);

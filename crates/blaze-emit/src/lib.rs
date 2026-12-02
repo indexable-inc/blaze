@@ -215,12 +215,12 @@ pub mod table_gen;
 mod tier;
 pub use blaze_tier::Machine;
 pub use sota::{
-    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleFn, NotCovered, RecordFault,
+    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleDatum, ModuleFn, NotCovered, RecordFault,
     RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut,
     SotaRecordAbiOpts, SotaRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
-    can_use_internal_fast_a64, compile_module_a64, emit_sota_record_for_machine,
+    can_use_internal_fast_a64, compile_module_a64, compile_module_a64_with_profiles, emit_sota_record_for_machine,
     emit_sota_record_for_machine_with_abi, emit_sota_record_measured, emit_sota_record_measured_routed,
     emit_sota_record_routed, emit_sota_record_with_profile,
 };

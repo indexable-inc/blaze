@@ -23,8 +23,8 @@ use blaze_own::{AVec, Alloc, Vec};
 
 use crate::store::plain_place::StoreAlloc;
 
-const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 2";
-const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 2";
+const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 3";
+const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 3";
 
 /// Maximum per-run body weight awarded to a cold function whose observed call count stayed below
 /// `TIER_UP_CALL_THRESHOLD`: its `7/8` exponential-decay steady-state fixed point

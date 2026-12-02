@@ -115,12 +115,21 @@ impl Default for InlinePolicy {
 pub struct ImportedRef {
     /// The newly allocated `RefId` in the output function's `refs` table.
     pub caller_ref: RefId,
-    /// The callee body this reference originated from.
+    /// The callee body this reference originated from (or the direct target body itself when
+    /// `source_ref == ImportedRef::DIRECT_BODY_REF`).
     pub source_body: BodyId,
-    /// The original `RefId` in `source_body`.
+    /// The original `RefId` in `source_body`, or [`ImportedRef::DIRECT_BODY_REF`] when CHA /
+    /// PGO devirtualization synthesized a direct reference to `source_body` itself (e.g. a
+    /// vtable method body with no existing `RefRec` in any caller).
     pub source_ref: RefId,
     /// The `RefRec` written at `func.refs[caller_ref]`.
     pub rec: RefRec,
+}
+
+impl ImportedRef {
+    /// Sentinel `source_ref` indicating that `caller_ref` targets `source_body` directly as a
+    /// `RefKind::Func` symbol rather than forwarding through a `RefId` inside `source_body`.
+    pub const DIRECT_BODY_REF: RefId = RefId(u32::MAX);
 }
 
 /// A function with its priority-guided sites spliced.
@@ -156,6 +165,9 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
         if from == self.root
             && let Some(imp) = self.find(reference)
         {
+            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                return self.inner.body(imp.source_body).map(|v| (imp.source_body, v));
+            }
             return self.inner.callee(imp.source_body, imp.source_ref);
         }
         self.inner.callee(from, reference)
@@ -165,6 +177,9 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
         if from == self.root
             && let Some(imp) = self.find(reference)
         {
+            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                return Some(Target::Func(imp.source_body));
+            }
             return self.inner.target(imp.source_body, imp.source_ref);
         }
         self.inner.target(from, reference)
@@ -265,9 +280,9 @@ pub fn inline_guided<A: Allocator + Copy>(
     inline_guided_with_cache(view, root, bodies, weights, policy, &mut summaries, alloc)
 }
 
-/// Shared-cache entry point used by [`crate::lto`] so callee summaries are computed at most
-/// once across an entire module.
-pub(crate) fn inline_guided_with_cache<A: Allocator + Copy>(
+/// Shared-cache entry point used by [`crate::lto`] and Tier-1 SOTA inlining so callee summaries
+/// are computed at most once across an entire module or compile batch.
+pub fn inline_guided_with_cache<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
     bodies: &dyn Bodies,

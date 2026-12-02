@@ -71,6 +71,8 @@ fn differs(a: &Checked<'_>, b: &Checked<'_>) -> Option<&'static str> {
                 && a.default_fields.column::<2>() == b.default_fields.column::<2>(),
         ),
         ("index_mut", a.index_mut == b.index_mut),
+        ("call_using_args", a.call_using_args == b.call_using_args),
+        ("local_region_owners", a.local_region_owners == b.local_region_owners),
         ("needs", a.needs == b.needs),
     ];
     same.iter().find(|(_, s)| !s).map(|(n, _)| *n)
@@ -151,7 +153,7 @@ fn the_record_refuses_by_name() {
     }
     let bytes = bytes_of(&a_call());
     let mut other = bytes[..].to_vec();
-    other[7] = b'0';
+    other[7] ^= 1;
     assert_eq!(decode(&other, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Magic));
     let cut = &bytes[..bytes.len() - 1];
     assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
@@ -227,7 +229,7 @@ fn every_lang_tag_decodes_to_its_item() {
         assert_eq!(LangItem::of_tag(i as u8), Some(l));
         seen = format!("{l:?}");
     }
-    assert_eq!(seen, "UnmanagedSoa", "the list ends at the last variant");
+    assert_eq!(seen, "DropWith", "the list ends at the last variant");
     assert_eq!(LangItem::of_tag(LangItem::ALL.len() as u8), None, "control: a tag past the list");
 }
 

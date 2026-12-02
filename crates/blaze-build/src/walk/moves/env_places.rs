@@ -58,8 +58,8 @@ use blaze_lir::builder::MemAttrs;
 use blaze_lir::func::{SlotId, SlotKind};
 use blaze_lir::{Flags, IntCond, Ty, Value};
 use blaze_own::Vec;
-use blaze_typeck::env_fields::{Cover, PathError, cover, use_path};
-use blaze_typeck::{CaptureKind, CaptureProj, EnvField, Expr, ExprId, PNode, PTy};
+use blaze_typeck::env_fields::{Cover, PathError, Step as EnvStep, UsePath, cover, use_path};
+use blaze_typeck::{CaptureKind, CaptureProj, EnvField, Expr, ExprId, PNode, PTy, StructBase};
 
 use super::super::{Held, NO_EXPR, Repr, Shape, V, Walk, malformed, unsupported};
 use super::Step;
@@ -536,6 +536,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         });
                     match_or_let_scrutinee || !self.use_keeps_state(c, up)
                 }
+                Expr::Struct { base: StructBase::Expr(base), .. } | Expr::Record { base: StructBase::Expr(base), .. } => {
+                    let Some(base_path) = use_path(body, self.checked, base, u32::MAX).map_err(|error| path_error(base, error))? else { continue };
+                    if cover(self.checked, &self.env_places.env, &base_path) != Cover::Above {
+                        continue;
+                    }
+                    let (fru_idx, _) = self.checked.fru_fields_of(ExprId(x));
+                    let mut takes = false;
+                    for &field in fru_idx {
+                        if let Ok(fp) = base_path.with_step(EnvStep::Field { variant: 0, field })
+                            && cover(self.checked, &self.env_places.env, &fp) == Cover::Exact(j)
+                        {
+                            takes = true;
+                            break;
+                        }
+                    }
+                    takes
+                }
                 Expr::Closure { .. } | Expr::AsyncBlock { .. } if x != owner.0 => {
                     let checked = self.checked;
                     let mut takes = false;
@@ -697,6 +714,69 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 Ok(self.env_places.owned.get(j).and_then(|o| *o).is_some())
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Returns `e`'s `UsePath` if this closure/coroutine environment holds only places strictly
+    /// below `e` (`Cover::Above`) and `e`'s chain has no non-`Box` overloaded deref.
+    pub(in crate::walk) fn above_env_place(&mut self, e: ExprId) -> Result<Option<UsePath>, BuildError> {
+        if self.env_places.is_empty() {
+            return Ok(None);
+        }
+        let Ok(Some(path)) = use_path(self.body, self.checked, e, u32::MAX) else {
+            return Ok(None);
+        };
+        if cover(self.checked, self.env_places.fields(), &path) != Cover::Above {
+            return Ok(None);
+        }
+        if !self.place_chain_has_no_overloaded_deref(e)? {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
+    /// Copies or moves struct-update taken field `field_path` directly from `self.env_places`
+    /// into `dst` (used when the struct update's base is `Cover::Above`).
+    pub(in crate::walk) fn store_env_fru_field(
+        &mut self,
+        e: ExprId,
+        field_path: &UsePath,
+        srepr: Repr,
+        drepr: Repr,
+        g: PTy,
+        dst: (Value, i32),
+    ) -> Result<(), BuildError> {
+        match cover(self.checked, self.env_places.fields(), field_path) {
+            Cover::Exact(j) => {
+                let Some(at_raw) = self.env_places.at.get(j).copied().flatten() else {
+                    return Err(malformed("a captured place field without its place in `env_places`"));
+                };
+                let PlaceAt::Sized(fbase, foff) = self.resolve_place(at_raw) else {
+                    return Err(unsupported(e, "not lowered: a struct update taking an unsized captured field"));
+                };
+                if self.needs_drop(g).map_err(|error| Self::ty_err(e, error))? {
+                    if srepr == Repr::None {
+                        return Err(unsupported(e, "a struct update taking a zero-sized field that needs drop"));
+                    }
+                    self.env_moved(e, j)?;
+                }
+                let val = self.load(srepr, (fbase, foff));
+                self.store(val, drepr, dst)
+            }
+            Cover::RefOf(j) => {
+                let Some(at_raw) = self.env_places.at.get(j).copied().flatten() else {
+                    return Err(malformed("a captured place field without its place in `env_places`"));
+                };
+                match self.resolve_place(at_raw) {
+                    PlaceAt::Sized(fbase, foff) => {
+                        let ptr = self.address((fbase, foff));
+                        self.store(V::Scalar(ptr), drepr, dst)
+                    }
+                    PlaceAt::Unsized(w, woff) => self.store(V::Place(w, woff), drepr, dst),
+                    PlaceAt::Indirect(..) => Err(malformed("unresolved indirect capture place in store_env_fru_field")),
+                }
+            }
+            _ => Err(unsupported(e, "not lowered: a struct update taking a field not held directly in the closure's environment")),
         }
     }
 

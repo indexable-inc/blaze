@@ -435,6 +435,7 @@ fn import(from: PTys<'_>, t: PTy, into: &mut PortableTys<'_>) -> PTy {
         PNode::Record(s, l) => PNode::Record(s, import_list(from, l, into)),
         PNode::Union(l) => PNode::Union(import_list(from, l, into)),
         PNode::Ref(m, c) => PNode::Ref(m, import(from, c, into)),
+        PNode::OutRef(c) => PNode::OutRef(import(from, c, into)),
         PNode::Ptr(m, c) => PNode::Ptr(m, import(from, c, into)),
         PNode::Array(elem, len) => {
             let elem = import(from, elem, into);
@@ -549,6 +550,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     }
     fn callee(&self, item: ItemKey) -> Option<CalleeFacts> {
         self.base.callee(item)
+    }
+    fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.base.callee_param_view(callee, param)
     }
     fn regions(&self) -> &dyn RegionFacts {
         self.regions

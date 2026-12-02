@@ -2863,3 +2863,46 @@ fn out_ref_caller_and_callee_definite_init_moves() {
         );
     }
 }
+
+#[test]
+fn polonius_proj_fields_disjoint_views_pass_and_overlapping_conflict() {
+    use crate::view_borrows::FieldMask;
+
+    let build = |second_mask: FieldMask, second_kind: BorrowKind| {
+        // Local(1) = self: &mut S, Local(2) = r1 (keeps L0 live), Local(3) = r2
+        let mut b = FlowBuilder::new_in(4, 1, crate::test_alloc());
+        let o1 = b.origin(false);
+        let o2 = b.origin(false);
+        b.mentions(2, o1);
+        b.mentions(3, o2);
+        let star_self = b.project(Place(1), Proj::Deref);
+        let p_a = b.project_fields(star_self, FieldMask::bit(0));
+        let p_second = b.project_fields(star_self, second_mask);
+        let bb = b.block();
+        b.start(bb);
+        b.borrow(Place(2), BorrowKind::Shared, p_a, o1, S);
+        b.borrow(Place(3), second_kind, p_second, o2, S);
+        // Keep both references live across both borrows.
+        b.assign(Place(0), Operand::Copy(Place(2)), S);
+        b.assign(Place(0), Operand::Copy(Place(3)), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid flow");
+        crate::check(&flow, crate::test_alloc()).expect("check succeeds")
+    };
+
+    // Disjoint: `&self.{a}` (bit 0) + `&mut self.{b}` (bit 1) -> CLEAN!
+    let disjoint = build(FieldMask::bit(1), BorrowKind::Mut);
+    assert!(disjoint.borrows.is_empty(), "disjoint views must pass borrowck: {:?}", disjoint.borrows);
+
+    // Overlapping shared + shared on bit 0 -> CLEAN!
+    let shared_overlap = build(FieldMask::bit(0), BorrowKind::Shared);
+    assert!(shared_overlap.borrows.is_empty(), "shared overlapping views must pass: {:?}", shared_overlap.borrows);
+
+    // Empty view `&self.{}` + `&mut self.{a}` -> CLEAN!
+    let empty_overlap = build(FieldMask::EMPTY, BorrowKind::Mut);
+    assert!(empty_overlap.borrows.is_empty(), "empty view must conflict with nothing: {:?}", empty_overlap.borrows);
+
+    // Conflicting: `&self.{a}` (bit 0) + `&mut self.{a, b}` (bits 0|1) -> REJECTED!
+    let conflict = build(FieldMask::bit(0).union(FieldMask::bit(1)), BorrowKind::Mut);
+    assert_eq!(conflict.borrows.len(), 1, "overlapping shared+mut views must conflict: {:?}", conflict.borrows);
+}

@@ -650,7 +650,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let Some((all, output)) = self.fn_def_sig(pick.cand.item, args, Cause::Expr(e))? else { return Ok(None) };
         let all = self.list(all);
-        let rest = self.mk_list(all.get(1..).unwrap_or(&[]))?;
+        let using_len =
+            self.reads.fn_sig(pick.cand.item)?.map_or(0, |s| s.using_params.len());
+        let explicit_end = all.len().saturating_sub(using_len);
+        if using_len > 0 {
+            let using_tys = self.mk_list(&all[explicit_end..])?;
+            self.record_pending_using_call(e, pick.cand.item, using_tys);
+        }
+        let rest = self.mk_list(all.get(1..explicit_end).unwrap_or(&[]))?;
         Ok(Some((rest, output)))
     }
 }

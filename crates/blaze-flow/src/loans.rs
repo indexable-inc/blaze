@@ -25,6 +25,7 @@ use crate::flow::{
 };
 use crate::moves::{Inits, for_each_operand};
 use crate::record::Plant;
+use crate::view_borrows::FieldMask;
 
 /// An access: a place, read or write, deep or shallow (RFC 2094).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,11 +98,34 @@ fn constant_disjoint(x: Proj, y: Proj) -> bool {
     }
 }
 
+/// True if any projection on `p` is an empty `Proj::Fields` (borrows no fields at all, so it
+/// cannot conflict with any other place, including prefixes like `*self`).
+#[inline]
+fn has_empty_field_mask<A: Allocator>(flow: &Flow<A>, p: Place) -> bool {
+    if flow.field_masks.is_empty() {
+        return false;
+    }
+    let mut cur = p;
+    loop {
+        let row = flow.place(cur);
+        if let Some(Proj::Fields(m)) = row.proj
+            && flow.field_mask(m).is_empty()
+        {
+            return true;
+        }
+        let Some(parent) = row.parent else { return false };
+        cur = parent;
+    }
+}
+
 /// Places `a` (shallow or not) and `b` (shallow or not) overlap: one is a prefix of the other,
 /// distinct fields and variants are disjoint, a shallow side does not reach through a `Deref`.
 pub fn overlap<A: Allocator>(flow: &Flow<A>, a: Place, a_shallow: bool, b: Place, b_shallow: bool) -> bool {
     let (ra, rb) = (flow.place(a), flow.place(b));
     if ra.local != rb.local {
+        return false;
+    }
+    if has_empty_field_mask(flow, a) || has_empty_field_mask(flow, b) {
         return false;
     }
     for d in 1..=ra.depth.min(rb.depth) {
@@ -111,6 +135,17 @@ pub fn overlap<A: Allocator>(flow: &Flow<A>, a: Place, a_shallow: bool, b: Place
         }
         return match (flow.place(pa).proj, flow.place(pb).proj) {
             (Some(Proj::Field(x)), Some(Proj::Field(y))) if x != y => false,
+            (Some(Proj::Fields(mx)), Some(Proj::Fields(my)))
+                if flow.field_mask(mx).is_disjoint(flow.field_mask(my)) =>
+            {
+                false
+            }
+            (Some(Proj::Fields(mx)), Some(Proj::Field(y)))
+            | (Some(Proj::Field(y)), Some(Proj::Fields(mx)))
+                if FieldMask::try_bit(y).is_some_and(|bit| flow.field_mask(mx).is_disjoint(bit)) =>
+            {
+                false
+            }
             (Some(Proj::Downcast(x)), Some(Proj::Downcast(y))) if x != y => false,
             (Some(x), Some(y)) if constant_disjoint(x, y) => false,
             _ => true,

@@ -29,7 +29,7 @@ use blaze_flow::{Block, BorrowKind, Flow, FlowBuilder, Loan, Local, Operand, Ori
 use crate::identity::{Identity, Role};
 use blaze_typeck::{
     AdjustKind, BinOp, BodyView, Checked, Def, Edition, Expr, ExprId, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, Pat,
-    PatId, Range, Stmt as TStmt, StmtId, UnOp,
+    PatId, Range, Stmt as TStmt, StmtId, UnOp, UsingPassMode,
 };
 
 pub mod sig;
@@ -484,6 +484,12 @@ pub trait Facts {
     /// The impl method key overriding `fn_name` in trait impl `imp`, if overridden.
     fn impl_fn(&self, imp: ItemKey, fn_name: Name) -> Option<ItemKey> {
         let _ = (imp, fn_name);
+        None
+    }
+    /// Declared or inferred partial-borrow field view (`&self.{a, mut b}`, `&T.{a, mut b}`,
+    /// `&self.{.. - b}`, or private-method inferred view) for parameter `param` of `callee`.
+    fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        let _ = (callee, param);
         None
     }
     /// The trait bounds with lifetime arguments of fn `item` ([`Ties`]): a callee's tie its
@@ -1530,6 +1536,9 @@ enum Task {
     /// A struct update's base, its value on the stack: replaced by the fields it gives
     /// (`struct_base`).
     StructBase(ExprId),
+    /// A struct update's base is a `Cover::Above` captured place whose taken fields are held
+    /// directly in the closure's projected environment (`struct_base_from_env`).
+    StructBaseEnv(ExprId, ExprId),
     /// A base-less struct expression's defaulted fields (`S { a: 1, .. }`): one constant
     /// operand per field it takes from its defaults (`field_defaults`).
     FieldDefaults(ExprId),
@@ -2406,6 +2415,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     held_marks: Vec<u32, A>,
     targets: Vec<Target, A>,
     two_phase: Vec<Loan, A>,
+    /// Pending partial-borrow field views `(arg_expr, view)` attached to call/method arguments
+    /// whose callee parameter has a non-whole `FieldView` (empty for bodies with no view calls).
+    arg_views: Vec<(ExprId, blaze_typeck::FieldView), A>,
     /// For the operand of an extending borrow of a `let`'s initializer (`mark_extended`), the
     /// count of drop scopes open when that `let` was reached (its block is the innermost of them):
     /// where the operand's temporary goes ([`Lower::extend_temp`]). Stored sparsely so nested
@@ -2582,6 +2594,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             held_marks: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
             two_phase: Vec::new_in(alloc),
+            arg_views: Vec::new_in(alloc),
             extended: blaze_own::BTreeMap::new_in(alloc),
             super_ext: Vec::new_in(alloc),
             break_targets,
@@ -3948,14 +3961,119 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// for a reborrow `subset(r, t)` for each deref of a reference `r` in `p`'s supporting
     /// prefixes (RFC 2094: stop after the deref of a shared reference).
     fn borrow(&mut self, p: Place, pty: TyD, kind: BorrowKind, t: Local, e: ExprId) -> Result<Loan, Refusal> {
+        self.borrow_place(p, p, pty, kind, t, e)
+    }
+
+    /// Register any non-whole partial-borrow `FieldView`s declared/inferred on `call_e`'s callee
+    /// onto the corresponding argument expressions so their borrows emit `Proj::Fields` loans.
+    fn register_call_arg_views(&mut self, call_e: ExprId, callee_expr: Option<ExprId>, recv: Option<ExprId>, args: &[ExprId]) {
+        let callee_key = self.callee_of(call_e).map(|(k, _)| k).or_else(|| {
+            callee_expr.and_then(|ce| match self.expr_def(ce) {
+                Some(Def::Fn(k)) => Some(k),
+                _ => None,
+            })
+        });
+        let Some(k) = callee_key else { return };
+        if let Some(r) = recv
+            && let Some(v) = self.facts.callee_param_view(k, 0)
+            && !v.is_whole()
+        {
+            self.arg_views.push((r, v));
+        }
+        let off: u16 = if recv.is_some() { 1 } else { 0 };
+        for (j, &a) in args.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(j)
+                && let Some(v) = self.facts.callee_param_view(k, off.saturating_add(idx))
+                && !v.is_whole()
+            {
+                self.arg_views.push((a, v));
+            }
+        }
+    }
+
+    /// Consume the pending `FieldView` attached to expression `e`, if any.
+    fn take_arg_view(&mut self, e: ExprId) -> Option<blaze_typeck::FieldView> {
+        let pos = self.arg_views.iter().rposition(|&(expr, _)| expr == e)?;
+        let last = self.arg_views.pop()?;
+        if pos < self.arg_views.len() {
+            let prev = self.arg_views[pos];
+            self.arg_views[pos] = last;
+            Some(prev.1)
+        } else {
+            Some(last.1)
+        }
+    }
+
+    /// Borrow `p` with an optional partial-borrow `FieldView`:
+    /// - Whole / `None`: plain `self.borrow(p, ...)`.
+    /// - Empty (`&self.{}`): one `Shared` loan on `Proj::Fields(EMPTY)` (conflicts with nothing).
+    /// - Shared-only (`&self.{a, b}`): one `Shared` loan on `Proj::Fields(shared_mask)`.
+    /// - Mut-only (`&mut self.{b}`): one `kind` (`Mut`/`TwoPhase`) loan on `Proj::Fields(mut_mask)`.
+    /// - Mixed (`&self.{a, mut b}`): one `Shared` loan on `Proj::Fields(shared_only)` tied via
+    ///   `subset(o_s, o)` + one `kind` loan on `Proj::Fields(writable)` into `t`.
+    fn borrow_with_view(
+        &mut self,
+        p: Place,
+        pty: TyD,
+        kind: BorrowKind,
+        view: Option<blaze_typeck::FieldView>,
+        t: Local,
+        e: ExprId,
+    ) -> Result<(Loan, bool), Refusal> {
+        let Some(v) = view else {
+            return Ok((self.borrow(p, pty, kind, t, e)?, kind == BorrowKind::TwoPhase));
+        };
+        if v.is_whole() {
+            return Ok((self.borrow(p, pty, kind, t, e)?, kind == BorrowKind::TwoPhase));
+        }
+        use blaze_flow::view_borrows::FieldMask;
+        let shared_mask = FieldMask(v.shared_only().0);
+        let mut_mask = FieldMask(v.writable.0);
+        if mut_mask.is_empty() {
+            let p_view = self.b.project_fields(p, shared_mask);
+            let loan = self.borrow_place(p_view, p, pty, BorrowKind::Shared, t, e)?;
+            return Ok((loan, false));
+        }
+        if shared_mask.is_empty() {
+            let p_view = self.b.project_fields(p, mut_mask);
+            let loan = self.borrow_place(p_view, p, pty, kind, t, e)?;
+            return Ok((loan, kind == BorrowKind::TwoPhase));
+        }
+        // Mixed view `&self.{a, mut b}`: emit shared loan for `a` tied into `t`'s primary origin,
+        // then mutable/two-phase loan for `b` directly into `t`.
+        let tp = self.place_of(t);
+        let ti = self.info(tp);
+        if ti.len == 0 {
+            return self.refuse(Form::Malformed, e);
+        }
+        let primary_origin = self.origs[ti.start as usize];
+        let p_shared = self.b.project_fields(p, shared_mask);
+        let t_s = self.b.add_local();
+        let o_s = self.b.origin(false);
+        self.b.borrow(self.b.local(t_s.0), BorrowKind::Shared, p_shared, o_s, self.span(e));
+        self.b.subset(o_s, primary_origin);
+        let p_mut = self.b.project_fields(p, mut_mask);
+        let loan = self.borrow_place(p_mut, p, pty, kind, t, e)?;
+        Ok((loan, kind == BorrowKind::TwoPhase))
+    }
+
+    fn borrow_place(
+        &mut self,
+        borrowed_place: Place,
+        info_place: Place,
+        pty: TyD,
+        kind: BorrowKind,
+        t: Local,
+        e: ExprId,
+    ) -> Result<Loan, Refusal> {
         let tp = self.place_of(t);
         let ti = self.info(tp);
         if ti.len == 0 {
             return self.refuse(Form::Malformed, e);
         }
         let o = self.origs[ti.start as usize];
-        let loan = self.b.borrow(tp, kind, p, o, self.span(e));
-        let pi = self.info(p);
+        let loan = self.b.borrow(tp, kind, borrowed_place, o, self.span(e));
+        let pi = self.info(info_place);
         if pi.len > 0 && ti.len > 1 {
             if pi.exact && pi.len == ti.len - 1 {
                 // A borrow of a trait object `dyn Tr + 'p` (its one position is the object
@@ -4759,6 +4877,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if n > 0 && !async_body {
             self.origin_live_mask(t, &mut live_mask, root)?;
         }
+        let mut out_late_phs: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
         for k in 0..n as usize {
             let o = if async_body {
                 self.future_region(regions)
@@ -4781,7 +4900,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.b.origin(false)
             } else {
                 match laid.get(k) {
-                    Some(&Some(r)) => self.universal(r),
+                    Some(&Some(r)) => {
+                        if input.is_none() && matches!(r, Region::Late { .. }) && self.facts.fn_binders() {
+                            // Return-position higher-ranked binder (`-> for<'x> fn(...)` or
+                            // `-> &dyn for<'x> Fn(...)`): supertype position requires a rigid
+                            // placeholder (rust-lang/rust#25860), never an existential.
+                            if let Some(&(_, existing)) = out_late_phs.iter().find(|&&(k_r, _)| k_r == r) {
+                                existing
+                            } else {
+                                let ph = self.b.origin(true);
+                                let st = self.universal(Region::Static);
+                                self.b.known(st, ph);
+                                out_late_phs.push((r, ph));
+                                ph
+                            }
+                        } else {
+                            self.universal(r)
+                        }
+                    }
                     // An opaque type's or a projection's one position (`lay_positions`).
                     Some(&None) => self.hidden_placeholder(),
                     None => return self.refuse(Form::Malformed, root),
@@ -6025,6 +6161,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             Task::FieldDone(e) => self.field_done(e),
             Task::StructBase(e) => self.struct_base(e),
+            Task::StructBaseEnv(e, b) => self.struct_base_from_env(e, b),
             Task::FieldDefaults(e) => {
                 self.field_defaults(e);
                 Ok(())
@@ -6421,6 +6558,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             self.tasks.push(Task::CallDone(call_e, arg_count, value_callee, mark));
                             self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
+                            self.register_call_arg_views(call_e, Some(callee), None, args);
                             for (j, &a) in args.iter().enumerate().rev() {
                                 if j + 1 < args.len() {
                                     self.tasks.push(Task::Settle(a));
@@ -6446,6 +6584,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         }
                         self.tasks.push(Task::CallDone(call_e, n_vals, false, mark));
                         self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
+                        self.register_call_arg_views(call_e, None, Some(receiver), args);
                         for (j, &a) in args.iter().enumerate().rev() {
                             if j + 1 < args.len() {
                                 self.tasks.push(Task::Settle(a));
@@ -6484,6 +6623,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     _ => self.tasks.push(Task::CallDone(e, args.len() as u32, true, mark)),
                 }
                 // Each operand but the last read where it is evaluated ([`Lower::settle_operand`]).
+                self.register_call_arg_views(e, Some(callee), None, args);
                 for (j, &a) in args.iter().enumerate().rev() {
                     if j + 1 < args.len() {
                         self.tasks.push(Task::Settle(a));
@@ -6503,6 +6643,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::CallDone(e, 1 + args.len() as u32, false, mark));
                 // The receiver, then each operand but the last, read where it is evaluated
                 // ([`Lower::settle_operand`]).
+                self.register_call_arg_views(e, None, Some(receiver), args);
                 for (j, &a) in args.iter().enumerate().rev() {
                     if j + 1 < args.len() {
                         self.tasks.push(Task::Settle(a));
@@ -6662,8 +6803,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     self.tasks.push(Task::FieldDefaults(e));
                 }
                 if let Some(b) = base.expr() {
-                    self.tasks.push(Task::StructBase(e));
-                    self.tasks.push(Task::Eval(b, false));
+                    if self.fru_base_from_env(b, e)?.is_some() {
+                        self.tasks.push(Task::StructBaseEnv(e, b));
+                    } else {
+                        self.tasks.push(Task::StructBase(e));
+                        self.tasks.push(Task::Eval(b, false));
+                    }
                 }
                 // Each written field's value but the last read where it is evaluated
                 // ([`Lower::settle_operand`]).
@@ -6957,8 +7102,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         (Mutbl::Mut, true) => BorrowKind::TwoPhase,
                         (Mutbl::Mut, false) => BorrowKind::Mut,
                     };
-                    let loan = self.borrow(p, v.ty, kind, t, e)?;
-                    if kind == BorrowKind::TwoPhase {
+                    let view = self.take_arg_view(e);
+                    let (loan, is_two_phase) = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
+                    if is_two_phase {
                         self.two_phase.push(loan);
                     }
                     if self.const_init && mutbl == Mutbl::Not && i == lo {
@@ -7742,7 +7888,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             At::Place(p) => {
                 let kind = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
-                self.borrow(p, v.ty, kind, t, e)?;
+                let view = self.take_arg_view(e);
+                let _ = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
                 // Temporary lifetime extension: the operand of an extending borrow in a `let`
                 // initializer lives to the end of the block holding the `let`.
                 // The place's root local: "If a borrow, dereference, field, or tuple indexing
@@ -8192,6 +8339,58 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for &t in tys {
             self.vals.push(Val { at: At::Const, ty: TyD::of(t) });
         }
+    }
+
+    /// When lowering inside a closure with projected captures, returns the `UsePath` of struct
+    /// update base `b` if the closure holds only fields below `b` (`Cover::Above`).
+    fn fru_base_from_env(&self, b: ExprId, e: ExprId) -> Result<Option<blaze_typeck::env_fields::UsePath>, Refusal> {
+        if !self.env_now.iter().any(|f| !f.is_whole()) {
+            return Ok(None);
+        }
+        let path = match blaze_typeck::env_fields::use_path(self.body, self.ck, b, u32::MAX) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(None),
+            Err(_) => return self.refuse(Form::Malformed, e),
+        };
+        if !self.env_now.iter().any(|f| f.base == path.root && !f.is_whole()) {
+            return Ok(None);
+        }
+        if blaze_typeck::env_fields::cover(self.ck, &self.env_now, &path) == blaze_typeck::env_fields::Cover::Above {
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Pushes each field struct update `e` takes from a `Cover::Above` base `b` directly from the
+    /// closure's projected environment (`self.field_places`), without evaluating `b` as a whole.
+    fn struct_base_from_env(&mut self, e: ExprId, b: ExprId) -> Result<(), Refusal> {
+        let Some(base_path) = self.fru_base_from_env(b, e)? else {
+            return self.refuse(Form::CapturePlace, e);
+        };
+        let ck = self.ck;
+        let (idx, tys) = ck.fru_fields_of(e);
+        for (&i, &t) in idx.iter().zip(tys.iter()) {
+            let Ok(field_path) = base_path.with_step(blaze_typeck::env_fields::Step::Field { variant: 0, field: i }) else {
+                return self.refuse(Form::CapturePlace, e);
+            };
+            match blaze_typeck::env_fields::cover(ck, &self.env_now, &field_path) {
+                blaze_typeck::env_fields::Cover::Exact(j) => match self.field_places.get(j).copied().flatten() {
+                    Some((place, _, _)) => self.push_place(place, TyD::of(t)),
+                    None => return self.refuse(Form::Malformed, e),
+                },
+                blaze_typeck::env_fields::Cover::RefOf(j) => match self.field_places.get(j).copied().flatten() {
+                    Some((_, pty, Some(m))) => {
+                        let Ok(j32) = u32::try_from(j) else { return self.refuse(Form::Malformed, e) };
+                        let at = self.place_of(Local(1 + j32));
+                        self.push_place(at, TyD { wrap: Some(m), ty: pty.ty });
+                    }
+                    _ => return self.refuse(Form::CapturePlace, e),
+                },
+                _ => return self.refuse(Form::CapturePlace, e),
+            }
+        }
+        Ok(())
     }
 
     fn struct_base(&mut self, e: ExprId) -> Result<(), Refusal> {
@@ -8906,6 +9105,51 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         self.relate(p, arg_tp, v.ty, e)?;
                     }
                     *v = Val { at: At::Place(arg_tp), ty: v.ty };
+                }
+            }
+            let using_args_slice = self.ck.call_using_args_of(e);
+            if !using_args_slice.is_empty() {
+                for &arg in using_args_slice {
+                    let (pl, lt) = self.binding_place(arg.binding, e)?;
+                    match arg.pass {
+                        UsingPassMode::CopyLocal => {
+                            sc.vs.push(Val { at: At::Place(pl), ty: lt });
+                        }
+                        UsingPassMode::Borrow { mutbl } => {
+                            let target_d = TyD::of(arg.target_ty);
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            let kind = match mutbl {
+                                Mutbl::Not => BorrowKind::Shared,
+                                Mutbl::Mut => BorrowKind::Mut,
+                            };
+                            self.borrow(pl, lt, kind, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        }
+                        UsingPassMode::Reborrow { mutbl } => {
+                            let inner_ty = match self.node(arg.target_ty, e)? {
+                                PNode::Ref(_, inner) => TyD::of(inner),
+                                _ => return self.refuse(Form::Malformed, e),
+                            };
+                            let dp = self.deref(
+                                Val { at: At::Place(pl), ty: lt },
+                                inner_ty,
+                                mutbl == Mutbl::Mut,
+                                None,
+                                false,
+                                e,
+                            )?;
+                            let target_d = TyD::of(arg.target_ty);
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            let kind = match mutbl {
+                                Mutbl::Not => BorrowKind::Shared,
+                                Mutbl::Mut => BorrowKind::Mut,
+                            };
+                            self.borrow(dp, inner_ty, kind, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        }
+                    }
                 }
             }
             for v in sc.vs.iter().copied() {
@@ -10722,7 +10966,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(false);
         }
         let Ok(c_ty) = self.expr_ty(c) else { return Ok(false) };
-        let Some((c_fp, _)) = self.peel_body_fn_ptr(TyD::of(c_ty), c)? else { return Ok(false) };
+        let c_fp = self.peel_body_fn_ptr(TyD::of(c_ty), c)?.map(|(fp, _)| fp);
+        let is_dyn_fn = c_fp.is_none()
+            && self.peel_body_dyn(c_ty, c)?.is_some_and(|d| {
+                let Ok(PNode::Dynamic(l)) = self.node(d, c) else { return false };
+                self.list(l, c)
+                    .is_ok_and(|ps| ps.iter().any(|&p| matches!(self.node(p, c), Ok(PNode::ExTrait(tr, _)) if self.facts.is_fn_trait(tr))))
+            });
+        if c_fp.is_none() && !is_dyn_fn {
+            return Ok(false);
+        }
         if !self.local_is_immutable(p) {
             return Ok(false);
         }
@@ -10794,6 +11047,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         let Some(&el) = usize::try_from(k).ok().and_then(|idx| es.get(idx)) else { return Ok(false) };
                         stack.push((el, None));
                     } else {
+                        let Some(c_fp) = c_fp else { return Ok(false) };
                         let mut matched = false;
                         for &el in es.iter().rev() {
                             if let Ok(adj) = self.adjusted_ty(el)

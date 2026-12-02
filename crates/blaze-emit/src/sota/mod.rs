@@ -50,7 +50,10 @@ mod release_opts;
 pub mod sme2;
 mod x86_64;
 
-pub use module::{CompiledModuleFn, ModuleFn, SotaModuleOpts, SotaModuleOut, compile_module_a64};
+pub use module::{
+    CompiledModuleFn, ModuleDatum, ModuleFn, SotaModuleOpts, SotaModuleOut, compile_module_a64,
+    compile_module_a64_with_profiles,
+};
 
 #[cfg(test)]
 mod fallback_tests;

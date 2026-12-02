@@ -595,14 +595,32 @@ impl<'f> Scripts<'f> {
         let shim = env.exe_dir.map(|dir| std::format!("{dir}/{}", blaze_build_script::fact_shim::SHIM_NAME));
         let native_opts = match env.sdk {
             Err(refused) => Err(said(frame, format_args!("{refused}"))),
-            Ok(sdk) => match blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc.clone()) {
-                Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
-                Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
-                    (Err(why), _) => Err(said(frame, format_args!("the native runner's fact shim (D112, N7): {why}"))),
-                    (_, None) => Err(said(frame, format_args!("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"))),
-                    (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
-                },
-            },
+            Ok(sdk) => {
+                let shelf_ready = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
+                    blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
+                        home,
+                        host,
+                        mode: env.shelf_mode,
+                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                            cert_file: env.cert_file,
+                            cert_dir: env.cert_dir,
+                        },
+                        heap: env.heap,
+                    },
+                    None,
+                );
+                match shelf_ready {
+                    Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
+                    Ok(_) => match blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc.clone()) {
+                        Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
+                        Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
+                            (Err(why), _) => Err(said(frame, format_args!("the native runner's fact shim (D112, N7): {why}"))),
+                            (_, None) => Err(said(frame, format_args!("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"))),
+                            (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
+                        },
+                    },
+                }
+            }
         };
         let spawn_snapshot = match probes.spawn_setting_snapshot(cx) {
             Ok(spawn) => spawn,
@@ -1184,7 +1202,21 @@ fn open_c_probes_with_sdk(
 ) -> blaze_proc_macro::probe_clang::CProbeSetting {
     let mut sdk_hex = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
     let sdk_pair = encode_sdk_hex(sdk, &mut sdk_hex);
-    blaze_proc_macro::probe_clang::open_command_c_probes(cx, &env.fs, home, host, sdk_pair, alloc)
+    blaze_proc_macro::probe_clang::open_command_c_probes_with_shelf(
+        cx,
+        &env.fs,
+        home,
+        host,
+        sdk_pair,
+        env.shelf_mode,
+        blaze_proc_macro::clang_shelf::TlsCertPlaces {
+            cert_file: env.cert_file,
+            cert_dir: env.cert_dir,
+        },
+        env.heap,
+        env.heap.shared(),
+        alloc,
+    )
 }
 
 /// The command's jobserver ended: its descriptor closed, its fifo removed. A drop cannot return
@@ -1422,42 +1454,77 @@ pub(crate) fn job<'f: 'j, 'j>(
     };
     // The crate of the list that reads this run: its cfg is the run's side's.
     let script_world = scripts.script_world;
-    let (world, raw_cfg): (&blaze_world::World<'_>, &[(&str, Option<&str>)]) = match names.as_ref().and_then(|n| n.made()).filter(|made| made.has_open_packs()) {
+    let (world, raw_cfg): (&blaze_world::World<'_>, Option<&[(&str, Option<&str>)]>) = match names.as_ref().and_then(|n| n.made()).filter(|made| made.has_open_packs()) {
         Some(made) => {
             let world = made.world();
             let wanted = blaze_world::Script::Read { subject: task.name.subject };
-            let Some(row) = world.crates.iter().find(|krate| krate.script == wanted) else {
-                return Ok(Prepared::Said { what: "a `Script` part that no crate of the world reads", words: "a `Script` part names a run that no crate of this command's world reads", hole: false });
-            };
-            if row.side != side {
-                return Ok(Prepared::Said {
-                    what: "a `Script` part whose world row is of another side",
-                    words: said(jobs, format_args!("the build script run read by crate `{}` is of the {:?} side in the world and of the {side:?} side in the graph's subjects: one subject function names both (blaze_world::script_subject)", row.input.name, row.side)),
-                    hole: false,
-                });
+            match world.crates.iter().find(|krate| krate.script == wanted) {
+                Some(row) => {
+                    if row.side != side {
+                        return Ok(Prepared::Said {
+                            what: "a `Script` part whose world row is of another side",
+                            words: said(jobs, format_args!("the build script run read by crate `{}` is of the {:?} side in the world and of the {side:?} side in the graph's subjects: one subject function names both (blaze_world::script_subject)", row.input.name, row.side)),
+                            hole: false,
+                        });
+                    }
+                    (world, Some(row.input.cfg))
+                }
+                None => (world, None),
             }
-            (world, row.input.cfg)
         }
         None => {
             let Some(sw) = script_world else {
                 return Err(CliError::Text { what: "neither the names world nor the lightweight script world is open" });
             };
-            let Some((_, row_side, row_cfg)) = sw.script_cfgs.iter().find(|(subject, _, _)| *subject == task.name.subject) else {
-                return Ok(Prepared::Said { what: "a `Script` part that no crate of the world reads", words: "a `Script` part names a run that no crate of this command's world reads", hole: false });
-            };
-            if *row_side != side {
-                return Ok(Prepared::Said {
-                    what: "a `Script` part whose world row is of another side",
-                    words: said(jobs, format_args!("the build script run is of the {row_side:?} side in the world and of the {side:?} side in the graph's subjects")),
-                    hole: false,
-                });
+            match sw.script_cfgs.iter().find(|(subject, _, _)| *subject == task.name.subject) {
+                Some((_, row_side, row_cfg)) => {
+                    if *row_side != side {
+                        return Ok(Prepared::Said {
+                            what: "a `Script` part whose world row is of another side",
+                            words: said(jobs, format_args!("the build script run is of the {row_side:?} side in the world and of the {side:?} side in the graph's subjects")),
+                            hole: false,
+                        });
+                    }
+                    (&sw.world, Some(*row_cfg))
+                }
+                None => (&sw.world, None),
             }
-            (&sw.world, *row_cfg)
         }
     };
-    let mut cfg: blaze_own::Vec<(&'j str, Option<&'j str>), &'j Frame> = blaze_own::Vec::with_capacity_in(raw_cfg.len(), jobs);
-    for (name, value) in raw_cfg.iter() {
-        cfg.push((crate::work::held_str(name, jobs), value.map(|value| crate::work::held_str(value, jobs))));
+    let mut cfg: blaze_own::Vec<(&'j str, Option<&'j str>), &'j Frame> = blaze_own::Vec::new_in(jobs);
+    if let Some(raw_cfg) = raw_cfg {
+        cfg.reserve(raw_cfg.len());
+        for (name, value) in raw_cfg.iter() {
+            cfg.push((crate::work::held_str(name, jobs), value.map(|value| crate::work::held_str(value, jobs))));
+        }
+    } else if let Some(serves) = script_unit::served(scripts.graph, script).and_then(|u| scripts.graph.units.get(u.index())) {
+        // A transitive `links_closure` producer run with no direct crate row on `side`
+        // (Issue #2894): derive its `CARGO_CFG_*` from `side`'s base cfg (if macro side) plus
+        // the served unit's features, or from the served unit's graph cfg on target side.
+        if side == Side::Macro
+            && let Some(base) = world.crates.iter().find(|krate| krate.side == Side::Macro)
+        {
+            for &(name, value) in base.input.cfg.iter() {
+                if name != "feature" {
+                    cfg.push((crate::work::held_str(name, jobs), value.map(|v| crate::work::held_str(v, jobs))));
+                }
+            }
+            for feat in serves.features.iter() {
+                cfg.push(("feature", Some(crate::work::held_str(feat.as_str(), jobs))));
+            }
+            cfg.sort_unstable();
+            cfg.dedup();
+        } else {
+            for atom in serves.cfg.iter() {
+                let name = atom.name.as_str();
+                let value = atom.value.as_ref().map(|v| v.as_str());
+                cfg.push((crate::work::held_str(name, jobs), value.map(|v| crate::work::held_str(v, jobs))));
+            }
+            cfg.sort_unstable();
+            cfg.dedup();
+        }
+    } else {
+        return Ok(Prepared::Said { what: "a `Script` part that no crate of the world reads", words: "a `Script` part names a run that no crate of this command's world reads", hole: false });
     }
     let cfg: &'j [(&'j str, Option<&'j str>)] = cfg.into_bump_slice();
     // Copied out of `scripts`, which the sources' lookup below borrows mutably.
@@ -1469,7 +1536,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     let mut wants = std::vec::Vec::new_in(Global);
     // Its module, looked up by its own task (script_modules.rs, ruling D115 (c)): read, so a
     // rebuilt module reruns this run alone and an equal one moves nothing.
-    let Some(module_row) = names.as_ref().and_then(|n| n.script_readers(task.name).next().and_then(|at| n.script_module_of(at))) else {
+    let Some(module_row) = names.as_ref().and_then(|n| n.script_module_for_run(task.name)) else {
         return Ok(Prepared::Said { what: "a build script with no module lookup", words: "the build script read here has no unit in the graph to name its module by", hole: false });
     };
     let module_subject = module_row.subject;
@@ -2009,6 +2076,7 @@ mod shared_command_probes_dst {
             sdk: crate::sdk::NONE_IN_TESTS,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             heap: blaze_own::testing::heap(),
         }
     }

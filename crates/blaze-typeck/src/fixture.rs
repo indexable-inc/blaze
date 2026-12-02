@@ -140,6 +140,8 @@ pub struct Fx {
     /// `#[rustc_legacy_const_generics(..)]` of a fn ([`Fx::legacy_const_generics`]): its
     /// argument positions; a fn not named here has none.
     legacy: Vec<(ItemKey, Vec<u32>)>,
+    /// Declared partial-borrow field views `(param_idx, FieldView)` per fn ([`Fx::set_param_views`]).
+    param_views: Vec<(ItemKey, Vec<(u16, blaze_ty::view_ty::FieldView)>)>,
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
     /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
     hidden_members: Vec<(ItemKey, Name)>,
@@ -159,6 +161,7 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
+        PNode::OutRef(_) => Shape::Ref(Mutbl::Mut),
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -216,6 +219,7 @@ impl Fx {
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
             legacy: Vec::new(),
+            param_views: Vec::new(),
             hidden_members: Vec::new(),
         }
     }
@@ -256,6 +260,16 @@ impl Fx {
 
     fn legacy_of(&self, f: ItemKey) -> &[u32] {
         self.legacy.iter().find(|(k, _)| *k == f).map_or(&[] as &[u32], |(_, at)| at.as_slice())
+    }
+
+    /// Declares partial-borrow parameter views on `f` (`&self.{a, mut b}`, `&T.{...}`).
+    pub fn set_param_views(&mut self, f: ItemKey, views: &[(u16, blaze_ty::view_ty::FieldView)]) {
+        self.param_views.retain(|(k, _)| *k != f);
+        self.param_views.push((f, views.to_vec()));
+    }
+
+    fn param_views_of(&self, f: ItemKey) -> &[(u16, blaze_ty::view_ty::FieldView)] {
+        self.param_views.iter().find(|(k, _)| *k == f).map_or(&[], |(_, v)| v.as_slice())
     }
 
     /// Sets `item`'s typing attributes (`#[repr(u8)]` is
@@ -798,6 +812,11 @@ impl Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: &[],
+        explicit_empty_using: false,
+        return_region: None,
+        param_regions: &[],
+        param_views: self.param_views_of(item),
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), })
@@ -1006,6 +1025,11 @@ impl World for Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: &[],
+        explicit_empty_using: false,
+        return_region: None,
+        param_regions: &[],
+        param_views: self.param_views_of(item),
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), }))
@@ -1746,6 +1770,11 @@ impl Bb {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 
@@ -1972,6 +2001,10 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                 }
                 PNode::Ref(Mutbl::Mut, x) => {
                     out.push_str("&mut ");
+                    stack.push(Task::Ty(x));
+                }
+                PNode::OutRef(x) => {
+                    out.push_str("&out ");
                     stack.push(Task::Ty(x));
                 }
                 PNode::Ptr(Mutbl::Not, x) => {

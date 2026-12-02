@@ -244,6 +244,27 @@ pub enum DiagCode {
     /// Definite-initialization violation on an `&out T` or `&out [T]` parameter
     /// (`rules/out_init.rs`): uninit read, uninit exit/branch, or uninit escape.
     OutRefInit,
+    /// Callee requires a `using` capability that is missing (or lacks `&mut`) in the active
+    /// lexical scope (or forbidden by `using {}`); `expected` names the required capability type.
+    MissingCapability,
+    /// Multiple active lexical bindings in the innermost matching scope frame satisfy the
+    /// required `using` capability ambiguously; `expected` names the ambiguous capability type.
+    AmbiguousCapability,
+    /// A value tagged with a local lexical `region` escapes its defining scope (return, block
+    /// tail, outer store, or escaping closure).
+    RegionEscape,
+    /// A `T in r` annotation names a region `r` that is not in scope.
+    UnknownRegion,
+    /// Accessing a struct field outside a partial-borrow view (`&self.{a}` reading `self.b`);
+    /// `name` is the missing field name, `found` is the struct type.
+    ViewFieldOutside,
+    /// Mutating or mutably borrowing a field that is only shared in a view (`&self.{a, mut b}`
+    /// writing `self.a`); `name` is the field name, `found` is the struct type.
+    ViewMutatingShared,
+    /// Passing a partial view where a wider view or whole `&S`/`&mut S` borrow is required.
+    ViewInvalidNarrowing,
+    /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
+    ViewUnknownField,
 }
 
 impl DiagCode {
@@ -339,9 +360,17 @@ impl DiagCode {
             | DiagCode::BecomeSignature
             | DiagCode::BecomeAbi
             | DiagCode::DivergentConvergentCall
-            | DiagCode::OutRefInit => "E0000",
+            | DiagCode::OutRefInit
+            | DiagCode::MissingCapability
+            | DiagCode::AmbiguousCapability
+            | DiagCode::RegionEscape
+            | DiagCode::UnknownRegion => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
+            DiagCode::ViewFieldOutside => "E0609",
+            DiagCode::ViewMutatingShared => "E0596",
+            DiagCode::ViewInvalidNarrowing => "E0308",
+            DiagCode::ViewUnknownField => "E0609",
         }
     }
 }

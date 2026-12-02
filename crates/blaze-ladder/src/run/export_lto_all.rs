@@ -1823,6 +1823,8 @@ fn build_batch_pgo_par<R: LtoRunner>(
     };
     let mut sub_sites: Vec<SiteEntry, SharedAlloc<'static>> = Vec::new_in(shared);
     let mut sub_bodies: Vec<BodyWeight, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut sub_indirect: Vec<blaze_lir::pgo::IndirectSiteEntry, SharedAlloc<'static>> =
+        Vec::new_in(shared);
     let all_sites = persisted.site_entries();
     let all_bodies = persisted.body_entries();
     for mb in mod_bodies.iter() {
@@ -1837,11 +1839,18 @@ fn build_batch_pgo_par<R: LtoRunner>(
             sub_sites.push(entry);
             i += 1;
         }
+        sub_indirect.extend_from_slice(persisted.indirect_sites_for(mb.id));
     }
-    if sub_sites.is_empty() && sub_bodies.is_empty() {
+    if sub_sites.is_empty() && sub_bodies.is_empty() && sub_indirect.is_empty() {
         return Ok(static_pgo);
     }
-    let sub_persisted = PgoSiteTable::new_in(sub_sites.as_slice(), sub_bodies.as_slice(), 1, shared);
+    let sub_persisted = PgoSiteTable::new_with_indirect_in(
+        sub_sites.as_slice(),
+        sub_bodies.as_slice(),
+        sub_indirect.as_slice(),
+        1,
+        shared,
+    );
     Ok(sub_persisted.merge_decayed(&static_pgo, PGO_DECAY_NUM, PGO_DECAY_DEN, shared))
 }
 

@@ -1,0 +1,1570 @@
+//! Live tmux-like split-pane JIT view for `blaze run` (`DECSTBM` top scroll region + bottom
+//! docked JIT worker pane).
+//!
+//! Pure `#![no_std]` `#![blaze::sans_io]` state machine (Rules 14 & 18):
+//! - **Zero-flash `< 150 ms` grace window ([`SPLIT_GRACE_MS`]):** Buffers child PTY output in a
+//!   bounded fixed-capacity [`OutputRing`] (default 64 KiB). If the child finishes before the
+//!   grace expires and without filling the ring, [`SplitPane`] never enters split-pane mode and
+//!   emits the exact child bytes untouched with zero ANSI chrome.
+//! - **Top PTY scroll region (`DECSTBM`):** Rows `1..=top_rows` configured via
+//!   `\x1b[1;<top_rows>r`; child PTY output flows straight here, preserving ANSI colors, wrapping,
+//!   interactive output, and terminal scrollback.
+//! - **Bottom docked JIT pane:** Compact 2–4 rows (`(top_rows + 1)..=term_rows`) showing a crisp
+//!   hairline summary divider and live [`ActiveWorkerSlots`] (`[jit]` / `[sota]`) wrapped in DEC
+//!   synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`), `DECSC`/`DECRC` cursor save/restore, and
+//!   EL-only (`\x1b[K`) clearing — never `\x1b[2J` and zero cursor bleed into the top pane.
+//! - **Resize (`SIGWINCH`) & scrollback-preserving exit:** Recomputes `top_rows`, reports the new
+//!   [`PaneSize`] for `TIOCSWINSZ`, updates `DECSTBM`, and on exit erases only the dock rows
+//!   (`\x1b[<dock_start>;1H\x1b[J`) and resets `\x1b[r` with cursor restored to the end of child
+//!   output.
+//! - **Off-TTY / `NO_COLOR` / `CI` / `TERM=dumb` / tiny terminal (`rows < 6`):** Pure
+//!   [`SplitMode::PassThrough`] emitting zero escape sequences.
+
+use core::fmt::{self, Write as _};
+
+use blaze_report::{palette::Token, terminal::Terminal};
+
+use crate::caps::{Caps, live};
+use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
+
+/// Zero-flash grace window before entering split-pane mode (matches [`RUN_QUIET_MS`]).
+pub const SPLIT_GRACE_MS: u64 = RUN_QUIET_MS;
+/// Default bounded child-output ring capacity during the grace window (64 KiB, Rule 18).
+pub const OUTPUT_RING_CAP: usize = 64 * 1024;
+/// Minimum terminal rows required for split-pane mode (`4` top rows + `2` dock rows).
+pub const MIN_SPLIT_ROWS: u16 = 6;
+/// Minimum terminal columns required for split-pane mode.
+pub const MIN_SPLIT_COLS: u16 = 20;
+/// Minimum rows occupied by the bottom dock (1 hairline divider + 1 worker/status row).
+pub const MIN_DOCK_ROWS: u16 = 2;
+/// Default rows occupied by the bottom dock (1 hairline divider + 2 worker rows).
+pub const DEFAULT_DOCK_ROWS: u16 = 3;
+/// Maximum rows occupied by the bottom dock (1 hairline divider + 3 worker rows).
+pub const MAX_DOCK_ROWS: u16 = 4;
+/// Minimum rows reserved for the child's top scroll region.
+pub const MIN_TOP_ROWS: u16 = 4;
+/// Maximum concurrent active worker slots tracked for dock rendering.
+pub const MAX_DOCK_WORKERS: usize = 8;
+/// Maximum UTF-8 bytes stored for one worker's symbol label (tail-preserving).
+pub const WORKER_SYM_BYTES: usize = 96;
+/// Emergency raw escape sequence resetting scroll region, autowrap, and cursor visibility
+/// (for panic hooks / crash cleanup without a `SplitPane` handle).
+pub const LEAVE_SPLIT_EMERGENCY: &[u8] = b"\x1b[r\x1b[?7h\x1b[?25h";
+
+/// Whether the environment and standard streams allow live split-pane mode: both `stdout` and
+/// `stderr` must be live TTYs, [`live`] must allow live drawing (`!CI`, `!TF_BUILD`,
+/// `!TERM=dumb`, `!BLAZE_UI=plain`), and `NO_COLOR` must not be set to a non-empty value.
+pub fn split_pane_allowed<S: AsRef<str>>(
+    var: impl Fn(&str) -> Option<S>,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> bool {
+    if !stdout_tty || !stderr_tty {
+        return false;
+    }
+    let no_color = var("NO_COLOR").is_some_and(|v| !v.as_ref().is_empty());
+    if no_color {
+        return false;
+    }
+    live(var, true)
+}
+
+/// Dimensions of a terminal or child PTY pane in character cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PaneSize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// Computed `DECSTBM` top-pane and bottom-dock geometry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SplitGeometry {
+    pub term_rows: u16,
+    pub term_cols: u16,
+    /// Rows `1..=top_rows` belong to the child PTY (`DECSTBM` scroll region).
+    pub top_rows: u16,
+    /// First 1-based row of the bottom dock (`top_rows + 1`).
+    pub dock_start: u16,
+    /// Number of rows occupied by the bottom dock (`2..=4`).
+    pub dock_rows: u16,
+}
+
+impl SplitGeometry {
+    /// Computes a valid split geometry for `(term_rows, term_cols)` and `desired_dock_rows`, or
+    /// `None` if the terminal is too small (`term_rows < 6 || term_cols < 20`).
+    pub const fn compute(term_rows: u16, term_cols: u16, desired_dock_rows: u16) -> Option<SplitGeometry> {
+        if term_rows < MIN_SPLIT_ROWS || term_cols < MIN_SPLIT_COLS {
+            return None;
+        }
+        let clamped_want = if desired_dock_rows < MIN_DOCK_ROWS {
+            MIN_DOCK_ROWS
+        } else if desired_dock_rows > MAX_DOCK_ROWS {
+            MAX_DOCK_ROWS
+        } else {
+            desired_dock_rows
+        };
+        let max_dock_for_term = term_rows.saturating_sub(MIN_TOP_ROWS);
+        let dock_rows = if clamped_want <= max_dock_for_term { clamped_want } else { max_dock_for_term };
+        if dock_rows < MIN_DOCK_ROWS {
+            return None;
+        }
+        let top_rows = term_rows.saturating_sub(dock_rows);
+        let dock_start = top_rows.saturating_add(1);
+        Some(SplitGeometry { term_rows, term_cols, top_rows, dock_start, dock_rows })
+    }
+
+    /// Child PTY size matching the top scroll region.
+    pub const fn child_size(self) -> PaneSize {
+        PaneSize { rows: self.top_rows, cols: self.term_cols }
+    }
+
+    /// Number of worker rows available beneath the hairline divider (`dock_rows - 1`).
+    pub const fn worker_rows(self) -> usize {
+        self.dock_rows.saturating_sub(1) as usize
+    }
+}
+
+/// Fixed-capacity bounded FIFO byte ring used during the `< 150 ms` zero-flash grace window.
+/// Zero allocation (`#![no_std]`, Rule 18).
+pub struct OutputRing<const N: usize = OUTPUT_RING_CAP> {
+    buf: [u8; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> OutputRing<N> {
+    /// Empty ring with capacity `N`.
+    pub const fn new() -> OutputRing<N> {
+        OutputRing { buf: [0u8; N], head: 0, len: 0 }
+    }
+
+    /// Fixed capacity in bytes.
+    pub const fn cap(&self) -> usize {
+        N
+    }
+
+    /// Currently buffered bytes.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether zero bytes are buffered.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Free byte capacity remaining before overflow.
+    pub const fn remaining(&self) -> usize {
+        N.saturating_sub(self.len)
+    }
+
+    /// Appends `bytes` if they fit within [`Self::remaining`], returning `true`. Returns `false`
+    /// without modifying the ring when `bytes.len() > self.remaining()`.
+    pub fn try_push(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.remaining() {
+            return false;
+        }
+        if bytes.is_empty() || N == 0 {
+            return true;
+        }
+        let tail = (self.head + self.len) % N;
+        let first_room = N - tail;
+        if bytes.len() <= first_room {
+            self.buf[tail..tail + bytes.len()].copy_from_slice(bytes);
+        } else {
+            self.buf[tail..N].copy_from_slice(&bytes[..first_room]);
+            let rest = bytes.len() - first_room;
+            self.buf[..rest].copy_from_slice(&bytes[first_room..]);
+        }
+        self.len += bytes.len();
+        true
+    }
+
+    /// Returns the buffered bytes in FIFO order as two contiguous slices (second empty when
+    /// unwrapped).
+    pub fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.len == 0 || N == 0 {
+            return (&[], &[]);
+        }
+        let first_len = self.len.min(N - self.head);
+        let second_len = self.len - first_len;
+        (&self.buf[self.head..self.head + first_len], &self.buf[..second_len])
+    }
+
+    /// Clears all buffered bytes.
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+impl<const N: usize> Default for OutputRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compilation tier badge shown beside an active worker in the bottom dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JitTier {
+    /// Tier-0 baseline JIT demand/speculative compilation (`[jit]`).
+    Jit,
+    /// Tier-1 background optimizing SOTA promotion (`[sota]`).
+    Sota,
+}
+
+impl JitTier {
+    /// Concise badge printed at the left of each worker row.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            JitTier::Jit => "[jit]",
+            JitTier::Sota => "[sota]",
+        }
+    }
+}
+
+/// One live compiling worker rendered in the bottom dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerSlot {
+    pub worker_id: u16,
+    pub tier: JitTier,
+    pub started_ms: u64,
+    bytes: [u8; WORKER_SYM_BYTES],
+    len: u8,
+    cut: bool,
+}
+
+impl WorkerSlot {
+    /// Builds a slot keeping the UTF-8 tail of `symbol` so the function name is preserved.
+    pub fn new(worker_id: u16, tier: JitTier, symbol: &str, started_ms: u64) -> WorkerSlot {
+        let mut bytes = [0u8; WORKER_SYM_BYTES];
+        let mut from = symbol.len().saturating_sub(WORKER_SYM_BYTES);
+        while from < symbol.len() && !symbol.is_char_boundary(from) {
+            from += 1;
+        }
+        let kept = &symbol.as_bytes()[from..];
+        bytes[..kept.len()].copy_from_slice(kept);
+        WorkerSlot {
+            worker_id,
+            tier,
+            started_ms,
+            bytes,
+            len: u8::try_from(kept.len()).unwrap_or(0),
+            cut: from > 0,
+        }
+    }
+
+    /// Stored symbol label.
+    pub fn label(&self) -> &str {
+        self.bytes
+            .get(..usize::from(self.len))
+            .and_then(|s| core::str::from_utf8(s).ok())
+            .unwrap_or("")
+    }
+
+    /// Whether a leading prefix of the original symbol path was trimmed to fit [`WORKER_SYM_BYTES`].
+    pub const fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
+/// Fixed-capacity snapshot of active JIT/SOTA workers and symbol counters feeding the bottom dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ActiveWorkerSlots {
+    slots: [Option<WorkerSlot>; MAX_DOCK_WORKERS],
+    active_count: u16,
+    total_workers: u16,
+    compiled_syms: u32,
+    sota_syms: u32,
+    version: u64,
+}
+
+impl ActiveWorkerSlots {
+    /// Empty worker table with zero active workers and zero compiled symbols.
+    pub const EMPTY: ActiveWorkerSlots = ActiveWorkerSlots {
+        slots: [None; MAX_DOCK_WORKERS],
+        active_count: 0,
+        total_workers: 0,
+        compiled_syms: 0,
+        sota_syms: 0,
+        version: 0,
+    };
+
+    /// Records the configured worker pool size (e.g. `18` on an 18-core Mac).
+    pub fn set_total_workers(&mut self, total: u16) {
+        if self.total_workers != total {
+            self.total_workers = total;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Marks `(worker_id, tier)` as actively compiling `symbol` since `now_ms`.
+    pub fn begin_worker(&mut self, worker_id: u16, tier: JitTier, symbol: &str, now_ms: u64) {
+        let entry = WorkerSlot::new(worker_id, tier, symbol, now_ms);
+        // Update in place if this `(worker_id, tier)` is already recorded.
+        for slot in &mut self.slots {
+            if let Some(existing) = slot
+                && existing.worker_id == worker_id
+                && existing.tier == tier
+            {
+                *existing = entry;
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        }
+        self.active_count = self.active_count.saturating_add(1);
+        // Insert into the first empty visible slot, or replace the newest slot when full.
+        for slot in &mut self.slots {
+            if slot.is_none() {
+                *slot = Some(entry);
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        }
+        self.slots[MAX_DOCK_WORKERS - 1] = Some(entry);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Marks `(worker_id, tier)` idle and increments the compiled symbol count if `compiled` is true.
+    pub fn end_worker(&mut self, worker_id: u16, tier: JitTier, compiled: bool) {
+        let mut found = false;
+        for slot in &mut self.slots {
+            if let Some(existing) = slot
+                && existing.worker_id == worker_id
+                && existing.tier == tier
+            {
+                *slot = None;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            self.active_count = self.active_count.saturating_sub(1);
+        } else if self.active_count > 0 {
+            self.active_count = self.active_count.saturating_sub(1);
+        }
+        if compiled {
+            self.record_symbol(tier);
+        } else {
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Increments symbol counters (for symbols served from cache or compiled on demand).
+    pub fn record_symbol(&mut self, tier: JitTier) {
+        match tier {
+            JitTier::Jit => self.compiled_syms = self.compiled_syms.saturating_add(1),
+            JitTier::Sota => self.sota_syms = self.sota_syms.saturating_add(1),
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Clears all active worker slots while retaining total compiled symbol counts.
+    pub fn clear_active(&mut self) {
+        self.slots = [None; MAX_DOCK_WORKERS];
+        self.active_count = 0;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Total currently busy workers (may exceed [`MAX_DOCK_WORKERS`]).
+    pub const fn active_count(&self) -> u16 {
+        self.active_count
+    }
+
+    /// Configured worker pool size.
+    pub const fn total_workers(&self) -> u16 {
+        self.total_workers
+    }
+
+    /// Total Tier-0 JIT symbols served/compiled so far.
+    pub const fn compiled_syms(&self) -> u32 {
+        self.compiled_syms
+    }
+
+    /// Total Tier-1 SOTA symbols optimized so far.
+    pub const fn sota_syms(&self) -> u32 {
+        self.sota_syms
+    }
+
+    /// Monotonic mutation counter for dirty-checking dock redraws.
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Iterates visible active worker slots (`[jit]` demand/compile slots first, then `[sota]`).
+    pub fn visible_slots(&self) -> [Option<WorkerSlot>; MAX_DOCK_WORKERS] {
+        let mut out = [None; MAX_DOCK_WORKERS];
+        let mut count = 0usize;
+        for tier in [JitTier::Jit, JitTier::Sota] {
+            for slot in self.slots.iter().flatten() {
+                if slot.tier == tier && count < MAX_DOCK_WORKERS {
+                    out[count] = Some(*slot);
+                    count += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Byte sink receiving interleaved child bytes and ANSI dock updates from [`SplitPane`].
+///
+/// Raw child bytes may contain arbitrary non-UTF-8 byte sequences or split UTF-8 codepoints, so
+/// [`SplitSink`] accepts raw `&[u8]` directly.
+pub trait SplitSink {
+    fn write_bytes(&mut self, bytes: &[u8]) -> fmt::Result;
+}
+
+/// Adapts a [`SplitSink`] into [`fmt::Write`] for emitting UTF-8 ANSI control sequences.
+struct SinkFmt<'a>(&'a mut dyn SplitSink);
+
+impl fmt::Write for SinkFmt<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write_bytes(s.as_bytes())
+    }
+}
+
+/// Lifecycle phase of [`SplitPane`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitMode {
+    /// Off-TTY, `NO_COLOR`, `CI`, `TERM=dumb`, or terminal too small: pure byte passthrough with
+    /// zero ANSI escapes.
+    PassThrough,
+    /// Inside the `< 150 ms` grace window: buffering child output in [`OutputRing`].
+    Grace,
+    /// `DECSTBM` scroll region (`1..=top_rows`) and bottom dock (`dock_start..=term_rows`) are
+    /// active on the terminal.
+    Active,
+    /// Child exited and terminal state was cleanly restored.
+    Finished,
+}
+
+/// Options for constructing [`SplitPane`] (Rule 83).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SplitPaneOpts {
+    pub caps: Caps,
+    /// True when `NO_COLOR` is set or `--color never` was requested: forces pure pass-through.
+    pub no_color: bool,
+    /// Desired bottom dock height in rows (`2..=4`; default [`DEFAULT_DOCK_ROWS`]).
+    pub dock_rows: u16,
+    /// Zero-flash grace window in milliseconds (default [`SPLIT_GRACE_MS`]).
+    pub grace_ms: u64,
+}
+
+impl SplitPaneOpts {
+    /// Standard defaults for `caps` and `no_color`.
+    pub const fn new(caps: Caps, no_color: bool) -> SplitPaneOpts {
+        SplitPaneOpts {
+            caps,
+            no_color,
+            dock_rows: DEFAULT_DOCK_ROWS,
+            grace_ms: SPLIT_GRACE_MS,
+        }
+    }
+}
+
+/// Side-effect summary returned by each [`SplitPane`] transition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SplitStep {
+    /// When `Some`, the host driver must call `blaze_sys::tty::set_winsize` on the child PTY.
+    pub child_winsize: Option<PaneSize>,
+    /// Whether any bytes were written to the [`SplitSink`].
+    pub emitted: bool,
+}
+
+impl SplitStep {
+    const QUIET: SplitStep = SplitStep { child_winsize: None, emitted: false };
+}
+
+/// Sans-IO live split-pane coordinator over a bounded [`OutputRing`].
+pub struct SplitPane<const N: usize = OUTPUT_RING_CAP> {
+    mode: SplitMode,
+    caps: Caps,
+    no_color: bool,
+    desired_dock_rows: u16,
+    grace_ms: u64,
+    began_ms: u64,
+    geom: Option<SplitGeometry>,
+    ring: OutputRing<N>,
+    last_dock_draw_ms: u64,
+    last_dock_version: u64,
+    last_dock_tenth: u64,
+    dock_drawn: bool,
+}
+
+impl<const N: usize> SplitPane<N> {
+    /// Creates a new [`SplitPane`] starting at `began_ms`.
+    pub const fn new(opts: SplitPaneOpts, began_ms: u64) -> SplitPane<N> {
+        let geom = if opts.caps.live && !opts.no_color {
+            SplitGeometry::compute(opts.caps.rows, opts.caps.cols, opts.dock_rows)
+        } else {
+            None
+        };
+        let mode = if geom.is_some() { SplitMode::Grace } else { SplitMode::PassThrough };
+        SplitPane {
+            mode,
+            caps: opts.caps,
+            no_color: opts.no_color,
+            desired_dock_rows: opts.dock_rows,
+            grace_ms: opts.grace_ms,
+            began_ms,
+            geom,
+            ring: OutputRing::new(),
+            last_dock_draw_ms: began_ms,
+            last_dock_version: u64::MAX,
+            last_dock_tenth: u64::MAX,
+            dock_drawn: false,
+        }
+    }
+
+    /// Current lifecycle mode.
+    pub const fn mode(&self) -> SplitMode {
+        self.mode
+    }
+
+    /// Active split geometry, or `None` in [`SplitMode::PassThrough`].
+    pub const fn geometry(&self) -> Option<SplitGeometry> {
+        self.geom
+    }
+
+    /// Initial child PTY window size to pass to `blaze_sys::tty::openpty`.
+    pub const fn initial_child_size(&self) -> PaneSize {
+        match self.geom {
+            Some(geom) => geom.child_size(),
+            None => PaneSize { rows: self.caps.rows, cols: self.caps.cols },
+        }
+    }
+
+    /// Buffered bytes currently held in the grace ring.
+    pub const fn buffered_len(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// Next injected-clock millisecond when [`Self::on_tick`] has work to do, or `None`.
+    pub const fn next_deadline_ms(&self) -> Option<u64> {
+        match self.mode {
+            SplitMode::Grace => Some(self.began_ms.saturating_add(self.grace_ms)),
+            SplitMode::Active => Some(self.last_dock_draw_ms.saturating_add(RUN_EVERY_MS)),
+            SplitMode::PassThrough | SplitMode::Finished => None,
+        }
+    }
+
+    /// Processes a chunk of bytes read from the child PTY master at `now_ms`.
+    pub fn on_child_output(
+        &mut self,
+        now_ms: u64,
+        bytes: &[u8],
+        workers: &ActiveWorkerSlots,
+        terminal: &Terminal,
+        sink: &mut dyn SplitSink,
+    ) -> Result<SplitStep, fmt::Error> {
+        match self.mode {
+            SplitMode::PassThrough | SplitMode::Finished => {
+                if bytes.is_empty() {
+                    return Ok(SplitStep::QUIET);
+                }
+                sink.write_bytes(bytes)?;
+                Ok(SplitStep { child_winsize: None, emitted: true })
+            }
+            SplitMode::Grace => {
+                let expired = now_ms.saturating_sub(self.began_ms) >= self.grace_ms;
+                if !expired && self.ring.try_push(bytes) {
+                    return Ok(SplitStep::QUIET);
+                }
+                // Either grace expired or ring filled: activate split-pane and flush buffered + new bytes.
+                self.activate(now_ms, bytes, workers, terminal, sink)?;
+                Ok(SplitStep { child_winsize: None, emitted: true })
+            }
+            SplitMode::Active => {
+                let mut emitted = false;
+                if !bytes.is_empty() {
+                    sink.write_bytes(bytes)?;
+                    emitted = true;
+                }
+                if self.should_redraw_dock(now_ms, workers) {
+                    self.draw_dock(now_ms, workers, terminal, sink)?;
+                    emitted = true;
+                }
+                Ok(SplitStep { child_winsize: None, emitted })
+            }
+        }
+    }
+
+    /// Advances time to `now_ms`: enters split-pane when the grace window expires, or refreshes
+    /// the bottom dock when active workers or the elapsed timer changed.
+    pub fn on_tick(
+        &mut self,
+        now_ms: u64,
+        workers: &ActiveWorkerSlots,
+        terminal: &Terminal,
+        sink: &mut dyn SplitSink,
+    ) -> Result<SplitStep, fmt::Error> {
+        match self.mode {
+            SplitMode::PassThrough | SplitMode::Finished => Ok(SplitStep::QUIET),
+            SplitMode::Grace => {
+                if now_ms.saturating_sub(self.began_ms) >= self.grace_ms {
+                    self.activate(now_ms, &[], workers, terminal, sink)?;
+                    Ok(SplitStep { child_winsize: None, emitted: true })
+                } else {
+                    Ok(SplitStep::QUIET)
+                }
+            }
+            SplitMode::Active => {
+                if self.should_redraw_dock(now_ms, workers) {
+                    self.draw_dock(now_ms, workers, terminal, sink)?;
+                    Ok(SplitStep { child_winsize: None, emitted: true })
+                } else {
+                    Ok(SplitStep::QUIET)
+                }
+            }
+        }
+    }
+
+    /// Handles a terminal resize (`SIGWINCH`) to `(term_rows, term_cols)`.
+    pub fn on_resize(
+        &mut self,
+        now_ms: u64,
+        term_rows: u16,
+        term_cols: u16,
+        workers: &ActiveWorkerSlots,
+        terminal: &Terminal,
+        sink: &mut dyn SplitSink,
+    ) -> Result<SplitStep, fmt::Error> {
+        self.caps.rows = term_rows;
+        self.caps.cols = term_cols;
+        match self.mode {
+            SplitMode::Finished => Ok(SplitStep::QUIET),
+            SplitMode::PassThrough => Ok(SplitStep {
+                child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
+                emitted: false,
+            }),
+            SplitMode::Grace => {
+                let next_geom = if self.caps.live && !self.no_color {
+                    SplitGeometry::compute(term_rows, term_cols, self.desired_dock_rows)
+                } else {
+                    None
+                };
+                match next_geom {
+                    Some(g) => {
+                        self.geom = Some(g);
+                        Ok(SplitStep { child_winsize: Some(g.child_size()), emitted: false })
+                    }
+                    None => {
+                        self.geom = None;
+                        self.mode = SplitMode::PassThrough;
+                        let flushed = self.flush_ring_raw(sink)?;
+                        Ok(SplitStep {
+                            child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
+                            emitted: flushed,
+                        })
+                    }
+                }
+            }
+            SplitMode::Active => {
+                let old_geom = self.geom;
+                let next_geom = if self.caps.live && !self.no_color {
+                    SplitGeometry::compute(term_rows, term_cols, self.desired_dock_rows)
+                } else {
+                    None
+                };
+                match next_geom {
+                    Some(g) => {
+                        self.geom = Some(g);
+                        let mut out = SinkFmt(sink);
+                        out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
+                        if let Some(old) = old_geom {
+                            write!(out, "\x1b[{};1H\x1b[J", old.dock_start)?;
+                        }
+                        write!(out, "\x1b[1;{}r", g.top_rows)?;
+                        encode_dock_rows(
+                            g,
+                            self.caps.unicode,
+                            now_ms.saturating_sub(self.began_ms),
+                            workers,
+                            terminal,
+                            &mut out,
+                        )?;
+                        out.write_str("\x1b[0m\x1b[?7h\x1b8\x1b[?2026l")?;
+                        self.last_dock_draw_ms = now_ms;
+                        self.last_dock_version = workers.version();
+                        self.last_dock_tenth = now_ms.saturating_sub(self.began_ms) / 100;
+                        self.dock_drawn = true;
+                        Ok(SplitStep { child_winsize: Some(g.child_size()), emitted: true })
+                    }
+                    None => {
+                        // Terminal shrank below minimum split height/width: cleanly leave split-pane.
+                        if let Some(old) = old_geom {
+                            encode_teardown(old, sink)?;
+                        }
+                        self.geom = None;
+                        self.mode = SplitMode::PassThrough;
+                        self.dock_drawn = false;
+                        Ok(SplitStep {
+                            child_winsize: Some(PaneSize { rows: term_rows, cols: term_cols }),
+                            emitted: old_geom.is_some(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finishes the run cleanly (child exit, `Ctrl-C`, or parent error):
+    /// - In [`SplitMode::Grace`]: flushes buffered child bytes verbatim with ZERO escape sequences!
+    /// - In [`SplitMode::Active`]: clears ONLY the bottom dock rows (`\x1b[<dock_start>;1H\x1b[J`),
+    ///   resets `DECSTBM` (`\x1b[r`), and restores cursor to the end of child output!
+    pub fn on_exit(&mut self, sink: &mut dyn SplitSink) -> Result<SplitStep, fmt::Error> {
+        let step = match self.mode {
+            SplitMode::Grace => {
+                let emitted = self.flush_ring_raw(sink)?;
+                SplitStep { child_winsize: None, emitted }
+            }
+            SplitMode::Active => {
+                if let Some(geom) = self.geom {
+                    encode_teardown(geom, sink)?;
+                    self.dock_drawn = false;
+                    SplitStep { child_winsize: None, emitted: true }
+                } else {
+                    SplitStep::QUIET
+                }
+            }
+            SplitMode::PassThrough | SplitMode::Finished => SplitStep::QUIET,
+        };
+        self.mode = SplitMode::Finished;
+        Ok(step)
+    }
+
+    fn flush_ring_raw(&mut self, sink: &mut dyn SplitSink) -> Result<bool, fmt::Error> {
+        if self.ring.is_empty() {
+            return Ok(false);
+        }
+        let (first, second) = self.ring.as_slices();
+        if !first.is_empty() {
+            sink.write_bytes(first)?;
+        }
+        if !second.is_empty() {
+            sink.write_bytes(second)?;
+        }
+        self.ring.clear();
+        Ok(true)
+    }
+
+    fn activate(
+        &mut self,
+        now_ms: u64,
+        extra_child_bytes: &[u8],
+        workers: &ActiveWorkerSlots,
+        terminal: &Terminal,
+        sink: &mut dyn SplitSink,
+    ) -> Result<(), fmt::Error> {
+        let Some(geom) = self.geom else {
+            self.mode = SplitMode::PassThrough;
+            let _ = self.flush_ring_raw(sink)?;
+            if !extra_child_bytes.is_empty() {
+                sink.write_bytes(extra_child_bytes)?;
+            }
+            return Ok(());
+        };
+        self.mode = SplitMode::Active;
+
+        // 1. Reserve `dock_rows` blank rows at the bottom without clobbering existing scrollback,
+        //    then configure `DECSTBM` (`1..=top_rows`) while keeping the cursor at its top-pane spot.
+        {
+            let mut out = SinkFmt(sink);
+            out.write_str("\x1b[?2026h")?;
+            for _ in 0..geom.dock_rows {
+                out.write_str("\n")?;
+            }
+            write!(out, "\x1b[{}A\x1b7\x1b[1;{}r\x1b8\x1b[?2026l", geom.dock_rows, geom.top_rows)?;
+        }
+
+        // 2. Flush any child bytes buffered during the grace window + newly arrived bytes directly
+        //    into the top `DECSTBM` scroll region.
+        let _ = self.flush_ring_raw(sink)?;
+        if !extra_child_bytes.is_empty() {
+            sink.write_bytes(extra_child_bytes)?;
+        }
+
+        // 3. Render the initial bottom dock cleanly (saving/restoring the top-pane cursor).
+        self.draw_dock(now_ms, workers, terminal, sink)
+    }
+
+    fn should_redraw_dock(&self, now_ms: u64, workers: &ActiveWorkerSlots) -> bool {
+        if !self.dock_drawn {
+            return true;
+        }
+        if now_ms.saturating_sub(self.last_dock_draw_ms) < RUN_EVERY_MS {
+            return false;
+        }
+        let tenth = now_ms.saturating_sub(self.began_ms) / 100;
+        workers.version() != self.last_dock_version || tenth != self.last_dock_tenth
+    }
+
+    fn draw_dock(
+        &mut self,
+        now_ms: u64,
+        workers: &ActiveWorkerSlots,
+        terminal: &Terminal,
+        sink: &mut dyn SplitSink,
+    ) -> Result<(), fmt::Error> {
+        let Some(geom) = self.geom else {
+            return Ok(());
+        };
+        let elapsed_ms = now_ms.saturating_sub(self.began_ms);
+        let mut out = SinkFmt(sink);
+        out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
+        encode_dock_rows(geom, self.caps.unicode, elapsed_ms, workers, terminal, &mut out)?;
+        out.write_str("\x1b[0m\x1b[?7h\x1b8\x1b[?2026l")?;
+        self.last_dock_draw_ms = now_ms;
+        self.last_dock_version = workers.version();
+        self.last_dock_tenth = elapsed_ms / 100;
+        self.dock_drawn = true;
+        Ok(())
+    }
+}
+
+/// Emits synchronized scrollback-preserving teardown: clears ONLY the dock rows
+/// (`dock_start..=term_rows`), resets `DECSTBM` (`\x1b[r`), re-enables autowrap and cursor,
+/// and restores cursor to the exact end of the child's last output line.
+fn encode_teardown(geom: SplitGeometry, sink: &mut dyn SplitSink) -> fmt::Result {
+    let mut out = SinkFmt(sink);
+    write!(
+        out,
+        "\x1b[?2026h\x1b7\x1b[{};1H\x1b[J\x1b[r\x1b[?7h\x1b[?25h\x1b8\x1b[?2026l",
+        geom.dock_start
+    )
+}
+
+/// Renders all bottom dock rows strictly inside `geom.dock_start..=geom.term_rows`, clamped to
+/// `geom.term_cols - 1` display columns via `blaze_unicode` with EL (`\x1b[K`) clearing.
+fn encode_dock_rows(
+    geom: SplitGeometry,
+    unicode: bool,
+    elapsed_ms: u64,
+    workers: &ActiveWorkerSlots,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    let budget = usize::from(geom.term_cols).saturating_sub(1);
+    // Row 0 of dock: crisp hairline divider (`─── blaze jit · 4/18 workers · 412 syms · 1.2s ───`).
+    write!(out, "\x1b[{};1H", geom.dock_start)?;
+    encode_divider_row(budget, unicode, elapsed_ms, workers, terminal, out)?;
+    out.write_str("\x1b[K")?;
+
+    // Remaining dock rows: active worker slots (`[jit]` / `[sota]`), or calm idle summary.
+    let visible = workers.visible_slots();
+    let mut visible_count = 0usize;
+    for slot in &visible {
+        if slot.is_some() {
+            visible_count += 1;
+        }
+    }
+    let worker_rows = geom.worker_rows();
+    for row_idx in 0..worker_rows {
+        let term_row = geom.dock_start.saturating_add(1).saturating_add(row_idx as u16);
+        write!(out, "\x1b[{term_row};1H")?;
+        if let Some(slot) = visible.get(row_idx).and_then(|s| *s) {
+            encode_worker_row(budget, unicode, &slot, terminal, out)?;
+        } else if row_idx == 0 && visible_count == 0 {
+            encode_idle_row(budget, unicode, workers, terminal, out)?;
+        }
+        out.write_str("\x1b[K")?;
+    }
+    Ok(())
+}
+
+fn encode_divider_row(
+    budget: usize,
+    unicode: bool,
+    elapsed_ms: u64,
+    workers: &ActiveWorkerSlots,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    if budget == 0 {
+        return Ok(());
+    }
+    let rule_char = if unicode { '─' } else { '-' };
+    let sep = if unicode { " · " } else { " - " };
+
+    let mut header = LineBuf::<160>::new();
+    let _ = header.write_str(" blaze jit");
+    if workers.total_workers() > 0 {
+        let _ = write!(header, "{sep}{}/{} workers", workers.active_count(), workers.total_workers());
+    } else if workers.active_count() > 0 {
+        let _ = write!(header, "{sep}{} active", workers.active_count());
+    }
+    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
+    if total_syms > 0 {
+        let _ = write!(header, "{sep}{total_syms} syms");
+    }
+    let _ = header.write_str(sep);
+    write_compact_timer(&mut header, elapsed_ms)?;
+    let _ = header.write_char(' ');
+
+    let lead_cols = 3usize.min(budget);
+    let mut used = write_rule_run(out, terminal, rule_char, lead_cols)?;
+    let rem = budget.saturating_sub(used);
+    if rem == 0 {
+        return Ok(());
+    }
+
+    // Paint `" blaze jit"` with accent, rest of stats dim/number, then trailing hairline rule.
+    let text = header.as_str();
+    let title = " blaze jit";
+    if text.starts_with(title) && columns(title) <= rem {
+        let title_w = columns(title);
+        painted(out, terminal, Token::Running, title)?;
+        used += title_w;
+        let rest = &text[title.len()..];
+        let rest_room = budget.saturating_sub(used);
+        if rest_room > 0 {
+            let sgr = terminal.sgr(Token::Dim);
+            if !sgr.is_empty() {
+                write!(out, "\x1b[{sgr}m")?;
+            }
+            used += fitting(out, rest, rest_room)?;
+            if !sgr.is_empty() {
+                out.write_str("\x1b[0m")?;
+            }
+        }
+    } else {
+        used += fitting(out, text, rem)?;
+    }
+    let trail = budget.saturating_sub(used);
+    if trail > 0 {
+        let _ = write_rule_run(out, terminal, rule_char, trail)?;
+    }
+    Ok(())
+}
+
+fn encode_worker_row(
+    budget: usize,
+    unicode: bool,
+    slot: &WorkerSlot,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    if budget == 0 {
+        return Ok(());
+    }
+    let badge = slot.tier.badge();
+    let badge_token = match slot.tier {
+        JitTier::Jit => Token::Running,
+        JitTier::Sota => Token::Waiting,
+    };
+    let lead = "  ";
+    let head_w = columns(lead) + columns(badge);
+    if head_w >= budget {
+        let mut used = fitting(out, lead, budget)?;
+        used += fitting(out, badge, budget.saturating_sub(used))?;
+        let _ = used;
+        return Ok(());
+    }
+    out.write_str(lead)?;
+    painted(out, terminal, badge_token, badge)?;
+    let room = budget.saturating_sub(head_w + 1);
+    if room == 0 {
+        return Ok(());
+    }
+    out.write_char(' ')?;
+    let label = slot.label();
+    let ellipsis = if unicode { "…" } else { "..." };
+    let code = terminal.sgr(Token::Code);
+    if !code.is_empty() {
+        write!(out, "\x1b[{code}m")?;
+    }
+    if slot.is_cut() && room > columns(ellipsis) {
+        out.write_str(ellipsis)?;
+        let _ = fitting(out, label.trim_start_matches(':'), room.saturating_sub(columns(ellipsis)))?;
+    } else {
+        fit_symbol_tail(out, label, room, ellipsis)?;
+    }
+    if !code.is_empty() {
+        out.write_str("\x1b[0m")?;
+    }
+    Ok(())
+}
+
+fn encode_idle_row(
+    budget: usize,
+    unicode: bool,
+    workers: &ActiveWorkerSlots,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
+    if budget == 0 {
+        return Ok(());
+    }
+    let sep = if unicode { " · " } else { " - " };
+    let mut line = LineBuf::<96>::new();
+    let total_syms = workers.compiled_syms().saturating_add(workers.sota_syms());
+    if workers.sota_syms() > 0 {
+        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} sota)", workers.sota_syms());
+    } else if total_syms > 0 {
+        let _ = write!(line, "  idle{sep}{total_syms} syms ready");
+    } else {
+        let _ = line.write_str("  idle");
+    }
+    let sgr = terminal.sgr(Token::Dim);
+    if !sgr.is_empty() {
+        write!(out, "\x1b[{sgr}m")?;
+    }
+    let _ = fitting(out, line.as_str(), budget)?;
+    if !sgr.is_empty() {
+        out.write_str("\x1b[0m")?;
+    }
+    Ok(())
+}
+
+fn write_rule_run(out: &mut dyn fmt::Write, terminal: &Terminal, ch: char, count: usize) -> Result<usize, fmt::Error> {
+    if count == 0 {
+        return Ok(0);
+    }
+    let sgr = terminal.sgr(Token::Dim);
+    if !sgr.is_empty() {
+        write!(out, "\x1b[{sgr}m")?;
+    }
+    for _ in 0..count {
+        out.write_char(ch)?;
+    }
+    if !sgr.is_empty() {
+        out.write_str("\x1b[0m")?;
+    }
+    Ok(count)
+}
+
+fn write_compact_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
+    match ms {
+        0..60_000 => write!(out, "{}.{}s", ms / 1000, (ms % 1000) / 100),
+        _ => write!(out, "{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000),
+    }
+}
+
+fn painted(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
+    let code = terminal.sgr(token);
+    if code.is_empty() {
+        return out.write_str(text);
+    }
+    write!(out, "\x1b[{code}m{text}\x1b[0m")
+}
+
+fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_control() { 0 } else { blaze_unicode::char_width(c).unwrap_or(0) }).sum()
+}
+
+fn fitting(out: &mut dyn fmt::Write, text: &str, max_cols: usize) -> Result<usize, fmt::Error> {
+    let mut used = 0usize;
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let w = blaze_unicode::char_width(ch).unwrap_or(0);
+        if used + w > max_cols {
+            break;
+        }
+        out.write_char(ch)?;
+        used += w;
+    }
+    Ok(used)
+}
+
+fn fit_symbol_tail(out: &mut dyn fmt::Write, symbol: &str, max_cols: usize, ellipsis: &str) -> fmt::Result {
+    if columns(symbol) <= max_cols {
+        return fitting(out, symbol, max_cols).map(drop);
+    }
+    let ell_w = columns(ellipsis);
+    if max_cols <= ell_w {
+        return fitting(out, symbol, max_cols).map(drop);
+    }
+    let tail_budget = max_cols - ell_w;
+    let mut start = symbol.len();
+    let mut used = 0usize;
+    for (idx, ch) in symbol.char_indices().rev() {
+        if ch.is_control() {
+            continue;
+        }
+        let w = blaze_unicode::char_width(ch).unwrap_or(0);
+        if used + w > tail_budget {
+            break;
+        }
+        used += w;
+        start = idx;
+    }
+    out.write_str(ellipsis)?;
+    fitting(out, symbol[start..].trim_start_matches(':'), tail_budget).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use blaze_report::{
+        Caps as ReportCaps,
+        palette::{Depth, Ground},
+        terminal::Terminal,
+    };
+
+    use super::*;
+
+    fn rich_terminal() -> Terminal {
+        Terminal {
+            caps: ReportCaps { color: true, links: false, width: Some(100) },
+            progress: false,
+            tmux: false,
+            colors: Depth::True,
+            ground: Ground::Dark,
+            ..Terminal::PIPE
+        }
+    }
+
+    struct VecSink(Vec<u8>);
+
+    impl VecSink {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.0).expect("valid utf8 in test")
+        }
+
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+    }
+
+    impl SplitSink for VecSink {
+        fn write_bytes(&mut self, bytes: &[u8]) -> fmt::Result {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn rich_caps(cols: u16, rows: u16) -> Caps {
+        Caps { live: true, cols, rows, unicode: true }
+    }
+
+    /// Minimal VT100/DECSTBM oracle verifying cursor boundaries, scroll region bounds, and that
+    /// dock writes never bleed into `1..=top_rows` and exit leaves `DECSTBM` reset.
+    struct VtOracle {
+        term_rows: u16,
+        term_cols: u16,
+        scroll_top: u16,
+        scroll_bot: u16,
+        cur_row: u16,
+        cur_col: u16,
+        saved_row: u16,
+        saved_col: u16,
+        autowrap: bool,
+        sync_depth: i32,
+        saw_clear_whole_screen: bool,
+        cleared_from_row: Option<u16>,
+        dock_write_rows: Vec<u16>,
+    }
+
+    impl VtOracle {
+        fn new(rows: u16, cols: u16) -> Self {
+            Self {
+                term_rows: rows,
+                term_cols: cols,
+                scroll_top: 1,
+                scroll_bot: rows,
+                cur_row: 1,
+                cur_col: 1,
+                saved_row: 1,
+                saved_col: 1,
+                autowrap: true,
+                sync_depth: 0,
+                saw_clear_whole_screen: false,
+                cleared_from_row: None,
+                dock_write_rows: Vec::new(),
+            }
+        }
+
+        fn resize(&mut self, rows: u16, cols: u16) {
+            let was_full = self.scroll_top == 1 && self.scroll_bot == self.term_rows;
+            self.term_rows = rows;
+            self.term_cols = cols;
+            if was_full {
+                self.scroll_bot = rows;
+            } else {
+                self.scroll_bot = self.scroll_bot.min(rows).max(1);
+                self.scroll_top = self.scroll_top.min(self.scroll_bot);
+            }
+            self.cur_row = self.cur_row.min(rows).max(1);
+            self.cur_col = self.cur_col.min(cols).max(1);
+        }
+
+        fn feed(&mut self, bytes: &[u8], track_dock_writes: bool) {
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == 0x1b {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'7' {
+                        self.saved_row = self.cur_row;
+                        self.saved_col = self.cur_col;
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'8' {
+                        self.cur_row = self.saved_row;
+                        self.cur_col = self.saved_col;
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                        let start = i + 2;
+                        let mut end = start;
+                        while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                            end += 1;
+                        }
+                        if end < bytes.len() {
+                            let final_b = bytes[end];
+                            let params = core::str::from_utf8(&bytes[start..end]).unwrap_or("");
+                            self.handle_csi(params, final_b);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                match bytes[i] {
+                    b'\n' => {
+                        if self.cur_row < self.scroll_bot {
+                            self.cur_row += 1;
+                        }
+                    }
+                    b'\r' => self.cur_col = 1,
+                    b if b >= 0x20 => {
+                        if track_dock_writes && self.sync_depth > 0 {
+                            self.dock_write_rows.push(self.cur_row);
+                        }
+                        if self.cur_col < self.term_cols {
+                            self.cur_col += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+
+        fn handle_csi(&mut self, params: &str, final_b: u8) {
+            match (params, final_b) {
+                ("?2026", b'h') => self.sync_depth += 1,
+                ("?2026", b'l') => self.sync_depth -= 1,
+                ("?7", b'l') => self.autowrap = false,
+                ("?7", b'h') => self.autowrap = true,
+                ("2", b'J') => self.saw_clear_whole_screen = true,
+                ("" | "0", b'J') => self.cleared_from_row = Some(self.cur_row),
+                (p, b'r') => {
+                    if p.is_empty() {
+                        self.scroll_top = 1;
+                        self.scroll_bot = self.term_rows;
+                    } else if let Some((a, b)) = p.split_once(';') {
+                        self.scroll_top = a.parse().unwrap_or(1);
+                        self.scroll_bot = b.parse().unwrap_or(self.term_rows);
+                    }
+                    self.cur_row = 1;
+                    self.cur_col = 1;
+                }
+                (p, b'H') => {
+                    if let Some((a, b)) = p.split_once(';') {
+                        self.cur_row = a.parse().unwrap_or(1);
+                        self.cur_col = b.parse().unwrap_or(1);
+                    } else {
+                        self.cur_row = 1;
+                        self.cur_col = 1;
+                    }
+                }
+                (p, b'A') => {
+                    let n: u16 = p.parse().unwrap_or(1).max(1);
+                    self.cur_row = self.cur_row.saturating_sub(n).max(1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn fast_exit_under_150ms_emits_zero_escapes_and_preserves_exact_bytes() {
+        let mut pane = SplitPane::<OUTPUT_RING_CAP>::new(SplitPaneOpts::new(rich_caps(100, 30), false), 1_000);
+        assert_eq!(pane.mode(), SplitMode::Grace);
+        assert_eq!(pane.initial_child_size(), PaneSize { rows: 27, cols: 100 });
+
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+
+        // Child prints output in chunks at 20 ms and 45 ms, then exits at 60 ms (< 150 ms).
+        let s1 = pane.on_child_output(1_020, b"crates/foo.rs:12:seize\n", &workers, &term, &mut sink).unwrap();
+        assert!(!s1.emitted, "must buffer silently during < 150 ms grace window");
+        assert!(sink.0.is_empty());
+
+        let s2 = pane.on_child_output(1_045, b"crates/bar.rs:99:seize\n", &workers, &term, &mut sink).unwrap();
+        assert!(!s2.emitted);
+        assert!(sink.0.is_empty());
+
+        let tick = pane.on_tick(1_149, &workers, &term, &mut sink).unwrap();
+        assert!(!tick.emitted, "149 ms is still inside < 150 ms grace window");
+        assert_eq!(pane.mode(), SplitMode::Grace);
+
+        let exit = pane.on_exit(&mut sink).unwrap();
+        assert!(exit.emitted);
+        assert_eq!(pane.mode(), SplitMode::Finished);
+        assert_eq!(
+            sink.0.as_slice(),
+            b"crates/foo.rs:12:seize\ncrates/bar.rs:99:seize\n",
+            "fast exit must emit exact byte-for-byte child output with ZERO DECSTBM or dock escapes"
+        );
+        assert!(!sink.as_str().contains('\x1b'));
+    }
+
+    #[test]
+    fn active_split_pane_decstbm_dock_resize_and_scrollback_preserving_exit() {
+        let mut pane = SplitPane::<OUTPUT_RING_CAP>::new(SplitPaneOpts::new(rich_caps(100, 30), false), 0);
+        let mut workers = ActiveWorkerSlots::EMPTY;
+        workers.set_total_workers(18);
+        workers.begin_worker(0, JitTier::Jit, "regex_automata::meta::strategy::Core::new", 10);
+        workers.begin_worker(1, JitTier::Sota, "bstr::ext_slice::find", 20);
+        for _ in 0..412 {
+            workers.record_symbol(JitTier::Jit);
+        }
+
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+        let mut oracle = VtOracle::new(30, 100);
+
+        // Buffer a line during grace window.
+        let _ = pane.on_child_output(50, b"line 1\n", &workers, &term, &mut sink).unwrap();
+        assert!(sink.0.is_empty());
+
+        // Grace expires at 150 ms -> activates DECSTBM 1..=27 and draws bottom dock on 28..=30.
+        let act = pane.on_tick(150, &workers, &term, &mut sink).unwrap();
+        assert!(act.emitted);
+        assert_eq!(pane.mode(), SplitMode::Active);
+        assert_eq!(
+            pane.geometry(),
+            Some(SplitGeometry { term_rows: 30, term_cols: 100, top_rows: 27, dock_start: 28, dock_rows: 3 })
+        );
+        let out_str = sink.as_str();
+        assert!(out_str.contains("\x1b[1;27r"), "must configure DECSTBM 1..=27: {out_str:?}");
+        assert!(out_str.contains("\x1b[28;1H"), "divider must render at dock_start=28");
+        assert!(out_str.contains("\x1b[29;1H"), "worker row 1 must render at row 29");
+        assert!(out_str.contains("\x1b[30;1H"), "worker row 2 must render at row 30");
+        assert!(out_str.contains("blaze jit"));
+        assert!(out_str.contains("2/18 workers"));
+        assert!(out_str.contains("412 syms"));
+        assert!(out_str.contains("[jit]"));
+        assert!(out_str.contains("Core::new"));
+        assert!(out_str.contains("[sota]"));
+        assert!(out_str.contains("bstr::ext_slice::find"));
+        assert!(out_str.contains("line 1\n"));
+
+        oracle.feed(&sink.0, false);
+        assert_eq!((oracle.scroll_top, oracle.scroll_bot), (1, 27));
+        assert!(!oracle.saw_clear_whole_screen, "must never emit full-screen \\x1b[2J");
+        assert!(oracle.cur_row <= 27, "cursor must return to top pane after dock draw, got {}", oracle.cur_row);
+        assert_eq!(oracle.sync_depth, 0, "DEC synchronized updates must be balanced");
+        assert!(oracle.autowrap, "autowrap must be re-enabled after dock draw");
+
+        // Subsequent dock redraw must write ONLY inside rows 28..=30 with zero bleed into 1..=27.
+        sink.clear();
+        workers.end_worker(0, JitTier::Jit, true);
+        let redraw = pane.on_tick(250, &workers, &term, &mut sink).unwrap();
+        assert!(redraw.emitted);
+        oracle.dock_write_rows.clear();
+        oracle.feed(&sink.0, true);
+        assert!(!oracle.dock_write_rows.is_empty());
+        for &row in &oracle.dock_write_rows {
+            assert!(
+                (28..=30).contains(&row),
+                "dock write leaked outside 28..=30 into row {row}"
+            );
+        }
+        assert!(oracle.cur_row <= 27, "cursor must stay in top pane after dock refresh");
+
+        // SIGWINCH resize from 30x100 -> 20x80: updates DECSTBM to 1..=17 and child winsize to 17x80.
+        sink.clear();
+        oracle.resize(20, 80);
+        let resized = pane.on_resize(300, 20, 80, &workers, &term, &mut sink).unwrap();
+        assert_eq!(resized.child_winsize, Some(PaneSize { rows: 17, cols: 80 }));
+        assert!(resized.emitted);
+        assert!(sink.as_str().contains("\x1b[1;17r"), "resize must emit new DECSTBM 1..=17");
+        oracle.dock_write_rows.clear();
+        oracle.feed(&sink.0, true);
+        assert_eq!((oracle.scroll_top, oracle.scroll_bot), (1, 17));
+        for &row in &oracle.dock_write_rows {
+            assert!((18..=20).contains(&row), "resized dock leaked into row {row}");
+        }
+
+        // Exit: clears ONLY dock rows (`18..=20`), resets DECSTBM (`\x1b[r`), keeps cursor in top pane.
+        sink.clear();
+        let exit = pane.on_exit(&mut sink).unwrap();
+        assert!(exit.emitted);
+        assert_eq!(pane.mode(), SplitMode::Finished);
+        assert!(sink.as_str().contains("\x1b[18;1H\x1b[J"), "must clear only dock rows from 18");
+        assert!(sink.as_str().contains("\x1b[r"), "must reset DECSTBM scroll region");
+        oracle.feed(&sink.0, false);
+        assert_eq!((oracle.scroll_top, oracle.scroll_bot), (1, 20));
+        assert_eq!(oracle.cleared_from_row, Some(18));
+        assert!(!oracle.saw_clear_whole_screen);
+        assert_eq!(oracle.sync_depth, 0);
+        assert!(oracle.autowrap);
+    }
+
+    #[test]
+    fn non_tty_no_color_ci_dumb_and_tiny_terminal_passthrough_emits_zero_escapes() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+        };
+        assert!(split_pane_allowed(env(&[("TERM", "xterm-256color")]), true, true));
+        assert!(!split_pane_allowed(env(&[("TERM", "xterm-256color")]), false, true));
+        assert!(!split_pane_allowed(env(&[("TERM", "xterm-256color")]), true, false));
+        assert!(!split_pane_allowed(env(&[("NO_COLOR", "1")]), true, true));
+        assert!(!split_pane_allowed(env(&[("CI", "true")]), true, true));
+        assert!(!split_pane_allowed(env(&[("TERM", "dumb")]), true, true));
+        assert!(!split_pane_allowed(env(&[("BLAZE_UI", "plain")]), true, true));
+
+        let cases = [
+            SplitPaneOpts::new(Caps::PIPE, false),
+            SplitPaneOpts::new(rich_caps(100, 30), true),  // NO_COLOR
+            SplitPaneOpts::new(rich_caps(100, 5), false),  // term_rows < 6
+            SplitPaneOpts::new(rich_caps(19, 30), false),  // term_cols < 20
+        ];
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = Terminal::PIPE;
+        for opts in cases {
+            let mut pane = SplitPane::<1024>::new(opts, 0);
+            assert_eq!(pane.mode(), SplitMode::PassThrough);
+            let mut sink = VecSink::new();
+            let s = pane.on_child_output(0, b"raw stdout\n", &workers, &term, &mut sink).unwrap();
+            assert!(s.emitted);
+            let _ = pane.on_tick(500, &workers, &term, &mut sink).unwrap();
+            let _ = pane.on_resize(600, 40, 120, &workers, &term, &mut sink).unwrap();
+            let _ = pane.on_exit(&mut sink).unwrap();
+            assert_eq!(sink.0.as_slice(), b"raw stdout\n", "passthrough must never inject escapes");
+        }
+    }
+
+    #[test]
+    fn ring_overflow_during_grace_flushes_immediately_without_losing_bytes() {
+        let mut pane = SplitPane::<16>::new(SplitPaneOpts::new(rich_caps(80, 24), false), 0);
+        let workers = ActiveWorkerSlots::EMPTY;
+        let term = rich_terminal();
+        let mut sink = VecSink::new();
+
+        // 10 bytes fit in 16-byte ring.
+        let s1 = pane.on_child_output(10, b"0123456789", &workers, &term, &mut sink).unwrap();
+        assert!(!s1.emitted);
+        assert_eq!(pane.buffered_len(), 10);
+
+        // Next 10 bytes overflow 16-byte ring at t = 20 ms -> activates immediately and preserves all 20 bytes!
+        let s2 = pane.on_child_output(20, b"abcdefghij", &workers, &term, &mut sink).unwrap();
+        assert!(s2.emitted);
+        assert_eq!(pane.mode(), SplitMode::Active);
+        assert_eq!(pane.buffered_len(), 0);
+        assert!(sink.as_str().contains("0123456789abcdefghij"));
+    }
+
+    #[test]
+    fn blaze_sim_state_machine_invariants_across_random_transcripts() {
+        blaze_sim::check(blaze_sim::Config { cases: 64, ..blaze_sim::Config::DEFAULT }, |tape| {
+            let term_rows = tape.int_in(4u16..=48, "term_rows");
+            let term_cols = tape.int_in(12u16..=140, "term_cols");
+            let live = tape.bool("live");
+            let no_color = tape.bool("no_color");
+            let unicode = tape.bool("unicode");
+            let dock_rows = tape.int_in(1u16..=5, "dock_rows");
+
+            let opts = SplitPaneOpts {
+                caps: Caps { live, cols: term_cols, rows: term_rows, unicode },
+                no_color,
+                dock_rows,
+                grace_ms: SPLIT_GRACE_MS,
+            };
+            let mut pane = SplitPane::<256>::new(opts, 0);
+            let mut workers = ActiveWorkerSlots::EMPTY;
+            workers.set_total_workers(8);
+            let terminal = if no_color || !live { Terminal::PIPE } else { rich_terminal() };
+            let mut oracle = VtOracle::new(term_rows, term_cols);
+            let mut now = 0u64;
+            let mut expected_passthrough_bytes = Vec::new();
+            let mut actual_passthrough_bytes = Vec::new();
+            let was_always_passthrough = pane.mode() == SplitMode::PassThrough;
+            let mut sink = VecSink::new();
+
+            let steps = usize::from(tape.int_in(1u16..=25, "steps"));
+            for _ in 0..steps {
+                now = now.saturating_add(u64::from(tape.int_in(0u16..=90, "dt_ms")));
+                let action = tape.int_in(0u8..=4, "action");
+                sink.clear();
+                match action {
+                    0 => {
+                        let len = usize::from(tape.int_in(0u16..=40, "chunk_len"));
+                        let mut chunk = String::new();
+                        for _ in 0..len {
+                            chunk.push('a');
+                        }
+                        if was_always_passthrough {
+                            expected_passthrough_bytes.extend_from_slice(chunk.as_bytes());
+                        }
+                        let _ = pane.on_child_output(now, chunk.as_bytes(), &workers, &terminal, &mut sink).unwrap();
+                    }
+                    1 => {
+                        let wid = tape.int_in(0u16..=7, "wid");
+                        let tier = if tape.bool("is_jit") { JitTier::Jit } else { JitTier::Sota };
+                        if tape.bool("begin") {
+                            workers.begin_worker(wid, tier, "crate::mod::fn_item", now);
+                        } else {
+                            workers.end_worker(wid, tier, tape.bool("compiled"));
+                        }
+                        let _ = pane.on_tick(now, &workers, &terminal, &mut sink).unwrap();
+                    }
+                    2 => {
+                        let nr = tape.int_in(4u16..=48, "new_rows");
+                        let nc = tape.int_in(12u16..=140, "new_cols");
+                        oracle.resize(nr, nc);
+                        let _ = pane.on_resize(now, nr, nc, &workers, &terminal, &mut sink).unwrap();
+                    }
+                    _ => {
+                        let _ = pane.on_tick(now, &workers, &terminal, &mut sink).unwrap();
+                    }
+                }
+                if was_always_passthrough {
+                    actual_passthrough_bytes.extend_from_slice(&sink.0);
+                    assert!(
+                        !sink.0.contains(&0x1b),
+                        "passthrough mode must never emit ANSI escapes"
+                    );
+                } else {
+                    oracle.feed(&sink.0, false);
+                    assert!(!oracle.saw_clear_whole_screen, "must never emit \\x1b[2J");
+                    assert_eq!(oracle.sync_depth, 0, "DEC sync frames must always balance");
+                    if let Some(g) = pane.geometry() {
+                        if pane.mode() == SplitMode::Active {
+                            assert_eq!((oracle.scroll_top, oracle.scroll_bot), (1, g.top_rows));
+                        }
+                    }
+                }
+            }
+
+            sink.clear();
+            let _ = pane.on_exit(&mut sink).unwrap();
+            assert_eq!(pane.mode(), SplitMode::Finished);
+            if was_always_passthrough {
+                actual_passthrough_bytes.extend_from_slice(&sink.0);
+                assert_eq!(actual_passthrough_bytes, expected_passthrough_bytes);
+            } else {
+                oracle.feed(&sink.0, false);
+                assert_eq!(oracle.scroll_top, 1);
+                assert_eq!(oracle.scroll_bot, oracle.term_rows);
+                assert_eq!(oracle.sync_depth, 0);
+                assert!(oracle.autowrap);
+            }
+        });
+    }
+}

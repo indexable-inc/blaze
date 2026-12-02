@@ -112,6 +112,11 @@ impl BodyBuf {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 }
@@ -806,6 +811,11 @@ impl crate::world::World for SigWorld<'_> {
             types: self.types.view(),
             c_variadic: false,
             legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: &[],
+            param_views: &[],
         }))
     }
     fn predicates(&self, _: crate::world::Seal, _: ItemKey) -> crate::world::Fetch<crate::world::Predicates<'_>> {
@@ -918,6 +928,11 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         requires: &[],
         ensures: &[],
         ensures_ret: None,
+        region_stmts: &[],
+        with_stmts: &[],
+        with_blocks: &[],
+        pat_regions: &[],
+        expr_regions: &[],
     }
 }
 

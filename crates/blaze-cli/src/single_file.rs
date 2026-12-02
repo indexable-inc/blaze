@@ -254,7 +254,7 @@ pub(crate) fn prepare<'f>(
         None => bstd::mem::format_in!(frame, ".blaze/{}", rel_ws.as_str()),
     };
     let at = crate::work::held_str(abs_at.as_str(), frame);
-    Ok(Located { root: ws_dir, at, member: "" })
+    Ok(Located { root: ws_dir, at, member: "", manifest: None })
 }
 
 #[cfg(test)]

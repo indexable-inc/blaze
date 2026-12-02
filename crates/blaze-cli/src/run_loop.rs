@@ -106,6 +106,8 @@ pub enum LoopError {
     Deadline { at: Duration, killed: Exit },
     /// The parent's own signal dispositions could not be set (D103); the child was killed.
     Signals(SignalError),
+    /// The split-pane PTY or terminal control syscall failed (Rule 3: no fallback).
+    SplitPane(blaze_sys::tty::TtyError),
 }
 
 impl fmt::Display for LoopError {
@@ -118,6 +120,7 @@ impl fmt::Display for LoopError {
                 write!(f, "blaze run: the run's deadline passed at {at:?}; the program was killed ({killed:?})")
             }
             LoopError::Signals(error) => write!(f, "blaze run: {error}; the program was killed"),
+            LoopError::SplitPane(error) => write!(f, "blaze run: split-pane terminal setup failed: {error}"),
         }
     }
 }

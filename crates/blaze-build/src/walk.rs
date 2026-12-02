@@ -11,7 +11,7 @@ use blaze_code::record::{SUBJECT_SHOWN, Subject, TrapKind, TrapSource};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp, BodyView, Checked, CtorKind, Def, Edition, Expr, ExprId, FnSig, IntTy, ItemKey, LangItem, List, Lit, Mutbl,
-    Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp,
+    Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp, UsingPassMode,
 };
 
 use crate::abi::Pass;
@@ -2531,6 +2531,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return Ok(false);
         }
         if self.checked.captures.column::<1>().contains(&p) {
+            return Ok(false);
+        }
+        // Any binding borrowed as an implicit `using` argument needs a stack slot for its address.
+        if self
+            .checked
+            .call_using_args
+            .iter()
+            .any(|a| a.binding == p && matches!(a.pass, UsingPassMode::Borrow { .. }))
+        {
             return Ok(false);
         }
         for (i, &expr) in self.body.exprs.iter().enumerate() {
@@ -5175,6 +5184,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::Field(e) | Task::FieldPlace(e) if matches!(self.vals.last(), Some(V::Unsized(..))) => {
                 self.unsized_field(e, matches!(task, Task::FieldPlace(_)))?;
             }
+            Task::Field(_) | Task::FieldPlace(_) if !self.live && matches!(self.vals.last(), Some(V::None)) => {
+                let _ = self.pop()?;
+                self.push_val(V::None, None);
+            }
             Task::Field(e) | Task::FieldPlace(e) => {
                 let (field_off, repr) = self.field(e)?;
                 let src = self.pop()?;
@@ -5193,6 +5206,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::IndexCall(e) => self.index_call(e)?,
             Task::LoadPlace(e) => {
                 let src = self.pop()?;
+                if !self.live && matches!(src, V::None) {
+                    self.push_val(V::None, None);
+                    return Ok(());
+                }
                 let at = self.place_any(src)?;
                 let repr = self.expr_repr(e)?;
                 if self.repr_needs_drop(repr) {
@@ -5205,8 +5222,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::DerefPlace => {
                 // A thin pointer is a scalar (`repr`); a wide one is an aggregate whose
                 // dereference is an unsized place, kept as the pointer's own memory.
+                // In unreachable code (`!self.live`), a diverged pointer value is `V::None`
+                // without carrying thin vs wide; keep `V::None` so a following `Task::Ref`
+                // (reborrow) does not turn a dead wide reference into a thin `V::Scalar`.
                 let v = match self.pop()? {
                     V::Place(p, off) => V::Unsized(p, off),
+                    V::None if !self.live => V::None,
                     v => V::Place(self.scalar(v, Ty::PTR)?, 0),
                 };
                 self.push_val(v, None);
@@ -5264,6 +5285,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let v = match self.pop()? {
                     // A borrow of an unsized place is the wide pointer that reached it.
                     V::Unsized(p, off) => V::Place(p, off),
+                    // In unreachable code (`!self.live`), a dead place expression (`V::None`) may
+                    // be sized or unsized; preserve `V::None` so consumers materialize it at their
+                    // expected `Repr` (`scalar` vs `place`) instead of producing a thin `V::Scalar`
+                    // where a wide `V::Place` is expected.
+                    V::None if !self.live => V::None,
                     v => {
                         let at = self.place_any(v)?;
                         V::Scalar(self.address(at))
@@ -7896,6 +7922,57 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         if abi == Abi::RustCall && !overloaded {
             self.spread_tuple(&mut reprs, &mut passes)?;
+        }
+        let using_args_slice = self.checked.call_using_args_of(e);
+        if !using_args_slice.is_empty() {
+            let mut using_args = Vec::with_capacity_in(using_args_slice.len(), self.alloc);
+            using_args.extend_from_slice(using_args_slice);
+            for arg in using_args {
+                match arg.pass {
+                    UsingPassMode::CopyLocal => {
+                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                            self.push_val(v, None);
+                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                            self.moved(e, arg.binding)?;
+                            let at = self.home(home);
+                            let v = self.load(repr, at);
+                            self.push_val(v, None);
+                        } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                            self.push_val(V::None, None);
+                        } else {
+                            return Err(malformed("a `using` capability local used before its binding"));
+                        }
+                    }
+                    UsingPassMode::Borrow { .. } => {
+                        if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                            let at = self.home(home);
+                            let addr = self.address(at);
+                            self.push_val(V::Scalar(addr), None);
+                        } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                            let at = self.uncaptured_zst_place(arg.binding)?;
+                            let addr = self.address(at);
+                            self.push_val(V::Scalar(addr), None);
+                        } else {
+                            return Err(malformed("a borrowed `using` capability local without a stack slot"));
+                        }
+                    }
+                    UsingPassMode::Reborrow { .. } => {
+                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                            self.push_val(v, None);
+                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                            let at = self.home(home);
+                            let v = self.load(repr, at);
+                            self.push_val(v, None);
+                        } else {
+                            return Err(malformed("a reborrowed `using` capability local used before its binding"));
+                        }
+                    }
+                }
+                let g = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
+                let repr = self.repr_at(e, arg.target_ty)?;
+                reprs.push(repr);
+                passes.push(self.pass(g, repr, abi, Some(item))?);
+            }
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;

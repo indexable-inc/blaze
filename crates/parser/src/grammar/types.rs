@@ -94,7 +94,19 @@ fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
 }
 
 fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
-    if p.with_depth(|p| type_with_bounds_cond_here(p, allow_bounds)).is_none() {
+    if p.with_depth(|p| {
+        let m = p.start();
+        type_with_bounds_cond_here(p, allow_bounds);
+        if p.at(T![in]) && p.nth_at(1, IDENT) {
+            p.bump(T![in]);
+            name(p);
+            m.complete(p, IN_REGION_TYPE);
+        } else {
+            m.abandon(p);
+        }
+    })
+    .is_none()
+    {
         depth_limit_error(p);
     }
 }
@@ -355,6 +367,9 @@ fn ref_type<S: Sink>(p: &mut Parser<'_, S>) {
         }
     }
     type_no_bounds(p);
+    if p.at(T![.]) && p.nth_at(1, T!['{']) {
+        params::field_view(p);
+    }
     m.complete(p, REF_TYPE);
 }
 

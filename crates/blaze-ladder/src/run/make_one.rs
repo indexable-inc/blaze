@@ -6735,7 +6735,14 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             }
         }
         let dw_plans = crate::front2::drop_with::compute_body_drop_with_plans(
-            &*program, i, verified, tys, &proj, fn_alloc,
+            &*program,
+            i,
+            verified,
+            tys,
+            &proj,
+            view.params,
+            done.local_region_owners.as_slice(),
+            fn_alloc,
         )
         .ok()?;
         let bool_ty = match found_bool {

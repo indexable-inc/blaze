@@ -72,7 +72,7 @@ use blaze_run::jit_sched::{
 };
 use blaze_run::first_call::Symbol as RunSymbol;
 use blaze_run::{Nanos, SlotId, ThreadId};
-use blaze_screen::{Step, Watch};
+use blaze_screen::{JitTier, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::Deadline;
@@ -89,9 +89,9 @@ use bstd::procs::{
 
 use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_SOTA, SotaOverride, sota_digest_of};
 use crate::code_pool::{
-    BLZLIR02_MAGIC, CodePool, CompileError, CompileRequest, CompileSuccess, DepBodyIrPool,
-    DepBodyIrRecord, PoolClock, RunCratesSource, TierUpOutcome, TierUpWork, TieredJitError,
-    TieredJitPool, WALK_END_WAIT,
+    BLZLIR02_MAGIC, BlzlirBodyCache, CodePool, CompileError, CompileRequest, CompileSuccess,
+    DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource, TierUpOutcome, TierUpWork,
+    TieredJitError, TieredJitPool, WALK_END_WAIT, scan_blzlir_direct_callees,
 };
 use crate::code_store::HomeCodeStore;
 use crate::engine_body_record::WorkerTypedBatch;
@@ -103,6 +103,7 @@ use crate::run_parent::{
     self, ExecutedSym, Front, Lazy, Needs, ParentError, PgoWeights, Publication, RECORDS,
     RecordsDir, Resolve, SpeculatedSym, WireOut, status_of, wire_out,
 };
+use crate::split_pane_driver::{JitDock, SplitPaneDriver};
 use crate::start_list;
 use crate::store::plain_place::StoreAlloc;
 
@@ -538,6 +539,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             );
                         }
                     if should_scan_sota {
+                        let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
+                            ByHash::with_capacity_in(placed.len(), alloc);
+                        for group in placed.iter() {
+                            let row = group.code();
+                            base_keys.insert(row.symbol.0, row.key.0.0);
+                        }
                         let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
@@ -546,12 +553,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             if pre_sota.contains_key(&row.symbol.0) {
                                 continue;
                             }
-                            match load_sota_cas_for_machine(
+                            match load_sota_cas_for_machine_with_deps(
                                 lent,
                                 row.symbol.0,
                                 row.key.0.0,
                                 builder.isa,
                                 machine.features,
+                                |s| base_keys.get(s).copied(),
+                                &mut pre_sota_cas_keys,
+                                alloc,
                             ) {
                                 Ok(Some((p, r, sota_bytes))) => {
                                     if let Some(values) = resolve_sota_values_slice(
@@ -876,6 +886,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 );
                             }
                             if should_scan_closed {
+                                let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
+                                    ByHash::with_capacity_in(closed_groups.len(), alloc);
+                                for g in closed_groups.iter() {
+                                    let row = g.code();
+                                    base_keys.insert(row.symbol.0, row.key.0.0);
+                                }
                                 let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                                 let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
                                 let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
@@ -884,12 +900,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     if pre_sota.contains_key(&row.symbol.0) {
                                         continue;
                                     }
-                                    match load_sota_cas_for_machine(
+                                    match load_sota_cas_for_machine_with_deps(
                                         lent,
                                         row.symbol.0,
                                         row.key.0.0,
                                         builder.isa,
                                         machine.features,
+                                        |s| base_keys.get(s).copied(),
+                                        &mut pre_sota_cas_keys,
+                                        alloc,
                                     ) {
                                         Ok(Some((p, r, sota_bytes))) => {
                                             if let Some(values) = resolve_sota_values_slice(
@@ -1181,6 +1200,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
             let ran = run_program_tiered(
                 &cx,
+                env,
+                launch.out,
+                launch.err,
                 launch.clock,
                 &spawner,
                 &started,
@@ -1373,12 +1395,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             if sota_overrides.contains_key(&sym) {
                 continue;
             }
-            match load_sota_cas_for_machine(
+            match load_sota_cas_for_machine_with_deps(
                 lent,
                 sym,
                 group.code.key.0.0,
                 builder.isa,
                 machine.features,
+                |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                &mut sota_cas_keys,
+                alloc,
             ) {
                 Ok(Some((ptr, rec, sota_bytes))) => {
                     if let Some(values) =
@@ -1987,6 +2012,22 @@ const SOTA_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
 /// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`
 /// (v2 invalidates pre-fix SOTA records whose `BuildSink::Lir` skipped `PolyReusePlan`).
 const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v2";
+/// Disambiguating tag inside [`sota_ptr_key_with_inlined`] for SOTA records that spliced one or
+/// more cross-function `BLZLIR02` callees (Rule 21: disjoint from non-inlined records and covers
+/// every inlined callee's `(symbol, blzlir_digest)`).
+const SOTA_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
+/// CAS pointer domain mapping `(symbol, base_code_key, isa, features)` to a tiny `BZS1` manifest
+/// of `(callee_sym, callee_base_key, callee_blzlir_digest)` rows verified before serving an
+/// inlined SOTA `CodeRecord` (Rule 21: guarantees zero stale inlined bodies after a callee edit).
+const SOTA_DEPS_PTR_DOMAIN: &str = "blaze-cli sota inlined deps ptr 1";
+/// CAS payload domain for `BZS1` SOTA inline-dependency manifests.
+const SOTA_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
+/// Magic header for `BZSI` SOTA inline-dependency manifests.
+const SOTA_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
+/// Explicit upper bound on inlined callee dependencies persisted per SOTA record (Rule 18).
+const MAX_SOTA_INLINED_DEPS: usize = 256;
+/// Maximum direct callees probed from CAS per Tier-1 SOTA dispatch to warm [`BlzlirBodyCache`] (Rule 18).
+const MAX_TIER1_CALLEE_PROBES: usize = 32;
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
 /// persisted `BLZLIR02` record so warm `BZBI01` runs hit `BLZLIR02` in O(1) with zero front-end work.
 const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
@@ -2739,16 +2780,42 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
             covered.insert(entry.symbol);
         }
     }
+    let mut base_keys: ByHash<[u8; 32], [u8; 32], Alloc<'_>> =
+        ByHash::with_capacity_in(groups.len(), alloc);
+    for group in groups.iter() {
+        let row = group.code();
+        base_keys.insert(row.symbol.0, row.key.0.0);
+    }
+    let mut ignored_roots: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     for group in groups.iter() {
         let row = group.code();
         if tier_table.pgo_weight(&row.symbol.0) >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
             && !covered.contains(&row.symbol.0)
-            && matches!(
-                load_sota_cas_for_machine(lent, row.symbol.0, row.key.0.0, isa, features),
-                Ok(Some(_))
-            )
         {
-            return true;
+            ignored_roots.clear();
+            match load_sota_cas_for_machine_with_deps(
+                lent,
+                row.symbol.0,
+                row.key.0.0,
+                isa,
+                features,
+                |s| base_keys.get(s).copied(),
+                &mut ignored_roots,
+                alloc,
+            ) {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(err) => {
+                    #[derive(Clone, Copy)]
+                    struct SotaProbeIgnore;
+                    impl bstd::error::Why for SotaProbeIgnore {
+                        fn id(self) -> &'static str {
+                            "sota-cas-probe: best-effort prefetch check; the tier-up worker recomputes on miss"
+                        }
+                    }
+                    bstd::error::ignored(err, SotaProbeIgnore);
+                }
+            }
         }
     }
     false
@@ -2775,6 +2842,224 @@ pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, 
     h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
     h.part(&features.to_le_bytes());
     CasKey(h.finish())
+}
+
+/// Rule 21 input-complete CAS key for a SOTA-tiered `CodeRecord` that spliced cross-function
+/// `inlined_callees` (`(callee_symbol, blzlir_digest)` pairs, sorted deterministically).
+///
+/// When `inlined_callees.is_empty()`, returns the exact [`sota_ptr_key`] (preserving compatibility
+/// with non-inlined / R2-published `std` + `bstd` SOTA records). When non-empty, hashes
+/// [`SOTA_INLINED_CODE_TAG`] and every `(callee_symbol, blzlir_digest)` pair so any callee edit
+/// produces a strictly distinct CAS key.
+pub(crate) fn sota_ptr_key_with_inlined(
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+    inlined_callees: &[([u8; 32], [u8; 32])],
+) -> CasKey {
+    if inlined_callees.is_empty() {
+        return sota_ptr_key(symbol, base_code_key, isa, features);
+    }
+    let os_byte: u8 = match isa.os {
+        Os::MacOs => 1,
+        Os::Linux => 2,
+    };
+    let tier_byte: u8 = match TierName::Optimized {
+        TierName::Reference => 0,
+        TierName::Fast => 1,
+        TierName::Optimized => 2,
+        TierName::Sota => 3,
+    };
+    let mut h = Hasher::new(SOTA_CODE_KEY_DOMAIN);
+    h.part(SOTA_INLINED_CODE_TAG);
+    h.part(&symbol);
+    h.part(&base_code_key);
+    h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+    h.part(&features.to_le_bytes());
+    let count_u32 = u32::try_from(inlined_callees.len()).unwrap_or(u32::MAX);
+    h.part(&count_u32.to_le_bytes());
+    for &(callee_sym, callee_digest) in inlined_callees {
+        h.part(&callee_sym);
+        h.part(&callee_digest);
+    }
+    CasKey(h.finish())
+}
+
+/// CAS pointer key to the `BZS1` inline-dependency manifest for `(symbol, base_code_key, isa, features)`.
+pub(crate) fn sota_deps_ptr_key(
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+) -> CasKey {
+    let os_byte: u8 = match isa.os {
+        Os::MacOs => 1,
+        Os::Linux => 2,
+    };
+    let mut h = Hasher::new(SOTA_DEPS_PTR_DOMAIN);
+    h.part(SOTA_INLINED_CODE_TAG);
+    h.part(&symbol);
+    h.part(&base_code_key);
+    h.part(&[os_byte, u8::from(isa.lse)]);
+    h.part(&features.to_le_bytes());
+    CasKey(h.finish())
+}
+
+/// One verified cross-function callee dependency persisted in a `BZS1` SOTA inline-deps manifest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SotaInlinedDep {
+    callee_sym: [u8; 32],
+    callee_base_key: [u8; 32],
+    callee_lir_digest: [u8; 32],
+}
+
+fn encode_sota_inlined_deps_in<'a>(deps: &[SotaInlinedDep], alloc: Alloc<'a>) -> Option<AVec<'a, u8>> {
+    if deps.is_empty() || deps.len() > MAX_SOTA_INLINED_DEPS {
+        return None;
+    }
+    let count = u32::try_from(deps.len()).ok()?;
+    let total = 8usize.checked_add(deps.len().checked_mul(96)?)?;
+    let mut out: AVec<'a, u8> = Vec::with_capacity_in(total, alloc);
+    out.extend_from_slice(&SOTA_INLINED_DEPS_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for d in deps {
+        out.extend_from_slice(&d.callee_sym);
+        out.extend_from_slice(&d.callee_base_key);
+        out.extend_from_slice(&d.callee_lir_digest);
+    }
+    Some(out)
+}
+
+fn decode_sota_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, SotaInlinedDep>> {
+    if bytes.len() < 8 || bytes[0..4] != SOTA_INLINED_DEPS_MAGIC {
+        return None;
+    }
+    let count = usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])).ok()?;
+    if count == 0 || count > MAX_SOTA_INLINED_DEPS {
+        return None;
+    }
+    let expected = 8usize.checked_add(count.checked_mul(96)?)?;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut out: AVec<'a, SotaInlinedDep> = Vec::with_capacity_in(count, alloc);
+    let mut cur = 8usize;
+    for _ in 0..count {
+        let mut callee_sym = [0u8; 32];
+        let mut callee_base_key = [0u8; 32];
+        let mut callee_lir_digest = [0u8; 32];
+        callee_sym.copy_from_slice(&bytes[cur..cur + 32]);
+        callee_base_key.copy_from_slice(&bytes[cur + 32..cur + 64]);
+        callee_lir_digest.copy_from_slice(&bytes[cur + 64..cur + 96]);
+        cur += 96;
+        out.push(SotaInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+    }
+    Some(out)
+}
+
+/// Persists a SOTA `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
+/// and writing a verified `BZS1` dep-manifest whenever cross-function callees were spliced.
+/// Appends all persisted `(ptr, rec)` pairs to `sota_cas_keys` for GC rooting.
+#[expect(clippy::too_many_arguments, reason = "Rule 21 SOTA CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
+fn save_sota_cas_with_inlined<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+    code_bytes: &[u8],
+    inlined_callees: &[([u8; 32], [u8; 32])],
+    mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) -> Result<(), LentError> {
+    if inlined_callees.is_empty() {
+        let ptr = sota_ptr_key(symbol, base_key, isa, features);
+        let pair = save_sota_cas(lent, ptr, code_bytes)?;
+        sota_cas_keys.push(pair);
+        return Ok(());
+    }
+    if inlined_callees.len() > MAX_SOTA_INLINED_DEPS {
+        return Ok(());
+    }
+    let mut deps: AVec<'_, SotaInlinedDep> = Vec::with_capacity_in(inlined_callees.len(), alloc);
+    for &(callee_sym, callee_lir_digest) in inlined_callees {
+        let Some(callee_base_key) = base_key_of(&callee_sym) else {
+            // Rule 21: never persist an inlined SOTA record without a verifiable base_key for
+            // every spliced callee.
+            return Ok(());
+        };
+        deps.push(SotaInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+    }
+    let Some(manifest_bytes) = encode_sota_inlined_deps_in(deps.as_slice(), alloc) else {
+        return Ok(());
+    };
+    let inlined_ptr = sota_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
+    let code_pair = save_sota_cas(lent, inlined_ptr, code_bytes)?;
+    sota_cas_keys.push(code_pair);
+
+    let deps_ptr = sota_deps_ptr_key(symbol, base_key, isa, features);
+    let deps_rec = CasKey(ContentId::of(SOTA_DEPS_REC_DOMAIN, manifest_bytes.as_slice()));
+    let tag = ReservedTag::Code.tag();
+    let already = match lent.pointed(tag, &deps_ptr) {
+        Ok(Some(cur)) => cur == deps_rec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => false,
+        Err(why) => return Err(why),
+    };
+    if !already {
+        lent.put(&deps_rec, Namespace::LOCAL, tag, manifest_bytes.as_slice())?;
+        lent.point(tag, &deps_ptr, &deps_rec)?;
+    }
+    sota_cas_keys.push((deps_ptr, deps_rec));
+    Ok(())
+}
+
+/// Loads a cached SOTA `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
+/// any `BZS1` cross-function inline-dependency manifest against `base_key_of` first (Rule 21:
+/// if ANY spliced callee's current `base_key` changed, returns `Ok(None)` so stale inlined machine
+/// code is NEVER served!).
+fn load_sota_cas_for_machine_with_deps<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    host_features: u64,
+    mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let tag = ReservedTag::Code.tag();
+    let deps_ptr = sota_deps_ptr_key(symbol, base_code_key, isa, host_features);
+    let deps_rec_opt = match lent.pointed(tag, &deps_ptr) {
+        Ok(found) => found,
+        Err(LentError::TargetGone { .. }) => None,
+        Err(why) => return Err(why),
+    };
+    if let Some(deps_rec) = deps_rec_opt
+        && let Some(held) = lent.get(&deps_rec)?
+    {
+        let Some(deps) = decode_sota_inlined_deps_in(held.bytes, alloc) else {
+            return Ok(None);
+        };
+        let mut pairs: AVec<'_, ([u8; 32], [u8; 32])> = Vec::with_capacity_in(deps.len(), alloc);
+        for d in deps.iter() {
+            if base_key_of(&d.callee_sym) != Some(d.callee_base_key) {
+                // Rule 21 invalidation: at least one inlined callee changed since this SOTA record
+                // was compiled -> refuse stale record and force fresh Tier-1 recompilation!
+                return Ok(None);
+            }
+            pairs.push((d.callee_sym, d.callee_lir_digest));
+        }
+        let inlined_ptr =
+            sota_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
+        if let Some(hit) = load_sota_cas(lent, inlined_ptr)? {
+            sota_cas_keys.push((deps_ptr, deps_rec));
+            return Ok(Some(hit));
+        }
+        return Ok(None);
+    }
+    load_sota_cas_for_machine(lent, symbol, base_code_key, isa, host_features)
 }
 
 /// Looks up a previously cached SOTA `CodeRecord` in CAS under `ReservedTag::Code` and verifies
@@ -2952,6 +3237,11 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
     fn wake_pipe(&self) -> Option<&WakePipe> {
         None
     }
+    /// Optional shared bounded `BLZLIR02` body cache backing Tier-1 SOTA cross-function
+    /// `inline_guided_with_cache`.
+    fn blzlir_cache(&self) -> Option<&BlzlirBodyCache> {
+        None
+    }
 }
 
 /// Backing [`RunCratesSource`] and [`SharedLazyFrontHandle`] kept in a coordinator-scoped
@@ -3013,6 +3303,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     procs: crate::job_texts::Procs<'n>,
     builder: &'b Builder,
     dep_bzir_pool: &'b DepBodyIrPool,
+    blzlir_cache: &'b BlzlirBodyCache,
     backing_slot: &'s core::cell::OnceCell<PoolBacking<'h, 'b>>,
     tier_arena: &'t Arena,
     machine: ExportLtoMachine,
@@ -3054,6 +3345,7 @@ where
             self.procs,
             self.pool_config,
             self.tier_arena,
+            Some(self.blzlir_cache),
             self.machine,
             true,
             self.heap,
@@ -3204,6 +3496,10 @@ where
     fn wake_pipe(&self) -> Option<&WakePipe> {
         self.pool.as_ref().map(TieredJitPool::wake_pipe)
     }
+
+    fn blzlir_cache(&self) -> Option<&BlzlirBodyCache> {
+        Some(self.blzlir_cache)
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
@@ -3258,9 +3554,70 @@ fn waiter_need(symbol: RunSymbol, waiter: Waiter) -> Needed {
     }
 }
 
+/// Bounded stack buffer formatting a symbol label for the bottom JIT dock without heap allocation.
+struct DockLabelBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl DockLabelBuf {
+    const fn new() -> Self {
+        Self { buf: [0u8; 256], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for DockLabelBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = self.buf.len().saturating_sub(self.len);
+        if room == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(room);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
+    lazy: &mut Lazy<'r, 'a, F, R>,
+    symbol: [u8; 32],
+    out: &mut DockLabelBuf,
+) {
+    use core::fmt::Write as _;
+    match lazy.name_of(symbol) {
+        crate::run_fault::Named::Shown { item, .. } => {
+            let _ = write!(out, "{item}");
+        }
+        crate::run_fault::Named::Path(path) => {
+            let _ = out.write_str(&path);
+        }
+        crate::run_fault::Named::Item(key) => {
+            let _ = write!(out, "item:{:012x}", key.0 & 0xffff_ffff_ffff);
+        }
+        crate::run_fault::Named::NoRow => {
+            let _ = write!(
+                out,
+                "sym:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                symbol[0], symbol[1], symbol[2], symbol[3], symbol[4], symbol[5]
+            );
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
 fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
+    env: &bstd::env::Env,
+    out_stream: &bstd::out::Out,
+    err_stream: &bstd::out::Out,
     clock: &Clock,
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
@@ -3288,23 +3645,36 @@ where
     'm: 't,
     'h: 'b,
 {
+    let (mut split_driver, pty_slave) =
+        SplitPaneDriver::prepare(env, out_stream, err_stream).map_err(LoopError::SplitPane)?;
+    #[cfg(unix)]
+    let streams = match &pty_slave {
+        Some(slave) => Streams::pty_outputs(slave.fd()),
+        None => Streams::INHERIT,
+    };
+    #[cfg(not(unix))]
+    let streams = Streams::INHERIT;
     let spec = RunSpec {
         program: launch.launcher,
         arg0: Some(launch.arg0),
         args: launch.args,
         env: launch.env,
         dir: launch.dir,
-        streams: Streams::INHERIT,
+        streams,
         own_group: false,
         parent_death: ParentDeath::STRONGEST,
     };
     lazy.watch().see(Step::Started);
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
+    // Close parent's copy of the PTY slave immediately after spawn so child exit triggers EOF/EIO
+    // on the PTY master without hanging.
+    drop(pty_slave);
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
     let shared = heap.shared();
     let isa = builder.isa;
     let dep_bzir_pool = DepBodyIrPool::new_in(shared);
+    let blzlir_cache = BlzlirBodyCache::new_in(shared);
     let backing_slot: core::cell::OnceCell<PoolBacking<'h, '_>> = core::cell::OnceCell::new();
 
     let mut inbox = Vec::new_in(alloc);
@@ -3366,6 +3736,7 @@ where
                         procs,
                         pool_config,
                         tier_arena,
+                        Some(&blzlir_cache),
                         machine,
                         true,
                         heap,
@@ -3406,6 +3777,7 @@ where
                     procs,
                     builder,
                     dep_bzir_pool: &dep_bzir_pool,
+                    blzlir_cache: &blzlir_cache,
                     backing_slot: &backing_slot,
                     tier_arena,
                     machine,
@@ -3432,6 +3804,7 @@ where
                     machine,
                     jit_config,
                     &mut live_pool,
+                    &mut split_driver,
                     shared,
                     startup_spec_jobs,
                     tier_table,
@@ -3440,6 +3813,7 @@ where
                     blzlir_cas_keys,
                     alloc,
                 );
+                split_driver.finish();
 
                 // Persist any SOTA / BLZLIR02 / worker typed-batch records finished while the child
                 // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
@@ -3451,6 +3825,7 @@ where
                     let mut persist_done = |done: TierUpOutcome<'t>, remaining: &mut usize| {
                         *remaining = remaining.saturating_sub(1);
                         if let Some((lir_key, lir_bytes)) = done.built_lir {
+                            blzlir_cache.insert(CodeSymbol(done.symbol), lir_bytes);
                             lazy.image_sources().0.persist_blzlir_bytes(
                                 CodeSymbol(done.symbol),
                                 done.base_key,
@@ -3459,10 +3834,19 @@ where
                             );
                         }
                         if let Some((record_id, code_bytes)) = done.compiled {
-                            let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
-                            match save_sota_cas(lent, ptr, code_bytes) {
-                                Ok((p, r)) => sota_cas_keys.push((p, r)),
-                                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                            if let Err(why) = save_sota_cas_with_inlined(
+                                lent,
+                                done.symbol,
+                                done.base_key,
+                                isa,
+                                machine.features,
+                                code_bytes,
+                                done.inlined_callees,
+                                |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                                sota_cas_keys,
+                                alloc,
+                            ) {
+                                bstd::error::ignored(why, Ignore::OptionalSotaCas);
                             }
                             if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
                                 tier_table.record_promoted(
@@ -3533,19 +3917,23 @@ where
 
 /// Resolves a Tier-1 SOTA tier-up dispatch payload for `(slot, sym, base_key)` without blocking
 /// the parent thread on LIR lowering:
-/// - O(1) `BLZLIR02` CAS hit -> `TierUpDispatch::FromCachedLir`
+/// - O(1) `BLZLIR02` CAS hit -> warms [`BlzlirBodyCache`] (root + bounded CAS-cached direct callees)
+///   and returns `TierUpDispatch::FromCachedLir`
 /// - Otherwise -> `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` (background worker!)
-#[expect(clippy::too_many_arguments, reason = "non-blocking Tier-1 SOTA job preparation over CAS and Lazy")]
+#[expect(clippy::too_many_arguments, reason = "non-blocking Tier-1 SOTA job preparation over CAS, Lazy, Needs, and BlzlirBodyCache")]
 fn prepare_tier_up_dispatch<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     slot: Slot,
     sym: [u8; 32],
     base_key: [u8; 32],
+    needs: &Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     lent: &'m Lent<StoreD, StoreAlloc>,
+    blzlir_cache: Option<&BlzlirBodyCache>,
     isa: Isa,
     machine: ExportLtoMachine,
     shared: SharedAlloc<'static>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    alloc: Alloc<'a>,
 ) -> Option<TierUpDispatch<'t>>
 where
     'm: 't,
@@ -3581,6 +3969,52 @@ where
         if let Some(k) = k2 {
             blzlir_cas_keys.push(k);
         }
+        if let Some(cache) = blzlir_cache {
+            cache.insert(CodeSymbol(sym), blzlir_bytes);
+            let mut direct_callees: AVec<'_, CodeSymbol> = Vec::new_in(alloc);
+            scan_blzlir_direct_callees(blzlir_bytes, MAX_TIER1_CALLEE_PROBES, &mut direct_callees);
+            for &callee_sym in direct_callees.iter() {
+                if callee_sym.0 == sym || cache.contains(callee_sym) {
+                    continue;
+                }
+                let callee_hit = lazy
+                    .image_sources()
+                    .0
+                    .blzlir_key(&callee_sym.0)
+                    .and_then(|lir_key| {
+                        let cas_key = CasKey(ContentId(lir_key));
+                        match lent.get(&cas_key) {
+                            Ok(Some(h)) => Some((h.bytes, Some(cas_key), None)),
+                            Ok(None) => None,
+                            Err(why) => {
+                                bstd::error::ignored(why, Ignore::OptionalSotaCas);
+                                None
+                            }
+                        }
+                    })
+                    .or_else(|| {
+                        let (_, callee_base) = needs.symbol_slot_key(&callee_sym.0)?;
+                        load_blzlir_by_base_key(
+                            lent,
+                            callee_sym.0,
+                            callee_base.0.0,
+                            producer,
+                            isa,
+                            machine.features,
+                        )
+                        .map(|(bytes, ptr, rec)| (bytes, Some(ptr), Some(rec)))
+                    });
+                if let Some((cbytes, ck1, ck2)) = callee_hit {
+                    cache.insert(callee_sym, cbytes);
+                    if let Some(k) = ck1 {
+                        blzlir_cas_keys.push(k);
+                    }
+                    if let Some(k) = ck2 {
+                        blzlir_cas_keys.push(k);
+                    }
+                }
+            }
+        }
         return Some(TierUpDispatch::FromCachedLir { slot, symbol: sym, base_key, blzlir_bytes });
     }
     lazy.begin_blzlir_job(sym, base_key, producer, machine, shared)
@@ -3599,6 +4033,7 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     needs: &Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     lent: &'m Lent<StoreD, StoreAlloc>,
+    blzlir_cache: Option<&BlzlirBodyCache>,
     isa: Isa,
     machine: ExportLtoMachine,
     shared: SharedAlloc<'static>,
@@ -3626,7 +4061,16 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     let Some((slot, base_key)) = needs.symbol_slot_key(&sym) else {
         return;
     };
-    let cached = match load_sota_cas_for_machine(lent, sym, base_key.0.0, isa, machine.features) {
+    let cached = match load_sota_cas_for_machine_with_deps(
+        lent,
+        sym,
+        base_key.0.0,
+        isa,
+        machine.features,
+        |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+        sota_cas_keys,
+        alloc,
+    ) {
         Ok(found) => found,
         Err(why) => {
             bstd::error::ignored(why, Ignore::OptionalSotaCas);
@@ -3656,9 +4100,20 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
             alloc,
             out,
         );
-    } else if let Some(dispatch) =
-        prepare_tier_up_dispatch(slot, sym, base_key.0.0, lazy, lent, isa, machine, shared, blzlir_cas_keys)
-    {
+    } else if let Some(dispatch) = prepare_tier_up_dispatch(
+        slot,
+        sym,
+        base_key.0.0,
+        needs,
+        lazy,
+        lent,
+        blzlir_cache,
+        isa,
+        machine,
+        shared,
+        blzlir_cas_keys,
+        alloc,
+    ) {
         pending_tier_up_jobs.insert(sym, dispatch);
         let _ = sched.step(
             JitEvent::RequestTierUp {
@@ -3676,8 +4131,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, and TieredPool")]
-fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, BA>(
+#[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, TieredPool, and JitDock")]
+fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     mut child: C,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
@@ -3691,6 +4146,7 @@ fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, BA>(
     machine: ExportLtoMachine,
     jit_config: JitConfig,
     pool: &mut P,
+    dock: &mut D,
     shared: SharedAlloc<'static>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     tier_table: &mut SymbolTierTable<'id, 't>,
@@ -3706,9 +4162,15 @@ where
     F: Front,
     StoreD: Driver,
     P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
+    D: JitDock,
     BA: Allocator,
 {
     let mut sched = JitScheduler::new(jit_config, alloc).map_err(|_| LoopError::Parent(ParentError::NothingAsked))?;
+    let run_start = child.now();
+    let elapsed_ms_of = |at: Duration| u64::try_from(at.saturating_sub(run_start).as_millis()).unwrap_or(u64::MAX);
+    let total_workers = u16::try_from(jit_config.compile_workers.saturating_add(jit_config.tier_up_workers))
+        .unwrap_or(u16::MAX);
+    dock.set_total_workers(total_workers);
     let mut open = true;
     let mut served = 0u64;
     let mut torn = None;
@@ -3738,6 +4200,14 @@ where
                             JitEffect::DispatchCompile { worker, symbol, .. } => {
                                 if let Some(job) = pending_compile_jobs.remove(&symbol.0) {
                                     pool.dispatch_compile(worker, job, lazy)?;
+                                    let at_ms = elapsed_ms_of(child.now());
+                                    if dock.wants_labels() {
+                                        let mut lbl = DockLabelBuf::new();
+                                        format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
+                                    } else {
+                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                                    }
                                 } else {
                                     // Never silently drop a dispatched compile (rule 3/18): if a
                                     // resumed/re-blocked demand reached `DispatchCompile` without a
@@ -3762,6 +4232,14 @@ where
                                     match probe {
                                         run_parent::PooledLookup::Begun(job) if job.symbol == symbol.0 => {
                                             pool.dispatch_compile(worker, job, lazy)?;
+                                            let at_ms = elapsed_ms_of(child.now());
+                                            if dock.wants_labels() {
+                                                let mut lbl = DockLabelBuf::new();
+                                                format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
+                                            } else {
+                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                                            }
                                         }
                                         run_parent::PooledLookup::Begun(dep_job) => {
                                             let dep = dep_job.symbol;
@@ -3864,7 +4342,10 @@ where
                                             &mut new_spec_jobs,
                                         );
                                         served = served.saturating_add(1);
-                                        lazy.watch().see(Step::Answers);
+                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Answers);
+                                        }
                                     } else {
                                         // Never silently drop a waiter if `needs.answer` returned
                                         // `Ok(false)` (`Resolved::Waiting`, Rule 3/18): re-probe
@@ -3963,7 +4444,10 @@ where
                                         .map_err(LoopError::Parent)?;
                                     if published {
                                         served = served.saturating_add(1);
-                                        lazy.watch().see(Step::Answers);
+                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Answers);
+                                        }
                                         let weight = tier_table.pgo_weight(&symbol.0);
                                         if weight > 0 {
                                             maybe_proactive_tier_up(
@@ -3973,6 +4457,7 @@ where
                                                 needs,
                                                 lazy,
                                                 lent,
+                                                pool.blzlir_cache(),
                                                 isa,
                                                 machine,
                                                 shared,
@@ -4069,6 +4554,15 @@ where
                                             },
                                             &mut follow_effects,
                                         );
+                                    } else {
+                                        let at_ms = elapsed_ms_of(child.now());
+                                        if dock.wants_labels() {
+                                            let mut lbl = DockLabelBuf::new();
+                                            format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, lbl.as_str(), at_ms);
+                                        } else {
+                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, "", at_ms);
+                                        }
                                     }
                                 } else {
                                     let _ = sched.step(
@@ -4191,6 +4685,7 @@ where
                 needs,
                 lazy,
                 lent,
+                pool.blzlir_cache(),
                 isa,
                 machine,
                 shared,
@@ -4244,6 +4739,7 @@ where
                     false
                 }
             };
+            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Jit, ok, elapsed_ms_of(now));
             let _ = sched.step(
                 JitEvent::CompileFinished {
                     worker: done.worker,
@@ -4263,13 +4759,25 @@ where
         // 3. Drain ALL completed Tier-1 SOTA optimizations non-blockingly and persist to CAS.
         while let Some(done) = pool.try_recv_tier_up() {
             if let Some((lir_key, lir_bytes)) = done.built_lir {
+                if let Some(cache) = pool.blzlir_cache() {
+                    cache.insert(CodeSymbol(done.symbol), lir_bytes);
+                }
                 lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(done.symbol), done.base_key, lir_key, lir_bytes);
             }
             let ok = if let Some((record_id, code_bytes)) = done.compiled {
-                let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
-                match save_sota_cas(lent, ptr, code_bytes) {
-                    Ok((p, r)) => sota_cas_keys.push((p, r)),
-                    Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                if let Err(why) = save_sota_cas_with_inlined(
+                    lent,
+                    done.symbol,
+                    done.base_key,
+                    isa,
+                    machine.features,
+                    code_bytes,
+                    done.inlined_callees,
+                    |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                    sota_cas_keys,
+                    alloc,
+                ) {
+                    bstd::error::ignored(why, Ignore::OptionalSotaCas);
                 }
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                     tier_table.mark_sota_verified_identical(brand_alloc, done.symbol);
@@ -4287,6 +4795,7 @@ where
                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                 false
             };
+            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Sota, ok, elapsed_ms_of(now));
             let _ = sched.step(
                 JitEvent::TierUpFinished {
                     worker: done.worker,
@@ -4304,10 +4813,12 @@ where
         let _ = sched.step(JitEvent::Tick { now: now_ns }, &mut effects);
         drain_effects!(now_ns);
 
-        // 5. Run deadline & signal relay checks.
+        // 5. Run deadline, signal relay, and live split-pane PTY/SIGWINCH/dock pump.
         let now = child.now();
+        dock.pump(elapsed_ms_of(now), signals.take_winch());
         if bounds.until.passed(now) {
             let killed = child.kill().map_err(LoopError::Child)?;
+            dock.finish();
             return Err(LoopError::Deadline { at: now, killed: killed.exit });
         }
         let terminate = signals.take_terminate(now);
@@ -4316,6 +4827,7 @@ where
             RelayAct::Kill => {
                 let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
                 let killed = child.kill().map_err(LoopError::Child)?;
+                dock.finish();
                 return Ok(Ran { status: status_of(killed.exit), served, torn, terminated: true });
             }
             RelayAct::Forward => child.terminate().map_err(LoopError::Child)?,
@@ -4325,6 +4837,7 @@ where
         // 6. Flush pending wire bytes through shared `run_loop::OutFlush` (Rule 30).
         if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
             let killed = child.kill().map_err(LoopError::Child)?;
+            dock.finish();
             return Err(LoopError::Deadline { at, killed: killed.exit });
         }
 
@@ -4345,24 +4858,30 @@ where
             let cur_ns = nanos_of(now);
             Deadline::after(now, Duration::from_nanos(dl.0.saturating_sub(cur_ns.0)))
         });
+        let dock_dl = dock.next_deadline(run_start);
         let tick = Deadline::after(now, poll_tick)
             .min(bounds.until)
             .min(grace_end)
             .min(write_bound)
-            .min(demand_dl);
+            .min(demand_dl)
+            .min(dock_dl);
 
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
             let wake = pool.wake_pipe();
-            if wake.is_some() || out_flush.has_pending(out) {
-                let (ready, woken) = child
-                    .wait_ready_or_wake(true, out_flush.has_pending(out), wake, tick)
+            let pty_fd = dock.pty_master_fd();
+            if wake.is_some() || pty_fd.is_some() || out_flush.has_pending(out) {
+                let polled = child
+                    .wait_ready_or_wake_fd(true, out_flush.has_pending(out), wake, pty_fd, tick)
                     .map_err(LoopError::Child)?;
-                if (woken || ready.writable) && !ready.readable {
+                if polled.extra_readable {
+                    dock.pump(elapsed_ms_of(child.now()), signals.take_winch());
+                }
+                if (polled.woken || polled.extra_readable || polled.channel.writable) && !polled.channel.readable {
                     continue;
                 }
-                try_recv = ready.readable;
+                try_recv = polled.channel.readable;
                 recv_deadline = Deadline::PASSED;
             }
             if try_recv {
@@ -4438,12 +4957,15 @@ where
                                         {
                                             append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                         } else if let Some((_slot, base_key)) = needs.symbol_slot_key(&sym) {
-                                            let cached = match load_sota_cas_for_machine(
+                                            let cached = match load_sota_cas_for_machine_with_deps(
                                                 lent,
                                                 sym,
                                                 base_key.0.0,
                                                 isa,
                                                 machine.features,
+                                                |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                                                sota_cas_keys,
+                                                alloc,
                                             ) {
                                                 Ok(found) => found,
                                                 Err(why) => {
@@ -4482,12 +5004,15 @@ where
                                                 req.slot,
                                                 sym,
                                                 base_key.0.0,
+                                                needs,
                                                 lazy,
                                                 lent,
+                                                pool.blzlir_cache(),
                                                 isa,
                                                 machine,
                                                 shared,
                                                 blzlir_cas_keys,
+                                                alloc,
                                             ) {
                                                 pending_tier_up_jobs.insert(sym, dispatch);
                                                 let _ = sched.step(
@@ -4519,12 +5044,17 @@ where
                                         needs.record_fault(fault);
                                     }
                                     Up::Need { need, thread } => {
-                                        lazy.watch().see(Step::Waits);
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Waits);
+                                        }
                                         let sym = needs.decode_symbol(need).map_err(LoopError::Parent)?;
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
                                             served = served.saturating_add(1);
-                                            lazy.watch().see(Step::Answers);
+                                            dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                            if !dock.handles_jit_ui() {
+                                                lazy.watch().see(Step::Answers);
+                                            }
                                         } else {
                                             let slot = match need {
                                                 Needed::Slot(s) => Some(SlotId(s.0)),
@@ -4575,7 +5105,10 @@ where
                                                                 &mut new_spec_jobs,
                                                             );
                                                             served = served.saturating_add(1);
-                                                            lazy.watch().see(Step::Answers);
+                                                            dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                                            if !dock.handles_jit_ui() {
+                                                                lazy.watch().see(Step::Answers);
+                                                            }
                                                         } else {
                                                             return Err(LoopError::Parent(ParentError::NotReady {
                                                                 symbol: sym.0,
@@ -4654,6 +5187,7 @@ where
                         }
                         if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, false)? {
                             let killed = child.kill().map_err(LoopError::Child)?;
+                            dock.finish();
                             return Err(LoopError::Deadline { at, killed: killed.exit });
                         }
                         continue;
@@ -4674,11 +5208,22 @@ where
         }
         let look = match open {
             true => Deadline::PASSED,
-            false => Deadline::after(child.now(), bounds.tick).min(bounds.until).min(grace_end),
+            false => {
+                let wait_step = if dock.pty_master_fd().is_some() {
+                    bounds.tick.min(Duration::from_millis(10))
+                } else {
+                    bounds.tick
+                };
+                Deadline::after(child.now(), wait_step)
+                    .min(bounds.until)
+                    .min(grace_end)
+                    .min(dock.next_deadline(run_start))
+            }
         };
         child = match child.wait(look).map_err(LoopError::Child)? {
             Waited::Ended(ended) => {
                 let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+                dock.finish();
                 return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() });
             }
             Waited::Running(running) => running,
@@ -4860,7 +5405,10 @@ mod tests {
         let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
         let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 1 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
         let ptr = sota_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
         assert!(load_sota_cas(&lent, ptr).expect("miss").is_none());
@@ -5034,7 +5582,10 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
         let ptr = sota_ptr_key(symbol, got_base, isa, machine.features);
         let (saved_ptr, saved_rec) = save_sota_cas(&lent, ptr, code_bytes).expect("save SOTA CAS");
         let (loaded_ptr, loaded_rec, loaded_bytes) =
@@ -5206,7 +5757,10 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let tier_local = tier_arena.local();
@@ -5577,7 +6131,15 @@ mod tests {
                                     &mut wf,
                                     &self.tier_local,
                                 );
-                                TierUpOutcome { worker, slot, symbol, base_key, compiled, built_lir: None }
+                                TierUpOutcome {
+                                    worker,
+                                    slot,
+                                    symbol,
+                                    base_key,
+                                    compiled,
+                                    built_lir: None,
+                                    inlined_callees: &[],
+                                }
                             }
                             TierUpDispatch::LowerAndOptimize { slot, job } => {
                                 // Simulate an ineligible / failed lowering for `M_B` -> must emit `TierUpDown::Skip`!
@@ -5599,6 +6161,7 @@ mod tests {
                                     base_key: job.base_key,
                                     compiled,
                                     built_lir: None,
+                                    inlined_callees: &[],
                                 }
                             }
                         });
@@ -5675,7 +6238,10 @@ mod tests {
                 alloc,
             );
             cfg.liveness = Liveness::Reached;
-            let lent = open(sim, cfg, alloc).expect("open store");
+            let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
             let mut code_store = MemoryStore::new_in(alloc);
             let front = TierUpFront::new(DstFront, &lent, isa, machine, producer_bytes, alloc);
@@ -5731,6 +6297,7 @@ mod tests {
                     machine,
                     jit_config,
                     &mut pool,
+                    &mut crate::split_pane_driver::NoopJitDock,
                     shared,
                     &mut startup_spec,
                     &mut tier_table,
@@ -5776,7 +6343,10 @@ mod tests {
         let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
         let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 99 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
         let mut code_store = MemoryStore::new_in(alloc);
         let front = TierUpFront::new(DstFront, &lent, isa, machine, producer_bytes, alloc);
@@ -5872,6 +6442,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,
@@ -5900,7 +6471,10 @@ mod tests {
         let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
         let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 100 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
         let mut code_store = MemoryStore::new_in(alloc);
         let front = TierUpFront::new(DstFront, &lent, isa, machine, producer_bytes, alloc);
         let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
@@ -5954,6 +6528,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut fail_pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,
@@ -6056,7 +6631,10 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
         let shape = ContentId::of("own_process pgo load test", b"shape");
         let ptr = crate::pgo_store::pgo_ptr_key(shape);
@@ -6333,7 +6911,15 @@ mod tests {
                                     &mut wf,
                                     &self.tier_local,
                                 );
-                                TierUpOutcome { worker, slot, symbol, base_key, compiled, built_lir: None }
+                                TierUpOutcome {
+                                    worker,
+                                    slot,
+                                    symbol,
+                                    base_key,
+                                    compiled,
+                                    built_lir: None,
+                                    inlined_callees: &[],
+                                }
                             }
                             TierUpDispatch::LowerAndOptimize { slot, job } => TierUpOutcome {
                                 worker,
@@ -6342,6 +6928,7 @@ mod tests {
                                 base_key: job.base_key,
                                 compiled: None,
                                 built_lir: None,
+                                inlined_callees: &[],
                             },
                         });
                     }
@@ -6398,7 +6985,10 @@ mod tests {
                 alloc,
             );
             cfg.liveness = Liveness::Reached;
-            let lent = open(sim, cfg, alloc).expect("open store");
+            let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
             let mut code_store = MemoryStore::new_in(alloc);
             let front = TierUpFront::new(PushFront, &lent, isa, machine, producer_bytes, alloc);
@@ -6454,6 +7044,7 @@ mod tests {
                     machine,
                     jit_config,
                     &mut pool,
+                    &mut crate::split_pane_driver::NoopJitDock,
                     shared,
                     &mut startup_spec,
                     &mut tier_table,
@@ -6671,7 +7262,10 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
 
         // Compile a real 0-position SOTA `CodeRecord` and use the exact same bytes for both the
         // published `-O0` slot record and the cached SOTA CAS record.
@@ -6779,6 +7373,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,
@@ -6870,5 +7465,158 @@ mod tests {
             assert!(table.promoted_len() > 0);
         });
         counting.assert_empty();
+    }
+
+    #[test]
+    fn sota_inlined_cas_key_and_bzs1_manifest_invalidate_when_callee_changes() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_code::record::CodeRecord;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(91, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 9 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = match open(sim, cfg, alloc) {
+            Ok(v) => v,
+            Err(err) => panic!("open store: {err:?}"),
+        };
+
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let features = ExportLtoMachine::LSE;
+        let sym_caller = [0x11u8; 32];
+        let base_caller = [0x22u8; 32];
+        let sym_callee = [0x33u8; 32];
+        let base_callee_v1 = [0x44u8; 32];
+        let base_callee_v2 = [0x45u8; 32];
+        let digest_v1 = [0x55u8; 32];
+        let digest_v2 = [0x56u8; 32];
+
+        // Rule 21: keys with different inlined callee digests are strictly disjoint from each
+        // other AND from the non-inlined `sota_ptr_key`.
+        let k_plain = sota_ptr_key(sym_caller, base_caller, isa, features);
+        let k_v1 = sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v1)]);
+        let k_v2 = sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[(sym_callee, digest_v2)]);
+        assert_ne!(k_plain, k_v1);
+        assert_ne!(k_v1, k_v2);
+        assert_eq!(sota_ptr_key_with_inlined(sym_caller, base_caller, isa, features, &[]), k_plain);
+
+        // Build two distinct valid minimal `CodeRecord` payloads representing v1 and v2.
+        let make_rec = |ret_word: u32| -> AVec<'_, u8> {
+            let mut rec = CodeRecord::new_in(alloc);
+            rec.code.extend_from_slice(&ret_word.to_le_bytes());
+            let mut out = Vec::new_in(alloc);
+            rec.seal().expect("seal").encode(&mut out);
+            out
+        };
+        let code_v1 = make_rec(0xd65f_03c0);
+        let code_v2 = make_rec(0xd503_201f);
+
+        let mut rooted: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
+        match save_sota_cas_with_inlined(
+            &lent,
+            sym_caller,
+            base_caller,
+            isa,
+            features,
+            code_v1.as_slice(),
+            &[(sym_callee, digest_v1)],
+            |s| (*s == sym_callee).then_some(base_callee_v1),
+            &mut rooted,
+            alloc,
+        ) {
+            Ok(()) => {}
+            Err(err) => panic!("save v1 inlined SOTA: {err:?}"),
+        }
+        assert_eq!(rooted.len(), 2, "must root both inlined code record and BZS1 manifest");
+
+        // Hit when callee `base_key` still equals `base_callee_v1`.
+        let mut load_roots: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
+        let hit = match load_sota_cas_for_machine_with_deps(
+            &lent,
+            sym_caller,
+            base_caller,
+            isa,
+            features,
+            |s| (*s == sym_callee).then_some(base_callee_v1),
+            &mut load_roots,
+            alloc,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => panic!("must hit when callee unchanged"),
+            Err(err) => panic!("load v1: {err:?}"),
+        };
+        assert_eq!(hit.2, code_v1.as_slice());
+
+        // MISS (invalidated!) when callee was edited (`base_callee_v2 != base_callee_v1`).
+        let miss = match load_sota_cas_for_machine_with_deps(
+            &lent,
+            sym_caller,
+            base_caller,
+            isa,
+            features,
+            |s| (*s == sym_callee).then_some(base_callee_v2),
+            &mut load_roots,
+            alloc,
+        ) {
+            Ok(v) => v,
+            Err(err) => panic!("load after edit: {err:?}"),
+        };
+        assert!(miss.is_none(), "Rule 21: edited callee MUST invalidate cached inlined SOTA record");
+
+        // Saving v2 refreshes the manifest and serves `code_v2` for `base_callee_v2`.
+        match save_sota_cas_with_inlined(
+            &lent,
+            sym_caller,
+            base_caller,
+            isa,
+            features,
+            code_v2.as_slice(),
+            &[(sym_callee, digest_v2)],
+            |s| (*s == sym_callee).then_some(base_callee_v2),
+            &mut rooted,
+            alloc,
+        ) {
+            Ok(()) => {}
+            Err(err) => panic!("save v2 inlined SOTA: {err:?}"),
+        }
+        let hit_v2 = match load_sota_cas_for_machine_with_deps(
+            &lent,
+            sym_caller,
+            base_caller,
+            isa,
+            features,
+            |s| (*s == sym_callee).then_some(base_callee_v2),
+            &mut load_roots,
+            alloc,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => panic!("must hit refreshed v2"),
+            Err(err) => panic!("load v2: {err:?}"),
+        };
+        assert_eq!(hit_v2.2, code_v2.as_slice());
+    }
+
+    #[test]
+    fn sota_inlined_deps_previous_magic_is_rejected() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let dep = SotaInlinedDep {
+            callee_sym: [0x11u8; 32],
+            callee_base_key: [0x22u8; 32],
+            callee_lir_digest: [0x33u8; 32],
+        };
+        let mut cur = encode_sota_inlined_deps_in(&[dep], alloc).expect("encode current BZSI");
+        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_some());
+
+        // Old magic `BZS1` (which collided with wire_segment) MUST be rejected.
+        cur[0..4].copy_from_slice(b"BZS1");
+        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_none());
     }
 }

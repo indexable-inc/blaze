@@ -234,6 +234,14 @@ impl UsePath {
         &self.steps[..self.len as usize]
     }
 
+    /// Returns a copy of `self` with `s` appended (used when resolving struct-update taken fields
+    /// `base.f` below a `Cover::Above` base place).
+    pub fn with_step(&self, s: Step) -> Result<Self, PathError> {
+        let mut next = *self;
+        next.push(s)?;
+        Ok(next)
+    }
+
     fn push(&mut self, s: Step) -> Result<(), PathError> {
         let n = self.len as usize;
         if n >= MOST_PATH {

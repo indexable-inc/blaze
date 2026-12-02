@@ -466,6 +466,10 @@ pub struct HermeticClangProbe {
     clang_path: SharedStr,
     shelf_dir: SharedStr,
     shelf_digest: [u8; 32],
+    shelf_mode: crate::clang_shelf::ShelfMode,
+    cert_file: Option<SharedStr>,
+    cert_dir: Option<SharedStr>,
+    heap: &'static blaze_own::Heap,
     sdk_dir: Option<SharedStr>,
     sdk_digest: Option<[u8; 32]>,
     io: bstd::io::Io,
@@ -632,6 +636,9 @@ impl HermeticClangProbe {
         home: &str,
         host: &str,
         sdk: Option<(&str, &str)>,
+        shelf_mode: crate::clang_shelf::ShelfMode,
+        tls: crate::clang_shelf::TlsCertPlaces<'_>,
+        heap: &'static blaze_own::Heap,
         io: bstd::io::Io,
         shelf_dir_cap: bstd::fs::Dir<bstd::fs::ReadWrite>,
         work_base_dir: bstd::fs::Dir<bstd::fs::ReadWrite>,
@@ -661,6 +668,10 @@ impl HermeticClangProbe {
             clang_path: clang_str,
             shelf_dir: shelf_str,
             shelf_digest: pin.sha256,
+            shelf_mode,
+            cert_file: tls.cert_file.map(|s| OwnString::from_str_in(s, shared)),
+            cert_dir: tls.cert_dir.map(|s| OwnString::from_str_in(s, shared)),
+            heap,
             sdk_dir,
             sdk_digest,
             io,
@@ -713,6 +724,10 @@ impl HermeticClangProbe {
             clang_path: clang_str,
             shelf_dir: shelf_str,
             shelf_digest: pin.sha256,
+            shelf_mode: crate::clang_shelf::ShelfMode::Offline,
+            cert_file: None,
+            cert_dir: None,
+            heap: blaze_own::Heap::process(),
             sdk_dir,
             sdk_digest,
             io,
@@ -773,6 +788,26 @@ impl HermeticClangProbe {
                 let prog = shelf_pins::shelf_program(CLANG_JSON, self.host.as_str(), "clang-23")
                     .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
                 let shelf_hex = blaze_hex::encode_in(&self.shelf_digest, alloc);
+                // On-demand SHA-256-verified fetch & atomic unpack when the shelf directory is
+                // absent (respecting `--offline` and never touching the network under simulation).
+                if !vcx.is_simulated()
+                    && std::fs::symlink_metadata(self.shelf_dir.as_str()).is_err()
+                    && let Some(shelf_root) = Path::new(self.shelf_dir.as_str()).parent().and_then(Path::to_str)
+                {
+                    let tls = crate::clang_shelf::TlsCertPlaces {
+                        cert_file: self.cert_file.as_ref().map(|s| s.as_str()),
+                        cert_dir: self.cert_dir.as_ref().map(|s| s.as_str()),
+                    };
+                    crate::clang_shelf::ensure_clang_shelf_at_root(
+                        shelf_root,
+                        self.host.as_str(),
+                        self.shelf_mode,
+                        tls,
+                        self.heap,
+                        None,
+                    )
+                    .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
+                }
                 let clang_rel = bstd::path::Path::new(prog.shelf_path)
                     .map_err(|_| fail(own_fmt(format_args!("invalid shelf path `{}`", prog.shelf_path), alloc)))?;
                 let mut hasher = blaze_sha256::Sha256::new();
@@ -827,7 +862,18 @@ pub fn open_command_c_probes<'a>(
 ) -> CProbeSetting {
     // The old form, kept for blaze-cli scripts.rs until it hands its shared allocator
     // (`open_command_c_probes_in`; tools/switches.txt).
-    open_command_c_probes_in(cx, fs, home, host, sdk, SharedAlloc::global(), alloc)
+    open_command_c_probes_with_shelf(
+        cx,
+        fs,
+        home,
+        host,
+        sdk,
+        crate::clang_shelf::ShelfMode::Offline,
+        crate::clang_shelf::TlsCertPlaces::default(),
+        blaze_own::Heap::process(),
+        SharedAlloc::global(),
+        alloc,
+    )
 }
 
 /// [`open_command_c_probes`] with the command's shared allocator `shared` named: the setting,
@@ -842,9 +888,38 @@ pub fn open_command_c_probes_in<'a>(
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> CProbeSetting {
+    open_command_c_probes_with_shelf(
+        cx,
+        fs,
+        home,
+        host,
+        sdk,
+        crate::clang_shelf::ShelfMode::Offline,
+        crate::clang_shelf::TlsCertPlaces::default(),
+        blaze_own::Heap::process(),
+        shared,
+        alloc,
+    )
+}
+
+/// [`open_command_c_probes_in`] with explicit [`crate::clang_shelf::ShelfMode`], TLS certificate
+/// overrides, and heap handle for on-demand SHA-256-verified clang shelf population on cache miss.
+#[expect(clippy::too_many_arguments, reason = "command-edge capability bundle passed explicitly without ambient globals")]
+pub fn open_command_c_probes_with_shelf<'a>(
+    cx: &bstd::cx::Cx,
+    fs: &bstd::fs::Fs,
+    home: &str,
+    host: &str,
+    sdk: Option<(&str, &str)>,
+    shelf_mode: crate::clang_shelf::ShelfMode,
+    tls: crate::clang_shelf::TlsCertPlaces<'_>,
+    heap: &'static blaze_own::Heap,
+    shared: SharedAlloc<'static>,
+    alloc: Alloc<'a>,
+) -> CProbeSetting {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cx, fs, home, host, sdk, alloc);
+        let _ = (cx, fs, home, host, sdk, shelf_mode, tls, heap, alloc);
         CProbeSetting::Unavailable(OwnArc::from_str_in(
             "hermetic live C compiler probes require Linux kernel-sealed execveat (MFD_EXEC); non-Linux hosts use pins/answers/clang.json",
             shared,
@@ -852,6 +927,11 @@ pub fn open_command_c_probes_in<'a>(
     }
     #[cfg(target_os = "linux")]
     {
+        let effective_mode = if cx.is_simulated() {
+            crate::clang_shelf::ShelfMode::Offline
+        } else {
+            shelf_mode
+        };
         let pin = match toolchain::clang_pin(CLANG_JSON, host) {
             Ok(pin) => pin,
             Err(e) => {
@@ -911,6 +991,9 @@ pub fn open_command_c_probes_in<'a>(
             home,
             host,
             sdk,
+            effective_mode,
+            tls,
+            heap,
             io,
             shelf_dir_cap,
             home_root,

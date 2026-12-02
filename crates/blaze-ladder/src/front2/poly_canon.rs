@@ -6917,6 +6917,11 @@ mod tests {
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
             legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: &[],
+            param_views: &[],
         };
 
         // Second PortableTys with extra noise nodes so Param(0) gets a different PTy index.
@@ -6937,6 +6942,11 @@ mod tests {
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
             legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: &[],
+            param_views: &[],
         };
         let sig_diff = blaze_typeck::FnSig { output: u64_b, ..sig_b };
 
@@ -7574,6 +7584,11 @@ mod tests {
                 header: blaze_typeck::FnPtrHeader::RUST,
                 c_variadic: false,
                 legacy_const_generics: &[],
+                using_params: &[],
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: &[],
+                param_views: &[],
             }
         }
 

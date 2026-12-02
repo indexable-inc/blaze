@@ -22,7 +22,9 @@ doctest = false
 # Without it: a module's identity and key, the module store's lookup and the expansion records'
 # key and lookup (what a command that expands nothing asks).
 runtime = ["dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools", "dep:blaze-comptime"]
-default = ["runtime"]
+# On-demand HTTPS fetch of the pinned clang toolchain archive (`clang_shelf.rs`).
+clang-fetch = ["dep:blaze-http"]
+default = ["runtime", "clang-fetch"]
 
 [dependencies]
 # The expansion records' files through the effect layer (`record::OnDir`).
@@ -84,12 +86,12 @@ blaze-comptime = { workspace = true, optional = true }
 blaze-sys.workspace = true
 # Canonical `.blaze/` home and checkout paths (`blaze_paths`).
 blaze-paths.workspace = true
+# `clang_shelf.rs`: on-demand HTTPS fetch of the pinned C toolchain archive, streamed (D69).
+blaze-http = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`: a test's root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# `clang_shelf`: the pinned C toolchain's archive fetched over HTTPS, streamed (D69).
-blaze-http.workspace = true
 # A test's table of source corrections, read with the lexer's scalar width.
 blaze-lex.workspace = true
 # The example's check that an expansion's output outlines as items.
@@ -136,6 +138,10 @@ required-features = ["runtime"]
 name = "native_jobs"
 harness = false
 required-features = ["runtime"]
+
+[[example]]
+name = "clang_shelf"
+required-features = ["runtime", "clang-fetch"]
 
 [lints]
 workspace = true

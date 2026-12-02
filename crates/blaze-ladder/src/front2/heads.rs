@@ -1610,6 +1610,9 @@ pub struct FnHead<'n> {
     /// Bitmask of input parameter indices (`0..64`, including `self` at index 0) marked
     /// `#[blaze::consumes]`.
     pub consumes_params: u64,
+    /// Declared partial-borrow field views `(param_idx, FieldView)` (`&self.{a, mut b}`,
+    /// `&T.{a, mut b}`, `&self.{.. - b}`), sorted by `param_idx`; empty for non-view functions.
+    pub param_views: blaze_own::Vec<(u16, tc::FieldView), Alloc<'static>>,
     /// Effect bounds declared on generic type parameters `(param_index, row)` (`#[blaze::pure] F`,
     /// `#[blaze::expect(..)] F`, etc.), inherited from container + own generics.
     pub effect_type_params: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
@@ -1619,6 +1622,15 @@ pub struct FnHead<'n> {
     pub legacy_const_generics: blaze_own::Vec<u32, Alloc<'static>>,
     pub inputs: blaze_own::Vec<PTy, Alloc<'static>>,
     pub output: PTy,
+    /// Trailing `using` capability parameters (`fn f(..) using a: T, ...`), each naming its
+    /// index in `inputs`.
+    pub using_params: blaze_own::Vec<tc::UsingParam, Alloc<'static>>,
+    /// True when the signature wrote an explicit empty `using {}` clause.
+    pub explicit_empty_using: bool,
+    /// Optional lexical region annotation on the return type (`-> T in r`).
+    pub return_region: Option<Name>,
+    /// Optional lexical region annotations on parameter types (`(param_index, region_name)`).
+    pub param_regions: blaze_own::Vec<(u32, Name), Alloc<'static>>,
     pub has_body: bool,
     /// The names its body's types are read with, as its signature was: the module, every
     /// generic parameter in scope (the container's first, then its own), `Self` and the
@@ -4246,10 +4258,15 @@ impl<'n> Store<'n> {
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
                 consumes_params: 0,
+                param_views: blaze_own::Vec::new_in(alloc),
                 effect_type_params: blaze_own::Vec::new_in(alloc),
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
+                using_params: blaze_own::Vec::new_in(alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
                 params: exact_in(env.params, alloc),
@@ -4417,10 +4434,15 @@ impl<'n> Store<'n> {
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
                 consumes_params: 0,
+                param_views: blaze_own::Vec::new_in(alloc),
                 effect_type_params: blaze_own::Vec::new_in(alloc),
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
+                using_params: blaze_own::Vec::new_in(alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
                 params: exact_in(&own_params, alloc),
@@ -6564,9 +6586,11 @@ impl<'n> Store<'n> {
                             effects: blaze_effects::ItemRow::Unmarked,
                             linear_type_params: 0,
                             consumes_params: 0,
+                            param_views: blaze_own::Vec::new_in(head_alloc),
                             effect_type_params: blaze_own::Vec::new_in(head_alloc),
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
-                            header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
+                            header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
+                            using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
                         };
                         self.fns.insert(mk, row);
@@ -6818,6 +6842,7 @@ impl<'n> Store<'n> {
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
                 consumes_params: 0,
+                param_views: blaze_own::Vec::new_in(head_alloc),
                 effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 text_prefix: None,
                 text_inline: true,
@@ -6831,6 +6856,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics: blaze_own::Vec::new_in(head_alloc),
                 inputs: blaze_own::Vec::new_in(head_alloc),
                 output,
+                using_params: blaze_own::Vec::new_in(head_alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(head_alloc),
                 has_body: true,
                 module,
                 params: exact_in(&ps, head_alloc),
@@ -7419,9 +7448,11 @@ impl<'n> Store<'n> {
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
                 consumes_params: 0,
+                param_views: blaze_own::Vec::new_in(head_alloc),
                 effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
-                header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
+                header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
+                using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
             };
             self.fns.insert(mk, row);
@@ -7714,6 +7745,7 @@ impl<'n> Store<'n> {
                     effects: blaze_effects::ItemRow::Unmarked,
                     linear_type_params: 0,
                     consumes_params: 0,
+                    param_views: blaze_own::Vec::new_in(head_alloc),
                     effect_type_params: blaze_own::Vec::new_in(head_alloc),
                     text_prefix: None,
                     text_inline: true,
@@ -7727,6 +7759,10 @@ impl<'n> Store<'n> {
                     legacy_const_generics: blaze_own::Vec::new_in(head_alloc),
                     inputs: blaze_own::Vec::new_in(head_alloc),
                     output: ty,
+                    using_params: blaze_own::Vec::new_in(head_alloc),
+                    explicit_empty_using: false,
+                    return_region: None,
+                    param_regions: blaze_own::Vec::new_in(head_alloc),
                     has_body: true,
                     module: env.module,
                     params: blaze_own::Vec::new_in(head_alloc),
@@ -7904,10 +7940,15 @@ impl<'n> Store<'n> {
             SelfTy::None => None,
         };
         let mut inputs = blaze_own::Vec::new_in(alloc);
+        let mut using_params: blaze_own::Vec<tc::UsingParam, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut param_regions: blaze_own::Vec<(u32, Name), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let explicit_empty_using = flags & sig::EXPLICIT_EMPTY_USING != 0;
         let mut self_param = false;
         let mut consumes_params = 0u64;
+        let mut param_views: blaze_own::Vec<(u16, tc::FieldView), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         // The signature's written types that name nothing (E0412): each the error type here.
         let mut misses: blaze_own::Vec<TypeMiss, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut view_misses: blaze_own::Vec<HeadMiss, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         // The signature's region slots, laid in the walks that make its types (D148): one
         // fragment per input, then the return type's. The container group comes from the
         // container's head ([`ContainerRegions`]): `Self`'s regions are its self type's.
@@ -7945,7 +7986,7 @@ impl<'n> Store<'n> {
             let r = v.site(v.row_range(list.start + k as u32)?)?;
             sink.set_part(SigPart::Input(inputs.len() as u32));
             if says_misses {
-                if prm.self_kind == lf::SelfKind::No && prm.pat.is_none() {
+                if prm.self_kind == lf::SelfKind::No && !prm.is_using && prm.pat.is_none() {
                     return Err(Why::Unsupported("a parameter of a function with a body has no pattern", r));
                 }
             } else if let Some(pat_id) = prm.pat {
@@ -7961,7 +8002,8 @@ impl<'n> Store<'n> {
                     return Err(Why::Unsupported("patterns aren't allowed in functions without bodies", r));
                 }
             }
-            let ty = match (prm.self_kind, self_ty) {
+            let input_ix = inputs.len();
+            let mut ty = match (prm.self_kind, self_ty) {
                 (lf::SelfKind::No | lf::SelfKind::Typed, _) => ty_or_miss(&b, &mut self.tys, &env, v, prm.ty.ok_or(Why::Unsupported("a parameter with no type", r))?, text, &mut misses, &mut sink)?,
                 (lf::SelfKind::Value, Some(s)) => {
                     push_self_slots(&mut sink, &env, None, self_given, self_binders, alloc);
@@ -7974,12 +8016,36 @@ impl<'n> Store<'n> {
                         Some(nm) => written_lifetime(v, nm, &mut sink)?,
                     };
                     push_self_slots(&mut sink, &env, Some(own), self_given, self_binders, alloc);
-                    intern(&mut self.tys, PNode::Ref(m, s))?
+                    let mut eff_m = m;
+                    if let Some(vr) = prm.view
+                        && let Some(view) = self.resolve_param_view(names, keys, v, s, m, vr, &mut view_misses)?
+                    {
+                        if let Ok(ix16) = u16::try_from(input_ix) {
+                            param_views.push((ix16, view));
+                        }
+                        if view.has_writable() {
+                            eff_m = tc::Mutbl::Mut;
+                        }
+                    }
+                    intern(&mut self.tys, PNode::Ref(eff_m, s))?
                 }
                 (_, None) => return Err(Why::Program("a `self` parameter outside a trait or an impl".into(), r)),
             };
+            // Resolve optional `.{...}` view clause on non-self reference parameters (`x: &T.{a, mut b}`).
+            if matches!(prm.self_kind, lf::SelfKind::No | lf::SelfKind::Typed)
+                && let Some(ty_id) = prm.ty
+                && let Ok(lf::TypeRef::Ref { mutbl: outer_m, view: Some(vr), .. }) = v.ty(ty_id)
+                && let Ok(PNode::Ref(_, pointee)) = self.tys.view().node(ty)
+                && let Some(view) = self.resolve_param_view(names, keys, v, pointee, outer_m, vr, &mut view_misses)?
+            {
+                if let Ok(ix16) = u16::try_from(input_ix) {
+                    param_views.push((ix16, view));
+                }
+                if view.has_writable() && outer_m != tc::Mutbl::Mut {
+                    ty = intern(&mut self.tys, PNode::Ref(tc::Mutbl::Mut, pointee))?;
+                }
+            }
             self_param |= k == 0 && prm.self_kind != lf::SelfKind::No;
-            let input_ix = inputs.len();
             if input_ix < 64 {
                 for &an in v.rows(prm.attrs)? {
                     let a = v.attr(an)?;
@@ -7987,6 +8053,24 @@ impl<'n> Store<'n> {
                         consumes_params |= 1u64 << input_ix;
                         break;
                     }
+                }
+            }
+            if prm.is_using {
+                let name = match prm.using_name {
+                    Some(nm) => Name(v.name(nm)?),
+                    None => Name(0),
+                };
+                using_params.push(tc::UsingParam {
+                    name,
+                    mutbl: if prm.using_mut { tc::Mutbl::Mut } else { tc::Mutbl::Not },
+                    param_index: input_ix as u32,
+                });
+            }
+            if let Some(tid) = prm.ty {
+                let mut regs = [Name(0); 4];
+                let n = blaze_lower::typeck::collect_type_regions(v, tid, &mut regs)?;
+                if n > 0 {
+                    param_regions.push((input_ix as u32, regs[0]));
                 }
             }
             inputs.push(ty);
@@ -8114,11 +8198,20 @@ impl<'n> Store<'n> {
                 intern(&mut self.tys, PNode::Tuple(List::EMPTY))?
             }
         };
+        let return_region = match ret {
+            Some(t) => {
+                let mut regs = [Name(0); 4];
+                let n = blaze_lower::typeck::collect_type_regions(&rv, t, &mut regs)?;
+                (n > 0).then_some(regs[0])
+            }
+            None => None,
+        };
         // Filed with the bounds' misses once the predicates are made (below); none is kept for
         // a head refused between here and there.
         self.type_misses.remove(&key);
-        let mut kept = blaze_own::Vec::with_capacity_in(misses.len(), self.tys.alloc());
+        let mut kept = blaze_own::Vec::with_capacity_in(misses.len() + view_misses.len(), self.tys.alloc());
         kept.extend(misses.iter().map(TypeMiss::kept));
+        kept.extend(view_misses.into_iter());
         if flags & sig::GEN != 0 {
             return Err(Why::Unsupported("a `gen fn`", whole));
         }
@@ -8446,10 +8539,15 @@ impl<'n> Store<'n> {
                 effects: effect_marks.finish(),
                 linear_type_params,
                 consumes_params,
+                param_views,
                 effect_type_params,
                 legacy_const_generics,
                 inputs,
                 output,
+                using_params,
+                explicit_empty_using,
+                return_region,
+                param_regions,
                 has_body,
                 module,
                 params: ps,
@@ -8460,6 +8558,151 @@ impl<'n> Store<'n> {
             },
         );
         Ok(())
+    }
+
+    /// Resolve a parsed `.{...}` view clause (`&self.{a, mut b}`, `&T.{a, mut b}`, `&self.{.. - b}`)
+    /// against the pointee struct ADT's declared fields, emitting `HeadMiss` entries on unknown or
+    /// duplicate field names or non-struct targets.
+    fn resolve_param_view<S: NamesSource<'n>>(
+        &self,
+        names: S,
+        keys: &Keys,
+        v: &View<'_>,
+        pointee: PTy,
+        outer_mutbl: tc::Mutbl,
+        view_row: lf::RowIdx,
+        view_misses: &mut blaze_own::Vec<HeadMiss, Alloc<'static>>,
+    ) -> Result<Option<tc::FieldView>, Why> {
+        let clause_range = v.site(v.row_range(view_row.0)?)?;
+        let adt_key = match self.tys.view().node(pointee) {
+            Ok(PNode::Adt(k, _)) => k,
+            Ok(PNode::Error) => return Ok(None),
+            _ => {
+                view_misses.push(HeadMiss {
+                    at: clause_range,
+                    words: "view type `.{...}` is only supported on struct types".into(),
+                    of: MissOf::ViewField,
+                });
+                return Ok(None);
+            }
+        };
+
+        let work_alloc = self.work_alloc();
+        let mut field_names: blaze_own::Vec<Name, Alloc<'_>> = blaze_own::Vec::new_in(work_alloc);
+        if let Some(adt) = self.adts.get(&adt_key) {
+            if adt.kind != tc::AdtKind::Struct {
+                view_misses.push(HeadMiss {
+                    at: clause_range,
+                    words: "view type `.{...}` is only supported on struct types".into(),
+                    of: MissOf::ViewField,
+                });
+                return Ok(None);
+            }
+            if let Some(var) = adt.variants.first() {
+                for f in adt.fields.get(var.fields.range()).unwrap_or(&[]) {
+                    field_names.push(f.name);
+                }
+            }
+        } else if let Some(super::keys::Origin::Item(adt_lib)) = keys.origin(adt_key) {
+            let mut slot = None;
+            let Ok(frame) = self.lower_frame(names, *adt_lib, &mut slot) else {
+                return Ok(None);
+            };
+            if frame.detail != ItemDetail::Struct {
+                view_misses.push(HeadMiss {
+                    at: clause_range,
+                    words: "view type `.{...}` is only supported on struct types".into(),
+                    of: MissOf::ViewField,
+                });
+                return Ok(None);
+            }
+            let av = frame.low.view();
+            for (idx, &row) in av.rows(av.list(head::FIELDS))?.iter().enumerate() {
+                let fld = lf::Field::decode(row)?;
+                let nm = match fld.name {
+                    Some(n) => Name::of(av.name_text(n)?),
+                    None => Name::of_index(idx as u32),
+                };
+                field_names.push(nm);
+            }
+        } else {
+            return Ok(None);
+        }
+
+        let clause = v.view_clause(view_row)?;
+        let mut seen = tc::FieldSet::EMPTY;
+        let mut readable = tc::FieldSet::EMPTY;
+        let mut writable = tc::FieldSet::EMPTY;
+        let mut excluded = tc::FieldSet::EMPTY;
+        let mut mut_overrides = tc::FieldSet::EMPTY;
+
+        for row_ix in clause.fields.start..clause.fields.start + clause.fields.len {
+            let vf = v.view_field(v.row(lf::RowIdx(row_ix))?)?;
+            let ftext = v.name_text(vf.name)?;
+            let frange = v.site(v.name_range(vf.name)?)?;
+            let fname = Name::of(ftext);
+            let Some(pos) = field_names.iter().position(|&n| n == fname) else {
+                view_misses.push(HeadMiss {
+                    at: frange,
+                    words: format!("unknown field `{ftext}` in view type `.{{...}}`").into_boxed_str(),
+                    of: MissOf::ViewField,
+                });
+                continue;
+            };
+            let Ok(idx16) = u16::try_from(pos) else {
+                view_misses.push(HeadMiss {
+                    at: frange,
+                    words: format!("field `{ftext}` exceeds the 256-field view type limit").into_boxed_str(),
+                    of: MissOf::ViewField,
+                });
+                continue;
+            };
+            if idx16 >= tc::FieldSet::MAX_FIELDS {
+                view_misses.push(HeadMiss {
+                    at: frange,
+                    words: format!("field `{ftext}` exceeds the 256-field view type limit").into_boxed_str(),
+                    of: MissOf::ViewField,
+                });
+                continue;
+            }
+            let bit = tc::FieldSet::singleton(idx16);
+            if !seen.is_disjoint(&bit) {
+                view_misses.push(HeadMiss {
+                    at: frange,
+                    words: format!("duplicate field `{ftext}` in view type `.{{...}}`").into_boxed_str(),
+                    of: MissOf::ViewField,
+                });
+                continue;
+            }
+            seen = seen.union(bit);
+            match vf.kind {
+                lf::ViewFieldKind::Exclude => excluded = excluded.union(bit),
+                lf::ViewFieldKind::Mut => {
+                    if clause.exclude {
+                        mut_overrides = mut_overrides.union(bit);
+                    } else {
+                        readable = readable.union(bit);
+                        writable = writable.union(bit);
+                    }
+                }
+                lf::ViewFieldKind::Default => {
+                    if !clause.exclude {
+                        readable = readable.union(bit);
+                        if outer_mutbl == tc::Mutbl::Mut {
+                            writable = writable.union(bit);
+                        }
+                    }
+                }
+            }
+        }
+
+        let n_fields = field_names.len().min(usize::from(tc::FieldSet::MAX_FIELDS)) as u16;
+        let view = if clause.exclude {
+            tc::FieldView::from_complement(n_fields, excluded, outer_mutbl == tc::Mutbl::Mut, mut_overrides)
+        } else {
+            tc::FieldView::new(readable, writable)
+        };
+        Ok(Some(view))
     }
 }
 

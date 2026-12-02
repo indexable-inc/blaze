@@ -83,6 +83,11 @@ pub(crate) use fields::{NO_ROW, declared_lifetimes, freeze_field_regions};
 #[path = "borrow_linear.rs"]
 mod linear;
 
+/// Declared and auto-inferred partial-borrow view types (`&self.{a, mut b}`, `&T.{a, mut b}`,
+/// `&self.{.. - b}`, and private inherent method `FieldView` inference).
+#[path = "view_infer.rs"]
+mod view_infer;
+
 /// The region projection of an ADT's head. A body holds a share of these immutable
 /// columns, so reading a field never copies the other fields' regions into its frame.
 pub type AdtFieldRegions = Arc<FieldRegions, Alloc<'static>>;
@@ -672,6 +677,8 @@ pub struct BorrowFacts<'a> {
     impl_fns: AVec<'a, (u128, tc::Name, tc::ItemKey)>,
     /// Enclosing trait impl of `owner` and its `Self`-supertrait impls (when unique for `SelfTy`).
     owner_trait_impls: AVec<'a, blaze_flow_lower::OwnerTraitImpl>,
+    /// Declared or auto-inferred partial-borrow `FieldView`s per `(callee_key, param_idx)`, sorted.
+    callee_param_views: AVec<'a, (u128, u16, tc::FieldView)>,
 }
 
 /// The facts the lowering asks: a body's gathered [`BorrowFacts`] with the head records' region
@@ -760,6 +767,7 @@ impl<'a> BorrowFacts<'a> {
             rpitit_opaques: AVec::new_in(alloc),
             impl_fns: AVec::new_in(alloc),
             owner_trait_impls: AVec::new_in(alloc),
+            callee_param_views: AVec::new_in(alloc),
         }
     }
 
@@ -830,6 +838,14 @@ impl Facts for ReadBy<'_, '_> {
     fn callee(&self, item: tc::ItemKey) -> Option<CalleeFacts> {
         let at = self.facts.callees.binary_search_by_key(&item.0, |&(k, _)| k).ok()?;
         self.facts.callees.get(at).map(|&(_, f)| f)
+    }
+    fn callee_param_view(&self, callee: tc::ItemKey, param: u16) -> Option<tc::FieldView> {
+        let at = self
+            .facts
+            .callee_param_views
+            .binary_search_by_key(&(callee.0, param), |&(k, p, _)| (k, p))
+            .ok()?;
+        self.facts.callee_param_views.get(at).map(|&(_, _, v)| v)
     }
     fn field(&self, adt: tc::ItemKey, variant: u32, name: tc::Name) -> Option<u32> {
         let (first, count) = self.facts.variant(adt, variant)?;
@@ -2002,6 +2018,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             g.reads.push(head_read(k, HeadAnswer::NotMade));
         }
     }
+    view_infer::gather_callee_param_views(r, owner, &items, &mut g.callee_param_views, alloc);
     let mut selected: AVec<'a, (u128, Option<tc::Name>)> = AVec::new_in(alloc);
     if let Some(Origin::Member { container, .. }) = r.keys.origin(owner).cloned()
         && let Some(ih) = r.store.impls.get(&container)
@@ -3799,7 +3816,7 @@ fn invalidated_words<A: Allocator>(flow: &Flow<A>, at: Point, loan: Loan, return
         // reservation or its activation is a second mutable borrow (E0499), under a shared one
         // its activation is E0502.
         StmtKind::Activate(_) if held_mut => ("E0499", "a two-phase mutable borrow is used while a mutable borrow is live"),
-        StmtKind::Activate(_) => ("E0502", "a two-phase mutable borrow is used while another borrow is live"),
+        StmtKind::Activate(_) => ("E0502", "a two-phase mutable borrow is used while another borrow is live (conflicting view/field borrow)"),
         StmtKind::Assign { value: Value::Borrow { kind, place, .. }, .. } if place == a.place && a.deep && a.write == (kind == BorrowKind::Mut) => {
             match (kind, held_mut) {
                 (BorrowKind::Mut | BorrowKind::TwoPhase, true) => ("E0499", "a second mutable borrow while a mutable borrow is live"),
@@ -4308,6 +4325,9 @@ fn show_facts(facts: ReadBy<'_, '_>, out: &mut (dyn core::fmt::Write + '_)) -> c
     }
     // The owner's implied bounds (RFC 1214; `BorrowFacts::implied`), one line.
     writeln!(out, "implied {:?}", facts.facts.implied())?;
+    if !facts.facts.callee_param_views.is_empty() {
+        writeln!(out, "param_views {:?}", facts.facts.callee_param_views)?;
+    }
     Ok(())
 }
 

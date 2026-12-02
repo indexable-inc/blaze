@@ -146,11 +146,12 @@ impl Members {
         }
     }
 
-    /// Whether `word`, an identifier's text, starts one of blaze_verify's contract clauses.
+    /// Whether `word`, an identifier's text, starts a function clause (`requires`, `ensures`,
+    /// `recommends`, `decreases`, or `using`).
     fn is_clause(&self, word: &str) -> bool {
         matches!(
             SyntaxKind::from_contextual_keyword(word, self.edition),
-            Some(REQUIRES_KW | ENSURES_KW | RECOMMENDS_KW | DECREASES_KW)
+            Some(REQUIRES_KW | ENSURES_KW | RECOMMENDS_KW | DECREASES_KW | USING_KW)
         )
     }
 

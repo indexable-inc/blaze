@@ -88,6 +88,8 @@ pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::drop_with;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, TypedFinding};
+pub use rules::view_types::{InferredMethodView, infer_private_method_view};
+pub use blaze_ty::view_ty::{FieldSet, FieldView};
 pub use rules::capability::{
     CapabilityFinding, CoarseKeyFinding, SansIoBodyFinding, check_adt_capabilities,
     check_body_syscall_policy, check_item_query_params, check_sans_io_body, check_sans_io_effects,
@@ -101,7 +103,11 @@ pub use body::{
     Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureParamRegion, CoroutineKind, Expr, FieldInit, FieldPat,
     FmtTrait, FmtUse, ForIndicesLoop, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
 };
-pub use columns::{AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures, ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, UnionPat, UnionPats};
+pub use columns::{
+    AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures,
+    ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, ResolvedUsingArg, UnionPat,
+    UnionPats, UsingPassMode,
+};
 pub use columns::CoroutineWitness;
 pub use columns::{SigFrom, SupertraitOrigin};
 pub use env_fields::{ActiveEnv, CaptureProj, EnvField, EnvFields, EnvRule, Places, WholeBindings};
@@ -126,7 +132,7 @@ pub use ty::{Cause, ClosureKind, FulfillError, FulfillErrorKind, Goal, Obligatio
 pub use world::{
     Adt, AdtKind, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
-    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, Variant, World, ground_args_digest,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingParam, Variant, World, ground_args_digest,
 };
 
 use machine::{Machine, Plant};

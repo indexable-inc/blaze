@@ -159,7 +159,7 @@ blaze-toml.workspace = true
 default = ["fetch", "sandbox"]
 # The network: the `Fetch` task asks for each lock entry's sources over HTTPS. Without it the
 # binary opens no socket, and a lock entry whose sources the store lacks is a finding.
-fetch = ["dep:blaze-http"]
+fetch = ["dep:blaze-http", "blaze-proc-macro/clang-fetch"]
 # Native proc-macro & build-script execution, linked into `blaze`: no helper process, one code
 # path. A command that expands nothing does not run it; without it the binary still looks modules up.
 sandbox = ["blaze-proc-macro/runtime"]

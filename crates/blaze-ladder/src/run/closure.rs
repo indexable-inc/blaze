@@ -677,6 +677,8 @@ mod tests {
             undecided: Vec::new_in(alloc),
             inferred_output: None,
             suspends: false,
+            call_using_args: Vec::new_in(alloc),
+            local_region_owners: Vec::new_in(alloc),
         }
     }
 

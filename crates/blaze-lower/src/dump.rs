@@ -566,9 +566,12 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
             work.push(W::Path(x));
             Ok(())
         }
-        TypeRef::Ref { mutbl, lifetime, inner } => {
+        TypeRef::Ref { mutbl, lifetime, inner, view } => {
             p.open(if mutbl == Mutbl::Mut { "&mut" } else { "&" })?;
             work.push(W::Close);
+            if let Some(vr) = view {
+                work.push(W::Row(vr));
+            }
             work.push(W::Ty(inner));
             if let Some(l) = lifetime {
                 work.push(W::Name(l));
@@ -627,6 +630,7 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         },
         TypeRef::Record(fields) => node(p, work, "record_type", &[W::Rows(fields)]),
         TypeRef::Union(members) => node(p, work, "union_type", &[W::Types(members)]),
+        TypeRef::InRegion { ty, region } => node(p, work, "in_region", &[W::Ty(ty), W::Name(region)]),
         TypeRef::Error => p.atom("(error)"),
     }
 }
@@ -718,6 +722,9 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                     p.atom("...")?;
                 }
                 work.push(W::Close);
+                if let Some(vr) = x.view {
+                    work.push(W::Row(vr));
+                }
                 if let Some(t) = x.ty {
                     work.push(W::Ty(t));
                 }
@@ -967,6 +974,26 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                 work.push(W::Name(v.name));
                 Ok(())
             }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_VIEW => match ViewClause::decode(n) {
+            Ok(v) => {
+                p.open(if v.exclude { "view .." } else { "view" })?;
+                work.push(W::Close);
+                work.push(W::Rows(v.fields));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_VIEW_FIELD => match ViewField::decode(n) {
+            Ok(vf) => match vf.kind {
+                ViewFieldKind::Default => {
+                    work.push(W::Name(vf.name));
+                    Ok(())
+                }
+                ViewFieldKind::Mut => node(p, work, "mut", &[W::Name(vf.name)]),
+                ViewFieldKind::Exclude => node(p, work, "-", &[W::Name(vf.name)]),
+            },
             Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
         },
         tag => p.atom_fmt(format_args!("<row tag {tag}>")),

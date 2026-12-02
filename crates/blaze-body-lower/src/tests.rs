@@ -472,6 +472,11 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         requires: &[],
         ensures: &[],
         ensures_ret: None,
+        region_stmts: &[],
+        with_stmts: &[],
+        with_blocks: &[],
+        pat_regions: &[],
+        expr_regions: &[],
     }
 }
 

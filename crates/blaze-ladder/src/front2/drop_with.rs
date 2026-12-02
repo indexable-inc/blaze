@@ -570,12 +570,15 @@ fn brand_compatible_in_flow<A: core::alloc::Allocator + Copy>(
 /// Returns `Ok(plans)` sorted by `Stmt` (empty when the body has no `DropWith` drops), or
 /// `Err(ResolveError::Missing(q))` when a `DropWith` impl bucket has not yet been loaded (so
 /// the caller can call `program.make_asked(fn_index)` and retry).
+#[expect(clippy::too_many_arguments, reason = "front-end context, body, types, projected flow, explicit region owners, and allocator")]
 pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
     program: &P,
     fn_index: usize,
     body: bd::Verified<'_>,
     tys: tc::PTys<'_>,
     proj: &blaze_body_flow::Projected<A>,
+    body_params: &[tc::PatId],
+    local_region_owners: &[(tc::PatId, tc::PatId)],
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, (bd::Stmt, DropWithPlan)>, tc::ResolveError> {
     let mut out: AVec<'a, (bd::Stmt, DropWithPlan)> = AVec::new_in(alloc);
@@ -969,6 +972,50 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         }
     };
 
+    // Map every local (bindings, params, and temporaries moved directly into them) to its
+    // explicit region owner `PatId` from `Checked::local_region_owners` so `DropWith<C>`
+    // disambiguates both normal drops and unwind cleanup drops of overwrite temporaries when
+    // multiple regions of the same type coexist in scope.
+    let mut local_owner: AVec<'a, Option<tc::PatId>> = AVec::with_capacity_in(n_locals, alloc);
+    local_owner.resize(n_locals, None);
+    for l_idx in 0..n_locals {
+        let l = bd::Local(l_idx as u32);
+        let pat = match body.local(l).kind {
+            bd::LocalKind::Binding(pat) => Some(pat),
+            bd::LocalKind::Arg(idx) => body_params.get(idx as usize).copied(),
+            _ => None,
+        };
+        if let Some(pat) = pat
+            && let Ok(i) = local_region_owners.binary_search_by_key(&pat, |&(vp, _)| vp)
+        {
+            local_owner[l_idx] = Some(local_region_owners[i].1);
+        }
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        for s_idx in 0..body.stmts() {
+            if let bd::StmtKind::Assign {
+                dest,
+                value: bd::Value::Use(bd::Operand::Move(src) | bd::Operand::Copy(src)),
+            } = body.stmt(bd::Stmt(s_idx)).kind
+            {
+                let dst_l = body.place(dest).local.index();
+                let src_l = body.place(src).local.index();
+                if dst_l < n_locals
+                    && src_l < n_locals
+                    && local_owner[src_l].is_none()
+                    && let Some(owner_pat) = local_owner[dst_l]
+                {
+                    local_owner[src_l] = Some(owner_pat);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     // Resolve each `StmtKind::Drop` statement across all blocks (normal + cleanup).
     let mut bindings: AVec<'a, ScopeBinding> = AVec::new_in(alloc);
     for b in 0..nb {
@@ -1035,6 +1082,15 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     const OTHER_TY: TyId = TyId(0);
                     let need = matched.kind.to_context_need(MATCH_TY);
 
+                    let local_pat = |loc: bd::Local| -> Option<tc::PatId> {
+                        match body.local(loc).kind {
+                            bd::LocalKind::Binding(pat) => Some(pat),
+                            bd::LocalKind::Arg(idx) => body_params.get(idx as usize).copied(),
+                            _ => None,
+                        }
+                    };
+                    let pinned_region_pat = local_owner.get(dropped_local.index()).copied().flatten();
+
                     bindings.clear();
                     for l_idx in 1..n_locals {
                         let l = bd::Local(l_idx as u32);
@@ -1042,6 +1098,11 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                             continue;
                         }
                         if !matches!(body.local(l).kind, bd::LocalKind::Arg(_) | bd::LocalKind::Binding(_)) {
+                            continue;
+                        }
+                        if let Some(req_pat) = pinned_region_pat
+                            && local_pat(l) != Some(req_pat)
+                        {
                             continue;
                         }
                         if cur_live[l_idx / 64] & (1u64 << (l_idx % 64)) == 0 {
@@ -1393,7 +1454,16 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
     let proj = blaze_body_flow::project(verified, scratch)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-flow project refused DropWith body" })?;
     let tys = done.types.view();
-    let dw_plans = compute_body_drop_with_plans(program, fn_index, verified, tys, &proj, scratch)
+    let dw_plans = compute_body_drop_with_plans(
+        program,
+        fn_index,
+        verified,
+        tys,
+        &proj,
+        view.params,
+        done.local_region_owners.as_slice(),
+        scratch,
+    )
         .map_err(blaze_build::BuildError::Select)?;
     if dw_plans.is_empty() {
         return Ok(None);

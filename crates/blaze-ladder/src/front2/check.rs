@@ -1739,7 +1739,36 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
     held: &[HeldSlot],
 ) -> Box<str> {
     let ty = |t: Option<tc::PTy>| t.map(|t| ty_shown(r, tys, t));
+    let view_field = |found: Option<tc::PTy>, name: Option<tc::Name>| -> Option<String> {
+        let n = name?;
+        if let Ok(text) = spell.get(n) {
+            return Some(String::from(text));
+        }
+        let Some(Ok(tc::PNode::Adt(adt, _))) = found.map(|t| tys.node(t)) else {
+            return None;
+        };
+        let lib = r.keys.library_in(r.names, adt)?;
+        super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()).ok().map(String::from)
+    };
     let s = match d.because {
+        None if d.code == tc::DiagCode::ViewFieldOutside => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            match view_field(d.found, d.name) {
+                Some(f) => format!("field `{f}`{on} is outside this view; add `{f}` to the view `.{{...}}`"),
+                None => format!("field{on} is outside this view; add it to the view `.{{...}}`"),
+            }
+        }
+        None if d.code == tc::DiagCode::ViewMutatingShared => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            match view_field(d.found, d.name) {
+                Some(f) => format!("cannot mutate field `{f}`{on} through a shared view entry; mark it `mut {f}` in the view"),
+                None => format!("cannot mutate field{on} through a shared view entry; mark it `mut` in the view"),
+            }
+        }
+        None if d.code == tc::DiagCode::ViewInvalidNarrowing => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            format!("cannot pass partial view{on} where a wider view or whole reference is required")
+        }
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
         Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {

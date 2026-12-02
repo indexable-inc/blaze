@@ -1532,6 +1532,189 @@ fn struct_update_bases() {
     assert!(taken.as_ref().is_ok_and(|g| g.iter().any(|l| l.contains("UseOfMoved"))), "{taken:?}");
 }
 
+/// Issue #2914 (`fluxc`): a struct-update (FRU) closure `|| Settings { replaced: 2, ..job.settings }`
+/// captures ONLY `job.settings.kept` (not `job` or `job.settings`), so moving disjoint `job.owned`
+/// while the closure is live must pass borrowck cleanly, both for `Copy` and non-`Copy` taken fields,
+/// while conflicting moves/mutations of the taken field must still fail!
+#[test]
+fn issue_2914_fru_closure_disjoint_field_move_borrowck() {
+    use blaze_typeck::{Expr, IntSuffix, LangItem, UintTy};
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, vec![], &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, vec![], &[]);
+    fx.lang(LangItem::Copy, copy);
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let fn_once = fx.tr("FnOnce", 2, vec![], &["Output"]);
+    let b_once = fx.bound(fn_once, &[p0, p1]);
+    let fn_mut = fx.tr("FnMut", 2, vec![b_once], &[]);
+    let b_mut = fx.bound(fn_mut, &[p0, p1]);
+    let fn_tr = fx.tr("Fn", 2, vec![b_mut], &[]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    fx.lang(LangItem::FnMut, fn_mut);
+    fx.lang(LangItem::Fn, fn_tr);
+    let u32_ = fx.u32();
+    let unit = fx.unit();
+    fx.imp("impl Copy for u32", 0, u32_, Some((copy, &[])), &[], vec![]);
+
+    let owned_k = fx.strukt("Owned", 0, &[("x", u32_)]);
+    let owned_ty = fx.adt(owned_k, &[]);
+    let settings_k = fx.strukt("Settings", 0, &[("kept", u32_), ("replaced", u32_)]);
+    let settings_ty = fx.adt(settings_k, &[]);
+    fx.imp("impl Copy for Settings", 0, settings_ty, Some((copy, &[])), &[], vec![]);
+    let job_k = fx.strukt("Job", 0, &[("settings", settings_ty), ("owned", owned_ty)]);
+    let job_ty = fx.adt(job_k, &[]);
+
+    let nc_k = fx.strukt("NonCopy", 0, &[("kept", owned_ty), ("replaced", u32_)]);
+    let nc_ty = fx.adt(nc_k, &[]);
+    let holder_k = fx.strukt("Holder", 0, &[("inner", nc_ty), ("other", owned_ty)]);
+    let holder_ty = fx.adt(holder_k, &[]);
+
+    fx.func("drop_owned", 0, &[owned_ty], unit, vec![]);
+    let f_copy = fx.func("f_copy", 0, &[job_ty], u32_, vec![]);
+    let f_nc = fx.func("f_nc", 0, &[holder_ty], u32_, vec![]);
+    fx.finish();
+
+    struct FruFacts {
+        settings: ItemKey,
+    }
+    impl Facts for FruFacts {
+        fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+            let copy = k == self.settings;
+            Some(AdtFacts { copy, drop_impl: false, needs_drop: !copy, lifetimes: 0, union: false, is_enum: false, is_box: false })
+        }
+        fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        }
+        fn closure_bodies_checked(&self) -> bool { true }
+        fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { Some(&[]) }
+        fn implied_bounds(&self) -> Option<(&[(u32, crate::Region)], &[(crate::Region, crate::Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { true }
+        fn closure_requirements(&self, _: ExprId) -> &[crate::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { Some(false) }
+        fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { Some(0) }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { Some(0) }
+        fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+        fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+        fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+        fn param_copy(&self, _: u32) -> bool { false }
+    }
+    let facts = FruFacts { settings: settings_k };
+
+    // 1. POSITIVE (exact issue #2914): `let update = || Settings { replaced: 2, ..job.settings }; drop_owned(job.owned); let r = update(); r.kept`
+    {
+        let mut b = Bb::new();
+        let job = b.param("job");
+        let ljob = b.local(job);
+        let base = field(&mut b, job, ljob, "settings");
+        let two = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["Settings"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let ljob2 = b.local(job);
+        let owned = field(&mut b, job, ljob2, "owned");
+        let drop_fn = b.path(&["drop_owned"]);
+        let call_drop = b.call(drop_fn, &[owned]);
+        let s2 = b.semi(call_drop);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let kept = field(&mut b, r, lr, "kept");
+        let root = b.block(&[s1, s2, s3], Some(kept));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: two }];
+        let got = update_findings(&fx, &b, f_copy, root, &inits, &facts).expect("lower copy FRU closure");
+        assert!(got.is_empty(), "POSITIVE #2914 (copy): disjoint drop(job.owned) must pass borrowck: {got:?}");
+    }
+
+    // 2. NEGATIVE TWIN (copy): mutably borrowing `job.settings.kept` while `update` is live MUST fail borrowck!
+    {
+        let mut b = Bb::new();
+        let job = b.param_mut("job");
+        let ljob = b.local(job);
+        let base = field(&mut b, job, ljob, "settings");
+        let two = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["Settings"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let ljob2 = b.local(job);
+        let s_lhs = field(&mut b, job, ljob2, "settings");
+        let kept_lhs = field(&mut b, job, s_lhs, "kept");
+        let mut_b = b.borrow(Mutbl::Mut, kept_lhs);
+        let s2 = b.semi(mut_b);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let kept = field(&mut b, r, lr, "kept");
+        let root = b.block(&[s1, s2, s3], Some(kept));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: two }];
+        let got = update_findings(&fx, &b, f_copy, root, &inits, &facts).expect("lower copy conflict FRU closure");
+        assert!(!got.is_empty(), "TWIN #2914 (copy): mutably borrowing taken field MUST fail borrowck: {got:?}");
+    }
+
+    // 3. POSITIVE (non-Copy taken field): `let update = || NonCopy { replaced: 4, ..h.inner }; drop_owned(h.other); let r = update(); r.replaced`
+    // 4. NEGATIVE TWIN (non-Copy): `drop_owned(h.inner.kept)` after closure moved it MUST fail `UseOfMoved`!
+    for conflict in [false, true] {
+        let mut b = Bb::new();
+        let h = b.param("h");
+        let lh = b.local(h);
+        let base = field(&mut b, h, lh, "inner");
+        let four = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["NonCopy"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let lh2 = b.local(h);
+        let arg_drop = if conflict {
+            let inn = field(&mut b, h, lh2, "inner");
+            field(&mut b, h, inn, "kept")
+        } else {
+            field(&mut b, h, lh2, "other")
+        };
+        let drop_fn = b.path(&["drop_owned"]);
+        let call_drop = b.call(drop_fn, &[arg_drop]);
+        let s2 = b.semi(call_drop);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let rep = field(&mut b, r, lr, "replaced");
+        let root = b.block(&[s1, s2, s3], Some(rep));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: four }];
+        let got = update_findings(&fx, &b, f_nc, root, &inits, &facts).expect("lower non-copy FRU closure");
+        if conflict {
+            assert!(got.iter().any(|l| l.contains("UseOfMoved")), "TWIN #2914 (non-copy): double move MUST fail UseOfMoved: {got:?}");
+        } else {
+            assert!(got.is_empty(), "POSITIVE #2914 (non-copy): disjoint drop(h.other) must pass borrowck: {got:?}");
+        }
+    }
+}
+
 /// Compound assignment evaluates its RHS before its LHS (`starts[b + 1] += starts[b]` in
 /// `blaze-lir/src/coroutine.rs:622`): settling `rhs` ends the shared borrow from `Index` before
 /// `IndexMut` borrows the container mutably.

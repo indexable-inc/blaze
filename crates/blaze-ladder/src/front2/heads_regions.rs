@@ -1663,7 +1663,7 @@ fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List
                     }
                     todo.push(Work::Ty(inner, in_fn));
                 }
-                lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => todo.push(Work::Ty(inner, in_fn)),
+                lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) | lf::TypeRef::InRegion { ty: inner, .. } => todo.push(Work::Ty(inner, in_fn)),
                 lf::TypeRef::Array { elem, .. } => todo.push(Work::Ty(elem, in_fn)),
                 lf::TypeRef::Pat { base, .. } => todo.push(Work::Ty(base, in_fn)),
                 lf::TypeRef::Record(fields) => {

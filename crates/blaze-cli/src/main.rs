@@ -96,6 +96,7 @@ mod run_fault;
 mod run_ids;
 // `blaze run`'s live status line on stderr: blaze-screen's `RunStatus` driven by the run's events.
 mod run_line;
+mod split_pane_driver;
 mod run_names;
 // `blaze run`'s program: `-p`, `--bin` and the workspace's defaults.
 mod run_package;
@@ -355,6 +356,9 @@ pub enum CliError {
     Export(blaze_own::Box<build::ExportCliError, blaze_own::Alloc<'static>>),
     /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
     ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
+    /// Pinned clang toolchain shelf fetch/verification/unpack failed (`clang_shelf.rs`).
+    /// Boxed in the process heap (`CliError`'s size cap).
+    ClangShelf(blaze_own::Box<blaze_proc_macro::clang_shelf::ClangShelfError, blaze_own::Alloc<'static>>),
 }
 
 // THE ERROR IS SMALL: a debug build reserves a `Result<_, CliError>` and its `?` residual for
@@ -453,6 +457,7 @@ impl fmt::Display for CliError {
             CliError::Inspect(error) => write!(f, "{error}"),
             CliError::Export(error) => write!(f, "{error}"),
             CliError::ShellAssets(error) => write!(f, "{error}"),
+            CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
         }
@@ -500,6 +505,9 @@ pub(crate) struct Flags<'a> {
     pub(crate) manifest_path: Option<&'a str>,
     color: Choice,
     stats: bool,
+    /// `--offline`: forbid network access (e.g. on-demand clang shelf fetch fails loudly naming
+    /// `blaze warm-toolchain` and the expected shelf path).
+    pub(crate) offline: bool,
     /// `--each`: every consequence finding (a task waiting on a failed one, an item not
     /// checked) drawn one by one as well as counted under its cause (print.rs `Shown::each`).
     each: bool,
@@ -581,6 +589,7 @@ impl<'a> Flags<'a> {
             manifest_path: None,
             color: Choice::Auto,
             stats: false,
+            offline: false,
             each: false,
             verbose: false,
             origin: None,
@@ -751,6 +760,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("stats") {
         flags.stats = true;
+    }
+    if parsed.flag("offline") {
+        flags.offline = true;
     }
     if parsed.flag("each") {
         flags.each = true;
@@ -1637,7 +1649,8 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Lints(_)
         | CliError::Peer(_)
         | CliError::Inspect(_)
-        | CliError::ShellAssets(_) => "command_error",
+        | CliError::ShellAssets(_)
+        | CliError::ClangShelf(_) => "command_error",
     }
 }
 

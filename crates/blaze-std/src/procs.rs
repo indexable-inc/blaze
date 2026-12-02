@@ -191,7 +191,7 @@ pub use self::linked::{
         SLICE as OUTPUT_SLICE, Step as CollectStep,
     },
     run::{
-        CHILD_FD, ChannelError, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, Read, Reaped, Run,
+        CHILD_FD, ChannelError, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady, Read, Reaped, Run,
         RunChild, RunError, RunFault, RunSpec, RunStep, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write, whole_messages,
     },
     sim_child::{Act, MOST_DELAY, SimChild},

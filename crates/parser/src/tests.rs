@@ -4,6 +4,7 @@ mod lex_once;
 mod nightly_items;
 mod outline_lex;
 mod prefix_entries;
+mod regions_using;
 mod top_entries;
 mod verify;
 mod views;

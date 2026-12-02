@@ -805,6 +805,233 @@ impl FieldSet {
         let Self([w0, w1, w2, w3]) = *self;
         w0.count_ones() + w1.count_ones() + w2.count_ones() + w3.count_ones()
     }
+
+    /// Returns a [`FieldSet`] with bits `0..n_fields` set (saturated at 256).
+    #[inline]
+    pub const fn all_of(n_fields: u16) -> Self {
+        if n_fields >= 256 {
+            return Self::ALL;
+        }
+        let mut words = [0u64; 4];
+        let full_words = (n_fields >> 6) as usize;
+        let rem_bits = Cast::<u16, u32>::widen(n_fields & 63);
+        let mut i = 0;
+        while i < full_words {
+            words[i] = u64::MAX;
+            i += 1;
+        }
+        if rem_bits > 0 && full_words < 4 {
+            words[full_words] = (1u64 << rem_bits) - 1;
+        }
+        Self(words)
+    }
+
+    /// Lowest set field index (`0..256`), or `None` if empty.
+    #[inline]
+    pub const fn first_set(&self) -> Option<u16> {
+        let Self([w0, w1, w2, w3]) = *self;
+        if w0 != 0 {
+            return Some(w0.trailing_zeros() as u16);
+        }
+        if w1 != 0 {
+            return Some(64 + w1.trailing_zeros() as u16);
+        }
+        if w2 != 0 {
+            return Some(128 + w2.trailing_zeros() as u16);
+        }
+        if w3 != 0 {
+            return Some(192 + w3.trailing_zeros() as u16);
+        }
+        None
+    }
+}
+
+/// Zero-allocation mixed-permission view over a struct's fields (`&S.{a, mut b}`, `&mut S.{a}`,
+/// `&S.{.. - b}`, `&S.{}`).
+///
+/// Invariant: `writable ⊆ readable` (every mutable field is also readable).
+/// - `&S` (whole shared): `readable = ALL, writable = EMPTY`
+/// - `&mut S` (whole mutable): `readable = ALL, writable = ALL`
+/// - `&S.{}` (empty): `readable = EMPTY, writable = EMPTY`
+/// - `&S.{a, mut b}`: `readable = {a, b}, writable = {b}`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldView {
+    /// Fields readable through this view (`Shared` or `Unique`).
+    pub readable: FieldSet,
+    /// Fields mutably accessible through this view (`Unique`; always a subset of `readable`).
+    pub writable: FieldSet,
+}
+
+impl FieldView {
+    /// Empty view (`&self.{}`): borrows no fields and conflicts with nothing.
+    pub const EMPTY: Self = Self { readable: FieldSet::EMPTY, writable: FieldSet::EMPTY };
+
+    /// Whole-struct shared borrow (`&S`).
+    pub const WHOLE_SHARED: Self = Self { readable: FieldSet::ALL, writable: FieldSet::EMPTY };
+
+    /// Whole-struct mutable borrow (`&mut S`).
+    pub const WHOLE_MUT: Self = Self { readable: FieldSet::ALL, writable: FieldSet::ALL };
+
+    /// Construct a canonical `FieldView` enforcing `writable ⊆ readable`.
+    #[inline]
+    pub const fn new(readable: FieldSet, writable: FieldSet) -> Self {
+        Self { readable: readable.union(writable), writable }
+    }
+
+    /// Shared-only partial view `&S.{fields}`.
+    #[inline]
+    pub const fn shared(fields: FieldSet) -> Self {
+        Self { readable: fields, writable: FieldSet::EMPTY }
+    }
+
+    /// All-mutable partial view `&mut S.{fields}`.
+    #[inline]
+    pub const fn unique(fields: FieldSet) -> Self {
+        Self { readable: fields, writable: fields }
+    }
+
+    /// Complement view `&S.{.. - excluded}` or `&mut S.{.. - excluded}` over `n_fields` fields,
+    /// with optional explicit mutable overrides `mut_overrides` (e.g. `&self.{.. - a, mut b}`).
+    #[inline]
+    pub const fn from_complement(
+        n_fields: u16,
+        excluded: FieldSet,
+        outer_mut: bool,
+        mut_overrides: FieldSet,
+    ) -> Self {
+        let base = FieldSet::all_of(n_fields).difference(excluded);
+        let readable = base.union(mut_overrides);
+        let writable = if outer_mut { readable } else { mut_overrides };
+        Self { readable, writable }
+    }
+
+    /// Fields that are borrowed ONLY as shared (`readable \ writable`).
+    #[inline]
+    pub const fn shared_only(&self) -> FieldSet {
+        self.readable.difference(self.writable)
+    }
+
+    /// True if no fields are borrowed (`&self.{}`).
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.readable.is_empty() && self.writable.is_empty()
+    }
+
+    /// True if this is an un-narrowed whole-struct borrow (`&S` or `&mut S`).
+    #[inline]
+    pub const fn is_whole(&self) -> bool {
+        let Self { readable: FieldSet([r0, r1, r2, r3]), writable: FieldSet([w0, w1, w2, w3]) } = *self;
+        let all_r = (r0 & r1 & r2 & r3) == u64::MAX;
+        let all_w = (w0 & w1 & w2 & w3) == u64::MAX;
+        let no_w = (w0 | w1 | w2 | w3) == 0;
+        all_r && (all_w || no_w)
+    }
+
+    /// True if any field has mutable/unique access (determines ABI pointer mutability).
+    #[inline]
+    pub const fn has_writable(&self) -> bool {
+        !self.writable.is_empty()
+    }
+
+    /// True iff `self` (available view) can soundly narrow/coerce to `want` (required view):
+    /// every readable field required by `want` is readable in `self`, and every writable field
+    /// required by `want` is writable in `self`.
+    #[inline]
+    pub const fn can_narrow_to(&self, want: &Self) -> bool {
+        want.readable.is_subset_of(&self.readable) && want.writable.is_subset_of(&self.writable)
+    }
+
+    /// Exact set of fields where simultaneous views `self` and `other` on the same place conflict
+    /// under XOR mutability (`Empty` iff the two views can coexist).
+    #[inline]
+    pub const fn conflict_fields(&self, other: &Self) -> FieldSet {
+        self.writable.intersect(other.readable).union(other.writable.intersect(self.readable))
+    }
+
+    /// True iff `self` and `other` conflict on at least one field.
+    #[inline]
+    pub const fn conflicts_with(&self, other: &Self) -> bool {
+        !self.conflict_fields(other).is_empty()
+    }
+
+    /// Least upper bound (`self ∪ other`) for private-method view inference.
+    #[inline]
+    pub const fn union(&self, other: &Self) -> Self {
+        Self {
+            readable: self.readable.union(other.readable),
+            writable: self.writable.union(other.writable),
+        }
+    }
+
+    /// Check whether a single direct field access (`field`, `is_mut`) is legal inside `self`.
+    #[inline]
+    pub const fn check_field_access(&self, field: u16, is_mut: bool) -> Result<(), ViewError> {
+        if !self.readable.contains(field) {
+            return Err(ViewError::FieldOutsideView {
+                field: FieldId(Cast::<u16, u32>::widen(field)),
+                required: if is_mut { FieldPerm::Unique } else { FieldPerm::Shared },
+            });
+        }
+        if is_mut && !self.writable.contains(field) {
+            return Err(ViewError::MutatingSharedField {
+                field: FieldId(Cast::<u16, u32>::widen(field)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Encode into 64 deterministic little-endian bytes for head-record persistence.
+    #[inline]
+    pub const fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let words = [
+            self.readable.0[0],
+            self.readable.0[1],
+            self.readable.0[2],
+            self.readable.0[3],
+            self.writable.0[0],
+            self.writable.0[1],
+            self.writable.0[2],
+            self.writable.0[3],
+        ];
+        let mut i = 0;
+        while i < 8 {
+            let b = words[i].to_le_bytes();
+            let base = i * 8;
+            out[base] = b[0];
+            out[base + 1] = b[1];
+            out[base + 2] = b[2];
+            out[base + 3] = b[3];
+            out[base + 4] = b[4];
+            out[base + 5] = b[5];
+            out[base + 6] = b[6];
+            out[base + 7] = b[7];
+            i += 1;
+        }
+        out
+    }
+
+    /// Decode from 64 little-endian bytes, restoring the `writable ⊆ readable` invariant.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 64]) -> Self {
+        let mut w = [0u64; 8];
+        let mut i = 0;
+        while i < 8 {
+            let base = i * 8;
+            w[i] = u64::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+                bytes[base + 4],
+                bytes[base + 5],
+                bytes[base + 6],
+                bytes[base + 7],
+            ]);
+            i += 1;
+        }
+        Self::new(FieldSet([w[0], w[1], w[2], w[3]]), FieldSet([w[4], w[5], w[6], w[7]]))
+    }
 }
 
 /// Borrow mutability of a homogeneous partial-borrow [`PlaceViewTy`] (`&S.{...}` vs `&mut S.{...}`).
@@ -1154,5 +1381,50 @@ mod tests {
         assert!(view_a_shared.conflicts_with(&view_ab_mut));
         assert!(!view_a_shared.conflicts_with(&view_a_shared));
         assert!(!view_a_mut.conflicts_with(&view_other_struct));
+    }
+
+    #[test]
+    fn field_view_mixed_complement_narrow_conflict_and_roundtrip() {
+        // Mixed view `&S.{0, mut 1}` vs `&S.{0, mut 2}` -> compatible!
+        let v_a_mut_b = FieldView::new(FieldSet::from_fields(&[0, 1]), FieldSet::singleton(1));
+        let v_a_mut_c = FieldView::new(FieldSet::from_fields(&[0, 2]), FieldSet::singleton(2));
+        let v_a_only = FieldView::shared(FieldSet::singleton(0));
+        let v_mut_a = FieldView::unique(FieldSet::singleton(0));
+
+        assert!(!v_a_mut_b.conflicts_with(&v_a_mut_c));
+        assert_eq!(v_a_mut_b.conflict_fields(&v_a_mut_c), FieldSet::EMPTY);
+        assert!(v_a_mut_b.conflicts_with(&v_mut_a));
+        assert_eq!(v_a_mut_b.conflict_fields(&v_mut_a), FieldSet::singleton(0));
+
+        // Subtyping / narrowing:
+        assert!(FieldView::WHOLE_MUT.can_narrow_to(&v_a_mut_b));
+        assert!(!FieldView::WHOLE_SHARED.can_narrow_to(&v_a_mut_b));
+        assert!(FieldView::WHOLE_SHARED.can_narrow_to(&v_a_only));
+        assert!(v_a_mut_b.can_narrow_to(&v_a_only));
+        assert!(v_a_mut_b.can_narrow_to(&FieldView::unique(FieldSet::singleton(1))));
+        assert!(!v_a_mut_b.can_narrow_to(&v_mut_a));
+        assert!(v_a_mut_b.can_narrow_to(&FieldView::EMPTY));
+
+        // Direct field access checks:
+        assert_eq!(v_a_mut_b.check_field_access(0, false), Ok(()));
+        assert_eq!(v_a_mut_b.check_field_access(0, true), Err(ViewError::MutatingSharedField { field: FieldId(0) }));
+        assert_eq!(v_a_mut_b.check_field_access(1, true), Ok(()));
+        assert_eq!(
+            v_a_mut_b.check_field_access(2, false),
+            Err(ViewError::FieldOutsideView { field: FieldId(2), required: FieldPerm::Shared })
+        );
+
+        // Complement view `&self.{.. - 1, mut 2}` over 4 fields -> readable {0, 2, 3}, writable {2}.
+        let comp = FieldView::from_complement(4, FieldSet::singleton(1), false, FieldSet::singleton(2));
+        assert_eq!(comp.readable, FieldSet::from_fields(&[0, 2, 3]));
+        assert_eq!(comp.writable, FieldSet::singleton(2));
+        assert_eq!(comp.shared_only(), FieldSet::from_fields(&[0, 3]));
+
+        // Deterministic 64-byte roundtrip:
+        assert_eq!(FieldView::from_bytes(v_a_mut_b.to_bytes()), v_a_mut_b);
+        assert_eq!(FieldView::from_bytes(comp.to_bytes()), comp);
+        assert!(FieldView::WHOLE_SHARED.is_whole());
+        assert!(FieldView::WHOLE_MUT.is_whole());
+        assert!(!v_a_mut_b.is_whole());
     }
 }
