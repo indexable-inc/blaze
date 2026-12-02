@@ -122,6 +122,9 @@ pub enum Question {
     /// ([`World::member_unstable`]): what method and path lookup read before they take an
     /// inherent candidate.
     MemberUnstable(ItemKey, Name),
+    /// An ADT's lightweight declaration header ([`AdtHeader`]): its kind, generic count,
+    /// guaranteed-sizedness, and enum variant names, without lowering field types.
+    AdtHeader(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -163,7 +166,8 @@ impl Question {
             | Question::TypeAlias(_)
             | Question::FieldDefaults(_)
             | Question::MemberVisible(..)
-            | Question::MemberUnstable(..) => RecordKind::Item,
+            | Question::MemberUnstable(..)
+            | Question::AdtHeader(_) => RecordKind::Item,
         }
     }
 }
@@ -435,6 +439,38 @@ pub struct Adt<'w> {
     pub variants: &'w [Variant],
     pub fields: &'w [Field],
     pub types: PTys<'w>,
+}
+
+/// Variant names of an enum's [`AdtHeader`], borrowed either from declaration-only names or
+/// from full [`Variant`] rows.
+#[derive(Clone, Copy, Debug)]
+pub enum AdtVariantNames<'w> {
+    Names(&'w [Name]),
+    Variants(&'w [Variant]),
+}
+
+impl<'w> AdtVariantNames<'w> {
+    pub fn contains(self, name: Name) -> bool {
+        match self {
+            Self::Names(ns) => ns.contains(&name),
+            Self::Variants(vs) => vs.iter().any(|v| v.name == name),
+        }
+    }
+}
+
+/// An ADT's lightweight declaration header, known without lowering field types. Used for
+/// type-relative path resolution (`Self::X` / `T::X`) and guaranteed-`Sized` checks so
+/// evaluating an associated constant inside an ADT's own field types does not cycle on its
+/// fields.
+#[derive(Clone, Copy, Debug)]
+pub struct AdtHeader<'w> {
+    pub kind: AdtKind,
+    pub generics: u32,
+    /// True when the ADT is syntactically guaranteed `Sized` without lowering field types
+    /// (enum, union, empty struct, or struct whose tail field is an array, ref, raw pointer,
+    /// fn pointer, `!`, or `()`).
+    pub always_sized: bool,
+    pub variants: AdtVariantNames<'w>,
 }
 
 /// An impl's header.
@@ -1127,6 +1163,19 @@ pub trait World {
     fn member_unstable(&self, seal: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
         let (_, _, _) = (seal, container, name);
         Ok(false)
+    }
+    /// Lightweight declaration header of ADT `item` (`Question::AdtHeader`): kind, generic
+    /// count, guaranteed-sizedness, and enum variant names, without lowering field types.
+    /// DEFAULTED to delegate to `self.adt` (with `always_sized: false`) so test/toy worlds
+    /// stay unchanged; worlds over real crates (`blaze-ladder` front2) answer it from the
+    /// declaration layer (`Want::Head`) alone.
+    fn adt_header(&self, seal: Seal, item: ItemKey) -> Fetch<Option<AdtHeader<'_>>> {
+        Ok(self.adt(seal, item)?.map(|a| AdtHeader {
+            kind: a.kind,
+            generics: a.generics,
+            always_sized: false,
+            variants: AdtVariantNames::Variants(a.variants),
+        }))
     }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
     /// one batch. Answers nothing.
@@ -2418,6 +2467,13 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.record(Question::MemberUnstable(container, name), got, asked_at)
     }
 
+    /// Lightweight declaration header of ADT `item` ([`World::adt_header`]).
+    pub fn adt_header(&mut self, item: ItemKey) -> Result<Option<AdtHeader<'w>>, Stop> {
+        let asked_at = self.ask(Question::AdtHeader(item));
+        let got = self.world.adt_header(Self::seal(), item);
+        self.record(Question::AdtHeader(item), got, asked_at)
+    }
+
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug
     /// of the read-list property calls it, to show the oracle catches what the seal prevents.
     #[cfg(test)]
@@ -2640,6 +2696,28 @@ impl ContentHash for Adt<'_> {
         self.variants.hash_into(h);
         self.fields.hash_into(h);
         self.types.hash_into(h);
+    }
+}
+
+impl ContentHash for AdtHeader<'_> {
+    fn hash_into(&self, h: &mut StableHasher) {
+        h.tag(self.kind as u8);
+        h.u32(self.generics);
+        h.tag(u8::from(self.always_sized));
+        match self.variants {
+            AdtVariantNames::Names(ns) => {
+                h.u64(ns.len() as u64);
+                for &n in ns {
+                    h.u64(n.0);
+                }
+            }
+            AdtVariantNames::Variants(vs) => {
+                h.u64(vs.len() as u64);
+                for v in vs {
+                    h.u64(v.name.0);
+                }
+            }
+        }
     }
 }
 

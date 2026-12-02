@@ -101,6 +101,7 @@ pub const fn reads_a_head(kind: FactKind) -> bool {
             | FactKind::TypeAlias
             | FactKind::MemberVisible
             | FactKind::MemberUnstable
+            | FactKind::AdtHeader
     )
 }
 

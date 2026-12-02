@@ -1168,10 +1168,9 @@ fn coherence_wants<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, 
         Ask::Inherent(shape) => (None, shape),
     };
     let nominal = match shape {
-        // An ADT's field length can itself name one of its inherent constants.
-        // The declaration already supplies its marks before those fields have types.
-        Shape::Adt(k) if matches!(ask, Ask::Inherent(_)) => facts.library(keys, k).map(Want::Head),
-        Shape::Adt(k) => facts.library(keys, k).map(Want::Adt),
+        // An ADT's field length can itself name one of its inherent or trait associated constants.
+        // The declaration (`Want::Head`) already supplies its marks before those fields have types.
+        Shape::Adt(k) => facts.library(keys, k).map(Want::Head),
         Shape::Dynamic(Some(k)) if matches!(ask, Ask::Inherent(_)) => facts.library(keys, k).map(Want::Head),
         _ => None,
     };

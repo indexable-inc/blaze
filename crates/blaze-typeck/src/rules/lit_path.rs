@@ -400,12 +400,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if by_self && !seg.has_args && let Some(t) = self.impl_self_ty(cause)? {
                     t
                 } else {
-                    let Some(adt) = self.reads.adt(k)? else {
+                    let Some(hdr) = self.reads.adt_header(k)? else {
                         self.diag(DiagCode::UnresolvedPath, at, About::path(last_name));
                         return Ok(self.common.err);
                     };
                     let args = if by_self {
-                        if adt.generics == 0 {
+                        if hdr.generics == 0 {
                             // An ADT with no generic parameters has one argument list, the empty
                             // one, so `Self` needs nothing from an impl: the body may be in none.
                             // front2's anonymous constant `[u8; Self::BYTES]` of an `impl L` (anon.rs
@@ -419,7 +419,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                     } else {
-                        self.explicit_args(at, Some(segs[consumed - 1]), k, 0, adt.generics)?
+                        self.explicit_args(at, Some(segs[consumed - 1]), k, 0, hdr.generics)?
                     };
                     // `Self::A`, `Alias::A`: a variant of the enum the prefix names, in an
                     // expression or a pattern, before any associated item of that name (rustc's
@@ -428,7 +428,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // name through `Self` or an alias, so either order types such a program alike).
                     // Without arguments on its segment the variant is found by
                     // [`Self::assoc_value`], as through any type-relative path.
-                    if adt.kind == crate::world::AdtKind::Enum && seg.has_args {
+                    if hdr.kind == crate::world::AdtKind::Enum
+                        && seg.has_args
+                        && hdr.variants.contains(seg.name)
+                        && let Some(adt) = self.reads.adt(k)?
+                    {
                         if let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) {
                             let (vkey, ctor) = (v.key, v.ctor);
                             let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
@@ -1006,10 +1010,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// type"), for which the checker has no code: refused by name.
     fn type_relative_variant(&mut self, at: At, self_ty: Ty, seg: Segment) -> Result<Option<Ty>, Stop> {
         let TyView::Adt(k, args) = self.view(self_ty) else { return Ok(None) };
-        let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
-        if adt.kind != crate::world::AdtKind::Enum {
+        let Some(hdr) = self.reads.adt_header(k)? else { return Ok(None) };
+        if hdr.kind != crate::world::AdtKind::Enum || !hdr.variants.contains(seg.name) {
             return Ok(None);
         }
+        let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
         let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) else { return Ok(None) };
         if seg.has_args {
             return Err(CheckError::Unported("generic arguments on a variant named through a type-relative path (E0109)").into());
