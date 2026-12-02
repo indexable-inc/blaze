@@ -38,6 +38,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
+    alias::provably_noalias_bases,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, each, filled, for_each_use, push_bin_emit,
         push_br_emit, push_emit_val, push_icmp_emit, push_jump_emit, push_unary_emit,
@@ -48,7 +49,7 @@ use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
-    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
+    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigId, SigRec},
     op::{Field, Layout},
     verify,
 };
@@ -609,57 +610,6 @@ fn is_nonvolatile_scalar_store(view: &View<'_>, inst: usize) -> bool {
 #[inline]
 fn is_assoc_int_reduction_op(op: Op, ty: Ty) -> bool {
     ty.is_scalar() && ty.is_int() && matches!(op, Op::Add | Op::Xor | Op::Or | Op::And)
-}
-
-/// Strips up to 8 nested `Op::PtrAdd` operations to recover a pointer's root object.
-fn ptr_root(view: &View<'_>, mut ptr: u32) -> u32 {
-    for _ in 0..8 {
-        let pi = to_idx(ptr);
-        if view.op(pi) == Op::PtrAdd {
-            ptr = at_u32(view.extra, to_idx(at_u32(view.data, pi)));
-        } else {
-            break;
-        }
-    }
-    ptr
-}
-
-/// True iff pointer roots `a` and `b` are provably non-aliasing:
-/// - distinct local stack slots (`Op::SlotAddr`),
-/// - one local stack slot (`Op::SlotAddr`) and one entry-block parameter (`Op::Param`), or
-/// - distinct entry-block parameters where at least one carries `ParamFactsRec::NOALIAS`.
-fn provably_noalias_bases(view: &View<'_>, a: u32, b: u32) -> bool {
-    let ra = ptr_root(view, a);
-    let rb = ptr_root(view, b);
-    if ra == rb {
-        return false;
-    }
-    let ai = to_idx(ra);
-    let bi = to_idx(rb);
-    let a_slot = view.op(ai) == Op::SlotAddr;
-    let b_slot = view.op(bi) == Op::SlotAddr;
-    if a_slot && b_slot {
-        return at_u32(view.data, ai) != at_u32(view.data, bi);
-    }
-    let entry_params = view.params(Block(0));
-    let a_param = view.op(ai) == Op::Param && ai >= entry_params.start && ai < entry_params.end;
-    let b_param = view.op(bi) == Op::Param && bi >= entry_params.start && bi < entry_params.end;
-    if (a_slot && b_param) || (b_slot && a_param) {
-        return true;
-    }
-    if a_param && b_param {
-        let sig = view.sig(SigId(view.head.sig));
-        let pa = ai - entry_params.start;
-        let pb = bi - entry_params.start;
-        let has_noalias = |p_idx: usize| -> bool {
-            sig.params
-                .get(p_idx)
-                .and_then(|p| view.facts(p))
-                .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0)
-        };
-        return has_noalias(pa) || has_noalias(pb);
-    }
-    false
 }
 
 /// Checks whether `off_v` is `iv`, `iv << k`, or `iv * c` (for constant `c >= 1`), proving distinct

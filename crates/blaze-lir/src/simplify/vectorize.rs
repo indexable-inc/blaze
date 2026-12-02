@@ -32,6 +32,8 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
+    alias::{LoopExtent, LoopMemAccess, provably_noalias_bases, provably_noalias_loop_accesses},
+    bce_hoist::{AssumeRel, collect_dominating_assumes, extract_assume_rels},
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val, filled,
         for_each_operand_use, for_each_use, map_data_val, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
@@ -41,6 +43,7 @@ use super::{
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     func::BlockKind,
     verify,
 };
@@ -169,6 +172,8 @@ struct UnitStrideMem {
     mem_shift: u32,
     /// Vector type `<lanes x mem_ty>` loaded or stored per vector step.
     mem_vec_ty: Ty,
+    /// `true` when the in-loop `Op::PtrAdd` producing this access carries `Flags::INBOUNDS`.
+    inner_inbounds: bool,
 }
 
 struct VecLoopPlan<A: Allocator> {
@@ -1310,6 +1315,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                             | Op::Select
                             | Op::Iconst
                             | Op::IconstWide
+                            | Op::Assume
                     )
                 {
                     header_simple = false;
@@ -1937,6 +1943,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     break;
                 };
                 set_at(&mut is_mem_inst, inst, true);
+                let inner_inbounds = view.op(to_idx(ptr)) == Op::PtrAdd
+                    && Flags(at(view.flags, to_idx(ptr))).contains(Flags::INBOUNDS);
                 loads.push(UnitStrideMem {
                     inst: to_u32(inst),
                     base,
@@ -1947,6 +1955,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     mem_ty,
                     mem_shift,
                     mem_vec_ty,
+                    inner_inbounds,
                 });
             } else if op == Op::Store {
                 let idx = to_idx(at(view.data, inst));
@@ -1986,6 +1995,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     break;
                 };
                 set_at(&mut is_mem_inst, inst, true);
+                let inner_inbounds = view.op(to_idx(ptr)) == Op::PtrAdd
+                    && Flags(at(view.flags, to_idx(ptr))).contains(Flags::INBOUNDS);
                 stores.push(UnitStrideMem {
                     inst: to_u32(inst),
                     base,
@@ -1996,6 +2007,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     mem_ty,
                     mem_shift,
                     mem_vec_ty,
+                    inner_inbounds,
                 });
             }
         }
@@ -2319,21 +2331,62 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
         }
 
         // Static aliasing check for stores against loads and against other stores:
-        // - Same `(base, row_idx_off)` load+store is safe ONLY for in-place `a[i] = f(a[i])` where
-        //   the load precedes the store at the exact same width and constant offset.
-        // - Two stores sharing `(base, row_idx_off)` are rejected statically.
-        // - Distinct-base pairs are guarded at runtime in `vec_pre` (capped at 16 pairs).
+        // - Same `(base, row_idx_off)` load+store is safe for in-place `a[i] = f(a[i])` where the
+        //   load precedes the store at the exact same width and constant offset, OR when dominating
+        //   `Op::Assume`s prove constant-offset disjointness (`|off_a - off_b| >= access_extent`).
+        // - Two stores sharing `(base, row_idx_off)` are accepted only when proven disjoint.
+        // - Distinct-base pairs not already proven `NoAlias` are guarded at runtime in `vec_pre`
+        //   (capped at 16 runtime guard pairs).
         if !stores.is_empty() {
+            let mut pre_assumes: Option<Vec<AssumeRel, A>> = None;
+            let loop_extent = extract_loop_extent_parts(view, iv_kind, iv_init, bound);
+            let pre_blk = Block(preheader);
+            let mut pair_noalias = |a: &UnitStrideMem, b: &UnitStrideMem| -> bool {
+                if provably_noalias_bases(view, a.base, b.base) {
+                    return true;
+                }
+                let assumes = pre_assumes.get_or_insert_with(|| {
+                    let cfg = CfgAnalysis::build(view, alloc);
+                    let mut rels = collect_dominating_assumes(view, &cfg, preheader, alloc);
+                    if let PreTerm::Br { cond, header_is_then, .. } = pre_term_kind {
+                        extract_assume_rels(view, cond, header_is_then, &mut rels);
+                    }
+                    rels
+                });
+                provably_noalias_loop_accesses(
+                    view,
+                    LoopMemAccess {
+                        base: a.base,
+                        row_idx_off: a.row_idx_off,
+                        const_off: i64::from(a.const_off),
+                        elem_bytes: 1u64 << a.mem_shift,
+                        inner_inbounds: a.inner_inbounds,
+                    },
+                    LoopMemAccess {
+                        base: b.base,
+                        row_idx_off: b.row_idx_off,
+                        const_off: i64::from(b.const_off),
+                        elem_bytes: 1u64 << b.mem_shift,
+                        inner_inbounds: b.inner_inbounds,
+                    },
+                    loop_extent,
+                    assumes.as_slice(),
+                    vi.as_ref(),
+                    pre_blk,
+                )
+            };
             let mut alias_unsafe = false;
             let mut alias_pairs = 0usize;
             for (si, st) in stores.iter().enumerate() {
                 for ld in &loads {
                     if ld.base == st.base && ld.row_idx_off == st.row_idx_off {
-                        if ld.mem_shift != st.mem_shift || ld.const_off != st.const_off || ld.inst >= st.inst {
+                        if (ld.mem_shift != st.mem_shift || ld.const_off != st.const_off || ld.inst >= st.inst)
+                            && !pair_noalias(st, ld)
+                        {
                             alias_unsafe = true;
                             break;
                         }
-                    } else {
+                    } else if !pair_noalias(st, ld) {
                         alias_pairs += 1;
                     }
                 }
@@ -2342,10 +2395,13 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                 }
                 for st2 in stores.iter().skip(si + 1) {
                     if st.base == st2.base && st.row_idx_off == st2.row_idx_off {
-                        alias_unsafe = true;
-                        break;
+                        if !pair_noalias(st, st2) {
+                            alias_unsafe = true;
+                            break;
+                        }
+                    } else if !pair_noalias(st, st2) {
+                        alias_pairs += 1;
                     }
-                    alias_pairs += 1;
                 }
                 if alias_unsafe || alias_pairs > 16 {
                     alias_unsafe = true;
@@ -2508,54 +2564,56 @@ fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u3
     push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx, 0)
 }
 
-/// Returns `true` when `a` and `b` trace through `Op::PtrAdd` chains to provably non-aliasing
-/// root objects: either distinct local `Op::SlotAddr`s, or distinct entry-block `Op::Param`s
-/// where at least one carries `ParamFactsRec::NOALIAS` (Rust `&mut` / C `restrict`).
-fn provably_noalias_bases(view: &View<'_>, mut a: u32, mut b: u32) -> bool {
-    for _ in 0..8 {
-        let ai = to_idx(a);
-        if view.op(ai) == Op::PtrAdd {
-            a = at(view.extra, to_idx(at(view.data, ai)));
-        } else {
-            break;
+/// Extracts an element-count upper bound for [`LoopExtent`] from `(iv_kind, iv_init, bound)`:
+/// directly `bound` for counted loops, or `n` when a pointer-IV loop's end pointer is
+/// `PtrAdd[INBOUNDS](iv_init, n << ptr_shift)` / `n * (1 << ptr_shift)`.
+fn extract_loop_extent_parts(view: &View<'_>, iv_kind: IvKind, iv_init: u32, bound: u32) -> LoopExtent {
+    match iv_kind {
+        IvKind::Counted { .. } => LoopExtent {
+            iv_init,
+            bound,
+            is_signed: false,
+        },
+        IvKind::Pointer { ptr_shift } => {
+            let bound = inbounds_ptr_byte_offset(view, iv_init, bound)
+                .and_then(|byte_off| {
+                    if ptr_shift == 0 {
+                        return Some(byte_off);
+                    }
+                    let bi = to_idx(byte_off);
+                    match view.op(bi) {
+                        Op::Shl => {
+                            let pos = to_idx(at(view.data, bi));
+                            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+                            (const_u64(view, to_idx(r)) == Some(u64::from(ptr_shift))).then_some(l)
+                        }
+                        Op::Mul => {
+                            let pos = to_idx(at(view.data, bi));
+                            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+                            let stride = 1u64 << ptr_shift;
+                            if const_u64(view, to_idx(r)) == Some(stride) {
+                                Some(l)
+                            } else if const_u64(view, to_idx(l)) == Some(stride) {
+                                Some(r)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or(NONE);
+            LoopExtent {
+                iv_init: NONE,
+                bound,
+                is_signed: false,
+            }
         }
     }
-    for _ in 0..8 {
-        let bi = to_idx(b);
-        if view.op(bi) == Op::PtrAdd {
-            b = at(view.extra, to_idx(at(view.data, bi)));
-        } else {
-            break;
-        }
-    }
-    if a == b {
-        return false;
-    }
-    let ai = to_idx(a);
-    let bi = to_idx(b);
-    if view.op(ai) == Op::SlotAddr && view.op(bi) == Op::SlotAddr {
-        return at(view.data, ai) != at(view.data, bi);
-    }
-    let entry_params = view.params(Block(0));
-    if view.op(ai) == Op::Param
-        && view.op(bi) == Op::Param
-        && ai >= entry_params.start
-        && ai < entry_params.end
-        && bi >= entry_params.start
-        && bi < entry_params.end
-    {
-        let sig = view.sig(crate::func::SigId(view.head.sig));
-        let pa = ai - entry_params.start;
-        let pb = bi - entry_params.start;
-        let has_noalias = |p_idx: usize| -> bool {
-            sig.params
-                .get(p_idx)
-                .and_then(|p| view.facts(p))
-                .is_some_and(|f| (f.bits & crate::func::ParamFactsRec::NOALIAS) != 0)
-        };
-        return has_noalias(pa) || has_noalias(pb);
-    }
-    false
+}
+
+fn extract_loop_extent(view: &View<'_>, plan: &VecLoopPlan<impl Allocator>) -> LoopExtent {
+    extract_loop_extent_parts(view, plan.iv_kind, plan.iv_init, plan.bound)
 }
 
 struct PrefixScanPlan<A: Allocator> {
@@ -2763,6 +2821,7 @@ fn find_prefix_scan_loop<A: Allocator + Copy>(
                             | Op::Select
                             | Op::Iconst
                             | Op::IconstWide
+                            | Op::Assume
                     )
                 {
                     header_simple = false;
@@ -3933,6 +3992,42 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     addr
                 };
 
+                // Lazily collect dominating `Op::Assume`s (and any preheader `Br` condition into
+                // the loop header) only when at least one `(store, load)` or `(store, store)` pair
+                // is not already proven disjoint by `provably_noalias_bases`.
+                let mut pre_assumes: Option<Vec<AssumeRel, A>> = None;
+                let loop_extent = extract_loop_extent(&view, &plan);
+                let pre_blk = Block(plan.preheader);
+                let mem_to_access = |m: &UnitStrideMem| LoopMemAccess {
+                    base: m.base,
+                    row_idx_off: m.row_idx_off,
+                    const_off: i64::from(m.const_off),
+                    elem_bytes: 1u64 << m.mem_shift,
+                    inner_inbounds: m.inner_inbounds,
+                };
+                let mut is_pair_noalias = |a: &UnitStrideMem, b: &UnitStrideMem| -> bool {
+                    if provably_noalias_bases(&view, a.base, b.base) {
+                        return true;
+                    }
+                    let assumes = pre_assumes.get_or_insert_with(|| {
+                        let cfg = CfgAnalysis::build(&view, alloc);
+                        let mut rels = collect_dominating_assumes(&view, &cfg, plan.preheader, alloc);
+                        if let PreTerm::Br { cond, header_is_then, .. } = plan.pre_term {
+                            extract_assume_rels(&view, cond, header_is_then, &mut rels);
+                        }
+                        rels
+                    });
+                    provably_noalias_loop_accesses(
+                        &view,
+                        mem_to_access(a),
+                        mem_to_access(b),
+                        loop_extent,
+                        assumes.as_slice(),
+                        vi.as_ref(),
+                        pre_blk,
+                    )
+                };
+
                 // Guard every `(store, load)` pair that is not identical in-place or provably noalias.
                 for (sidx, st) in plan.stores.iter().enumerate() {
                     let st_eff = pre_store_eff_bases.get(sidx).copied().unwrap_or(EmitVal::New(NONE));
@@ -3942,7 +4037,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                             && ld.mem_shift == st.mem_shift
                             && ld.const_off == st.const_off
                             && ld.inst < st.inst)
-                            || provably_noalias_bases(&view, st.base, ld.base)
+                            || is_pair_noalias(st, ld)
                         {
                             continue;
                         }
@@ -3997,7 +4092,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         let Some(&st2) = plan.stores.get(sidx2) else {
                             continue;
                         };
-                        if provably_noalias_bases(&view, st.base, st2.base) {
+                        if is_pair_noalias(st, &st2) {
                             continue;
                         }
                         let st2_eff = pre_store_eff_bases.get(sidx2).copied().unwrap_or(EmitVal::New(NONE));

@@ -14,6 +14,7 @@ use core::fmt;
 
 use crate::{BuildError, VerifyError};
 
+pub mod alias;
 pub mod amac;
 pub mod bce;
 pub mod bce_hoist;
@@ -51,6 +52,11 @@ pub mod validate;
 pub mod value_info;
 pub mod vectorize;
 
+pub use alias::{
+    BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
+    may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
+    provably_noalias_loop_accesses, provably_noalias_loop_accesses_with_escape, ptr_root,
+};
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};

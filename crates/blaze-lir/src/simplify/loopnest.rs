@@ -19,6 +19,8 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
+    alias::{LoopExtent, LoopMemAccess, provably_noalias_loop_accesses_with_escape},
+    bce_hoist::collect_dominating_assumes,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
         for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
@@ -27,6 +29,7 @@ use super::{
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     verify,
 };
 
@@ -340,23 +343,6 @@ fn compute_non_escaping_slots<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -
     non_esc
 }
 
-/// Returns true if two loop-invariant pointer bases are guaranteed never to alias.
-fn bases_provably_disjoint(view: &View<'_>, a: u32, b: u32, non_esc: &[bool]) -> bool {
-    if a == b {
-        return false;
-    }
-    let ai = to_idx(a);
-    let bi = to_idx(b);
-    let sa = if view.op(ai) == Op::SlotAddr { Some(at_u32(view.data, ai)) } else { None };
-    let sb = if view.op(bi) == Op::SlotAddr { Some(at_u32(view.data, bi)) } else { None };
-    match (sa, sb) {
-        (Some(x), Some(y)) => x != y,
-        (Some(x), None) => at_bool(non_esc, to_idx(x)),
-        (None, Some(y)) => at_bool(non_esc, to_idx(y)),
-        (None, None) => false,
-    }
-}
-
 /// Checks whether `inst` computes `iv + 1` or `1 + iv`.
 fn is_step_one(view: &View<'_>, inst: u32, iv: u32) -> bool {
     let i = to_idx(inst);
@@ -497,6 +483,7 @@ struct IndexedAccess {
     const_off: i32,
     ty: Ty,
     store_val: u32,
+    inner_inbounds: bool,
 }
 
 /// Peels `iv`, `Zext(iv)`, `Shl(iv, s)`, or `Mul(iv, k)` iteratively to extract element byte stride.
@@ -591,6 +578,7 @@ fn match_indexed_access(
         const_off,
         ty,
         store_val,
+        inner_inbounds: view.flags(pi).contains(Flags::INBOUNDS),
     })
 }
 
@@ -704,6 +692,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
     }
     let (preds, inst_block) = build_cfg_info(view, alloc);
     let non_esc = compute_non_escaping_slots(view, alloc);
+    let cfg = CfgAnalysis::build(view, *alloc);
 
     for h1 in 1..blocks {
         let header1 = to_u32(h1);
@@ -907,6 +896,34 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             continue;
         }
 
+        // Collect dominating `Op::Assume`s at `pre1` so `Soa` disjoint columns (`base + k1 * cap`
+        // vs `base + k2 * cap` with `len <= cap`) and constant-offset disjoint ranges prove `NoAlias`.
+        let pre1_assumes = collect_dominating_assumes(view, &cfg, pre1, *alloc);
+        let loop_extent = LoopExtent {
+            iv_init: loop1.iv_init,
+            bound: loop1.bound,
+            is_signed: loop1.is_signed,
+        };
+        let to_loop_acc = |acc: &IndexedAccess| LoopMemAccess {
+            base: acc.base,
+            row_idx_off: None,
+            const_off: i64::from(acc.const_off),
+            elem_bytes: acc.elem_bytes,
+            inner_inbounds: acc.inner_inbounds,
+        };
+        let accesses_disjoint = |a: &IndexedAccess, b: &IndexedAccess| -> bool {
+            provably_noalias_loop_accesses_with_escape::<A>(
+                view,
+                to_loop_acc(a),
+                to_loop_acc(b),
+                loop_extent,
+                pre1_assumes.as_slice(),
+                None,
+                Block(pre1),
+                |s| at_bool(&non_esc, to_idx(s)),
+            )
+        };
+
         // Check store-to-store aliasing inside `body1` (ensure each forwarded store is never
         // overwritten by another store in `body1`).
         let mut s1_disjoint = true;
@@ -918,7 +935,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 let Some(sj) = stores1.get(j) else {
                     continue;
                 };
-                if !bases_provably_disjoint(view, si.base, sj.base, &non_esc) {
+                if !accesses_disjoint(si, sj) {
                     s1_disjoint = false;
                     break;
                 }
@@ -948,7 +965,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 set_at(&mut forward, to_idx(l2.inst), sv);
             } else {
                 for s1 in &stores1 {
-                    if !bases_provably_disjoint(view, l2.base, s1.base, &non_esc) {
+                    if !accesses_disjoint(l2, s1) {
                         mem_legal = false;
                         break;
                     }
