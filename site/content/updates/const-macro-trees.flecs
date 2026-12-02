@@ -18,14 +18,14 @@ site {
         P what("`const_ast::quote!` writes the tree from Rust you would write by hand. `#name` splices a part of the input.")
         Code derive("rust", `
           #[proc_macro_derive(Named)]
-          pub const fn named(item: &const_ast::Item) -> const_ast::Output {
+          pub const fn named(item: &const_ast::Item) -> const_ast::Output \{
               let mut built = const_ast::Builder::new(const_ast::Span::mixed_site());
               let b = &mut built;
-              let Some(name) = (match item.as_adt() { Some(adt) => adt.name(), None => None }) else {
+              let Some(name) = (match item.as_adt() \{ Some(adt) => adt.name(), None => None }) else \{
                   panic!("Named derives a struct, an enum or a union")
               };
               const_ast::quote!(b, items =>
-                  impl crate::Named for #name { const NAME: &str = stringify!(#name); }
+                  impl crate::Named for #name \{ const NAME: &str = stringify!(#name); }
               );
               built.finish(const_ast::Entry::Items)
           }
@@ -46,10 +46,6 @@ site {
       Step source("Where it comes from") {
         Dim where("Behind `experimental = [\"const-macros\"]` in canary since v0.20261112.0. The design: [docs/future/const-macros.md](https://github.com/indexable-inc/blaze/blob/main/docs/future/const-macros.md).")
       }
-    }
-
-    with (Requires, "site.updates.const-macros") {
-      "const-macro-trees" {}
     }
   }
 }
