@@ -1923,6 +1923,7 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
                 None
             };
             let facts = store.stretch_facts.take().unwrap_or_else(|| blaze_typeck::infer::FactCache::new_in(hold.heads_alloc));
+            store.stretch_facts_crate = None;
             let status = store.end_body_reuse(hold.snapshot, &mut keys);
             let rollovers_before = hold.ss.rollovers();
             hold.ss.put_back(
@@ -1961,6 +1962,7 @@ fn detach_and_reset_reuse<'v, 'n, 'w>(
     }
     drop(bucket_index);
     let _ = store.stretch_facts.take();
+    store.stretch_facts_crate = None;
     let _ = store.end_body_reuse(snapshot, &mut keys);
     drop(store);
     drop(keys);
@@ -2059,6 +2061,7 @@ fn body_world<'v, 'n, 'w, 's>(
                 (None, false)
             };
             store.stretch_facts = Some(facts);
+            store.stretch_facts_crate = facts_crate;
             let snapshot = store.begin_body_reuse(world_alloc, &mut keys);
             let front = Front2 { names: view, resolver: crate::resolve::Paths { names: view }, texts: Texts::empty(), keys, index, frame: frame.frame };
             let world = blaze_own::Box::new_in(ProjectWorld::over_with_store(front, store, buckets, frame.prepared, world_alloc), alloc);

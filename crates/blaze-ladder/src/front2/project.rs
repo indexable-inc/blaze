@@ -1227,13 +1227,6 @@ const MAX_INST_TY_DEPTH: usize = 8;
 /// (rule 18: bounds polymorphic recursion).
 const MAX_INSTS_PER_ITEM: usize = 64;
 
-struct CachedEffectBody<'a> {
-    body: blaze_body::Body<Alloc<'a>>,
-    /// Owned portable type table for callee bodies (`None` for closures inside the root body,
-    /// which reuse the root `Checked`'s table directly).
-    tys: Option<blaze_typeck::PortableTys<'static>>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct ResolvedCallKey {
     caller: super::effects_driver::EffectInst,
@@ -1333,6 +1326,21 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
 
     fn is_in_core(&self, lib: LibKey) -> bool {
         self.core_prefix == Some(lib.crate_prefix())
+    }
+
+    fn is_in_core_item(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> bool {
+        self.is_in_core(lib)
+            || self.r.store.locals.head(key).is_some_and(|local| self.is_in_core(local.module))
+    }
+
+    fn item_written_name(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> Option<&str> {
+        if let Some(local) = self.r.store.locals.head(key)
+            && let Some(enclosing) = self.r.store.locals.body(local.enclosing)
+            && let Some(row) = enclosing.rows.iter().find(|row| row.key == local.lib)
+        {
+            return Some(&row.name);
+        }
+        super::consts::written_name(self.r.names, lib)
     }
 
     fn is_in_core_or_alloc(&self, lib: LibKey) -> bool {
@@ -1494,7 +1502,8 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
                 }
                 _ => {}
             }
-            if let Some(row) = super::consts::written_name(self.r.names, head.lib)
+            if let Some(row) = self
+                .item_written_name(key, head.lib)
                 .and_then(blaze_effects::intrinsic_effect_row)
             {
                 return Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }));
@@ -1509,6 +1518,19 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
                 | ItemRow::Trusted { bound: row, .. } => Target::Row { row, from: RowFrom::Trusted },
                 _ if is_allocator => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Bound },
                 _ if is_method => Target::Unseen(Unseen::Generic),
+                _ if (head.header.abi == blaze_typeck::Abi::LlvmIntrinsic || self.is_in_core_item(key, head.lib))
+                    && let Some(row) = self
+                        .item_written_name(key, head.lib)
+                        .and_then(blaze_effects::core_arch_intrinsic_effect_row) =>
+                {
+                    Target::Row { row, from: RowFrom::Intrinsic }
+                }
+                _ if let Some(row) = self
+                    .item_written_name(key, head.lib)
+                    .and_then(blaze_effects::foreign_effect_row) =>
+                {
+                    Target::Row { row, from: RowFrom::Foreign }
+                }
                 _ => Target::Unseen(Unseen::Foreign),
             }));
         }
@@ -1813,7 +1835,8 @@ struct ProjectEffectBodies<'b, 'n, 'a> {
     root_inst: super::effects_driver::EffectInst,
     root_body: Option<&'b blaze_body::Body<Alloc<'a>>>,
     root_tys: blaze_typeck::PTys<'b>,
-    cached: &'b blaze_hash::HashMap<super::effects_driver::EffectInst, CachedEffectBody<'a>, Alloc<'a>>,
+    cached: &'b blaze_hash::HashMap<super::effects_driver::EffectInst, blaze_body::Body<Alloc<'a>>, Alloc<'a>>,
+    owner_tys: &'b blaze_hash::HashMap<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>, Alloc<'a>>,
     failed_bodies: &'b blaze_hash::HashSet<super::effects_driver::EffectInst, Alloc<'a>>,
     store: &'b Store<'n>,
 }
@@ -1855,10 +1878,10 @@ impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_,
         let Some(entry) = self.cached.get(&body_key) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
         };
-        let Ok(verified) = blaze_body::verify(&entry.body) else {
+        let Ok(verified) = blaze_body::verify(entry) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
         };
-        let tys = match &entry.tys {
+        let tys = match self.owner_tys.get(&body_key.owner_key()) {
             Some(t) => t.view(),
             None => self.root_tys,
         };
@@ -2637,6 +2660,24 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
     alloc: Alloc<'a>,
 ) {
+    // Isolate stretch-reused `FactCache` across the entire effect check so transitive callee
+    // `check_body` calls (often in `core`/`alloc`/deps) never read or pollute the root stretch's
+    // crate-scoped `FactCache`.
+    let saved_facts = r.store.stretch_facts.take();
+    let saved_facts_crate = r.store.stretch_facts_crate.take();
+    run_effect_check_inner(r, prepared, body, done, diagnostics, alloc);
+    r.store.stretch_facts = saved_facts;
+    r.store.stretch_facts_crate = saved_facts_crate;
+}
+
+fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    prepared: &Prepares<'n>,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    alloc: Alloc<'a>,
+) {
     use super::effects_driver::{
         EffectCheckOutcome, EffectInst, EffectNeed, FnEffectSummary, check_body_effects_with_solver,
     };
@@ -2674,7 +2715,10 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     let mut solver = blaze_effects::Solver::new(alloc);
     let mut last_need: Option<EffectNeed> = None;
     let mut root_body: Option<blaze_body::Body<Alloc<'a>>> = None;
-    let mut cached_bodies: blaze_hash::HashMap<EffectInst, CachedEffectBody<'a>, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
+    let mut cached_bodies: blaze_hash::HashMap<EffectInst, blaze_body::Body<Alloc<'a>>, Alloc<'a>> =
+        blaze_hash::HashMap::new_in(alloc);
+    let mut cached_owner_tys: blaze_hash::HashMap<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>, Alloc<'a>> =
+        blaze_hash::HashMap::new_in(alloc);
     let mut failed_heads: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
     let mut failed_adts: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
     let mut failed_statics: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
@@ -2735,6 +2779,7 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                 root_body: root_body.as_ref(),
                 root_tys: done.types.view(),
                 cached: &cached_bodies,
+                owner_tys: &cached_owner_tys,
                 failed_bodies: &failed_bodies,
                 store: &r.store,
             };
@@ -2817,9 +2862,10 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                 let caller_ir_and_tys = if caller == root_inst {
                     root_body.as_ref().and_then(|ir| blaze_body::verify(ir).ok()).map(|v| (v, done.types.view()))
                 } else {
-                    cached_bodies.get(&caller.unspecialized()).and_then(|entry| {
-                        let v = blaze_body::verify(&entry.body).ok()?;
-                        let t = entry.tys.as_ref().map_or(done.types.view(), |pt| pt.view());
+                    let caller_key = caller.unspecialized();
+                    cached_bodies.get(&caller_key).and_then(|entry| {
+                        let v = blaze_body::verify(entry).ok()?;
+                        let t = cached_owner_tys.get(&caller_key.owner_key()).map_or(done.types.view(), |pt| pt.view());
                         Some((v, t))
                     })
                 };
@@ -2915,7 +2961,7 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                     let closure_expr = done.closures.column::<0>().get(ordinal as usize).copied();
                     match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
                         Some(Ok(ir)) if blaze_body::verify(&ir).is_ok() => {
-                            cached_bodies.insert(body_key, CachedEffectBody { body: ir, tys: None });
+                            cached_bodies.insert(body_key, ir);
                         }
                         Some(Err(EffectLowerError::Lower(err))) => {
                             diagnostics.push(BodyDiagnostic {
@@ -2959,32 +3005,58 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                 } else {
                     None
                 };
-                let materialized = target.and_then(|t| {
-                    let callee_body = lower_made(r, prepared, t).ok()?;
-                    let callee_view = callee_body.lowered.view();
-                    let spell = Spelling::of(&callee_view).ok()?;
-                    let scope = callee_body.scope(&spell);
-                    let callee_done = super::check::check_body(r, &callee_body, &scope).ok()?;
-                    if !callee_done.diags.is_empty() {
-                        return None;
-                    }
-                    let closure_expr = match body_key {
-                        EffectInst::Item { .. } => None,
-                        EffectInst::Closure { ordinal, .. } => Some(*callee_done.closures.column::<0>().get(ordinal as usize)?),
-                    };
-                    let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc).ok()?;
-                    blaze_body::verify(&ir).ok()?;
-                    Some(CachedEffectBody { body: ir, tys: Some(callee_done.types) })
-                });
+                let materialized: Result<blaze_body::Body<Alloc<'a>>, &'static str> = match target {
+                    None => Err("no lowering target for callee owner"),
+                    Some(t) => (|| {
+                        let callee_body = lower_made(r, prepared, t).map_err(|_| "lower_made failed")?;
+                        let callee_view = callee_body.lowered.view();
+                        let spell = Spelling::of(&callee_view).map_err(|_| "spelling failed")?;
+                        let scope = callee_body.scope(&spell);
+                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(|_| "callee check_body failed")?;
+                        if !callee_done.diags.is_empty() {
+                            return Err("callee typeck produced diagnostics");
+                        }
+                        let closure_expr = match body_key {
+                            EffectInst::Item { .. } => None,
+                            EffectInst::Closure { ordinal, .. } => {
+                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or("closure ordinal out of range")?)
+                            }
+                        };
+                        let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc)
+                            .map_err(|_| "lower_effect_ir failed")?;
+                        blaze_body::verify(&ir).map_err(|_| "effect IR verify failed")?;
+                        // Pre-lower and cache every closure of this callee owner in the same pass
+                        // so `EffectInst::Closure` requests never need to re-lower or re-check the
+                        // owner body a second time.
+                        if matches!(body_key, EffectInst::Item { .. }) {
+                            for (ord, &expr) in callee_done.closures.column::<0>().iter().enumerate() {
+                                if let Ok(ord_u32) = u32::try_from(ord) {
+                                    let closure_key = EffectInst::closure(owner_key, ord_u32);
+                                    if !cached_bodies.contains_key(&closure_key)
+                                        && let Ok(cir) = lower_effect_ir(r, &callee_body, &callee_done, Some(expr), alloc)
+                                        && blaze_body::verify(&cir).is_ok()
+                                    {
+                                        cached_bodies.insert(closure_key, cir);
+                                    }
+                                }
+                            }
+                        }
+                        cached_owner_tys.insert(owner_key, callee_done.types);
+                        Ok(ir)
+                    })(),
+                };
                 match materialized {
-                    Some(entry) => {
+                    Ok(entry) => {
                         cached_bodies.insert(body_key, entry);
                     }
-                    None => {
+                    Err(why) => {
                         if matches!(body_key, EffectInst::Closure { .. }) {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: AString::from_str_in("effect check could not materialize callee closure body", alloc),
+                                text: blaze_own::format_in!(
+                                    alloc,
+                                    "effect check could not materialize callee closure body ({why})"
+                                ),
                                 start: 0,
                                 end: 0,
                                 notes: AVec::new_in(alloc),

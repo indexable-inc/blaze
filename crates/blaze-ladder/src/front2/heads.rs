@@ -3255,6 +3255,10 @@ pub struct Store<'n> {
     /// inside one worker's stretch; moved into `RoundCx` during each round and restored afterward,
     /// so recursive `check_rounds_as` sees `None` and uses a fresh cache with zero TLS/statics).
     pub(crate) stretch_facts: Option<tc::infer::FactCache<'static>>,
+    /// Crate index that owns [`Self::stretch_facts`]: `check::run_one_round` only reuses
+    /// `stretch_facts` when checking a body in this exact crate, so callee checks in `core`/`alloc`
+    /// or other dependencies can never read or pollute another crate's `ImplsOf` cache.
+    pub(crate) stretch_facts_crate: Option<usize>,
     /// Whether [`Store::ensure_noting`] delegates to `self.seeds` (`true` for body tasks backed
     /// by frozen head records; `false` for `LazyProgram`, which lowers directly into `&mut self`
     /// and uses `self.seeds` only for `&Store` on-the-spot queries from `BodyWorld`).
@@ -3864,6 +3868,7 @@ impl<'n> Store<'n> {
             asked: core::cell::RefCell::new(blaze_ask::Counts::default()),
             gate: core::cell::RefCell::new(super::asks::Gate::Off),
             stretch_facts: None,
+            stretch_facts_crate: None,
             seed_on_ensure: true,
             parse_scratch: core::cell::RefCell::new(None),
             round_scratch: None,
@@ -3942,11 +3947,13 @@ impl<'n> Store<'n> {
             asked,
             gate,
             stretch_facts,
+            stretch_facts_crate,
             seed_on_ensure,
             parse_scratch,
             round_scratch,
         } = self;
         *stretch_facts = None;
+        *stretch_facts_crate = None;
         *seed_on_ensure = true;
         if let Some(frame) = parse_scratch.get_mut().as_mut() {
             frame.reset();

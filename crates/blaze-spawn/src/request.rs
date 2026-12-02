@@ -164,14 +164,14 @@ impl fmt::Display for RequestError<'_> {
 impl core::error::Error for RequestError<'_> {}
 
 /// Sorts `items` by `key` and moves out the first entry whose key repeats.
-fn sort_once<T, K: Ord + ?Sized>(items: &mut AVec<'_, T>, key: impl Fn(&T) -> &K) -> Option<T> {
+fn sort_once<T>(items: &mut AVec<'_, T>, key: fn(&T) -> &str) -> Option<T> {
     items.sort_unstable_by(|a, b| key(a).cmp(key(b)));
     let twice = items.windows(2).position(|pair| key(&pair[0]) == key(&pair[1]))?;
     Some(items.remove_shift(twice + 1))
 }
 
 /// Whether `items` is strictly increasing by `key` (so sorted, and each key once).
-fn strictly_sorted<T, K: Ord + ?Sized>(items: &[T], key: impl Fn(&T) -> &K) -> bool {
+fn strictly_sorted<T>(items: &[T], key: fn(&T) -> &str) -> bool {
     items.windows(2).all(|pair| key(&pair[0]) < key(&pair[1]))
 }
 
