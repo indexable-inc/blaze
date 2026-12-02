@@ -2715,26 +2715,49 @@ impl CanonicalDag {
         }
     }
 
-    /// Returns `true` if every operation and constant in this DAG is bit-width-polymorphic
-    /// (meaning exact 8-bit/4-bit verification is semantically valid for `bits` = 32/64).
-    fn is_width_polymorphic(&self) -> bool {
+    /// Returns `true` if every operation and constant in this DAG belongs to the decidable
+    /// LSB-to-MSB carry-automaton fragment (`And`, `Or`, `Xor`, `Not`, `Bic`, `Orn`, `Eon`,
+    /// `Add`, `Sub`, `Neg`, `Copy`, and constants `{0, 1, !0}`), where finite-state BFS proves
+    /// 100% exact bitvector equivalence across ALL bit widths and ALL `2^(W * num_inputs)` inputs.
+    fn is_carry_automaton_eligible(&self) -> bool {
         let orig_mask = mask_of(self.bits);
         let n = usize::from(self.num_nodes).min(MAX_DAG_OPS);
         for i in 0..n {
             let Some(inst) = self.nodes.get(i) else {
                 return false;
             };
-            match inst.op {
-                SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr | SynthOp::Rotr => return false,
-                SynthOp::Const => {
-                    if inst.imm != 0 && inst.imm != 1 && inst.imm != orig_mask {
-                        return false;
-                    }
-                }
-                _ => {}
+            if !inst_in_carry_automaton_fragment(*inst, orig_mask) {
+                return false;
             }
         }
         true
+    }
+}
+
+#[inline]
+const fn inst_in_carry_automaton_fragment(inst: SynthInst, orig_mask: u64) -> bool {
+    match inst.op {
+        SynthOp::Add
+        | SynthOp::Sub
+        | SynthOp::Neg
+        | SynthOp::And
+        | SynthOp::Or
+        | SynthOp::Xor
+        | SynthOp::Not
+        | SynthOp::Bic
+        | SynthOp::Orn
+        | SynthOp::Eon
+        | SynthOp::Copy => true,
+        SynthOp::Const => inst.imm == 0 || inst.imm == 1 || inst.imm == orig_mask,
+        SynthOp::Mul
+        | SynthOp::Shl
+        | SynthOp::Lshr
+        | SynthOp::Ashr
+        | SynthOp::Rotr
+        | SynthOp::Smin
+        | SynthOp::Smax
+        | SynthOp::Umin
+        | SynthOp::Umax => false,
     }
 }
 
@@ -2826,21 +2849,15 @@ fn eval_synth_prog(prog: &SynthProg, inputs: &[u64; MAX_DAG_INPUTS], eval_bits: 
 }
 
 #[inline]
-fn prog_is_width_polymorphic(prog: &SynthProg) -> bool {
+fn prog_is_carry_automaton_eligible(prog: &SynthProg) -> bool {
     let orig_mask = mask_of(u32::from(prog.bits));
     let n = usize::from(prog.len).min(MAX_SYNTH_LEN);
     for i in 0..n {
         let Some(inst) = prog.insts.get(i) else {
             return false;
         };
-        match inst.op {
-            SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr | SynthOp::Rotr => return false,
-            SynthOp::Const => {
-                if inst.imm != 0 && inst.imm != 1 && inst.imm != orig_mask {
-                    return false;
-                }
-            }
-            _ => {}
+        if !inst_in_carry_automaton_fragment(*inst, orig_mask) {
+            return false;
         }
     }
     true
@@ -3121,17 +3138,200 @@ fn build_oracle_vectors(bits: u32) -> [[u64; MAX_DAG_INPUTS]; ORACLE_VECTORS] {
     vecs
 }
 
-/// Verifies a candidate [`SynthProg`] against `dag` using:
-/// 1. Full 64-vector edge-case + SplitMix64 oracle at `dag.bits`.
-/// 2. Exact exhaustive 8-bit (`1..=2` inputs) or 4-bit (`3` inputs) verification when both `dag`
-///    and `cand` are bit-width-polymorphic, OR an extended 256-vector bit-boundary sweep otherwise.
+/// Steps a single carry-automaton instruction by one bit from LSB to MSB, returning
+/// `(output_bit, next_carry_bit)`.
+#[inline]
+const fn step_carry_bit(
+    inst: SynthInst,
+    va: u8,
+    vb: u8,
+    carry_in: u8,
+    is_bit0: bool,
+    orig_mask: u64,
+) -> (u8, u8) {
+    match inst.op {
+        SynthOp::Add => {
+            let sum = va + vb + carry_in;
+            (sum & 1, sum >> 1)
+        }
+        SynthOp::Sub => {
+            // `a - b = a + !b + 1` (initial carry = 1 at bit 0).
+            let sum = va + (vb ^ 1) + carry_in;
+            (sum & 1, sum >> 1)
+        }
+        SynthOp::Neg => {
+            // `0 - a = !a + 1` (initial carry = 1 at bit 0).
+            let sum = (va ^ 1) + carry_in;
+            (sum & 1, sum >> 1)
+        }
+        SynthOp::And => (va & vb, 0),
+        SynthOp::Or => (va | vb, 0),
+        SynthOp::Xor => (va ^ vb, 0),
+        SynthOp::Not => (va ^ 1, 0),
+        SynthOp::Bic => (va & (vb ^ 1), 0),
+        SynthOp::Orn => (va | (vb ^ 1), 0),
+        SynthOp::Eon => (va ^ (vb ^ 1), 0),
+        SynthOp::Copy => (va, 0),
+        SynthOp::Const => {
+            let bit = if inst.imm == orig_mask {
+                1
+            } else if inst.imm == 1 && is_bit0 {
+                1
+            } else {
+                0
+            };
+            (bit, 0)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Exact finite-state carry-automaton BFS equivalence prover.
+///
+/// For any `dag` (`<= MAX_DAG_OPS = 6` ops) and `cand` (`<= MAX_SYNTH_LEN = 3` ops) in the
+/// carry-automaton fragment (`{Add, Sub, Neg, And, Or, Xor, Not, Bic, Orn, Eon, Copy}` and
+/// constants `{0, 1, !0}`), every `Add`/`Sub`/`Neg` carries 1 bit of state from bit `k` to
+/// bit `k + 1` (at most `6 + 3 = 9` carry bits = `512` carry states, times `2` for `is_bit0` =
+/// `1024` states total). Exhaustive BFS over all reachable states and all `2^num_inputs` (`<= 8`)
+/// bit inputs is a **100% mathematically complete proof** of equivalence for every bit width
+/// `W >= 1` and all `2^(W * num_inputs)` concrete inputs!
+fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
+    if !dag.is_carry_automaton_eligible() || !prog_is_carry_automaton_eligible(cand) {
+        return false;
+    }
+    let ni = usize::from(dag.num_inputs);
+    if ni == 0 || ni > MAX_DAG_INPUTS || usize::from(cand.num_inputs) != ni {
+        return false;
+    }
+    let d_len = usize::from(dag.num_nodes).min(MAX_DAG_OPS);
+    let c_len = usize::from(cand.len).min(MAX_SYNTH_LEN);
+    if d_len == 0 || c_len == 0 {
+        return false;
+    }
+    let orig_mask = mask_of(dag.bits);
+
+    // Assign each carry-propagating instruction in `dag` and `cand` a bit slot `0..num_carries`.
+    let mut dag_carry_slot = [u8::MAX; MAX_DAG_OPS];
+    let mut cand_carry_slot = [u8::MAX; MAX_SYNTH_LEN];
+    let mut init_carry = 0u16;
+    let mut num_carries = 0u8;
+
+    for i in 0..d_len {
+        let Some(inst) = dag.nodes.get(i) else { return false };
+        if matches!(inst.op, SynthOp::Add | SynthOp::Sub | SynthOp::Neg) {
+            if num_carries >= 9 {
+                return false;
+            }
+            set_at(&mut dag_carry_slot, i, num_carries);
+            if matches!(inst.op, SynthOp::Sub | SynthOp::Neg) {
+                init_carry |= 1u16 << num_carries;
+            }
+            num_carries += 1;
+        }
+    }
+    for i in 0..c_len {
+        let Some(inst) = cand.insts.get(i) else { return false };
+        if matches!(inst.op, SynthOp::Add | SynthOp::Sub | SynthOp::Neg) {
+            if num_carries >= 9 {
+                return false;
+            }
+            set_at(&mut cand_carry_slot, i, num_carries);
+            if matches!(inst.op, SynthOp::Sub | SynthOp::Neg) {
+                init_carry |= 1u16 << num_carries;
+            }
+            num_carries += 1;
+        }
+    }
+
+    // State encoding: `state = (carry_bits << 1) | (is_bit0 as u16)`, strictly `< 1024`.
+    let mut visited = [false; 1024];
+    let mut queue = [0u16; 1024];
+    let mut q_head = 0usize;
+    let mut q_tail = 0usize;
+
+    let start_state = (init_carry << 1) | 1u16;
+    set_at(&mut visited, usize::from(start_state), true);
+    set_at(&mut queue, q_tail, start_state);
+    q_tail += 1;
+
+    let input_combos = 1u8 << ni;
+    while q_head < q_tail {
+        let state = at(&queue, q_head);
+        q_head += 1;
+        let carry_bits = state >> 1;
+        let is_bit0 = (state & 1) != 0;
+
+        for bits_in in 0..input_combos {
+            let mut next_carry = 0u16;
+
+            // Evaluate `dag` for this 1-bit slice.
+            let mut d_vals = [0u8; MAX_DAG_INPUTS + MAX_DAG_OPS];
+            for k in 0..ni {
+                set_at(&mut d_vals, k, (bits_in >> k) & 1);
+            }
+            for i in 0..d_len {
+                let Some(inst) = dag.nodes.get(i) else { return false };
+                let va = at(&d_vals, usize::from(inst.a));
+                let vb = at(&d_vals, usize::from(inst.b));
+                let slot = at(&dag_carry_slot, i);
+                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
+                set_at(&mut d_vals, ni + i, out_b);
+                if slot != u8::MAX && cout != 0 {
+                    next_carry |= 1u16 << slot;
+                }
+            }
+            let dag_out = at(&d_vals, ni + d_len - 1);
+
+            // Evaluate `cand` for this 1-bit slice.
+            let mut c_vals = [0u8; MAX_DAG_INPUTS + MAX_SYNTH_LEN];
+            for k in 0..ni {
+                set_at(&mut c_vals, k, (bits_in >> k) & 1);
+            }
+            for i in 0..c_len {
+                let Some(inst) = cand.insts.get(i) else { return false };
+                let va = at(&c_vals, usize::from(inst.a));
+                let vb = at(&c_vals, usize::from(inst.b));
+                let slot = at(&cand_carry_slot, i);
+                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
+                set_at(&mut c_vals, ni + i, out_b);
+                if slot != u8::MAX && cout != 0 {
+                    next_carry |= 1u16 << slot;
+                }
+            }
+            let cand_out = at(&c_vals, ni + c_len - 1);
+
+            if dag_out != cand_out {
+                return false;
+            }
+
+            let next_state = next_carry << 1; // `is_bit0 = false` for all higher bit positions
+            let ns_idx = usize::from(next_state);
+            if !visited.get(ns_idx).copied().unwrap_or(true) {
+                set_at(&mut visited, ns_idx, true);
+                set_at(&mut queue, q_tail, next_state);
+                q_tail += 1;
+            }
+        }
+    }
+
+    true
+}
+
+/// Soundly verifies a candidate [`SynthProg`] against `dag`:
+/// 1. Fast rejection via the 64-vector oracle at `dag.bits`.
+/// 2. Complete mathematical proof via [`prove_carry_automaton_equiv`] over all reachable carry
+///    states and input bit combinations. Any DAG or candidate outside the decidable fragment
+///    (e.g., `Mul`, `Umin`/`Smin`, shifts, or arbitrary constants) is soundly rejected rather
+///    than accepted on finite test vectors.
 fn verify_candidate_exact(
     dag: &CanonicalDag,
     cand: &SynthProg,
     vecs: &[[u64; MAX_DAG_INPUTS]; ORACLE_VECTORS],
     targets: &[u64; ORACLE_VECTORS],
 ) -> bool {
-    // 1. Full 64-vector oracle at target width.
+    // 1. Fast 64-vector filter at target width.
     for i in 0..ORACLE_VECTORS {
         let Some(inp) = vecs.get(i) else {
             return false;
@@ -3142,67 +3342,8 @@ fn verify_candidate_exact(
         }
     }
 
-    // 2. Exact exhaustive small-width check for bit-width-polymorphic programs.
-    if dag.is_width_polymorphic() && prog_is_width_polymorphic(cand) {
-        match dag.num_inputs {
-            1 => {
-                for a in 0u64..256 {
-                    let inp = [a, 0, 0];
-                    if dag.eval(&inp, 8) != eval_synth_prog(cand, &inp, 8) {
-                        return false;
-                    }
-                }
-            }
-            2 => {
-                for a in 0u64..256 {
-                    for b in 0u64..256 {
-                        let inp = [a, b, 0];
-                        if dag.eval(&inp, 8) != eval_synth_prog(cand, &inp, 8) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            _ => {
-                // 3 inputs: exhaustive 4-bit verification (4,096 triples).
-                for a in 0u64..16 {
-                    for b in 0u64..16 {
-                        for c in 0u64..16 {
-                            let inp = [a, b, c];
-                            if dag.eval(&inp, 4) != eval_synth_prog(cand, &inp, 4) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    // 3. Non-polymorphic (e.g. wide constants or shifts): extended 256-vector bit-sweep + SplitMix64.
-    let m = mask_of(dag.bits);
-    for bit in 0..dag.bits {
-        let p = (1u64 << bit) & m;
-        let q = p.wrapping_sub(1) & m;
-        for inp in &[[p, q, !p & m], [q, p, p], [p, p, q]] {
-            if dag.eval(inp, dag.bits) != eval_synth_prog(cand, inp, dag.bits) {
-                return false;
-            }
-        }
-    }
-    let mut rng = 0x1319_8A2E_0370_7344u64 ^ u64::from(dag.bits);
-    for _ in 0..192 {
-        let inp = [
-            splitmix64(&mut rng) & m,
-            splitmix64(&mut rng) & m,
-            splitmix64(&mut rng) & m,
-        ];
-        if dag.eval(&inp, dag.bits) != eval_synth_prog(cand, &inp, dag.bits) {
-            return false;
-        }
-    }
-    true
+    // 2. Complete finite-state carry-automaton equivalence proof (never accept on sampling alone!).
+    prove_carry_automaton_equiv(dag, cand)
 }
 
 /// 4-vector fast fingerprint for O(1) rejection and meet-in-the-middle lookup.

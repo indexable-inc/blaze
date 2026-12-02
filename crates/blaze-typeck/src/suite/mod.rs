@@ -32,6 +32,7 @@ use crate::world::{Needs, PClause};
 use crate::{Outcome, check_with};
 use crate::fixture::{Bb, Fx, show};
 
+mod adversarial_soundness;
 mod anon_params;
 mod assoc_bound_supers;
 mod assoc_item_bounds;

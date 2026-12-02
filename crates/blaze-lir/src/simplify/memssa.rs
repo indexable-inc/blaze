@@ -342,6 +342,43 @@ fn data_range_in_bounds(view: &View<'_>, ref_id: RefId, off: i64, len: u64) -> b
     off_u64.checked_add(len).is_some_and(|end| end <= u64::from(data_rec.bytes_len))
 }
 
+/// Returns `true` when immutable static data `ref_id` at `[off, off + len)` is statically
+/// in-bounds AND satisfies log2 alignment `req_align` (safe for speculative read without `range`).
+#[inline]
+fn data_speculatively_loadable(
+    view: &View<'_>,
+    ref_id: RefId,
+    off: i64,
+    len: u64,
+    req_align: u8,
+) -> bool {
+    let Some(rec) = view.refs.get(to_idx(ref_id.0)) else {
+        return false;
+    };
+    if RefKind::from_word(rec.kind) != Some(RefKind::Data) {
+        return false;
+    }
+    let Some(data_rec) = view.datas.get(to_idx(rec.place)) else {
+        return false;
+    };
+    let Ok(off_u64) = u64::try_from(off) else {
+        return false;
+    };
+    if !off_u64.checked_add(len).is_some_and(|end| end <= u64::from(data_rec.bytes_len)) {
+        return false;
+    }
+    if req_align > 0 {
+        if req_align >= 64 || data_rec.align < u32::from(req_align) {
+            return false;
+        }
+        let align_mask = (1u64 << req_align) - 1;
+        if (off_u64 & align_mask) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn param_range_deref(view: &View<'_>, param_idx: u32, off: i64, len: u64) -> bool {
     let Some(sig_rec) = view.sigs.get(to_idx(view.head.sig)) else {
@@ -3132,36 +3169,61 @@ fn header_unconditionally_reaches(
     false
 }
 
-/// Returns `true` when `preheader` already contains a non-volatile `Op::Load` or `Op::Store`
-/// covering `[target.off, target.off + target.size)` on the same canonical root or SSA base.
+/// Returns `true` when `preheader` already contains a non-volatile `Op::Load` or non-`Uninit`
+/// `Op::Store` covering `[target.off, target.off + target.size)` on the same canonical root or
+/// SSA base, with alignment `>= target_align`, compatible `range` metadata, and no subsequent
+/// `Op::SlotDead` for `target.slot` in `preheader`.
 fn preheader_already_derefs<A: Allocator + Copy>(
     view: &View<'_>,
     alias: &AliasAnalysis<A>,
     preheader: u32,
     target: MemLoc,
+    target_ty: Ty,
+    target_align: u8,
+    target_range: u32,
 ) -> bool {
     let Some(t_end) = target.off.checked_add(target.size) else {
         return false;
     };
+    let mut proven = false;
     for inst in view.block(Block(preheader)) {
+        let op = view.op(inst);
+        if op == Op::SlotDead {
+            let dead_slot = at_u32(view.data, inst);
+            if target.slot != NONE && dead_slot == target.slot {
+                proven = false;
+            }
+            continue;
+        }
         if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
             continue;
         }
-        let loc = match view.op(inst) {
+        let p_attrs = view.mem_attrs(inst);
+        let p_align = p_attrs.map_or(0, |m| m.align);
+        let p_range = p_attrs.map_or(0, |m| m.range);
+        if p_align < target_align {
+            continue;
+        }
+        let (loc, is_load, load_ty) = match op {
             Op::Load => {
                 let at = to_idx(at_u32(view.data, inst));
                 let ptr = at_u32(view.extra, at);
                 let off = i64::from(at_u32(view.extra, at.saturating_add(1)).cast_signed());
-                alias.decompose_loc(view, ptr, off, Ty(at_u16(view.tys, inst)))
+                let lty = Ty(at_u16(view.tys, inst));
+                (alias.decompose_loc(view, ptr, off, lty), true, lty)
             }
             Op::Store => {
                 let at = to_idx(at_u32(view.data, inst));
                 let val = at_u32(view.extra, at);
+                if view.op(to_idx(val)) == Op::Uninit {
+                    continue;
+                }
                 let ptr = at_u32(view.extra, at.saturating_add(1));
                 let off = i64::from(at_u32(view.extra, at.saturating_add(2)).cast_signed());
-                alias.decompose_loc(view, ptr, off, Ty(at_u16(view.tys, to_idx(val))))
+                let vty = Ty(at_u16(view.tys, to_idx(val)));
+                (alias.decompose_loc(view, ptr, off, vty), false, vty)
             }
-            _ => None,
+            _ => (None, false, Ty::NONE),
         };
         let Some(p_loc) = loc else {
             continue;
@@ -3171,14 +3233,27 @@ fn preheader_already_derefs<A: Allocator + Copy>(
             && p_loc.off_known
             && target.off_known;
         let same_ssa = p_loc.base != NONE && p_loc.base == target.base;
-        if (same_root || same_ssa)
-            && p_loc.off <= target.off
+        if !(same_root || same_ssa) {
+            continue;
+        }
+        if target_range != 0 {
+            // A load carrying validity `range` metadata can only be speculatively hoisted if an
+            // identical load (same offset, size, type, and range) already executed in `preheader`.
+            if is_load
+                && p_loc.off == target.off
+                && p_loc.size == target.size
+                && load_ty == target_ty
+                && p_range == target_range
+            {
+                proven = true;
+            }
+        } else if p_loc.off <= target.off
             && p_loc.off.checked_add(p_loc.size).is_some_and(|p_end| p_end >= t_end)
         {
-            return true;
+            proven = true;
         }
     }
-    false
+    proven
 }
 
 /// Collects up to 4 pure loop-internal address-producing instructions (`DataAddr`, `SlotAddr`,
@@ -3442,35 +3517,33 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     continue;
                 };
 
-                // Crash safety: safe to hoist into `preheader` when guaranteed to execute on
-                // every loop entry (unconditional chain from `header` before any trap/call/div)
-                // OR proven non-trapping (in-bounds `Slot`, in-bounds immutable `DataAddr`,
-                // non-null `dereferenceable(n)` `Param`, or already dereferenced in `preheader`).
+                // Crash & UB safety: safe to hoist into `preheader` ONLY when:
+                // 1. Guaranteed to execute on every loop entry (unconditional chain from `header`
+                //    before any trap/call/div), OR
+                // 2. Already dereferenced/initialized with compatible alignment & range in `preheader`, OR
+                // 3. Immutable static `BaseObj::DataAddr` proven in-bounds, aligned, and range-free.
+                // NEVER speculatively hoist loads of potentially uninitialized `Slot`s or `Param`s
+                // (e.g. `MaybeUninit<T>`, conditionally initialized locals, or 0-trip loop bodies)!
+                let load_ty = Ty(at_u16(view.tys, inst));
+                let load_attrs = view.mem_attrs(inst);
+                let load_align = load_attrs.map_or(0, |m| m.align);
+                let load_range = load_attrs.map_or(0, |m| m.range);
                 let size_u64 = u64::try_from(loc.size).ok();
                 let speculatively_safe = match loc.base_obj {
-                    BaseObj::Slot(slot_id) => {
-                        loc.off_known
-                            && size_u64.is_some_and(|sz| {
-                                slot_range_in_bounds(&view, slot_id.0, loc.off, sz)
-                            })
-                    }
                     BaseObj::DataAddr(ref_id) => {
                         loc.off_known
+                            && load_range == 0
                             && size_u64.is_some_and(|sz| {
-                                data_range_in_bounds(&view, ref_id, loc.off, sz)
+                                data_speculatively_loadable(&view, ref_id, loc.off, sz, load_align)
                             })
                     }
-                    BaseObj::Param { index, .. } => {
-                        loc.off_known
-                            && size_u64.is_some_and(|sz| {
-                                param_range_deref(&view, index, loc.off, sz)
-                            })
-                    }
-                    BaseObj::Unknown => false,
+                    BaseObj::Slot(_) | BaseObj::Param { .. } | BaseObj::Unknown => false,
                 };
                 let guaranteed_deref = speculatively_safe
                     || header_unconditionally_reaches(&view, header, bb, inst, blocks)
-                    || preheader_already_derefs(&view, alias, preheader, loc);
+                    || preheader_already_derefs(
+                        &view, alias, preheader, loc, load_ty, load_align, load_range,
+                    );
                 if !guaranteed_deref {
                     continue;
                 }

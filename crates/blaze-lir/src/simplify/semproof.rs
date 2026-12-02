@@ -220,6 +220,101 @@ fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(
     !sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
 }
 
+/// Returns `true` if `Op::Call` at `inst` passes any pointer argument (so the pure callee may
+/// read memory through that pointer and depends on memory state).
+#[inline]
+fn call_takes_ptr(view: &View<'_>, inst: usize) -> bool {
+    let at = to_idx(at_u32(view.data, inst));
+    let argc = to_idx(at_u32(view.extra, at + 2));
+    for k in 0..argc {
+        let arg = to_idx(at_u32(view.extra, at + 3 + k));
+        if Ty(at_u16(view.tys, arg)).is_ptr() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Conservative check for any instruction that may modify memory or synchronize, invalidating
+/// cached results of memory-reading pure calls.
+#[inline]
+fn op_may_write_mem(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> bool {
+    let op = view.op(inst);
+    match op {
+        Op::Store
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::MaskedStore
+        | Op::Scatter
+        | Op::CallIndirect
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::Asm
+        | Op::AsmBr
+        | Op::TargetIntrinsic
+        | Op::Suspend
+        | Op::SlotLive
+        | Op::SlotDead => true,
+        Op::Load => crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::VOLATILE),
+        Op::Call => {
+            let at = to_idx(at_u32(view.data, inst));
+            let ref_id = at_u32(view.extra, at);
+            !is_pure_callee(ref_id)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `op` may trap, panic, diverge, or perform UB before a later instruction in
+/// the same block (preventing non-speculative hoisting of calls past it).
+#[inline]
+fn op_may_trap_or_diverge(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Udiv
+            | Op::Sdiv
+            | Op::Urem
+            | Op::Srem
+            | Op::Call
+            | Op::CallIndirect
+            | Op::Invoke
+            | Op::InvokeIndirect
+            | Op::TailCall
+            | Op::TailCallIndirect
+            | Op::Load
+            | Op::Store
+            | Op::Memcpy
+            | Op::Memmove
+            | Op::Memset
+            | Op::Memcmp
+            | Op::MaskedLoad
+            | Op::MaskedStore
+            | Op::Gather
+            | Op::Scatter
+            | Op::AtomicLoad
+            | Op::AtomicStore
+            | Op::AtomicRmw
+            | Op::Cmpxchg
+            | Op::Asm
+            | Op::AsmBr
+            | Op::TargetIntrinsic
+            | Op::Suspend
+            | Op::Assume
+            | Op::Trap
+            | Op::Unreachable
+            | Op::Resume
+            | Op::Cancelled
+    )
+}
+
 /// Returns whether two `Op::Call` instructions have identical `(ref_id, sig_id, resolved args...)`.
 fn same_call_signature_and_args(view: &View<'_>, a: usize, b: usize, alias: &[u32]) -> bool {
     let at_a = to_idx(at_u32(view.data, a));
@@ -509,13 +604,37 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         }
     }
 
+    let mut local_mem_pure_calls: Vec<u32, A> = Vec::new_in(alloc);
     for &b in &dom_order {
+        local_mem_pure_calls.clear();
         for inst in view.block(Block(b)) {
+            if op_may_write_mem(&view, inst, &is_pure_callee) {
+                local_mem_pure_calls.clear();
+            }
             if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
                 continue;
             }
-            // Walk up the dominator chain starting at `b` (covering same block, all dominators,
-            // and entry block `0`) to find an identical earlier pure call.
+            if call_takes_ptr(&view, inst) {
+                // Memory-reading pure calls may only GVN against an identical earlier call in the
+                // same block with NO intervening memory write!
+                let mut found = NONE;
+                for &prev in &local_mem_pure_calls {
+                    if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                        found = prev;
+                        break;
+                    }
+                }
+                if found != NONE {
+                    set_at(&mut alias, inst, found);
+                    set_at(&mut removed, inst, true);
+                    stats.pure_calls_deduped += 1;
+                } else {
+                    local_mem_pure_calls.push(to_u32(inst));
+                }
+                continue;
+            }
+            // Value-only pure calls (zero pointer arguments) depend solely on their SSA operands:
+            // walk up the dominator chain starting at `b` to find an identical earlier pure call.
             let mut found = NONE;
             let mut cur = b;
             for _ in 0..blocks {
@@ -543,7 +662,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 4: Pure-Call LICM (natural loop detection & preheader hoisting).
+    // Phase 4: Non-Speculative Pure-Call LICM (natural loop header -> Jump preheader).
     // -------------------------------------------------------------------------
     // Per block `pre`, list of original instruction indices to hoist right before `pre`'s terminator.
     let mut hoist_into: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
@@ -587,6 +706,11 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         }
         let pre = to_idx(outside_pre);
         let pre_term = view.terminator(Block(outside_pre));
+        // Require unconditional `Jump` from `outside_pre` into `h_u32` so hoisting into
+        // `outside_pre` is NEVER speculative across a conditional branch!
+        if view.op(pre_term) != Op::Jump {
+            continue;
+        }
 
         // Compute the natural loop body by backward walk from `back_preds` stopping at `h`.
         let mut in_loop = filled(blocks, false, &alloc);
@@ -620,83 +744,93 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             continue;
         }
 
-        // Collect blocks executing unconditionally on every loop iteration:
-        // header `h`, plus the unique in-loop successor `body` of `h` if `h` has exactly one.
-        let mut hoist_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        hoist_blocks.push(h_u32);
-        let mut unique_body = NONE;
-        let mut body_count = 0u32;
-        for &s in dom.succs(h_u32) {
-            if at_bool(&in_loop, to_idx(s)) && s != h_u32 {
-                unique_body = s;
-                body_count += 1;
+        // Check whether ANY instruction in the loop body may write memory (blocking LICM for
+        // pointer-taking pure calls).
+        let mut loop_writes_mem = false;
+        'mem_scan: for b_idx in 0..blocks {
+            if !at_bool(&in_loop, b_idx) {
+                continue;
+            }
+            for inst in view.block(Block(to_u32(b_idx))) {
+                if op_may_write_mem(&view, inst, &is_pure_callee) {
+                    loop_writes_mem = true;
+                    break 'mem_scan;
+                }
             }
         }
-        if body_count == 1 && dom.dominates(h_u32, unique_body) {
-            hoist_blocks.push(unique_body);
-        }
 
-        // Scan eligible pure calls in `hoist_blocks` in deterministic order.
-        for &hb in &hoist_blocks {
-            for inst in view.block(Block(hb)) {
-                if at_bool(&removed, inst) || at_bool(&hoisted, inst) {
-                    continue;
+        // Only hoist calls from header `h_u32` (guaranteed to execute unconditionally on every
+        // entry from `outside_pre`), and stop scanning at the first instruction that may trap,
+        // diverge, or depend on an earlier check/side-effect. NEVER speculatively hoist a
+        // potentially-trapping or pointer-reading call out of a 0-trip loop body!
+        for inst in view.block(Block(h_u32)) {
+            if at_bool(&removed, inst) || at_bool(&hoisted, inst) {
+                continue;
+            }
+            if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
+                if op_may_trap_or_diverge(view.op(inst)) {
+                    break;
                 }
-                if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
-                    continue;
+                continue;
+            }
+            let takes_ptr = call_takes_ptr(&view, inst);
+            if takes_ptr && loop_writes_mem {
+                // Can't hoist a memory-reading call out of a loop that writes memory, and because
+                // the call itself may trap, stop hoisting later calls past it.
+                break;
+            }
+            let at = to_idx(at_u32(view.data, inst));
+            let argc = to_idx(at_u32(view.extra, at + 2));
+            let mut all_invariant = true;
+            for k in 0..argc {
+                let arg = to_idx(resolve_alias(&alias, at_u32(view.extra, at + 3 + k)));
+                let arg_blk = at_u32(&effective_block, arg);
+                if at_bool(&in_loop, to_idx(arg_blk)) {
+                    all_invariant = false;
+                    break;
                 }
-                let at = to_idx(at_u32(view.data, inst));
-                let argc = to_idx(at_u32(view.extra, at + 2));
-                let mut all_invariant = true;
-                for k in 0..argc {
-                    let arg = to_idx(resolve_alias(&alias, at_u32(view.extra, at + 3 + k)));
-                    let arg_blk = at_u32(&effective_block, arg);
-                    if at_bool(&in_loop, to_idx(arg_blk)) {
+                // Ensure `arg` is defined strictly before `pre`'s terminator so hoisting into
+                // `pre` preserves SSA dominance.
+                if arg_blk == outside_pre {
+                    if !at_bool(&hoisted, arg) && arg >= pre_term {
                         all_invariant = false;
                         break;
                     }
-                    // Ensure `arg` is defined strictly before `pre`'s terminator so hoisting into
-                    // `pre` preserves SSA dominance.
-                    if arg_blk == outside_pre {
-                        if !at_bool(&hoisted, arg) && arg >= pre_term {
-                            all_invariant = false;
-                            break;
-                        }
-                    } else if !dom.dominates(arg_blk, outside_pre) {
-                        all_invariant = false;
+                } else if !dom.dominates(arg_blk, outside_pre) {
+                    all_invariant = false;
+                    break;
+                }
+            }
+            if !all_invariant {
+                // This pure call stays in `h_u32` and may trap; do not hoist later calls past it.
+                break;
+            }
+
+            // If an identical value-only pure call already exists in `pre` (or was already hoisted
+            // into `pre`), deduplicate against it instead of emitting a duplicate.
+            let mut dup_in_pre = NONE;
+            if !takes_ptr && let Some(pre_calls) = block_pure_calls.get(pre) {
+                for &prev in pre_calls {
+                    if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                        dup_in_pre = prev;
                         break;
                     }
                 }
-                if !all_invariant {
-                    continue;
+            }
+            if dup_in_pre != NONE {
+                set_at(&mut alias, inst, dup_in_pre);
+                set_at(&mut removed, inst, true);
+                stats.pure_calls_deduped += 1;
+            } else {
+                set_at(&mut hoisted, inst, true);
+                set_at(&mut effective_block, inst, outside_pre);
+                if let Some(hi_vec) = hoist_into.get_mut(pre) {
+                    hi_vec.push(to_u32(inst));
                 }
-
-                // If an identical pure call already exists in `pre` (or was already hoisted into
-                // `pre`), deduplicate against it instead of emitting a duplicate.
-                let mut dup_in_pre = NONE;
-                if let Some(pre_calls) = block_pure_calls.get(pre) {
-                    for &prev in pre_calls {
-                        if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
-                            dup_in_pre = prev;
-                            break;
-                        }
-                    }
+                if !takes_ptr && let Some(bpc) = block_pure_calls.get_mut(pre) {
+                    bpc.push(to_u32(inst));
                 }
-                if dup_in_pre != NONE {
-                    set_at(&mut alias, inst, dup_in_pre);
-                    set_at(&mut removed, inst, true);
-                    stats.pure_calls_deduped += 1;
-                } else {
-                    set_at(&mut hoisted, inst, true);
-                    set_at(&mut effective_block, inst, outside_pre);
-                    if let Some(hi_vec) = hoist_into.get_mut(pre) {
-                        hi_vec.push(to_u32(inst));
-                    }
-                    if let Some(bpc) = block_pure_calls.get_mut(pre) {
-                        bpc.push(to_u32(inst));
-                    }
-                    stats.pure_calls_hoisted += 1;
-                }
+                stats.pure_calls_hoisted += 1;
             }
         }
     }
@@ -1222,12 +1356,16 @@ mod tests {
         fb.ret(&[res]);
         let pure_f = fb.finish_checked().unwrap();
 
-        // Caller `caller(x: i64, n: i64) -> i64`:
+        // Caller `caller(x: i64, n: i64) -> i64` (rotated loop with preheader guard `0 < n`):
         //   let mut acc = 0;
-        //   for i in 0..n {
-        //       let a = f(x);
-        //       let b = f(x);
-        //       acc += a + b;
+        //   if 0 < n {
+        //       // preheader -> do-while header:
+        //       do {
+        //           let a = f(x);
+        //           let b = f(x);
+        //           acc += a + b;
+        //           i += 1;
+        //       } while i < n;
         //   }
         //   acc
         let mut cb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -1240,31 +1378,33 @@ mod tests {
         cb.set_signature(c_sig);
         let callee_sig = cb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let f_ref = cb.reference(RefKind::Func, 0);
-        let [entry, header, body, exit] = [(); 4].map(|_| cb.create_block(BlockKind::Normal));
+        let [entry, preheader, header, exit] = [(); 4].map(|_| cb.create_block(BlockKind::Normal));
 
         cb.begin(entry);
         let x = cb.param(Ty::I64);
         let n = cb.param(Ty::I64);
         let zero = cb.iconst(Ty::I64, 0);
+        let has_trips = cb.icmp(IntCond::Ult, zero, n);
+        cb.br(Flags::NONE, has_trips, (preheader, &[]), (exit, &[zero]));
+
+        cb.begin(preheader);
         cb.jump((header, &[zero, zero]));
 
         cb.begin(header);
         let i = cb.param(Ty::I64);
         let acc = cb.param(Ty::I64);
-        let keep = cb.icmp(IntCond::Ult, i, n);
-        cb.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
-
-        cb.begin(body);
         let c1 = cb.call(Flags::NONE, f_ref, callee_sig, &[x]);
         let c2 = cb.call(Flags::NONE, f_ref, callee_sig, &[x]);
         let pair = cb.binary(Op::Add, Flags::NONE, c1, c2);
         let acc2 = cb.binary(Op::Add, Flags::NONE, acc, pair);
         let one = cb.iconst(Ty::I64, 1);
         let i2 = cb.binary(Op::Add, Flags::NONE, i, one);
-        cb.jump((header, &[i2, acc2]));
+        let keep = cb.icmp(IntCond::Ult, i2, n);
+        cb.br(Flags::NONE, keep, (header, &[i2, acc2]), (exit, &[acc2]));
 
         cb.begin(exit);
-        cb.ret(&[acc]);
+        let out_acc = cb.param(Ty::I64);
+        cb.ret(&[out_acc]);
 
         let caller = cb.finish_checked().unwrap();
 
@@ -1280,9 +1420,9 @@ mod tests {
             }
         }
         assert_eq!(calls.len(), 1, "exactly one pure call must remain");
-        assert!(ov.block(Block(0)).contains(&calls[0]), "surviving pure call must be hoisted into entry/preheader");
+        assert!(ov.block(Block(1)).contains(&calls[0]), "surviving pure call must be hoisted into preheader");
 
-        // Verify via `eval::run_calls_in` that values match AND `f(x)` runs ONCE instead of `2 * N` times!
+        // Verify via `eval::run_calls_in` that values match AND `f(x)` runs 0 times for n=0, ONCE for n>0!
         struct CountingBodies<'a> {
             pure_f: &'a Func<TestHeap>,
             calls: Cell<u32>,
@@ -1298,7 +1438,7 @@ mod tests {
             }
         }
 
-        for &(xv, nv) in &[(10u128, 5u128), (4, 8), (0, 3), (7, 1)] {
+        for &(xv, nv) in &[(10u128, 0u128), (10, 5), (4, 8), (0, 3), (7, 1)] {
             let orig_bodies = CountingBodies { pure_f: &pure_f, calls: Cell::new(0) };
             let Outcome::Returned(orig_ret) =
                 eval::run_calls_in(caller.view(), ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &orig_bodies, TestHeap)
@@ -1316,7 +1456,8 @@ mod tests {
                 panic!("opt did not return");
             };
             assert_eq!(opt_ret, orig_ret, "hoisted result mismatch for x={xv}, n={nv}");
-            assert_eq!(opt_bodies.calls.get(), 1, "hoisted loop must execute f(x) exactly ONCE");
+            let want_calls = if nv == 0 { 0 } else { 1 };
+            assert_eq!(opt_bodies.calls.get(), want_calls, "hoisted loop must execute f(x) {want_calls} time(s)");
         }
     }
 }

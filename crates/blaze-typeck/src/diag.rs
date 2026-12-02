@@ -263,6 +263,9 @@ pub enum DiagCode {
     ViewMutatingShared,
     /// Passing a partial view where a wider view or whole `&S`/`&mut S` borrow is required.
     ViewInvalidNarrowing,
+    /// Two call arguments borrow overlapping fields of the same base place where at least one
+    /// requires mutable access (e.g. `&self.{a}` + `&self.{mut a}` or `&self.{mut a}` + `&self.{mut a}`).
+    ViewConflict,
     /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
     ViewUnknownField,
 }
@@ -370,6 +373,7 @@ impl DiagCode {
             DiagCode::ViewFieldOutside => "E0609",
             DiagCode::ViewMutatingShared => "E0596",
             DiagCode::ViewInvalidNarrowing => "E0308",
+            DiagCode::ViewConflict => "E0499",
             DiagCode::ViewUnknownField => "E0609",
         }
     }

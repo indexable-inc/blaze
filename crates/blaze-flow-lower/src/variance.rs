@@ -75,7 +75,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         out.clear();
         if self.plant == Plant::NoVariance {
             let n = self.npos_d(t, e)?;
-            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..));
+            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
             for k in 0..n {
                 out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
             }
@@ -107,6 +107,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             match self.node(t, e)? {
                 PNode::Ref(m, i) => {
                     todo.push(Step::Ty(i, v.then(under_ref(m))));
+                    todo.push(Step::Pos(v));
+                }
+                PNode::OutRef(i) => {
+                    todo.push(Step::Ty(i, Variance::In));
                     todo.push(Step::Pos(v));
                 }
                 PNode::Ptr(m, i) => todo.push(Step::Ty(i, v.then(under_ref(m)))),
@@ -233,7 +237,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         out.clear();
         let n = self.npos_d(t, e)?;
         if self.plant == Plant::NoVariance {
-            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..));
+            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
             for k in 0..n {
                 out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
             }

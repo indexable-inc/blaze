@@ -44,6 +44,7 @@ pub(crate) mod field;
 pub(crate) mod impl_sig;
 pub(crate) mod legacy_const;
 pub(crate) mod lit_path;
+pub(crate) mod match_exhaust;
 pub(crate) mod method;
 pub(crate) mod obligation_site;
 pub(crate) mod mut_places;

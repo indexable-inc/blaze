@@ -327,5 +327,7 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     // No local borrow held across a `.do` suspension point (rules/do_expr.rs).
     m.local_borrow_across_do()?;
     // Definite-initialization verification for `&out T` and `&out [T]` parameters (rules/out_init.rs).
-    m.check_out_refs()
+    m.check_out_refs()?;
+    // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
+    m.check_match_exhaustiveness()
 }

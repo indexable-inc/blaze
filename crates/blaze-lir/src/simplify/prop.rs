@@ -266,6 +266,7 @@ fn propagate_inner<A: Allocator + Copy>(
         devirt,
         merge_next: filled(view.blocks(), NONE, &alloc),
         fma_fuse: filled(len, None, &alloc),
+        flags_and: filled(len, u8::MAX, &alloc),
     };
     rebuild(view, &edit, alloc)
 }
