@@ -102,6 +102,7 @@ const CORE_RULES: &[&str] = &[
     "narrow-collection-views",
     "rename-surprising-methods",
     "no-manual-enum-from",
+    "refactor-friction-by-construction",
     // Building, lanes and machines
     "blaze-builds-blaze",
     "work-on-the-mac",
@@ -246,14 +247,14 @@ blaze owns every layer of a Rust stack: language, comptime reflection, pinned st
 - **LLM-first tooling:** weigh tradeoffs by model costs (hidden state, unchecked mistakes, wasted turns), never typing effort. Use `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and `blaze prof` before grepping; design `-p` queries & CBOR/JSON output.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records written once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep graph); **JIT-first:** slot-based JIT + persisted `CodeRecord`s + PGO (`BPG1`) for `build`/`run`/`test`/dogfooding (`--aot-experimental` opt-in only); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal & unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd` + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** Fix anything suboptimal on sight and admin-merge verified PRs without asking; stop only for a contested tradeoff or irreversible change. Pick the best long-run design; show effort as `[████████░░]`.
+- **Autonomy:** Fix suboptimal code on sight and admin-merge verified PRs; stop only for contested tradeoffs or irreversible changes. Pick the best long-run design; show effort as `[████████░░]`.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no CDN / `path` / `height`).
 - **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct read/edit/search/shell calls (delegate all reading, research, planning, editing, builds, tests, and PR landing so root context stays tiny & responsive). **Subagents:** read `.agents/skills/must_read_blaze/SKILL.md` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/` (`authoring-prompts` for rules/skills).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0: `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively (`blaze-lir` → native, zero Wasm) on Blaze's instrumented `std` (`blaze-comptime-sys`) for hermetic sandboxing + exact read-tracing. Tier 2: `unsafe` or C/cmd needs explicit allowlist (refused by default) + OS confinement/micro-VM. 🚀
 
 ## Core Rules
 
-The 41 rules below apply to every task. All 81 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 94, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
+The 42 rules below apply to every task. All 83 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 96, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
 
 const RULES: &[Rule<'static>] = &[
     Rule {
@@ -1110,6 +1111,15 @@ const RULES: &[Rule<'static>] = &[
         reason: Some(r#"Andrew, 2026-11-28, on `CachedHitSink` carrying four equal-length `&mut AVec`s (`known_clobbers`, `node_has_inline_body`, `node_emitted`, `body_heats`): "I think you should modify your agents.md and then also do an analysis over like all of these huge AVecs together and try to refactor to be an SOA.""#),
         link: None,
         also_in: &["changing-code", "perf-and-tracing"],
+    },
+    Rule {
+        id: "refactor-friction-by-construction",
+        skill: "changing-code",
+        line: "After any research or change, refactor reading friction & fragile invariants by construction.",
+        info: r#"After every research pass or code change, pause and ask two questions: (1) What took extra reading or cross-file archaeology to understand (oversized god-files, sprawling multi-argument functions, duplicated setup, unclear ownership or lifecycle boundaries)? (2) Which invariants were fragile or enforced only by convention/call order (a value that looks usable before a setup step ran, a snapshot that goes stale across a mutation, a second call that silently overwrites an earlier write)? Do not leave a mental note or a doc comment hoping the next reader catches it: fix the friction by construction — split oversized files into cohesive phase submodules, collapse repeated parameter bags into one context/session struct, and replace implicit call-order invariants with proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so every future reader understands the module in a fraction of the time and cannot express the wrong order."#,
+        reason: Some(r#"Andrew, 2026-12-01, after reading 11k-line `engine_export.rs` and 45-arg `run_export_walk_phase` to wire `--deny-stubs` and PGO pre-warm: "admin merge in an agent.md change, which says after you do any research, or do any changes, think about all the things that were complicated in reading, and in variance that was hard for you to fix, and then try to fix by construction and refactor the code. to make it easier for future readers"."#),
+        link: None,
+        also_in: &["runtime-code"],
     },
 ];
 

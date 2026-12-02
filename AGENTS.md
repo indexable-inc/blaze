@@ -21,9 +21,8 @@ and execution at the hardware's floor.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
   unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
   + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** Fix anything suboptimal on sight and admin-merge verified PRs without asking; stop
-  only for a contested tradeoff or irreversible change. Pick the best long-run design; show effort
-  as `[████████░░]`.
+- **Autonomy:** Fix suboptimal code on sight and admin-merge verified PRs; stop only for contested
+  tradeoffs or irreversible changes. Pick the best long-run design; show effort as `[████████░░]`.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
@@ -42,8 +41,8 @@ and execution at the hardware's floor.
 
 ## Core Rules
 
-The 41 rules below apply to every task. All 81 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 94, and each of the 13
+The 42 rules below apply to every task. All 83 rules, in full, are in the skill each heading names
+(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 96, and each of the 13
 merged numbers points at the rule that absorbed it. To change a rule, edit
 `scripts/src/bin/rules.rs` and run `write`.
 
@@ -93,6 +92,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **91. narrow-collection-views**: Wrap `&mut Vec<T>` in narrow drain-only/push-only views at API boundaries; never leak raw storage.
 - **92. rename-surprising-methods**: If a method's name led you to mispredict its behavior, rename it at once to say what it does.
 - **93. no-manual-enum-from**: Use `bstd::define_union!`/`bstd::enum_from!` (or comptime) for enum variants; no manual `From`.
+- **96. refactor-friction-by-construction**: After any research or change, refactor reading friction & fragile invariants by construction.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly rustc builds core; blaze JIT+PGO runs/tests/dogfoods all else (--aot-experimental).
