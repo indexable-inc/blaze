@@ -350,7 +350,7 @@ pub(crate) struct RowStubs<'f> {
     pub bin_map: Option<String<&'f Frame>>,
 }
 
-struct BinRuntime<'a, 'h> {
+struct BinRuntime<'a, 'h, 'm> {
     package: &'a str,
     bin_name: &'a str,
     cache_id: blaze_ids::ContentId,
@@ -361,6 +361,11 @@ struct BinRuntime<'a, 'h> {
     entry_sym: [u8; 32],
     native: Option<crate::engine_native::NativeSend<'a>>,
     suite_cache: RefCell<SuiteCache<'h>>,
+    /// One command-lifetime `HomeCodeStore` per helper binary: keeps all observed code entries and
+    /// pointers pinned across frames/spawns and flushes `ensure_persisted()` + `record_code_keys()`
+    /// ONCE in [`BinServer::save_verified`] instead of per `Up::Need` frame (avoids O(frames)
+    /// `stat`+`pread` head generation probes).
+    codes: RefCell<HomeCodeStore<'m, bstd::io::LentDriver>>,
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +413,7 @@ trait BinBackend<'a> {
         bin_id: usize,
         owner: Option<(u32, u32)>,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
         outbox: &mut WireOut<Alloc<'a>>,
         out_at: usize,
         max_outbox: usize,
@@ -426,6 +432,7 @@ trait BinBackend<'a> {
         out_at: usize,
         max_outbox: usize,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
         entered_fns: &mut AVec<'a, EnteredFn<'a>>,
     ) -> Result<(usize, bool), BinServeError>;
 }
@@ -443,6 +450,7 @@ struct PeerConn<'a, S, T> {
     outbox: WireOut<Alloc<'a>>,
     out_at: usize,
     keep: Result<(), NotKept>,
+    keep_detail: Option<AString<'static>>,
     entered_fns: AVec<'a, EnteredFn<'a>>,
     eof: bool,
     dead: bool,
@@ -452,6 +460,7 @@ struct OwnerEvidence<'a> {
     suite: u32,
     row: u32,
     keep: Result<(), NotKept>,
+    keep_detail: Option<AString<'static>>,
     entered_fns: AVec<'a, EnteredFn<'a>>,
 }
 
@@ -573,6 +582,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             outbox: wire_out(self.alloc),
             out_at: 0,
             keep: Ok(()),
+            keep_detail: None,
             entered_fns: Vec::new_in(self.alloc),
             eof: false,
             dead: false,
@@ -695,6 +705,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     id,
                     conn.owner,
                     &mut conn.keep,
+                    &mut conn.keep_detail,
                     &mut conn.outbox,
                     conn.out_at,
                     max_outbox,
@@ -768,6 +779,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     conn.out_at,
                     max_outbox,
                     &mut conn.keep,
+                    &mut conn.keep_detail,
                     &mut conn.entered_fns,
                 ) {
                     Ok((0, _)) => break,
@@ -818,6 +830,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                         suite,
                         row,
                         keep: dead.keep,
+                        keep_detail: dead.keep_detail,
                         entered_fns: dead.entered_fns,
                     });
                 }
@@ -851,6 +864,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         listener: ListenerPoll,
         entered_fns: &mut AVec<'a, EnteredFn<'a>>,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
     ) -> Result<(), BinServeError> {
         match listener {
             ListenerPoll::Err(errno) => {
@@ -877,11 +891,17 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 if !conn.dead {
                     if keep.is_ok() {
                         *keep = Err(conn.keep.err().unwrap_or(NotKept::Untraced));
+                        if let Some(detail) = conn.keep_detail.as_ref() {
+                            *keep_detail = Some(owned_text(detail.as_str(), self.tables));
+                        }
                     }
                 } else if let Err(why) = conn.keep
                     && keep.is_ok()
                 {
                     *keep = Err(why);
+                    if let Some(detail) = conn.keep_detail.as_ref() {
+                        *keep_detail = Some(owned_text(detail.as_str(), self.tables));
+                    }
                 }
                 while let Some(entry) = conn.entered_fns.pop() {
                     entered_fns.push(entry);
@@ -897,6 +917,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     && keep.is_ok()
                 {
                     *keep = Err(why);
+                    if keep_detail.is_none() {
+                        *keep_detail = ev.keep_detail.take();
+                    }
                 }
                 while let Some(entry) = ev.entered_fns.pop() {
                     entered_fns.push(entry);
@@ -910,7 +933,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
 }
 
 fn release_session_parked(
-    bins: &[BinRuntime<'_, '_>],
+    bins: &[BinRuntime<'_, '_, '_>],
     bin_id: Option<usize>,
     session: &mut RealSession<'_, '_, '_, '_>,
 ) {
@@ -923,19 +946,18 @@ fn release_session_parked(
     }
 }
 
-struct RealBackend<'r, 'a, 'h, 'p, 's, 'n> {
-    bins: &'r [BinRuntime<'a, 'h>],
+struct RealBackend<'r, 'a, 'h, 'm, 'p, 's, 'n> {
+    bins: &'r [BinRuntime<'a, 'h, 'm>],
     cx: &'r Cx,
     clock: PoolClock<'r>,
     ids: &'r ReadableRunIds<'h>,
-    lent: &'r CommandLent,
     watch: &'r dyn Watch,
     pool: Option<BinPool<'p, 's, 'n>>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
 
-impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> {
+impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 's, 'n> {
     type Session = RealSession<'a, 'p, 's, 'n>;
 
     fn bin_count(&self) -> usize {
@@ -954,6 +976,7 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
         bin_id: usize,
         owner: Option<(u32, u32)>,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
         outbox: &mut WireOut<Alloc<'a>>,
         out_at: usize,
         max_outbox: usize,
@@ -987,6 +1010,11 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
             .native
             .is_some_and(|send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
         *keep = if eager_native { Err(NotKept::Foreign) } else { Ok(()) };
+        if eager_native {
+            let mut detail = String::new_in(self.tables);
+            let _ = write!(detail, "{}: eager native image", bin.bin_name);
+            *keep_detail = Some(detail);
+        }
         let head = bin.roots.head();
         let make_err = |why| BinServeError {
             owner,
@@ -1033,6 +1061,7 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
         out_at: usize,
         max_outbox: usize,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
         entered_fns: &mut AVec<'a, EnteredFn<'a>>,
     ) -> Result<(usize, bool), BinServeError> {
         if session.parked.is_some() {
@@ -1041,7 +1070,6 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
         let Some(bin) = self.bins.get(bin_id) else {
             return Ok((0, true));
         };
-        let mut codes = HomeCodeStore::new(self.lent);
         let make_err = |why| BinServeError {
             owner,
             package: owned_text(bin.package, self.tables),
@@ -1050,30 +1078,36 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
         };
         let code_mode = if self.pool.is_some() { Codes::Pooled } else { Codes::Serial };
         let was_keep_ok = keep.is_ok();
-        let mut resolver = ChildResolver::new(
-            &bin.suite_cache,
-            &mut session.child_sent,
-            &bin.roots,
-            bin.entry_sym,
-            code_mode,
-            self.ids,
-            &mut codes,
-            self.cx,
-            self.watch,
-            &mut session.tally,
-            keep,
-            entered_fns,
-            self.alloc,
-            self.alloc,
-        );
-        let served = session.needs.serve(&mut resolver, inbox, outbox);
-        let answer = resolver.requested.take();
-        drop(resolver);
-        let _ = codes.ensure_persisted();
+        let (served, answer) = {
+            let mut codes = bin.codes.borrow_mut();
+            let mut resolver = ChildResolver::new(
+                &bin.suite_cache,
+                &mut session.child_sent,
+                &bin.roots,
+                bin.entry_sym,
+                code_mode,
+                self.ids,
+                &mut *codes,
+                self.cx,
+                self.watch,
+                &mut session.tally,
+                keep,
+                keep_detail,
+                entered_fns,
+                self.alloc,
+                self.alloc,
+            );
+            let served = session.needs.serve(&mut resolver, inbox, outbox);
+            let answer = resolver.requested.take();
+            (served, answer)
+        };
+        if was_keep_ok
+            && keep.is_err()
+            && let Some(raw) = keep_detail.as_ref()
         {
-            let reached = codes.reached();
-            let toolchain_made = codes.toolchain_made();
-            bin.suite_cache.borrow_mut().record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+            let mut prefixed = String::new_in(self.tables);
+            let _ = write!(prefixed, "{}: {}", bin.bin_name, raw.as_str());
+            *keep_detail = Some(prefixed);
         }
         match served {
             Ok(taken) => {
@@ -1157,7 +1191,7 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
 }
 
 /// Active binary stub server owned by `run_dirty` for the duration of one `blaze test` command.
-pub(crate) struct BinServer<'a, 'h, 'p, 's, 'n> {
+pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     fs: &'a bstd::fs::Fs,
     sock_nonce: u64,
     launcher_abs: AString<'a>,
@@ -1165,7 +1199,7 @@ pub(crate) struct BinServer<'a, 'h, 'p, 's, 'n> {
     cached_launcher: RefCell<Option<LauncherTemplate<'a>>>,
     sock_dir_guard: PrivateSocketDir,
     listener: blaze_sys::posix::io::OwnedFd,
-    bins: AVec<'a, BinRuntime<'a, 'h>>,
+    bins: AVec<'a, BinRuntime<'a, 'h, 'm>>,
     pool: Option<BinPool<'p, 's, 'n>>,
     #[cfg(target_os = "macos")]
     natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
@@ -1179,7 +1213,7 @@ pub(crate) struct BinServer<'a, 'h, 'p, 's, 'n> {
     alloc: Alloc<'a>,
 }
 
-impl Drop for BinServer<'_, '_, '_, '_, '_> {
+impl Drop for BinServer<'_, '_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         let bins_ref = self.bins.as_slice();
         for conn in self.proto.conns_mut() {
@@ -1190,7 +1224,7 @@ impl Drop for BinServer<'_, '_, '_, '_, '_> {
     }
 }
 
-impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
+impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// Creates a short private (`0o700`) `/tmp/bzb-<nonce>` socket dir and binds `<sock_dir>/s`
     /// (`0o600`), then initializes per-binary `SuiteCache`s. Per-test-row read-only stubs and
     /// sidecars (`owner=<suite>:<row>`) are materialized on demand by [`Self::prepare_row_stubs`].
@@ -1204,7 +1238,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         bins: &[BinSuite<'a, 'h>],
         bin_fronts: &[SuiteFront],
         pool: Option<BinPool<'p, 's, 'n>>,
-        lent: &CommandLent,
+        lent: &'m CommandLent,
         certificate: &crate::start_list::Certificate,
         typed: crate::engine_body_record::TypedFrom<'h>,
         tables: Alloc<'static>,
@@ -1213,7 +1247,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         shared_alloc: blaze_own::SharedAlloc<'static>,
         _frame: &Frame,
         alloc: Alloc<'a>,
-    ) -> Result<BinServer<'a, 'h, 'p, 's, 'n>, BinStubError> {
+    ) -> Result<BinServer<'a, 'h, 'm, 'p, 's, 'n>, BinStubError> {
         let _ = cx;
         let sock_dir_guard = create_private_socket_dir(sock_nonce, tables)?;
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
@@ -1301,6 +1335,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                 entry_sym,
                 native: bin.native,
                 suite_cache: RefCell::new(sc),
+                codes: RefCell::new(HomeCodeStore::new(lent)),
             });
         }
 
@@ -1344,6 +1379,17 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         let mut toolchain_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(self.alloc);
         let mut toolchain_id = None;
         for bin in self.bins.iter() {
+            {
+                let mut codes = bin.codes.borrow_mut();
+                if codes.has_activity() {
+                    let _ = codes.ensure_persisted();
+                    let reached = codes.reached();
+                    let toolchain_made = codes.toolchain_made();
+                    bin.suite_cache
+                        .borrow_mut()
+                        .record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+                }
+            }
             let sc = bin.suite_cache.borrow();
             if sc.verified_dirty() || sc.code_keys_dirty() {
                 crate::test_cache::save_verified_by_id(
@@ -1483,6 +1529,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         row: u32,
         entered_fns: &mut AVec<'a, EnteredFn<'a>>,
         keep: &mut Result<(), NotKept>,
+        keep_detail: &mut Option<AString<'static>>,
     ) -> Result<(), BinServeError> {
         use blaze_sys::posix::io::{PollEvents, PollFd, poll};
 
@@ -1501,7 +1548,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                 }
             }
         }
-        self.proto.drain_owner_evidence(suite, row, listener, entered_fns, keep)
+        self.proto.drain_owner_evidence(suite, row, listener, entered_fns, keep, keep_detail)
     }
 
     /// Pumps the shared `code_pool` [`MultiSuitePool`] and advances any connected helper binary
@@ -1513,7 +1560,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         cx: &Cx,
         clock: PoolClock<'_>,
         ids: &ReadableRunIds<'h>,
-        lent: &CommandLent,
         watch: &dyn Watch,
         serve_err: &mut Option<BinServeError>,
     ) -> Result<bool, BinServeError> {
@@ -1532,7 +1578,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
             cx,
             clock,
             ids,
-            lent,
             watch,
             pool: self.pool,
             tables: self.tables,
@@ -1588,7 +1633,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                     }
                 }
             } else {
-                let mut codes = HomeCodeStore::new(lent);
                 let answer_res = bin_pool.pool.answer(child, |producer, reply| {
                     let cross_suite = producer.is_some_and(|s| s != suite_id);
                     match reply {
@@ -1602,7 +1646,9 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                                     Err(cause) => return BinCame::Failed(cause),
                                 }
                             }
-                            match sc.finish_in_flight(park.row, park.epoch, entry, ids, &mut codes, cx, watch) {
+                            let mut codes = bin.codes.borrow_mut();
+                            let finished = sc.finish_in_flight(park.row, park.epoch, entry, ids, &mut *codes, cx, watch);
+                            match finished {
                                 Ok(()) => BinCame::Made,
                                 Err(cause) => BinCame::Failed(cause),
                             }
@@ -1623,14 +1669,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                         Reply::Late { waited, .. } => BinCame::Late { waited },
                     }
                 });
-                let _ = codes.ensure_persisted();
-                {
-                    let reached = codes.reached();
-                    let toolchain_made = codes.toolchain_made();
-                    bin.suite_cache
-                        .borrow_mut()
-                        .record_code_keys(reached.as_slice(), toolchain_made.as_slice());
-                }
                 let came = match answer_res {
                     Ok(Some(came)) => came,
                     Ok(None) => continue,
@@ -1784,7 +1822,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
         cx: &Cx,
         clock: PoolClock<'_>,
         ids: &ReadableRunIds<'h>,
-        lent: &CommandLent,
         watch: &dyn Watch,
     ) -> Result<bool, BinServeError> {
         use blaze_sys::posix::io::{PollEvents, PollFd, poll};
@@ -1796,7 +1833,7 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
             let mut serve_err: Option<BinServeError> = None;
             let mut burst_progress = false;
             if self.pool.is_some() {
-                if self.pump_parked(cx, clock, ids, lent, watch, &mut serve_err)? {
+                if self.pump_parked(cx, clock, ids, watch, &mut serve_err)? {
                     burst_progress = true;
                 }
                 if let Some(err) = serve_err {
@@ -1836,7 +1873,6 @@ impl<'a, 'h, 'p, 's, 'n> BinServer<'a, 'h, 'p, 's, 'n> {
                 cx,
                 clock,
                 ids,
-                lent,
                 watch,
                 pool: self.pool,
                 tables: self.tables,
@@ -2233,6 +2269,7 @@ mod dst_tests {
             bin_id: usize,
             owner: Option<(u32, u32)>,
             keep: &mut Result<(), NotKept>,
+            _keep_detail: &mut Option<AString<'static>>,
             outbox: &mut WireOut<Alloc<'a>>,
             _out_at: usize,
             _max_outbox: usize,
@@ -2258,6 +2295,7 @@ mod dst_tests {
             _out_at: usize,
             max_outbox: usize,
             keep: &mut Result<(), NotKept>,
+            _keep_detail: &mut Option<AString<'static>>,
             entered_fns: &mut AVec<'a, EnteredFn<'a>>,
         ) -> Result<(usize, bool), BinServeError> {
             let Some((item, taken)) = split(inbox).map_err(|why| BinServeError {
@@ -2740,7 +2778,8 @@ mod dst_tests {
                         }
                     }
                 } else {
-                    proto.drain_owner_evidence(suite, row, listener, &mut drained_entered, &mut drained_keep)
+                    let mut drained_detail = None;
+                    proto.drain_owner_evidence(suite, row, listener, &mut drained_entered, &mut drained_keep, &mut drained_detail)
                 };
 
                 if inject_poll_err {
@@ -2989,6 +3028,7 @@ mod dst_tests {
                 _: usize,
                 owner: Option<(u32, u32)>,
                 _: &mut Result<(), NotKept>,
+                _: &mut Option<AString<'static>>,
                 _: &mut WireOut<Alloc<'a>>,
                 _: usize,
                 _: usize,
@@ -3012,6 +3052,7 @@ mod dst_tests {
                 _: usize,
                 _: usize,
                 _: &mut Result<(), NotKept>,
+                _: &mut Option<AString<'static>>,
                 _: &mut AVec<'a, EnteredFn<'a>>,
             ) -> Result<(usize, bool), BinServeError> {
                 Ok((0, true))
@@ -3237,6 +3278,7 @@ mod dst_tests {
                 _bin_id: usize,
                 owner: Option<(u32, u32)>,
                 _keep: &mut Result<(), NotKept>,
+                _keep_detail: &mut Option<AString<'static>>,
                 _outbox: &mut WireOut<Alloc<'a>>,
                 _out_at: usize,
                 _max_outbox: usize,
@@ -3262,6 +3304,7 @@ mod dst_tests {
                 _out_at: usize,
                 _max_outbox: usize,
                 _keep: &mut Result<(), NotKept>,
+                _keep_detail: &mut Option<AString<'static>>,
                 _entered_fns: &mut AVec<'a, EnteredFn<'a>>,
             ) -> Result<(usize, bool), BinServeError> {
                 if session.asked || inbox.is_empty() {
@@ -3378,5 +3421,25 @@ mod dst_tests {
             }
         }
         assert_eq!(backend.relay.next_wait(), None, "zero leaked child slots or waits");
+    }
+
+    #[test]
+    fn drain_owner_evidence_propagates_foreign_symbol_detail() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut proto: BinProtocol<'_, (), ()> = BinProtocol::new(4, 1024, 4096, alloc, alloc);
+        assert!(proto.accept(true, ()).is_some());
+        let conn = proto.conn_mut(0).expect("accepted peer");
+        conn.owner = Some((2, 7));
+        conn.keep = Err(NotKept::Foreign);
+        conn.keep_detail = Some(String::from_str_in("rg: pcre2_compile_8", alloc));
+        conn.dead = true;
+        proto.reap_dead_with(|_, _| {});
+
+        let mut entered = Vec::new_in(alloc);
+        let mut keep = Ok(());
+        let mut keep_detail = None;
+        proto.drain_owner_evidence(2, 7, ListenerPoll::Idle, &mut entered, &mut keep, &mut keep_detail);
+        assert_eq!(keep, Err(NotKept::Foreign));
+        assert_eq!(keep_detail.as_deref(), Some("rg: pcre2_compile_8"));
     }
 }

@@ -32,7 +32,7 @@ fn test_id(t: u64) -> TestId {
 }
 
 fn entries() -> Vec<Entry<'static>> {
-    let entry = |t: u64, path: &'static str, outcome: Outcome| Entry { test: test_id(t), path, outcome };
+    let entry = |t: u64, path: &'static str, outcome: Outcome| Entry { test: test_id(t), path, outcome, not_kept_detail: None };
     vec![
         entry(0, "m::a", Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) }),
         entry(1, "m::b", Outcome::Failed { ran: Missed::LastFailed, why: Failure::Panicked }),
@@ -188,12 +188,48 @@ fn a_mebibyte_of_output_is_capped_with_the_cut_line() {
 #[test]
 fn a_run_with_no_failure_prints_only_the_summary() {
     let entries = [
-        Entry { test: test_id(0), path: "m::a", outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) } },
-        Entry { test: test_id(3), path: "m::d", outcome: Outcome::Cached(Basis::Unchanged) },
+        Entry { test: test_id(0), path: "m::a", outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) }, not_kept_detail: None },
+        Entry { test: test_id(3), path: "m::d", outcome: Outcome::Cached(Basis::Unchanged), not_kept_detail: None },
     ];
     assert_eq!(
         render(Style::text(80, false), &entries, &[], 0),
         "test result: ok. ran 1: 1 passed, 0 failed; 1 reused from kept results; 0 not kept; 0 ignored; 0 benches \
          not run; 0 filtered out; 0 flaky\n"
+    );
+}
+
+#[test]
+fn not_kept_detail_names_exact_foreign_symbol_in_summary() {
+    let entries = [
+        Entry {
+            test: test_id(10),
+            path: "rg::pcre2_test",
+            outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Err(NotKept::Foreign) },
+            not_kept_detail: Some("pcre2_compile_8"),
+        },
+        Entry {
+            test: test_id(11),
+            path: "rg::plain_clock",
+            outcome: Outcome::Passed { ran: Missed::NoRecord, kept: Err(NotKept::Clock) },
+            not_kept_detail: None,
+        },
+    ];
+    let collapsed = render(Style::text(120, false), &entries, &[], 0);
+    assert!(
+        collapsed.contains("note  2 tests not cached (1 read the real clock, 1 entered foreign code: pcre2_compile_8) · pass --verbose to list\n"),
+        "expected exact offending symbol in collapsed footer, got:\n{collapsed}"
+    );
+    assert!(
+        !collapsed.contains("not kept rg::"),
+        "default collapsed mode must not emit per-test lines:\n{collapsed}"
+    );
+    let verbose = render(Style::text_verbose(120, false), &entries, &[], 0);
+    assert!(
+        verbose.contains("not kept rg::pcre2_test: entered foreign code: pcre2_compile_8\n"),
+        "expected exact offending symbol in verbose summary, got:\n{verbose}"
+    );
+    assert!(
+        verbose.contains("not kept rg::plain_clock: read the real clock\n"),
+        "expected no trailing colon when detail is None, got:\n{verbose}"
     );
 }

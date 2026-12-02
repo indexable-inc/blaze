@@ -1122,6 +1122,7 @@ impl<'o> Output<'o> {
 pub(crate) struct RunOutcome {
     pub how: How,
     pub keep: Result<(), NotKept>,
+    pub keep_detail: Option<AString<'static>>,
     pub panic_text: AString<'static>,
     pub entered: AVec<'static, FnName>,
     pub reads: AVec<'static, ReadName>,
@@ -1312,7 +1313,7 @@ async fn next_turn() {
 /// What [`OneEach`] heard, kept until the runner reads it.
 enum Item {
     Ready,
-    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: Output<'static> },
+    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, keep_detail: Option<AString<'static>>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: Output<'static> },
     CannotBuild { row: u32, test: TestId, why: InstanceRefusal },
     /// A workspace binary the test started could not be served; the test's process is stopped.
     NotServed { row: u32, test: TestId, why: crate::test_bins::BinServeError },
@@ -1513,6 +1514,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                     micros: after.0.saturating_sub(began.0) / 1_000,
                     how: outcome.how,
                     keep: outcome.keep,
+                    keep_detail: outcome.keep_detail,
                     text: outcome.panic_text,
                     entered: outcome.entered,
                     reads: outcome.reads,
@@ -1667,12 +1669,13 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
     fn heard(&self, at: usize) -> Option<Heard<'_>> {
         Some(match self.batch.get(at)? {
             Item::Ready => Heard::Ready,
-            Item::Ended { row, test, micros, how, keep, text, entered, reads, output } => Heard::Ended(ChildEnd {
+            Item::Ended { row, test, micros, how, keep, keep_detail, text, entered, reads, output } => Heard::Ended(ChildEnd {
                 row: *row,
                 test: *test,
                 micros: *micros,
                 how: *how,
                 keep: *keep,
+                not_kept_detail: keep_detail.as_deref(),
                 text: text.as_str(),
                 entered: entered.as_slice(),
                 reads: reads.as_slice(),
@@ -1760,7 +1763,7 @@ mod pool_tests {
             output.push(&row.to_le_bytes());
             next_turn().await;
             self.live.set(self.live.get() - 1);
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), keep_detail: None, panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
         }
     }
 
@@ -1811,6 +1814,7 @@ mod pool_tests {
                 Ok(RunOutcome {
                     how: How::Reported(Said::Returned),
                     keep: Err(NotKept::Untraced),
+                    keep_detail: None,
                     panic_text: String::new_in(heap),
                     entered: Vec::new_in(heap),
                     reads: Vec::new_in(heap),
@@ -1893,7 +1897,7 @@ mod pool_tests {
             }
             next_turn().await;
             let heap = blaze_own::testing::heap().alloc();
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(heap), entered: Vec::new_in(heap), reads: Vec::new_in(heap) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), keep_detail: None, panic_text: String::new_in(heap), entered: Vec::new_in(heap), reads: Vec::new_in(heap) })
         }
 
         fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
@@ -1990,7 +1994,7 @@ mod pool_tests {
             }
             signals.begin(Doing::Relaying);
             next_turn().await;
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), keep_detail: None, panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
         }
     }
 
@@ -2142,6 +2146,7 @@ mod pool_tests {
                     return Ok(RunOutcome {
                         how: How::Reported(Said::Returned),
                         keep: Err(NotKept::Untraced),
+                        keep_detail: None,
                         panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                         entered: Vec::new_in(blaze_own::testing::heap().alloc()),
                         reads: Vec::new_in(blaze_own::testing::heap().alloc()),
@@ -2163,6 +2168,7 @@ mod pool_tests {
                 Ok(RunOutcome {
                     how: How::Reported(Said::Returned),
                     keep: Err(NotKept::Untraced),
+                    keep_detail: None,
                     panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                     entered: Vec::new_in(blaze_own::testing::heap().alloc()),
                     reads: Vec::new_in(blaze_own::testing::heap().alloc()),
@@ -2216,6 +2222,7 @@ mod pool_tests {
                         return Ok(RunOutcome {
                             how: How::TimedOut { after: budget },
                             keep: Err(NotKept::Untraced),
+                            keep_detail: None,
                             panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                             entered: Vec::new_in(blaze_own::testing::heap().alloc()),
                             reads: Vec::new_in(blaze_own::testing::heap().alloc()),
@@ -2300,6 +2307,7 @@ mod pool_tests {
                     return Ok(RunOutcome {
                         how: How::Reported(Said::Returned),
                         keep: Err(NotKept::Untraced),
+                        keep_detail: None,
                         panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                         entered: Vec::new_in(blaze_own::testing::heap().alloc()),
                         reads: Vec::new_in(blaze_own::testing::heap().alloc()),
@@ -2315,6 +2323,7 @@ mod pool_tests {
                 Ok(RunOutcome {
                     how: How::Reported(Said::Returned),
                     keep: Err(NotKept::Untraced),
+                    keep_detail: None,
                     panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                     entered: Vec::new_in(blaze_own::testing::heap().alloc()),
                     reads: Vec::new_in(blaze_own::testing::heap().alloc()),
@@ -2562,7 +2571,7 @@ impl<'c> LazySuiteDir<'c> {
 
 /// A test's run under the lazy parent, as `blaze run`'s program runs (own_process.rs
 /// `run_own`), with the test's roots, its own folder and profile, piped output and a deadline.
-pub(crate) struct Launched<'c, 'h, 'a, 'p, 's, 'n> {
+pub(crate) struct Launched<'c, 'h, 'l, 'a, 'p, 's, 'n> {
     pub cx: &'c Cx,
     pub clock: PoolClock<'c>,
     pub err: &'c bstd::out::Out,
@@ -2614,7 +2623,7 @@ pub(crate) struct Launched<'c, 'h, 'a, 'p, 's, 'n> {
     pub suite_cache: &'c RefCell<suite_cache::SuiteCache<'h>>,
     /// Command-wide binary launcher stub server (`CARGO_BIN_EXE_*`, `test.md` piece 17), borrowed
     /// strictly within synchronous calls (never across `.await`, rule 27).
-    pub bins: Option<&'c RefCell<crate::test_bins::BinServer<'a, 'h, 'p, 's, 'n>>>,
+    pub bins: Option<&'c RefCell<crate::test_bins::BinServer<'a, 'h, 'l, 'p, 's, 'n>>>,
     /// Whether this suite exposes `CARGO_BIN_EXE_*` (integration tests and benchmarks only).
     pub expose_bins: bool,
     /// Per-suite validated `Roots<'a>` populated by [`EntryCheck::refusal`] and consumed here
@@ -2624,6 +2633,16 @@ pub(crate) struct Launched<'c, 'h, 'a, 'p, 's, 'n> {
     /// are specified or a remote checkout is tested (`None` falls back to deny-all `"1:"` for
     /// checkouts under `.blaze/remote-checkouts`).
     pub grants_wire: Option<&'c str>,
+}
+
+/// Formats the D177 `__BLAZE_PROVIDER` environment value (`1:<64-hex-seed>:os`) for a harnessed
+/// test, deriving the 32-byte seed purely from the test's item key (covered by `TestId`, rule 21)
+/// while keeping wall clock on `:os` so `SystemTime::now()` remains `NotKept::Clock`.
+fn format_test_provider<A: core::alloc::Allocator>(test: LibKey, out: &mut String<A>) {
+    let seed = ContentId::of("blaze 2026-12-02 test provider seed", &test.0.0).0;
+    out.push_str("1:");
+    blaze_hex::encode_append(&seed, out);
+    out.push_str(":os");
 }
 
 /// The test profile with the one grant a native image needs: `dlopen` maps `<store>/<64 hex>`
@@ -2657,7 +2676,7 @@ fn with_unwound<'a>(mut profile: AString<'a>, unwound: Option<&str>) -> Result<A
     Ok(profile)
 }
 
-impl RunOne for Launched<'_, '_, '_, '_, '_, '_> {
+impl RunOne for Launched<'_, '_, '_, '_, '_, '_, '_> {
     async fn run(&self, row: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let frame = Frame::new(bstd::mem::Tag::Other).map_err(OneError::Frame)?;
         let suite_dir = self.temps.get_or_create(self.cx, &frame)?;
@@ -2849,7 +2868,7 @@ fn stop_after<C: RunChild, #[blaze::linear] E>(run: C, error: E) -> E {
     error
 }
 
-impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
+impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
     /// Unified suite-cached test execution path for BOTH `Codes::Serial` (`self.codes.is_none()`)
     /// and `Codes::Pooled` (`self.codes.is_some()`):
     /// - Cache hits (`SuiteCache` RAM / CAS store) answer immediately on the command thread with
@@ -2894,6 +2913,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         }
         impl Drop for FlushCodes<'_, '_, '_> {
             fn drop(&mut self) {
+                if !self.codes.has_activity() {
+                    return;
+                }
                 let _ = self.codes.ensure_persisted();
                 if let Ok(mut sc) = self.suite_cache.try_borrow_mut() {
                     let reached = self.codes.reached();
@@ -2933,12 +2955,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         if let Err(cause) = needs.name_personality(head.personality, &mut ahead) {
             return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
         }
-        let mut keep: Result<(), NotKept> = if !self.tests.harnessed() {
-            Err(NotKept::Untraced)
+        let (mut keep, mut keep_detail): (Result<(), NotKept>, Option<AString<'static>>) = if !self.tests.harnessed() {
+            (Err(NotKept::Untraced), Some(String::from_str_in("custom harness", self.tables)))
         } else if eager_native {
-            Err(NotKept::Foreign)
+            (Err(NotKept::Foreign), Some(String::from_str_in("eager native image", self.tables)))
         } else {
-            Ok(())
+            (Ok(()), None)
         };
         // A process test that confines its own child (macOS forbids a second seatbelt inside
         // one: `sandbox_apply` is refused EPERM) runs outside the runner's, decided here from
@@ -2948,6 +2970,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "macos")]
         if own_sandbox {
             keep = Err(NotKept::Unsandboxed);
+            keep_detail = None;
         }
         let mut entered_fns: AVec<'_, crate::test_cache::EnteredFn<'_>> = Vec::new_in(self.cache_alloc);
         // If this test is already impure at launch (eager native C image or custom harness), batch
@@ -3026,11 +3049,20 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         });
         let command = self.env.iter().copied().filter(|(name, _)| {
             *name != "TMPDIR"
+                && *name != "__BLAZE_PROVIDER"
                 && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
                 && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
                 && !bin_env_pairs.iter().any(|(set, _)| set == name)
         });
         run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
+        // D177: give every harnessed test a deterministic provider seed derived solely from its
+        // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
+        // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
+        let mut provider_val = String::new_in(frame);
+        if self.tests.harnessed() {
+            format_test_provider(test, &mut provider_val);
+            vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
+        }
         if let Some(wire) = effective_grants {
             vars.push((crate::grant_spec::VAR, wire));
         }
@@ -3414,6 +3446,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
                         self.watch,
                         &mut tally,
                         &mut keep,
+                        &mut keep_detail,
                         &mut entered_fns,
                         self.cache_alloc,
                         alloc,
@@ -3631,11 +3664,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         {
             bins_cell
                 .borrow_mut()
-                .drain_owner_evidence(self.suite.0, row, &mut entered_fns, &mut keep)
+                .drain_owner_evidence(self.suite.0, row, &mut entered_fns, &mut keep, &mut keep_detail)
                 .map_err(OneError::BinServe)?;
         }
         if entered_fns.is_empty() && keep.is_ok() {
             keep = Err(NotKept::Untraced);
+            keep_detail = Some(String::from_str_in("no traced functions entered", self.tables));
         }
         entered_fns.sort_unstable_by_key(|e| e.symbol);
         entered_fns.dedup_by_key(|e| e.symbol);
@@ -3649,7 +3683,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
                 sink.push((self.suite, e));
             }
         }
-        Ok(RunOutcome { how: ended, keep, panic_text, entered, reads: Vec::new_in(self.tables) })
+        Ok(RunOutcome { how: ended, keep, keep_detail, panic_text, entered, reads: Vec::new_in(self.tables) })
     }
 
     /// Formats one signaled test child's diagnostic report (shared by `run_captured` and
@@ -4228,7 +4262,7 @@ impl Refuse for Selected<'_, Option<EntryCheck<'_, '_, '_>>> {
     }
 }
 
-impl RunOne for Selected<'_, Option<Launched<'_, '_, '_, '_, '_, '_>>> {
+impl RunOne for Selected<'_, Option<Launched<'_, '_, '_, '_, '_, '_, '_>>> {
     async fn run(&self, flat: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let flat_idx = usize::try_from(flat).map_err(|_| OneError::NoRow { row: flat })?;
         let loc = self.rows.get(flat_idx).ok_or_else(|| OneError::NoRow { row: flat })?;
@@ -4241,7 +4275,7 @@ impl RunOne for Selected<'_, Option<Launched<'_, '_, '_, '_, '_, '_>>> {
         let Some(first) = self.suites.iter().find_map(|s| s.as_ref()) else { return Ok(false) };
         let Some(bins) = first.bins else { return Ok(false) };
         let mut bins = bins.borrow_mut();
-        let pumped = bins.pump(first.cx, first.clock, first.ids, first.lent, first.watch);
+        let pumped = bins.pump(first.cx, first.clock, first.ids, first.watch);
         for why in bins.not_served() {
             // A test's own failure names its spawning test; one naming no row of this run is
             // blaze's own fault and stops the command.
@@ -5346,6 +5380,7 @@ mod should_panic_tests {
             Ok(RunOutcome {
                 how: case.how,
                 keep: Err(NotKept::Untraced),
+                keep_detail: None,
                 panic_text: text,
                 entered: Vec::new_in(heap),
                 reads: Vec::new_in(heap),
@@ -5733,6 +5768,7 @@ mod zero_spawn_tests {
             Ok(RunOutcome {
                 how: How::Reported(Said::Returned),
                 keep: Ok(()),
+                keep_detail: None,
                 panic_text: String::new_in(heap),
                 entered,
                 reads: Vec::new_in(heap),
@@ -6134,6 +6170,7 @@ mod zero_spawn_tests {
                 Ok(RunOutcome {
                     how: How::Reported(Said::Returned),
                     keep,
+                    keep_detail: None,
                     panic_text: String::new_in(heap),
                     entered,
                     reads,
@@ -6286,6 +6323,26 @@ mod zero_spawn_tests {
             assert!(dirty.is_suite_dirty(1), "NotKept::Clock suite 1 must still rerun");
             assert_eq!(dirty.pending_count(), 2);
         }
+    }
+
+    #[test]
+    fn test_provider_value_is_deterministic_per_test_key_and_keeps_os_wall_clock() {
+        let heap = blaze_own::testing::heap().alloc();
+        let key_a = LibKey(ContentId([0x11; 32]));
+        let key_b = LibKey(ContentId([0x22; 32]));
+        let mut a1 = String::new_in(heap);
+        let mut a2 = String::new_in(heap);
+        let mut b1 = String::new_in(heap);
+        format_test_provider(key_a, &mut a1);
+        format_test_provider(key_a, &mut a2);
+        format_test_provider(key_b, &mut b1);
+        assert_eq!(a1.as_str(), a2.as_str(), "provider seed must be deterministic for one test key");
+        assert_ne!(a1.as_str(), b1.as_str(), "distinct test keys must produce distinct provider seeds");
+        assert!(a1.starts_with("1:"), "expected D177 version 1 prefix, got {}", a1.as_str());
+        assert!(a1.ends_with(":os"), "wall clock must remain on :os, got {}", a1.as_str());
+        assert_eq!(a1.len(), 2 + 64 + 3, "expected 1:<64 hex>:os, got {}", a1.as_str());
+        let hex_part = &a1.as_str()[2..66];
+        assert!(hex_part.bytes().all(|b| b.is_ascii_hexdigit()), "seed must be 64 hex chars: {hex_part}");
     }
 }
 

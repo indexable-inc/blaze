@@ -40,7 +40,7 @@ use blaze_ladder::run::RunError as LadderRunError;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::{BYTES_PART_MOST, Symbol};
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{AString, AVec, Alloc, SharedAlloc, String, Vec};
 use blaze_run::plan::NotKept;
 use blaze_run::postings::FnName;
 use blaze_screen::{Answered, Step, Watch};
@@ -55,7 +55,10 @@ use crate::run_parent::{
     self, Codes, FIRST_CALL_SPAN, HOW_FOUND, HOW_MADE, HOW_NO_RECORD, HOW_SPECIAL, HOW_STALE, Needs, ParentError, Resolve,
     Resolved, Start as _, Tally,
 };
-use crate::test_cache::{EnteredFn, check_datum_purity, check_record_purity};
+use crate::test_cache::{
+    EnteredFn, StdPurityGrant, check_datum_purity_detail, check_record_purity_detail, check_record_purity_with_grant,
+    format_purity_detail,
+};
 use crate::test_loop::SuiteId;
 
 /// Coordinator-side lazy serial maker sealed through [`CodePool::serial_maker`].
@@ -82,6 +85,7 @@ struct CachedDatum {
     entered: Option<CachedEntered>,
     unkeyed: bool,
     purity: Result<(), NotKept>,
+    purity_detail: Option<AString<'static>>,
 }
 
 /// Cached function publication resolved once per suite.
@@ -94,6 +98,7 @@ pub(crate) struct CachedPub {
     pub values: AVec<'static, u8>,
     pub lands: bool,
     pub purity: Result<(), NotKept>,
+    pub purity_detail: Option<AString<'static>>,
     pub entered: Option<CachedEntered>,
     pub unkeyed: bool,
     pub tabled: Option<ItemKey>,
@@ -540,7 +545,10 @@ impl<'h> SuiteCache<'h> {
             let record_id = RecordId(blaze_blake3::hash(record));
             let mut bytes = Vec::with_capacity_in(record.len(), self.tables);
             bytes.extend_from_slice(record);
-            let purity = check_record_purity(record);
+            let (purity, purity_detail) = match check_record_purity_detail(record) {
+                Ok(()) => (Ok(()), None),
+                Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
+            };
             watch.see(Step::Answered(if made.found { Answered::Found } else { Answered::Made }));
             let cached = CachedPub {
                 key: made.key,
@@ -551,6 +559,7 @@ impl<'h> SuiteCache<'h> {
                 values,
                 lands,
                 purity,
+                purity_detail,
                 entered: None,
                 unkeyed: false,
                 tabled: None,
@@ -685,7 +694,14 @@ impl<'h> SuiteCache<'h> {
                 entered
             };
             let s_unkeyed = s_unkeyed_step || s_entered.is_none();
-            let s_purity = if s_unkeyed { Err(NotKept::Untraced) } else { check_datum_purity(s_datum) };
+            let (s_purity, s_purity_detail) = if s_unkeyed {
+                (Err(NotKept::Untraced), Some(String::from_str_in("unkeyed static datum", self.tables)))
+            } else {
+                match check_datum_purity_detail(s_datum) {
+                    Ok(()) => (Ok(()), None),
+                    Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
+                }
+            };
             let _ = self.unkeyed_entries.remove(&at);
             self.by_record.insert(s_record.0, CachedRecord::Datum(static_sym));
             self.datums.insert(
@@ -698,6 +714,7 @@ impl<'h> SuiteCache<'h> {
                     entered: s_entered,
                     unkeyed: s_unkeyed,
                     purity: s_purity,
+                    purity_detail: s_purity_detail,
                 },
             );
         }
@@ -723,7 +740,15 @@ impl<'h> SuiteCache<'h> {
             entered
         };
         let unkeyed = unkeyed_step || entered.is_none();
-        let purity = if unkeyed { Err(NotKept::Untraced) } else { check_record_purity(record) };
+        let (purity, purity_detail) = if unkeyed {
+            (Err(NotKept::Untraced), Some(String::from_str_in("unkeyed code entry", self.tables)))
+        } else {
+            let grant = self.std_purity_grant(tabled, ids);
+            match check_record_purity_with_grant(record, grant) {
+                Ok(()) => (Ok(()), None),
+                Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
+            }
+        };
 
         let _ = self.unkeyed_entries.remove(&row);
         self.by_record.insert(record_id.0, CachedRecord::Fn(symbol.0));
@@ -738,6 +763,7 @@ impl<'h> SuiteCache<'h> {
                 values,
                 lands,
                 purity,
+                purity_detail,
                 entered,
                 unkeyed,
                 tabled: Some(tabled),
@@ -776,11 +802,23 @@ impl<'h> SuiteCache<'h> {
                 }
                 named.sort_unstable();
                 named.dedup();
-                let v_purity = check_datum_purity(vdatum);
+                let (v_purity, v_purity_detail) = match check_datum_purity_detail(vdatum) {
+                    Ok(()) => (Ok(()), None),
+                    Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, tables))),
+                };
                 by_record.insert(record.0, CachedRecord::Datum(vtable.0));
                 datums.insert(
                     vtable.0,
-                    CachedDatum { record, bytes, declares, named, entered: None, unkeyed: false, purity: v_purity },
+                    CachedDatum {
+                        record,
+                        bytes,
+                        declares,
+                        named,
+                        entered: None,
+                        unkeyed: false,
+                        purity: v_purity,
+                        purity_detail: v_purity_detail,
+                    },
                 );
                 Ok(())
             },
@@ -1222,6 +1260,7 @@ impl<'h> SuiteCache<'h> {
         out_entered: &mut AVec<'_, &'s CachedEntered>,
         any_unkeyed: &mut bool,
         datums_purity: &mut Result<(), NotKept>,
+        datums_purity_detail: &mut Option<&'s str>,
     ) -> Result<Option<&'s CachedPub>, ParentError> {
         let Some(entry) = self.pubs.get(&symbol.0) else {
             return Ok(None);
@@ -1237,6 +1276,7 @@ impl<'h> SuiteCache<'h> {
         out_entered.clear();
         *any_unkeyed = entry.unkeyed;
         *datums_purity = Ok(());
+        *datums_purity_detail = None;
 
         out_declares.extend_from_slice(entry.declares.as_slice());
         out_named.extend_from_slice(entry.named.as_slice());
@@ -1268,6 +1308,7 @@ impl<'h> SuiteCache<'h> {
                 && let Err(why) = datum.purity
             {
                 *datums_purity = Err(why);
+                *datums_purity_detail = datum.purity_detail.as_deref();
             }
             out_data.push(Datum { symbol: static_sym, record: datum.record });
             if child.sent_records.insert(datum.record.0) {
@@ -1353,6 +1394,7 @@ impl<'h> SuiteCache<'h> {
             }
             let mut any_unkeyed = false;
             let mut datums_purity = Ok(());
+            let mut datums_purity_detail = None;
             let Some(entry) = self.gather_for_child(
                 sym,
                 head,
@@ -1364,6 +1406,7 @@ impl<'h> SuiteCache<'h> {
                 &mut entered,
                 &mut any_unkeyed,
                 &mut datums_purity,
+                &mut datums_purity_detail,
             )? else {
                 continue;
             };
@@ -1406,6 +1449,54 @@ impl<'h> SuiteCache<'h> {
         use blaze_ladder::front2::source::NamesSource;
         let lib = self.names.records.key_beginning(item.0.to_be_bytes())?;
         Some(blaze_ladder::front2::item_shown::ItemShown::of_lib(self.names.records, lib))
+    }
+
+    /// Returns the narrow [`StdPurityGrant`] for `tabled` iff it is one of the audited items in
+    /// the pinned toolchain's `std` crate (`CodeClass::Toolchain` + `lang_crates`), never for any
+    /// user crate.
+    fn std_purity_grant(&self, tabled: ItemKey, ids: &ReadableRunIds<'h>) -> StdPurityGrant {
+        use blaze_ladder::code_records::CodeClass;
+        use blaze_ladder::front2::source::NamesSource;
+        if ids.class(tabled) != CodeClass::Toolchain {
+            return StdPurityGrant::None;
+        }
+        let Some(lib) = self.names.records.key_beginning(tabled.0.to_be_bytes()) else {
+            return StdPurityGrant::None;
+        };
+        let Some(krate) = self.names.records.crate_of(lib) else {
+            return StdPurityGrant::None;
+        };
+        if !self.names.lang_crates.contains(&krate) {
+            return StdPurityGrant::None;
+        }
+        let module_is = |module: blaze_id::ItemKey, want: &[&str]| -> bool {
+            let Some(path) = self.names.records.module_path(module) else {
+                return false;
+            };
+            path.split("::")
+                .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
+                .eq(want.iter().copied())
+        };
+        if self.names.records.name_of(lib) == Some("environ")
+            && self
+                .names
+                .records
+                .home_of(lib)
+                .is_some_and(|m| module_is(m, &["std", "sys", "env", "unix"]))
+        {
+            return StdPurityGrant::StdEnvEnviron;
+        }
+        if let Some((owner, member)) = self.names.records.member_owner(lib)
+            && matches!(member, "write" | "write_vectored")
+            && self
+                .names
+                .records
+                .home_of(owner)
+                .is_some_and(|m| module_is(m, &["std", "sys", "fd", "unix"]))
+        {
+            return StdPurityGrant::StdFdWrite;
+        }
+        StdPurityGrant::None
     }
 
     pub(crate) fn name_of(&self, symbol: [u8; 32]) -> Named {
@@ -1474,6 +1565,7 @@ pub(crate) struct ChildResolver<'r, 'c, 'h, 'a> {
     pub watch: &'r dyn Watch,
     pub tally: &'r mut Tally,
     pub keep: &'r mut Result<(), NotKept>,
+    pub keep_detail: &'r mut Option<AString<'static>>,
     pub entered_fns: &'r mut AVec<'c, EnteredFn<'c>>,
     pub cache_alloc: Alloc<'c>,
     pub alloc: Alloc<'a>,
@@ -1500,6 +1592,7 @@ impl<'r, 'c, 'h, 'a> ChildResolver<'r, 'c, 'h, 'a> {
         watch: &'r dyn Watch,
         tally: &'r mut Tally,
         keep: &'r mut Result<(), NotKept>,
+        keep_detail: &'r mut Option<AString<'static>>,
         entered_fns: &'r mut AVec<'c, EnteredFn<'c>>,
         cache_alloc: Alloc<'c>,
         alloc: Alloc<'a>,
@@ -1516,6 +1609,7 @@ impl<'r, 'c, 'h, 'a> ChildResolver<'r, 'c, 'h, 'a> {
             watch,
             tally,
             keep,
+            keep_detail,
             entered_fns,
             cache_alloc,
             alloc,
@@ -1574,6 +1668,7 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         let mut entered = Vec::new_in(self.alloc);
         let mut any_unkeyed = false;
         let mut datums_purity = Ok(());
+        let mut datums_purity_detail = None;
         let head = self.roots.head();
         let Some(entry) = cache.gather_for_child(
             *symbol,
@@ -1586,6 +1681,7 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
             &mut entered,
             &mut any_unkeyed,
             &mut datums_purity,
+            &mut datums_purity_detail,
         )? else {
             self.requested = Some(ChildAnswer::Unresolved(*symbol));
             return Ok(Resolved::Unknown);
@@ -1609,8 +1705,22 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         if self.keep.is_ok() {
             if any_unkeyed {
                 *self.keep = Err(NotKept::Untraced);
+                let detail = entry
+                    .purity_detail
+                    .as_deref()
+                    .or(datums_purity_detail)
+                    .unwrap_or("unkeyed code entry");
+                *self.keep_detail = Some(String::from_str_in(detail, cache.tables));
             } else if let Err(why) = combined_purity {
                 *self.keep = Err(why);
+                let detail = if entry.purity.is_err() {
+                    entry.purity_detail.as_deref()
+                } else {
+                    datums_purity_detail
+                };
+                if let Some(detail) = detail {
+                    *self.keep_detail = Some(String::from_str_in(detail, cache.tables));
+                }
             } else {
                 for e in entered.iter() {
                     let mut name = Vec::with_capacity_in(e.name.len(), self.cache_alloc);
@@ -1753,6 +1863,7 @@ mod preflight_tests {
                 entered: None,
                 unkeyed: false,
                 purity: Ok(()),
+                purity_detail: None,
             },
         );
         datums.insert(
@@ -1765,6 +1876,7 @@ mod preflight_tests {
                 entered: None,
                 unkeyed: false,
                 purity: Ok(()),
+                purity_detail: None,
             },
         );
 
@@ -1781,6 +1893,7 @@ mod preflight_tests {
             values: Vec::new_in(alloc),
             lands: false,
             purity: Ok(()),
+            purity_detail: None,
             entered: None,
             unkeyed: false,
             tabled: None,

@@ -123,6 +123,8 @@ pub(crate) struct ChildEnd<'e> {
     pub micros: u64,
     pub how: How,
     pub keep: Result<(), NotKept>,
+    /// Optional finer detail when `keep.is_err()` (e.g. exact offending foreign C symbol).
+    pub not_kept_detail: Option<&'e str>,
     /// The panic message or what was refused; empty otherwise.
     pub text: &'e str,
     /// The functions it entered, sorted, once each (empty unless its report counted).
@@ -141,6 +143,7 @@ impl<'e> ChildEnd<'e> {
             micros: finished.micros,
             how: finished.how,
             keep: finished.keep,
+            not_kept_detail: None,
             text: finished.text(),
             entered: finished.entered.as_slice(),
             reads: finished.reads.as_slice(),
@@ -163,12 +166,14 @@ impl<'e> ChildEnd<'e> {
     /// What a failure's report says beyond the exit. The printed place (`src/lib.rs:3:5`) is
     /// made where the report is printed from the item-relative one (rule 71); not here.
     fn detail(&self) -> Detail<'e> {
-        match self.how {
+        let mut detail = match self.how {
             How::Reported(Said::Panicked { at }) => Detail { place: at, ..Detail::NONE },
             How::Reported(Said::Refused { refusal }) => Detail { refusal: Some((refusal, self.text)), ..Detail::NONE },
             How::NoReport { torn, .. } => Detail { torn, ..Detail::NONE },
             How::Reported(Said::Returned) | How::Signal { .. } | How::TimedOut { .. } => Detail::NONE,
-        }
+        };
+        detail.not_kept_detail = self.not_kept_detail;
+        detail
     }
 }
 
@@ -863,7 +868,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             flight.expired = false;
             let end = ChildEnd {
                 row: due.row, test: due.test, micros: due.micros, how: How::TimedOut { after: due.after }, keep: due.keep,
-                text: "", entered: &[], reads: &[], output: Captured { digest: due.digest, total: due.total, tail: &due.tail },
+                not_kept_detail: None, text: "", entered: &[], reads: &[], output: Captured { digest: due.digest, total: due.total, tail: &due.tail },
             };
             ended(&end, &mut self.flights, &mut self.asks, &mut self.digests, suite, machine, answers, out, now, self.alloc)?;
             self.answered += 1;

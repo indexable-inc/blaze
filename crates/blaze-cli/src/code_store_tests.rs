@@ -585,3 +585,69 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         "dst lease+gc protocol: 24/24 seeds passed (crashes + sync failures + concurrent GC); all 3 planted controls caught"
     );
 }
+
+#[test]
+fn untouched_home_code_store_has_no_activity_and_skips_disk_head_probe() {
+    use core::cell::Cell;
+    use core::time::Duration;
+    use std::rc::Rc;
+
+    struct CountingDriver {
+        inner: Sim,
+        submitted: Rc<Cell<usize>>,
+    }
+
+    impl blaze_core::Driver for CountingDriver {
+        fn submit(&mut self, effects: &mut std::vec::Vec<blaze_core::Effect>) {
+            self.submitted.set(self.submitted.get() + effects.len());
+            self.inner.submit(effects);
+        }
+        fn poll(&mut self, out: &mut std::vec::Vec<blaze_core::Completion>, until: blaze_core::wait::Deadline) -> usize {
+            self.inner.poll(out, until)
+        }
+        fn in_flight(&self) -> usize {
+            self.inner.in_flight()
+        }
+        fn now(&self) -> Duration {
+            self.inner.now()
+        }
+        fn wall_ns(&self) -> u64 {
+            self.inner.wall_ns()
+        }
+        fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+            self.inner.boot()
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let submitted = Rc::new(Cell::new(0usize));
+    let drv = CountingDriver { inner: Sim::new(42, Faults::default()), submitted: submitted.clone() };
+    let cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 42 }, alloc);
+    let Ok(lent) = open(drv, cfg, alloc) else {
+        panic!("open store");
+    };
+    let mut codes = HomeCodeStore::new(&lent);
+    assert!(!codes.has_activity(), "fresh HomeCodeStore must report no activity");
+
+    let before = submitted.get();
+    let restored = codes.ensure_persisted().expect("ensure_persisted on untouched handle");
+    assert_eq!(restored, 0);
+    assert_eq!(
+        submitted.get(),
+        before,
+        "ensure_persisted on an untouched HomeCodeStore must submit zero disk head-probe effects"
+    );
+
+    // Control: once a code entry is put, `has_activity()` becomes true and `ensure_persisted()`
+    // performs the on-disk head generation probe.
+    let k = code_key(&parts(1), &builder());
+    codes.put(CodeClass::Program, k, &entry(1)).expect("put code entry");
+    assert!(codes.has_activity(), "HomeCodeStore with a put must report activity");
+    let before_active = submitted.get();
+    let restored_active = codes.ensure_persisted().expect("ensure_persisted after put");
+    assert_eq!(restored_active, 0);
+    assert!(
+        submitted.get() > before_active,
+        "control: active HomeCodeStore must still probe head_generation_on_disk"
+    );
+}

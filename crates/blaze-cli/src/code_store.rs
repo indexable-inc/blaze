@@ -166,17 +166,33 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         self.pin_lir_payloads = false;
     }
 
+    /// Whether this handle has observed or written any code record or pointer since creation.
+    pub(crate) fn has_activity(&self) -> bool {
+        !self.lent_entries.borrow().is_empty()
+            || !self.lent_pointers.borrow().is_empty()
+            || !self.pending_puts.is_empty()
+            || !self.reached.borrow().is_empty()
+            || !self.toolchain.is_empty()
+    }
+
     /// Ensures every cached content entry and pointer observed by this handle is still present in
     /// `lent`'s current manifest (or uncommitted arena under the active lease) before the caller
     /// persists closing roots (`keep_program` / `keep_toolchain`).
     ///
-    /// Fast path: when neither this process nor any concurrent writer flipped since `HomeCodeStore::new`,
-    /// returns `Ok(0)` after a single 64-byte `head` generation check. When a concurrent GC swept
-    /// a pre-existing unrooted segment and a mid-walk or sync commit adopted that manifest, rewrites
-    /// every swept content record (from `lent`'s immutable mmaps in `lent_entries`) and its pointer
-    /// association (`lent_pointers`) in deterministic key order under the active lease so the
-    /// closing root never has holes.
+    /// Fast path: when nothing was read or written through this handle, returns `Ok(0)` with zero
+    /// disk syscalls. Otherwise, when neither this process nor any concurrent writer flipped since
+    /// `HomeCodeStore::new`, returns `Ok(0)` after a single 64-byte `head` generation check. When
+    /// a concurrent GC swept a pre-existing unrooted segment and a mid-walk or sync commit adopted
+    /// that manifest, rewrites every swept content record (from `lent`'s immutable mmaps in
+    /// `lent_entries`) and its pointer association (`lent_pointers`) in deterministic key order
+    /// under the active lease so the closing root never has holes.
     pub(crate) fn ensure_persisted(&mut self) -> Result<usize, StoreError> {
+        if self.lent_entries.borrow().is_empty()
+            && self.lent_pointers.borrow().is_empty()
+            && self.pending_puts.is_empty()
+        {
+            return Ok(0);
+        }
         let sentinel = CodeKey(ContentId([0; 32]));
         if self.lent.generation() == self.opened_gen {
             let disk_gen = self.lent.head_generation_on_disk().map_err(|error| refused(sentinel, error))?;
