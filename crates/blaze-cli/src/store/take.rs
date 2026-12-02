@@ -1055,7 +1055,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     };
 
     let alloc = *lent.alloc();
-    let mut last_seen_gen = head_gen_or(lent, 0);
+    let mut last_seen_gen = lent.generation();
     let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
     let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
 
@@ -1488,7 +1488,7 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
     }
     let scope = scope_h.finish();
     let alloc = *lent.alloc();
-    let mut last_seen_gen = head_gen_or(lent, 0);
+    let mut last_seen_gen = lent.generation();
     let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
     let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
 

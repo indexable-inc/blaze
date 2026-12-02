@@ -62,34 +62,38 @@ completions.
 
 ## guard-the-cause (rule 54)
 
-Bad code or manual boilerplate is a symptom. Whenever anything fails to work as expected, demands a
-large refactor, generates extra/repetitive code, feels like boring manual character output, or isn't
-clean and beautiful — STOP and run 5-Whys before grinding through it. Find at least 3 similar cases
-across the codebase or system, extract the shared root cause, name the problem class, and fix the
-entire category from first principles (then proactively sweep all remaining instances and merge the
-fix in — never stop at patching the one instance or at a write-up). Ask why it was written that way
-and why nothing caught it: a missing language primitive, a missing `bstd`/stdlib abstraction, a
-missing type/invariant, a missing lint, a harness that was broken or bypassed, a rule that did not
-say, a skill that told nobody how, an interface that made the wrong thing the easy thing, or a
-measurement nobody ran. Prefer building proper language primitives, stdlib abstractions, and sharp
-agent/analysis/perf tools (with zero backward-compat baggage) so future agents spend effort on novel
-problems, never repetitive boilerplate. Remove the cause in the same change or the next: a
-language/stdlib primitive (`own-the-language`), a blaze lint with a fix that finds every other
-instance (`type-then-lint-then-rule`), a check that joins the gate, a rule or skill instruction that
-says what to do instead, or a change to the interface so the mistake cannot be expressed. The fix is
-not done until the guard exists and has been run over the whole tree. Do it proactively: you do not
-wait to be asked, and you say in your report what the cause was and what now guards it. A guard that
-only describes the one instance you found is not one; state the general rule it enforces. Do it for
-small things as much as large: a command that needed a flag you forgot, a test that passed while
-running nothing, a number that had to be retracted, a file that two lanes both edited. The method is
-five whys, written down: why did it happen; why was that possible; why did nothing catch it; why was
-the easy path the wrong one; why does the system have that shape. Stop when the answer is a property
-of the design rather than an event (`the test filter matched nothing` is an event; `a run that
-executes zero checks reports success` is a property). Then name the class (every instance that
-property allows, not the one you met), and choose the strongest prevention you can build, in the
-order `type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or
-the next, run it over the whole tree, and land it; do not stop at the write-up. The size of the
-right fix is not a reason to prefer the wrong one: if it is large, say so
+Bad code, manual boilerplate, or an urge to reshape code that shouldn't need to change is a symptom.
+**Never distort codebase structure to appease a slow tool, compiler limitation, or surface symptom**
+(e.g. splitting crates solely to work around `rustc`'s crate-grained rebuilds, or rewriting clean
+code to dodge a compiler/harness bug): whenever anything fails to work as expected, feels slow,
+demands a large refactor, generates extra/repetitive code, or isn't clean and beautiful — STOP and
+examine the root cause deeply via 5-Whys before proposing or writing a workaround. Find at least 3
+similar cases across the codebase or system, extract the shared root cause, name the problem class,
+and fix the entire category at its true source (tool, profile, compiler, primitive, or harness) —
+then proactively sweep all remaining instances and merge the fix in (never stop at patching one
+instance or at a write-up). Ask why it was written that way and why nothing caught it: a missing
+language primitive, a missing `bstd`/stdlib abstraction, a missing type/invariant, a missing lint, a
+harness that was broken or bypassed, a rule that did not say, a skill that told nobody how, an
+interface that made the wrong thing the easy thing, or a measurement nobody ran. Prefer building
+proper language primitives, stdlib abstractions, and sharp agent/analysis/perf tools (with zero
+backward-compat baggage) so future agents spend effort on novel problems, never repetitive
+boilerplate. Remove the cause in the same change or the next: a language/stdlib primitive
+(`own-the-language`), a blaze lint with a fix that finds every other instance
+(`type-then-lint-then-rule`), a check that joins the gate, a rule or skill instruction that says
+what to do instead, or a change to the interface so the mistake cannot be expressed. The fix is not
+done until the guard exists and has been run over the whole tree. Do it proactively: you do not wait
+to be asked, and you say in your report what the cause was and what now guards it. A guard that only
+describes the one instance you found is not one; state the general rule it enforces. Do it for small
+things as much as large: a command that needed a flag you forgot, a test that passed while running
+nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
+whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
+easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
+the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
+zero checks reports success` is a property). Then name the class (every instance that property
+allows, not the one you met), and choose the strongest prevention you can build, in the order
+`type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or the
+next, run it over the whole tree, and land it; do not stop at the write-up. The size of the right
+fix is not a reason to prefer the wrong one: if it is large, say so
 (`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
 `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
 `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the

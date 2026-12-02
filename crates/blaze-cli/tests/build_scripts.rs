@@ -319,6 +319,7 @@ close($report) or die "close jobs report: $!";
     for word in ["check"] {
         let base = fresh_home(&format!("native_jobs_{word}"), true);
         let home = base.join("home").canonicalize().expect("the temporary home");
+        let store = home.join(blaze_paths::home::ROOT);
         let ws = base.join("ws");
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("cc/src")).unwrap();

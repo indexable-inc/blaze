@@ -243,21 +243,29 @@ fn the_gate_gives_each_grain_its_own_proof() {
     assert!(Checked::Clean.runs(main.item).is_ok_and(|proof| proof.covers(main.item, symbol)), "control: a clean verdict runs");
 }
 
-/// Helper: returns `(dir_row_offset, shard_start_offset, shard_len)` for shard 0 of a bundled
-/// `BZRM` v6 table (`flags == 1`), and updates shard 0's `dir.key` after mutating shard bytes.
-fn bundled_first_shard(bytes: &[u8]) -> (usize, usize, usize) {
+/// Helper: returns `(dir_row_offset, shard_start_offset, shard_len)` for the first shard with
+/// `body_count > 0` of a bundled `BZRM` v6 table (`flags == 1`).
+fn bundled_first_body_shard(bytes: &[u8]) -> (usize, usize, usize) {
     let n_crates = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let n_today = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
     let n_shards = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
     let n_digests = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
     assert!(n_shards > 0, "expected at least one shard");
-    let dir_start = HEADER + n_crates * CRATE_ROW + n_digests * CRATE_DIGEST_ROW;
-    let shard_start = dir_start + n_shards * SHARD_DIR_ROW + n_today * READ;
-    let shard_len = u32::from_le_bytes([bytes[dir_start + 12], bytes[dir_start + 13], bytes[dir_start + 14], bytes[dir_start + 15]]) as usize;
-    (dir_start, shard_start, shard_len)
+    let dir_base = HEADER + n_crates * CRATE_ROW + n_digests * CRATE_DIGEST_ROW;
+    let mut shard_offset = dir_base + n_shards * SHARD_DIR_ROW + n_today * READ;
+    for i in 0..n_shards {
+        let dir_row = dir_base + i * SHARD_DIR_ROW;
+        let body_count = u32::from_le_bytes([bytes[dir_row + 4], bytes[dir_row + 5], bytes[dir_row + 6], bytes[dir_row + 7]]);
+        let shard_len = u32::from_le_bytes([bytes[dir_row + 12], bytes[dir_row + 13], bytes[dir_row + 14], bytes[dir_row + 15]]) as usize;
+        if body_count > 0 {
+            return (dir_row, shard_offset, shard_len);
+        }
+        shard_offset += shard_len;
+    }
+    panic!("expected at least one shard with body_count > 0");
 }
 
-fn reseal_first_shard_key(bytes: &mut [u8], dir_start: usize, shard_start: usize, shard_len: usize) {
+fn reseal_shard_key(bytes: &mut [u8], dir_start: usize, shard_start: usize, shard_len: usize) {
     let key = ContentId::of(SHARD_KEY_DOMAIN, &bytes[shard_start..shard_start + shard_len]);
     bytes[dir_start + 16..dir_start + 48].copy_from_slice(&key.0);
 }
@@ -269,16 +277,16 @@ fn reseal_first_shard_key(bytes: &mut [u8], dir_start: usize, shard_start: usize
 fn an_errors_row_with_no_error_is_refused() {
     let heap = blaze_own::testing::heap();
     let mut bytes = ids(ToolchainId([7; 32]), &table([1; 32])).write(heap.alloc()).to_vec();
-    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bytes);
+    let (dir_start, shard_start, shard_len) = bundled_first_body_shard(&bytes);
     let row = shard_start + SHARD_HEADER;
     bytes[row + 56] = VerdictTag::Errors as u8;
     bytes[row + 60..row + 64].copy_from_slice(&0u32.to_le_bytes());
     // Without resealing `dir.key`, digest verification catches the tamper immediately.
     assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::ShardDigest { .. })), "tampered shard: digest refused");
-    reseal_first_shard_key(&mut bytes, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut bytes, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::NoErrors { at: 0 })), "no error: refused");
     bytes[row + 60..row + 64].copy_from_slice(&1u32.to_le_bytes());
-    reseal_first_shard_key(&mut bytes, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut bytes, dir_start, shard_start, shard_len);
     let read = bstd::test::expect_ok(RunIds::read(&bytes, blaze_own::testing::bump()));
     assert_eq!(read.checked(main_body().item), Some(Checked::Errors { errors: NonZeroU32::MIN, first: 0 }), "control: one error");
 }
@@ -548,15 +556,19 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
     let mut store = Puts { records: std::vec::Vec::new(), beside: std::vec::Vec::new() };
     bstd::test::expect_ok(ids.put(&cx, &mut store, cert, &tools, heap.alloc()));
     let n_shards = ids.shard_dir().len();
-    assert_eq!(n_shards, 1, "single body occupies 1 radix shard");
-    assert_eq!(store.records.len(), n_shards + 1, "puts 1 dirty BZRC shard + 1 thin BZRM manifest");
-    assert_eq!(store.records[0].0, ids.shard_dir()[0].key, "shard stored under its BZRC digest key");
-    assert_eq!(&store.records[0].1[0..4], b"BZRC", "shard magic");
-    assert_eq!(store.records[1].0, manifest_key, "manifest stored under table_key");
-    assert_eq!(&store.records[1].1[..], &ids.write_manifest(heap.alloc())[..], "manifest bytes match write_manifest (flags = 0)");
+    let expected_shards = if body_bucket(main_body().item) == edge_bucket(Name::units()) { 1 } else { 2 };
+    assert_eq!(n_shards, expected_shards, "single body and root edges occupy {expected_shards} radix shard(s)");
+    assert_eq!(store.records.len(), n_shards + 1, "puts dirty BZRC shard(s) + 1 thin BZRM manifest");
+    for (i, dir) in ids.shard_dir().iter().enumerate() {
+        assert_eq!(store.records[i].0, dir.key, "shard {i} stored under its BZRC digest key");
+        assert_eq!(&store.records[i].1[0..4], b"BZRC", "shard {i} magic");
+    }
+    assert_eq!(store.records[n_shards].0, manifest_key, "manifest stored under table_key");
+    assert_eq!(&store.records[n_shards].1[..], &ids.write_manifest(heap.alloc())[..], "manifest bytes match write_manifest (flags = 0)");
     assert_eq!(store.beside.len(), 1, "index_beside written once for manifest");
     assert_eq!(store.beside[0].0, manifest_key);
-    assert_eq!(store.beside[0].1, std::vec![ids.shard_dir()[0].key]);
+    let expected_keys: std::vec::Vec<Key> = ids.shard_dir().iter().map(|d| d.key).collect();
+    assert_eq!(store.beside[0].1, expected_keys);
     assert_ne!(table_key(cert, ToolchainId([8; 32]), &tools), manifest_key, "control: the toolchain is in the key");
     match RunIds::from_record(&cx, &mut Empty, cert, ToolchainId([7; 32]), &tools, blaze_own::testing::bump()) {
         Ok(None) => {}
@@ -1263,10 +1275,10 @@ fn a_planted_cap_is_a_typed_error() {
 fn a_body_row_of_the_last_form_is_a_typed_error() {
     let heap = blaze_own::testing::heap();
     let bytes = ids(ToolchainId([7; 32]), &table([1; 32])).write(heap.alloc()).to_vec();
-    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bytes);
+    let (dir_start, shard_start, shard_len) = bundled_first_body_shard(&bytes);
     let mut old = bytes.clone();
     old[shard_start + SHARD_HEADER + 52] = 1;
-    reseal_first_shard_key(&mut old, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut old, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&old, blaze_own::testing::bump()).err(), Some(TableError::BodyPadding { at: 0 })), "a body row's zero bytes");
     let mut header = bytes.clone();
     header[32] = 1;
@@ -1904,18 +1916,18 @@ fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
     );
 
     let bundled = built.write(heap.alloc()).to_vec();
-    let (dir_start, shard_start, shard_len) = bundled_first_shard(&bundled);
+    let (dir_start, shard_start, shard_len) = bundled_first_body_shard(&bundled);
 
     // 2. Corrupt BZRC magic (with resealed digest) -> ShardHeader.
     let mut bad_magic = bundled.clone();
     bad_magic[shard_start] ^= 0xff;
-    reseal_first_shard_key(&mut bad_magic, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut bad_magic, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&bad_magic, blaze_own::testing::bump()), Err(TableError::ShardHeader { .. })));
 
     // 3. Wrong BZRC bucket byte (with resealed digest) -> ShardHeader.
     let mut bad_bucket = bundled.clone();
     bad_bucket[shard_start + 8] ^= 1;
-    reseal_first_shard_key(&mut bad_bucket, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut bad_bucket, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&bad_bucket, blaze_own::testing::bump()), Err(TableError::ShardHeader { .. })));
 
     // 4. Body row whose ItemKey hashes to a different radix bucket -> ShardBucketMismatch.
@@ -1927,7 +1939,7 @@ fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
     }
     wrong_row_bucket[shard_start + SHARD_HEADER..shard_start + SHARD_HEADER + 16]
         .copy_from_slice(&item(APP, alt_low).0.to_be_bytes());
-    reseal_first_shard_key(&mut wrong_row_bucket, dir_start, shard_start, shard_len);
+    reseal_shard_key(&mut wrong_row_bucket, dir_start, shard_start, shard_len);
     assert!(matches!(RunIds::read(&wrong_row_bucket, blaze_own::testing::bump()), Err(TableError::ShardBucketMismatch { .. })));
 
     // 5. Unsorted body rows inside one BZRC shard -> Unsorted("body rows").
@@ -1944,14 +1956,14 @@ fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
     ];
     let two_ids = bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools(), &two_bodies, &[], &mut Cleanly, None, Most::USUAL, blaze_own::testing::bump()));
     let mut two_bytes = two_ids.write(heap.alloc()).to_vec();
-    let (d2, s2, l2) = bundled_first_shard(&two_bytes);
+    let (d2, s2, l2) = bundled_first_body_shard(&two_bytes);
     let r0_start = s2 + SHARD_HEADER;
     let r1_start = r0_start + BODY_ROW;
     let row0 = two_bytes[r0_start..r0_start + BODY_ROW].to_vec();
     let row1 = two_bytes[r1_start..r1_start + BODY_ROW].to_vec();
     two_bytes[r0_start..r0_start + BODY_ROW].copy_from_slice(&row1);
     two_bytes[r1_start..r1_start + BODY_ROW].copy_from_slice(&row0);
-    reseal_first_shard_key(&mut two_bytes, d2, s2, l2);
+    reseal_shard_key(&mut two_bytes, d2, s2, l2);
     assert!(matches!(RunIds::read(&two_bytes, blaze_own::testing::bump()), Err(TableError::Unsorted { what: "body rows", at: 1 })));
 
     // 6. Missing shard in StoreSnapshot -> MissingShard on lazy mount.
@@ -2070,7 +2082,7 @@ fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
     bstd::test::expect_ok(v1_after.verify_all_shards());
     let v2_after = bstd::test::expect_ok(RunIds::from_record_with_snapshot(&cx, &mut cmd_store, &snap_after, cert2, tc, &tools, blaze_own::testing::bump())).expect("v2 survived GC");
     bstd::test::expect_ok(v2_after.verify_all_shards());
-    assert_eq!(v2_after.body_check(ans.checks[0].1).expect("edited body").key, ContentId([0xee; 32]));
+    assert_eq!(v2_after.body(ans.checks[0].1).expect("edited body").key, ContentId([0xee; 32]));
 
     // 5. Planted control: unrooted segment record WAS swept by `Liveness::Reached`.
     assert!(snap_after.get(unrooted_key).expect("get unrooted").is_none(), "control: unrooted record swept by Liveness::Reached");

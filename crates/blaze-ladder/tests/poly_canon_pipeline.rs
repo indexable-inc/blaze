@@ -15,6 +15,8 @@
 //!      invalidate the caller and expand the previously collapsed instantiations back to concrete.
 //! 4. Measured monomorphization dedup ratio on a realistic multi-type fixture.
 
+#![feature(allocator_ext)]
+
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};

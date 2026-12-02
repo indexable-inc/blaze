@@ -402,6 +402,15 @@ blake3.opt-level = 3
 inherits = "release"
 debug = 2
 
+# Fast inner-loop binary for iterating on blaze against real projects (opt-level 1, no debuginfo,
+# 64 CGUs): reserve `--release` for final Rule-68 smokes and benchmarks.
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+debug = 0
+codegen-units = 64
+incremental = true
+
 # The binaries a release ships, built with PGO by .github/scripts/build_release.py
 # (fed1eb428d:docs/reports/RELEASE-BUILD.md). Thin LTO takes 4-5% off an edit's work in the daemon but
 # makes a rebuild of blaze after a one-line change 2.5 times longer, so `release`, which the

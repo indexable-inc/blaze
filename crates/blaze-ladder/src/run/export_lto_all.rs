@@ -5871,6 +5871,7 @@ mod tests {
             fn body(&self, _id: BodyId) -> Option<blaze_lir::View<'_>> { None }
             fn target(&self, _body: BodyId, _r: RefId) -> Option<Target> { None }
             fn datum(&self, _id: DatumId) -> Option<blaze_lir::body::Datum<'_>> { None }
+            fn callee(&self, _body: BodyId, _r: RefId) -> Option<(BodyId, blaze_lir::View<'_>)> { None }
         }
         let lto_mod = lto_optimize_module_par(
             mod_bodies,

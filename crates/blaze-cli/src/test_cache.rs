@@ -1925,6 +1925,9 @@ struct SuiteSlot<'a, 'm> {
     closed_crates_digest: [u8; 32],
     head_bytes: Option<&'m [u8]>,
     postings_bytes: Option<&'m [u8]>,
+    /// Persisted postings key from the previously committed `SuiteState`, reused on head-only
+    /// incremental commits when postings did not change.
+    loaded_postings_key: Option<CasKey>,
     /// Existing pinned keys loaded for this suite (ptr, state, head, postings, results) so a
     /// verified-only commit preserves them under the per-checkout suite root.
     loaded_root_keys: AVec<'a, CasKey>,
@@ -2027,6 +2030,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 closed_crates_digest: spec.digests.closed_crates_digest,
                 head_bytes: None,
                 postings_bytes: None,
+                loaded_postings_key: None,
                 loaded_root_keys: Vec::new_in(alloc),
                 fns: Vec::new_in(alloc),
                 fn_index: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
@@ -2051,6 +2055,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             {
                 slot.head_bytes = Some(loaded.head_bytes);
                 slot.postings_bytes = Some(loaded.postings_bytes);
+                slot.loaded_postings_key = Some(loaded.postings_key);
                 slot.loaded_root_keys.push(loaded.ptr_key);
                 slot.loaded_root_keys.push(loaded.state_key);
                 slot.loaded_root_keys.push(loaded.head_key);
@@ -2518,7 +2523,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     continue;
                 }
             };
-            let Some(postings_key) = slot.new_postings else { continue };
+            let Some(postings_key) = slot.new_postings.or(slot.loaded_postings_key) else { continue };
             // Keep only `FnEntry` and `ReadEntry` rows still referenced by the new head, and
             // collect live head result keys (`Last::Passed` and `Last::Unsettled` stay pinned for
             // undo lookups).
@@ -4037,6 +4042,7 @@ mod tests {
                     closed_crates_digest: [0x66; 32],
                     head_bytes: None,
                     postings_bytes: None,
+                    loaded_postings_key: None,
                     loaded_root_keys: Vec::new_in(alloc),
                     fns: Vec::new_in(alloc),
                     fn_index: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
@@ -4262,6 +4268,7 @@ mod tests {
                 closed_crates_digest: [0x22; 32],
                 head_bytes: None,
                 postings_bytes: None,
+                loaded_postings_key: None,
                 loaded_root_keys: Vec::new_in(alloc),
                 fns: Vec::new_in(alloc),
                 fn_index: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),

@@ -827,7 +827,7 @@ fn a_list_under_todays_certificate_starts_cold() {
     // a, a callee of placed main: made alone.
     needs.serve(&mut lazy, &need(Needed::Symbol(symbol_of(A))), &mut out).expect("served");
     assert_eq!(calls.get(), 2, "a was not made, or leaf was made before it was asked");
-    assert_eq!(lazy.tally(), Tally { reached: 3, found: 1, made: 2, unkeyed: 0, ..Tally::default() });
+    assert_eq!(lazy.tally(), Tally { reached: 3, found: 1, made: 2, unkeyed: 0, need_rpcs: 3, ..Tally::default() });
     println!("lazy parent: today's list placed cold; a row without its file resolved; a placed row's callee made alone");
 }
 
@@ -942,7 +942,7 @@ fn a_records_statics_are_told_once_before_its_publish() {
         Line::Code(_) | Line::Named(_) | Line::Values(_) => None,
     }));
     assert_eq!((codes.as_slice(), kept.as_slice()), (&[symbol_of(SHOUT)][..], &[static_of(S), static_of(T)][..]), "the record that brought data is not a start-list group with its data before it");
-    assert_eq!(again.tally(), Tally { reached: 3, found: 3, made: 0, unkeyed: 0, ..Tally::default() });
+    assert_eq!(again.tally(), Tally { reached: 3, found: 3, made: 0, unkeyed: 0, need_rpcs: 1, ..Tally::default() });
     assert_eq!(calls.get(), 4, "the second run made a static or an instance its store holds");
     println!("lazy parent: statics told once with the first record, Declare Data Publish; second run found {}", again.tally().found);
 }

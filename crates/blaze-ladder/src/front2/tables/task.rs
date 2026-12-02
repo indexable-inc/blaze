@@ -6012,8 +6012,8 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
                 Err(error) => panic!("lang index failed: {error:?}"),
             };
             records.name_lang_crates(&[CORE_AT]);
-            let pointers = super::super::receiver::Pointers::find(&index, crate::resolve::Paths { names: view });
-            let mut store = super::super::heads::Store::new(index.lang("sized"), body_frame, world_alloc);
+            let pointers = crate::front2::receiver::Pointers::find(&index, crate::resolve::Paths { names: view });
+            let mut store = crate::front2::heads::Store::new(index.lang("sized"), body_frame, world_alloc);
             store.pointers = pointers;
             let front = Front2 { names: view, resolver: crate::resolve::Paths { names: view }, texts: Texts::empty(), keys: Keys::new_in(world_alloc), index, frame: body_frame };
             let buckets = match reused_ix {

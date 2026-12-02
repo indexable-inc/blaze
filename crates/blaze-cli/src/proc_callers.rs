@@ -291,14 +291,26 @@ mod tests {
         use blaze_proc_macro::sandbox::{Package, Sandbox};
         use blaze_proc_macro::vfs::{Filetype, ROOT_FD, System};
 
-        let files = super::shown(Place::Checkout { dir: "src" }, "", blaze_own::testing::heap().shared()).expect("a plain member dir");
+        let (dir, expected_cwd, sample_file): (&'static str, &str, &[u8]) =
+            if std::path::Path::new("src/proc_callers.rs").is_file() {
+                ("src", "/workspace/src", b"workspace/src/proc_callers.rs")
+            } else if std::path::Path::new("crates/blaze-cli/src/proc_callers.rs").is_file() {
+                (
+                    "crates/blaze-cli/src",
+                    "/workspace/crates/blaze-cli/src",
+                    b"workspace/crates/blaze-cli/src/proc_callers.rs",
+                )
+            } else {
+                panic!("test expects CWD to be either crates/blaze-cli or workspace root");
+            };
+        let files = super::shown(Place::Checkout { dir }, "", blaze_own::testing::heap().shared()).expect("a plain member dir");
         let package = Package::new(files, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         let mut sandbox = Sandbox::new(Arc::new(package));
         let cwd = sandbox.package().cwd();
-        assert_eq!(cwd, "/workspace/src");
+        assert_eq!(cwd, expected_cwd);
         let entered = sandbox.path_stat(ROOT_FD, cwd.trim_start_matches('/').as_bytes(), true);
         assert!(matches!(&entered, Ok(Ok(stat)) if stat.filetype == Filetype::Directory), "the shim's chdir: {:?}", entered.map_err(|stop| stop.0).map(|it| it.map(|s| s.filetype)));
-        assert!(matches!(sandbox.path_stat(ROOT_FD, b"workspace/src/proc_callers.rs", true), Ok(Ok(_))), "the member's own file is answered");
+        assert!(matches!(sandbox.path_stat(ROOT_FD, sample_file, true), Ok(Ok(_))), "the member's own file is answered");
         let above = sandbox.path_stat(ROOT_FD, b"/workspace/../x", true);
         let Err(stop) = above else { panic!("a path above the workspace was answered") };
         assert!(stop.0.contains("named /workspace/../x, outside /workspace"), "{}", stop.0);

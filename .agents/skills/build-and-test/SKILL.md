@@ -14,15 +14,16 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 compiles, checks, and unit/DST-tests the core compiler (`blaze-cli`, `blaze-launcher`, `scripts`,
 and core crates) in seconds. Keep the core compiler cleanly buildable on pinned nightly `rustc` at
 all times so compiler iteration obeys `ms > seconds > minutes` (`sharpen-your-tools`) and is never
-paralyzed by self-hosting rebuild loops. (2) **Everything else**: `blaze` (`blaze check`, `blaze
-test`, `blaze run`, `blaze build --jit` for fast iteration, `--aot` for standalone export) compiles,
-checks, and tests all user projects, demos, examples, Blaze-edition (`edition = "blaze-2026.11"`) /
-`bstd` extension crates, and Stage-1 self-host verification. Never shell out to `rustc` or `cargo`
-from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify core compiler fixes first
-with targeted `cargo +$(cat pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then
-verify end-to-end with a release `blaze` (`blaze-smoke 2`, `--jit`, and real-project suites).
-Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via `bin_shelf`). Never
-sccache.
+paralyzed by self-hosting rebuild loops; use `--profile dev-fast` for fast inner-loop compiler
+binaries and reserve `--release` for final Rule-68 smokes and benchmarks. (2) **Everything else**:
+`blaze` (`blaze check`, `blaze test`, `blaze run`, `blaze build --jit` for fast iteration, `--aot`
+for standalone export) compiles, checks, and tests all user projects, demos, examples, Blaze-edition
+(`edition = "blaze-2026.11"`) / `bstd` extension crates, and Stage-1 self-host verification. Never
+shell out to `rustc` or `cargo` from inside `blaze` at runtime (`no-rustc`). **Fast discovery:**
+verify core compiler fixes first with targeted `cargo +$(cat pins/toolchain) test` unit tests and
+DSTs in milliseconds/seconds, then verify end-to-end with a `dev-fast` / release `blaze`
+(`blaze-smoke 2`, `--jit`, `--aot --deny-stubs`, and real-project suites). Promote verified binaries
+into the CAS shelf (`~/.blaze/bins/<hash>/` via `bin_shelf`). Never sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 

@@ -6,7 +6,7 @@
 //!
 //! Where blaze-sys already has the call typed, that is the replacement and nothing is
 //! declared twice: on Linux `crate::linux` (`statx`, `fstatfs`, `waitid`, `wait4_now`,
-//! `clone3_process`, `execveat`, `unlinkat`, `mkdirat`, `renameat2`, `fchmod`, `utimensat`), on
+//! `clone3_process`, `execveat`, `unlinkat`, `mkdirat`, `renameat2`, `fchmod`, `fchmodat`, `utimensat`), on
 //! macOS the table of calls found at first use, [`crate::macos::cold`], which this module
 //! re-exports by name where the tree calls one (`pub use crate::macos::cold::wait4`), so a port
 //! names `blaze_sys::posix::proc::wait4` on both systems where both have it.

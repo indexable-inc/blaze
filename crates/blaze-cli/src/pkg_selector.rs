@@ -608,56 +608,43 @@ mod tests {
         out
     }
 
-    fn setup_sample_workspace(cx: &bstd::Cx, root: &Dir<ReadWrite>) {
-        write_sim_file(
-            cx,
-            root,
-            "Cargo.toml",
-            br#"
+    const SAMPLE_ROOT_CARGO: &[u8] = br#"
 [workspace]
 members = ["crates/*"]
-"#,
-        );
-        write_sim_file(
-            cx,
-            root,
-            "crates/core/Cargo.toml",
-            br#"
+"#;
+    const SAMPLE_CORE_CARGO: &[u8] = br#"
 [package]
 name = "blaze-core-pkg"
 version = "0.1.0"
-"#,
-        );
-        write_sim_file(
-            cx,
-            root,
-            "crates/cli/Cargo.toml",
-            br#"
+"#;
+    const SAMPLE_CLI_CARGO: &[u8] = br#"
 [package]
 name = "blaze-cli-pkg"
 version = "0.1.0"
 
 [dependencies]
 blaze-core-pkg = { path = "../core" }
-"#,
-        );
-        write_sim_file(
-            cx,
-            root,
-            "crates/gui/Cargo.toml",
-            br#"
+"#;
+    const SAMPLE_GUI_CARGO: &[u8] = br#"
 [package]
 name = "blaze-gui-pkg"
 version = "0.1.0"
 
 [dependencies]
 blaze-core-pkg = { path = "../core" }
-"#,
-        );
+"#;
+
+    fn setup_sample_workspace(cx: &bstd::Cx, root: &Dir<ReadWrite>) {
+        write_sim_file(cx, root, "Cargo.toml", SAMPLE_ROOT_CARGO);
+        write_sim_file(cx, root, "crates/core/Cargo.toml", SAMPLE_CORE_CARGO);
+        write_sim_file(cx, root, "crates/cli/Cargo.toml", SAMPLE_CLI_CARGO);
+        write_sim_file(cx, root, "crates/gui/Cargo.toml", SAMPLE_GUI_CARGO);
     }
 
     /// Initializes a minimal valid `.git` repository (HEAD, loose commit pointing to empty tree,
-    /// and empty v2 `DIRC` index with matching `TREE` cache extension) inside `SimWorld`.
+    /// and v2 `DIRC` index tracking all sample workspace manifests with matching `TREE` cache
+    /// extension) inside `SimWorld` so subsequent untracked/modified files under a single crate
+    /// resolve exclusively to that package.
     fn init_minimal_git_repo(cx: &bstd::Cx, root: &Dir<ReadWrite>) {
         let empty_tree = Oid::of(GitKind::Tree, b"");
         let tree_hex = empty_tree.hex();
@@ -683,24 +670,31 @@ blaze-core-pkg = { path = "../core" }
         );
         write_sim_file(cx, root, &obj_path, &loose_zlib);
 
-        // Minimal v2 DIRC index tracking `crates/cli/Cargo.toml` (with matching TREE cache
-        // extension) so `crates/` and `crates/cli/` are tracked directories and edits/untracked
-        // files under `crates/cli/` resolve cleanly to `blaze-cli-pkg`.
-        let tracked_path = "crates/cli/Cargo.toml";
-        let tracked_bytes = b"\n[package]\nname = \"blaze-cli-pkg\"\nversion = \"0.1.0\"\n\n[dependencies]\nblaze-core-pkg = { path = \"../core\" }\n";
-        let mut idx = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
-        let entry_start = idx.len();
-        for field in [0u32, 0, 0, 0, 0, 1, 0o100644, 0, 0, tracked_bytes.len() as u32] {
-            idx.extend_from_slice(&field.to_be_bytes());
+        // Minimal v2 DIRC index tracking all four sample workspace manifests in sorted path order
+        // (with matching TREE cache extension) so the initial workspace is clean and only newly
+        // added/edited files under `crates/cli/` resolve to `blaze-cli-pkg`.
+        let tracked: [(&str, &[u8]); 4] = [
+            ("Cargo.toml", SAMPLE_ROOT_CARGO),
+            ("crates/cli/Cargo.toml", SAMPLE_CLI_CARGO),
+            ("crates/core/Cargo.toml", SAMPLE_CORE_CARGO),
+            ("crates/gui/Cargo.toml", SAMPLE_GUI_CARGO),
+        ];
+        let mut idx = b"DIRC\0\0\0\x02".to_vec();
+        idx.extend_from_slice(&(tracked.len() as u32).to_be_bytes());
+        for (i, (tracked_path, tracked_bytes)) in tracked.iter().enumerate() {
+            let entry_start = idx.len();
+            for field in [0u32, 0, 0, 0, 0, (i as u32) + 1, 0o100644, 0, 0, tracked_bytes.len() as u32] {
+                idx.extend_from_slice(&field.to_be_bytes());
+            }
+            idx.extend_from_slice(&Oid::of(GitKind::Blob, tracked_bytes).0);
+            idx.extend_from_slice(&(tracked_path.len() as u16).to_be_bytes());
+            idx.extend_from_slice(tracked_path.as_bytes());
+            let entry_len = idx.len() - entry_start;
+            let pad = (entry_len + 8) / 8 * 8 - entry_len;
+            idx.extend(core::iter::repeat_n(0u8, pad));
         }
-        idx.extend_from_slice(&Oid::of(GitKind::Blob, tracked_bytes).0);
-        idx.extend_from_slice(&(tracked_path.len() as u16).to_be_bytes());
-        idx.extend_from_slice(tracked_path.as_bytes());
-        let entry_len = idx.len() - entry_start;
-        let pad = (entry_len + 8) / 8 * 8 - entry_len;
-        idx.extend(core::iter::repeat_n(0u8, pad));
 
-        let mut tree_ext = b"\x001 0\n".to_vec();
+        let mut tree_ext = b"\x004 0\n".to_vec();
         tree_ext.extend_from_slice(&empty_tree.0);
         idx.extend_from_slice(b"TREE");
         idx.extend_from_slice(&(tree_ext.len() as u32).to_be_bytes());

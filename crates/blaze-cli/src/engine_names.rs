@@ -2930,7 +2930,7 @@ impl Job<'_, '_> {
         found.probes.sort_unstable_by_key(|(slot, ..)| Name::file(slot));
         let d189_sidecar = if ok { d189 } else { None };
         let prev_names_info = self.prev_scope_key.zip(self.prev_snap.as_deref());
-        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, d189_sidecar, &order, &exports, snap_ref, prev_names_info, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
+        let mut answer = finish(task, input.name, input.shown_from, implicit_entry_root, resolved, ok, unresolved, oracle, d189_sidecar, &order, &exports, snap_ref, prev_names_info, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
         answer.scope_bytes = scope_bytes;
         Ok(answer)
     }
@@ -3002,7 +3002,7 @@ fn unseen_file(task: Name, read: Name, krate: &str, path: &str, heap: SharedAllo
 }
 
 #[expect(clippy::too_many_arguments, reason = "one resolved crate and the inputs it was handed")]
-fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, d189: Option<D189Sidecar>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, prev_names_info: Option<(Key, &crate::store::StoreSnapshot)>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
+fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, d189: Option<D189Sidecar>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, prev_names_info: Option<(Key, &crate::store::StoreSnapshot)>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
     let name = task.planned.name;
     // A file this crate found and its worker outlined (which may upgrade a walk `DATA_FILE` to a
     // Rust outline), else one the request's outlines hold.
@@ -3070,32 +3070,60 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
     // `test`/`bench` with a user attribute macro, or shadows/imports/defines any name in
     // `STD_EXPR_MACROS` (or enables `#[no_implicit_prelude]` or emitted a failed macro call),
     // record `definition_cell(entry_name)` reads so body edits still wake `CrateScope`.
+    // Module-local expr-macro shadowing is scoped to items in the shadowed module(s) and their
+    // descendants so unrelated files (e.g. `main.rs`) record zero `definition_cell` reads.
     let non_stdlib = !matches!(krate, "core" | "std" | "alloc");
-    let (shadowed_test, mut shadowed_expr) = if non_stdlib {
+    let mut shadowed = if non_stdlib {
         shadowed_in_names(parts.names, dep_exports, bump)
     } else {
-        (false, false)
+        ShadowedNames { test: false, expr_all: false, expr_modules: blaze_own::AVec::new_in(bump.alloc()) }
     };
     if record.findings.iter().any(|(rule, ..)| *rule == crate::names::failed_call::FAILED_CALL) {
-        shadowed_expr = true;
+        shadowed.expr_all = true;
     }
-    if shadowed_test || shadowed_expr {
+    if shadowed.needs_definition_reads() {
+        let items_map = if !shadowed.expr_all && !shadowed.expr_modules.is_empty() {
+            ShadowedItemsMap::open(parts.items, shown_from, bump)
+        } else {
+            None
+        };
+        if !shadowed.expr_all && !shadowed.expr_modules.is_empty() && items_map.is_none() {
+            shadowed.expr_all = true;
+        }
+        let mut expr_outlines: blaze_own::AVec<'_, blaze_surface::ItemIndex> = blaze_own::AVec::new_in(bump.alloc());
         for path in files {
             let file = Name::file(path.as_bytes());
             if let Some((file_outlined, file_record)) =
                 surface_outlined(&found.outlined, file, path).or_else(|| surface_outlined(outlined, file, path))
-                && let Ok(file_payload) = file_record.payload_bytes()
-                && let Ok(view) = blaze_surface::FileItemsView::read(file_payload)
             {
-                record_shadowed_definition_reads(
-                    file_outlined.name,
-                    &file_outlined.path,
-                    view,
-                    shadowed_test,
-                    shadowed_expr,
-                    &mut record.reads,
-                    &mut reads,
-                );
+                let (file_expr, expr_filter): (bool, Option<&[blaze_surface::ItemIndex]>) = if shadowed.expr_all {
+                    (true, None)
+                } else if let Some(map) = items_map.as_ref() {
+                    match map.shadowed_outlines_for_path(&file_outlined.path, &shadowed, &mut expr_outlines) {
+                        Some(true) => (true, Some(expr_outlines.as_slice())),
+                        Some(false) => (false, None),
+                        None => (true, None),
+                    }
+                } else {
+                    (false, None)
+                };
+                if !shadowed.test && !file_expr {
+                    continue;
+                }
+                if let Ok(file_payload) = file_record.payload_bytes()
+                    && let Ok(view) = blaze_surface::FileItemsView::read(file_payload)
+                {
+                    record_shadowed_definition_reads(
+                        file_outlined.name,
+                        &file_outlined.path,
+                        view,
+                        shadowed.test,
+                        file_expr,
+                        expr_filter,
+                        &mut record.reads,
+                        &mut reads,
+                    );
+                }
             }
         }
     }
@@ -3298,19 +3326,125 @@ pub(crate) fn record_dep_module_reads<'a, A: core::alloc::Allocator>(
     }
 }
 
-/// Single-pass shadow check over `names_bytes` (a `CrateScope` payload's `names` section) and
-/// `dep_exports` for both `#[test]`/`#[bench]` attribute macros and [`blaze_file_items::nested::STD_EXPR_MACROS`]
+/// Shadowing summary over a crate's [`blaze_scope::names_record::NamesRecord`] and `dep_exports`.
+///
+/// - `test`: crate-wide `#[test]` / `#[bench]` attribute macro shadowing.
+/// - `expr_all`: crate-wide `STD_EXPR_MACROS` shadowing (`root.macro_exports()`, non-stdlib
+///   `#[macro_use]` dependencies, `#[no_implicit_prelude]` or expr shadowing at the crate root,
+///   or a `FAILED_CALL` finding).
+/// - `expr_modules`: sorted, deduplicated module keys whose own scope (or an ancestor's) shadows
+///   any `STD_EXPR_MACROS` macro when `!expr_all`.
+struct ShadowedNames<'a> {
+    test: bool,
+    expr_all: bool,
+    expr_modules: blaze_own::AVec<'a, blaze_id::ItemKey>,
+}
+
+impl ShadowedNames<'_> {
+    fn any_expr(&self) -> bool {
+        self.expr_all || !self.expr_modules.is_empty()
+    }
+
+    fn module_expr_shadowed(&self, module: blaze_id::ItemKey) -> bool {
+        self.expr_all || self.expr_modules.binary_search(&module).is_ok()
+    }
+
+    fn needs_definition_reads(&self) -> bool {
+        self.test || self.any_expr()
+    }
+}
+
+/// Maps physical checkout-relative file paths in a crate's [`blaze_scope::items_record::ItemsRecord`]
+/// to their `T_ITEMS` outline indices belonging to expr-shadowed modules.
+struct ShadowedItemsMap<'a> {
+    items: blaze_scope::items_record::ItemsRecord<'a>,
+    /// Sorted `(checkout_relative_path, file_index)` rows for `0..items.files()`.
+    files: blaze_own::AVec<'a, (&'a str, u32)>,
+}
+
+impl<'a> ShadowedItemsMap<'a> {
+    fn open(items_bytes: &[u8], shown_from: &str, bump: blaze_own::Bump<'a>) -> Option<Self> {
+        if items_bytes.is_empty() {
+            return None;
+        }
+        let aligned: &'a [u8] = blaze_scope::resolve::aligned(items_bytes, bump);
+        let proof = blaze_scope::items_record::VerifiedItems::check_header(aligned).ok()?;
+        let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, bump.alloc());
+        let mut files: blaze_own::AVec<'a, (&'a str, u32)> = blaze_own::AVec::with_capacity_in(items.files(), bump.alloc());
+        for idx in 0..items.files() {
+            let Ok(file_idx) = u32::try_from(idx) else { return None };
+            let row = items.file_surface(file_idx).ok()??;
+            let Some(in_pkg) = row.path.in_package(shown_from, bump.alloc()) else { continue };
+            let rel = in_pkg
+                .strip_prefix("/0/")
+                .or_else(|| in_pkg.strip_prefix('/'))
+                .unwrap_or(in_pkg.as_str());
+            files.push((&*bump.alloc_str(rel), file_idx));
+        }
+        files.sort_unstable();
+        Some(ShadowedItemsMap { items, files })
+    }
+
+    /// Populates `out` with sorted, deduplicated [`blaze_surface::ItemIndex`] entries in `file_path`
+    /// that belong to a shadowed module in `shadowed`.
+    ///
+    /// - `Some(true)`: file was matched in `items` and has >= 1 shadowed outline in `out`.
+    /// - `Some(false)`: file was matched in `items` and has zero shadowed items (`out` is empty).
+    /// - `None`: file was not found in `items` (or reading failed); caller treats the whole file
+    ///   conservatively as shadowed.
+    fn shadowed_outlines_for_path(
+        &self,
+        file_path: &[u8],
+        shadowed: &ShadowedNames<'_>,
+        out: &mut blaze_own::AVec<'_, blaze_surface::ItemIndex>,
+    ) -> Option<bool> {
+        out.clear();
+        let path_str = core::str::from_utf8(file_path).ok()?;
+        let path_str = path_str.strip_prefix("/0/").or_else(|| path_str.strip_prefix('/')).unwrap_or(path_str);
+        let lo = self.files.partition_point(|&(p, _)| p < path_str);
+        if lo >= self.files.len() || self.files[lo].0 != path_str {
+            return None;
+        }
+        let mut hi = lo;
+        while hi < self.files.len() && self.files[hi].0 == path_str {
+            let file_idx = self.files[hi].1;
+            let indices = self.items.file_item_indices(file_idx).ok()?;
+            for row_idx in indices {
+                let id = self.items.identity_at(row_idx).ok()??;
+                if id.at != Some(blaze_scope::resolve::At::File(file_idx)) {
+                    continue;
+                }
+                if shadowed.module_expr_shadowed(id.module)
+                    || (id.kind == blaze_surface::ItemKind::Module && shadowed.module_expr_shadowed(id.key))
+                {
+                    out.push(id.outline);
+                }
+            }
+            hi += 1;
+        }
+        if out.is_empty() {
+            return Some(false);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(true)
+    }
+}
+
+/// Shadow check over `names_bytes` (a `CrateScope` payload's `names` section) and `dep_exports`
+/// for both `#[test]`/`#[bench]` attribute macros and [`blaze_file_items::nested::STD_EXPR_MACROS`]
 /// function-like macros.
 ///
-/// Returns `(shadowed_test_attr, shadowed_expr_macro)`.
-///
-/// Rule 21: `blaze-file-items` omits bare `#[test]` / `#[bench]` plain-fn bodies and bare
-/// `STD_EXPR_MACROS` call arguments from `Outline::surface()`. Whenever a non-stdlib crate
-/// defines, imports, or `#[macro_use]`s any shadowed name (or uses `#[no_implicit_prelude]`),
-/// [`finish`] calls [`record_shadowed_definition_reads`] so body edits still wake `CrateScope`.
-fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: blaze_own::Bump<'_>) -> (bool, bool) {
+/// Crate-wide shadowing (`root.macro_exports()`, non-stdlib `#[macro_use]` dependencies, crate-root
+/// shadowing, or `#[test]` shadowing) protects the whole crate conservatively. Module-local
+/// textual/import/glob/prelude shadowing is scoped to the shadowed module(s) and their descendants
+/// in the module tree (`names.chain(module)`), so unrelated modules like `main.rs` record zero
+/// `definition_cell` reads.
+fn shadowed_in_names<'b>(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: blaze_own::Bump<'b>) -> ShadowedNames<'b> {
+    let alloc = bump.alloc();
+    let empty = || ShadowedNames { test: false, expr_all: false, expr_modules: blaze_own::AVec::new_in(alloc) };
     if names_bytes.is_empty() {
-        return (false, false);
+        return empty();
     }
     let aligned = if names_bytes.as_ptr().align_offset(16) == 0 {
         names_bytes
@@ -3318,7 +3452,7 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
         blaze_scope::resolve::aligned(names_bytes, bump)
     };
     let Ok(verified) = blaze_scope::names_record::Verified::check_header(aligned) else {
-        return (false, false);
+        return empty();
     };
     let names = blaze_scope::names_record::NamesRecord::open(verified);
     let is_attr_macro = |def: blaze_surface::Def| {
@@ -3327,19 +3461,26 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
     let is_fn_macro = |def: blaze_surface::Def| {
         matches!(def.kind, blaze_surface::DefKind::Macro(shapes) if shapes.accepts(blaze_surface::CallShape::FnLike))
     };
+    let visible_from = |vis: blaze_surface::Visibility, chain: &[blaze_id::ItemKey], krate: blaze_id::CrateItemKey| -> bool {
+        match vis {
+            blaze_surface::Visibility::Public => true,
+            blaze_surface::Visibility::Crate(k) => k == krate,
+            blaze_surface::Visibility::Restricted(m) => chain.contains(&m),
+        }
+    };
 
     let mut shadowed_test = false;
-    let mut shadowed_expr = false;
+    let mut expr_all = false;
 
     let root = names.crate_root();
     for (name, _, shapes) in root.macro_exports() {
         if !shadowed_test && shapes.accepts(blaze_surface::CallShape::Attr) && matches!(name, "test" | "bench") {
             shadowed_test = true;
         }
-        if !shadowed_expr && shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(name) {
-            shadowed_expr = true;
+        if !expr_all && shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(name) {
+            expr_all = true;
         }
-        if shadowed_test && shadowed_expr {
+        if shadowed_test && expr_all {
             break;
         }
     }
@@ -3348,6 +3489,9 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
             let dep = blaze_scope::scope_record::DepRecord::open(*proof);
             if !crates.contains(&dep.name()) {
                 return false;
+            }
+            if dep.key().prefix() == key.crate_prefix() {
+                return true;
             }
             let Some(scope) = dep.scope(dep.root()) else {
                 return false;
@@ -3386,8 +3530,10 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
 
     // Check `#[macro_use] extern crate ...` roots from non-stdlib dependencies.
     let self_root = names.root_module();
+    let own_krate = names.key();
+    let own_prefix = own_krate.prefix();
     for root_key in root.macro_use() {
-        if shadowed_test && shadowed_expr {
+        if shadowed_test && expr_all {
             break;
         }
         if root_key == self_root {
@@ -3399,7 +3545,7 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
             .find(|dep| dep.root() == root_key);
         let Some(dep) = dep else {
             // Unknown `#[macro_use]` root: conservatively treat expr macros as shadowed.
-            shadowed_expr = true;
+            expr_all = true;
             continue;
         };
         if matches!(dep.name(), "core" | "alloc" | "std") {
@@ -3415,44 +3561,85 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
                     }
                 }
             }
-            if !shadowed_expr {
+            if !expr_all {
                 for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
                     if view.get(blaze_surface::Namespace::Macros, mac).is_some_and(|b| is_fn_macro(b.def)) {
-                        shadowed_expr = true;
+                        expr_all = true;
                         break;
                     }
                 }
             }
-            if !shadowed_test || !shadowed_expr {
+            if !shadowed_test || !expr_all {
                 for def in view.macro_exports() {
                     if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
                         shadowed_test = true;
                     }
-                    if !shadowed_expr && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
-                        shadowed_expr = true;
+                    if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                        expr_all = true;
                     }
                 }
             }
         }
     }
 
+    let mut direct_expr: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    let mut glob_work: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    let mut glob_seen: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    const MAX_GLOB_STEPS: usize = 256;
+
+    let mut record_direct_expr = |module: blaze_id::ItemKey, expr_all: &mut bool| {
+        // An anonymous block module sits inside an enclosing fn/const/static item owned by its
+        // nearest non-anonymous ancestor module; mark that enclosing module so its body is covered.
+        let owner_mod = if names.anonymous(module) {
+            names
+                .chain(module)
+                .and_then(|chain| chain.iter().copied().find(|&m| !names.anonymous(m)))
+                .unwrap_or(self_root)
+        } else {
+            module
+        };
+        if owner_mod == self_root {
+            *expr_all = true;
+        } else {
+            direct_expr.push(owner_mod);
+        }
+    };
+
     for module in names.modules() {
-        if shadowed_test && shadowed_expr {
+        if shadowed_test && expr_all {
             break;
         }
-        if !shadowed_expr && names.no_implicit_prelude(module) {
-            shadowed_expr = true;
-        }
-        let Some(scope) = names.scope(module) else { continue };
-        if !shadowed_test || !shadowed_expr {
-            for def in scope.textual().chain(scope.macro_exports()) {
+        let mut mod_expr = !expr_all && names.no_implicit_prelude(module);
+        let Some(scope) = names.scope(module) else {
+            if !expr_all {
+                record_direct_expr(module, &mut expr_all);
+            }
+            continue;
+        };
+        // `#[macro_export]` macros are exported crate-wide.
+        if !shadowed_test || !expr_all {
+            for def in scope.macro_exports() {
                 if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
                     shadowed_test = true;
                 }
-                if !shadowed_expr && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
-                    shadowed_expr = true;
+                if !expr_all && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                    expr_all = true;
                 }
-                if shadowed_test && shadowed_expr {
+                if shadowed_test && expr_all {
+                    break;
+                }
+            }
+        }
+        // Module-local textual `macro_rules!` (and `#[macro_use]` children already carried in).
+        if !shadowed_test || (!expr_all && !mod_expr) {
+            for def in scope.textual() {
+                if !shadowed_test && def.shapes.accepts(blaze_surface::CallShape::Attr) && matches!(def.name, "test" | "bench") {
+                    shadowed_test = true;
+                }
+                if !expr_all && !mod_expr && def.shapes.accepts(blaze_surface::CallShape::FnLike) && blaze_file_items::nested::is_std_expr_macro(def.name) {
+                    mod_expr = true;
+                }
+                if shadowed_test && (expr_all || mod_expr) {
                     break;
                 }
             }
@@ -3468,45 +3655,240 @@ fn shadowed_in_names(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: bla
                 }
             }
         }
-        if !shadowed_expr {
+        if !expr_all && !mod_expr {
             for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
                 if let Some(binding) = scope.get(blaze_surface::Namespace::Macros, mac)
                     && is_fn_macro(binding.def)
                     && !is_stdlib_expr_macro(mac, binding.def.key)
                 {
-                    shadowed_expr = true;
+                    mod_expr = true;
                     break;
                 }
             }
         }
+        // Check glob-imported modules (local and dependency), since `ScopeView::bindings()` does
+        // not materialize glob-imported names. Enums export no macros and are skipped.
+        let want_test = !shadowed_test;
+        let want_expr = !expr_all && !mod_expr;
+        if (want_test || want_expr) && blaze_surface::ScopeView::globs(&scope).len() > 0 {
+            let start_chain = names.chain(module).unwrap_or(&[]);
+            glob_work.clear();
+            glob_seen.clear();
+            glob_seen.push(module);
+            for edge in blaze_surface::ScopeView::globs(&scope) {
+                if edge.source.kind == blaze_surface::DefKind::Module {
+                    glob_work.push(edge.source.key);
+                }
+            }
+            while let Some(target) = glob_work.pop() {
+                if glob_seen.contains(&target) {
+                    continue;
+                }
+                if glob_seen.len() >= MAX_GLOB_STEPS {
+                    if want_test {
+                        shadowed_test = true;
+                    }
+                    if want_expr {
+                        mod_expr = true;
+                    }
+                    break;
+                }
+                glob_seen.push(target);
+                if target.crate_prefix() == own_prefix {
+                    let Some(tscope) = names.scope(target) else {
+                        if want_test {
+                            shadowed_test = true;
+                        }
+                        if want_expr {
+                            mod_expr = true;
+                        }
+                        break;
+                    };
+                    if !shadowed_test {
+                        for attr in ["test", "bench"] {
+                            if let Some(binding) = tscope.get(blaze_surface::Namespace::Macros, attr)
+                                && visible_from(binding.vis, start_chain, own_krate)
+                                && is_attr_macro(binding.def)
+                                && !is_stdlib_test_attr(attr, binding.def.key)
+                            {
+                                shadowed_test = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !expr_all && !mod_expr {
+                        for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+                            if let Some(binding) = tscope.get(blaze_surface::Namespace::Macros, mac)
+                                && visible_from(binding.vis, start_chain, own_krate)
+                                && is_fn_macro(binding.def)
+                                && !is_stdlib_expr_macro(mac, binding.def.key)
+                            {
+                                mod_expr = true;
+                                break;
+                            }
+                        }
+                    }
+                    for edge in blaze_surface::ScopeView::globs(&tscope) {
+                        if edge.source.kind == blaze_surface::DefKind::Module && visible_from(edge.vis, start_chain, own_krate) {
+                            glob_work.push(edge.source.key);
+                        }
+                    }
+                } else {
+                    let dep = dep_exports
+                        .iter()
+                        .map(|proof| blaze_scope::scope_record::DepRecord::open(*proof))
+                        .find(|dep| dep.key().prefix() == target.crate_prefix());
+                    let Some(dep) = dep else {
+                        // Unknown foreign glob source: conservatively flag shadowed.
+                        if want_test {
+                            shadowed_test = true;
+                        }
+                        if want_expr {
+                            mod_expr = true;
+                        }
+                        break;
+                    };
+                    let Some(tscope) = dep.scope(target) else {
+                        if want_test {
+                            shadowed_test = true;
+                        }
+                        if want_expr {
+                            mod_expr = true;
+                        }
+                        break;
+                    };
+                    let view = tscope.view();
+                    if !shadowed_test {
+                        for attr in ["test", "bench"] {
+                            if let Some(binding) = view.get(blaze_surface::Namespace::Macros, attr)
+                                && binding.vis == blaze_surface::Visibility::Public
+                                && is_attr_macro(binding.def)
+                                && !is_stdlib_test_attr(attr, binding.def.key)
+                            {
+                                shadowed_test = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !expr_all && !mod_expr {
+                        for &mac in blaze_file_items::nested::STD_EXPR_MACROS.iter() {
+                            if let Some(binding) = view.get(blaze_surface::Namespace::Macros, mac)
+                                && binding.vis == blaze_surface::Visibility::Public
+                                && is_fn_macro(binding.def)
+                                && !is_stdlib_expr_macro(mac, binding.def.key)
+                            {
+                                mod_expr = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !shadowed_test || (!expr_all && !mod_expr) {
+                        for def in view.macro_exports() {
+                            if !shadowed_test
+                                && def.shapes.accepts(blaze_surface::CallShape::Attr)
+                                && matches!(def.name, "test" | "bench")
+                                && !is_stdlib_test_attr(def.name, def.def)
+                            {
+                                shadowed_test = true;
+                            }
+                            if !expr_all
+                                && !mod_expr
+                                && def.shapes.accepts(blaze_surface::CallShape::FnLike)
+                                && blaze_file_items::nested::is_std_expr_macro(def.name)
+                                && !is_stdlib_expr_macro(def.name, def.def)
+                            {
+                                mod_expr = true;
+                            }
+                        }
+                    }
+                    for edge in blaze_surface::ScopeView::globs(&view) {
+                        if edge.source.kind == blaze_surface::DefKind::Module && edge.vis == blaze_surface::Visibility::Public {
+                            glob_work.push(edge.source.key);
+                        }
+                    }
+                }
+                if shadowed_test && (expr_all || mod_expr) {
+                    break;
+                }
+            }
+        }
+        if !expr_all && mod_expr {
+            record_direct_expr(module, &mut expr_all);
+        }
     }
-    (shadowed_test, shadowed_expr)
+
+    let mut expr_modules: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    if !expr_all && !direct_expr.is_empty() {
+        direct_expr.sort_unstable();
+        direct_expr.dedup();
+        // Propagate shadowing to every descendant module in the module tree (textual `macro_rules!`
+        // in a parent module is visible to child `mod`s declared after it, and block modules
+        // inherit their enclosing module's scope).
+        for module in names.modules() {
+            if direct_expr.binary_search(&module).is_ok()
+                || names.chain(module).is_some_and(|chain| chain.iter().any(|anc| direct_expr.binary_search(anc).is_ok()))
+            {
+                expr_modules.push(module);
+            }
+        }
+        expr_modules.sort_unstable();
+        expr_modules.dedup();
+    }
+    ShadowedNames { test: shadowed_test, expr_all, expr_modules }
 }
 
 #[cfg(test)]
 fn has_shadowed_test_attr(names_bytes: &[u8], bump: blaze_own::Bump<'_>) -> bool {
-    shadowed_in_names(names_bytes, &[], bump).0
+    shadowed_in_names(names_bytes, &[], bump).test
 }
 
 #[cfg(test)]
 fn has_shadowed_expr_macro(names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: blaze_own::Bump<'_>) -> bool {
-    shadowed_in_names(names_bytes, dep_exports, bump).1
+    shadowed_in_names(names_bytes, dep_exports, bump).any_expr()
+}
+
+/// Returns `true` if `index` or any enclosing ancestor in `view` appears in the sorted `allowed`
+/// outline-index slice (covering free items directly in `T_ITEMS`, associated items inside
+/// `impl`/`trait` blocks whose owner is in `T_ITEMS`, and items inside inline `mod`s).
+fn entry_in_shadowed_outlines(
+    view: blaze_surface::FileItemsView<'_>,
+    index: blaze_surface::ItemIndex,
+    allowed: &[blaze_surface::ItemIndex],
+) -> bool {
+    let mut cur = Some(index);
+    let mut steps = 0usize;
+    while let Some(idx) = cur {
+        if allowed.binary_search(&idx).is_ok() {
+            return true;
+        }
+        steps += 1;
+        if steps > view.len() {
+            return true;
+        }
+        cur = view.item(idx).and_then(|e| e.item.parent);
+    }
+    false
 }
 
 /// Records `definition_cell(entry_name)` reads for entries whose bodies `Outline::surface()`
 /// omits when shadowed: attributed functions (`shadowed_test`) and `Fn`/`Const`/`Static`
-/// items with `body_holds_items == true` (`shadowed_expr`). Each matching entry is recorded once.
+/// items with `body_holds_items == true` (`shadowed_expr`, optionally narrowed to items whose
+/// outline index or enclosing item appears in `expr_outlines`). Each matching entry is recorded once.
+#[expect(clippy::too_many_arguments, reason = "file identity, shadow flags/filter, and output read lists")]
 fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
     file_name: Name,
     file_path: &[u8],
     view: blaze_surface::FileItemsView<'_>,
     shadowed_test: bool,
     shadowed_expr: bool,
+    expr_outlines: Option<&[blaze_surface::ItemIndex]>,
     record_reads: &mut Vec<(Name, ContentId), A>,
     reads: &mut SVec<'_, (CellId, ContentId)>,
 ) {
     let sig_file = crate::signature::SignatureFile::new(file_path);
     for (index, entry) in view.items().enumerate() {
+        let Ok(item_idx) = u32::try_from(index) else { continue };
+        let item_idx = blaze_surface::ItemIndex(item_idx);
         let want_test = shadowed_test
             && entry.item.kind() == blaze_surface::ItemKind::Function
             && view.attrs(&entry.item).any(|attr| attr.kind == blaze_surface::AttrKind::Other);
@@ -3516,11 +3898,10 @@ fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
                 blaze_surface::ItemDetail::Fn { body_holds_items: true }
                     | blaze_surface::ItemDetail::Const { body_holds_items: true }
                     | blaze_surface::ItemDetail::Static { body_holds_items: true }
-            );
-        if (want_test || want_expr)
-            && let Ok(index) = u32::try_from(index)
-        {
-            let entry_name = sig_file.entry_from_chain(crate::signature::stored_chain(view, blaze_surface::ItemIndex(index)));
+            )
+            && expr_outlines.is_none_or(|allowed| entry_in_shadowed_outlines(view, item_idx, allowed));
+        if want_test || want_expr {
+            let entry_name = sig_file.entry_from_chain(crate::signature::stored_chain(view, item_idx));
             record_reads.push((entry_name, entry.item.hash));
             reads.push((CellId { of: file_name, cell: crate::engine_tasks::definition_cell(entry_name) }, entry.item.hash));
         }
@@ -3537,7 +3918,7 @@ fn record_attr_fn_definition_reads<A: core::alloc::Allocator>(
     record_reads: &mut Vec<(Name, ContentId), A>,
     reads: &mut SVec<'_, (CellId, ContentId)>,
 ) {
-    record_shadowed_definition_reads(file_name, file_path, view, true, false, record_reads, reads);
+    record_shadowed_definition_reads(file_name, file_path, view, true, false, None, record_reads, reads);
 }
 
 /// Results may arrive in any order. The engine's task index orders every observable merge.
@@ -3867,7 +4248,7 @@ pub(crate) mod schedule_test {
         let heap = blaze_own::testing::heap();
         let mut record_reads: Vec<(Name, ContentId), SharedAlloc<'_>> = Vec::new_in(heap.shared());
         let mut reads: SVec<'_, (CellId, ContentId)> = SVec::new_in(heap.shared());
-        record_shadowed_definition_reads(file_name, b"local/lib.rs", view, false, true, &mut record_reads, &mut reads);
+        record_shadowed_definition_reads(file_name, b"local/lib.rs", view, false, true, None, &mut record_reads, &mut reads);
 
         assert_eq!(reads.len(), 1, "only fn with body_holds_items=true must record definition_cell, not plain_fn");
         let sig_file = crate::signature::SignatureFile::new(b"local/lib.rs");
@@ -3951,14 +4332,151 @@ pub(crate) mod schedule_test {
         let user_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), user_solved.names).expect("encode user names");
 
         assert!(
-            !shadowed_in_names(&user_names, &[core_verified], bump).0,
+            !shadowed_in_names(&user_names, &[core_verified], bump).test,
             "importing core::prelude::v1::* built-in #[test] must not falsely trigger shadowed_test"
         );
-        // Without stdlib exports proof, the same binding conservatively flags shadowed_test=true (planted-bug control).
+        // Without stdlib exports proof, the same glob conservatively flags shadowed_test=true (planted-bug control).
         assert!(
-            shadowed_in_names(&user_names, &[], bump).0,
+            shadowed_in_names(&user_names, &[], bump).test,
             "unrecognized #[test] macro binding must conservatively flag shadowed_test"
         );
+    }
+
+    #[test]
+    fn module_local_expr_macro_shadowing_excludes_root_and_includes_descendants() {
+        use blaze_id::CrateItemKey;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_surface::{Edition, Namespace};
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        struct MemSources<'a>(&'a [(usize, &'a str, &'a str)]);
+        impl<'a> SourceTexts<'a> for MemSources<'a> {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                self.0.iter().find(|&&(k, p, _)| k == krate && p == path).map(|&(_, _, text)| text)
+            }
+        }
+
+        let main_src = "#![no_core]\nmod doc;\nmod sibling;\nfn main() { write!(1, \"root\"); }\n";
+        let doc_src = "mod help;\nfn doc_fn() { write!(1, \"doc\"); }\n";
+        let help_src = "macro_rules! write { ($($t:tt)*) => {}; }\nmod child;\nfn help_fn() { write!(1, \"help\"); }\nfn help_plain() { let x = 1; }\n";
+        let child_src = "fn child_fn() { write!(1, \"child\"); }\n";
+        let sibling_src = "fn sibling_fn() { write!(1, \"sibling\"); }\n";
+        let inline_src = "#![no_core]\nfn root_fn() { write!(1, \"root\"); }\nmod shadowed_inline {\n    macro_rules! write { ($($t:tt)*) => {}; }\n    fn inner_fn() { write!(1, \"inner\"); }\n}\n";
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Nameres).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let rust = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let sources = MemSources(&[
+            (0, "/rg/main.rs", main_src),
+            (0, "/rg/doc/mod.rs", doc_src),
+            (0, "/rg/doc/help.rs", help_src),
+            (0, "/rg/doc/help/child.rs", child_src),
+            (0, "/rg/sibling.rs", sibling_src),
+            (1, "/inline/lib.rs", inline_src),
+        ]);
+        let crates = [
+            CrateInput {
+                name: "rg",
+                key: CrateItemKey(ContentId::of("test module_local_expr_shadow", b"rg")),
+                edition: Edition::E2021,
+                implicit: rust,
+                root: "/rg/main.rs",
+                shown_from: "/",
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            },
+            CrateInput {
+                name: "inline_crate",
+                key: CrateItemKey(ContentId::of("test module_local_expr_shadow", b"inline")),
+                edition: Edition::E2021,
+                implicit: rust,
+                root: "/inline/lib.rs",
+                shown_from: "/",
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            },
+        ];
+        let solved = resolve_crates(&crates, Sysroot::default(), &sources, &blaze_scope::task::Serial, bump).expect("resolve_crates");
+
+        // Multi-file crate: `doc::help` defines local `macro_rules! write!`; `main`, `doc`, and
+        // `sibling` must NOT be shadowed, while `doc::help` and its child `doc::help::child` MUST be.
+        let rg = solved.krate(0);
+        let rg_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), rg).expect("encode rg names");
+        let rg_items = blaze_scope::items_record::encode(rg, alloc).expect("encode rg items");
+        let shadowed = shadowed_in_names(&rg_names, &[], bump);
+
+        let root_mod = rg.root;
+        let doc_mod = rg.done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "doc").expect("doc").def.key;
+        let sibling_mod = rg.done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "sibling").expect("sibling").def.key;
+        let help_mod = rg.done.get(&doc_mod).expect("doc scope").scope.get(Namespace::Types, "help").expect("help").def.key;
+        let child_mod = rg.done.get(&help_mod).expect("help scope").scope.get(Namespace::Types, "child").expect("child").def.key;
+
+        assert!(!shadowed.test, "crate without #[test] macro shadowing must not flag shadowed.test");
+        assert!(!shadowed.expr_all, "module-local macro_rules! write! must not mark the whole crate shadowed");
+        assert!(shadowed.any_expr(), "module-local macro_rules! write! must record shadowed module(s)");
+        assert!(!shadowed.module_expr_shadowed(root_mod), "crate root must NOT be expr-shadowed by sibling submodule");
+        assert!(!shadowed.module_expr_shadowed(doc_mod), "parent module without #[macro_use] must NOT be expr-shadowed");
+        assert!(!shadowed.module_expr_shadowed(sibling_mod), "unrelated sibling module must NOT be expr-shadowed");
+        assert!(shadowed.module_expr_shadowed(help_mod), "defining module must be expr-shadowed");
+        assert!(shadowed.module_expr_shadowed(child_mod), "child module of defining module must be expr-shadowed");
+
+        let items_map = ShadowedItemsMap::open(&rg_items, "/", bump).expect("open rg items map");
+        let mut outlines: blaze_own::AVec<'_, blaze_surface::ItemIndex> = blaze_own::AVec::new_in(alloc);
+        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/main.rs", &shadowed, &mut outlines), Some(false), "main.rs must have zero shadowed outlines");
+        assert!(outlines.is_empty());
+        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/mod.rs", &shadowed, &mut outlines), Some(false), "doc/mod.rs must have zero shadowed outlines");
+        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/sibling.rs", &shadowed, &mut outlines), Some(false), "sibling.rs must have zero shadowed outlines");
+        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help.rs", &shadowed, &mut outlines), Some(true), "doc/help.rs must have shadowed outlines");
+
+        let heap = blaze_own::testing::heap();
+        let help_outline = blaze_file_items::outline(help_src, Edition::E2021, alloc);
+        let help_bytes = help_outline.to_file_items(help_src, ContentId::of(crate::sweep::FILE_DOMAIN, help_src.as_bytes()), alloc).expect("help file_items");
+        let help_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&help_bytes, bump)).expect("help view");
+        let mut record_reads: Vec<(Name, ContentId), SharedAlloc<'_>> = Vec::new_in(heap.shared());
+        let mut reads: SVec<'_, (CellId, ContentId)> = SVec::new_in(heap.shared());
+        record_shadowed_definition_reads(Name::file(b"rg/doc/help.rs"), b"rg/doc/help.rs", help_view, false, true, Some(outlines.as_slice()), &mut record_reads, &mut reads);
+        assert_eq!(reads.len(), 1, "only help_fn (body_holds_items=true) in doc/help.rs must record definition_cell");
+
+        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help/child.rs", &shadowed, &mut outlines), Some(true), "child.rs must have shadowed outlines");
+        let child_outline = blaze_file_items::outline(child_src, Edition::E2021, alloc);
+        let child_bytes = child_outline.to_file_items(child_src, ContentId::of(crate::sweep::FILE_DOMAIN, child_src.as_bytes()), alloc).expect("child file_items");
+        let child_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&child_bytes, bump)).expect("child view");
+        record_reads.clear();
+        reads.clear();
+        record_shadowed_definition_reads(Name::file(b"rg/doc/help/child.rs"), b"rg/doc/help/child.rs", child_view, false, true, Some(outlines.as_slice()), &mut record_reads, &mut reads);
+        assert_eq!(reads.len(), 1, "child_fn in descendant child.rs must record definition_cell");
+
+        // Inline submodule inside root file: only items inside `mod shadowed_inline` record
+        // `definition_cell`, while `root_fn` in the same file records none.
+        let inline_krate = solved.krate(1);
+        let inline_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), inline_krate).expect("encode inline names");
+        let inline_items = blaze_scope::items_record::encode(inline_krate, alloc).expect("encode inline items");
+        let inline_shadowed = shadowed_in_names(&inline_names, &[], bump);
+        let inline_root = inline_krate.root;
+        let inline_sub = inline_krate.done.get(&inline_root).expect("inline root").scope.get(Namespace::Types, "shadowed_inline").expect("shadowed_inline").def.key;
+        assert!(!inline_shadowed.expr_all);
+        assert!(!inline_shadowed.module_expr_shadowed(inline_root));
+        assert!(inline_shadowed.module_expr_shadowed(inline_sub));
+
+        let inline_map = ShadowedItemsMap::open(&inline_items, "/", bump).expect("open inline items map");
+        assert_eq!(inline_map.shadowed_outlines_for_path(b"inline/lib.rs", &inline_shadowed, &mut outlines), Some(true));
+        let inline_outline = blaze_file_items::outline(inline_src, Edition::E2021, alloc);
+        let inline_bytes = inline_outline.to_file_items(inline_src, ContentId::of(crate::sweep::FILE_DOMAIN, inline_src.as_bytes()), alloc).expect("inline file_items");
+        let inline_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&inline_bytes, bump)).expect("inline view");
+        record_reads.clear();
+        reads.clear();
+        record_shadowed_definition_reads(Name::file(b"inline/lib.rs"), b"inline/lib.rs", inline_view, false, true, Some(outlines.as_slice()), &mut record_reads, &mut reads);
+        assert_eq!(reads.len(), 1, "only inner_fn inside shadowed_inline must record definition_cell, not root_fn");
+        let sig_file = crate::signature::SignatureFile::new(b"inline/lib.rs");
+        let inner_item = inline_view.items().enumerate().find(|(_, e)| e.name == "inner_fn").expect("inner_fn entry");
+        let expected_entry = sig_file.entry_from_chain(crate::signature::stored_chain(inline_view, blaze_surface::ItemIndex(u32::try_from(inner_item.0).expect("small"))));
+        assert_eq!(record_reads[0], (expected_entry, inner_item.1.item.hash));
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -4483,19 +5001,23 @@ mod proc_macro_reads_tests {
             cfg: &[],
             script: None,
         };
-        let src_v1 = "#![no_core]\npub fn alpha() {}\nfn priv_one() {}\n";
-        let src_v2 = "#![no_core]\npub fn alpha() {}\npub fn beta() {}\nfn priv_one() {}\nfn priv_two() {}\n";
+        // Private items at the crate root normalize to `Visibility::Crate` (visible to submodules
+        // and Macros 2.0 def sites, so `is_exported_vis` includes them in `ModExports`), whereas
+        // private items in a submodule are `Visibility::Restricted(sub)` and excluded from `ModExports`.
+        let src_v1 = "#![no_core]\npub mod sub {\n    pub fn alpha() {}\n    fn priv_one() {}\n}\n";
+        let src_v2 = "#![no_core]\npub mod sub {\n    pub fn alpha() {}\n    pub fn beta() {}\n    fn priv_one() {}\n    fn priv_two() {}\n}\n";
         let s1 = resolve_crates(&[make_input()], Sysroot::default(), &OneFile(src_v1), &blaze_scope::task::Serial, bump).expect("s1");
         let s2 = resolve_crates(&[make_input()], Sysroot::default(), &OneFile(src_v2), &blaze_scope::task::Serial, bump).expect("s2");
         let n1 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s1.krate(0)).expect("n1");
         let n2 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s2.krate(0)).expect("n2");
         let root_mod = s1.krate(0).root;
+        let sub_mod = s1.krate(0).done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "sub").expect("sub").def.key;
         let task = Name::new(Kind::CrateScope, krate_key.0);
 
         let mut masks = SVec::new_in(heap.shared());
         diff_names_cell_masks(task, &n1, &n2, bump, &mut masks);
-        let mod_names_id = CellId { of: task, cell: Cell(InterfaceCell::ModNames { module: root_mod }.key()) };
-        let mod_exports_id = CellId { of: task, cell: Cell(InterfaceCell::ModExports { module: root_mod }.key()) };
+        let mod_names_id = CellId { of: task, cell: Cell(InterfaceCell::ModNames { module: sub_mod }.key()) };
+        let mod_exports_id = CellId { of: task, cell: Cell(InterfaceCell::ModExports { module: sub_mod }.key()) };
         let names_mask = masks.iter().find(|&&(c, _)| c == mod_names_id).map(|&(_, m)| m).expect("ModNames mask");
         let exports_mask = masks.iter().find(|&&(c, _)| c == mod_exports_id).map(|&(_, m)| m).expect("ModExports mask");
         assert_eq!(

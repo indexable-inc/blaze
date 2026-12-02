@@ -6233,7 +6233,7 @@ fn checking<'f, 's: 'f>(
                 Some(hit) => {
                     rows = hit.rows;
                     phases.mark_cx(cx, "layout (standing read-back)", frame);
-                    (None, hit.lock, hit.members, hit.discovered)
+                    (None, Some(hit.lock), Some(hit.members), hit.discovered)
                 }
                 None => {
                     // PHASE-MEM-DEBT(Units): the layout's manifests on the process heap (units.rs `lay`, `heap:
@@ -11695,12 +11695,12 @@ impl OutlinePlants {
 /// slot the sweep followed it at, with its place's flags; what it reaches takes them too. The
 /// names say after their stages whether each is still read ([`serve_found`]). One whose slot the
 /// Result of [`try_read_back_units_without_layout`]: standing `Discovered`, layout leaf rows, and
-/// optional `Cargo.lock` + member dirs (read only when proc macros or build scripts exist).
+/// `Cargo.lock` + member dirs (always read so `Names::of_list` always holds a `Maker`).
 struct StandingUnitsReadBack<'f> {
     discovered: crate::engine_units::Discovered<'f>,
     rows: Rows<'f>,
-    lock: Option<crate::fetch::Lockfile<'f>>,
-    members: Option<Vec<crate::graph::CheckoutDir, &'f Frame>>,
+    lock: crate::fetch::Lockfile<'f>,
+    members: Vec<crate::graph::CheckoutDir, &'f Frame>,
 }
 
 /// Longest present manifest directory in `manifest_dirs` (`""` for root `"Cargo.toml"`, or
@@ -11781,6 +11781,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     let mut standing_rows = Rows::new_in(frame);
     let mut manifest_dirs: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
     let mut has_cargo_lock = false;
+    let mut has_home_listing = false;
     for leaf in followed.now.rows.iter() {
         let path = followed.now.path(leaf);
         if leaf.kind == sweep::LeafKind::Manifest && !leaf.absent() {
@@ -11792,6 +11793,9 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
                 manifest_dirs.push(frame.alloc_str(dir));
             }
         }
+        if leaf.kind == sweep::LeafKind::HomeListing {
+            has_home_listing = true;
+        }
         if leaf.kind.by_script()
             || leaf.kind == sweep::LeafKind::Slot
             || leaf.kind == sweep::LeafKind::DepProbes
@@ -11801,16 +11805,31 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         }
         standing_rows.push(leaf.kind, leaf.flags, path, leaf.stamp, leaf.id);
     }
-    let units = sweep::units_source(
+    let units_with_home = sweep::units_source(
         standing_rows.rows.iter().map(|leaf| (standing_rows.path(leaf), leaf)),
         frame,
     );
+    // When a `MacroModule` failed on the prior cold run, `checking` appended `HomeListing` rows
+    // AFTER `drive()` while the stored `Units` rows were keyed without `HomeListing`. Under
+    // `Stood`, every `HomeListing` leaf is already proved unchanged, so all `Kind::Units` rows
+    // match either `units_with_home` or `units_without_home` consistently.
+    let units_without_home = has_home_listing.then(|| {
+        sweep::units_source(
+            standing_rows
+                .rows
+                .iter()
+                .filter(|leaf| leaf.kind != sweep::LeafKind::HomeListing)
+                .map(|leaf| (standing_rows.path(leaf), leaf)),
+            frame,
+        )
+    });
 
     let cx = cx.span(crate::engine_units::UNITS_STAGE_SPAN);
     let alloc = env.heap.alloc();
     let mut records: Vec<crate::engine_units::Published<'f>, &'f Frame> = Vec::with_capacity_in(stored.root.units.len(), frame);
     let mut units_read = 0u32;
     let mut saw_root_units = false;
+    let mut chosen_units: Option<blaze_ids::ContentId> = None;
     let mut graph_info: Option<(blaze_ids::ContentId, blaze_ids::ContentId, Vec<(Name, blaze_ids::ContentId), &'f Frame>)> = None;
     let mut fetches: Vec<(Name, blaze_ids::ContentId), &Frame> = Vec::new_in(frame);
 
@@ -11824,9 +11843,15 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         }
         match name.kind {
             Kind::Units => {
-                if row.key != tools.key(name, &units) {
+                let matched = match chosen_units {
+                    Some(u) => (row.key == tools.key(name, &u)).then_some(u),
+                    None if row.key == tools.key(name, &units_with_home) => Some(units_with_home),
+                    None => units_without_home.filter(|u| row.key == tools.key(name, u)),
+                };
+                let Some(units) = matched else {
                     return Ok(None);
-                }
+                };
+                chosen_units = Some(units);
                 if name == Name::units() {
                     saw_root_units = true;
                 }
@@ -11913,11 +11938,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     // edition) and every skipped target root has a `Told` note in `last_lines`.
     let scoped_check = ScopedUnits::of(check_scope, &list_view, alloc);
     let mut listed: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut has_pm = false;
     for r in 0..list_view.len() {
-        if list_view.proc_macro(r) {
-            has_pm = true;
-        }
         if let Some(file_path) = list_view.root(r).strip_prefix("/0/") {
             let file = Name::file(file_path.as_bytes());
             if scoped_check.as_ref().is_none_or(|s| s.allows(r)) && !last_root.places.contains_key(&file) {
@@ -11938,86 +11959,80 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         }
     }
 
-    // Read ONLY `Cargo.lock` (1 file read, 0 `Cargo.toml` reads, 0 directory walks) when the
-    // workspace has proc macros or build scripts so `emit_proc_macro_lock_files`,
+    // Always read ONLY `Cargo.lock` (1 file read, 0 `Cargo.toml` reads, 0 directory walks) so
+    // `Names::of_list` ALWAYS receives a `Maker` (required whenever any `CrateScope` / `NamesTask`
+    // runs on the `Phases` path, else `WorldWhy::NoMaker`), and `emit_proc_macro_lock_files`,
     // `script_closure_digests`, and `handles.side` work identically without `units::lay`.
-    let has_pm_or_script = has_pm || list_view.runs().next().is_some();
-    let (lock_out, members_out): (Option<crate::fetch::Lockfile<'f>>, Option<Vec<crate::graph::CheckoutDir, &'f Frame>>) = if has_pm_or_script {
-        if !has_cargo_lock {
-            return Ok(None);
-        }
-        let mut lock_bytes = bstd::mem::Bytes::new_in(frame, "standing Cargo.lock");
-        if root.read_all(&cx, &Path::new("Cargo.lock")?, &mut lock_bytes).is_err() {
-            return Ok(None);
-        }
-        let lock_slice = frame.alloc_slice_copy(lock_bytes.as_slice());
-        let Ok(lockfile) = crate::fetch::Lockfile::read(lock_slice, env.heap, frame) else {
-            return Ok(None);
+    // Workspaces without a checkout `Cargo.lock` (e.g. member-only workspaces synthesized via
+    // `graph::members_lock`) return `Ok(None)` so `units::lay` builds their in-memory lock cleanly.
+    if !has_cargo_lock {
+        return Ok(None);
+    }
+    let mut lock_bytes = bstd::mem::Bytes::new_in(frame, "standing Cargo.lock");
+    if root.read_all(&cx, &Path::new("Cargo.lock")?, &mut lock_bytes).is_err() {
+        return Ok(None);
+    }
+    let lock_slice = frame.alloc_slice_copy(lock_bytes.as_slice());
+    let Ok(lockfile) = crate::fetch::Lockfile::read(lock_slice, env.heap, frame) else {
+        return Ok(None);
+    };
+    let mut member_dirs: Vec<crate::graph::CheckoutDir, &'f Frame> = Vec::new_in(frame);
+    for r in 0..list_view.len() {
+        let Some(rel_root) = list_view.root(r).strip_prefix("/0/") else {
+            continue;
         };
-        let mut member_dirs: Vec<crate::graph::CheckoutDir, &'f Frame> = Vec::new_in(frame);
-        for r in 0..list_view.len() {
-            let Some(rel_root) = list_view.root(r).strip_prefix("/0/") else {
-                continue;
-            };
-            let (dir, kind) = if list_view.member(r) {
-                match list_view.env_facts(r).seen {
-                    blaze_scope::crate_env::SeenRoot::Member { dir } => (dir, blaze_world::PathKind::Member),
-                    _ => return Ok(None),
-                }
-            } else {
-                let Some(ext_dir) = manifest_dir_for(manifest_dirs.as_slice(), rel_root) else {
-                    return Ok(None);
-                };
-                (ext_dir, blaze_world::PathKind::External)
-            };
-            let pkg_name = list_view.package(r);
-            let pkg_ver = list_view.version(r);
-            let mut matched_id: Option<blaze_manifest::lock::LockId> = None;
-            for id in lockfile.lock.named(pkg_name) {
-                let lp = lockfile.lock.package(id);
-                if lp.source != blaze_manifest::lock::LockSource::Path {
-                    continue;
-                }
-                let ver_text = bstd::mem::format_in!(frame, "{}", lp.version);
-                if ver_text.as_str() == pkg_ver {
-                    if matched_id.is_some() {
-                        return Ok(None);
-                    }
-                    matched_id = Some(id);
-                }
+        let (dir, kind) = if list_view.member(r) {
+            match list_view.env_facts(r).seen {
+                blaze_scope::crate_env::SeenRoot::Member { dir } => (dir, blaze_world::PathKind::Member),
+                _ => return Ok(None),
             }
-            let Some(lock_id) = matched_id else {
+        } else {
+            let Some(ext_dir) = manifest_dir_for(manifest_dirs.as_slice(), rel_root) else {
                 return Ok(None);
             };
-            if !member_dirs.iter().any(|m| m.id == lock_id) {
-                member_dirs.push(crate::graph::CheckoutDir {
-                    id: lock_id,
-                    dir: blaze_own::String::from_str_in(dir, alloc),
-                    kind,
-                });
+            (ext_dir, blaze_world::PathKind::External)
+        };
+        let pkg_name = list_view.package(r);
+        let pkg_ver = list_view.version(r);
+        let mut matched_id: Option<blaze_manifest::lock::LockId> = None;
+        for id in lockfile.lock.named(pkg_name) {
+            let lp = lockfile.lock.package(id);
+            if lp.source != blaze_manifest::lock::LockSource::Path {
+                continue;
+            }
+            let ver_text = bstd::mem::format_in!(frame, "{}", lp.version);
+            if ver_text.as_str() == pkg_ver {
+                if matched_id.is_some() {
+                    return Ok(None);
+                }
+                matched_id = Some(id);
             }
         }
-        (Some(lockfile), Some(member_dirs))
-    } else {
-        (None, None)
-    };
+        let Some(lock_id) = matched_id else {
+            return Ok(None);
+        };
+        if !member_dirs.iter().any(|m| m.id == lock_id) {
+            member_dirs.push(crate::graph::CheckoutDir {
+                id: lock_id,
+                dir: blaze_own::String::from_str_in(dir, alloc),
+                kind,
+            });
+        }
+    }
 
     let made = {
         let _cx = cx.span("names: the crate list read back");
         let mut held = Vec::with_capacity_in(sections.list.len(), alloc);
         held.extend_from_slice(sections.list);
         let held: &'static [u8] = held.leak_static();
-        let maker = match (&lock_out, &members_out) {
-            (Some(lockfile), Some(member_dirs)) => Some(crate::names::Maker::new(
-                graph_record,
-                view.out,
-                lockfile.lock,
-                member_dirs.as_slice(),
-                frame,
-            )),
-            _ => None,
-        };
-        match crate::names::Names::of_list(held, maker, alloc) {
+        let maker = crate::names::Maker::new(
+            graph_record,
+            view.out,
+            lockfile.lock,
+            member_dirs.as_slice(),
+            frame,
+        );
+        match crate::names::Names::of_list(held, Some(maker), alloc) {
             Ok(made) => made,
             Err(_) => return Ok(None),
         }
@@ -12053,8 +12068,8 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     Ok(Some(StandingUnitsReadBack {
         discovered,
         rows: standing_rows,
-        lock: lock_out,
-        members: members_out,
+        lock: lockfile,
+        members: member_dirs,
     }))
 }
 
@@ -14139,9 +14154,9 @@ mod path_text_tests {
     fn a_path_not_utf8_names_the_file_and_the_site() {
         let name = Name::file(b"a/b.rs");
         let refused = slot_str(b"a/\xffb.rs", Some(name), "plan").expect_err("not UTF-8");
-        assert!(matches!(refused, EngineCheckError::PathNotUtf8 { name: Some(got), valid: 2, len: 6, at: "plan" } if got == name), "{refused:?}");
+        assert!(matches!(refused, EngineCheckError::PathNotUtf8 { name: Some(got), valid: 2, len: 7, at: "plan" } if got == name), "{refused:?}");
         let said = std::format!("{refused}");
-        assert!(said.contains("its first 2 of 6 bytes") && said.contains("`plan`"), "{said}");
+        assert!(said.contains("its first 2 of 7 bytes") && said.contains("`plan`"), "{said}");
         assert_eq!(slot_str(b"a/b.rs", None, "plan").expect("UTF-8"), "a/b.rs");
     }
 }
