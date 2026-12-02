@@ -1628,6 +1628,8 @@ enum After {
     Unsafe { span: Span },
     /// Saw `unsafe(` outside an attribute (blaze scoped `unsafe(caps) { ... }`).
     UnsafeScoped { span: Span, depth: u32 },
+    /// Saw `unsafe(caps)` outside an attribute; a following `{` completes an `UnsafeBlock`.
+    UnsafeAfterParen { span: Span },
     /// Saw `extern` (optionally preceded by `unsafe`) and optionally an ABI string.
     Extern {
         unsafe_at: Option<Span>,
@@ -1782,8 +1784,8 @@ impl TokenScan {
         }
 
         let consumed = match (self.after, tok.kind) {
-            // `unsafe { ... }`
-            (After::Unsafe { span }, TokenKind::LCurly) => {
+            // `unsafe { ... }` or `unsafe(caps) { ... }`
+            (After::Unsafe { span } | After::UnsafeAfterParen { span }, TokenKind::LCurly) => {
                 on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 self.after = After::Nothing;
                 true
@@ -1820,7 +1822,7 @@ impl TokenScan {
                 };
                 true
             }
-            // Inside `unsafe(...)`: track balanced parens, then emit `UnsafeBlock`.
+            // Inside `unsafe(...)`: track balanced parens, then require `{` for `UnsafeBlock`.
             (After::UnsafeScoped { span, depth }, TokenKind::LParen) => {
                 self.after = After::UnsafeScoped { span, depth: depth.saturating_add(1) };
                 true
@@ -1828,8 +1830,7 @@ impl TokenScan {
             (After::UnsafeScoped { span, depth }, TokenKind::RParen) => {
                 let next_depth = depth.saturating_sub(1);
                 if next_depth == 0 {
-                    on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
-                    self.after = After::Nothing;
+                    self.after = After::UnsafeAfterParen { span };
                 } else {
                     self.after = After::UnsafeScoped { span, depth: next_depth };
                 }
@@ -1842,9 +1843,9 @@ impl TokenScan {
             (After::Unsafe { .. }, TokenKind::Ident("const" | "async" | "default" | "auto"))
             | (After::UnsafeScoped { .. }, _)
             | (After::Pound, TokenKind::Bang) => true,
-            // Any other token after `unsafe`: fail-closed as `UnsafeBlock` and re-process `tok`.
-            (After::Unsafe { span }, _) => {
-                on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
+            // Any other token after `unsafe` (e.g. `Token![unsafe]`, macro args `[unsafe]` / `(unsafe)`):
+            // not an `unsafe` block or item; clear and re-process `tok`.
+            (After::Unsafe { .. } | After::UnsafeAfterParen { .. }, _) => {
                 self.after = After::Nothing;
                 false
             }
@@ -2002,9 +2003,6 @@ impl TokenScan {
 
     fn finish(&mut self, on_finding: &mut impl FnMut(SourceFinding)) {
         match self.after {
-            After::Unsafe { span } | After::UnsafeScoped { span, .. } => {
-                on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
-            }
             After::Extern { unsafe_at, extern_at, abi_is_rust } => {
                 if let Some(span) = unsafe_at {
                     on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
@@ -2014,6 +2012,9 @@ impl TokenScan {
                 }
             }
             After::Nothing
+            | After::Unsafe { .. }
+            | After::UnsafeScoped { .. }
+            | After::UnsafeAfterParen { .. }
             | After::Static { .. }
             | After::AsmName { .. }
             | After::AsmBang { .. }
@@ -2226,6 +2227,16 @@ mod tests {
                 "expected zero findings for safe source {src:?}, got {hits:?}"
             );
         }
+    }
+
+    #[test]
+    fn scanner_ignores_token_macro_unsafe_but_flags_unsafe_block() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn parse(input: S) { if input.peek(Token![unsafe]) { foo!(unsafe); bar!(unsafe(x)); } }";
+        assert!(scan_source_for_unsafe(src, alloc).is_empty(), "Token![unsafe] and macro args must not be flagged");
+        let hits = scan_source_for_unsafe("fn f() { unsafe { let _ = 1; } }", alloc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, UnsafeConstruct::UnsafeBlock);
     }
 
     #[test]
