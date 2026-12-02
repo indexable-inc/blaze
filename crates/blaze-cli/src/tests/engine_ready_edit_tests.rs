@@ -1505,6 +1505,191 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     assert_eq!(r4_lines, p4_lines, "step 4: stdout lines equal Phases");
 }
 
+/// Test runner for [`held_member_does_not_stand_when_dep_scope_or_script_fails`]: reads
+/// `p/data/ok.txt` through the checkout-read cells; returns an empty `Outputs` record when the
+/// file is `"ok\n"`, and fails the `Script` task cleanly otherwise.
+struct ToggleFailScriptRunner;
+
+impl crate::engine_scripts::ScriptRunner for ToggleFailScriptRunner {
+    fn run(
+        &self,
+        cx: &bstd::Cx,
+        root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+        name: blaze_drive::Name,
+        kept: Option<crate::engine_scripts::KeptReads>,
+        _: &[(blaze_drive::Input, &[u8])],
+    ) -> crate::scripts::PooledScript {
+        use crate::engine_script_reads::{self as reads, ReadKind};
+        let frame = cx.frame();
+        let (_, _, answer) = reads::now(cx, root, &ReadyTestNoStamps, crate::sweep::Plant::None, ReadKind::File, "p/data/ok.txt", None, frame)
+            .expect("script read answered");
+        let (stage_plant, _) = kept.expect("script runner has kept reads");
+        let subject = "file:p/data/ok.txt";
+        let digest = (answer != reads::NONE).then_some(answer);
+        let cells = reads::cells_of(core::iter::once((subject, digest)), stage_plant).expect("cell made");
+        if answer != blaze_proc_macro::script_sandbox::file_answer(b"ok\n") {
+            return crate::scripts::PooledScript {
+                did: Ok(crate::scripts::Ran::Failed {
+                    what: "simulated build script failure",
+                    words: blaze_own::Vec::new_in(std::alloc::Global),
+                    hole: false,
+                }),
+                used: 0,
+                ns: 0,
+                checkout: cells,
+                unkept: None,
+            };
+        }
+        let read_rows: std::vec::Vec<_> = cells.iter().map(|read| (read.name(), read.answer)).collect();
+        let erased = blaze_own::Erased::new(blaze_own::testing::heap().alloc());
+        let outputs = blaze_build_script::outputs::Outputs::read(b"", "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle())
+            .expect("script output reads");
+        match crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Native, &outputs, "p") {
+            made @ crate::scripts::Ran::Made(_) => crate::scripts::PooledScript { did: Ok(made), used: 0, ns: 0, checkout: cells, unkept: None },
+            failed => crate::scripts::PooledScript { did: Ok(failed), used: 0, ns: 0, checkout: reads::ReadList::new_in(blaze_own::testing::heap().shared()), unkept: None },
+        }
+    }
+}
+
+static TOGGLE_FAIL_SCRIPT_RUNNER: ToggleFailScriptRunner = ToggleFailScriptRunner;
+
+/// Regression test for the `engine_bodies.rs` Piece A `ReadyHost` crash (`the record stood a
+/// member its records do not read`): reverse transition `Held -> CutScope` (and owner `build.rs`
+/// failure) with unchanged `graph_out`.
+///
+/// 1. Cold check with `p` (`build = "build.rs"`, passing) + `b` (depends on `p`, body does not
+///    reference `p` at item level) + `w` (independent): all members are recorded `MemberState::Held`.
+/// 2. Break `p`'s build script without touching `Cargo.toml` (`graph_out` unchanged): `p`'s
+///    `Script` and `CrateScope` fail, `b`'s own `CrateScope` still succeeds with identical
+///    `names_out`, and `b/src/lib.rs` enters `owed` / `moved` with unchanged `entries_of`.
+///    - `b` MUST NOT stand (`stands_as` checks check-scope deps and owner `build.rs`): incremental
+///      check succeeds with zero `EngineCheckError::ReadyHost`, `w` still stands, `b` transitions
+///      cleanly to `CutScope` with normal refusal naming `p`, and `root` / `pages` / stdout match
+///      a fresh `Phases` check byte-for-byte.
+/// 3. Subsequent 1-line edit to `w/src/lib.rs`: stays on `driver: ready` with `p` (`ScopeFailed`)
+///    and `b` (`CutScope`) standing unvisited (0 outlines read back), matching `Phases`.
+#[test]
+fn held_member_does_not_stand_when_dep_scope_or_script_fails() {
+    let write_workspace = |io: &Io, ok: &str| {
+        write(io, "Cargo.toml", "[workspace]\nmembers = [\"p\", \"b\", \"b_idle\", \"w\"]\nresolver = \"2\"\n");
+        write(io, "p/Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n");
+        write(io, "p/build.rs", "fn main() {}\n");
+        write(io, "p/data/ok.txt", ok);
+        write(io, "p/src/lib.rs", "pub fn from_p() -> u8 {\n    1\n}\n");
+        // `b` depends on `p` and calls `p::from_p()` in a body: when `p` fails, `b/src/lib.rs`
+        // enters `owed`/`moved` with unchanged `entries_of` (the `stands_below` / Piece A path).
+        write(io, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\np = { path = \"../p\" }\n");
+        write(io, "b/src/lib.rs", "pub fn dep_fn() -> u8 {\n    p::from_p()\n}\n");
+        // `b_idle` depends on `p` without referencing it in any body: when `p` fails, none of
+        // `b_idle`'s files are in `moved` (the whole-stand `stands` path).
+        write(io, "b_idle/Cargo.toml", "[package]\nname = \"b_idle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\np = { path = \"../p\" }\n");
+        write(io, "b_idle/src/lib.rs", "pub fn idle_fn() -> u8 {\n    1\n}\n");
+        write(io, "w/Cargo.toml", "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write(io, "w/src/lib.rs", "pub fn work() -> u8 {\n    1\n}\n");
+    };
+
+    let setup = |seed: u64| -> Io {
+        let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+        write_workspace(&io, "ok\n");
+        let (_, cold) = crate::engine_scripts::with_runner(&TOGGLE_FAIL_SCRIPT_RUNNER, || engine_opts(&io, opts(&io, 2, true)));
+        assert!(cold.stored.is_some(), "cold stored");
+        io
+    };
+
+    let run_checked = |io: &Io, driver: Option<Driver>, fresh: bool| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
+        let mut options = opts(io, 2, fresh);
+        options.driver = driver;
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("a path")).expect("open");
+        let out = io.need_out().expect("out");
+        let err = io.need_err().expect("err");
+        let mut phases = super::engine_check_tests::boxed(|| Phases::new(io.need_clock().expect("a clock")));
+        let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame);
+        let before = stdout(io).len();
+        let fs = io.need_fs().expect("files");
+        let host = io.need_host().expect("host");
+        let mut rng = io.need_rng().expect("rng");
+        let args = io.args();
+        let net = io.net();
+        let checked = crate::engine_scripts::with_runner(&TOGGLE_FAIL_SCRIPT_RUNNER, || {
+            engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, options, &mut shown, &mut phases, &out, &err)
+        })
+        .unwrap_or_else(|e| panic!("{driver:?} (fresh={fresh}) failed: {e}"));
+        let text = stdout(io).split_off(before);
+        let mut lines: std::vec::Vec<std::string::String> = text.lines().map(str::to_owned).collect();
+        lines.pop();
+        (checked, lines)
+    };
+
+    let auto = setup(211);
+    let phases = setup(211);
+    let fresh_ref = Io::simulated(SimWorld::new(211, Limits::USUAL));
+    write_workspace(&fresh_ref, "fail\n");
+
+    // 1. Fail `p`'s build script (unchanged `graph_out`, unchanged `b`/`b_idle` own `names_out`,
+    //    unchanged `b/src/lib.rs` `entries_of`): neither default nor `Driver::Phases` may hit
+    //    `ReadyHost` (for `b` via `stands_below`) or keep stale `Held` (for `b_idle` via `stands`).
+    write(&auto, "p/data/ok.txt", "fail\n");
+    write(&phases, "p/data/ok.txt", "fail\n");
+    let (r1, r1_lines) = run_checked(&auto, None, false);
+    let (p1, p1_lines) = run_checked(&phases, Some(Driver::Phases), false);
+    let (f1, f1_lines) = run_checked(&fresh_ref, Some(Driver::Phases), true);
+    let (rs1, ps1) = (r1.stored.expect("r1 stored"), p1.stored.expect("p1 stored"));
+    assert_eq!(r1.members_stood, (2, 6), "step 1: w (lib+test) stood while p, b, b_idle (6 units) were visited");
+    assert_eq!(p1.members_stood, (2, 6), "step 1 (Phases): w (lib+test) stood while p, b, b_idle were visited");
+    assert_eq!(r1.status, f1.status, "step 1: incremental status matches fresh check");
+    assert_eq!(p1.status, f1.status, "step 1: Phases status matches fresh check");
+    assert_eq!(rs1.root, ps1.root, "step 1: incremental root matches Phases");
+    assert_eq!(rs1.pages, ps1.pages, "step 1: incremental pages match Phases");
+    assert_eq!(r1_lines, p1_lines, "step 1: incremental stdout matches Phases");
+    assert!(
+        r1_lines.iter().any(|l| l.contains("b/src/lib.rs") && l.contains("holds `p`")),
+        "step 1: b/src/lib.rs cleanly reports check-scope refusal naming `p`:\n{}",
+        r1_lines.join("\n")
+    );
+    assert!(
+        f1_lines.iter().any(|l| l.contains("b/src/lib.rs") && l.contains("holds `p`")),
+        "step 1 (fresh control): b/src/lib.rs reports check-scope refusal naming `p`:\n{}",
+        f1_lines.join("\n")
+    );
+
+    // 2. Subsequent 1-line edit to `w/src/lib.rs`: `p` (`ScopeFailed`), `b` (`CutScope`), and
+    //    `b_idle` (`CutScope`) all stand unvisited on `driver: ready` with 0 outlines read back,
+    //    matching `Phases`.
+    let edit_w = "pub fn work() -> u8 {\n    7\n}\n";
+    write(&auto, "w/src/lib.rs", edit_w);
+    write(&phases, "w/src/lib.rs", edit_w);
+    let (r2, r2_lines) = run_checked(&auto, None, false);
+    let (p2, p2_lines) = run_checked(&phases, Some(Driver::Phases), false);
+    let (rs2, ps2) = (r2.stored.expect("r2 stored"), p2.stored.expect("p2 stored"));
+    let prof2 = profile(&auto);
+    assert!(prof2.contains("driver: ready"), "step 2 must run driver: ready:\n{prof2}");
+    assert_eq!(r2.files.read_back, 0, "step 2: 0 outlines read back for standing p, b, b_idle");
+    assert_eq!(r2.members_stood, (6, 2), "step 2: p, b, b_idle (6 units) stand, w (2 units) visited");
+    assert_eq!(r2.status, p2.status, "step 2: status equals Phases");
+    assert_eq!(rs2.pages.1, ps2.pages.1, "step 2: page count equals Phases");
+    assert_eq!(r2_lines, p2_lines, "step 2: stdout lines equal Phases");
+
+    // 3. Subsequent 1-line edit to `b_idle/src/lib.rs`: because step 1 transitioned `b_idle` from
+    //    `Held` to `CutScope` instead of carrying stale `Held` forward, `b_idle` does not stand
+    //    below heads (`stands_below` returns `None` for `CutScope`) and cleanly reports the
+    //    check-scope refusal naming `p` without hitting Piece A `ReadyHost`.
+    let edit_idle = "pub fn idle_fn() -> u8 {\n    2\n}\n";
+    write(&auto, "b_idle/src/lib.rs", edit_idle);
+    write(&phases, "b_idle/src/lib.rs", edit_idle);
+    let (r3, r3_lines) = run_checked(&auto, None, false);
+    let (p3, p3_lines) = run_checked(&phases, Some(Driver::Phases), false);
+    assert_eq!(r3.members_stood, (6, 2), "step 3: p, b, w (6 units) stand, b_idle (2 units) visited");
+    assert_eq!(r3.status, p3.status, "step 3: status equals Phases");
+    assert_eq!(r3_lines, p3_lines, "step 3: stdout lines equal Phases");
+    assert!(
+        r3_lines.iter().any(|l| l.contains("b_idle/src/lib.rs") && l.contains("holds `p`")),
+        "step 3: b_idle/src/lib.rs cleanly reports check-scope refusal naming `p`:\n{}",
+        r3_lines.join("\n")
+    );
+}
+
 /// Fixture `std` exposing `assert!`, `assert_eq!`, and `println!` in its prelude, matching real
 /// Rust `std` without pulling in extra lang items.
 const STD_WITH_EXPR_MACROS: &str = r#"#![no_std]

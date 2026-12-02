@@ -1738,11 +1738,32 @@ fn scope_inputs_whole(names: NamesInputs<'_, '_>, list: &blaze_world::crate_list
     checked.crates().all(|one| names.input_of(blaze_drive::key::crate_scope_name(&list.key(one))).is_some())
 }
 
+/// Shared inputs for [`stands`], [`stands_below`], and [`stands_as`], constructed once per
+/// [`BodiesStage::groups`] / [`BodiesStage::ready_reads`] call so both paths apply the exact same
+/// standing rule (rule 30) with zero per-member scan when every crate's `CrateScope` is present
+/// (or on the ready path where zero `Names`/`Scripts` entries ran).
+struct StandContext<'a, 'h, 'n> {
+    list: &'a blaze_world::crate_list::CrateList<'static>,
+    names: NamesInputs<'h, 'n>,
+    all_scopes_present: bool,
+    alloc: blaze_own::Alloc<'static>,
+}
+
+impl<'a, 'h, 'n> StandContext<'a, 'h, 'n> {
+    fn new(list: &'a blaze_world::crate_list::CrateList<'static>, names: NamesInputs<'h, 'n>, alloc: blaze_own::Alloc<'static>) -> Self {
+        let all_scopes_present = (names.stood_on().is_some() && !names.has_entries())
+            || (0..CrateGraph::len(list))
+                .all(|at| names.input_of(blaze_drive::key::crate_scope_name(&list.key(at))).is_some());
+        Self { list, names, all_scopes_present, alloc }
+    }
+}
+
 /// THE STANDING DECISION, made one way for the setup that takes it ([`BodiesStage::groups`]
 /// under `S::STANDING`) and the ready setup that reads back what the members it does not take
-/// need ([`BodiesStage::ready_reads`]): member `place` stands from the members record when the
+/// need ([`BodiesStage::ready_reads`]): member `member` stands from the members record when the
 /// record was made over `today`, no outline it holds or reaches is in `moved` (sorted), and its
-/// unit and its names input (name and out) are today's. `None`: it is visited.
+/// unit, its names input (name and out), its owner build script, and every crate in its check
+/// scope are today's. `None`: it is visited.
 ///
 /// The member's names input today (`unit.name`'s): entered this command, its entry (failed: it
 /// visits); not entered, on the phase path none (it visits); not entered on the ready driver,
@@ -1750,17 +1771,27 @@ fn scope_inputs_whole(names: NamesInputs<'_, '_>, list: &blaze_world::crate_list
 /// C: no page per member): the record is taken only over that answer (`View::standing` checks
 /// `Header::made_at`), and every member in it was written with that answer's names input,
 /// entered there or standing there (a member whose names failed is never written).
-fn stands<'v, 'r>(view: &'v crate::engine_members_record::View<'r>, place: u32, today: &crate::engine_members_record::Header, moved: &[Name], unit: &crate::engine_body_plan::Unit, names: NamesInputs<'_, '_>) -> Option<&'v crate::engine_members_record::Member<'r>> {
-    view.standing(place, today, moved).filter(|kept| stands_as(kept, unit, names))
+fn stands<'v, 'r>(
+    view: &'v crate::engine_members_record::View<'r>,
+    member: usize,
+    today: &crate::engine_members_record::Header,
+    moved: &[Name],
+    unit: &crate::engine_body_plan::Unit,
+    ctx: &StandContext<'_, '_, '_>,
+) -> Option<&'v crate::engine_members_record::Member<'r>> {
+    let place = u32::try_from(member).unwrap_or(u32::MAX);
+    view.standing(place, today, moved).filter(|kept| stands_as(kept, member, unit, ctx))
 }
 
-/// Whether the member `kept` of a members record is today's `unit` with today's names input
-/// (or refusal state for a standing refused member; the half of [`stands`] past the record's own
-/// read list; [`stands_below`] shares it).
-fn stands_as(kept: &crate::engine_members_record::Member<'_>, unit: &crate::engine_body_plan::Unit, names: NamesInputs<'_, '_>) -> bool {
+/// Whether the member `kept` of a members record is today's `unit` with today's names input,
+/// owner build script, and check-scope dependency availability (or refusal state for a standing
+/// refused member; the half of [`stands`] past the record's own read list; [`stands_below`]
+/// shares it).
+fn stands_as(kept: &crate::engine_members_record::Member<'_>, member: usize, unit: &crate::engine_body_plan::Unit, ctx: &StandContext<'_, '_, '_>) -> bool {
     if kept.unit != *unit {
         return false;
     }
+    let names = ctx.names;
     match &kept.state {
         crate::engine_members_record::MemberState::Held(held) => {
             let today = match names.entry(unit.name) {
@@ -1768,7 +1799,37 @@ fn stands_as(kept: &crate::engine_members_record::Member<'_>, unit: &crate::engi
                 None => names.stood_on().map(|_| (unit.name, held.names_out)),
             };
             let Some((own_name, own_out)) = today else { return false };
-            held.names == own_name && held.names_out == own_out && own_out != work::failed_out()
+            if held.names != own_name || held.names_out != own_out || own_out == work::failed_out() {
+                return false;
+            }
+            // Owner's build script (`owner_env_by`, `body_types.rs:985`): a missing or failed
+            // script refuses the member on a visit, so it must not stand as `Held`.
+            match crate::body_types::owner_script(ctx.list, member) {
+                Ok(Some(script)) => {
+                    let script_ok = match names.entry(script) {
+                        Some(entered) => entered.is_some(),
+                        None => names.stood_on().is_some(),
+                    };
+                    if !script_ok {
+                        return false;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            // Check-scope dependencies (`scope_by_need`, `engine_bodies.rs:3436`): if any crate
+            // in the workspace lacks a `CrateScope` input on the phase path, verify every crate
+            // in this member's check scope is still present so a newly failed dependency
+            // transitions the member cleanly to `CutScope` instead of standing stale `Held`.
+            if !ctx.all_scopes_present {
+                let Ok(checked) = blaze_world::check_scope::check_scope_in(ctx.list, member, false, ctx.alloc) else {
+                    return false;
+                };
+                if !checked.crates().all(|one| names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(one))).is_some()) {
+                    return false;
+                }
+            }
+            true
         }
         crate::engine_members_record::MemberState::CutScope(cut) => {
             let own_today = match names.entry(unit.name) {
@@ -1795,22 +1856,24 @@ fn stands_as(kept: &crate::engine_members_record::Member<'_>, unit: &crate::engi
     }
 }
 
-/// PIECE A, THE STAND BELOW THE HEADS: member `place` stands from the members record though a
+/// PIECE A, THE STAND BELOW THE HEADS: member `member` stands from the members record though a
 /// file it holds moved, when each such file's listing facts today (`entries_now`) are the ones
-/// the record kept (engine_members_record.rs `View::standing_below_heads`) and its unit and names
-/// input are today's ([`stands_as`]). Everything the record keeps of it is then what a visit
-/// would make; what a visit adds is its claims on the owed files, which `groups` asks of it only
-/// when an entered task is its own row of such a file ([`own_row_entered`]).
+/// the record kept (engine_members_record.rs `View::standing_below_heads`) and its unit, names
+/// input, owner build script, and check-scope dependencies are today's ([`stands_as`]).
+/// Everything the record keeps of it is then what a visit would make; what a visit adds is its
+/// claims on the owed files, which `groups` asks of it only when an entered task is its own row
+/// of such a file ([`own_row_entered`]).
 fn stands_below<'v, 'r>(
     view: &'v crate::engine_members_record::View<'r>,
-    place: u32,
+    member: usize,
     today: &crate::engine_members_record::Header,
     moved: &[Name],
     unit: &crate::engine_body_plan::Unit,
-    names: NamesInputs<'_, '_>,
+    ctx: &StandContext<'_, '_, '_>,
     entries_now: impl Fn(Name) -> Option<ContentId>,
 ) -> Option<&'v crate::engine_members_record::Member<'r>> {
-    view.standing_below_heads(place, today, moved, entries_now).filter(|kept| stands_as(kept, unit, names))
+    let place = u32::try_from(member).unwrap_or(u32::MAX);
+    view.standing_below_heads(place, today, moved, entries_now).filter(|kept| stands_as(kept, member, unit, ctx))
 }
 
 /// How the ready setup takes a member a moved file is in whose listing facts did not move
@@ -6174,6 +6237,7 @@ impl<'f> BodiesStage<'f> {
                 (_, crate::engine_member_rows::FileHead::Text(_) | crate::engine_member_rows::FileHead::NotOutlined) => None,
             }
         };
+        let stand_ctx = StandContext::new(&list, names, g);
         // Only members whose heads or module tree moved need their full module tree read back
         // upfront. Members that stand whole (`stands`) OR stand below their heads (`stands_below`:
         // body-only edits where every moved held file is already in `outlined` with matching
@@ -6183,13 +6247,13 @@ impl<'f> BodiesStage<'f> {
             let own_name = blaze_drive::key::crate_scope_name(&list.key(member));
             let unit = crate::engine_body_plan::Unit { name: own_name, prefix: list.key(member).prefix(), test: is_test(own_name) };
             let place = u32::try_from(member).unwrap_or(u32::MAX);
-            if view.as_deref().and_then(|view| stands(view, place, &today, moved, &unit, names)).is_some() {
+            if view.as_deref().and_then(|view| stands(view, member, &today, moved, &unit, &stand_ctx)).is_some() {
                 continue;
             }
             if !row_key_unit_only
                 && view
                     .as_deref()
-                    .and_then(|view| stands_below(view, place, &today, moved, &unit, names, &entries_now))
+                    .and_then(|view| stands_below(view, member, &today, moved, &unit, &stand_ctx, &entries_now))
                     .is_some()
             {
                 continue;
@@ -7566,6 +7630,7 @@ impl<'f> BodiesStage<'f> {
                 reach: Vec<Name, blaze_own::Alloc<'static>>,
             },
         }
+        let stand_ctx = StandContext::new(&list, names, g);
         let mut deferred_out: Vec<DeferredMemberOut<'_>, blaze_own::Alloc<'static>> = Vec::new_in(g);
         let mut jobs: Vec<MemberJob<'f, 'r, '_>, blaze_own::Alloc<'static>> = Vec::new_in(g);
 
@@ -7612,9 +7677,9 @@ impl<'f> BodiesStage<'f> {
             let place = u32::try_from(member).unwrap_or(u32::MAX);
             // Stood whole, or below its heads (piece A: kept in `below`, counted at its turn).
             let standing = match (again, stood_view.as_deref()) {
-                (None, Some(view)) => match stands(view, place, &today, &moved, &unit_val, names) {
+                (None, Some(view)) => match stands(view, member, &today, &moved, &unit_val, &stand_ctx) {
                     Some(kept) => Some((kept, false)),
-                    None => stands_below(view, place, &today, &moved, &unit_val, names, &entries_now).map(|kept| (kept, true)),
+                    None => stands_below(view, member, &today, &moved, &unit_val, &stand_ctx, &entries_now).map(|kept| (kept, true)),
                 },
                 _ => None,
             };

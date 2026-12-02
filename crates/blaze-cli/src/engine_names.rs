@@ -1277,6 +1277,11 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
         }
     }
 
+    /// Whether any `Names` or `Scripts` entry was marked into the stage this command.
+    pub(crate) fn has_entries(&self) -> bool {
+        !self.stage.made.is_empty()
+    }
+
     /// `name`'s input this command: entered, or standing ([`NamesFrom`]).
     pub(crate) fn input_of(&self, name: Name) -> Option<Input> {
         match self.entered(name) {
