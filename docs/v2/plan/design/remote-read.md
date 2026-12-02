@@ -214,16 +214,16 @@ runs and 19 records (288,400 bytes). Those were sealed into one segment (5 objec
 
 ## One chain of stores (spec, 2026-11-16)
 
-A get that misses the project's store (`<checkout>/.blaze/v2/packs`) goes down one chain, each
+A get that misses the project's store (`<checkout>/.blaze/packs`) goes down one chain, each
 link the same pack store or an `Origin`, and stops at the first that holds the key:
-1. **The machine store**, `<home>/.blaze/v2/shared/`: a pack store like the project's (one pack a
+1. **The machine store**, `<home>/.blaze/shared/`: a pack store like the project's (one pack a
    command, named by its digest, published unsynced, read whole once per boot). It holds only
    records this machine computed whose key holds nothing of a project: by bottom.md
    section 10, a record is public when its name and every name it reads are a toolchain
    crate's (a registry archive known by its checksum is next). Today that is the `CrateScope`
    records of core, alloc, std, bstd and their dependencies. A put of a public record goes
    here, every other put to the project's store (superseded: "Shared across worktrees"). Two builds racing write equal bytes under one
-   key; either pack stands (the store's rule). Not `v2/records`: an old one-file-a-record
+   key; either pack stands (the store's rule). Not `.blaze/records`: an old one-file-a-record
    layout used that name, and the open removes what it cannot read.
 2. **The named origins**, a folder or an HTTP base address, checked as above. A fetched record
    is written through to the project's store, never to the machine store, which holds only
@@ -271,7 +271,7 @@ toolchain shelf, two hello-world copies differing in package name, load 11.1):
    thread, no environment, nothing above it); in the simulation a folder beneath its one root.
    `HomeError { home, why: NotAbsolute | Dotted | Open | Fs | NoSecondTree }` names the home.
    `Machine::of(cx, fs, home)` opens `<home>/.blaze` through it (the machine store is
-   `v2/shared` in it); a refusal is `Machine::Off(MachineOff::Home(..))` and the one stderr
+   `shared` in it); a refusal is `Machine::Off(MachineOff::Home(..))` and the one stderr
    line. Tests: bstd `tests::home` "2 passed" (a native home outside the start folder in a
    temp folder; the simulation's); blaze-cli `store::tests` "14 passed, 0 failed", the chain's
    crash simulation now with the project at `work/project` and the home at `/home/sim`, and
@@ -288,14 +288,14 @@ toolchain shelf, two hello-world copies differing in package name, load 11.1):
    chain oracle: the simulation's `EvenLengths` stands for the rule, not the names.
 
 The machine store's counts are profile rows now (`machine found .. written ..; packs .. read
-whole ..` in `.blaze/v2/profile.txt`), not a stderr line: `a_clean_run_says_nothing_of_its_own`
+whole ..` in `.blaze/profile.txt`), not a stderr line: `a_clean_run_says_nothing_of_its_own`
 "1 passed, 0 failed".
 
 **Measured** (release `blaze-shared`, greenmix 2447ae6fec, `exp2.sh`: home a sibling of the
 projects, never beneath the start; load 52 to 55, so times are not comparable with e2's):
 - e3 (hello): A cold `37 runs, 20 store reads (0 found)`, 10604.145 ms; B cold `9 runs, 33 store
   reads (27 found)`, 48.974 ms, 104,481,536 bytes; no "machine store off" line; the home holds
-  `v2/shared/becd65ae35c954f6` and `boot`. B again: `0 runs`, 1.280 ms, profile row
+  `shared/becd65ae35c954f6` and `boot`. B again: `0 runs`, 1.280 ms, profile row
   `machine found 0 written 0; packs 1 read whole 0`.
 - e4 (hello + cfg-if 1.0.4 from the registry): A cold "names resolved for 16 crates", `42 runs`,
   4575.374 ms, 701,761,072 bytes; B cold `11 runs, 36 store reads (29 found)`, 238.628 ms,
@@ -333,21 +333,21 @@ path, an absolute path or a stamp. A file's name is its checkout-relative path (
 unit's key holds its root relative to its package (blaze-unit-graph lib.rs:169) and the lock's
 `source` text, empty for a member; the certificate key is the command and each file's relative
 path and digest (key.rs:275); `Tool` is the binary's digest. Stamps live in the leaf table,
-`.blaze/v2/last` (sweep.rs:556), outside the store; `PWD` is printed only (print.rs:27). So two
+`.blaze/last` (sweep.rs:556), outside the store; `PWD` is printed only (print.rs:27). So two
 worktrees with the same texts compute the same keys, and sharing is only where a record is put.
 
 **Design.** A get goes down the chain: the checkout's store, the public machine store
-(`v2/shared`), the user's own store (`v2/own`), an origin. A put goes where `Sharing::place`
-says (store.rs `Place`): a drive record whose names are all public to `v2/shared`; every other
-drive record to `v2/own`, whoever made it; the checkout's store keeps only what is about this
+(`~/.blaze/shared`), the user's own store (`~/.blaze/own`), an origin. A put goes where `Sharing::place`
+says (store.rs `Place`): a drive record whose names are all public to `~/.blaze/shared`; every other
+drive record to `~/.blaze/own`, whoever made it; the checkout's store keeps only what is about this
 checkout: certificates ("this request was answered over these files"), their pages and roots,
-and `Fetch` records, which vouch for the checkout's `.blaze/v2/sources` folder (fetch.rs:50)
+and `Fetch` records, which vouch for the checkout's `.blaze/sources` folder (fetch.rs:50)
 until that folder moves to the home. The leaf table and the profile stay files of the
 checkout. Private code is as private as before: both stores are under the user's home, on this
 machine; another user on a shared machine has another home and another store, and no write
 reaches the network. What an origin may serve is a separate, narrower rule: it is sealed from
-`v2/shared` alone (the public names of bottom.md, section 10); `v2/own` is never sealed, so
-the seam is a folder, not a filter a sealer could forget. Disk: `v2/own` now grows with every
+`~/.blaze/shared` alone (the public names of bottom.md, section 10); `~/.blaze/own` is never sealed, so
+the seam is a folder, not a filter a sealer could forget. Disk: `~/.blaze/own` now grows with every
 checkout's records (each edit adds packs; equal keys are written once). Nothing collects packs
 today: a store merges past 8 packs (`PackStore::merge`), dropping only duplicate keys. Owed,
 per bottom.md section 10, cleanup by generation and last use, no lock: each command appends its read
@@ -371,7 +371,7 @@ key holds) is caught: "the second worktree ran".
 
 **The origin sealed from packs (written, never compiled, 2026-11-16).** `PackStore::each_record`
 walks a store's packs once a key, sorted; store_http_tests.rs `public_records` reads
-`v2/shared` alone through it and `seal_records` seals them (plain segments, `publish`, a
+`~/.blaze/shared` alone through it and `seal_records` seals them (plain segments, `publish`, a
 signed head) as CI's writer would. Test `an_origin_sealed_from_the_machine_packs_answers_a_second_machine`:
 project A fills the home; the sealed origin is laid out in a folder; every record comes back
 byte-equal through `FolderOrigin` and over HTTP from the simulated ranged server (bstd's
@@ -379,7 +379,7 @@ byte-equal through `FolderOrigin` and over HTTP from the simulated ranged server
 fresh build with fewer runs and "0 not fetched". B's own request reads the origin as a FOLDER:
 the request is one blocking lane and the simulation cannot run the server beside it, so HTTP is
 proven byte-equal on the same objects instead. Owed: crates/blaze-remote/examples/seal_origin.rs
-still reads `.blaze/v2/records/`; a tool over a real home needs the pack reader out of blaze-cli
+still reads `.blaze/records/`; a tool over a real home needs the pack reader out of blaze-cli
 (a binary) into a library crate, one home for the pack format, then the measured run on
 `port27/shared-1116/`.
 
@@ -474,7 +474,7 @@ now `RangeStatus { status: 404 }`. `HttpOrigin` (store.rs) is on bstd's `Http`
    0.680 ms, profile row `machine found 0 written 0; packs 1 read whole 0`.
 4. Not done in this leg: the HTTP origin's cold run. Nothing seals A's records into an origin
    from the pack store (crates/blaze-remote/examples/seal_origin.rs reads the old file store
-   `.blaze/v2/records/`), so that measurement needs the sealing tool on packs first, then a
+   `.blaze/records/`), so that measurement needs the sealing tool on packs first, then a
    ranged server under port27/shared-1116/.
 
 ## Not built
@@ -498,7 +498,7 @@ now `RangeStatus { status: 404 }`. `HttpOrigin` (store.rs) is on bstd's `Http`
 **The problem, measured.** Every key holds one `Tool` (blaze-drive key.rs `task_key`,
 `cert_key`), made in blaze-cli home.rs `tool` from the running binary's linker id
 (main.rs: `home::tool(host.build_id()?.as_bytes())`) chained with every `FORMATS` magic. So
-each rebuilt blaze reuses nothing: the owner's home held twelve packs in `v2/shared`, about
+each rebuilt blaze reuses nothing: the owner's home held twelve packs in `~/.blaze/shared`, about
 215 MB, eight of 23 to 24 MB with equal sizes and different keys, the toolchain's 27 records
 written again per binary (compact.rs, module doc). compact.rs `compaction` bounds the number of
 packs, not the bytes: an old binary's records stay live by key forever.
@@ -519,8 +519,8 @@ form change moves the producer. The `FORMATS` chain in home.rs `tool` goes.
 | `Units`, `UnitGraph`, `Fetch` | manifests, lock, graph, fetch: [blaze-manifest, blaze-unit-graph, blaze-fetch, after piece 6] |
 | `FileItems`, `Surface` | the outline and its digests: [blaze-file-items, parser] |
 | `CrateScope`, `ModuleScope`, `Group` (names and solve) | [blaze-world, blaze-scope] |
-| `Expansion` | the host side (wasm runner, token codec): [blaze-proc-macro, blaze-expand]; the user's expander stays in the source (`MacroModule` id) |
-| `MacroModule` | the wasm compile of a proc-macro crate: [blaze-proc-macro] |
+| `Expansion` | the host side (native proc-macro runner, token codec): [blaze-proc-macro, blaze-expand]; the user's expander stays in the source (`MacroModule` id) |
+| `MacroModule` | the native module compile of a proc-macro crate: [blaze-proc-macro] |
 | `Signature`, `ImplBucket` | heads and buckets: [blaze-surface, blaze-typeck] |
 | `BodyCheck` (types and borrows, one task) | [blaze-typeck, blaze-flow, blaze-flow-lower] |
 | `Code` (build to LIR, emit) | lowering and emit: [the LIR and codegen crates] |
@@ -599,7 +599,7 @@ from stamped builds; an unstamped binary's keys never reach it.
 
 **Liveness.** A record is live when its producer belongs to a live binary and some command
 used it within 30 days. Two facts, both files beside the packs, neither in a key:
-- *The roster*: `<home>/.blaze/v2/roster/<hex16 of H(exe path, build id)>`, one per binary
+- *The roster*: `<home>/.blaze/roster/<hex16 of H(exe path, build id)>`, one per binary
   that ran: its path, build id, its producers, written (unsynced, by rename) when absent or older
   than a day, so one stat a command. An entry is live while it ran in the last 30 days AND the
   file at its path still carries its build id (Mach-O `LC_UUID`, ELF `NT_GNU_BUILD_ID`, read from

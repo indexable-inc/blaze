@@ -3,6 +3,7 @@
 //! Linux the thread CPU-time timer of the sampler ([`crate::linux::sample`]).
 
 use crate::Errno;
+use crate::posix::types::clockid_t;
 
 /// replaces libc::timespec: two 64-bit integers on every target blaze runs on (`time_t` and
 /// `long`), the C layout. [`crate::Timespec`].
@@ -18,9 +19,39 @@ pub use crate::Timespec;
 /// replaces libc::CLOCK_THREAD_CPUTIME_ID (blaze_sys::posix::io::ClockId::ThreadCpu; both systems)
 /// replaces libc::CLOCK_PROCESS_CPUTIME_ID (blaze_sys::posix::io::ClockId::ProcessCpu; both systems)
 /// replaces libc::CLOCK_MONOTONIC_RAW (blaze_sys::posix::io::ClockId::MonotonicRaw; both systems)
+/// replaces libc::CLOCK_MONOTONIC_COARSE (blaze_sys::posix::io::ClockId::MonotonicCoarse; Linux only)
 /// replaces libc::clock_getcpuclockid (Linux: blaze_sys::posix::io::ClockId::ProcessCpuOf(pid); no macOS form: use proc_pidinfo)
 #[cfg(target_os = "linux")]
 pub use crate::linux::ClockId;
+
+/// `CLOCK_REALTIME` (linux/time.h): wall time. 0 on Linux.
+/// replaces libc::CLOCK_REALTIME
+#[cfg(target_os = "linux")]
+pub const CLOCK_REALTIME: clockid_t = ClockId::Realtime.raw();
+/// `CLOCK_MONOTONIC` (linux/time.h): monotonic clock. 1 on Linux.
+/// replaces libc::CLOCK_MONOTONIC
+#[cfg(target_os = "linux")]
+pub const CLOCK_MONOTONIC: clockid_t = ClockId::Monotonic.raw();
+/// `CLOCK_PROCESS_CPUTIME_ID` (linux/time.h): calling process CPU time. 2 on Linux.
+/// replaces libc::CLOCK_PROCESS_CPUTIME_ID
+#[cfg(target_os = "linux")]
+pub const CLOCK_PROCESS_CPUTIME_ID: clockid_t = ClockId::ProcessCpu.raw();
+/// `CLOCK_THREAD_CPUTIME_ID` (linux/time.h): calling thread CPU time. 3 on Linux.
+/// replaces libc::CLOCK_THREAD_CPUTIME_ID
+#[cfg(target_os = "linux")]
+pub const CLOCK_THREAD_CPUTIME_ID: clockid_t = ClockId::ThreadCpu.raw();
+/// `CLOCK_MONOTONIC_RAW` (linux/time.h): raw hardware monotonic clock. 4 on Linux.
+/// replaces libc::CLOCK_MONOTONIC_RAW
+#[cfg(target_os = "linux")]
+pub const CLOCK_MONOTONIC_RAW: clockid_t = ClockId::MonotonicRaw.raw();
+/// `CLOCK_MONOTONIC_COARSE` (linux/time.h): fast coarse monotonic clock. 6 on Linux.
+/// replaces libc::CLOCK_MONOTONIC_COARSE
+#[cfg(target_os = "linux")]
+pub const CLOCK_MONOTONIC_COARSE: clockid_t = ClockId::MonotonicCoarse.raw();
+/// `CLOCK_BOOTTIME` (linux/time.h): monotonic clock including suspend time. 7 on Linux.
+/// replaces libc::CLOCK_BOOTTIME
+#[cfg(target_os = "linux")]
+pub const CLOCK_BOOTTIME: clockid_t = ClockId::Boottime.raw();
 /// replaces libc::clock_gettime. Linux: [`crate::linux::clock_gettime`].
 /// replaces libc::time (blaze_sys::posix::io::clock_gettime(ClockId::Realtime), its seconds; Linux)
 #[cfg(target_os = "linux")]
@@ -78,10 +109,14 @@ pub enum ClockId {
     Monotonic,
     /// `CLOCK_MONOTONIC_RAW`: as monotonic, not slewed by the time daemon.
     MonotonicRaw,
+    /// `CLOCK_MONOTONIC_RAW_APPROX`: approximate `CLOCK_MONOTONIC_RAW`, faster commpage read.
+    MonotonicRawApprox,
     /// `CLOCK_UPTIME_RAW`: `mach_absolute_time` in nanoseconds; stops during sleep. replaces
     /// libc::CLOCK_UPTIME_RAW.
     /// replaces libc::CLOCK_UPTIME_RAW (blaze_sys::posix::io::ClockId::UptimeRaw; macOS only)
     UptimeRaw,
+    /// `CLOCK_UPTIME_RAW_APPROX`: approximate `CLOCK_UPTIME_RAW`, faster commpage read.
+    UptimeRawApprox,
     /// `CLOCK_PROCESS_CPUTIME_ID`: this process's CPU time.
     ProcessCpu,
     /// `CLOCK_THREAD_CPUTIME_ID`: the calling thread's CPU time. replaces
@@ -91,20 +126,55 @@ pub enum ClockId {
 
 #[cfg(target_os = "macos")]
 impl ClockId {
-    /// Its number (time.h).
+    /// Its raw `clockid_t` number (time.h).
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub(in crate::posix::io) const fn raw(self) -> core::ffi::c_uint {
+    pub const fn raw(self) -> clockid_t {
         match self {
             ClockId::Realtime => 0,
             ClockId::MonotonicRaw => 4,
+            ClockId::MonotonicRawApprox => 5,
             ClockId::Monotonic => 6,
             ClockId::UptimeRaw => 8,
+            ClockId::UptimeRawApprox => 9,
             ClockId::ProcessCpu => 12,
             ClockId::ThreadCpu => 16,
         }
     }
 }
+
+/// `CLOCK_REALTIME` (time.h): wall time. 0 on macOS.
+/// replaces libc::CLOCK_REALTIME
+#[cfg(target_os = "macos")]
+pub const CLOCK_REALTIME: clockid_t = ClockId::Realtime.raw();
+/// `CLOCK_MONOTONIC_RAW` (time.h): unslewed monotonic clock. 4 on macOS.
+/// replaces libc::CLOCK_MONOTONIC_RAW
+#[cfg(target_os = "macos")]
+pub const CLOCK_MONOTONIC_RAW: clockid_t = ClockId::MonotonicRaw.raw();
+/// `CLOCK_MONOTONIC_RAW_APPROX` (time.h): approximate `CLOCK_MONOTONIC_RAW`. 5 on macOS.
+/// replaces libc::CLOCK_MONOTONIC_RAW_APPROX
+#[cfg(target_os = "macos")]
+pub const CLOCK_MONOTONIC_RAW_APPROX: clockid_t = ClockId::MonotonicRawApprox.raw();
+/// `CLOCK_MONOTONIC` (time.h): monotonic clock. 6 on macOS.
+/// replaces libc::CLOCK_MONOTONIC
+#[cfg(target_os = "macos")]
+pub const CLOCK_MONOTONIC: clockid_t = ClockId::Monotonic.raw();
+/// `CLOCK_UPTIME_RAW` (time.h): uptime excluding sleep. 8 on macOS.
+/// replaces libc::CLOCK_UPTIME_RAW
+#[cfg(target_os = "macos")]
+pub const CLOCK_UPTIME_RAW: clockid_t = ClockId::UptimeRaw.raw();
+/// `CLOCK_UPTIME_RAW_APPROX` (time.h): approximate `CLOCK_UPTIME_RAW`. 9 on macOS.
+/// replaces libc::CLOCK_UPTIME_RAW_APPROX
+#[cfg(target_os = "macos")]
+pub const CLOCK_UPTIME_RAW_APPROX: clockid_t = ClockId::UptimeRawApprox.raw();
+/// `CLOCK_PROCESS_CPUTIME_ID` (time.h): calling process CPU time. 12 on macOS.
+/// replaces libc::CLOCK_PROCESS_CPUTIME_ID
+#[cfg(target_os = "macos")]
+pub const CLOCK_PROCESS_CPUTIME_ID: clockid_t = ClockId::ProcessCpu.raw();
+/// `CLOCK_THREAD_CPUTIME_ID` (time.h): calling thread CPU time. 16 on macOS.
+/// replaces libc::CLOCK_THREAD_CPUTIME_ID
+#[cfg(target_os = "macos")]
+pub const CLOCK_THREAD_CPUTIME_ID: clockid_t = ClockId::ThreadCpu.raw();
 
 /// `clock_gettime`: `clock` now, through the cold table. [`crate::linux::clock_gettime`]'s
 /// signature. replaces libc::clock_gettime.

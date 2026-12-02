@@ -17,6 +17,9 @@ doctest = false
 # The C functions themselves (child.rs), linked into the launcher only: the one place this
 # crate holds `unsafe` and the process's one layer.
 child = []
+# Opt-in static C-ABI export (c_export.rs), linked ONLY into VerifiedSafe native build.rs and
+# proc-macro binaries compiled by blaze (NEVER in default features or normal blaze builds).
+export-c-abi = ["child"]
 
 [dependencies]
 # `Vec` in the caller's allocator; the plant seam.

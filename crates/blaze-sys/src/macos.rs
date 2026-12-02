@@ -578,6 +578,16 @@ pub mod cold {
         fn getprogname() -> *const c_char;
         /// libproc.h; reads XNU `pbi_name` for `pid`.
         fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        /// unistd.h; `pid_t` is `i32`.
+        fn getsid(pid: i32) -> i32;
+        /// stdlib.h.
+        fn unsetenv(name: *const c_char) -> c_int;
+        /// dirent.h; `dir` is a `DIR *`, returns a `struct dirent *`.
+        fn readdir(dir: *mut c_void) -> *mut c_void;
+        /// dirent.h; `dir` is a `DIR *`.
+        fn closedir(dir: *mut c_void) -> c_int;
+        /// dirent.h; `dir` is a `DIR *`.
+        fn dirfd(dir: *mut c_void) -> c_int;
     }
 }
 

@@ -96,6 +96,31 @@ pub fn setsid() -> Result<i32, Errno> {
     raw::check(unsafe { raw::syscall0(nr::SETSID) }).map(|session| session as i32)
 }
 
+/// `getsid(pid)`: the session id of `pid` (0: this process). [`Errno::Srch`] where there is no
+/// such process, [`Errno::Perm`] where a policy refuses it.
+///
+/// replaces libc::getsid
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn getsid(pid: crate::posix::types::pid_t) -> Result<crate::posix::types::pid_t, Errno> {
+    // SAFETY: the call takes a number and no memory.
+    raw::check(unsafe { raw::syscall1(nr::GETSID, pid as isize as usize) }).map(|session| session as i32)
+}
+
+/// `getcpu`: the CPU number and NUMA node the calling thread is running on, as `(cpu, node)`.
+///
+/// replaces libc::getcpu
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn getcpu() -> Result<(u32, u32), Errno> {
+    let mut cpu = 0u32;
+    let mut node = 0u32;
+    // SAFETY: `cpu` and `node` are live `u32` locals the kernel writes once; the third argument
+    // (`tcache`, unused since Linux 2.6.24) is null; the kernel keeps no pointers.
+    raw::check(unsafe { raw::syscall3(nr::GETCPU, (&raw mut cpu).addr(), (&raw mut node).addr(), 0) })?;
+    Ok((cpu, node))
+}
+
 // ---------------------------------------------------------------------------------------------
 // uname.
 // ---------------------------------------------------------------------------------------------

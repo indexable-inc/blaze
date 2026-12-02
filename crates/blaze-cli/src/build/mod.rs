@@ -109,11 +109,13 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
     }
+    if flags.compile_all && flags.aot_experimental {
+        return Err(CliError::Usage(
+            "pass either --compile-all or --aot-experimental, not both (`--compile-all` eagerly compiles JIT code records without AOT linking)",
+        ));
+    }
     if flags.opt_all && !flags.aot_experimental {
         return Err(CliError::Usage("--opt-all requires --aot-experimental"));
-    }
-    if flags.deny_stubs && !flags.aot_experimental {
-        return Err(CliError::Usage("--deny-stubs requires --aot-experimental"));
     }
     Ok(())
 }
@@ -263,7 +265,7 @@ pub(crate) fn command(
                         watch.see(blaze_screen::Step::Says);
                         return Ok(standing.status);
                     }
-                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, phases, watch)?;
+                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -271,7 +273,7 @@ pub(crate) fn command(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.deny_stubs, started_ns, phases, bg)?;
+                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, started_ns, phases, bg)?;
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
@@ -351,7 +353,6 @@ fn export_program<'f>(
     output_flag: Option<&str>,
     _target: BuildTarget,
     opt_all: bool,
-    deny_stubs: bool,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
@@ -629,7 +630,7 @@ fn export_program<'f>(
     phases.mark_cx(cx, "export_walk", frame);
     let walk_outcomes_len = outcomes.len();
     if counts.stubs > 0 {
-        report_unbuilt_stubs(
+        let report_res = report_unbuilt_stubs(
             cx,
             &walk,
             outcomes.as_slice(),
@@ -640,12 +641,17 @@ fn export_program<'f>(
             standing.err,
             watch,
             heap,
-        )?;
-        if deny_stubs {
-            watch.see(blaze_screen::Step::Says);
-            end_procs(cx, &maker_procs, standing.err, "build")?;
-            return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
+        );
+        watch.see(blaze_screen::Step::Says);
+        let procs_res = end_procs(cx, &maker_procs, standing.err, "build");
+        if let Err(report_err) = report_res {
+            if let Err(procs_err) = procs_res {
+                bstd::error::ignored(procs_err, Ignore::AfterFailure);
+            }
+            return Err(report_err);
         }
+        procs_res?;
+        return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
     }
 
     let lto_began = phases.now();
@@ -715,10 +721,8 @@ fn export_program<'f>(
             watch,
             heap,
         )?;
-        if deny_stubs {
-            watch.see(blaze_screen::Step::Says);
-            return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
-        }
+        watch.see(blaze_screen::Step::Says);
+        return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
     }
     let lto_ns = phases.since(lto_began);
     phases.mark_cx(cx, "export_lto", frame);

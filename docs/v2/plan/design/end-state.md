@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "The end state the audits of 2026-11-20 agree on, as three switches to complete and the layers each deletes: regions inside types with one call rule (D156), one driver whose tasks are kinds (D157), names at module grain under one crate key with cfg read (D158). Also what a request plans and what is lazy (under D157), and how compile-time code runs: blaze's own wasm64 modules under Wasmtime, native tools in the micro-VM (D175). The order, the oracles and the rule that a piece is not done while the old path exists."
+summary: "The end state the audits of 2026-11-20 agree on, as three switches to complete and the layers each deletes: regions inside types with one call rule (D156), one driver whose tasks are kinds (D157), names at module grain under one crate key with cfg read (D158). Also what a request plans and what is lazy (under D157), and how compile-time code runs: blaze's own native host modules with zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`), plus an explicit `unsafe` allowlist and OS confinement or micro-VM for native tools (D175). The order, the oracles and the rule that a piece is not done while the old path exists."
 date: 2026-11-20
 phase: partial
 built: [crates/blaze-borrow, crates/blaze-engine/src/kinds.rs, crates/blaze-answer, crates/blaze-scope/src/cells, crates/blaze-macro-run]
@@ -469,7 +469,7 @@ by nothing reached. 55 crates no binary reaches are out of this work.
   (`sans_io_core`, `std_use`, `implicit_allocator`, `process_static`) are implemented and the
   ratchets run in the test round and CI before any crate is called done (T0).
 
-**Decided with it.** Wasmtime stays, behind a thin driver (rule 10 names it). Windows is out of
+**Decided with it.** Windows is out of
 scope now; blaze-sys's `windows/` seam keeps a place for it. `Alloc::global()` and
 `SharedAlloc::global()` go everywhere. CPU feature detection goes through blaze-sys. Tools that never ship in the binary
 (the model checker, the allocation counter, the derive macro) are exempt from C1. Vendored
@@ -521,7 +521,7 @@ nothing to remember.
 - COLLECTIONS keep `new_in(alloc)`. The Opts form is for a type with choices; a collection's one
   choice is its allocator, and `new_in` names it. Rewriting 8,000 call sites would add no
   information. (C2 stands as written.)
-- THIRD-PARTY PACKAGES leave every crate the binary reaches, except Wasmtime (rule 10) and the
+- THIRD-PARTY PACKAGES leave every crate the binary reaches, except the
   vendored cryptography and QUIC (rustls, ring, quinn-proto with bytes), which stay behind thin
   drivers and are not edited: an own TLS is a security decision of its own, not a cleanup.
   serde, serde_json, url, imbl, sonic-rs, tracing, stacker and rustc-stable-hash go, each
@@ -559,29 +559,30 @@ names `out: Out`), and it is passed down like any allocator; a test makes its ow
 `#[global_allocator]` static: blaze's own crates are `#![no_std]` with no `alloc` crate, so they
 cannot name `Box::new`, `Vec::new`, `String` or `format!` at all: that is the compiler's
 refusal, not a lint's. The static exists in exactly one place, the binary crate, for exactly one
-reason: third-party code compiled into the binary (Wasmtime, the vendored cryptography)
+reason: third-party code compiled into the binary (the vendored cryptography and QUIC)
 allocates through Rust's hook. It is named the foreign heap, it is counted by the meter (D169)
 as its own line, it has a cap, and the gate proves no blaze crate links `alloc`. When the last
 third-party package goes, the static goes. The gate and the lint read one table of the statics
 C3 allows (the foreign heap, the profile ring, the signal handler).
 
-## D175. Compile-time code is blaze's own wasm64 modules under Wasmtime; native tools go to the micro-VM
+## D175. Compile-time code is blaze's own native host modules with instrumented `std`; `unsafe` and native tools go to OS confinement / micro-VM
 
-The one statement of how compile-time code runs (AGENTS.md, 2026-11-26, which revises this row
-and D193 (1)). blaze compiles proc-macro crates and pure-Rust build scripts itself, off
-`blaze-lir`, to wasm64 (memory64) modules (blaze-export `lir_wasm64.rs`, `wasm64.rs`) and runs
-them in-process under Wasmtime, sandboxed (blaze-proc-macro `wasm64_runtime.rs`: no ambient
-files, network or clock; fuel and bounded memory, rule 18). 64-bit pointers match the host's
-layout, so there is no wasi-libc, wasm linker or register allocator, and a module is the same
-on every host. An existing crate's macro runs unchanged: its `proc_macro` library is blaze's.
-Native tools and C-linking build scripts (`cc`, `clang`, `cmake`) are the remaining gap: they
-go to blaze's hypervisor micro-VM sandbox (D177's `Level::Execution`), which is not run without
-the owner's word. blaze's own code needs no macro: `#[comptime]` reflection (Tier 0).
-- Deletes: the interim module builder (`scripts/src/bin/proc_macro_modules.rs`), its
-  `wasm32-wasip1` modules and standard-library build, and the WASI layer it needs.
-- Oracle: each of tempo's macro expansions and build-script outputs is byte-equal to the
-  interim builder's; a macro that reads what it was not granted is refused by name.
-- The C compiler never goes through wasm (D174).
+The one statement of how compile-time code runs (revising this row and D193 (1)). blaze compiles
+proc-macro crates and pure-Rust build scripts itself, off `blaze-lir`, to native host modules
+(`crates/blaze-export/src/native_dylib.rs`, `native_so.rs`, driven by
+`crates/blaze-cli/src/native_module_compile.rs`) linked against zero-`unsafe` safe-Rust
+instrumented `std` (`crates/blaze-comptime-sys`), and runs them in-process under explicit grants
+(`crates/blaze-proc-macro/src/host.rs`, `script.rs`: no ambient files, network or clock; bounded
+memory and timeouts, rule 18). An existing crate's macro runs unchanged: its `proc_macro` library
+is blaze's. Code requiring `unsafe` (gated by an explicit allowlist) or native tools and C-linking
+build scripts (`cc`, `clang`, `cmake`) runs under OS confinement (Seatbelt on macOS, Landlock and
+seccomp on Linux) or blaze's hypervisor micro-VM sandbox (D177's `Level::Execution`), which is not
+run without the owner's word. blaze's own code needs no macro: `#[comptime]` reflection (Tier 0).
+- Deletes: the interim module builder (`scripts/src/bin/proc_macro_modules.rs`), the superseded
+  `wasm64`/Wasmtime runtime, and `blaze-wasi`.
+- Oracle: each of tempo's macro expansions and build-script outputs matches deterministically across
+  runs; a macro or script that reads what it was not granted is refused by name.
+- The C compiler runs confined natively or in the micro-VM (D174).
 
 ## D177. One way to run a program hermetically, in bstd (2026-11-20)
 
@@ -590,9 +591,9 @@ deterministic way? i think we already built some kind of api thing for this". Th
 things exist and none is the whole: bstd's `Spawner::start` and `start_served`
 (procs/linked/run.rs: a child with typed streams, a channel, a typed end, never outliving its
 parent, and a simulated stand-in: the lifecycle, with no confinement and no account of what the
-child read); the WebAssembly sandbox for compile-time code (confinement and a read list, for
-wasm only: D175); and the hypervisor sandbox (full determinism for native tools; not
-run without the owner's word). Four users need the same thing: the C compiler (D174),
+child read); the native comptime sandbox (`blaze-comptime-sys`, confinement and a read list for
+zero-`unsafe` safe-Rust compile-time code: D175); and the hypervisor sandbox (full determinism
+for native tools; not run without the owner's word). Four users need the same thing: the C compiler (D174),
 compile-time code (D175), a build script's native tools, and sandboxed tests.
 
 ONE capability over `start_served`: `cx.hermetic(HermeticSpec { program, args, env, roots,
@@ -606,7 +607,7 @@ must not be mistaken for the other:
   is a function of its inputs IF the program is: right for a pinned tool of blaze's own.
 - `Level::Execution`: the run itself is determined (scheduling, time, addresses): for arbitrary
   programs. Its backends are a program built by blaze whose system layer is calls to the host
-  (D175's wasm64 modules), and the hypervisor sandbox where it is allowed.
+  (D175's instrumented `blaze-comptime-sys` native modules), and the hypervisor sandbox where it is allowed.
 A level no backend on this machine can give is a typed refusal naming the level and the program
 (rule 9), never a weaker run. The simulated world implements the same call, so code that runs a
 tool is tested without one.
@@ -674,7 +675,7 @@ of the worker (D171), and never re-measures what bstd measures.
 - **Built (2026-11-27).** The `Report`, its cells, sinks, chain and sampler are
   crates/blaze-std/src/telemetry.rs and telemetry/; `blaze` runs at `Spans` under `--stats`
   (printed to stderr) and at `Totals` otherwise. A command's own profile, each phase's tasks
-  planned and entered, wasted entries and why each task was entered, is `.blaze/v2/profile.txt`
+  planned and entered, wasted entries and why each task was entered, is `.blaze/profile.txt`
   (crates/blaze-cli/src/phases.rs, print.rs; the `debugging` skill reads it).
 - **Spans and events are blaze-trace's** (crates/blaze-trace). A site is static data the macro
   makes where it is written (name, target, level, file, line, field names) with one state word;
@@ -766,7 +767,7 @@ our crates, and each brings a closure:
 
 | named directly | by | closure | how it goes |
 |---|---|---|---|
-| wasmtime | blaze-proc-macro, blaze-wasi | 115 | stays: it runs blaze's wasm64 modules (D175); blaze-wasi goes with the interim builder |
+| wasmtime | none | 0 | done: replaced by direct native host modules with zero-`unsafe` instrumented `std` (`blaze-comptime-sys`) plus OS confinement / micro-VM (D175) |
 | sonic-rs | none (2026-11-27) | 62 | done: blaze-report writes JSON with blaze-json (ec6b8a2a32) |
 | quinn-proto, rustls, bytes | blaze-http | 62, 51, 1 | LAST: blaze's own TLS 1.3 and HTTP client; until then vendored and pinned (they are vendored today) |
 | ring | blaze-remote | 45 | the remote is built, off unless chosen; `ring` stays under its `sign` feature and leaves the `blaze` binary |

@@ -27,11 +27,9 @@ testing = []
 
 [dependencies]
 
-# The platform layer's system calls (library/blaze_inproc_rt/src/sys), until they move to
-# blaze-sys (wave-1124-sansio, W1 group a's report lists them).
+# The platform layer's system calls (library/blaze_inproc_rt/src/sys), routed through blaze-sys.
 [target.'cfg(unix)'.dependencies]
 blaze-sys.workspace = true
-libc.workspace = true
 
 # Windows stays (D180, corrected: the source's `sys/windows.rs` is kept, not deleted). Its calls
 # are blaze-sys's declarations (`blaze_sys::windows`), not windows-sys.

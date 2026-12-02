@@ -22,11 +22,18 @@ use core::fmt;
 
 use crate::caps::Caps;
 use crate::command::Command;
+use crate::dashboard::{DashboardFrame, DashboardSnapshot, LayoutMode, ThroughputRing};
 
 /// Nothing is drawn before the work has gone on this long: a fast command (< 150 ms,
 /// such as warm `blaze check` or warm `blaze run hello-world`) prints nothing at all,
 /// and once a program runs, a need answered quicker than this shows nothing.
 pub const RUN_QUIET_MS: u64 = 150;
+/// Nothing is drawn on the alternate screen before the work has gone on this long: prevents
+/// flashing the full-screen TUI on fast (< 200 ms) runs.
+pub const ALT_SCREEN_QUIET_MS: u64 = 200;
+/// Emergency raw escape sequence restoring the primary screen, cursor visibility, autowrap,
+/// and clearing OSC 9;4 progress (for signal handlers and panic hooks without a `Terminal`).
+pub const LEAVE_ALT_EMERGENCY: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0;0\x07";
 /// The live status is redrawn at most this often.
 pub const RUN_EVERY_MS: u64 = 50;
 /// The bytes of an item's path the single-line status keeps: its end, the part that names the item.
@@ -203,6 +210,10 @@ pub enum Step<'a> {
     /// remain unplanned (e.g. `blaze check` before `Bodies`/`Lints` are planned). `10` removes the
     /// cap.
     ProgressCap(u8),
+    /// Full-screen adaptive dashboard snapshot (fixed-capacity, zero-allocation).
+    Dashboard(&'a DashboardSnapshot),
+    /// Total worker pool size / core count for the current build.
+    Workers(u16),
     /// The command is about to write a line of its own: nothing live until the next event.
     Says,
 }
@@ -314,6 +325,14 @@ pub enum StatusFrame<'a> {
     Draw(StatusLine<'a>),
     /// Multi-line inline TUI block drawn in-place over `prev_rows`, leaving the cursor at row 0.
     DrawBlock(StatusBlock<'a>),
+    /// Enters the alternate screen, renders the adaptive full-screen dashboard, and updates
+    /// OSC 9;4 progress.
+    EnterAltScreen(DashboardFrame<'a>),
+    /// Redraws the adaptive full-screen dashboard in place on the alternate screen and updates
+    /// OSC 9;4 progress.
+    DrawDashboard(DashboardFrame<'a>),
+    /// Leaves the alternate screen, restores cursor/autowrap, and clears OSC 9;4 progress.
+    LeaveAltScreen,
     /// Single-line erase (`\x1b[K`), preserving any text before the cursor.
     Erase,
     /// Multi-line erase (`rows >= 2` rows cleared with EL and cursor returned to row 0).
@@ -451,6 +470,12 @@ fn copy_prefix(src: &str, dst: &mut [u8]) -> usize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StoredDashboard {
+    snapshot: DashboardSnapshot,
+    recorded_at_ms: u64,
+}
+
 /// The live status's core (the module's doc). Times are the injected clock's milliseconds since
 /// the command began; a time earlier than one already seen is taken as that one.
 #[derive(Clone, Debug)]
@@ -463,6 +488,12 @@ pub struct RunStatus {
     progress: Option<(&'static str, u32, u32)>,
     /// Structured grouped activity snapshot when reporting live build tasks.
     activity: Option<StoredActivity>,
+    /// Full-screen adaptive dashboard snapshot when reporting rich telemetry.
+    dashboard: Option<StoredDashboard>,
+    /// 24-bucket throughput ring tracking recent items/s and sparkline history.
+    throughput: ThroughputRing,
+    /// Total worker pool size / cores from [`Step::Workers`] or [`DashboardSnapshot`].
+    total_workers: u16,
     /// Persistent target/profile label (e.g. `rg (release)`), preserved across stages.
     target: [u8; TARGET_BYTES],
     target_len: u8,
@@ -483,8 +514,10 @@ pub struct RunStatus {
     held: bool,
     /// The command is over: nothing more is drawn.
     over: bool,
-    /// How many terminal rows are currently drawn (`0` when nothing is on the terminal).
+    /// How many inline terminal rows are currently drawn (`0` when nothing is on the primary screen).
     drawn_rows: u16,
+    /// Whether the alternate screen is currently active.
+    in_alt_screen: bool,
     last_draw: Option<u64>,
     /// Something to say has changed since the last draw.
     changed: bool,
@@ -501,6 +534,9 @@ impl RunStatus {
             stage: None,
             progress: None,
             activity: None,
+            dashboard: None,
+            throughput: ThroughputRing::EMPTY,
+            total_workers: 0,
             target: [0; TARGET_BYTES],
             target_len: 0,
             progress_cap: 10,
@@ -515,6 +551,7 @@ impl RunStatus {
             held: false,
             over: false,
             drawn_rows: 0,
+            in_alt_screen: false,
             last_draw: None,
             changed: false,
             tenth: 0,
@@ -524,6 +561,9 @@ impl RunStatus {
     /// Time has passed: it is `now_ms`.
     pub fn at(&mut self, now_ms: u64) {
         self.now = self.now.max(now_ms);
+        if self.dashboard.is_some() {
+            self.throughput.advance(self.now);
+        }
     }
 
     /// The terminal is now `cols` wide.
@@ -543,9 +583,19 @@ impl RunStatus {
         }
     }
 
-    /// Whether any live status rows are currently drawn on the terminal.
+    /// Whether any live status rows or the alternate-screen dashboard are currently drawn.
     pub fn is_drawn(&self) -> bool {
-        self.drawn_rows > 0
+        self.drawn_rows > 0 || self.in_alt_screen
+    }
+
+    /// Whether the alternate screen is currently active.
+    pub fn in_alt_screen(&self) -> bool {
+        self.in_alt_screen
+    }
+
+    /// The 24-bucket throughput ring accumulated from [`Step::Dashboard`] snapshots.
+    pub fn throughput(&self) -> &ThroughputRing {
+        &self.throughput
     }
 
     /// One event, at `now_ms`.
@@ -558,6 +608,7 @@ impl RunStatus {
                 self.stage = Some(stage);
                 self.progress = None;
                 self.activity = None;
+                self.dashboard = None;
                 self.progress_cap = 10;
                 self.item = false;
                 self.path_len = 0;
@@ -566,6 +617,7 @@ impl RunStatus {
             Step::Resolving { path } => {
                 self.progress = None;
                 self.activity = None;
+                self.dashboard = None;
                 self.item = true;
                 self.keep_path(path.unwrap_or(""));
             }
@@ -574,6 +626,7 @@ impl RunStatus {
             Step::Started => {
                 self.progress = None;
                 self.activity = None;
+                self.dashboard = None;
                 self.started = true;
                 self.waiting_since = None;
             }
@@ -582,11 +635,13 @@ impl RunStatus {
             Step::Progress { stage, done, total, detail } => {
                 self.progress = Some((stage, done, total));
                 self.activity = None;
+                self.dashboard = None;
                 self.item = false;
                 self.keep_path(detail.unwrap_or(""));
             }
             Step::Activity(activity) => {
                 self.activity = Some(StoredActivity::from_ref(activity, self.now));
+                self.dashboard = None;
                 self.progress = None;
                 self.item = false;
             }
@@ -595,6 +650,19 @@ impl RunStatus {
             }
             Step::ProgressCap(cap) => {
                 self.progress_cap = cap.min(10);
+            }
+            Step::Dashboard(snapshot) => {
+                if snapshot.total_workers > 0 {
+                    self.total_workers = snapshot.total_workers;
+                }
+                self.throughput.record(self.now, snapshot.done);
+                self.dashboard = Some(StoredDashboard { snapshot: *snapshot, recorded_at_ms: self.now });
+                self.activity = None;
+                self.progress = None;
+                self.item = false;
+            }
+            Step::Workers(count) => {
+                self.total_workers = count;
             }
             Step::Says => self.held = true,
         }
@@ -620,10 +688,31 @@ impl RunStatus {
         self.path_cut = from > 0;
     }
 
+    /// Whether the current state wants the full-screen alt-screen dashboard (active dashboard
+    /// snapshot, no child process running, and terminal dimensions at least Medium `60x14`).
+    fn wants_alt_screen(&self) -> bool {
+        !self.started
+            && self.dashboard.is_some()
+            && LayoutMode::for_size(self.caps.cols, self.caps.rows).uses_alt_screen()
+    }
+
+    fn quiet_ms(&self) -> u64 {
+        if self.wants_alt_screen() {
+            ALT_SCREEN_QUIET_MS
+        } else {
+            RUN_QUIET_MS
+        }
+    }
+
+    fn effective_progress_cap(&self, snap: &DashboardSnapshot) -> u8 {
+        snap.progress_cap.min(100).min(self.progress_cap.saturating_mul(10))
+    }
+
     /// Whether the status may be on the terminal now.
     fn visible(&self) -> bool {
+        let quiet = self.quiet_ms();
         let quiet_over = match (self.started, self.waiting_since) {
-            (false, _) => self.now >= RUN_QUIET_MS,
+            (false, _) => self.now >= quiet,
             (true, Some(since)) => self.now.saturating_sub(since) >= RUN_QUIET_MS,
             (true, None) => false,
         };
@@ -647,12 +736,52 @@ impl RunStatus {
         usize::from(self.caps.rows.saturating_sub(2)).min(WORK_KINDS)
     }
 
+    fn dashboard_group_count(&self, stored: &StoredDashboard) -> usize {
+        let workers = stored.snapshot.workers();
+        let mut count = 0usize;
+        for kind in WorkKind::ALL {
+            if workers.iter().any(|w| w.kind == kind) {
+                count += 1;
+            }
+        }
+        count.min(self.max_group_rows())
+    }
+
+    /// The full-screen dashboard frame as it would be drawn now, when a [`Step::Dashboard`]
+    /// snapshot is active.
+    pub fn dashboard_frame(&self, prev_inline_rows: u16) -> Option<DashboardFrame<'_>> {
+        let stored = self.dashboard.as_ref()?;
+        let drift_ms = self.now.saturating_sub(stored.recorded_at_ms);
+        let progress_cap = self.effective_progress_cap(&stored.snapshot);
+        Some(DashboardFrame {
+            command: self.command.word(),
+            target: self.target_str(),
+            snapshot: &stored.snapshot,
+            throughput: &self.throughput,
+            elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
+            drift_ms,
+            progress_cap,
+            total_workers: self.total_workers,
+            prev_inline_rows,
+            cols: self.caps.cols,
+            rows: self.caps.rows,
+            unicode: self.caps.unicode,
+        })
+    }
+
     /// What to write now, if anything: erased the moment it may no longer show (the
     /// program started, a need's answer about to be sent, the command about to write), drawn
     /// when it may show and was not, or redrawn when what it says changed, at most once a
     /// [`RUN_EVERY_MS`].
     pub fn frame(&mut self) -> Option<StatusFrame<'_>> {
         if !self.visible() {
+            if self.in_alt_screen {
+                self.in_alt_screen = false;
+                self.drawn_rows = 0;
+                self.changed = true;
+                self.last_draw = None;
+                return Some(StatusFrame::LeaveAltScreen);
+            }
             let prev = core::mem::replace(&mut self.drawn_rows, 0);
             if prev == 0 {
                 return None;
@@ -660,20 +789,52 @@ impl RunStatus {
             self.changed = true;
             return Some(Self::erase_frame(prev));
         }
+        if self.in_alt_screen && !self.wants_alt_screen() {
+            self.in_alt_screen = false;
+            self.drawn_rows = 0;
+            self.changed = true;
+            self.last_draw = None;
+            return Some(StatusFrame::LeaveAltScreen);
+        }
         let tenth = self.now / 100;
-        let rested = self.last_draw.is_none_or(|at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
-        if !rested || (self.drawn_rows > 0 && !self.changed && tenth == self.tenth) {
+        let entering_alt = self.wants_alt_screen() && !self.in_alt_screen;
+        let rested = entering_alt || self.last_draw.is_none_or(|at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
+        let on_screen = self.drawn_rows > 0 || self.in_alt_screen;
+        if !rested || (on_screen && !self.changed && tenth == self.tenth) {
             return None;
         }
-        let prev_rows = self.drawn_rows;
         self.last_draw = Some(self.now);
         self.changed = false;
         self.tenth = tenth;
-        // Use structured inline TUI block when activity is present and no child owns the terminal.
-        if !self.started && let Some(act) = &self.activity {
-            let kept = usize::from(act.group_count).min(self.max_group_rows());
-            self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
-            return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+
+        if self.wants_alt_screen() {
+            let entering = !self.in_alt_screen;
+            let prev_inline_rows = core::mem::replace(&mut self.drawn_rows, 0);
+            self.in_alt_screen = true;
+            let inline_to_erase = if entering { prev_inline_rows } else { 0 };
+            if let Some(dash) = self.dashboard_frame(inline_to_erase) {
+                return Some(if entering {
+                    StatusFrame::EnterAltScreen(dash)
+                } else {
+                    StatusFrame::DrawDashboard(dash)
+                });
+            }
+        }
+
+        let prev_rows = self.drawn_rows;
+        // Use structured inline TUI block when activity is present (or Compact fallback of
+        // `Step::Dashboard`) and no child owns the terminal.
+        if !self.started {
+            if let Some(act) = &self.activity {
+                let kept = usize::from(act.group_count).min(self.max_group_rows());
+                self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
+                return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+            }
+            if let Some(stored) = &self.dashboard {
+                let kept = self.dashboard_group_count(stored);
+                self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
+                return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+            }
         }
         // If transitioning from a multi-line block back to single-line without an intervening erase,
         // emit a 1-row StatusBlock so stale bottom lines are cleared atomically in the same frame.
@@ -701,9 +862,100 @@ impl RunStatus {
         Some(StatusFrame::Draw(self.line()))
     }
 
+    /// Synthesizes a compact inline [`StatusBlock`] from a [`StoredDashboard`] snapshot when
+    /// the terminal is too small (`cols < 60 || rows < 14`) for alt-screen mode.
+    fn dashboard_block<'a>(&'a self, stored: &'a StoredDashboard, prev_rows: u16) -> StatusBlock<'a> {
+        let snap = &stored.snapshot;
+        let drift = self.now.saturating_sub(stored.recorded_at_ms);
+        let workers = snap.workers();
+        let limit = self.max_group_rows();
+        let mut groups: [Option<StatusGroup<'_>>; WORK_KINDS] = [None; WORK_KINDS];
+        let mut group_count = 0usize;
+
+        for kind in WorkKind::ALL {
+            if group_count >= limit {
+                break;
+            }
+            // Pick up to `MAX_GROUP_ITEMS` slowest workers of this `WorkKind`.
+            let mut top_idx: [Option<usize>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
+            let mut matching = 0usize;
+            for (idx, worker) in workers.iter().enumerate() {
+                if worker.kind != kind {
+                    continue;
+                }
+                matching += 1;
+                let mut pos = MAX_GROUP_ITEMS;
+                for (slot, existing) in top_idx.iter().enumerate() {
+                    let beats = match *existing {
+                        None => true,
+                        Some(existing_idx) => worker.elapsed_ms > workers[existing_idx].elapsed_ms,
+                    };
+                    if beats {
+                        pos = slot;
+                        break;
+                    }
+                }
+                if pos < MAX_GROUP_ITEMS {
+                    top_idx[pos..].rotate_right(1);
+                    top_idx[pos] = Some(idx);
+                }
+            }
+            if matching == 0 {
+                continue;
+            }
+            let mut items: [Option<StatusItem<'_>>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
+            let mut item_count = 0usize;
+            for maybe_idx in top_idx {
+                if let Some(idx) = maybe_idx
+                    && let Some(worker) = workers.get(idx)
+                {
+                    let label = if !worker.label.is_empty() {
+                        worker.label.as_str()
+                    } else {
+                        worker.crate_name.as_str()
+                    };
+                    items[item_count] = Some(StatusItem {
+                        label,
+                        elapsed_ms: worker.elapsed_ms.saturating_add(drift),
+                    });
+                    item_count += 1;
+                }
+            }
+            let extra = u16::try_from(matching.saturating_sub(item_count)).unwrap_or(u16::MAX);
+            groups[group_count] = Some(StatusGroup {
+                kind,
+                items,
+                count: u8::try_from(item_count).unwrap_or(0),
+                extra,
+            });
+            group_count += 1;
+        }
+
+        let progress = if snap.total > 0 { Some((snap.done, snap.total)) } else { None };
+        let cap_segs = (self.effective_progress_cap(snap) / 10).min(10);
+        StatusBlock {
+            command: self.command.word(),
+            target: self.target_str(),
+            verb: snap.verb,
+            progress,
+            progress_cap: cap_segs,
+            active: u32::from(snap.active_workers),
+            hint: snap.top_root_cause(),
+            groups,
+            group_count: u8::try_from(group_count).unwrap_or(0),
+            prev_rows,
+            elapsed_ms: self.now.max(snap.elapsed_ms),
+            cols: self.caps.cols,
+            unicode: self.caps.unicode,
+        }
+    }
+
     /// The structured block as it would be drawn now (given `prev_rows` on screen).
     pub fn block(&self, prev_rows: u16) -> StatusBlock<'_> {
         let Some(act) = &self.activity else {
+            if let Some(stored) = &self.dashboard {
+                return self.dashboard_block(stored, prev_rows);
+            }
             let line = self.line();
             return StatusBlock {
                 command: self.command.word(),
@@ -778,8 +1030,11 @@ impl RunStatus {
         if self.over || self.held || !self.caps.live || self.caps.cols < MIN_COLS {
             return None;
         }
+        if self.in_alt_screen && !self.wants_alt_screen() {
+            return Some(self.now);
+        }
         let shows_at = match (self.started, self.waiting_since) {
-            (false, _) => RUN_QUIET_MS,
+            (false, _) => self.quiet_ms(),
             (true, Some(since)) => since.saturating_add(RUN_QUIET_MS),
             (true, None) => return None,
         };
@@ -787,16 +1042,21 @@ impl RunStatus {
         if let Some(last) = self.last_draw {
             at = at.max(last.saturating_add(RUN_EVERY_MS));
         }
-        if self.drawn_rows > 0 && !self.changed {
+        if (self.drawn_rows > 0 || self.in_alt_screen) && !self.changed {
             // The timer's next tenth.
             at = at.max((self.now / 100 + 1) * 100);
         }
         Some(at)
     }
 
-    /// The command is over: every drawn row erased if on the terminal, and nothing drawn again.
+    /// The command is over: every drawn row erased (or alternate screen left) if on the
+    /// terminal, and nothing drawn again.
     pub fn finish(&mut self) -> Option<StatusFrame<'static>> {
         self.over = true;
+        if core::mem::replace(&mut self.in_alt_screen, false) {
+            self.drawn_rows = 0;
+            return Some(StatusFrame::LeaveAltScreen);
+        }
         let prev = core::mem::replace(&mut self.drawn_rows, 0);
         if prev > 0 {
             Some(Self::erase_frame(prev))
@@ -1527,7 +1787,7 @@ mod tests {
             for term in [&Terminal::PIPE, &colour] {
                 let (r, c) = shown_block(b, term);
                 for row in r.iter().take(c) {
-                    let w = crate::text::width(row.as_str());
+                    let w = blaze_unicode::str_width(row.as_str());
                     assert!(w < usize::from(cols).max(1), "{cols} cols: width {w} for {:?}", row.as_str());
                 }
             }

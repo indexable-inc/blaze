@@ -307,7 +307,7 @@ impl<'f> Graph<'f> {
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));
         let host: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(host, frame));
         let ask: &'f Ask<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(ask, frame));
-        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, wasm_host: None, ask };
+        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, ask };
         Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None }
     }
 
@@ -515,7 +515,7 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/v2/sources/` once a
+/// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/sources/` once a
 /// command and read in place (never read whole).
 struct Mapped<'s, 'f> {
     /// The subjects of the handed `Fetch` jobs that hold their sources, sorted.

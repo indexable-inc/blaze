@@ -188,7 +188,7 @@ fn with_no_program_handler_a_fault_ends_by_sigsegv() {
 fn own_binds_pthread_create_only_on_the_launcher_path() {
     assert!(own("pthread_create", Path::Launcher).is_some());
     assert_eq!(own("pthread_create", Path::InProcess), None);
-    let ours = sigaction as unsafe extern "C" fn(c_int, *const libc::sigaction, *mut libc::sigaction) -> c_int;
+    let ours = sigaction as unsafe extern "C" fn(c_int, *const ProgramAction, *mut ProgramAction) -> c_int;
     for path in [Path::Launcher, Path::InProcess] {
         assert_eq!(own("sigaction", path), Some(ours as *const () as u64));
         assert!(own("signal", path).is_some());

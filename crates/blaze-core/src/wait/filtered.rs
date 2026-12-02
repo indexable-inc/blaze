@@ -90,13 +90,9 @@ pub fn refuse_io_uring() {
 ///
 /// When the call makes a ring.
 pub fn io_uring_setup_errno() -> Option<i32> {
-    // SAFETY: a null `io_uring_params`, which a kernel that takes the call refuses (`EFAULT`)
-    // before it makes anything.
-    let made = unsafe {
-        libc::syscall(linux::nr::IO_URING_SETUP as core::ffi::c_long, 8u32, core::ptr::null_mut::<core::ffi::c_void>())
-    };
-    assert!(made < 0, "io_uring_setup with no parameters made a ring");
-    std::io::Error::last_os_error().raw_os_error()
+    let errno = linux::probe_setup_null();
+    assert_ne!(errno.raw(), 0, "io_uring_setup with no parameters made a ring");
+    Some(i32::from(errno.raw()))
 }
 
 fn message(panic: &(dyn core::any::Any + Send)) -> &str {
@@ -291,6 +287,7 @@ mod tests {
     // loader passes it `argc`, `argv` and `envp`, which the C calling convention lets it
     // ignore. Anything but a function pointer there would be called as code.
     #[used]
+    #[expect(unsafe_code, reason = "test support: .init_array entry runs a filtered case before libtest's main")]
     #[unsafe(link_section = ".init_array")]
     static TAKE_OVER: extern "C" fn() = take_over_this_binary;
 

@@ -46,6 +46,7 @@ pub mod heat;
 pub mod jit_sched;
 pub mod judge;
 pub mod parent;
+pub mod pgo_warmup;
 pub mod plan;
 pub mod postings;
 pub mod property;

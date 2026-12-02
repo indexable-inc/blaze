@@ -44,7 +44,7 @@ members = [
     "crates/harness/harness-video",
     "crates/harness/harness-vt",
     # The site's renderer (site/renderer/README.md; still built by cargo in site.yaml, a known gap) and the explore
-    # page's wasm core. site/renderer/serve is not a member: a wasi:http demo nothing builds, listed for deletion.
+    # page's wasm core.
     "site/renderer/core",
     "site/renderer/wasm",
     "site/renderer/snapshot",
@@ -399,14 +399,29 @@ blake3.opt-level = 3
 inherits = "release"
 debug = 2
 
-# Fast inner-loop binary for iterating on blaze against real projects (opt-level 1, no debuginfo,
-# 64 CGUs): reserve `--release` for final Rule-68 smokes and benchmarks.
+# Fast inner-loop binary for iterating on blaze against real projects (decoupled from `[profile.dev]`'s
+# 90 per-package `opt-level = 2/3` overrides): opt-level 1, no debuginfo, 64 CGUs; reserve `--release`
+# for final Rule-68 smokes and benchmarks.
 [profile.dev-fast]
-inherits = "dev"
+inherits = "release"
 opt-level = 1
 debug = 0
+split-debuginfo = "off"
+strip = "none"
 codegen-units = 64
 incremental = true
+debug-assertions = true
+overflow-checks = false
+
+[profile.dev-fast.build-override]
+opt-level = 0
+codegen-units = 64
+debug = 0
+incremental = true
+
+[profile.dev-fast.package]
+blake3.opt-level = 3
+blaze-blake3.opt-level = 3
 
 # The binaries a release ships, built with PGO by .github/scripts/build_release.py
 # (fed1eb428d:docs/reports/RELEASE-BUILD.md). Thin LTO takes 4-5% off an edit's work in the daemon but
@@ -460,6 +475,7 @@ gpu-macros = { path = "crates/gpu-macros" }
 scripts = { path = "scripts" }
 blaze-glob = { path = "crates/blaze-glob" }
 # local crates
+blaze-api = { path = "crates/blaze-api" }
 blaze-base-tools = { path = "crates/blaze-base-tools" }
 blaze-body = { path = "crates/blaze-body" }
 blaze-body-drops = { path = "crates/blaze-body-drops" }
@@ -468,6 +484,7 @@ blaze-body-flow = { path = "crates/blaze-body-flow" }
 blaze-body-lower = { path = "crates/blaze-body-lower" }
 blaze-bstd-convert = { path = "crates/blaze-bstd-convert" }
 blaze-build-script = { path = "crates/blaze-build-script" }
+blaze-causal = { path = "crates/blaze-causal" }
 blaze-cad = { path = "crates/blaze-cad" }
 blaze-cad-cloth = { path = "crates/blaze-cad-cloth" }
 blaze-cad-field = { path = "crates/blaze-cad-field" }

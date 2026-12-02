@@ -204,7 +204,7 @@ record = 5 ms. blaze (4,581 files): (a) 3 ms by journal, 9 ms by stats (installe
 
 **One home, many builds.** Every record is valid by its key, which holds the tool; nothing is
 named `last`. The pointer is a hint for the forward walk: one per (tool, request shape) in
-`<checkout>/.blaze/v2/at/`, 8 kept. Two tool builds, two targets, `check` and `test` keep their
+`<checkout>/.blaze/at/`, 8 kept. Two tool builds, two targets, `check` and `test` keep their
 own; two worktrees share every record (no path in a key). A missing pointer costs a walk.
 
 **Fresh clone.** The certificate key is the tool, the request and every (path, content id): a

@@ -128,7 +128,6 @@ blaze-ui-wasm	3
 blaze-unit-graph	7
 blaze-url	4
 blaze-vt	28
-blaze-wasi	6
 blaze-watch	24
 blaze-world	6
 blaze-zstd	8

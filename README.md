@@ -99,7 +99,6 @@ How to build blaze from a checkout, run its tests and send a change:
 blaze stands on the shoulders of giants. Thank you to the people who built:
 
 - [rust-analyzer](https://github.com/rust-lang/rust-analyzer), whose parser and syntax tree blaze reads Rust with
-- [Wasmtime](https://wasmtime.dev) and [Cranelift](https://cranelift.dev) (Bytecode Alliance), which run proc macros and build scripts
 - [object](https://github.com/gimli-rs/object), for reading and writing executables
 - [Rust](https://github.com/rust-lang/rust) and its compiler crates
 - [rustd](https://github.com/DioxusLabs/rustd) (DioxusLabs), whose code blaze includes

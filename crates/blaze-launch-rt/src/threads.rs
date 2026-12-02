@@ -23,7 +23,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
 use blaze_sys::posix::thread;
 
 use crate::table::{Birth, Mutator, Shared};
@@ -54,10 +53,10 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
     let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
     let key = {
-        let mut key: libc::pthread_key_t = 0;
+        let mut key: thread::pthread_key_t = 0;
         // SAFETY: `key` is a live local the call fills; `ended` has the destructor's signature
         // and lives as long as the process.
-        let refused = unsafe { libc::pthread_key_create(&mut key, Some(ended)) };
+        let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
         if refused != 0 {
             return Err(refused);
         }
@@ -81,13 +80,13 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
     *rounds += 1;
     if *rounds < ROUNDS {
         let key = KEY.load(Ordering::Acquire) - 1;
+        #[cfg(target_os = "macos")]
         // SAFETY: the key is this module's; the value is this thread's own `Ending`. Set
         // again, the system calls this destructor again in its next round.
-        #[cfg(target_os = "macos")]
         let armed = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) }.is_ok();
         #[cfg(not(target_os = "macos"))]
-        // SAFETY: the same live key and its own Ending.
-        let armed = unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, ending.cast()) } == 0;
+        // SAFETY: the same live key and its own `Ending`.
+        let armed = unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) } == 0;
         if armed {
             return;
         }
@@ -139,7 +138,7 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
     #[cfg(not(target_os = "macos"))]
     // SAFETY: the key was made by `adopt` before any thread could be created through
     // `create`; the value is this thread's own.
-    unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, ending.cast()) };
+    unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) };
     start(arg)
 }
 
@@ -151,8 +150,8 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
 /// As `pthread_create`'s: `thread` and `attr` as it takes them, `start` a function the new
 /// thread may run with `arg`. [`adopt`] has been called.
 pub unsafe extern "C" fn create(
-    thread: *mut libc::pthread_t,
-    attr: *const libc::pthread_attr_t,
+    thread: *mut thread::pthread_t,
+    attr: *const thread::pthread_attr_t,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> core::ffi::c_int {
@@ -168,13 +167,9 @@ pub unsafe extern "C" fn create(
     let parent_tid = crate::telemetry::current_thread_id();
     let spawn_frames = crate::telemetry::capture_caller_frames(1);
     let born = Box::into_raw(Box::new(Born { birth: shared.birth(), start, arg, parent_tid, spawn_frames }));
-    #[cfg(target_os = "macos")]
-    // SAFETY: thread is writable and attr is null or initialized, as guaranteed by the caller.
-    // The macOS pointers name the same pthread ABI types, and run takes ownership of the box.
-    let refused = unsafe { thread::pthread_create(thread.cast(), attr.cast(), run, born.cast()) };
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: the caller's contract for `thread`, `attr`; `run` takes the box.
-    let refused = unsafe { libc::pthread_create(thread, attr, run, born.cast()) };
+    // SAFETY: `thread` is writable and `attr` is null or initialized per the caller's contract;
+    // `run` takes ownership of `born`.
+    let refused = unsafe { thread::pthread_create(thread, attr, run, born.cast()) };
     if refused != 0 {
         // No thread took the box: dropped, its `Birth` says the thread ended.
         // SAFETY: boxed above and handed to no thread.

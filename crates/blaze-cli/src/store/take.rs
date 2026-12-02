@@ -2590,6 +2590,7 @@ mod pipeline_tests {
         kept.answer = Answer::new_in(shared);
         kept.answer.serial = Gen(1);
         for (name, key) in [(scope_name, scope_key), (body_name, body_key)] {
+            kept.answer.by_file.entry(file_name).or_insert_with(|| OwnVec::new_in(shared)).push(name);
             kept.answer.rows.insert(
                 name,
                 Row {
@@ -2608,6 +2609,9 @@ mod pipeline_tests {
                 },
             );
             kept.records.insert(name, key);
+        }
+        for members in kept.answer.by_file.values_mut() {
+            members.sort_unstable();
         }
         let mut tasks = TaskTable::new_in(shared);
         let encoded = engine_pages::encode_compact(&kept, &mut tasks, None, shared).expect("encode compact BER7");

@@ -110,7 +110,7 @@ where
             &mut sym_frame,
             out_bump,
         );
-        err.line(cx, format_args!("warning: unbuilt stub [row {row}] `{name}`: {reason}"))?;
+        err.line(cx, format_args!("error: unbuilt stub [row {row}] `{name}`: {reason}"))?;
     }
     Ok(())
 }

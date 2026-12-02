@@ -259,3 +259,108 @@ fn the_stored_answer_handle_keeps_its_header_slots_off_the_stack() {
     let size = core::mem::size_of::<crate::engine_answer::Stored<'static>>();
     assert!(size <= 1 << 10, "`Stored` is {size} bytes by value, more than 1 KiB: a slot table is held inline again");
 }
+
+#[test]
+fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_count() {
+    let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+    let fs = io.need_fs().expect("filesystem");
+    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.shared();
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let clock = io.need_clock().expect("clock");
+    let err = io.need_err().expect("stderr");
+    let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 37 }, heap.alloc()).expect("store");
+    let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+    let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+    let lines = crate::engine_lines::Lines::new_in(alloc).record();
+    let leaves = Rows::new_in(frame);
+    let tools = Tools([Tool(ContentId([3; 32])); blaze_drive::key::KINDS]);
+    let toolchain = blaze_toolchain::ToolchainId([1; 32]);
+
+    let graph = Name::unit_graph();
+    let graph_file = file(0);
+    let body_file = file(1);
+    let graph_phase = Phase::new(Stage::Units, 1);
+    let body_phase = Phase::new(Stage::Bodies, 0);
+    let old_source = ContentId([1; 32]);
+    let old_payload = blaze_drive::key::content_key(b"small-before");
+    store.put(&cx, old_payload, b"small-before").expect("old payload");
+
+    let mut cold = Kept::new_in(alloc);
+    cold.answer.serial = Gen(1);
+    cold.answer.by_file.entry(graph_file).or_insert_with(|| Vec::new_in(alloc)).push(graph);
+    cold.answer.rows.insert(graph, Row {
+        key: tools.key(graph, &old_source), phase: graph_phase, file: graph_file, source: old_source,
+        out: old_payload.0, serial: Gen(1), defines: Vec::new_in(alloc), reads: Vec::new_in(alloc),
+        by_cell: Vec::new_in(alloc), findings: 0, inline: false, failed: false,
+    });
+    cold.causes.insert(graph, (Gen(1), Cause::New));
+    cold.records.insert(graph, old_payload);
+
+    for i in 0..7u32 {
+        let name = Name::new(Kind::BodyCheck, ContentId::of("small one-chunk body", &i.to_le_bytes()));
+        cold.answer.by_file.entry(body_file).or_insert_with(|| Vec::new_in(alloc)).push(name);
+        cold.answer.rows.insert(name, Row {
+            key: tools.key(name, &old_source), phase: body_phase, file: body_file, source: old_source,
+            out: old_payload.0, serial: Gen(1), defines: Vec::new_in(alloc), reads: Vec::new_in(alloc),
+            by_cell: Vec::new_in(alloc), findings: 0, inline: false, failed: false,
+        });
+        cold.causes.insert(name, (Gen(1), Cause::New));
+        cold.records.insert(name, old_payload);
+    }
+    for (_, names) in cold.answer.by_file.iter_mut() {
+        names.sort_unstable();
+    }
+
+    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, &tools, &cold, Printed::default(), (lines.0, &lines.1),
+        None, &leaves, &journal, alloc, frame, &[], (None, core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("save cold");
+    lent.commit().expect("commit cold");
+    drop(cold);
+
+    let pointer = load_pointer(&cx, &mut store, "small-answer").expect("store reads").expect("pointer").expect("valid pointer");
+    assert!(matches!(pointer.headers, pages::Headers::Current(_)), "cold save creates Current headers");
+    let directory = open_root(&cx, &mut store, pointer.root, alloc).expect("store reads").expect("valid root");
+    assert!(directory.is_compact() && directory.task_chunks.len() == 1, "small workspace fits in 1 compact task chunk");
+    let snapshot = store.snapshot_in(alloc).expect("snapshot");
+    let stored = Stored::new(&directory, &snapshot, &pointer.headers, pages::Check::Store, alloc);
+
+    let new_source = ContentId([2; 32]);
+    let plan = Planned { name: graph, source: new_source, file: graph_file, phase: graph_phase };
+    let members = [plan];
+    let edit = Edit { files: &[(graph_file, &members)] };
+    let mut engine = Engine::new_in(tools, stored.answer(), &edit, Everything, Plant::None, alloc).expect("start edit");
+    assert_eq!(engine.next_phase().expect("open phase"), Some(graph_phase));
+    assert_eq!(engine.tasks().len(), 1);
+    let run = engine.tasks()[0];
+    let after = blaze_drive::key::content_key(b"small-after");
+    store.put(&cx, after, b"small-after").expect("new payload");
+    let mut batch = Buffer::new_in(alloc);
+    batch.done.push(Done {
+        name: graph, key: run.key, out: after.0, defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
+    });
+    engine.merge(core::slice::from_mut(&mut batch)).expect("merge");
+    assert_eq!(engine.next_phase().expect("settled"), None);
+    let finished = engine.finish().expect("finish");
+    let mut payloads = BTreeMap::new_in(alloc);
+    payloads.insert(graph, after);
+    let changed = Kept::after(BTreeMap::new_in(alloc), finished.answer, &finished.causes, payloads);
+
+    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, &tools, &changed, Printed::default(), (lines.0, &lines.1),
+        Some(&stored), &leaves, &journal, alloc, frame, &[], (Some(pointer.root), core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("publish edit");
+    lent.commit().expect("commit edit");
+
+    let pointer2 = load_pointer(&cx, &mut store, "small-answer").expect("store reads").expect("updated pointer").expect("valid pointer");
+    assert!(
+        matches!(pointer2.headers, pages::Headers::Current(_)),
+        "editing 1 producer row in a 10-task 1-chunk workspace must keep Headers::Current (not inflate total_tasks to 4096)",
+    );
+    let next = open_root(&cx, &mut store, pointer2.root, alloc).expect("store reads").expect("updated root");
+    let reopened = store.snapshot_in(alloc).expect("snapshot after commit");
+    let answer = Stored::new(&next, &reopened, &pointer2.headers, pages::Check::Store, alloc);
+    let header = answer.header(graph).expect("read producer header").expect("updated graph stands");
+    assert_eq!(header.record, Some(after));
+    assert_eq!(answer.read_counts(), (0, 1), "updated producer header is answered from its rewritten header shard");
+}

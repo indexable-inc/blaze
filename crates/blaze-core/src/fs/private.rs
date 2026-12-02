@@ -51,11 +51,8 @@ mod os {
         path::Path,
     };
 
-    use crate::Access;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use blaze_sys::posix::types::uid_t;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    use libc::uid_t;
+    use crate::Access;
 
     /// What the bits of a file under the directory must not have, and whose it must be.
     pub(super) struct Gate {

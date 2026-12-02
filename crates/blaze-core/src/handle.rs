@@ -834,7 +834,7 @@ mod tests {
                             if !live.is_empty() {
                                 let idx = (tape.below(live.len() as u64, "close_idx") as usize)
                                     .min(live.len() - 1);
-                                let (owner, hdl, val) = live.swap_remove(idx);
+                                let (owner, hdl, val) = live.remove_swap(idx);
                                 match table.remove(hdl, owner) {
                                     Ok(got) if got == val => dead.push(hdl),
                                     Ok(got) => {

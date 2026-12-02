@@ -87,9 +87,16 @@ pub(crate) fn process_age() -> io::Result<Duration> {
         // alloc: an error.
         return Err(io::Error::other(format!("/proc/self/stat: no starttime in {line:?}")));
     };
-    // SAFETY: a query of a constant.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let hz = u64::try_from(hz).ok().filter(|it| *it > 0).ok_or_else(|| io::Error::other(format!("sysconf(_SC_CLK_TCK) is {hz}")))?;
+    let aux = match linux::auxv::prctl_get_auxv(&mut []) {
+        Ok(_) => blaze_sys::facts::Aux::from_prctl(),
+        Err(Errno::Inval) => blaze_sys::facts::Aux::from_proc(),
+        Err(errno) => Err(blaze_sys::facts::AuxError::Prctl(errno)),
+    }
+    .map_err(|error| {
+        // alloc: an error.
+        io::Error::other(format!("process auxv: {error}"))
+    })?;
+    let hz = aux.clock_ticks();
     let now = linux::clock_gettime(linux::ClockId::Boottime).map_err(|error| {
         let error = io::Error::from_raw_os_error(i32::from(error.raw()));
         // alloc: an error.
@@ -129,10 +136,7 @@ mod tests {
         for signal in [signal::SIGINT, signal::SIGTERM, signal::SIGHUP, signal::SIGQUIT, signal::SIGSEGV] {
             assert_eq!(WAITING_MASK & bit(signal), 0, "signal {signal} is blocked");
         }
-        #[cfg(target_env = "gnu")]
         let realtime = [signal::sigrtmin(), signal::sigrtmin() + 6];
-        #[cfg(not(target_env = "gnu"))]
-        let realtime = [libc::SIGRTMIN(), libc::SIGRTMIN() + 6];
         for signal in realtime.into_iter().chain([signal::SIGCHLD, signal::SIGPROF]) {
             assert_ne!(WAITING_MASK & bit(signal), 0, "signal {signal} is not blocked");
         }

@@ -189,27 +189,29 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
     code.write(0, &returns(42)).expect("the body");
     let (run, write) = (code.base(), code.write.as_ptr() as usize);
     let (reader, writer) = io::pipe().expect("pipe");
+    // SAFETY: the child only reads a byte via raw/direct IO, probes the mapping with msync,
+    // calls code that allocates nothing and takes no lock, then exits without running destructors.
     #[cfg(target_os = "macos")]
-    let pipe = [reader.fd().raw(), writer.fd().raw()];
-    // SAFETY: the child only reads a byte, probes the mapping, calls code that allocates
-    // nothing and takes no lock, then exits without running destructors.
-    #[cfg(target_os = "macos")]
-    let pid = unsafe { proc::fork() };
-    // SAFETY: `fork` in a process with other threads: the child only reads a byte, asks the
-    // kernel of a range, calls code that allocates nothing and takes no lock, and `_exit`s.
+    let pid = {
+        let pid = unsafe { proc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        pid
+    };
+    // SAFETY: the child only calls `io::read`, `io::msync`, pure machine code, and `exit_now`,
+    // touching no C-library state (no allocator, stdio, or locks).
     #[cfg(target_os = "linux")]
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    let pid = match unsafe { proc::fork() }.expect("fork") {
+        blaze_sys::linux::Cloned::Child => 0,
+        blaze_sys::linux::Cloned::Parent(pid) => pid,
+    };
     if pid == 0 {
         let mut byte = 0u8;
-        #[cfg(target_os = "linux")]
-        let _ = blaze_sys::linux::read(reader.fd(), core::slice::from_mut(&mut byte));
-        // SAFETY: one byte into a live local, from the pipe's read end.
-        #[cfg(target_os = "macos")]
-        unsafe { libc::read(pipe[0], (&raw mut byte).cast(), 1) };
-        // SAFETY: asks whether `write..write + page` is mapped; it touches no byte.
-        if unsafe { libc::msync(write as *mut core::ffi::c_void, page, io::MsyncFlags::ASYNC.bits() as i32) } == 0 {
-            signal::exit_now(200);
+        let _ = io::read(reader.fd(), core::slice::from_mut(&mut byte));
+        if let Some(write_ptr) = core::ptr::NonNull::new(write as *mut u8) {
+            // SAFETY: asks whether `write..write + page` is mapped; it touches no byte.
+            if unsafe { io::msync(write_ptr, page, io::MsyncFlags::ASYNC) }.is_ok() {
+                signal::exit_now(200);
+            }
         }
         let got = call(run);
         signal::exit_now(got as i32);

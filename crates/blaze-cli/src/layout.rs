@@ -111,7 +111,7 @@ pub const CHECKOUT: Row = Row {
     place: Place::Checkout,
     path: crate::clean::CHECKOUT_STATE,
     shape: Shape::Folder,
-    holds: "the checkout's own state: the profiles, the old pointers, packs and forms, the file watch's cookies (clean.rs `CheckoutEntry`)",
+    holds: "the checkout's own state: the profiles, causal provenance (`causal.parquet`), the old pointers, packs and forms, the file watch's cookies (clean.rs `CheckoutEntry`)",
     rebuildable: true,
     scope: Scope::Checkout,
 };
@@ -256,6 +256,7 @@ mod tests {
         assert_eq!(clang.path, crate::toolchain::SHELF, "the clang shelf is not beneath the toolchain shelf");
         assert_eq!(row_of(Place::Checkout, crate::clean::CHECKOUT_STATE).map(|row| row.path), Some(crate::clean::CHECKOUT_STATE));
         assert_eq!(row_of(Place::Checkout, crate::sweep::HOME_IGNORE).map(|row| row.scope), Some(Scope::Checkout));
+        assert_eq!(row_of(Place::Checkout, crate::engine_check::CAUSAL).map(|row| row.scope), Some(Scope::Checkout));
         for entry in crate::clean::CheckoutEntry::ALL {
             assert_eq!(row_of(Place::Checkout, entry.path()).map(|row| row.scope), Some(Scope::Checkout), "{entry:?} is not beneath the checkout's state");
         }

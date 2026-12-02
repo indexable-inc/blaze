@@ -60,19 +60,22 @@ fn child() {
     let flags = std::env::var("CARGO_MAKEFLAGS").unwrap_or_else(|_| "unset".to_owned());
     let token = match flags.rsplit_once("--jobserver-auth=fifo:") {
         None => "no jobserver".to_owned(),
-        Some((_, path)) => match std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(path) {
-            Err(error) => format!("open refused: {error}"),
-            Ok(mut fifo) => {
-                let mut byte = [0u8; 1];
-                match fifo.read(&mut byte) {
-                    Ok(1) => format!("took {}", byte[0] as char),
-                    Ok(_) => "empty".to_owned(),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => "no token".to_owned(),
-                    Err(error) => format!("read refused: {error}"),
+        Some((_, path)) => {
+            let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
+            match std::fs::OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(path) {
+                Err(error) => format!("open refused: {error}"),
+                Ok(mut fifo) => {
+                    let mut byte = [0u8; 1];
+                    match fifo.read(&mut byte) {
+                        Ok(1) => format!("took {}", byte[0] as char),
+                        Ok(_) => "empty".to_owned(),
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => "no token".to_owned(),
+                        Err(error) => format!("read refused: {error}"),
+                    }
+                    // Exits keeping it, as a killed child would.
                 }
-                // Exits keeping it, as a killed child would.
             }
-        },
+        }
     };
     let said = format!("NUM_JOBS={jobs}\nCARGO_MAKEFLAGS={flags}\ntoken={token}");
     std::fs::write(format!("{out_dir}/jobs"), said).expect("OUT_DIR/jobs");

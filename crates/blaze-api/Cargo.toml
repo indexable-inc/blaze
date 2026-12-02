@@ -1,0 +1,26 @@
+[package]
+name = "blaze-api"
+description = "Canonical LLM/REPL-first typed request/response ADT and strict JSON/TAB codecs for blaze: zero aliases, illegal combinations unrepresentable; `#![no_std]`, zero unsafe, sans-IO"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-tab.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

@@ -16,8 +16,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Duration;
 
+use blaze_sys::facts::{Aux, AuxError};
 use blaze_sys::linux::{self, MapFlags, OpenFlags, Prot, fdctl};
-use blaze_sys::posix::{proc::PT_LOAD, signal, types};
+use blaze_sys::posix::{proc::PT_LOAD, signal, thread, types};
 use blaze_sys::{Errno as SysErrno, Fd, Path as SysPath};
 
 use super::Rights;
@@ -31,14 +32,25 @@ use crate::frame::{self, kinds};
 use crate::handshake::Overlay;
 use crate::{Access, Error};
 
-fn os(what: &str) -> Error {
-    Error::new(format!("{what}: {}", std::io::Error::last_os_error()))
-}
-
 pub fn page() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page > 0 { page as u64 } else { 4096 }
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+    let cached = PAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let aux = match linux::auxv::prctl_get_auxv(&mut []) {
+        Ok(_) => Aux::from_prctl(),
+        Err(SysErrno::Inval) => Aux::from_proc(),
+        Err(_) => Err(AuxError::Invalid { field: "page_size" }),
+    };
+    match aux {
+        Ok(aux) => {
+            let page = aux.page_size() as u64;
+            PAGE.store(page, std::sync::atomic::Ordering::Relaxed);
+            page
+        }
+        Err(_) => 4096,
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -473,22 +485,13 @@ impl Remote {
     }
 
     pub fn kill(&self) -> Result<(), Error> {
-        // SAFETY: `process` is an open pidfd; no siginfo, no flags.
-        let sent = unsafe {
-            libc::syscall(
-                linux::nr::PIDFD_SEND_SIGNAL as core::ffi::c_long,
-                self.process.as_raw_fd(),
-                signal::SIGKILL,
-                std::ptr::null::<signal::siginfo_t>(),
-                0u32,
-            )
-        };
-        if sent != 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(SysErrno::Srch.raw().into())
-        {
-            return Err(os("pidfd_send_signal"));
+        match linux::pidfd_send_signal(Fd::new(self.process.as_raw_fd()), signal::SIGKILL as u32) {
+            Ok(()) | Err(SysErrno::Srch) => Ok(()),
+            Err(errno) => {
+                let error = std::io::Error::from_raw_os_error(errno.raw().into());
+                Err(Error::new(format!("pidfd_send_signal: {error}")))
+            }
         }
-        Ok(())
     }
 }
 
@@ -499,36 +502,17 @@ pub fn wait(word: &AtomicU64, expected: u32, timeout: Duration) -> bool {
         sec: timeout.as_secs().min(i32::MAX as u64) as types::time_t,
         nsec: i64::from(timeout.subsec_nanos()),
     };
-    // SAFETY: `word` is live and 8-aligned, so its first four bytes are an aligned `u32`, the
-    // low half on these little-endian targets, which the kernel reads atomically; `time` is
-    // live for the call; FUTEX_WAIT reads nothing else.
-    let got = unsafe {
-        libc::syscall(
-            linux::nr::FUTEX as core::ffi::c_long,
-            word.as_ptr().cast::<u32>(),
-            libc::FUTEX_WAIT,
-            expected,
-            &raw const time,
-            0usize,
-            0u32,
-        )
-    };
-    got == 0 || std::io::Error::last_os_error().raw_os_error() != Some(SysErrno::TimedOut.raw().into())
+    // SAFETY: `word` is live and 8-aligned, so its first four bytes are an aligned `u32` (the
+    // low half on little-endian x86-64/aarch64) accessed only atomically for this borrow.
+    let low = unsafe { AtomicU32::from_ptr(word.as_ptr().cast()) };
+    linux::futex_wait_shared(low, expected, Some(time)) != Err(SysErrno::TimedOut)
 }
 
 pub fn wake(word: &AtomicU64) {
-    // SAFETY: as in `wait`; FUTEX_WAKE reads nothing of the word.
-    unsafe {
-        libc::syscall(
-            linux::nr::FUTEX as core::ffi::c_long,
-            word.as_ptr().cast::<u32>(),
-            libc::FUTEX_WAKE,
-            i32::MAX,
-            0usize,
-            0usize,
-            0u32,
-        )
-    };
+    // SAFETY: as in `wait`: `word` is live and 8-aligned, so its first four bytes are an
+    // aligned `u32` accessed atomically.
+    let low = unsafe { AtomicU32::from_ptr(word.as_ptr().cast()) };
+    let _ = linux::futex_wake_shared(low, i32::MAX as u32);
 }
 
 pub fn send_objects(
@@ -637,22 +621,23 @@ pub fn overlay(
         // thread can reach only by words a thread may see change), or inside a reservation,
         // which holds nothing. MAP_FIXED replaces those pages in one step, so a thread running
         // there, this one included, fetches the same instructions before and after.
-        let mapped = unsafe {
-            libc::mmap(
-                at as *mut c_void,
+        unsafe {
+            linux::mmap(
+                NonNull::new(at as *mut u8),
                 len,
-                protection(overlay.access),
-                mapping(overlay.access) | MapFlags::FIXED.bits() as c_int,
-                object.fd.as_raw_fd(),
-                offset,
+                Prot::from_bits(protection(overlay.access) as u32),
+                MapFlags::from_bits(mapping(overlay.access) as u32) | MapFlags::FIXED,
+                Some(Fd::new(object.fd.as_raw_fd())),
+                offset as u64,
             )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(os(&format!(
-                "mmap of {len:#x} bytes of object {} over {at:#x}",
-                overlay.object
-            )));
         }
+        .map_err(|errno| {
+            let error = std::io::Error::from_raw_os_error(errno.raw().into());
+            Error::new(format!(
+                "mmap of {len:#x} bytes of object {} over {at:#x}: {error}",
+                overlay.object
+            ))
+        })?;
     }
     Ok(())
 }
@@ -660,7 +645,7 @@ pub fn overlay(
 pub fn own_image() -> Result<(u64, &'static [u8]), Error> {
     /// The executable's first `PT_LOAD`'s address and its bytes from the file.
     unsafe extern "C" fn first(
-        info: *mut libc::dl_phdr_info,
+        info: *mut thread::dl_phdr_info,
         _: usize,
         data: *mut c_void,
     ) -> c_int {
@@ -683,7 +668,7 @@ pub fn own_image() -> Result<(u64, &'static [u8]), Error> {
     }
     let mut found: Option<(u64, u64)> = None;
     // SAFETY: `first` is a callback of the signature asked, given `found`, live for the call.
-    unsafe { libc::dl_iterate_phdr(Some(first), (&raw mut found).cast()) };
+    unsafe { thread::dl_iterate_phdr(Some(first), (&raw mut found).cast()) };
     let (header, mapped) = found.ok_or_else(|| {
         Error::new("the executable has no PT_LOAD of file offset 0: its headers are not mapped")
     })?;

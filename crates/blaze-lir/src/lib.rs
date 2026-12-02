@@ -1,7 +1,7 @@
 //! LIR, blaze's low-level IR (docs/v2/plan/design/lir.md): one monomorphized function after
 //! layout, the calling convention, drop elaboration and the UB checks, before instruction
-//! selection. It is the one input of code generation: the copy-and-patch stencils, LLVM and
-//! blaze's wasm emitter each read it, and none of them needs the front end.
+//! selection. It is the one input of code generation: the baseline/Sota emitters, copy-and-patch
+//! stencils and LLVM each read it, and none of them needs the front end.
 //!
 //! # Encoding
 //!

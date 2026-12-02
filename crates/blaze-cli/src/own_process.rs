@@ -196,6 +196,8 @@ pub enum OwnError {
     Grants(GrantsError),
     /// The start list could not be read from the store (the store's own refusal).
     StartList(crate::start_list::ListError),
+    /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
+    Pgo(crate::pgo_store::PgoStoreError),
     /// `--open` was passed, but live telemetry is unavailable for this run.
     OpenWithoutTelemetry { why: &'static str },
     /// A line on the command's error stream.
@@ -233,6 +235,7 @@ impl fmt::Display for OwnError {
             OwnError::HostGrant(error) => write!(f, "{rule}: {error}"),
             OwnError::Grants(error) => write!(f, "{rule}: {error}"),
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
+            OwnError::Pgo(error) => write!(f, "{rule}: {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
             OwnError::EnvName(error) => write!(f, "{rule}: {error}"),
@@ -274,6 +277,26 @@ fn beside(cx: &Cx, fs: &bstd::fs::Fs, launcher: &str, frame: &Frame) -> Beside {
         Ok(None) => Beside::Absent,
         Err(why) => not_looked(&why),
     }
+}
+
+/// Loads persisted cross-run `BPG1` PGO weights for `pgo_key`:
+/// - `Ok(None)` when no key was supplied, no profile is stored yet, its target expired, or the
+///   table contains zero positive-weight bodies;
+/// - `Err(OwnError::Pgo(_))` on any store read error or corrupt `BPG1` record (Rule 3).
+fn load_pgo_weights_in<'a, D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    pgo_key: Option<&CasKey>,
+    alloc: Alloc<'a>,
+) -> Result<Option<ByHash<[u8; 32], u64, Alloc<'a>>>, OwnError> {
+    let Some(key) = pgo_key else {
+        return Ok(None);
+    };
+    let Some((_, bytes)) = crate::pgo_store::load_pgo(lent, key).map_err(OwnError::Pgo)? else {
+        return Ok(None);
+    };
+    let map = crate::pgo_store::hot_symbols_in(bytes, alloc)
+        .map_err(|why| OwnError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)))?;
+    Ok((!map.is_empty()).then_some(map))
 }
 
 /// The launcher's path: [`LAUNCHER`] in the folder of `exe`, this binary's own path.
@@ -405,21 +428,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut loaded_sota_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
     let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
     let shared = heap.shared();
-    // Load persisted cross-run `BPG1` PGO hot-set weights (if available) to rank speculative
-    // Tier-0 pre-warm / prefetch and proactively promote hot symbols to Tier-1 SOTA.
-    let pgo_weights: Option<ByHash<[u8; 32], u64, Alloc<'_>>> = overrides
-        .pgo_key
-        .as_ref()
-        .and_then(|key| match crate::pgo_store::load_pgo(lent, key) {
-            Ok(found) => found,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalSotaCas);
-                None
-            }
-        })
-        .and_then(|(_, bytes)| crate::pgo_store::hot_symbols_in(bytes, alloc).ok())
-        .filter(|map| !map.is_empty());
+    let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
+    let startup_jit_config =
+        JitConfig::for_cores(startup_avail_cores, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
+    let spec_limit = startup_jit_config.max_speculative_queued;
+    // Load persisted cross-run `BPG1` PGO hot-set weights (if present); refuse corrupt `BPG1`
+    // records explicitly instead of swallowing them (Rule 3).
+    let pgo_weights = load_pgo_weights_in(lent, overrides.pgo_key.as_ref(), alloc)?;
     let mut startup_spec_jobs: AVec<'_, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
+    let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
     // The native library first: before any `Declare` (the child hands the entry over only once
     // it has loaded it).
     if let Some(send) = native {
@@ -731,7 +748,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
                                                 boot_image_keys.push((overlay_key.root_id(), ptr, rec));
                                                 boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                                let _ = lazy.prewarm_start_list(symbols, placed.as_slice(), pgo_weights.as_ref(), shared, &mut startup_spec_jobs);
+                                                let _ = lazy.prewarm_pgo_frontier(
+                                                    Some(symbols),
+                                                    placed.as_slice(),
+                                                    pgo_weights.as_ref(),
+                                                    spec_limit,
+                                                    shared,
+                                                    &mut startup_spec_jobs,
+                                                    &mut startup_ready_cached,
+                                                );
                                                 hit_head = Some(fresh_head);
                                             }
                                             Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
@@ -845,7 +870,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                         lazy.note_boot_image_loaded(placed.as_slice());
                                                         boot_image_keys.push((closed_key.root_id(), ptr, rec));
                                                         boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                                        let _ = lazy.prewarm_start_list(symbols, placed.as_slice(), pgo_weights.as_ref(), shared, &mut startup_spec_jobs);
+                                                        let _ = lazy.prewarm_pgo_frontier(
+                                                    Some(symbols),
+                                                    placed.as_slice(),
+                                                    pgo_weights.as_ref(),
+                                                    spec_limit,
+                                                    shared,
+                                                    &mut startup_spec_jobs,
+                                                    &mut startup_ready_cached,
+                                                );
                                                         hit_head = Some(fresh_head);
                                                     }
                                                     Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
@@ -873,7 +906,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         lazy.note_boot_image_loaded(placed.as_slice());
                                         boot_image_keys.push((closed_key.root_id(), ptr, rec));
                                         boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                                        let _ = lazy.prewarm_start_list(symbols, placed.as_slice(), pgo_weights.as_ref(), shared, &mut startup_spec_jobs);
+                                        let _ = lazy.prewarm_pgo_frontier(
+                                            Some(symbols),
+                                            placed.as_slice(),
+                                            pgo_weights.as_ref(),
+                                            spec_limit,
+                                            shared,
+                                            &mut startup_spec_jobs,
+                                            &mut startup_ready_cached,
+                                        );
                                         hit_head = Some(fresh_head);
                                     }
                                     Ok(_) => {}
@@ -889,14 +930,44 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 None => {
                     let h = run_parent::ahead_of_closed(symbols, &closed, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
                     if h.line.form != EntryForm::Comptime {
-                        let _ = lazy.prewarm_start_list(symbols, placed.as_slice(), pgo_weights.as_ref(), shared, &mut startup_spec_jobs);
+                        let _ = lazy.prewarm_pgo_frontier(
+                            Some(symbols),
+                            placed.as_slice(),
+                            pgo_weights.as_ref(),
+                            spec_limit,
+                            shared,
+                            &mut startup_spec_jobs,
+                            &mut startup_ready_cached,
+                        );
                     }
                     h
                 }
             }
         }
-        None => run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?,
+        None => {
+            let h = run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
+            if h.line.form != EntryForm::Comptime && pgo_weights.is_some() {
+                lazy.make_by(run_parent::Codes::Pooled);
+                let _ = lazy.prewarm_pgo_frontier(
+                    None,
+                    placed.as_slice(),
+                    pgo_weights.as_ref(),
+                    spec_limit,
+                    shared,
+                    &mut startup_spec_jobs,
+                    &mut startup_ready_cached,
+                );
+            }
+            h
+        }
     };
+    if head.line.form != EntryForm::Comptime {
+        for &(sym, _weight) in startup_ready_cached.iter() {
+            let _ = needs
+                .publish_unsolicited(WireSymbol(sym), &mut lazy, &mut ahead)
+                .map_err(OwnError::Parent)?;
+        }
+    }
     let line = head.line;
     let entry = bstd::mem::format_in!(frame, "{line}");
     // 3. The launcher (either the built JIT executable itself, or `blaze-launcher` beside `blaze`).
@@ -3168,27 +3239,27 @@ where
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
     let avail_cores = host_cores.min(cx.workers() as usize);
-    let tier_up_workers: u32 = if avail_cores <= 2 {
-        0
-    } else {
-        u32::try_from((avail_cores / 4).clamp(1, 4)).unwrap_or(0)
-    };
-    let compile_workers: u32 = u32::try_from(
-        avail_cores.saturating_sub((tier_up_workers as usize).saturating_add(1)).max(1),
-    )
-    .unwrap_or(1);
+    let base_jit_config =
+        JitConfig::for_cores(avail_cores, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
+    let tier_up_workers = base_jit_config.tier_up_workers;
+    let compile_workers = base_jit_config.compile_workers;
     let total_workers = (compile_workers as usize).saturating_add(tier_up_workers as usize);
 
     let compile_inbox_cap = NonZeroUsize::new((compile_workers as usize).saturating_mul(4).max(16))
         .unwrap_or(NonZeroUsize::MIN);
-    let compile_done_cap =
-        NonZeroUsize::new((compile_workers as usize).saturating_mul(4).saturating_add(run_parent::PREFETCH_LIMIT * 2).max(16))
-            .unwrap_or(NonZeroUsize::MIN);
-    let tier_up_inbox_cap = NonZeroUsize::new(
-        MAX_INFLIGHT_TIERUP.max((tier_up_workers as usize).saturating_mul(4)).max(8),
+    let compile_done_cap = NonZeroUsize::new(
+        (compile_workers as usize)
+            .saturating_mul(4)
+            .saturating_add(base_jit_config.max_speculative_queued.saturating_mul(2))
+            .max(16),
     )
     .unwrap_or(NonZeroUsize::MIN);
-    let tier_up_done_cap = NonZeroUsize::new(MAX_INFLIGHT_TIERUP.saturating_mul(2).max(8)).unwrap_or(NonZeroUsize::MIN);
+    let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
+    let tier_up_inbox_cap = NonZeroUsize::new(
+        tier_up_inflight.max((tier_up_workers as usize).saturating_mul(4)).max(8),
+    )
+    .unwrap_or(NonZeroUsize::MIN);
+    let tier_up_done_cap = NonZeroUsize::new(tier_up_inflight.saturating_mul(2).max(8)).unwrap_or(NonZeroUsize::MIN);
     let procs_cap = NonZeroUsize::new(total_workers.max(1)).unwrap_or(NonZeroUsize::MIN);
 
     let compile_inbox = owned_chan::<CompileJob, _>("blaze run: Tier-0 compile inbox", compile_inbox_cap, tier_arena.local());
@@ -3274,10 +3345,14 @@ where
         let jit_config = JitConfig {
             compile_workers: effective_compile_workers,
             tier_up_workers: effective_tier_up_workers,
-            reserve_demand_workers: if effective_compile_workers >= 2 { 1 } else { 0 },
-            max_speculative_queued: run_parent::PREFETCH_LIMIT,
-            max_tier_up_inflight: MAX_INFLIGHT_TIERUP,
-            demand_bound: DEMAND_BOUND,
+            reserve_demand_workers: if effective_compile_workers >= 2 {
+                base_jit_config.reserve_demand_workers.min(effective_compile_workers - 1).max(1)
+            } else {
+                0
+            },
+            max_speculative_queued: base_jit_config.max_speculative_queued,
+            max_tier_up_inflight: tier_up_inflight,
+            demand_bound: base_jit_config.demand_bound,
         };
 
         let close_guard = ClosePoolOnDrop {
@@ -3417,6 +3492,79 @@ where
     }
     lazy.begin_blzlir_job(sym, base_key, producer, machine, shared)
         .map(|job| TierUpDispatch::LowerAndOptimize { slot, job })
+}
+
+/// Triggers proactive Tier-1 SOTA promotion for a published hot symbol (`weight >=
+/// PGO_SOTA_PROMOTE_THRESHOLD`) without waiting for `TIER_UP_CALL_THRESHOLD` runtime calls:
+/// hits SOTA CAS immediately when available, otherwise dispatches `RequestTierUp { proactive: true }`
+/// into `sched`. Shared by startup promotion and live `JitEffect::FinishSpeculative` (Rule 30).
+#[expect(clippy::too_many_arguments, reason = "proactive PGO Tier-1 SOTA trigger over CAS, Lazy, JitScheduler, and wire output")]
+fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
+    sym: [u8; 32],
+    weight: u64,
+    now: Nanos,
+    needs: &Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    lent: &'m Lent<StoreD, StoreAlloc>,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    shared: SharedAlloc<'static>,
+    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
+    sched: &mut JitScheduler<'a>,
+    out_flush: &mut OutFlush,
+    out: &mut WireOut<Alloc<'a>>,
+    tier_up_seq: &mut u64,
+    out_effects: &mut AVec<'a, JitEffect>,
+    alloc: Alloc<'a>,
+) where
+    'm: 't,
+{
+    if weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+        || loaded_sota_symbols.contains_key(&sym)
+        || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
+        || promoted_sota.contains_key(&sym)
+        || sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym))
+    {
+        return;
+    }
+    let Some((slot, base_key)) = needs.symbol_slot_key(&sym) else {
+        return;
+    };
+    let cached = match load_sota_cas_for_machine(lent, sym, base_key.0.0, isa, machine.features) {
+        Ok(found) => found,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::OptionalSotaCas);
+            None
+        }
+    };
+    if let Some((p, r, cached_bytes)) = cached
+        && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
+    {
+        sota_cas_keys.push((p, r));
+        let record_id = blaze_blake3::hash(cached_bytes);
+        promoted_sota.insert(sym, SotaPromoted { record_id, code_bytes: cached_bytes });
+        out_flush.compact(out);
+        append_tier_up_ready(tier_up_seq, slot, sym, record_id, cached_bytes, alloc, out);
+    } else if let Some(dispatch) =
+        prepare_tier_up_dispatch(slot, sym, base_key.0.0, lazy, lent, isa, machine, shared, blzlir_cas_keys)
+    {
+        pending_tier_up_jobs.insert(sym, dispatch);
+        let _ = sched.step(
+            JitEvent::RequestTierUp {
+                run: TIERED_RUN_ID,
+                slot: SlotId(slot.0),
+                symbol: RunSymbol(sym),
+                priority: weight,
+                proactive: true,
+                now,
+            },
+            out_effects,
+        );
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, and TieredPool")]
@@ -3598,7 +3746,12 @@ where
                                     if answered {
                                         lazy.note_need_rpc();
                                         lazy.note_need_serve_ns(now_ns.0.saturating_sub(waiter.asked_at.0));
-                                        lazy.prefetch_last_served(pgo_weights, shared, &mut new_spec_jobs);
+                                        lazy.prefetch_last_served(
+                                            pgo_weights,
+                                            jit_config.max_speculative_queued,
+                                            shared,
+                                            &mut new_spec_jobs,
+                                        );
                                         served = served.saturating_add(1);
                                         lazy.watch().see(Step::Answers);
                                     } else {
@@ -3683,7 +3836,42 @@ where
                                     DemandFailWhy::CompileFailed => {}
                                 }
                             }
-                            JitEffect::FinishSpeculative { .. } => {}
+                            JitEffect::FinishSpeculative { symbol, .. } => {
+                                if open {
+                                    out_flush.compact(out);
+                                    let published = needs
+                                        .publish_unsolicited(WireSymbol(symbol.0), lazy, out)
+                                        .map_err(LoopError::Parent)?;
+                                    if published {
+                                        served = served.saturating_add(1);
+                                        lazy.watch().see(Step::Answers);
+                                        if let Some(weight) = pgo_weights.and_then(|m| m.get(&symbol.0).copied()) {
+                                            maybe_proactive_tier_up(
+                                                symbol.0,
+                                                weight,
+                                                now_ns,
+                                                needs,
+                                                lazy,
+                                                lent,
+                                                isa,
+                                                machine,
+                                                shared,
+                                                loaded_sota_symbols,
+                                                promoted_sota,
+                                                sota_cas_keys,
+                                                blzlir_cas_keys,
+                                                &mut pending_tier_up_jobs,
+                                                &mut sched,
+                                                &mut out_flush,
+                                                out,
+                                                &mut tier_up_seq,
+                                                &mut follow_effects,
+                                                alloc,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             JitEffect::AbandonSpeculative { symbol, .. }
                             | JitEffect::EvictSpeculative { symbol, .. }
                             | JitEffect::AbandonQueued { symbol, .. } => {
@@ -3833,55 +4021,49 @@ where
 
     // 2. Proactive PGO Tier-1 SOTA promotion for already-placed hot symbols (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
     if let Some(weights) = pgo_weights {
-        let mut hot_candidates: AVec<'a, ([u8; 32], u64)> = Vec::new_in(alloc);
+        let mut raw: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(weights.len(), alloc);
         for (&sym, &weight) in weights.iter() {
-            if weight >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD {
-                hot_candidates.push((sym, weight));
-            }
+            raw.push((sym, weight));
         }
-        hot_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (sym, weight) in hot_candidates {
-            if loaded_sota_symbols.contains_key(&sym)
-                || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
-                || promoted_sota.contains_key(&sym)
-                || sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym))
-            {
-                continue;
-            }
-            let Some((slot, base_key)) = needs.symbol_slot_key(&sym) else {
-                continue;
-            };
-            let cached = match load_sota_cas_for_machine(lent, sym, base_key.0.0, isa, machine.features) {
-                Ok(found) => found,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::OptionalSotaCas);
-                    None
-                }
-            };
-            if let Some((p, r, cached_bytes)) = cached
-                && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
-            {
-                sota_cas_keys.push((p, r));
-                let record_id = blaze_blake3::hash(cached_bytes);
-                promoted_sota.insert(sym, SotaPromoted { record_id, code_bytes: cached_bytes });
-                out_flush.compact(out);
-                append_tier_up_ready(&mut tier_up_seq, slot, sym, record_id, cached_bytes, alloc, out);
-            } else if let Some(dispatch) =
-                prepare_tier_up_dispatch(slot, sym, base_key.0.0, lazy, lent, isa, machine, shared, blzlir_cas_keys)
-            {
-                pending_tier_up_jobs.insert(sym, dispatch);
-                let _ = sched.step(
-                    JitEvent::RequestTierUp {
-                        run: TIERED_RUN_ID,
-                        slot: SlotId(slot.0),
-                        symbol: RunSymbol(sym),
-                        priority: weight,
-                        proactive: true,
-                        now: boot_now,
-                    },
-                    &mut effects,
-                );
-            }
+        let budget = blaze_run::pgo_warmup::WarmupBudget {
+            max_jobs: raw.len().min(run_parent::MAX_WARMUP_FRONTIER_STEPS),
+            max_frontier_steps: run_parent::MAX_WARMUP_FRONTIER_STEPS,
+            min_weight: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+            sota_threshold: crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD,
+        };
+        let planned = blaze_run::pgo_warmup::plan_pgo_warmup(
+            raw.as_slice(),
+            &|sym| {
+                needs.symbol_slot_key(sym).is_none()
+                    || loaded_sota_symbols.contains_key(sym)
+                    || promoted_sota.contains_key(sym)
+            },
+            budget,
+            alloc,
+        );
+        for cand in planned {
+            maybe_proactive_tier_up(
+                cand.symbol,
+                cand.weight,
+                boot_now,
+                needs,
+                lazy,
+                lent,
+                isa,
+                machine,
+                shared,
+                loaded_sota_symbols,
+                promoted_sota,
+                sota_cas_keys,
+                blzlir_cas_keys,
+                &mut pending_tier_up_jobs,
+                &mut sched,
+                &mut out_flush,
+                out,
+                &mut tier_up_seq,
+                &mut effects,
+                alloc,
+            );
         }
     }
     drain_effects!(boot_now);
@@ -3905,6 +4087,7 @@ where
                             made.entry.as_slice(),
                             made.lir.as_deref(),
                             pgo_weights,
+                            jit_config.max_speculative_queued,
                             shared,
                             &mut new_spec_jobs,
                         )
@@ -4190,6 +4373,7 @@ where
                                                             lazy.note_need_rpc();
                                                             lazy.prefetch_last_served(
                                                                 pgo_weights,
+                                                                jit_config.max_speculative_queued,
                                                                 shared,
                                                                 &mut new_spec_jobs,
                                                             );
@@ -5624,5 +5808,444 @@ mod tests {
             assert_eq!(received, JOBS);
             assert_eq!(sum, (0..JOBS).sum::<u64>(), "every job 0..1000 must complete exactly once");
         });
+    }
+
+    /// Verifies `load_pgo_weights_in` treats absent profiles cleanly as `Ok(None)`, decodes
+    /// valid `BPG1` records, and surfaces corrupt `BPG1` records as `Err(OwnError::Pgo(Decode(_)))`
+    /// instead of silently swallowing them (Rule 3).
+    #[test]
+    fn load_pgo_weights_refuses_corrupt_bpg1_and_accepts_absent_or_valid() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(313, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 3 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+
+        let shape = ContentId::of("own_process pgo load test", b"shape");
+        let ptr = crate::pgo_store::pgo_ptr_key(shape);
+
+        // Absent key and absent CAS profile both yield Ok(None).
+        assert!(load_pgo_weights_in(&lent, None, alloc).expect("no key").is_none());
+        assert!(load_pgo_weights_in(&lent, Some(&ptr), alloc).expect("absent profile").is_none());
+
+        // Valid BPG1 profile loads cleanly.
+        let hot = [0x44; 32];
+        let cold = [0x55; 32];
+        let _ = crate::pgo_store::record_jit_pgo_weighted(&lent, &ptr, &[cold], &[hot], alloc)
+            .expect("record valid BPG1");
+        let loaded = load_pgo_weights_in(&lent, Some(&ptr), alloc)
+            .expect("valid BPG1")
+            .expect("weights present");
+        assert_eq!(loaded.get(&hot).copied(), Some(crate::pgo_store::JIT_HOT_BODY_WEIGHT));
+        assert!(loaded.get(&cold).copied().unwrap_or(0) >= crate::pgo_store::PGO_WARMUP_MIN_WEIGHT);
+
+        // Corrupt BPG1 payload in CAS must surface `Err(OwnError::Pgo(PgoStoreError::Decode(_)))`.
+        let corrupt_bytes = b"CORRUPT_BPG1_PAYLOAD";
+        let corrupt_rec = CasKey(ContentId::of("test corrupt bpg1", corrupt_bytes));
+        let tag = ReservedTag::Drive.tag();
+        lent.put(&corrupt_rec, Namespace::LOCAL, tag, corrupt_bytes).expect("put corrupt");
+        lent.point(tag, &ptr, &corrupt_rec).expect("point corrupt");
+        match load_pgo_weights_in(&lent, Some(&ptr), alloc) {
+            Err(OwnError::Pgo(crate::pgo_store::PgoStoreError::Decode(_))) => {}
+            Ok(_) => panic!("corrupt BPG1 must return Err(OwnError::Pgo(Decode)), got Ok"),
+            Err(other) => panic!("corrupt BPG1 must return OwnError::Pgo(Decode), got {other:?}"),
+        }
+    }
+
+    /// DST over `drive_tiered` with 18-core `JitConfig::for_cores`:
+    /// - Child sends ONLY `Up::Need(M_MAIN)` (ZERO `Up::Need` traps for `M_HOT` / `M_WARM`, ZERO
+    ///   `TierUpUp::Request` frames).
+    /// - Speculatively compiled `M_HOT` and `M_WARM` push unsolicited `Down::Publish` frames via
+    ///   `JitEffect::FinishSpeculative` -> `Needs::publish_unsolicited`.
+    /// - `M_HOT` (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) immediately chains proactive Tier-1
+    ///   SOTA promotion (`RequestTierUp { proactive: true }`) and delivers `TierUpDown::Ready`,
+    ///   while `M_WARM` (`weight < threshold`) stays at Tier-0.
+    #[test]
+    fn drive_tiered_finish_speculative_pushes_unsolicited_slots_and_chains_proactive_sota() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::{BodyId, DeclaredList, Make, Read, RowKind};
+        use blaze_ladder::code_records::MemoryStore;
+        use blaze_ladder::run::special::{EntryLine, SpecialMade, StartHead};
+        use blaze_ladder::run::{OverflowChecks, Panic, RunError as LadderRunError};
+        use blaze_launch::Thread;
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::procs::{Act, ProcId, Scripted, SimChild};
+        use crate::run_ids::{Checked, NotRunnable, Runnable};
+        use crate::run_parent::{Gate, Start, builder_for};
+        use crate::store::plain_place::{Facts, config, open};
+
+        const M_MAIN: u128 = 0x6001;
+        const M_HOT: u128 = 0x6002;
+        const M_WARM: u128 = 0x6003;
+        const FACT: [u8; 32] = [0xcc; 32];
+        const DIGEST: [u8; 32] = [0xdd; 32];
+
+        fn name_of(item: u128) -> [u8; 20] {
+            let mut n = [0u8; 20];
+            n[..16].copy_from_slice(&item.to_le_bytes());
+            n
+        }
+        fn sym_of(item: u128) -> [u8; 32] {
+            blaze_ladder::symbols::fn_symbol_of_name(&name_of(item)).0
+        }
+        fn make_entry(item: u128, alloc: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'static>> {
+            let mut out = Vec::new_in(alloc);
+            out.extend_from_slice(&item.to_le_bytes());
+            out
+        }
+
+        struct PushForm;
+        impl Form for PushForm {
+            fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+                let raw: [u8; 16] = entry
+                    .get(..16)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(EntryError::Truncated { what: "item" })?;
+                if u128::from_le_bytes(raw) == M_MAIN {
+                    out.push(ItemKey(M_HOT), &name_of(M_HOT));
+                    out.push(ItemKey(M_WARM), &name_of(M_WARM));
+                }
+                Ok(())
+            }
+        }
+        static PUSH_FORM: PushForm = PushForm;
+
+        struct PushStart;
+        impl Start for PushStart {
+            fn head(&self) -> StartHead {
+                StartHead {
+                    line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(sym_of(M_MAIN)) },
+                    personality: None,
+                }
+            }
+            fn root_count(&self) -> usize {
+                1
+            }
+            fn root_row(&self, _i: usize) -> (ItemKey, &[u8]) {
+                static MAIN_NAME: [u8; 20] = [
+                    0x01, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                (ItemKey(M_MAIN), &MAIN_NAME)
+            }
+            fn maker_entry(&self) -> Option<ItemKey> {
+                Some(ItemKey(M_MAIN))
+            }
+            fn special(
+                &self,
+                _: &CodeSymbol,
+                _: &Builder,
+                _: &mut dyn CodeStore,
+                _: Alloc<'_>,
+            ) -> Result<Option<SpecialMade>, ParentError> {
+                Ok(None)
+            }
+        }
+
+        struct PushIds {
+            reads: [Read; 1],
+        }
+        impl BodyIds for PushIds {
+            fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+                Some(BodyId { key: ContentId([item.0 as u8; 32]), reads: &self.reads })
+            }
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+                (*fact == FACT).then_some(DIGEST)
+            }
+            fn crate_fact(&self, _: ItemKey) -> Option<Read> {
+                Some(self.reads[0])
+            }
+        }
+        impl Gate for PushIds {
+            fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+                Checked::Clean.runs(item)
+            }
+        }
+
+        struct NoSerialMaker;
+        impl Make for NoSerialMaker {
+            type Error = LadderRunError;
+            type Grant = Runnable;
+            fn make(&mut self, _: &Runnable, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("FinishSpeculative DST must not compile on main thread")
+            }
+            fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("FinishSpeculative DST must not compile statics on main thread")
+            }
+            fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("FinishSpeculative DST must not compile TLS on main thread")
+            }
+            fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
+                Ok(None)
+            }
+        }
+
+        struct PushFront;
+        impl Publication for PushFront {
+            fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+                Ok(false)
+            }
+        }
+        impl Front for PushFront {
+            type Start = PushStart;
+            type Ids = PushIds;
+            type Maker = NoSerialMaker;
+            fn start(&mut self) -> Result<PushStart, ParentError> {
+                Ok(PushStart)
+            }
+            fn ids(&mut self) -> Result<PushIds, ParentError> {
+                Ok(PushIds { reads: [Read { fact: FACT, digest: DIGEST }] })
+            }
+            fn maker(&mut self, _: &PushStart, _: &PushIds) -> Result<NoSerialMaker, ParentError> {
+                Ok(NoSerialMaker)
+            }
+            fn form(&self) -> &dyn Form {
+                &PUSH_FORM
+            }
+            fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+                Ok(entry)
+            }
+            fn statics_named(&self, _: &[u8], _: &mut AVec<'_, WireSymbol>) -> Result<(), EntryError> {
+                Ok(())
+            }
+            fn each_vtable(
+                &self,
+                _: [u8; 32],
+                _: &[u8],
+                _: &mut dyn FnMut(WireSymbol, &[u8]) -> Result<(), ParentError>,
+            ) -> Result<(), ParentError> {
+                Ok(())
+            }
+        }
+
+        struct PushPool<'a, 't> {
+            seed: u64,
+            shared: SharedAlloc<'static>,
+            machine: ExportLtoMachine,
+            tier_local: ArenaLocal<'t>,
+            leaf_blzlir: &'t [u8],
+            in_flight_compiles: AVec<'a, (JitWorkerId, run_parent::PooledJob, u8)>,
+            in_flight_tier_ups: AVec<'a, (TierUpWorkerId, TierUpDispatch<'t>, u8)>,
+            compile_counts: ByHash<[u8; 32], usize, Alloc<'a>>,
+            tier_up_dispatches: usize,
+        }
+
+        impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, PushFront, StoreD> for PushPool<'a, 't> {
+            fn serve_procs(&mut self) -> Result<(), LoopError> {
+                Ok(())
+            }
+            fn dispatch_compile(
+                &mut self,
+                worker: JitWorkerId,
+                job: run_parent::PooledJob,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, PushFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<(), LoopError> {
+                *self.compile_counts.entry(job.symbol).or_insert(0) += 1;
+                let delay = (((self.seed.wrapping_mul(17) ^ u64::from(job.symbol[0]) ^ u64::from(worker.0)) % 3) + 1) as u8;
+                self.in_flight_compiles.push((worker, job, delay));
+                Ok(())
+            }
+            fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
+                for i in 0..self.in_flight_compiles.len() {
+                    if self.in_flight_compiles[i].2 > 0 {
+                        self.in_flight_compiles[i].2 -= 1;
+                    }
+                    if self.in_flight_compiles[i].2 == 0 {
+                        let (worker, job, _) = self.in_flight_compiles.remove_swap(i);
+                        let item = job.order.tabled.0;
+                        let entry = make_entry(item, self.shared);
+                        let lir = (job.order.kind == RowKind::Instance && item == M_HOT).then(|| {
+                            let mut v = Vec::with_capacity_in(self.leaf_blzlir.len(), self.shared);
+                            v.extend_from_slice(self.leaf_blzlir);
+                            v
+                        });
+                        return Ok(Some(CompileDone {
+                            worker,
+                            symbol: job.symbol,
+                            result: Ok(CompileMade { entry, lir, make_ns: 50, sizes: None }),
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            fn dispatch_tier_up(
+                &mut self,
+                worker: TierUpWorkerId,
+                job: TierUpDispatch<'t>,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, PushFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<bool, LoopError> {
+                self.tier_up_dispatches += 1;
+                self.in_flight_tier_ups.push((worker, job, 1));
+                Ok(true)
+            }
+            fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>> {
+                for i in 0..self.in_flight_tier_ups.len() {
+                    if self.in_flight_tier_ups[i].2 > 0 {
+                        self.in_flight_tier_ups[i].2 -= 1;
+                    }
+                    if self.in_flight_tier_ups[i].2 == 0 {
+                        let (worker, dispatch, _) = self.in_flight_tier_ups.remove_swap(i);
+                        return Some(match dispatch {
+                            TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
+                                let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+                                let compiled = compile_blzlir_to_sota_in(
+                                    blzlir_bytes,
+                                    self.machine,
+                                    &mut wf,
+                                    &self.tier_local,
+                                );
+                                TierUpDone { worker, slot, symbol, base_key, compiled, built_lir: None }
+                            }
+                            TierUpDispatch::LowerAndOptimize { slot, job } => TierUpDone {
+                                worker,
+                                slot,
+                                symbol: job.symbol,
+                                base_key: job.base_key,
+                                compiled: None,
+                                built_lir: None,
+                            },
+                        });
+                    }
+                }
+                None
+            }
+        }
+
+        let jit_config = JitConfig::for_cores(18, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
+        assert_eq!(jit_config.compile_workers, 17);
+        assert_eq!(jit_config.tier_up_workers, 3);
+        assert!(jit_config.max_speculative_queued > 16, "18-core config must scale speculative queue past 16");
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let producer = Producers::for_tests(b"finish-spec-push-dst").get::<CodeBuilder>();
+        let producer_bytes = producer.id().0;
+        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+
+        let leaf_encoded = test_leaf_blzlir(alloc);
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
+
+        let mut m_main = std::vec::Vec::new();
+        Up::Need { need: Needed::Symbol(WireSymbol(sym_of(M_MAIN))), thread: Thread(1) }
+            .encode(1, &mut m_main)
+            .expect("encode Up::Need");
+        let ms = Duration::from_millis;
+
+        // Child asks ONLY for M_MAIN; receives 5 frames total:
+        // 1. Declare [MAIN, HOT, WARM]
+        // 2. Publish MAIN
+        // 3-4. Unsolicited Publish HOT + unsolicited Publish WARM (0 Up::Need traps!)
+        // 5. Chained proactive TierUpDown::Ready for M_HOT (0 TierUpUp::Request frames!)
+        let acts = [
+            Act::Send { after: ms(1), message: &m_main },
+            Act::Await { answers: 5 },
+            Act::Exit { after: ms(1), status: 0 },
+        ];
+
+        for seed in 0..8u64 {
+            let io = Io::simulated(SimWorld::new(seed + 400, Limits::USUAL));
+            let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            let root_dir = fs.root();
+            let sim = Sim::new(seed + 500, Faults::default());
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings::default(),
+                Facts { boot: Some(1), nonce: seed + 10 },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            let lent = open(sim, cfg, alloc).expect("open store");
+
+            let mut code_store = MemoryStore::new_in(alloc);
+            let front = TierUpFront::new(PushFront, &lent, isa, machine, producer_bytes, alloc);
+            let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
+            let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
+            lazy.make_by(run_parent::Codes::Pooled);
+
+            let mut pgo_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
+            pgo_weights.insert(sym_of(M_MAIN), 100);
+            pgo_weights.insert(sym_of(M_HOT), crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+            pgo_weights.insert(sym_of(M_WARM), 100);
+
+            let mut needs = Needs::new(alloc);
+            let mut inbox = Vec::new_in(alloc);
+            let mut out = wire_out(alloc);
+            let mut signals = Scripted::new(&[]);
+            let mut startup_spec = Vec::new_in(alloc);
+            let loaded_sota = ByHash::new_in(alloc);
+            let mut promoted_sota = ByHash::new_in(alloc);
+            let mut sota_cas_keys = Vec::new_in(alloc);
+            let mut blzlir_cas_keys = Vec::new_in(alloc);
+
+            let mut pool = PushPool {
+                seed,
+                shared,
+                machine,
+                tier_local: tier_arena.local(),
+                leaf_blzlir,
+                in_flight_compiles: Vec::new_in(alloc),
+                in_flight_tier_ups: Vec::new_in(alloc),
+                compile_counts: ByHash::new_in(alloc),
+                tier_up_dispatches: 0,
+            };
+            let bounds = Bounds {
+                tick: Duration::from_millis(20),
+                write: run_parent::WRITE_BOUND,
+                until: Deadline::at(Duration::from_secs(30)),
+                grace: Duration::from_secs(2),
+            };
+            let mut child = SimChild::new(&acts, seed, ProcId(200));
+            let ran = drive_tiered(
+                &mut child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                jit_config,
+                &mut pool,
+                shared,
+                Some(&pgo_weights),
+                &mut startup_spec,
+                &loaded_sota,
+                &mut promoted_sota,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            )
+            .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+
+            assert_eq!(ran.status, 0, "seed {seed}: clean exit");
+            assert_eq!(child.answers(), 5, "seed {seed}: Declare + Publish(MAIN) + 2 unsolicited Publish + proactive TierUpDown::Ready");
+            for sym in [sym_of(M_MAIN), sym_of(M_HOT), sym_of(M_WARM)] {
+                assert_eq!(pool.compile_counts.get(&sym).copied().unwrap_or(0), 1, "seed {seed}: singleflight compile");
+                assert!(needs.symbol_slot_key(&sym).is_some(), "seed {seed}: slot/key bound for {:02x?}", &sym[..4]);
+            }
+            assert!(promoted_sota.contains_key(&sym_of(M_HOT)), "seed {seed}: M_HOT must chain proactive SOTA promotion");
+            assert!(!promoted_sota.contains_key(&sym_of(M_WARM)), "seed {seed}: M_WARM below threshold must stay Tier-0");
+            assert_eq!(pool.tier_up_dispatches, 1, "seed {seed}: exactly M_HOT dispatched to Tier-1");
+        }
     }
 }

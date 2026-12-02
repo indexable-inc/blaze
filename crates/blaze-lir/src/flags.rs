@@ -557,7 +557,7 @@ impl FlagClass {
         mask
     }
 
-    /// `flags` with every promise and hint dropped: what stencils and the wasm emitter keep,
+    /// `flags` with every promise and hint dropped: what the baseline tier and stencils keep,
     /// and what a fact-masking bisect gives LLVM.
     pub const fn meanings_only(self, flags: Flags) -> Flags {
         Flags(flags.0 & self.of_kind(FlagKind::Meaning).0)

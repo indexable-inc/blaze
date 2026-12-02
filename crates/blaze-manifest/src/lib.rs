@@ -37,3 +37,5 @@ pub mod names;
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
 pub mod rustflags;
+// The root manifest's explicit `[workspace.metadata.blaze.unsafe-scripts]` allowlist.
+pub mod unsafe_scripts;

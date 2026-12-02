@@ -17,6 +17,19 @@ pub struct Caps {
 impl Caps {
     /// A pipe.
     pub const PIPE: Caps = Caps { live: false, cols: 0, rows: 0, unicode: false };
+
+    /// Whether the terminal is live and large enough (`cols >= 60 && rows >= 14`) for the
+    /// full-screen alt-screen dashboard rather than the compact inline fallback.
+    pub const fn supports_alt_screen(self) -> bool {
+        self.live && self.cols >= 60 && self.rows >= 14
+    }
+}
+
+/// Whether the full-screen alt-screen dashboard is allowed by the environment: `is_live` must
+/// be true and `BLAZE_UI` must not opt out via `"plain"` or `"inline"`.
+pub fn alt_screen<S: AsRef<str>>(var: impl Fn(&str) -> Option<S>, is_live: bool) -> bool {
+    let is = |name: &str, value: &str| var(name).is_some_and(|it| it.as_ref() == value);
+    is_live && !is("BLAZE_UI", "plain") && !is("BLAZE_UI", "inline")
 }
 
 /// Whether a line is redrawn on the stream: it is a `terminal`, not a dumb one, not a CI
@@ -75,5 +88,13 @@ mod tests {
         assert!(live(env(&[("CI", "0")]), true));
         assert!(!live(env(&[("BLAZE_UI", "plain")]), true));
         assert!(!live(env(&[]), false));
+        assert!(alt_screen(env(&[]), true));
+        assert!(!alt_screen(env(&[("BLAZE_UI", "inline")]), true));
+        assert!(!alt_screen(env(&[("BLAZE_UI", "plain")]), true));
+        assert!(!alt_screen(env(&[]), false));
+        assert!(Caps { live: true, cols: 60, rows: 14, unicode: true }.supports_alt_screen());
+        assert!(!Caps { live: true, cols: 59, rows: 14, unicode: true }.supports_alt_screen());
+        assert!(!Caps { live: true, cols: 60, rows: 13, unicode: true }.supports_alt_screen());
+        assert!(!Caps::PIPE.supports_alt_screen());
     }
 }

@@ -6,7 +6,7 @@
 //! What decides each flag, on tokens (a string, a comment or an identifier is one token, so the
 //! word inside one is never a keyword):
 //!
-//! - UNSAFE: an `unsafe` keyword token.
+//! - UNSAFE: an `unsafe` keyword token, or `static mut`.
 //! - FOREIGN: `extern` then `{` (an extern block, `extern "abi" {` too), or `extern`, an ABI
 //!   other than `"Rust"` or none, `fn` and a name (a `fn` pointer type, `extern "C" fn(..)`,
 //!   has no name); or an attribute named in [`FOREIGN`] where an attribute's name stands.
@@ -137,6 +137,8 @@ enum After {
     Extern { rust: Option<bool> },
     /// `extern ["abi"] fn`: a name next makes an item, foreign unless the ABI is Rust's.
     ExternFn { foreign: bool },
+    /// `static`: a `mut` next makes a mutable static (`static mut`).
+    Static,
     /// `#`, or `#!`: a `[` next opens an attribute.
     Pound,
 }
@@ -244,7 +246,10 @@ impl Scan {
     /// and leave nothing open, take one test.
     #[inline]
     pub(crate) fn token<'t>(&mut self, kind: SyntaxKind, text: impl FnOnce() -> &'t str) -> ItemFlags {
-        if self.attr.is_none() && self.after == After::Nothing && !matches!(kind, IDENT | UNSAFE_KW | EXTERN_KW | POUND) {
+        if self.attr.is_none()
+            && self.after == After::Nothing
+            && !matches!(kind, IDENT | UNSAFE_KW | EXTERN_KW | STATIC_KW | POUND)
+        {
             return ItemFlags::NONE;
         }
         let text = match kind {
@@ -278,6 +283,10 @@ impl Scan {
                 flags |= ItemFlags::FOREIGN;
                 None
             }
+            (After::Static, MUT_KW) if self.attr.is_none() => {
+                flags |= ItemFlags::UNSAFE;
+                None
+            }
             (After::Pound, BANG) => Some(After::Pound),
             // A `#[` inside an attribute's tokens is no attribute of the entry's.
             (After::Pound, L_BRACK) if self.attr.is_none() => {
@@ -298,6 +307,7 @@ impl Scan {
                 After::Nothing
             }
             EXTERN_KW => After::Extern { rust: None },
+            STATIC_KW if self.attr.is_none() => After::Static,
             POUND => After::Pound,
             _ => After::Nothing,
         });

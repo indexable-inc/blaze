@@ -53,8 +53,8 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{RegionVec, Tag as MemTag};
 use blaze_sys::{
     Errno, Fd, Path as SysPath, Timespec,
-    linux::{self, AtFlags, InotifyFlags, InotifyMask, PollEvents, PollFd},
-    posix::proc::{DT_DIR, DT_UNKNOWN, S_IFDIR, S_IFMT},
+    linux::{self, AtFlags, EntryKind, InotifyFlags, InotifyMask, PollEvents, PollFd},
+    posix::proc::{S_IFDIR, S_IFMT},
 };
 use std::alloc::Global;
 
@@ -841,47 +841,32 @@ fn open_dir(path: &CStr) -> io::Result<OwnedFd> {
 /// listed reads as its end (the kernel gives no more entries); any other refusal of the
 /// listing is the error, so no directory is listed in part unsaid.
 fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) -> io::Result<()> {
-    /// `struct linux_dirent64`: `d_ino`, `d_off`, `d_reclen`, `d_type`, then the name.
-    const NAME: usize = 19;
     loop {
-        // SAFETY: an open directory and a buffer of `buffer.len()` bytes, which the call
-        // writes at most.
-        let got = unsafe {
-            libc::syscall(linux::nr::GETDENTS64 as core::ffi::c_long, fd, buffer.as_mut_ptr(), buffer.len())
+        let entries = match linux::getdents64(Fd::new(fd), buffer) {
+            Ok(entries) => entries,
+            Err(errno) => {
+                let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
+                if is_gone(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         };
-        if got == 0 {
-            return Ok(());
-        }
-        if got < 0 {
-            let error = io::Error::last_os_error();
-            if is_gone(&error) {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        let got = (got as usize).min(buffer.len());
-        let mut at = 0;
-        while at + NAME <= got {
-            let len = u16::from_ne_bytes([buffer[at + 16], buffer[at + 17]]) as usize;
-            if len <= NAME || at + len > got {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("getdents64 gave a record of {len} bytes at {at} of {got}: not a linux_dirent64"),
-                ));
-            }
-            let kind = buffer[at + 18];
-            let name = &buffer[at + NAME..at + len];
-            let name = &name[..name.iter().position(|&it| it == 0).unwrap_or(name.len())];
-            at += len;
-            if name == b"." || name == b".." {
+        let mut any = false;
+        for entry in entries {
+            any = true;
+            if entry.name == b"." || entry.name == b".." {
                 continue;
             }
-            let is_dir = match kind {
-                DT_DIR => true,
-                DT_UNKNOWN => is_dir_at(fd, name)?,
+            let is_dir = match entry.kind {
+                EntryKind::Dir => true,
+                EntryKind::Unknown => is_dir_at(fd, entry.name)?,
                 _ => false,
             };
-            each(name, is_dir);
+            each(entry.name, is_dir);
+        }
+        if !any {
+            return Ok(());
         }
     }
 }

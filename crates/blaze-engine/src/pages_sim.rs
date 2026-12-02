@@ -326,7 +326,7 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         );
         let list = kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(a));
         if let Err(at) = list.binary_search(&me) {
-            list.insert(at, me);
+            list.insert_shift(at, me);
         }
         // Each file's place, by the file alone (a driver's place is the file's, not a row's).
         let at = i % 7;

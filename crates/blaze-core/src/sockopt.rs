@@ -893,12 +893,6 @@ pub(crate) mod native {
         }
     }
 
-    /// Any other Unix: no option ([`Platform::Other`]).
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn knob(_: Call, _: bool) -> Option<Knob> {
-        None
-    }
-
     fn knob_in(table: Table, call: Call, v6: bool) -> io::Result<Knob> {
         table(call, v6).ok_or_else(|| {
             // alloc: an error path.
@@ -1152,19 +1146,9 @@ pub(crate) mod native {
         let address = sockaddr(at)?;
         let fd = crate::net::stream_socket(address.domain)?;
         let skipped = apply_tcp(fd.as_raw_fd(), at.is_ipv6(), options, Side::Listen)?;
-        #[cfg(target_os = "macos")]
         net::bind(Fd::new(fd.as_raw_fd()), &address.storage, address.len)
             .map_err(|errno| os("bind", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: an address of `len` bytes, of the socket's domain (`crate::net::sockaddr`).
-        if unsafe { libc::bind(fd.as_raw_fd(), (&raw const address.storage).cast(), address.len) } != 0 {
-            return Err(os("bind", io::Error::last_os_error()));
-        }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        let backlog = net::SOMAXCONN;
-        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        let backlog = libc::SOMAXCONN;
-        net::listen(Fd::new(fd.as_raw_fd()), backlog)
+        net::listen(Fd::new(fd.as_raw_fd()), net::SOMAXCONN)
             .map_err(|errno| os("listen", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
         fast_open_in(knob, fd.as_raw_fd(), at.is_ipv6(), options, skipped)?;
         Ok(TcpListener::from(fd))
@@ -1177,14 +1161,8 @@ pub(crate) mod native {
         let address = sockaddr(at)?;
         let fd = crate::net::stream_socket(address.domain)?;
         apply_tcp(fd.as_raw_fd(), at.is_ipv6(), options.get(), Side::Connect)?;
-        #[cfg(target_os = "macos")]
         net::connect(Fd::new(fd.as_raw_fd()), &address.storage, address.len)
             .map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: an address of `len` bytes, of the socket's domain.
-        if unsafe { libc::connect(fd.as_raw_fd(), (&raw const address.storage).cast(), address.len) } != 0 {
-            return Err(os("connect", io::Error::last_os_error()));
-        }
         Ok(TcpStream::from(fd))
     }
 
@@ -1242,14 +1220,8 @@ pub(crate) mod native {
                 None => return Err(named(io::Error::new(io::ErrorKind::Unsupported, "IP_MULTICAST_LOOP: IPv4-only socket option"))),
             }
         }
-        #[cfg(target_os = "macos")]
         net::bind(Fd::new(raw), &address.storage, address.len)
             .map_err(|errno| ("the bind", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: an address of `len` bytes, of the socket's domain.
-        if unsafe { libc::bind(raw, (&raw const address.storage).cast(), address.len) } != 0 {
-            return Err(("the bind", io::Error::last_os_error()));
-        }
         if let (Some(mreq), true) = (t.multicast_join.value(), wanted(Opt::MulticastJoin)) {
             match knob(Call::MulticastJoin, v6) {
                 Some(k) => set_mreq(raw, k, mreq).map_err(named)?,

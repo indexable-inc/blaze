@@ -56,6 +56,23 @@ fn unsafe_is_the_keyword() {
 }
 
 #[test]
+fn static_mut_sets_unsafe_and_lookalikes_do_not() {
+    check(&[
+        ("static mut X: u32 = 0;", UNSAFE),
+        ("pub static mut X: u32 = 0;", UNSAFE),
+        ("static /* comment */ mut X: u32 = 0;", UNSAFE),
+        ("fn f() { static mut COUNTER: usize = 0; }", UNSAFE),
+        ("extern \"C\" { static mut ERRNO: i32; }", UNSAFE | FOREIGN),
+        // Look-alikes.
+        ("static X: u32 = 0;", NONE),
+        ("fn f(x: &'static mut u32) {}", NONE),
+        ("fn f() { let s = \"static mut X: u8 = 0;\"; }", NONE),
+        ("// static mut X: u8 = 0;\nfn f() {}", NONE),
+        ("fn r#static() { let static_mut = 1; }", NONE),
+    ]);
+}
+
+#[test]
 fn foreign_is_another_abi_or_a_linker_attribute() {
     check(&[
         ("extern \"C\" { fn f(); }", FOREIGN),

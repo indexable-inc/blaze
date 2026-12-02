@@ -404,13 +404,11 @@ impl ErrnoGuard {
     #[inline]
     fn save() -> Self {
         #[cfg(target_os = "macos")]
-        // SAFETY: `__error()` returns a valid, aligned pointer to the calling thread's `errno`
-        // slot for the lifetime of the thread and is async-signal-safe.
-        let ptr = unsafe { libc::__error() };
+        let ptr = blaze_sys::posix::signal::errno_ptr();
         #[cfg(target_os = "linux")]
         // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
         // `errno` slot for the lifetime of the thread and is async-signal-safe.
-        let ptr = unsafe { libc::__errno_location() };
+        let ptr = unsafe { blaze_sys::posix::signal::__errno_location() };
         // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
         let saved = unsafe { *ptr };
         Self { ptr, saved }

@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF export), all agent work on the Mac (no VM, no AWS host; Linux-only work in CI), a timeout on every command, all lanes writing and committing in one directory with no worktree, while the root coordinator delegates purely to subagents (write-only coding lanes plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, benchmark, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -9,24 +9,28 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 
 ## blaze-builds-blaze (rule 2)
 
-**Two-layer bootstrap split & JIT-first execution:** (1) **Core compiler (`Stage 0`)**: our pinned
-nightly `rustc` (`cargo +$(cat pins/toolchain)` using `pins/toolchain`, where small pinned-fork
-edits are permitted) ALWAYS compiles, checks, and unit/DST-tests the core compiler (`blaze-cli`,
-`blaze-launcher`, `scripts`, and core crates) in seconds. Keep the core compiler cleanly buildable
-on pinned nightly `rustc` at all times so compiler iteration obeys `ms > seconds > minutes`
-(`sharpen-your-tools`) and is never paralyzed by self-hosting rebuild loops; use `--profile
+**Two-layer bootstrap split & JIT-first execution (zero stubs):** (1) **Core compiler (`Stage 0`)**:
+our pinned nightly `rustc` (`cargo +$(cat pins/toolchain)` using `pins/toolchain`, where small
+pinned-fork edits are permitted) ALWAYS compiles, checks, and unit/DST-tests the core compiler
+(`blaze-cli`, `blaze-launcher`, `scripts`, and core crates) in seconds. Keep the core compiler
+cleanly buildable on pinned nightly `rustc` at all times so compiler iteration obeys `ms > seconds >
+minutes` (`sharpen-your-tools`) and is never paralyzed by self-hosting rebuild loops; use `--profile
 dev-fast` for fast inner-loop compiler binaries and reserve `--release` for final Rule-68 smokes and
-benchmarks. (2) **Everything else (JIT-first)**: slot-based JIT + persisted `CodeRecord`s +
-persisted PGO (`BPG1`) is THE primary execution, test, build, and Stage-1 dogfooding path for
-`blaze` (`blaze check`, `blaze build`, `blaze run`, `blaze test`, and Stage-1 dogfooding all focus
-on JIT) across all user projects, demos, examples, and Blaze-edition (`edition = "blaze-2026.11"`) /
-`bstd` extension crates. Standalone AOT export is strictly opt-in via `--aot-experimental` — never
-part of inner-loop dev, testing, or dogfooding. Never shell out to `rustc` or `cargo` from inside
-`blaze` at runtime (`no-rustc`). **Fast discovery:** verify core compiler fixes first with targeted
-`cargo +$(cat pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then verify
-end-to-end with a `dev-fast` / release `blaze` on the JIT path (`blaze-smoke 2`, `blaze
-build`/`run`/`test`, and real-project suites). Promote verified binaries into the CAS shelf
-(`~/.blaze/bins/<hash>/` via `bin_shelf`). Never sccache.
+benchmarks. (2) **Everything else (JIT-first, zero stubs)**: slot-based JIT + persisted
+`CodeRecord`s + persisted PGO (`BPG1`) is THE primary execution, test, build, and Stage-1 dogfooding
+path for `blaze` (`blaze check`, `blaze build`, `blaze run`, `blaze test`, and Stage-1 dogfooding)
+across all user projects, demos, examples, and Blaze-edition (`edition = "blaze-2026.11"`) / `bstd`
+extension crates. Three explicit modes, zero aliases (`whole-ports`, `one-concept-one-home`):
+default `blaze build` is lazy JIT + PGO; `--compile-all` eagerly compiles all reachable
+`CodeRecord`s in parallel (zero AOT linking); and `--aot-experimental` is strictly opt-in standalone
+Mach-O/ELF export (never part of inner-loop dev, testing, or dogfooding). Unbuilt stubs are NEVER
+allowed and are always refused by default everywhere (zero silent trap stubs, no `--deny-stubs`
+opt-in flag; `no-fallback`). Never shell out to `rustc` or `cargo` from inside `blaze` at runtime
+(`no-rustc`). **Fast discovery:** verify core compiler fixes first with targeted `cargo +$(cat
+pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then verify end-to-end with a
+`dev-fast` / release `blaze` on the JIT path (`blaze-smoke 2`, `blaze build`/`run`/`test`, and
+real-project suites). Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via
+`bin_shelf`). Never sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 

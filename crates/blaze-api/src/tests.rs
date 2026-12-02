@@ -1,0 +1,412 @@
+//! Unit tests for `blaze-api`: canonical round-trip across every variant, strict refusal of
+//! missing required fields (`mode` on `build`), unknown keys, illegal field combinations
+//! (`opt_all` on `jit`, `eager` on `experimental_aot`, `limit` on `why.target`), invalid tags,
+//! dotted error paths, `CompileMode` `--opts` decoding, `Response` round-trips, and `blaze-tab`.
+
+use blaze_data::{Kind, Shape};
+use blaze_own::{Alloc, String, Vec, format_in};
+
+use crate::{
+    ApiDecodeError, CommandStats, CompileMode, DEFAULT_WHY_LIMIT, DebugOpts, Diagnostic,
+    DiagnosticSeverity, Request, Response, ResponseError, SafetyPolicy, Target, WhyQuery,
+    decode_compile_mode_json, decode_request_json, decode_request_tab, decode_response_json,
+    encode_compile_mode_json, encode_request_json, encode_request_tab, encode_response_json,
+    encode_response_tab,
+};
+
+fn heap() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
+    let a = heap();
+    let json = encode_request_json(req, a);
+    let back = decode_request_json(json.as_str(), a)
+        .unwrap_or_else(|e| panic!("request JSON failed to round-trip: {e}\njson: {}", json.as_str()));
+    assert_eq!(&back, req, "JSON round-trip mismatch; json: {}", json.as_str());
+
+    let tab = encode_request_tab(req, a);
+    let back_tab = decode_request_tab(tab.as_str(), a)
+        .unwrap_or_else(|e| panic!("request TAB failed to round-trip: {e}\ntab: {}", tab.as_str()));
+    assert_eq!(&back_tab, req, "TAB round-trip mismatch; tab: {}", tab.as_str());
+
+    json
+}
+
+fn expect_schema_err(json: &str) -> (String<Alloc<'static>>, Shape, String<Alloc<'static>>) {
+    let a = heap();
+    let err = decode_request_json(json, a)
+        .expect_err("expected strict schema error, but decode succeeded");
+    let rendered = format_in!(a, "{err}");
+    match err {
+        ApiDecodeError::Schema(shape_err) => (shape_err.path, shape_err.shape, rendered),
+        ApiDecodeError::Syntax(syntax_err) => {
+            panic!("expected schema error, got syntax error: {syntax_err} for input: {json}")
+        }
+    }
+}
+
+#[test]
+fn round_trip_all_request_and_target_variants() {
+    let a = heap();
+
+    // 1. Check (Workspace, strict default safety, debug off)
+    let check_ws = Request::Check {
+        target: Target::workspace(),
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts::NONE,
+    };
+    let json = round_trip_request(&check_ws);
+    assert_eq!(
+        json.as_str(),
+        r#"{"cmd":"check","debug":{"causal_parquet":false,"plain":false,"stats":false},"safety":{"allow_all_unsafe":false,"allow_unsafe_scripts":[]},"target":{"kind":"workspace"}}"#
+    );
+
+    // 2. Check (Package, custom safety + debug)
+    let mut scripts = Vec::new_in(a);
+    scripts.push(String::from_str_in("ring", a));
+    scripts.push(String::from_str_in("zstd-sys", a));
+    let check_pkg = Request::Check {
+        target: Target::package("blaze-api", a),
+        safety: SafetyPolicy { allow_unsafe_scripts: scripts, allow_all_unsafe: false },
+        debug: DebugOpts { stats: true, causal_parquet: true, plain: false },
+    };
+    round_trip_request(&check_pkg);
+
+    // 3. Build (JIT lazy, Bin without package, no out)
+    let build_jit_lazy = Request::Build {
+        target: Target::bin(None, "hello", a),
+        mode: CompileMode::Jit { eager: false },
+        out: None,
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts::NONE,
+    };
+    let json = round_trip_request(&build_jit_lazy);
+    assert_eq!(
+        json.as_str(),
+        r#"{"cmd":"build","debug":{"causal_parquet":false,"plain":false,"stats":false},"mode":{"eager":false,"kind":"jit"},"safety":{"allow_all_unsafe":false,"allow_unsafe_scripts":[]},"target":{"kind":"bin","name":"hello"}}"#
+    );
+
+    // 4. Build (JIT eager, Bin with package, explicit out)
+    let build_jit_eager = Request::Build {
+        target: Target::bin(Some("app"), "server", a),
+        mode: CompileMode::Jit { eager: true },
+        out: Some(String::from_str_in("dist/server", a)),
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts { stats: true, causal_parquet: false, plain: true },
+    };
+    round_trip_request(&build_jit_eager);
+
+    // 5. Build (ExperimentalAot opt_all=false and opt_all=true)
+    for opt_all in [false, true] {
+        let build_aot = Request::Build {
+            target: Target::package("demo", a),
+            mode: CompileMode::ExperimentalAot { opt_all },
+            out: Some(String::from_str_in("/tmp/demo", a)),
+            safety: SafetyPolicy { allow_unsafe_scripts: Vec::new_in(a), allow_all_unsafe: true },
+            debug: DebugOpts::NONE,
+        };
+        round_trip_request(&build_aot);
+    }
+
+    // 6. Run (with args)
+    let mut args = Vec::new_in(a);
+    args.push(String::from_str_in("--port", a));
+    args.push(String::from_str_in("8080", a));
+    let run_req = Request::Run {
+        target: Target::bin(Some("web"), "webd", a),
+        args,
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts::NONE,
+    };
+    round_trip_request(&run_req);
+
+    // 7. Test (Test target with and without package/filter)
+    let test_all = Request::Test {
+        target: Target::test(None, None, a),
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts::NONE,
+    };
+    round_trip_request(&test_all);
+
+    let test_filtered = Request::Test {
+        target: Target::test(Some("blaze-api"), Some("round_trip"), a),
+        safety: SafetyPolicy::strict_in(a),
+        debug: DebugOpts { stats: false, causal_parquet: false, plain: true },
+    };
+    round_trip_request(&test_filtered);
+
+    // 8. Why (all four WhyQuery variants)
+    round_trip_request(&Request::Why { query: WhyQuery::Summary { limit: 15 } });
+    round_trip_request(&Request::Why { query: WhyQuery::Top { limit: 5 } });
+    round_trip_request(&Request::Why { query: WhyQuery::Wasted { limit: 50 } });
+    round_trip_request(&Request::Why { query: WhyQuery::target("src/main.rs::main", a) });
+}
+
+#[test]
+fn minimal_wire_defaults_for_optional_fields() {
+    let a = heap();
+
+    // `check` with only `cmd` defaults target -> Workspace, safety -> strict, debug -> NONE.
+    let req = decode_request_json(r#"{"cmd":"check"}"#, a).expect("minimal check");
+    assert_eq!(
+        req,
+        Request::Check {
+            target: Target::Workspace,
+            safety: SafetyPolicy::strict_in(a),
+            debug: DebugOpts::NONE,
+        }
+    );
+
+    // `build` with `mode` (`eager` omitted -> false) defaults target/out/safety/debug.
+    let req = decode_request_json(r#"{"cmd":"build","mode":{"kind":"jit"}}"#, a)
+        .expect("minimal jit build");
+    assert_eq!(
+        req,
+        Request::Build {
+            target: Target::Workspace,
+            mode: CompileMode::Jit { eager: false },
+            out: None,
+            safety: SafetyPolicy::strict_in(a),
+            debug: DebugOpts::NONE,
+        }
+    );
+
+    // `build` with `experimental_aot` (`opt_all` omitted -> false) and explicit null `out`.
+    let req = decode_request_json(
+        r#"{"cmd":"build","mode":{"kind":"experimental_aot"},"out":null}"#,
+        a,
+    )
+    .expect("minimal aot build");
+    assert_eq!(
+        req,
+        Request::Build {
+            target: Target::Workspace,
+            mode: CompileMode::ExperimentalAot { opt_all: false },
+            out: None,
+            safety: SafetyPolicy::strict_in(a),
+            debug: DebugOpts::NONE,
+        }
+    );
+
+    // `why` summary with omitted `limit` defaults to DEFAULT_WHY_LIMIT.
+    let req = decode_request_json(r#"{"cmd":"why","query":{"kind":"summary"}}"#, a)
+        .expect("minimal why summary");
+    let expected: Request<blaze_own::Alloc<'_>> =
+        Request::Why { query: WhyQuery::Summary { limit: DEFAULT_WHY_LIMIT } };
+    assert_eq!(req, expected);
+}
+
+#[test]
+fn build_without_mode_is_refused() {
+    let (path, shape, msg) = expect_schema_err(r#"{"cmd":"build"}"#);
+    assert_eq!(path.as_str(), "mode");
+    assert_eq!(shape, Shape::Missing);
+    assert_eq!(msg.as_str(), "mode: missing");
+
+    // Even when target/safety/debug are present, omitting `mode` is refused.
+    let (path, shape, _) = expect_schema_err(
+        r#"{"cmd":"build","target":{"kind":"workspace"},"debug":{"stats":true}}"#,
+    );
+    assert_eq!(path.as_str(), "mode");
+    assert_eq!(shape, Shape::Missing);
+
+    // Null `mode` is also refused (expected map, found null).
+    let (path, shape, _) = expect_schema_err(r#"{"cmd":"build","mode":null}"#);
+    assert_eq!(path.as_str(), "mode");
+    assert_eq!(shape, Shape::Expected { expected: Kind::Map, found: Kind::Null });
+}
+
+#[test]
+fn illegal_compile_mode_combinations_are_refused() {
+    // `opt_all` on `jit` is strictly refused at path `mode`.
+    let (path, shape, msg) =
+        expect_schema_err(r#"{"cmd":"build","mode":{"kind":"jit","opt_all":true}}"#);
+    assert_eq!(path.as_str(), "mode");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "opt_all""#), "{msg}");
+    assert!(msg.as_str().contains(r#"known: "kind", "eager""#), "{msg}");
+
+    // `eager` on `experimental_aot` is strictly refused at path `mode`.
+    let (path, shape, msg) =
+        expect_schema_err(r#"{"cmd":"build","mode":{"kind":"experimental_aot","eager":true}}"#);
+    assert_eq!(path.as_str(), "mode");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "eager""#), "{msg}");
+    assert!(msg.as_str().contains(r#"known: "kind", "opt_all""#), "{msg}");
+
+    // Aliases like `"aot"` or `"release"` are strictly refused at path `mode.kind`.
+    let (path, shape, msg) = expect_schema_err(r#"{"cmd":"build","mode":{"kind":"aot"}}"#);
+    assert_eq!(path.as_str(), "mode.kind");
+    assert_eq!(shape, Shape::UnknownVariant);
+    assert!(msg.as_str().contains(r#"unknown variant "aot""#), "{msg}");
+    assert!(msg.as_str().contains(r#"known: "jit", "experimental_aot""#), "{msg}");
+}
+
+#[test]
+fn decode_compile_mode_json_for_build_opts() {
+    let a = heap();
+
+    let jit_default = decode_compile_mode_json(r#"{"kind":"jit"}"#, a).expect("jit default");
+    assert_eq!(jit_default, CompileMode::Jit { eager: false });
+    assert_eq!(encode_compile_mode_json(jit_default, a).as_str(), r#"{"eager":false,"kind":"jit"}"#);
+
+    let jit_eager =
+        decode_compile_mode_json(r#"{"kind":"jit","eager":true}"#, a).expect("jit eager");
+    assert_eq!(jit_eager, CompileMode::Jit { eager: true });
+
+    let aot_opt = decode_compile_mode_json(r#"{"kind":"experimental_aot","opt_all":true}"#, a)
+        .expect("aot opt_all");
+    assert_eq!(aot_opt, CompileMode::ExperimentalAot { opt_all: true });
+    assert_eq!(
+        encode_compile_mode_json(aot_opt, a).as_str(),
+        r#"{"kind":"experimental_aot","opt_all":true}"#
+    );
+
+    // Illegal combo on `--opts`: `opt_all` on `jit` is refused.
+    let err = decode_compile_mode_json(r#"{"kind":"jit","opt_all":false}"#, a)
+        .expect_err("opt_all on jit must fail");
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+    let rendered = format_in!(a, "{err}");
+    assert!(rendered.as_str().contains(r#"unknown field "opt_all""#), "{rendered}");
+}
+
+#[test]
+fn unknown_keys_and_illegal_variant_fields_refused_with_exact_paths() {
+    // Unknown top-level key on `check` (e.g., passing `mode` to `check`).
+    let (path, shape, msg) = expect_schema_err(r#"{"cmd":"check","mode":{"kind":"jit"}}"#);
+    assert_eq!(path.as_str(), "");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "mode""#), "{msg}");
+
+    // Unknown key inside `target` (e.g., `name` on `workspace`).
+    let (path, shape, msg) =
+        expect_schema_err(r#"{"cmd":"check","target":{"kind":"workspace","name":"foo"}}"#);
+    assert_eq!(path.as_str(), "target");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "name""#), "{msg}");
+
+    // Unknown key inside `safety`.
+    let (path, shape, msg) =
+        expect_schema_err(r#"{"cmd":"test","safety":{"allow_unsafe":true}}"#);
+    assert_eq!(path.as_str(), "safety");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "allow_unsafe""#), "{msg}");
+
+    // Unknown key inside `debug`.
+    let (path, shape, msg) = expect_schema_err(r#"{"cmd":"run","debug":{"verbose":true}}"#);
+    assert_eq!(path.as_str(), "debug");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+    assert!(msg.as_str().contains(r#"unknown field "verbose""#), "{msg}");
+
+    // `limit` is illegal on `why.target`, and `target` is illegal on `why.top`.
+    let (path, shape, _) =
+        expect_schema_err(r#"{"cmd":"why","query":{"kind":"target","target":"a.rs","limit":5}}"#);
+    assert_eq!(path.as_str(), "query");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+
+    let (path, shape, _) =
+        expect_schema_err(r#"{"cmd":"why","query":{"kind":"top","target":"a.rs"}}"#);
+    assert_eq!(path.as_str(), "query");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+
+    // `debug` or `target` on `why` is refused.
+    let (path, shape, _) =
+        expect_schema_err(r#"{"cmd":"why","query":{"kind":"summary"},"debug":{"stats":true}}"#);
+    assert_eq!(path.as_str(), "");
+    assert_eq!(shape, Shape::UnknownFields { count: 1 });
+
+    // Invalid command tag with typo hint.
+    let (path, shape, msg) = expect_schema_err(r#"{"cmd":"chekc"}"#);
+    assert_eq!(path.as_str(), "cmd");
+    assert_eq!(shape, Shape::UnknownVariant);
+    assert!(msg.as_str().contains(r#"did you mean "check"?"#), "{msg}");
+
+    // Nested element type error reports indexed dotted path.
+    let (path, shape, msg) =
+        expect_schema_err(r#"{"cmd":"check","safety":{"allow_unsafe_scripts":["ok",42]}}"#);
+    assert_eq!(path.as_str(), "safety.allow_unsafe_scripts[1]");
+    assert_eq!(shape, Shape::Expected { expected: Kind::Text, found: Kind::Int });
+    assert_eq!(msg.as_str(), "safety.allow_unsafe_scripts[1]: expected text, found integer");
+
+    // Negative `limit` is refused as out of range for `u32`.
+    let (path, shape, _) =
+        expect_schema_err(r#"{"cmd":"why","query":{"kind":"top","limit":-1}}"#);
+    assert_eq!(path.as_str(), "query.limit");
+    assert_eq!(shape, Shape::OutOfRange { ty: "u32" });
+}
+
+#[test]
+fn syntax_errors_and_duplicate_keys_are_refused() {
+    let a = heap();
+
+    let err = decode_request_json(r#"{"cmd":"check","cmd":"test"}"#, a)
+        .expect_err("duplicate key must fail");
+    assert!(err.is_syntax());
+    assert_eq!(err.path(), None);
+
+    let err = decode_request_json(r#"{"cmd":"check"} trailing"#, a)
+        .expect_err("trailing garbage must fail");
+    assert!(err.is_syntax());
+
+    let err = decode_request_json(r#"{bad json"#, a).expect_err("malformed json must fail");
+    assert!(err.is_syntax());
+}
+
+#[test]
+fn response_json_and_tab_round_trip() {
+    let a = heap();
+
+    let mut diags = Vec::new_in(a);
+    diags.push(Diagnostic {
+        severity: DiagnosticSeverity::Warning,
+        message: String::from_str_in("unused variable `x`", a),
+        code: Some(String::from_str_in("unused_variables", a)),
+        file: Some(String::from_str_in("src/lib.rs", a)),
+        line: Some(42),
+        column: Some(9),
+    });
+    diags.push(Diagnostic {
+        severity: DiagnosticSeverity::Note,
+        message: String::from_str_in("JIT warm-up cached", a),
+        code: None,
+        file: None,
+        line: None,
+        column: None,
+    });
+
+    let ok_resp = Response::Ok {
+        exit_code: 0,
+        diagnostics: diags,
+        artifact: Some(String::from_str_in(".blaze/out/hello", a)),
+        stdout: Some(String::from_str_in("hello\n", a)),
+        stderr: None,
+        tab: Some(String::from_str_in("[[root ms]; [src/lib.rs 3]]", a)),
+        stats: Some(CommandStats {
+            wall_ms: 14,
+            tasks_total: 120,
+            tasks_cached: 118,
+            tasks_executed: 2,
+            peak_rss_bytes: Some(64 * 1024 * 1024),
+        }),
+    };
+
+    let json = encode_response_json(&ok_resp, a);
+    let back = decode_response_json(json.as_str(), a).expect("decode ok response");
+    assert_eq!(back, ok_resp);
+
+    let tab = encode_response_tab(&ok_resp, a);
+    assert!(tab.as_str().contains("status:ok"), "tab: {}", tab.as_str());
+
+    let err_resp = Response::Err {
+        error: ResponseError {
+            code: String::from_str_in("decode_error", a),
+            message: String::from_str_in("mode: missing", a),
+            path: Some(String::from_str_in("mode", a)),
+        },
+        diagnostics: Vec::new_in(a),
+    };
+    let err_json = encode_response_json(&err_resp, a);
+    let err_back = decode_response_json(err_json.as_str(), a).expect("decode err response");
+    assert_eq!(err_back, err_resp);
+}

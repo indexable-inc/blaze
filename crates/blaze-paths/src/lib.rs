@@ -200,6 +200,7 @@ pub mod checkout {
     pub mod names {
         pub const AT: &str = "at";
         pub const ANSWER: &str = "answer";
+        pub const CAUSAL: &str = "causal.parquet";
         pub const FSEVENTS: &str = "fsevents";
         pub const GITIGNORE: &str = ".gitignore";
         pub const LAST: &str = "last";
@@ -217,6 +218,7 @@ pub mod checkout {
         pub const STATE: &ConstPath = ROOT_PATH;
         pub const AT: &ConstPath = &STATE.join(names::AT);
         pub const ANSWER: &ConstPath = &STATE.join(names::ANSWER);
+        pub const CAUSAL: &ConstPath = &STATE.join(names::CAUSAL);
         pub const FSEVENTS: &ConstPath = &STATE.join(names::FSEVENTS);
         pub const GITIGNORE: &ConstPath = &STATE.join(names::GITIGNORE);
         pub const LAST: &ConstPath = &STATE.join(names::LAST);
@@ -230,6 +232,7 @@ pub mod checkout {
     pub const STATE: &str = paths::STATE.as_str();
     pub const AT: &str = paths::AT.as_str();
     pub const ANSWER: &str = paths::ANSWER.as_str();
+    pub const CAUSAL: &str = paths::CAUSAL.as_str();
     pub const FSEVENTS: &str = paths::FSEVENTS.as_str();
     pub const GITIGNORE: &str = paths::GITIGNORE.as_str();
     pub const LAST: &str = paths::LAST.as_str();
@@ -335,6 +338,7 @@ mod tests {
     #[test]
     fn const_path_join_parent_and_file_name() {
         assert_eq!(ROOT, ".blaze");
+        assert_eq!(checkout::CAUSAL, ".blaze/causal.parquet");
         assert_eq!(checkout::PROFILE, ".blaze/profile.txt");
         assert_eq!(home::BINS_CURRENT, ".blaze/bins/current");
         assert_eq!(home::paths::BINS_CURRENT.file_name(), "current");

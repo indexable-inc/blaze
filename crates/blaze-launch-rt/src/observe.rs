@@ -821,15 +821,13 @@ pub fn restore_unwind_frames() -> usize {
 #[cfg(target_arch = "aarch64")]
 pub unsafe extern "C" fn unwind_raise_exception(exception: *mut core::ffi::c_void) -> core::ffi::c_int {
     let _ = restore_unwind_frames();
-    #[cfg(target_os = "macos")]
+    // SAFETY: `RTLD_DEFAULT` searches loaded images for the system's `_Unwind_RaiseException`.
     let raw = unsafe {
         blaze_sys::posix::thread::dlsym(
             blaze_sys::posix::thread::RTLD_DEFAULT,
             c"_Unwind_RaiseException".as_ptr(),
         )
     };
-    #[cfg(not(target_os = "macos"))]
-    let raw = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_RaiseException".as_ptr()) };
     if raw.is_null() {
         abort_process();
     }
@@ -848,7 +846,7 @@ pub unsafe extern "C" fn unwind_raise_exception(exception: *mut core::ffi::c_voi
 /// so **no host absolute path ever leaks into a [`blaze_run::postings::ReadName`]**.
 /// `CLOCK_MONOTONIC` / CPU clocks are `Rule::Own`; `CLOCK_REALTIME` marks `NotKept::Clock`.
 pub mod test_reads {
-    use core::ffi::{CStr, c_char, c_int};
+    use core::ffi::{CStr, c_char, c_int, c_uint};
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use blaze_core::lock::Lock;
@@ -860,6 +858,10 @@ pub mod test_reads {
     };
     use blaze_run::plan::NotKept;
     use blaze_run::result::Refusal;
+    use blaze_sys::posix::{io, proc, signal, types::clockid_t};
+    use blaze_sys::{Errno, Timespec};
+
+    use crate::libc_interpose;
 
     /// One checkout-relative or logical outside read recorded during a test run.
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -975,14 +977,17 @@ pub mod test_reads {
 
     fn set_errno(val: c_int) {
         #[cfg(target_os = "macos")]
-        // SAFETY: `__error()` returns a valid thread-local pointer to `errno`.
-        unsafe {
-            *libc::__error() = val;
+        {
+            let ptr = signal::errno_ptr();
+            // SAFETY: `errno_ptr()` returns a valid thread-local pointer to `errno`.
+            unsafe {
+                *ptr = val;
+            }
         }
         #[cfg(target_os = "linux")]
         // SAFETY: `__errno_location()` returns a valid thread-local pointer to `errno`.
         unsafe {
-            *libc::__errno_location() = val;
+            *signal::__errno_location() = val;
         }
     }
 
@@ -1020,30 +1025,26 @@ pub mod test_reads {
     }
 
     fn current_cwd(buf: &mut [u8; 4096]) -> Option<&str> {
-        // SAFETY: `buf` is a live writable stack buffer of 4096 bytes for `libc::getcwd`.
-        let ptr = unsafe { libc::getcwd(buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
+        // SAFETY: `buf` is a live writable stack buffer of 4096 bytes for `getcwd`.
+        let ptr = unsafe { libc_interpose::getcwd(buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `libc::getcwd` succeeded and NUL-terminated the buffer inside `buf`.
+        // SAFETY: `getcwd` succeeded and NUL-terminated the buffer inside `buf`.
         let cstr = unsafe { CStr::from_ptr(ptr) };
         cstr.to_str().ok()
     }
 
     fn dirfd_path(dirfd: c_int, buf: &mut [u8; 4096]) -> Option<&str> {
-        if dirfd == libc::AT_FDCWD {
+        if dirfd == io::CWD.raw() {
             return current_cwd(buf);
         }
         #[cfg(target_os = "macos")]
         {
-            // `F_GETPATH` writes at most `MAXPATHLEN` (1024) bytes; `buf` is 4096 bytes.
-            // SAFETY: `buf` is a live writable 4096-byte buffer (>= MAXPATHLEN).
-            if unsafe { libc::fcntl(dirfd, libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
-                return None;
-            }
-            // SAFETY: `fcntl(F_GETPATH)` succeeded and NUL-terminated the path in `buf`.
-            let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
-            cstr.to_str().ok()
+            let mut path_buf = [0u8; proc::PATH_MAX as usize];
+            let len = io::fcntl_getpath(blaze_sys::Fd::new(dirfd), &mut path_buf).ok()?;
+            buf.get_mut(..len)?.copy_from_slice(path_buf.get(..len)?);
+            core::str::from_utf8(buf.get(..len)?).ok()
         }
         #[cfg(target_os = "linux")]
         {
@@ -1073,21 +1074,8 @@ pub mod test_reads {
                 n_written += 1;
             }
             *proc_path.get_mut(n_written)? = 0;
-            // SAFETY: `proc_path` is NUL-terminated and `buf` is a live writable 4096-byte buffer.
-            let n = unsafe {
-                libc::readlink(
-                    proc_path.as_ptr().cast::<c_char>(),
-                    buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len().saturating_sub(1),
-                )
-            };
-            if n <= 0 {
-                return None;
-            }
-            let Ok(len) = usize::try_from(n) else {
-                return None;
-            };
-            let slice = buf.get(..len)?;
+            let cstr = CStr::from_bytes_until_nul(&proc_path).ok()?;
+            let slice = io::readlink(blaze_sys::Path::new(cstr), buf).ok()?;
             core::str::from_utf8(slice).ok()
         }
     }
@@ -1142,34 +1130,34 @@ pub mod test_reads {
     }
 
     fn access_of_oflag(oflag: c_int) -> Access {
-        let mode = oflag & libc::O_ACCMODE;
-        let writes = mode != libc::O_RDONLY
-            || (oflag & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0;
+        let mode = oflag & io::O_ACCMODE;
+        let write_bits = (io::OpenFlags::CREATE | io::OpenFlags::TRUNCATE | io::OpenFlags::APPEND).bits() as c_int;
+        let writes = mode != (io::OpenFlags::READ.bits() as c_int) || (oflag & write_bits) != 0;
         if writes { Access::Write } else { Access::Read }
     }
 
     /// Classifies a POSIX `clockid_t` into [`blaze_run::oscall::Clock`].
-    pub fn classify_clock_id(clk_id: libc::clockid_t) -> Clock {
+    pub fn classify_clock_id(clk_id: clockid_t) -> Clock {
         #[cfg(target_os = "macos")]
         {
             match clk_id {
-                libc::CLOCK_MONOTONIC
-                | libc::CLOCK_MONOTONIC_RAW
-                | libc::CLOCK_MONOTONIC_RAW_APPROX
-                | libc::CLOCK_UPTIME_RAW
-                | libc::CLOCK_UPTIME_RAW_APPROX => Clock::Monotonic,
-                libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => Clock::Cpu,
+                io::CLOCK_MONOTONIC
+                | io::CLOCK_MONOTONIC_RAW
+                | io::CLOCK_MONOTONIC_RAW_APPROX
+                | io::CLOCK_UPTIME_RAW
+                | io::CLOCK_UPTIME_RAW_APPROX => Clock::Monotonic,
+                io::CLOCK_PROCESS_CPUTIME_ID | io::CLOCK_THREAD_CPUTIME_ID => Clock::Cpu,
                 _ => Clock::Wall,
             }
         }
         #[cfg(target_os = "linux")]
         {
             match clk_id {
-                libc::CLOCK_MONOTONIC
-                | libc::CLOCK_MONOTONIC_RAW
-                | libc::CLOCK_MONOTONIC_COARSE
-                | libc::CLOCK_BOOTTIME => Clock::Monotonic,
-                libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => Clock::Cpu,
+                io::CLOCK_MONOTONIC
+                | io::CLOCK_MONOTONIC_RAW
+                | io::CLOCK_MONOTONIC_COARSE
+                | io::CLOCK_BOOTTIME => Clock::Monotonic,
+                io::CLOCK_PROCESS_CPUTIME_ID | io::CLOCK_THREAD_CPUTIME_ID => Clock::Cpu,
                 _ => Clock::Wall,
             }
         }
@@ -1186,18 +1174,18 @@ pub mod test_reads {
         mut args: ...
     ) -> c_int {
         let access = access_of_oflag(oflag);
-        if observe_c_path_at(libc::AT_FDCWD, path, |at| Op::Open { at, access }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Open { at, access }) == Allowed::Stop {
+            set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        if (oflag & libc::O_CREAT) != 0 {
+        if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
             // SAFETY: POSIX requires a `mode_t` (promoted to `c_uint`) variadic argument when `O_CREAT` is set.
-            let mode: libc::c_uint = unsafe { args.next_arg() };
-            // SAFETY: forwards validated arguments to libc `open`.
-            unsafe { libc::open(path, oflag, mode) }
+            let mode: c_uint = unsafe { args.next_arg() };
+            // SAFETY: forwards validated arguments to C-library `open`.
+            unsafe { libc_interpose::open(path, oflag, mode) }
         } else {
-            // SAFETY: forwards validated arguments to libc `open`.
-            unsafe { libc::open(path, oflag) }
+            // SAFETY: forwards validated arguments to C-library `open`.
+            unsafe { libc_interpose::open(path, oflag) }
         }
     }
 
@@ -1214,17 +1202,17 @@ pub mod test_reads {
     ) -> c_int {
         let access = access_of_oflag(oflag);
         if observe_c_path_at(dirfd, path, |at| Op::Open { at, access }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+            set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        if (oflag & libc::O_CREAT) != 0 {
+        if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
             // SAFETY: POSIX requires a `mode_t` (promoted to `c_uint`) variadic argument when `O_CREAT` is set.
-            let mode: libc::c_uint = unsafe { args.next_arg() };
-            // SAFETY: forwards validated arguments to libc `openat`.
-            unsafe { libc::openat(dirfd, path, oflag, mode) }
+            let mode: c_uint = unsafe { args.next_arg() };
+            // SAFETY: forwards validated arguments to C-library `openat`.
+            unsafe { libc_interpose::openat(dirfd, path, oflag, mode) }
         } else {
-            // SAFETY: forwards validated arguments to libc `openat`.
-            unsafe { libc::openat(dirfd, path, oflag) }
+            // SAFETY: forwards validated arguments to C-library `openat`.
+            unsafe { libc_interpose::openat(dirfd, path, oflag) }
         }
     }
 
@@ -1233,13 +1221,13 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `stat(const char *path, struct stat *buf)`.
-    pub unsafe extern "C" fn observe_stat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-        if observe_c_path_at(libc::AT_FDCWD, path, |at| Op::Stat { at }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+    pub unsafe extern "C" fn observe_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
+        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) == Allowed::Stop {
+            set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        // SAFETY: forwards caller's arguments to libc `stat`.
-        unsafe { libc::stat(path, buf) }
+        // SAFETY: forwards caller's arguments to C-library `stat`.
+        unsafe { libc_interpose::stat(path, buf) }
     }
 
     /// Recording wrapper for `lstat(2)`.
@@ -1247,13 +1235,13 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `lstat(const char *path, struct stat *buf)`.
-    pub unsafe extern "C" fn observe_lstat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-        if observe_c_path_at(libc::AT_FDCWD, path, |at| Op::Stat { at }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+    pub unsafe extern "C" fn observe_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
+        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) == Allowed::Stop {
+            set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        // SAFETY: forwards caller's arguments to libc `lstat`.
-        unsafe { libc::lstat(path, buf) }
+        // SAFETY: forwards caller's arguments to C-library `lstat`.
+        unsafe { libc_interpose::lstat(path, buf) }
     }
 
     /// Recording wrapper for `fstatat(2)`.
@@ -1264,15 +1252,15 @@ pub mod test_reads {
     pub unsafe extern "C" fn observe_fstatat(
         dirfd: c_int,
         path: *const c_char,
-        buf: *mut libc::stat,
+        buf: *mut proc::stat,
         flags: c_int,
     ) -> c_int {
         if observe_c_path_at(dirfd, path, |at| Op::Stat { at }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+            set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        // SAFETY: forwards caller's arguments to libc `fstatat`.
-        unsafe { libc::fstatat(dirfd, path, buf, flags) }
+        // SAFETY: forwards caller's arguments to C-library `fstatat`.
+        unsafe { libc_interpose::fstatat(dirfd, path, buf, flags) }
     }
 
     /// Recording wrapper for `opendir(3)`.
@@ -1280,13 +1268,13 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `opendir(const char *path)`.
-    pub unsafe extern "C" fn observe_opendir(path: *const c_char) -> *mut libc::DIR {
-        if observe_c_path_at(libc::AT_FDCWD, path, |at| Op::ReadDir { at }) == Allowed::Stop {
-            set_errno(libc::EPERM);
+    pub unsafe extern "C" fn observe_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
+        if observe_c_path_at(io::CWD.raw(), path, |at| Op::ReadDir { at }) == Allowed::Stop {
+            set_errno(c_int::from(Errno::Perm.raw()));
             return core::ptr::null_mut();
         }
-        // SAFETY: forwards caller's `path` to libc `opendir`.
-        let dirp = unsafe { libc::opendir(path) };
+        // SAFETY: forwards caller's `path` to C-library `opendir`.
+        let dirp = unsafe { libc_interpose::opendir(path) };
         if !dirp.is_null()
             && let Some(_reentry) = ReentryGuard::try_enter()
         {
@@ -1311,7 +1299,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `readdir(DIR *dirp)`.
-    pub unsafe extern "C" fn observe_readdir(dirp: *mut libc::DIR) -> *mut libc::dirent {
+    pub unsafe extern "C" fn observe_readdir(dirp: *mut libc_interpose::DIR) -> *mut libc_interpose::dirent {
         if !dirp.is_null()
             && let Some(_reentry) = ReentryGuard::try_enter()
         {
@@ -1322,8 +1310,8 @@ pub mod test_reads {
                 let _ = rec.record_op(Op::UnseenDescriptor);
             }
         }
-        // SAFETY: forwards caller's `dirp` to libc `readdir`.
-        unsafe { libc::readdir(dirp) }
+        // SAFETY: forwards caller's `dirp` to C-library `readdir`.
+        unsafe { libc_interpose::readdir(dirp) }
     }
 
     /// Recording wrapper for `closedir(3)` to keep tracked `DIR*` handles bounded.
@@ -1331,7 +1319,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `closedir(DIR *dirp)`.
-    pub unsafe extern "C" fn observe_closedir(dirp: *mut libc::DIR) -> c_int {
+    pub unsafe extern "C" fn observe_closedir(dirp: *mut libc_interpose::DIR) -> c_int {
         if !dirp.is_null()
             && let Some(_reentry) = ReentryGuard::try_enter()
         {
@@ -1342,8 +1330,8 @@ pub mod test_reads {
                 rec.open_dirs.remove_swap(pos);
             }
         }
-        // SAFETY: forwards caller's `dirp` to libc `closedir`.
-        unsafe { libc::closedir(dirp) }
+        // SAFETY: forwards caller's `dirp` to C-library `closedir`.
+        unsafe { libc_interpose::closedir(dirp) }
     }
 
     /// Recording wrapper for `getenv(3)`.
@@ -1368,8 +1356,8 @@ pub mod test_reads {
                 }
             }
         }
-        // SAFETY: forwards caller's `name` to libc `getenv`.
-        unsafe { libc::getenv(name) }
+        // SAFETY: forwards caller's `name` to POSIX `getenv`.
+        unsafe { proc::getenv(name) }
     }
 
     /// Recording wrapper for `clock_gettime(2)`. Allows `CLOCK_MONOTONIC` and CPU clocks
@@ -1379,8 +1367,8 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `clock_gettime(clockid_t clk_id, struct timespec *tp)`.
     pub unsafe extern "C" fn observe_clock_gettime(
-        clk_id: libc::clockid_t,
-        tp: *mut libc::timespec,
+        clk_id: clockid_t,
+        tp: *mut Timespec,
     ) -> c_int {
         if let Some(_reentry) = ReentryGuard::try_enter() {
             let mut guard = RECORDER.lock();
@@ -1388,8 +1376,8 @@ pub mod test_reads {
                 let _ = rec.record_op(Op::Clock(classify_clock_id(clk_id)));
             }
         }
-        // SAFETY: forwards caller's arguments to libc `clock_gettime`.
-        unsafe { libc::clock_gettime(clk_id, tp) }
+        // SAFETY: forwards caller's arguments to C-library `clock_gettime`.
+        unsafe { libc_interpose::clock_gettime(clk_id, tp) }
     }
 
     /// Resolves a C symbol name to its sandboxed test-read wrapper address for `run_mode::Bind`.
@@ -2070,7 +2058,8 @@ mod tests {
         events.clear();
         let sys_ptr = f_sys(384, 8);
         assert!(!sys_ptr.is_null());
-        unsafe { libc::free(sys_ptr.cast()) };
+        // SAFETY: `sys_ptr` came from `malloc` inside `system_like_alloc` above.
+        unsafe { crate::libc_interpose::free(sys_ptr.cast()) };
 
         ring.drain(64, |e| {
             if e.thread == my_tid {
@@ -2146,20 +2135,23 @@ mod tests {
 
         // 1. Pure checkout-relative reads + CLOCK_MONOTONIC + TMPDIR stay kept with zero host paths!
         install_test_recorder(&root_str, &temp_str, &[]);
-        // SAFETY: valid NUL-terminated paths and stack-allocated `stat`/`timespec` structs.
+        // SAFETY: valid NUL-terminated paths and stack-allocated `stat`/`Timespec` structs.
         unsafe {
-            let fd = observe_open(file_a_c.as_ptr(), libc::O_RDONLY);
+            use blaze_sys::Timespec;
+            use blaze_sys::posix::{io, proc};
+            let rdonly = io::OpenFlags::READ.bits() as core::ffi::c_int;
+            let fd = observe_open(file_a_c.as_ptr(), rdonly);
             if fd >= 0 {
-                libc::close(fd);
+                let _ = io::close(io::OwnedFd::from_raw(fd));
             }
-            let fd2 = observe_openat(libc::AT_FDCWD, file_a_c.as_ptr(), libc::O_RDONLY);
+            let fd2 = observe_openat(io::CWD.raw(), file_a_c.as_ptr(), rdonly);
             if fd2 >= 0 {
-                libc::close(fd2);
+                let _ = io::close(io::OwnedFd::from_raw(fd2));
             }
-            let mut st: libc::stat = core::mem::zeroed();
+            let mut st = proc::stat::zeroed();
             let _ = observe_stat(file_a_c.as_ptr(), &mut st);
             let _ = observe_lstat(file_a_c.as_ptr(), &mut st);
-            let _ = observe_fstatat(libc::AT_FDCWD, file_a_c.as_ptr(), &mut st, 0);
+            let _ = observe_fstatat(io::CWD.raw(), file_a_c.as_ptr(), &mut st, 0);
             let dirp = observe_opendir(fixtures_c.as_ptr());
             if !dirp.is_null() {
                 let _ = observe_readdir(dirp);
@@ -2167,8 +2159,8 @@ mod tests {
             }
             let _ = observe_getenv(env_c.as_ptr());
             let _ = observe_getenv(tmpdir_c.as_ptr());
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            let _ = observe_clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            let mut ts = Timespec::ZERO;
+            let _ = observe_clock_gettime(io::CLOCK_MONOTONIC, &mut ts);
         }
         let Some(report) = finish_test_recorder() else { panic!("expected TestReadReport") };
         assert_eq!(report.keep, Ok(()), "checkout-relative reads + CLOCK_MONOTONIC must stay kept");
@@ -2196,11 +2188,13 @@ mod tests {
 
         // 2. CLOCK_REALTIME marks NotKept::Clock, and open(O_WRONLY) in checkout is refused!
         install_test_recorder(&root_str, &temp_str, &[]);
-        // SAFETY: valid local `timespec` and NUL-terminated path.
+        // SAFETY: valid local `Timespec` and NUL-terminated path.
         let write_rc = unsafe {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            let _ = observe_clock_gettime(libc::CLOCK_REALTIME, &mut ts);
-            observe_open(file_a_c.as_ptr(), libc::O_WRONLY)
+            use blaze_sys::Timespec;
+            use blaze_sys::posix::io;
+            let mut ts = Timespec::ZERO;
+            let _ = observe_clock_gettime(io::CLOCK_REALTIME, &mut ts);
+            observe_open(file_a_c.as_ptr(), io::OpenFlags::WRITE.bits() as core::ffi::c_int)
         };
         assert_eq!(write_rc, -1, "write inside checkout must be refused");
         let Some(impure) = finish_test_recorder() else { panic!("expected impure report") };

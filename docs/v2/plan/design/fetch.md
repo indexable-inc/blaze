@@ -81,8 +81,8 @@ file is written once, straight into the record (`Builder::append`, `Builder::slo
 of one key write equal bytes.
 
 Where it lives (decided by the coordinator, 2026-11-16 05:05; blaze-cli fetch.rs `SOURCES`): a source record is content-addressed and the same for every project, so it is in the
-user's shared store, `<home>/.blaze/v2/sources/<64 hex key>`, beside the toolchain shelf
-`<home>/.blaze/v2/toolchain/`, never under the project. A second checkout or worktree of the
+user's shared store, `<home>/.blaze/sources/<64 hex key>`, beside the toolchain shelf
+`<home>/.blaze/toolchain/`, never under the project. A second checkout or worktree of the
 same project fetches nothing and writes only its own small records. The home is a passed value
 (rule 75), so tests give a temp folder. Two commands may fetch one unit at once: each writes a
 temporary name and renames whole bytes onto the key, so both write equal bytes under one name.
@@ -206,7 +206,7 @@ is named by `Skip` and stops the command with that name (rule 3).
 **Where bytes come from, cheapest first.** Each place is tried in this order; every byte is checked
 against the key before it is trusted, and a unit no place gives fails naming every place tried
 (`local::Tried`), never skipped and never handed to another tool:
-1. The machine's sources store, `<home>/.blaze/v2/sources/<64 hex key>`: one record a package
+1. The machine's sources store, `<home>/.blaze/sources/<64 hex key>`: one record a package
    (`BLZFPK05`), written once, verified once a boot (the machine store's boot rule), then mapped.
 2. Another tool's archive of the same bytes: cargo's `<cargo home>/registry/cache/<crates.io
    folder>/<name>-<version>.crate`. Its SHA-256 is compared with the lock's before one byte is
@@ -227,10 +227,10 @@ record vouches for it, so a deleted file is made again, never a wedge.
 checked signatures and bodies, keyed by the package's source key plus features, cfg, target and
 the toolchain (rule 21), and kept in the machine's own content-deduplicated store, so a new
 checkout finds them by key. Publishing and fetching them is an option, built, off unless chosen:
-a registry package's records are public (bottom.md section 10), go to `v2/shared` and CI seals
+a registry package's records are public (bottom.md section 10), go to `~/.blaze/shared` and CI seals
 them into the bucket; a fetched record is checked against its signed statement, its digest and
 the size limits before it is mapped (remote-read.md "Trust"). Private code (members, path, git,
-private registries) never leaves `v2/own` or the checkout.
+private registries) never leaves `~/.blaze/own` or the checkout.
 
 **`blaze check` on three machines.** Never seen the package: the graph task wants each level's
 packages at once; each is adopted from cargo's archive or fetched, overlapping up to the in-flight

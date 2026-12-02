@@ -42,7 +42,7 @@ again, and a change to one is a change to what blaze expects.
 
 ### Timing
 
-Nothing here gates; a build's profile answers why a build was slow (`.blaze/v2/profile.txt`,
+Nothing here gates; a build's profile answers why a build was slow (`.blaze/profile.txt`,
 `--stats`). `counters.py` is how every harness counts instructions and cycles
 (Linux's `perf_event_open`, macOS's `proc_pid_rusage`), null with the reason where it cannot.
 `memory.py` is how every harness measures memory: `memory.run` runs a command and returns its
@@ -88,7 +88,7 @@ job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)
 | `blaze.yaml` (`scripts`) | every change | `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (as `just lint`), no Python: the agent rules, the docs, `rustcsites`, `changed`, the invariants, the Lean sources, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts |
 | `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](v2/plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
-| `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze/v2`): `blaze check . --stats` and `blaze test . --stats` |
+| `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze`): `blaze check . --stats` and `blaze test . --stats` |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
 | `fmt.yaml` | push to main | `blaze fmt --all` with the release `.github/blaze-version` names, and a commit `fmt` when it changed a file |
 | `llvm.yaml` | a change of its recipe, by hand | the pinned LLVM (`pins/llvm.json`) built for each target by `.github/scripts/llvm.py` on hosted runners, and put into R2 (`.github/scripts/r2.py`) |
@@ -153,7 +153,7 @@ until ix has x86-64 capacity.
   site (Cloudflare's).
 
 Every warm ix runner is a fork of the snapshot of the last green job on main with the same
-labels, its disk included: the checkout and `$HOME/.blaze/v2` (store, toolchain shelf, and sources). No swap is
+labels, its disk included: the checkout and `$HOME/.blaze` (store, toolchain shelf, and sources). No swap is
 made on ix: its scrub
 refuses to snapshot a machine with swap on. The image is Ubuntu 24.04 with build-essential, git,
 gh, jq, python3 and Nix, and lacks some of what a hosted image has: `.github/actions/rustup`

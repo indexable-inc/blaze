@@ -71,6 +71,12 @@ pub use crate::linux::task::{chdir, execve, execve_raw, fork, pause};
 #[cfg(target_os = "macos")]
 pub use crate::macos::cold::getenv;
 
+/// `unsetenv(name)` (stdlib.h), from the table of calls found at first use on macOS: removes
+/// `name` from the process environment; returns 0 on success or -1 and sets `errno`.
+/// replaces libc::unsetenv
+#[cfg(target_os = "macos")]
+pub use crate::macos::cold::unsetenv;
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     /// `char *getenv(const char *name)` (stdlib.h): returns a pointer to the environment value
@@ -80,6 +86,14 @@ unsafe extern "C" {
     #[blaze::noalloc(trusted = "POSIX getenv C query")]
     #[blaze::nopanic(trusted = "POSIX getenv C query")]
     pub fn getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
+
+    /// `int unsetenv(const char *name)` (stdlib.h): removes `name` from the process environment;
+    /// returns 0 on success or -1 and sets `errno`. Declaration only (never called from
+    /// blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::unsetenv
+    #[blaze::noalloc(trusted = "POSIX unsetenv C call")]
+    #[blaze::nopanic(trusted = "POSIX unsetenv C call")]
+    pub fn unsetenv(name: *const core::ffi::c_char) -> c_int;
 }
 
 /// `chdir`: the working directory made `path`. Used by a spawned child between its fork and

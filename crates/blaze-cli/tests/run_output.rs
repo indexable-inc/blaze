@@ -466,3 +466,65 @@ fn build_default_jit_refuses_compile_error_without_emitting_binary() {
     assert!(!out_bin.exists(), "compile error must not emit an executable at {}", out_bin.display());
     cleanup(&base);
 }
+
+#[test]
+fn build_default_jit_compile_all_walks_without_aot_link_and_runs_launcher() {
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
+    let base = fresh_home("build_jit_compile_all", true);
+    let home = base.join("home");
+    let dir = base.join("checkouts/3-hello");
+    copy_file(&ladder.join("Cargo.toml"), &dir.join("Cargo.toml"));
+    copy_file(&ladder.join("src/main.rs"), &dir.join("src/main.rs"));
+
+    let out_bin = base.join("out/hello-jit-compile-all");
+    let mut cmd = blaze_cmd(&dir, &home);
+    cmd.args(["build", "--compile-all", "--stats", "-o"]).arg(&out_bin);
+    let built = run_with_deadline(cmd, "blaze build --compile-all 3-hello", secs(120));
+    let stdout = utf8(&built.stdout);
+    let stderr = utf8(&built.stderr);
+    assert_eq!(built.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("jit-on-call"), "expected JIT launcher summary without --aot-experimental: {stdout}");
+    assert!(stderr.contains("mode=jit-on-call"), "expected jit-on-call stats: {stderr}");
+    assert!(stderr.contains("stubs=0"), "expected zero stubs reported in stats: {stderr}");
+    assert!(!stderr.contains("lto phases:"), "default --compile-all must run zero ThinLTO: {stderr}");
+    assert!(!stderr.contains("link phases:"), "default --compile-all must run zero AOT linking: {stderr}");
+    assert!(out_bin.is_file(), "JIT launcher missing at {}", out_bin.display());
+    let mode = std::fs::metadata(&out_bin).expect("metadata").permissions().mode();
+    assert_ne!(mode & 0o111, 0, "JIT launcher at {} is not executable (mode {mode:#o})", out_bin.display());
+    assert!(
+        !out_bin.with_file_name("hello-jit-compile-all.blaze-slots").exists(),
+        "default --compile-all must not emit AOT .blaze-slots sidecar"
+    );
+
+    // Execute the emitted JIT launcher directly with a cleared environment.
+    let mut run_cmd = Command::new(&out_bin);
+    run_cmd.env_clear();
+    let ran = run_with_deadline(run_cmd, "run hello-jit-compile-all", secs(60));
+    assert_eq!(ran.status.code(), Some(0), "stderr: {}", utf8(&ran.stderr));
+    assert_eq!(utf8(&ran.stdout), "hello\n");
+
+    // `blaze build --compile-all --aot-experimental` is refused cleanly (zero overlap/aliases).
+    let mut conflict = blaze_cmd(&dir, &home);
+    conflict.args(["build", "--compile-all", "--aot-experimental"]);
+    let conflicted = run_with_deadline(conflict, "blaze build --compile-all --aot-experimental", secs(60));
+    let conflict_err = utf8(&conflicted.stderr);
+    assert_ne!(
+        conflicted.status.code(),
+        Some(0),
+        "blaze build --compile-all --aot-experimental must fail: {conflict_err}"
+    );
+    assert!(
+        conflict_err.contains("--compile-all") && conflict_err.contains("--aot-experimental"),
+        "unexpected conflict refusal: {conflict_err}"
+    );
+
+    // `blaze check --compile-all` is refused cleanly and points to `blaze build`.
+    let mut chk = blaze_cmd(&dir, &home);
+    chk.args(["check", "--compile-all"]);
+    let checked = run_with_deadline(chk, "blaze check --compile-all", secs(60));
+    let chk_err = utf8(&checked.stderr);
+    assert_ne!(checked.status.code(), Some(0), "blaze check --compile-all must fail: {chk_err}");
+    assert!(chk_err.contains("--compile-all") && chk_err.contains("`blaze build`"), "unexpected refusal: {chk_err}");
+
+    cleanup(&base);
+}

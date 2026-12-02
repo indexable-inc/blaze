@@ -3272,7 +3272,7 @@ enum CallMode {
 
 fn conv_llvm(conv_byte: u8, inst: Option<u32>) -> Result<&'static str, LowerError> {
     match Conv::from_byte(conv_byte) {
-        Some(Conv::C | Conv::Wasm) => Ok("ccc"),
+        Some(Conv::C) => Ok("ccc"),
         Some(Conv::SysV64) => Ok("x86_64_sysvcc"),
         Some(Conv::Win64) => Ok("win64cc"),
         Some(Conv::Aapcs) => Ok("arm_aapcscc"),

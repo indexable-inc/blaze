@@ -139,6 +139,8 @@ pub(crate) fn macro_subjects<'g>(graph: &'g blaze_unit_graph::UnitGraph<'_>) -> 
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
 const MACRO_FILES_FACT_TAG: u16 = 2;
 const DEP_PROBES_FACT_TAG: u16 = 3;
+const SAFETY_POLICY_FACT_TAG: u16 = 4;
+const SAFETY_POLICY_DOMAIN: &str = "blaze-cli macro crate safety policy 1";
 
 /// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] in snapshot `'s`, folding
 /// the explicit [`CoarseDigest`] unit-graph source through [`Tracked`].
@@ -208,6 +210,39 @@ pub(crate) fn part_source_with_files(graph_source: ContentId, macro_files_digest
     let coarse_graph = CoarseDigest::new(graph_source);
     scope(|snap| {
         let proof = seal_part_source_with_files(snap, coarse_graph, macro_files_digest, subject);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
+}
+
+/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] folding the resolved
+/// per-unit `allowlisted` policy bit (never free-form `reason` prose, rule 21).
+pub(crate) fn seal_part_source_with_safety_policy<'s>(
+    snap: Snapshot<'s>,
+    base_source: ContentId,
+    subject: ContentId,
+    allowlisted: bool,
+) -> KeyProof<'s, MacroGrain> {
+    let policy_digest = ContentId::of(SAFETY_POLICY_DOMAIN, &[u8::from(allowlisted)]);
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), base_source);
+    let _ = tracked.read(SAFETY_POLICY_FACT_TAG, subject, |_| ((), policy_digest));
+    tracked.seal(base_source)
+}
+
+/// Folds the resolved per-unit `allowlisted` policy bit into a proc-macro `MacroModule` task
+/// source (rule 21): ignores free-form `reason` prose, and leaves non-allowlisted units at
+/// `base_source` so toggling an allowlist entry invalidates ONLY that unit's `MacroModule` task.
+pub(crate) fn part_source_with_safety_policy(
+    base_source: ContentId,
+    subject: ContentId,
+    allowlisted: bool,
+) -> ContentId {
+    if !allowlisted {
+        return base_source;
+    }
+    scope(|snap| {
+        let proof = seal_part_source_with_safety_policy(snap, base_source, subject, true);
         let key = proof.key();
         proof.discard();
         key
@@ -431,7 +466,45 @@ pub(crate) fn run<'b>(
         }
     };
     let identity = &listed.identity;
-    match identity.with_id(|id| find_module(&modules, id)) {
+    let allowlisted = compile.is_some_and(|inputs| {
+        inputs.unsafe_scripts.allows_unit(
+            identity.package.as_str(),
+            identity.version.as_str(),
+            blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+        )
+    });
+    let found = match identity.with_id(|id| find_module(&modules, id)) {
+        Ok((key, wasm_sha256)) => {
+            let record_dir = modules.join("proc-macro/modules").join(&key);
+            if !allowlisted
+                && crate::native_module_compile::cached_module_is_allowlisted_unsafe(&record_dir)
+            {
+                if compile.is_none() {
+                    let words = bstd::mem::format_in!(
+                        held,
+                        "refused cached `allowlisted-unsafe` proc-macro `{}` v{}: no longer allowlisted; add `{}` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml or pass `--allow-unsafe-script={}`",
+                        identity.package,
+                        identity.version,
+                        identity.package,
+                        identity.package,
+                    );
+                    return Ok(Did::FailedSaying(
+                        refused("proc-macro uses `unsafe` without an explicit allowlist entry"),
+                        held_str(words.as_str(), held),
+                    ));
+                }
+                Err(ModuleError::Missing {
+                    name: identity.package.clone(),
+                    version: identity.version.clone(),
+                    key,
+                })
+            } else {
+                Ok((key, wasm_sha256))
+            }
+        }
+        other => other,
+    };
+    match found {
         Ok((_key, wasm_sha256)) => {
             let mut made = Made::new_in(name, held);
             made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.as_bytes());
@@ -453,17 +526,23 @@ pub(crate) fn run<'b>(
                         return Ok(Did::Done(made));
                     }
                     Err(why) => {
-                        let words = bstd::mem::format_in!(
-                            held,
-                            "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
-                        );
+                        let words = if why.is_unsafe_refusal() {
+                            bstd::mem::format_in!(held, "{why}")
+                        } else {
+                            bstd::mem::format_in!(
+                                held,
+                                "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+                            )
+                        };
                         if why.is_hole() {
                             return Ok(Did::Hole(
                                 refused("the host sysroot/module store could not be read"),
                                 held_str(words.as_str(), held),
                             ));
                         }
-                        let what = if why.is_tier2() {
+                        let what = if why.is_unsafe_refusal() {
+                            "proc-macro uses `unsafe` without an explicit allowlist entry"
+                        } else if why.is_tier2() {
                             "proc-macro requires unsupported native/host build features"
                         } else {
                             "proc-macro native self-compilation failed"
@@ -531,6 +610,15 @@ mod tracked_key_tests {
             assert_eq!(p2.read_count(), 2);
             assert_eq!(p2.key(), wf_a);
             p2.discard();
+
+            let s_denied = super::part_source_with_safety_policy(wf_a, sub, false);
+            let s_allowed = super::part_source_with_safety_policy(wf_a, sub, true);
+            assert_eq!(s_denied, wf_a);
+            assert_ne!(s_denied, s_allowed);
+            let p3 = super::seal_part_source_with_safety_policy(snap, wf_a, sub, true);
+            assert_eq!(p3.read_count(), 1);
+            assert_eq!(p3.key(), s_allowed);
+            p3.discard();
         });
     }
 }

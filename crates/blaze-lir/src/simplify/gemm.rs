@@ -191,9 +191,8 @@ const fn conv_byte(c: Conv) -> u8 {
         Conv::SysV64 => 1,
         Conv::Win64 => 2,
         Conv::Aapcs => 3,
-        Conv::Wasm => 4,
-        Conv::PreserveMost => 5,
-        Conv::BlazeResult => 6,
+        Conv::PreserveMost => 4,
+        Conv::BlazeResult => 5,
     }
 }
 

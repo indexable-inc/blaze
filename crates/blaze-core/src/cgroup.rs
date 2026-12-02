@@ -681,7 +681,7 @@ pub(crate) fn kernel() -> String {
     };
     let release: Vec<u8> =
         // alloc: only for an error's message.
-        name.release.iter().take_while(|&&it| it != 0).map(|&it| it as u8).collect();
+        name.release.iter().take_while(|&&it| it != 0).copied().collect();
     // alloc: only for an error's message.
     String::from_utf8_lossy(&release).into_owned()
 }

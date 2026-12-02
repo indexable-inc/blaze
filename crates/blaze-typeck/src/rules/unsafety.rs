@@ -186,6 +186,43 @@ pub fn check_body_unsafe_policy<'a>(
     }
 }
 
+/// Zero-allocation closure-verification helper over a lowered [`BodyView`]: returns the first
+/// disallowed construct (`unsafe fn`, `unsafe` block, or inline/naked `asm!`) when `policy`
+/// forbids `unsafe` in non-blessed crates, or `None` when the body is clean (or allowed/blessed).
+pub fn first_body_unsafe_violation(
+    body: &BodyView<'_>,
+    owner_is_unsafe_fn: bool,
+    policy: UnsafePolicy,
+    is_blessed: bool,
+) -> Option<UnsafeDisallowedDiag> {
+    if !policy.forbids_non_blessed() || is_blessed {
+        return None;
+    }
+    if owner_is_unsafe_fn {
+        return Some(UnsafeDisallowedDiag {
+            kind: UnsafeDisallowedKind::UnsafeFn,
+            at: Range::default(),
+        });
+    }
+    for (idx, expr) in body.exprs.iter().enumerate() {
+        let Ok(raw) = u32::try_from(idx) else { break };
+        let e = ExprId(raw);
+        if body.is_unsafe_block(e) {
+            return Some(UnsafeDisallowedDiag {
+                kind: UnsafeDisallowedKind::UnsafeBlock,
+                at: body.expr_range(e),
+            });
+        }
+        if matches!(expr, Expr::Asm { .. }) {
+            return Some(UnsafeDisallowedDiag {
+                kind: UnsafeDisallowedKind::InlineAsm,
+                at: body.expr_range(e),
+            });
+        }
+    }
+    None
+}
+
 /// What the unsafety pass could not decide in a body: no error and no pass, filed as "not
 /// checked" by the command that prints the body's verdict (rule 3: never quietly a pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -693,5 +730,145 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let rendered = blaze_own::format_in!(alloc, "{diag}");
         assert!(rendered.as_str().contains("--allow-unsafe"));
+    }
+
+    #[test]
+    fn check_body_unsafe_policy_covers_unsafe_fn_blocks_and_asm() {
+        use super::{
+            UnsafeDisallowedDiag, UnsafeDisallowedKind, UnsafePolicy, check_body_unsafe_policy,
+            first_body_unsafe_violation,
+        };
+        use crate::asm::{ASM_NAKED, AsmArch};
+        use crate::body::{BodyView, Expr};
+        use crate::ids::{Edition, ExprId, List, Range, ScopeId};
+        use crate::portable::PTys;
+
+        fn body_with<'b>(
+            exprs: &'b [Expr],
+            expr_ranges: &'b [Range],
+            unsafe_blocks: &'b [ExprId],
+        ) -> BodyView<'b> {
+            BodyView {
+                owner: ItemKey(1),
+                edition: Edition::E2024,
+                params: &[],
+                root: ExprId(0),
+                exprs,
+                expr_ranges,
+                pats: &[],
+                pat_ranges: &[],
+                stmts: &[],
+                expr_lists: &[],
+                pat_lists: &[],
+                stmt_lists: &[],
+                arms: &[],
+                field_inits: &[],
+                field_pats: &[],
+                paths: &[],
+                segments: &[],
+                segment_ranges: &[],
+                types: PTys::EMPTY,
+                type_lists: &[],
+                type_list_ranges: &[],
+                method_name_ranges: &[],
+                opt_types: &[],
+                fmt_uses: &[],
+                coroutine: None,
+                super_lets: &[],
+                asm_pieces: &[],
+                asm_operands: &[],
+                asm_clobbers: &[],
+                asm_text: "",
+                call_arg_ints: &[],
+                legacy_args: &[],
+                unsafe_blocks,
+                expr_editions: &[],
+                pat_editions: &[],
+                record_expr_schemas: &[],
+                closure_param_regions: &[],
+                loop_marks: &[],
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let safe_block = Expr::Block { stmts: List::EMPTY, tail: None, scope: ScopeId(0) };
+        let inline_asm = Expr::Asm {
+            pieces: List::EMPTY,
+            operands: List::EMPTY,
+            options: 0,
+            clobber_abis: List::EMPTY,
+            arch: AsmArch::Aarch64,
+        };
+        let naked_asm = Expr::Asm {
+            pieces: List::EMPTY,
+            operands: List::EMPTY,
+            options: ASM_NAKED,
+            clobber_abis: List::EMPTY,
+            arch: AsmArch::Aarch64,
+        };
+
+        // 1. Clean safe body -> zero diagnostics, None first violation.
+        let clean_exprs = [safe_block];
+        let clean_ranges = [Range { start: 0, end: 2 }];
+        let clean_body = body_with(&clean_exprs, &clean_ranges, &[]);
+        let mut out = blaze_own::Vec::new_in(alloc);
+        check_body_unsafe_policy(&clean_body, false, UnsafePolicy::ForbidNonBlessed, false, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            first_body_unsafe_violation(&clean_body, false, UnsafePolicy::ForbidNonBlessed, false),
+            None
+        );
+
+        // 2. Body combining unsafe fn, unsafe block, normal asm!, and naked_asm!.
+        let mixed_exprs = [safe_block, inline_asm, naked_asm];
+        let mixed_ranges = [
+            Range { start: 10, end: 20 },
+            Range { start: 25, end: 35 },
+            Range { start: 40, end: 52 },
+        ];
+        let unsafe_blocks = [ExprId(0)];
+        let mixed_body = body_with(&mixed_exprs, &mixed_ranges, &unsafe_blocks);
+
+        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, false, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            &[
+                UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::UnsafeFn, at: Range::default() },
+                UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::UnsafeBlock, at: mixed_ranges[0] },
+                UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::InlineAsm, at: mixed_ranges[1] },
+                UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::InlineAsm, at: mixed_ranges[2] },
+            ]
+        );
+        assert_eq!(
+            first_body_unsafe_violation(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, false),
+            Some(UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::UnsafeFn, at: Range::default() })
+        );
+        assert_eq!(
+            first_body_unsafe_violation(&mixed_body, false, UnsafePolicy::ForbidNonBlessed, false),
+            Some(UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::UnsafeBlock, at: mixed_ranges[0] })
+        );
+
+        // 3. Body with only Expr::Asm (no unsafe fn / block).
+        let asm_only_exprs = [naked_asm];
+        let asm_only_ranges = [Range { start: 5, end: 18 }];
+        let asm_only_body = body_with(&asm_only_exprs, &asm_only_ranges, &[]);
+        assert_eq!(
+            first_body_unsafe_violation(&asm_only_body, false, UnsafePolicy::ForbidNonBlessed, false),
+            Some(UnsafeDisallowedDiag { kind: UnsafeDisallowedKind::InlineAsm, at: asm_only_ranges[0] })
+        );
+
+        // 4. Blessed crate or UnsafePolicy::Allow produces zero diagnostics.
+        out.clear();
+        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, true, &mut out);
+        check_body_unsafe_policy(&mixed_body, true, UnsafePolicy::Allow, false, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            first_body_unsafe_violation(&mixed_body, true, UnsafePolicy::ForbidNonBlessed, true),
+            None
+        );
+        assert_eq!(
+            first_body_unsafe_violation(&mixed_body, true, UnsafePolicy::Allow, false),
+            None
+        );
     }
 }

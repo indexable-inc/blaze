@@ -13,7 +13,12 @@ use std::{
 use blaze_own::Share as _;
 
 #[cfg(unix)]
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
+use blaze_sys::{
+    Errno, Fd, Path as SysPath,
+    posix::{io as sys_io, proc as sys_proc, types::off_t},
+};
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use crate::{FileName, threads::inline::LentRead};
 
@@ -56,21 +61,20 @@ impl RootDir {
 #[cfg(unix)]
 fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     super::with_c_path(path, |cpath| {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let flags = sys_io::OpenFlags::READ | sys_io::OpenFlags::DIRECTORY | sys_io::OpenFlags::CLOSE_ON_EXEC;
         let mut interrupted = 0;
         loop {
-            #[expect(unsafe_code, reason = "open(O_RDONLY | O_DIRECTORY | O_CLOEXEC) to cache the root dirfd")]
-            let raw = unsafe { libc::open(cpath.as_ptr(), flags) };
-            if raw >= 0 {
-                #[expect(unsafe_code, reason = "raw >= 0 is a freshly opened kernel file descriptor")]
-                return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+            match sys_io::open(SysPath::new(cpath), flags, 0) {
+                Ok(fd) => {
+                    #[expect(unsafe_code, reason = "transferring sole ownership of freshly opened directory fd from blaze-sys")]
+                    // SAFETY: `sys_io::open` returned a freshly opened descriptor owned exclusively by `fd`.
+                    return Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) });
+                }
+                Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                    interrupted += 1;
+                }
+                Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            return Err(err);
         }
     })
 }
@@ -337,9 +341,15 @@ fn walk_openat_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<F
             None => base_fd.as_raw_fd(),
         };
         let flags = if is_last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+            sys_io::OpenFlags::READ
+                | sys_io::OpenFlags::NO_FOLLOW
+                | sys_io::OpenFlags::CLOSE_ON_EXEC
+                | sys_io::OpenFlags::NONBLOCK
         } else {
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            sys_io::OpenFlags::READ
+                | sys_io::OpenFlags::DIRECTORY
+                | sys_io::OpenFlags::NO_FOLLOW
+                | sys_io::OpenFlags::CLOSE_ON_EXEC
         };
         let next_fd = openat_one(dir_raw, part, flags)?;
         if is_last {
@@ -351,22 +361,21 @@ fn walk_openat_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<F
 }
 
 #[cfg(unix)]
-fn openat_one(dir_fd: libc::c_int, component: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
+fn openat_one(dir_fd: RawFd, component: &str, flags: sys_io::OpenFlags) -> io::Result<OwnedFd> {
     super::with_c_path(Path::new(component), |cpath| {
         let mut interrupted = 0;
         loop {
-            #[expect(unsafe_code, reason = "openat(O_NOFOLLOW | O_CLOEXEC) single-component confined walk")]
-            let raw = unsafe { libc::openat(dir_fd, cpath.as_ptr(), flags) };
-            if raw >= 0 {
-                #[expect(unsafe_code, reason = "raw >= 0 is a freshly opened kernel file descriptor")]
-                return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+            match sys_io::openat(Fd::new(dir_fd), SysPath::new(cpath), flags, 0) {
+                Ok(fd) => {
+                    #[expect(unsafe_code, reason = "transferring sole ownership of freshly opened fd from blaze-sys")]
+                    // SAFETY: `sys_io::openat` returned a freshly opened descriptor owned exclusively by `fd`.
+                    return Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) });
+                }
+                Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                    interrupted += 1;
+                }
+                Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            return Err(err);
         }
     })
 }
@@ -383,21 +392,17 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
         return Ok(0);
     }
     let count = into.len().min(i32::MAX as usize);
-    let offset = libc::off_t::try_from(at)
+    off_t::try_from(at)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
     let mut interrupted = 0;
     loop {
-        #[expect(unsafe_code, reason = "pread directly into MaybeUninit<u8> slice to avoid redundant memset(0)")]
-        let n = unsafe { libc::pread(file.as_raw_fd(), into.as_mut_ptr().cast(), count, offset) };
-        if n >= 0 {
-            return Ok(n as usize);
+        match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), &mut into[..count], at) {
+            Ok(n) => return Ok(n),
+            Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                interrupted += 1;
+            }
+            Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-            interrupted += 1;
-            continue;
-        }
-        return Err(err);
     }
 }
 
@@ -543,7 +548,10 @@ fn open_beneath_dir(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Resu
 #[cfg(unix)]
 fn walk_dir_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<OwnedFd> {
     let mut owned_cur: Option<OwnedFd> = None;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = sys_io::OpenFlags::READ
+        | sys_io::OpenFlags::DIRECTORY
+        | sys_io::OpenFlags::NO_FOLLOW
+        | sys_io::OpenFlags::CLOSE_ON_EXEC;
     for part in rel.as_str().split('/') {
         if part.is_empty() || part == "." || part == ".." {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative directory component"));
@@ -557,10 +565,144 @@ fn walk_dir_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<Owne
     owned_cur.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relative directory"))
 }
 
+/// Walks every non-`.` / non-`..` entry of an open directory descriptor via `getdents64` on Linux.
+#[cfg(target_os = "linux")]
+fn for_each_entry(
+    dir_fd: OwnedFd,
+    mut visit: impl FnMut(BorrowedFd<'_>, &core::ffi::CStr) -> io::Result<()>,
+) -> io::Result<()> {
+    let borrowed = dir_fd.as_fd();
+    let mut buf = [0u8; 16 << 10];
+    let mut cbuf = [0u8; 256];
+    let mut interrupted = 0;
+    loop {
+        let entries = match blaze_sys::linux::getdents64(Fd::new(borrowed.as_raw_fd()), &mut buf) {
+            Ok(entries) => {
+                interrupted = 0;
+                entries
+            }
+            Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                interrupted += 1;
+                continue;
+            }
+            Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
+        };
+        let mut any = false;
+        for entry in entries {
+            any = true;
+            let bytes = entry.name;
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if bytes.len() >= cbuf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory entry name exceeds NAME_MAX",
+                ));
+            }
+            cbuf[..bytes.len()].copy_from_slice(bytes);
+            cbuf[bytes.len()] = 0;
+            let cname = core::ffi::CStr::from_bytes_with_nul(&cbuf[..=bytes.len()]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "directory entry name contains NUL")
+            })?;
+            visit(borrowed, cname)?;
+        }
+        if !any {
+            return Ok(());
+        }
+    }
+}
+
+/// Walks every non-`.` / non-`..` entry of an open directory descriptor via `fdopendir` +
+/// `readdir` on macOS.
+#[cfg(target_os = "macos")]
+fn for_each_entry(
+    dir_fd: OwnedFd,
+    mut visit: impl FnMut(BorrowedFd<'_>, &core::ffi::CStr) -> io::Result<()>,
+) -> io::Result<()> {
+    use blaze_sys::{macos::cold, posix::signal};
+    use core::ffi::{c_char, c_void};
+    use std::os::fd::IntoRawFd as _;
+
+    /// `struct dirent` on 64-bit-inode macOS (`__DARWIN_STRUCT_DIRENTRY`, `<sys/dirent.h>`).
+    #[repr(C)]
+    struct MacDirent {
+        d_ino: u64,
+        d_seekoff: u64,
+        d_reclen: u16,
+        d_namlen: u16,
+        d_type: u8,
+        d_name: [c_char; 1024],
+    }
+    const _: () = {
+        assert!(core::mem::offset_of!(MacDirent, d_name) == 21);
+        assert!(size_of::<MacDirent>() == 1048);
+    };
+
+    let raw_fd = dir_fd.into_raw_fd();
+    #[expect(unsafe_code, reason = "fdopendir takes ownership of the freshly opened directory fd")]
+    // SAFETY: `raw_fd` is a valid open directory descriptor transferred to `fdopendir`.
+    let dir_ptr = unsafe { cold::fdopendir(raw_fd) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        #[expect(unsafe_code, reason = "fdopendir failed so raw_fd is still owned by us and must be closed")]
+        // SAFETY: `fdopendir` failed, so `raw_fd` was not consumed and remains solely owned here.
+        drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        return Err(err);
+    }
+    struct DirGuard(*mut c_void);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            #[expect(unsafe_code, reason = "closing the DIR* opened by fdopendir")]
+            // SAFETY: `self.0` is the live `DIR *` returned by `fdopendir`, closed once on drop.
+            unsafe {
+                cold::closedir(self.0);
+            }
+        }
+    }
+    let guard = DirGuard(dir_ptr);
+    #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
+    // SAFETY: `guard.0` is a live `DIR *` for the duration of this scope.
+    let borrowed_raw = unsafe { cold::dirfd(guard.0) };
+    #[expect(unsafe_code, reason = "borrowed_raw is the valid fd owned by guard for the loop duration")]
+    // SAFETY: `borrowed_raw` stays open until `guard` drops at the end of this function.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(borrowed_raw) };
+    let mut interrupted = 0;
+    loop {
+        // Clear errno before readdir so we distinguish end-of-stream (errno == 0) from IO error.
+        signal::set_errno(Errno::from_raw(0));
+        #[expect(unsafe_code, reason = "readdir on our exclusively owned DIR*")]
+        // SAFETY: `guard.0` is an exclusively owned live `DIR *`.
+        let ent = unsafe { cold::readdir(guard.0) };
+        if ent.is_null() {
+            let code = signal::errno();
+            if code == Errno::Intr && interrupted < INTERRUPTS_MOST {
+                interrupted += 1;
+                continue;
+            }
+            if code.raw() != 0 {
+                return Err(io::Error::from_raw_os_error(i32::from(code.raw())));
+            }
+            return Ok(());
+        }
+        interrupted = 0;
+        let ent = ent.cast::<MacDirent>();
+        #[expect(unsafe_code, reason = "ent is non-null from readdir; d_name is NUL-terminated C string")]
+        // SAFETY: `ent` is a valid non-null Darwin `struct dirent *` live until the next `readdir`
+        // call, and `d_name` is guaranteed NUL-terminated within its 1024-byte array.
+        let cname = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = cname.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        visit(borrowed, cname)?;
+    }
+}
+
 /// Kernel-confined directory listing: opens `rel` strictly beneath `root_dir` without following
 /// any symbolic link (`openat2(O_DIRECTORY | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux,
 /// component `openat(O_DIRECTORY | O_NOFOLLOW)` on Unix) and reads entries straight from that
-/// descriptor via `fdopendir` + `readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)` (zero TOCTOU).
+/// descriptor (`getdents64` on Linux, `fdopendir` + `readdir` on macOS) + `fstatat(AT_SYMLINK_NOFOLLOW)` (zero TOCTOU).
 #[cfg(unix)]
 pub(crate) fn entries_confined(
     root_dir: &RootDir,
@@ -569,78 +711,22 @@ pub(crate) fn entries_confined(
     name: &crate::DirName,
 ) -> io::Result<crate::Listing> {
     let dir_fd = open_beneath_dir(root_dir, root, rel)?;
-    let raw_fd = dir_fd.into_raw_fd();
-    #[expect(unsafe_code, reason = "fdopendir takes ownership of the freshly opened directory fd")]
-    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = io::Error::last_os_error();
-        #[expect(unsafe_code, reason = "fdopendir failed so raw_fd is still owned by us and must be closed")]
-        unsafe {
-            libc::close(raw_fd);
-        }
-        return Err(err);
-    }
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            #[expect(unsafe_code, reason = "closing the DIR* opened by fdopendir")]
-            unsafe {
-                libc::closedir(self.0);
-            }
-        }
-    }
-    let guard = DirGuard(dir_ptr);
-    #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
-    let borrowed_raw = unsafe { libc::dirfd(guard.0) };
-    #[expect(unsafe_code, reason = "borrowed_raw is the valid fd owned by guard for the loop duration")]
-    let borrowed = unsafe { BorrowedFd::borrow_raw(borrowed_raw) };
     const CONFINED_LISTING_MOST: usize = 65_536;
     let mut found = crate::ListingBuilder::new(name.share());
     let mut seen: usize = 0;
-    let mut interrupted = 0;
-    loop {
-        // Clear errno before readdir so we distinguish end-of-stream (errno == 0) from IO error.
-        #[cfg(target_os = "linux")]
-        #[expect(unsafe_code, reason = "clearing thread-local errno before libc::readdir")]
-        unsafe {
-            *libc::__errno_location() = 0;
-        }
-        #[cfg(target_os = "macos")]
-        #[expect(unsafe_code, reason = "clearing thread-local errno before libc::readdir")]
-        unsafe {
-            *libc::__error() = 0;
-        }
-        #[expect(unsafe_code, reason = "readdir on our exclusively owned DIR*")]
-        let ent = unsafe { libc::readdir(guard.0) };
-        if ent.is_null() {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            if err.raw_os_error().is_some_and(|code| code != 0) {
-                return Err(err);
-            }
-            break;
-        }
-        interrupted = 0;
-        #[expect(unsafe_code, reason = "ent is non-null from readdir; d_name is NUL-terminated C string")]
-        let cname = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let bytes = cname.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
+    for_each_entry(dir_fd, |borrowed, cname| {
         if seen >= CONFINED_LISTING_MOST {
             return Err(io::Error::other("confined directory listing exceeds entry limit"));
         }
         seen += 1;
-        let stamp = super::stamp_at(borrowed.as_fd(), cname);
-        found.push(bytes, stamp)?;
-    }
+        let stamp = super::stamp_at(borrowed, cname);
+        found.push(cname.to_bytes(), stamp)?;
+        Ok(())
+    })?;
     Ok(found.finish()?)
 }
 
-/// Streams `readdir` over `rel` (or `root_dir` when `rel` is `None`) in O(1) memory without
+/// Streams directory entries over `rel` (or `root_dir` when `rel` is `None`) in O(1) memory without
 /// materializing a bounded [`crate::Listing`], unlinking any regular-file `<key>.part-<tag>`
 /// scratch entry for which `should_remove(name, tag)` returns `true`. Returns `Ok(0)` when the
 /// directory does not exist yet.
@@ -663,93 +749,33 @@ pub(crate) fn sweep_parts_confined(
             Err(err) => return Err(err),
         },
     };
-    let raw_fd = dir_fd.into_raw_fd();
-    #[expect(unsafe_code, reason = "fdopendir takes ownership of the freshly opened directory fd")]
-    let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
-    if dir_ptr.is_null() {
-        let err = io::Error::last_os_error();
-        #[expect(unsafe_code, reason = "fdopendir failed so raw_fd is still owned by us and must be closed")]
-        unsafe {
-            libc::close(raw_fd);
-        }
-        return Err(err);
-    }
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            #[expect(unsafe_code, reason = "closing the DIR* opened by fdopendir")]
-            unsafe {
-                libc::closedir(self.0);
-            }
-        }
-    }
-    let guard = DirGuard(dir_ptr);
-    #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
-    let borrowed_raw = unsafe { libc::dirfd(guard.0) };
     let mut removed = 0u32;
-    let mut interrupted = 0;
-    loop {
-        #[cfg(target_os = "linux")]
-        #[expect(unsafe_code, reason = "clearing thread-local errno before libc::readdir")]
-        unsafe {
-            *libc::__errno_location() = 0;
-        }
-        #[cfg(target_os = "macos")]
-        #[expect(unsafe_code, reason = "clearing thread-local errno before libc::readdir")]
-        unsafe {
-            *libc::__error() = 0;
-        }
-        #[expect(unsafe_code, reason = "readdir on our exclusively owned DIR*")]
-        let ent = unsafe { libc::readdir(guard.0) };
-        if ent.is_null() {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            if err.raw_os_error().is_some_and(|code| code != 0) {
-                return Err(err);
-            }
-            break;
-        }
-        interrupted = 0;
-        #[expect(unsafe_code, reason = "ent is non-null from readdir; d_name is NUL-terminated C string")]
-        let cname = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+    for_each_entry(dir_fd, |borrowed, cname| {
         let Ok(name) = cname.to_str() else {
-            continue;
+            return Ok(());
         };
         let Some(tag) = crate::reserve::part_tag(name) else {
-            continue;
+            return Ok(());
         };
         if !should_remove(name, tag) {
-            continue;
+            return Ok(());
         }
-        let mut st = MaybeUninit::<libc::stat>::uninit();
-        #[expect(unsafe_code, reason = "fstatat(AT_SYMLINK_NOFOLLOW) on our open directory fd")]
-        let rc = unsafe { libc::fstatat(borrowed_raw, cname.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
-            return Err(err);
+        let dir = Fd::new(borrowed.as_raw_fd());
+        let st = match sys_proc::stat_at(dir, SysPath::new(cname), sys_proc::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NoEnt) => return Ok(()),
+            Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
+        };
+        if (st.st_mode & sys_proc::S_IFMT) != sys_proc::S_IFREG {
+            return Ok(());
         }
-        #[expect(unsafe_code, reason = "fstatat succeeded and initialized st")]
-        let st = unsafe { st.assume_init() };
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            continue;
+        match sys_proc::unlink_at(dir, SysPath::new(cname), sys_proc::Unlink::File) {
+            Ok(()) => removed = removed.saturating_add(1),
+            Err(Errno::NoEnt) => {}
+            Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
         }
-        #[expect(unsafe_code, reason = "unlinkat on our open directory fd for a verified regular .part- scratch file")]
-        let urc = unsafe { libc::unlinkat(borrowed_raw, cname.as_ptr(), 0) };
-        if urc == 0 {
-            removed = removed.saturating_add(1);
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                return Err(err);
-            }
-        }
-    }
+        Ok(())
+    })?;
     Ok(removed)
 }
 

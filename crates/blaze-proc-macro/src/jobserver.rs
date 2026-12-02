@@ -160,14 +160,13 @@ impl Jobserver {
             Err(error) => return Err(io(&fifo, "removing a dead command's fifo")(error)),
         }
         let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
-        // SAFETY: `text` is a NUL-terminated path borrowed for the call; the mode is an integer.
-        if unsafe { libc::mkfifo(text.as_ptr(), 0o600) } != 0 {
-            return Err(io(&fifo, "making the fifo")(std::io::Error::last_os_error()));
-        }
+        blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
+            .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
         // The umask can only take bits away; set exactly 0600 all the same.
         std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).map_err(io(&fifo, "making the fifo its owner's alone"))?;
         // Read and write: an open of a fifo for one side alone waits for the other.
-        let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
+        let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
+        let file = OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
         let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
         if !kind.file_type().is_fifo() {
             return Err(JobserverError::NotFifo { path: fifo });

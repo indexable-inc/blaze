@@ -21,7 +21,6 @@ crates/blaze-llvm	library product: one-way LLVM 23.1.4 optimizing tier M1 librar
 crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-native-macro	library product (Arch-2): `#![no_std]` sans-IO 2-tier native macro and build-script ABI (`BZNM01`), verified by in-crate tests pending driver wiring
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
-crates/blaze-parquet	UNKNOWN: the profile's tables as Parquet for DuckDB; named only by blaze-squeeze's dev-dependencies, no profile writer uses it
 crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
 crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
 crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product

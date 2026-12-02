@@ -88,15 +88,10 @@ pub struct Dlsym;
 
 impl Bind for Dlsym {
     fn address(&mut self, _: &str, cname: &CStr) -> Result<u64, BindError> {
-        #[cfg(target_os = "macos")]
-        // SAFETY: RTLD_DEFAULT searches all loaded images and cname is NUL-terminated.
+        // SAFETY: `RTLD_DEFAULT` searches all loaded images and `cname` is NUL-terminated.
         let address = unsafe {
             blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr())
         };
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: a lookup, by a live NUL-terminated name, among the images this process
-        // loaded; it reads the name and returns an address or null.
-        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
         match address.is_null() {
             true => Err(BindError::NotFound),
             false => Ok(address as u64),
@@ -289,8 +284,8 @@ fn caller_return_addr() -> u64 {
 
 extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard libc `malloc`.
-    let ptr = unsafe { libc::malloc(size) };
+    // SAFETY: standard C-library `malloc`.
+    let ptr = unsafe { crate::libc_interpose::malloc(size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
         emit_lossy(Event::alloc(
@@ -307,8 +302,8 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
 
 extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard libc `calloc`.
-    let ptr = unsafe { libc::calloc(count, size) };
+    // SAFETY: standard C-library `calloc`.
+    let ptr = unsafe { crate::libc_interpose::calloc(count, size) };
     let total = count.saturating_mul(size);
     if guard.is_some() && crate::telemetry::should_sample_alloc(total) {
         let frames = caller_frames();
@@ -326,8 +321,8 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
 
 unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: forwarded from caller with libc `realloc` contract.
-    let out = unsafe { libc::realloc(ptr, size) };
+    // SAFETY: forwarded from caller with C-library `realloc` contract.
+    let out = unsafe { crate::libc_interpose::realloc(ptr, size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
         emit_lossy(Event::alloc(
@@ -349,7 +344,7 @@ unsafe extern "C" fn traced_posix_memalign(
 ) -> c_int {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: forwarded from caller with POSIX `posix_memalign` contract.
-    let ret = unsafe { libc::posix_memalign(memptr, alignment, size) };
+    let ret = unsafe { crate::libc_interpose::posix_memalign(memptr, alignment, size) };
     if guard.is_some() && ret == 0 && !memptr.is_null() && crate::telemetry::should_sample_alloc(size) {
         // SAFETY: `ret == 0` guarantees `*memptr` was written by `posix_memalign`.
         let ptr = unsafe { *memptr };
@@ -379,15 +374,15 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
             frames,
         ));
     }
-    // SAFETY: forwarded from caller with libc `free` contract.
-    unsafe { libc::free(ptr) };
+    // SAFETY: forwarded from caller with C-library `free` contract.
+    unsafe { crate::libc_interpose::free(ptr) };
 }
 
 unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `read` contract.
-    let ret = unsafe { libc::read(fd, buf, count) };
+    let ret = unsafe { crate::libc_interpose::read(fd, buf, count) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -405,7 +400,7 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `write` contract.
-    let ret = unsafe { libc::write(fd, buf, count) };
+    let ret = unsafe { crate::libc_interpose::write(fd, buf, count) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -423,7 +418,7 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: standard POSIX `close`.
-    let ret = unsafe { libc::close(fd) };
+    let ret = unsafe { crate::libc_interpose::close(fd) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -439,13 +434,13 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
 
 unsafe extern "C" fn traced_connect(
     fd: c_int,
-    addr: *const libc::sockaddr,
-    len: libc::socklen_t,
+    addr: *const blaze_sys::posix::net::sockaddr,
+    len: blaze_sys::posix::types::socklen_t,
 ) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `connect` contract.
-    let ret = unsafe { libc::connect(fd, addr, len) };
+    let ret = unsafe { crate::libc_interpose::connect(fd, addr, len) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -463,7 +458,7 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `getenv` contract.
-    let ret = unsafe { libc::getenv(name) };
+    let ret = unsafe { blaze_sys::posix::proc::getenv(name) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -533,14 +528,14 @@ fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     }
 }
 
-unsafe extern "C" fn traced_mutex_lock(mutex: *mut libc::pthread_mutex_t) -> c_int {
+unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
     let addr = mutex as usize as u64;
     let (prev_holder_tid, prev_holder_pc) = read_lock_holder(addr);
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_lock` contract.
-    let ret = unsafe { libc::pthread_mutex_lock(mutex) };
+    let ret = unsafe { blaze_sys::posix::thread::pthread_mutex_lock(mutex) };
     let end = now_ns();
     if ret == 0 {
         set_lock_holder(addr, tid, lr);
@@ -557,11 +552,11 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut libc::pthread_mutex_t) -> c_i
     ret
 }
 
-unsafe extern "C" fn traced_mutex_unlock(mutex: *mut libc::pthread_mutex_t) -> c_int {
+unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let addr = mutex as usize as u64;
     clear_lock_holder(addr, current_thread_id());
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_unlock` contract.
-    unsafe { libc::pthread_mutex_unlock(mutex) }
+    unsafe { blaze_sys::posix::thread::pthread_mutex_unlock(mutex) }
 }
 
 /// The most data rows (`How::Data`) one system's table may hold: [`Table::bind`] keeps each

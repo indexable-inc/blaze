@@ -11,15 +11,19 @@
 __error  # errno: the thread's error cell after a C call said -1 (macos.rs ffi; posix/signal.rs errno, seatbelt.rs)
 _dyld_get_image_vmaddr_slide  # the sampler's image slide for symbolizing a frame (macos_sample.rs)
 _exit  # posix::signal::exit_now: end without running exit handlers
+abort  # posix::signal::abort (migrated from libc::abort in blaze-launch-rt)
 bind  # posix::net::bind (posix/net/c.rs)
+bzero  # LLVM release lowering of zero-initialization on macOS (libc-free core/runtime)
 chdir  # posix::proc::change_dir (posix/proc/exec.rs)
 clonefile  # posix::proc::clone_file: a copy-on-write clone on APFS (posix/proc/status.rs)
 close  # posix::io close and OwnedFd's drop (posix/io/fd.rs)
 connect  # posix::net::connect (posix/net/c.rs)
 dladdr  # posix::thread::address_info: the image and symbol of an address (posix/thread/dl.rs)
+dlopen  # posix::thread::dlopen: dynamic library loading (migrated from libc::dlopen in blaze-proc-macro/blaze-launch-rt)
 dlsym  # the cold table's binding at first call (RTLD_NEXT), and posix::thread::dlsym
 dup  # posix::io::dup (posix/io/fd.rs)
 dup2  # posix::io::dup2 (posix/io/fd.rs)
+fchown  # posix::io::fchown: descriptor ownership update (migrated from libc::fchown in blaze-core)
 fcntl  # F_BARRIERFSYNC, F_FULLFSYNC, F_NOCACHE and the descriptor flags (macos.rs ffi; posix/io/fd.rs)
 fstat  # posix::proc::stat_fd (posix/proc/status.rs)
 fstatfs  # posix::proc::stat_fs_fd (posix/proc/status.rs)
@@ -37,6 +41,7 @@ mach_host_self  # macos_proc: Mach host port for CPU ticks and VM memory stats
 mach_port_deallocate  # macos_proc: release Mach host port send right
 mach_port_mod_refs  # the sampler: drop the thread port's send right (macos_sample.rs)
 mach_task_self_  # the task port, a data symbol (macos_sample.rs; posix/thread/mach.rs)
+mkfifo  # posix::io::mkfifo: named pipe creation (migrated from libc::mkfifo in blaze-core)
 mmap  # posix::io::mmap (posix/io/mem.rs)
 mprotect  # posix::io::mprotect (posix/io/mem.rs)
 msync  # posix::io::msync (posix/io/mem.rs)
@@ -53,6 +58,7 @@ posix_spawnattr_setflags  # posix::proc::SpawnAttr: POSIX_SPAWN_* flags (posix/p
 posix_spawnattr_setsigdefault  # posix::proc::SpawnAttr: signals reset in the child (posix/proc/exec.rs)
 posix_spawnattr_setsigmask  # posix::proc::SpawnAttr: the child's signal mask (posix/proc/exec.rs)
 proc_listallpids  # macos_proc: enumerate all active process IDs via libproc
+proc_pidfdinfo  # macos::proc_pidfdinfo: inspect socket/vnode fd peer info (migrated from libc in blaze-core)
 proc_pidinfo  # posix::thread::proc_task_info: a process's task info (posix/thread/mach.rs)
 proc_pidpath  # macos_proc::proc_exe_path: resolve process executable path via libproc
 pthread_get_stackaddr_np  # this thread's stack top: the sampler and posix::thread::this_thread_stack
@@ -64,6 +70,7 @@ pthread_self  # the calling thread: the sampler and posix::thread::this_thread_s
 pthread_setspecific  # posix::thread::set_specific (posix/thread/pthread.rs)
 pthread_threadid_np  # posix::thread::thread_id: the kernel's 64-bit thread id (posix/thread/pthread.rs)
 raise  # posix::signal::raise_signal (posix/signal.rs)
+realpath$DARWIN_EXTSN  # posix::io::realpath: canonical path resolution (migrated from libc::realpath in blaze-core)
 recvmsg  # posix::net::recvmsg (posix/net/c.rs)
 renameat  # posix::proc::rename_at (posix/proc/status.rs)
 sandbox_free_error  # seatbelt: free sandbox_init's error text (D177)

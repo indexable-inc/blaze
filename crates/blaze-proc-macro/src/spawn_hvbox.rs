@@ -295,20 +295,23 @@ impl StatusMeaning {
 
 /// A signal's name, for the words of a refusal.
 fn signal_name(signal: i32) -> &'static str {
+    use blaze_sys::posix::signal::{
+        SIGABRT, SIGBUS, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP,
+    };
     match signal {
-        libc::SIGHUP => "SIGHUP",
-        libc::SIGINT => "SIGINT",
-        libc::SIGQUIT => "SIGQUIT",
-        libc::SIGILL => "SIGILL",
-        libc::SIGTRAP => "SIGTRAP",
-        libc::SIGABRT => "SIGABRT, a panic in the helper",
-        libc::SIGBUS => "SIGBUS",
-        libc::SIGFPE => "SIGFPE",
-        libc::SIGKILL => "SIGKILL",
-        libc::SIGSEGV => "SIGSEGV",
-        libc::SIGPIPE => "SIGPIPE",
-        libc::SIGTERM => "SIGTERM",
-        libc::SIGSYS => "SIGSYS",
+        SIGHUP => "SIGHUP",
+        SIGINT => "SIGINT",
+        SIGQUIT => "SIGQUIT",
+        SIGILL => "SIGILL",
+        SIGTRAP => "SIGTRAP",
+        SIGABRT => "SIGABRT, a panic in the helper",
+        SIGBUS => "SIGBUS",
+        SIGFPE => "SIGFPE",
+        SIGKILL => "SIGKILL",
+        SIGSEGV => "SIGSEGV",
+        SIGPIPE => "SIGPIPE",
+        SIGTERM => "SIGTERM",
+        SIGSYS => "SIGSYS",
         _ => "a signal blaze does not name",
     }
 }
@@ -347,45 +350,23 @@ enum Drained {
     More,
 }
 
-/// The calling thread's last system error number.
-fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 /// `fd` made non-blocking, so a drain never waits.
-#[allow(unsafe_code)]
 fn non_blocking(fd: &OwnedFd) -> Result<(), i32> {
-    // SAFETY: `fcntl` with `F_GETFL`/`F_SETFL` takes integers only, on a descriptor this
-    // process owns (`fd` is borrowed for the call).
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: as above.
-    let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    match set < 0 {
-        true => Err(last_errno()),
-        false => Ok(()),
-    }
+    blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd())).map_err(|errno| i32::from(errno.raw()))
 }
 
 /// Reads what the non-blocking pipe `fd` holds now, each piece to `take`, at most
 /// [`MOST_READS_PER_DRAIN`] reads; an interrupted read counts as one.
-#[allow(unsafe_code)]
 fn drain(fd: &OwnedFd, mut take: impl FnMut(&[u8])) -> Result<Drained, i32> {
     let mut buffer = [0u8; 4096];
+    let raw = blaze_sys::Fd::new(fd.as_raw_fd());
     for _ in 0..MOST_READS_PER_DRAIN {
-        // SAFETY: `buffer` is writable for its whole length for the call, and `fd` is a
-        // descriptor this process owns, borrowed for the call.
-        let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
-        match usize::try_from(read) {
+        match blaze_sys::posix::io::read(raw, &mut buffer) {
             Ok(0) => return Ok(Drained::Ended),
             Ok(count) => take(&buffer[..count]),
-            Err(_) => match last_errno() {
-                libc::EINTR => {}
-                os if os == libc::EAGAIN || os == libc::EWOULDBLOCK => return Ok(Drained::Empty),
-                os => return Err(os),
-            },
+            Err(blaze_sys::Errno::Intr) => {}
+            Err(blaze_sys::Errno::Again) => return Ok(Drained::Empty),
+            Err(errno) => return Err(i32::from(errno.raw())),
         }
     }
     Ok(Drained::More)

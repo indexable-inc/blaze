@@ -212,8 +212,6 @@ pub enum Conv {
     Win64,
     /// `extern "aapcs"`.
     Aapcs,
-    /// WebAssembly's.
-    Wasm,
     /// `extern "rust-cold"`: LLVM's `preserve_mostcc`.
     PreserveMost,
     /// Blaze zero-branch `Result`/`?` ABI: returns `(val, is_err)` with `val` in `X0` and
@@ -223,12 +221,11 @@ pub enum Conv {
 }
 
 impl Conv {
-    pub const ALL: [Conv; 7] = [
+    pub const ALL: [Conv; 6] = [
         Conv::C,
         Conv::SysV64,
         Conv::Win64,
         Conv::Aapcs,
-        Conv::Wasm,
         Conv::PreserveMost,
         Conv::BlazeResult,
     ];
@@ -246,7 +243,6 @@ impl Conv {
             Conv::SysV64 => "sysv64",
             Conv::Win64 => "win64",
             Conv::Aapcs => "aapcs",
-            Conv::Wasm => "wasm",
             Conv::PreserveMost => "preserve_most",
             Conv::BlazeResult => "blaze_result",
         }

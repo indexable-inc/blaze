@@ -306,6 +306,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-api"
+version = "0.0.0"
+dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-tab",
+]
+
+[[package]]
 name = "blaze-apple-sdk"
 version = "0.0.0"
 dependencies = [
@@ -670,6 +680,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-causal"
+version = "0.0.0"
+dependencies = [
+ "blaze-columns",
+ "blaze-data",
+ "blaze-int",
+ "blaze-own",
+ "blaze-parquet",
+ "blaze-sim",
+ "blaze-tab",
+]
+
+[[package]]
 name = "blaze-cbor"
 version = "0.0.0"
 dependencies = [
@@ -716,16 +739,19 @@ name = "blaze-cli"
 version = "0.0.0"
 dependencies = [
  "blaze-answer",
+ "blaze-api",
  "blaze-apple-sdk",
  "blaze-blake3",
  "blaze-body",
  "blaze-build-script",
  "blaze-cas",
+ "blaze-causal",
  "blaze-check",
  "blaze-cli-spec",
  "blaze-code",
  "blaze-codemod",
  "blaze-comptime",
+ "blaze-comptime-sys",
  "blaze-core",
  "blaze-deflate",
  "blaze-drive",
@@ -745,7 +771,6 @@ dependencies = [
  "blaze-keyed",
  "blaze-ladder",
  "blaze-launch",
- "blaze-leb128",
  "blaze-lex",
  "blaze-lint",
  "blaze-lir",
@@ -905,7 +930,6 @@ dependencies = [
  "blaze-sim",
  "blaze-spin",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1450,7 +1474,6 @@ dependencies = [
  "blaze-radix",
  "blaze-spin",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1595,7 +1618,6 @@ dependencies = [
  "blaze-sim",
  "blaze-sys",
  "blaze-tier",
- "libc",
 ]
 
 [[package]]
@@ -1895,6 +1917,8 @@ dependencies = [
  "blaze-apple-sdk",
  "blaze-base-tools",
  "blaze-build-script",
+ "blaze-comptime",
+ "blaze-comptime-sys",
  "blaze-core",
  "blaze-expand",
  "blaze-fetch",
@@ -1904,7 +1928,6 @@ dependencies = [
  "blaze-http",
  "blaze-id",
  "blaze-ids",
- "blaze-leb128",
  "blaze-lex",
  "blaze-lower",
  "blaze-manifest",
@@ -1919,13 +1942,13 @@ dependencies = [
  "blaze-spawn",
  "blaze-std",
  "blaze-surface",
+ "blaze-sys",
  "blaze-toolchain",
  "blaze-trace",
  "blaze-typeck",
  "blaze-unit-graph",
  "blaze-world",
  "edition",
- "libc",
 ]
 
 [[package]]

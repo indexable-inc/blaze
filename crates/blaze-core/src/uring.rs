@@ -72,7 +72,6 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Handle, Slab, Tag as MemTag, scratch};
 use blaze_radix as radix;
 use blaze_sys::{Errno, Fd, linux, posix::types::off_t};
-use core::ffi::c_uint;
 use std::alloc::Global;
 
 use self::ops::{Cold, Hot, Id, Kind};
@@ -164,13 +163,6 @@ const CQE_BUFFER_SHIFT: u32 = 16;
 /// In a cancel's flags: every request it matches, not the first, and every request at all.
 const ASYNC_CANCEL_ALL: u32 = 1 << 0;
 const ASYNC_CANCEL_ANY: u32 = 1 << 2;
-
-const REGISTER_FILES2: c_uint = 13;
-const REGISTER_FILES_UPDATE2: c_uint = 14;
-const REGISTER_PBUF_RING: c_uint = 22;
-const UNREGISTER_PBUF_RING: c_uint = 23;
-const REGISTER_FILE_ALLOC_RANGE: c_uint = 25;
-const RSRC_REGISTER_SPARSE: u32 = 1 << 0;
 
 /// The most slots of the table of registered files; fewer where `RLIMIT_NOFILE` is lower,
 /// which the kernel holds the table to.
@@ -317,41 +309,6 @@ struct Cqe {
     flags: u32,
 }
 
-#[repr(C)]
-struct RsrcRegister {
-    nr: u32,
-    flags: u32,
-    resv2: u64,
-    data: u64,
-    tags: u64,
-}
-
-#[repr(C)]
-struct RsrcUpdate2 {
-    offset: u32,
-    resv: u32,
-    data: u64,
-    tags: u64,
-    nr: u32,
-    resv2: u32,
-}
-
-#[repr(C)]
-struct BufReg {
-    ring_addr: u64,
-    ring_entries: u32,
-    bgid: u16,
-    flags: u16,
-    resv: [u64; 3],
-}
-
-#[repr(C)]
-struct FileIndexRange {
-    off: u32,
-    len: u32,
-    resv: u64,
-}
-
 /// An entry of a provided buffer ring; the ring's tail is the `resv` of its first entry.
 #[repr(C)]
 struct ProvidedBuf {
@@ -364,10 +321,10 @@ struct ProvidedBuf {
 const _: () = assert!(size_of::<linux::UringParams>() == 120);
 const _: () = assert!(size_of::<Sqe>() == 64);
 const _: () = assert!(size_of::<Cqe>() == 16);
-const _: () = assert!(size_of::<RsrcRegister>() == 32);
-const _: () = assert!(size_of::<RsrcUpdate2>() == 32);
-const _: () = assert!(size_of::<BufReg>() == 40);
-const _: () = assert!(size_of::<FileIndexRange>() == 16);
+const _: () = assert!(size_of::<linux::RsrcRegister>() == 32);
+const _: () = assert!(size_of::<linux::RsrcUpdate2>() == 32);
+const _: () = assert!(size_of::<linux::BufReg>() == 40);
+const _: () = assert!(size_of::<linux::FileIndexRange>() == 16);
 const _: () = assert!(size_of::<ProvidedBuf>() == 16);
 
 const _: () = assert!(size_of::<linux::Statx>() == 256);
@@ -387,25 +344,25 @@ fn stamp_of_error(res: i32) -> Stamp {
     }
 }
 
-/// `io_uring_register(2)` of `opcode` with `arg`, or an error naming what was asked and the
-/// kernel that has it, where this one refuses it as unknown.
-fn register<T>(
+/// `io_uring_register(2)` of `request`, or an error naming what was asked and the kernel that
+/// has it, where this one refuses it as unknown.
+///
+/// # Safety
+///
+/// Same as [`linux::io_uring_register`].
+unsafe fn register(
     ring: RawFd,
-    opcode: c_uint,
-    arg: *const T,
-    nr: c_uint,
+    request: linux::Register<'_>,
     what: &str,
     since: &str,
-) -> io::Result<i64> {
-    // SAFETY: `arg` points at what `opcode` reads (and the memory it names), alive for the call.
-    let got = unsafe { libc::syscall(libc::SYS_io_uring_register, ring, opcode, arg, nr) };
-    if got >= 0 {
-        return Ok(got);
-    }
-    let error = io::Error::last_os_error();
-    let errno = error.raw_os_error().and_then(|code| u16::try_from(code).ok()).map(Errno::from_raw);
+) -> io::Result<()> {
+    // SAFETY: caller upholds `linux::io_uring_register`'s safety invariants for `request`.
+    let Err(errno) = (unsafe { linux::io_uring_register(Fd::new(ring), request) }) else {
+        return Ok(());
+    };
+    let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
     Err(match errno {
-        Some(Errno::Inval | Errno::OpNotSupp) => io::Error::new(
+        Errno::Inval | Errno::OpNotSupp => io::Error::new(
             io::ErrorKind::Unsupported,
             // alloc: the error of a setup that failed.
             format!(
@@ -463,27 +420,33 @@ impl Table {
             )));
         }
         let fd = ring.as_raw_fd();
-        let sparse =
-            RsrcRegister { nr: size, flags: RSRC_REGISTER_SPARSE, resv2: 0, data: 0, tags: 0 };
-        let nr = size_of::<RsrcRegister>() as c_uint;
-        register(
-            fd,
-            REGISTER_FILES2,
-            &raw const sparse,
-            nr,
-            "a sparse table of registered files",
-            "5.19",
-        )?;
+        let sparse = linux::RsrcRegister {
+            nr: size,
+            flags: linux::RSRC_REGISTER_SPARSE,
+            resv2: 0,
+            data: 0,
+            tags: 0,
+        };
+        // SAFETY: sparse registration (`RSRC_REGISTER_SPARSE`) has `data == 0` and `tags == 0`.
+        unsafe {
+            register(
+                fd,
+                linux::Register::Files2(&sparse),
+                "a sparse table of registered files",
+                "5.19",
+            )
+        }?;
         let ours = size / 2;
-        let range = FileIndexRange { off: ours, len: size - ours, resv: 0 };
-        register(
-            fd,
-            REGISTER_FILE_ALLOC_RANGE,
-            &raw const range,
-            0,
-            "a range of the file table for direct accepts",
-            "6.0",
-        )?;
+        let range = linux::FileIndexRange { off: ours, len: size - ours, resv: 0 };
+        // SAFETY: `FileAllocRange` carries only numeric slot indices and no memory addresses.
+        unsafe {
+            register(
+                fd,
+                linux::Register::FileAllocRange(&range),
+                "a range of the file table for direct accepts",
+                "6.0",
+            )
+        }?;
         // alloc: setup, once per driver: room for every slot, so a drop never grows it.
         let closing = RefCell::new(Vec::with_capacity(size as usize));
         // alloc: clone: setup, once per driver; `ring` is a reference count.
@@ -498,7 +461,7 @@ impl Table {
     /// Slot `slot` made `fd`'s file, or emptied with -1.
     fn set(&self, slot: u32, fd: RawFd) -> io::Result<()> {
         let fds = [fd];
-        let update = RsrcUpdate2 {
+        let update = linux::RsrcUpdate2 {
             offset: slot,
             resv: 0,
             data: fds.as_ptr() as u64,
@@ -506,16 +469,15 @@ impl Table {
             nr: 1,
             resv2: 0,
         };
-        let nr = size_of::<RsrcUpdate2>() as c_uint;
-        register(
-            self.ring.as_raw_fd(),
-            REGISTER_FILES_UPDATE2,
-            &raw const update,
-            nr,
-            "updating the file table",
-            "5.13",
-        )
-        .map(|_| ())
+        // SAFETY: `fds` holds 1 live `RawFd` (`nr == 1`) for the duration of the call; `tags` is 0.
+        unsafe {
+            register(
+                self.ring.as_raw_fd(),
+                linux::Register::FilesUpdate2(&update),
+                "updating the file table",
+                "5.13",
+            )
+        }
     }
 
     /// `fd` put in a slot of the driver's half, if one is free.
@@ -602,7 +564,7 @@ impl Provided {
         let ring = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>())?;
         let buffers = anonymous(RECV_BUFFERS as usize * RECV_BUFFER)?;
         let check = ReservedCheck::of(fd)?;
-        let reg = BufReg {
+        let reg = linux::BufReg {
             ring_addr: ring.at as u64,
             ring_entries: RECV_BUFFERS.into(),
             bgid: RECV_GROUP,
@@ -612,11 +574,14 @@ impl Provided {
         // SAFETY: `reg` is the `io_uring_buf_reg` the call reads, alive for it; the ring it
         // names is `ring`, mapped for `RECV_BUFFERS` entries, which `Provided` keeps mapped
         // while the ring's file lives.
-        let got = unsafe {
-            libc::syscall(libc::SYS_io_uring_register, fd, REGISTER_PBUF_RING, &raw const reg, 1)
-        };
-        if got < 0 {
-            return Err(pbuf_refused(&reg, check, &io::Error::last_os_error()));
+        if let Err(errno) =
+            unsafe { linux::io_uring_register(Fd::new(fd), linux::Register::PbufRing(&reg)) }
+        {
+            return Err(pbuf_refused(
+                &reg,
+                check,
+                &io::Error::from_raw_os_error(i32::from(errno.raw())),
+            ));
         }
         let mut provided = Provided { ring, buffers, tail: 0, published: 0 };
         for bid in 0..RECV_BUFFERS {
@@ -721,17 +686,19 @@ enum ReservedCheck {
 
 impl ReservedCheck {
     fn of(fd: RawFd) -> io::Result<ReservedCheck> {
-        let reg =
-            BufReg { ring_addr: 0, ring_entries: 0, bgid: RECV_GROUP, flags: 0, resv: [0; 3] };
+        let reg = linux::BufReg {
+            ring_addr: 0,
+            ring_entries: 0,
+            bgid: RECV_GROUP,
+            flags: 0,
+            resv: [0; 3],
+        };
         // SAFETY: `reg` is the `io_uring_buf_reg` the call reads, alive for it; the ring has no
         // group, so nothing is unregistered.
-        let got = unsafe {
-            libc::syscall(libc::SYS_io_uring_register, fd, UNREGISTER_PBUF_RING, &raw const reg, 1)
-        };
-        let errno = match got {
-            0.. => None,
-            _ => io::Error::last_os_error().raw_os_error(),
-        };
+        let errno =
+            unsafe { linux::io_uring_register(Fd::new(fd), linux::Register::UnregisterPbufRing(&reg)) }
+                .err()
+                .map(|errno| i32::from(errno.raw()));
         ReservedCheck::answered(errno).ok_or_else(|| {
             let answer = match errno {
                 Some(errno) => io::Error::from_raw_os_error(errno).to_string(), // alloc: an error.
@@ -772,7 +739,7 @@ impl ReservedCheck {
 
 /// Why `IORING_REGISTER_PBUF_RING` of `reg` failed with `error`: what was asked, and which of
 /// io_register_pbuf_ring's requirements the answer stands for.
-fn pbuf_refused(reg: &BufReg, check: ReservedCheck, error: &io::Error) -> io::Error {
+fn pbuf_refused(reg: &linux::BufReg, check: ReservedCheck, error: &io::Error) -> io::Error {
     let kernel = crate::cgroup::kernel();
     let inverted = match check {
         ReservedCheck::Upstream => "",
@@ -2585,24 +2552,9 @@ impl Uring {
 
 /// SIGKILL to the process of `pidfd`; one that has exited already is left as it is.
 fn kill(pidfd: RawFd) -> io::Result<()> {
-    // SAFETY: no pointers but a null `siginfo`; a pidfd names its process even once reaped,
-    // so the signal never reaches another that took its pid.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd,
-            blaze_sys::posix::signal::SIGKILL,
-            ptr::null::<blaze_sys::posix::signal::siginfo_t>(),
-            0,
-        )
-    };
-    if sent == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(code) if code == i32::from(blaze_sys::Errno::Srch.raw()) => Ok(()),
-        _ => Err(error),
+    match linux::pidfd_send_signal(Fd::new(pidfd), blaze_sys::posix::signal::SIGKILL as u32) {
+        Ok(()) | Err(Errno::Srch) => Ok(()),
+        Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
     }
 }
 
@@ -5240,21 +5192,21 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
         #[cfg(target_arch = "x86_64")]
-        const CALLS: &[core::ffi::c_long] = &[
-            libc::SYS_open,
-            libc::SYS_creat,
-            nr::OPENAT as core::ffi::c_long,
-            nr::OPENAT2 as core::ffi::c_long,
-            libc::SYS_mkdir,
-            nr::MKDIRAT as core::ffi::c_long,
-            libc::SYS_rmdir,
-            libc::SYS_unlink,
-            nr::UNLINKAT as core::ffi::c_long,
-            libc::SYS_link,
-            nr::LINKAT as core::ffi::c_long,
-            libc::SYS_rename,
-            nr::RENAMEAT as core::ffi::c_long,
-            nr::RENAMEAT2 as core::ffi::c_long,
+        const CALLS: &[usize] = &[
+            nr::OPEN,
+            nr::CREAT,
+            nr::OPENAT,
+            nr::OPENAT2,
+            nr::MKDIR,
+            nr::MKDIRAT,
+            nr::RMDIR,
+            nr::UNLINK,
+            nr::UNLINKAT,
+            nr::LINK,
+            nr::LINKAT,
+            nr::RENAME,
+            nr::RENAMEAT,
+            nr::RENAMEAT2,
         ];
         #[cfg(target_arch = "aarch64")]
         const CALLS: &[usize] = &[
@@ -5321,14 +5273,8 @@ mod tests {
                 program.extend([insn(JEQ_K, 0, 1, call as u32), insn(RET_K, 0, 0, TRAP)]);
             }
             program.push(insn(RET_K, 0, 0, ALLOW));
-            let fprog =
-                libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr().cast() };
             assert!(linux::prctl(linux::Prctl::NoNewPrivs).is_ok());
-            // SAFETY: a program of `len` instructions, which the call copies and does not keep.
-            let set = unsafe {
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const fprog)
-            };
-            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(linux::seccomp_filter(&program, linux::SeccompFlags::NONE), Ok(()));
         }
 
         pub(super) fn count() -> u64 {
@@ -5642,7 +5588,7 @@ mod tests {
             signal::{SigAction, set_action, tgkill},
         };
         extern "C" fn nothing(_: core::ffi::c_int) {}
-        let signal = libc::SIGRTMIN() + 5;
+        let signal = blaze_sys::posix::signal::sigrtmin() + 5;
         let action = SigAction { sa_sigaction: nothing as usize, ..SigAction::DEFAULT };
         // SAFETY: this process-lifetime handler takes one argument and does nothing.
         assert!(unsafe { set_action(signal as u32, &action) }.is_ok());
@@ -5697,20 +5643,19 @@ mod tests {
             ReservedCheck::Inverted => ReservedCheck::Upstream,
         };
         let map = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>()).unwrap();
-        let reg = |bgid: u16, check: ReservedCheck| BufReg {
+        let reg = |bgid: u16, check: ReservedCheck| linux::BufReg {
             ring_addr: map.at as u64,
             ring_entries: RECV_BUFFERS.into(),
             bgid,
             flags: 0,
             resv: check.reserved(),
         };
-        let call = |reg: BufReg| {
+        let call = |reg: linux::BufReg| {
             // SAFETY: `reg` is the `io_uring_buf_reg` the call reads, alive for it; the ring
             // it names is `map`, mapped for `RECV_BUFFERS` entries and kept past the ring.
-            let got = unsafe {
-                libc::syscall(libc::SYS_io_uring_register, fd, REGISTER_PBUF_RING, &raw const reg, 1)
-            };
-            if got < 0 { io::Error::last_os_error().raw_os_error() } else { None }
+            unsafe { linux::io_uring_register(Fd::new(fd), linux::Register::PbufRing(&reg)) }
+                .err()
+                .map(|errno| i32::from(errno.raw()))
         };
         let kernel = crate::cgroup::kernel();
         assert_eq!(call(reg(1, other)), Some(i32::from(blaze_sys::Errno::Inval.raw())), "{other:?} on Linux {kernel}");

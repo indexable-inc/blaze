@@ -9,7 +9,7 @@ summary: What `blaze gc` does: the store's byte budget and its two settings, com
 
 ## The store and the budget
 
-The store is one folder per form, `~/.blaze/v2/store/f<FORMAT>s<SEGMENT>/`: `f6s3` today
+The store is one folder per form, `~/.blaze/store/f<FORMAT>s<SEGMENT>/`: `f6s3` today
 (`FORMAT` and `SEGMENT_FORMAT` in `crates/blaze-cas/src/plain/format.rs`). Every checkout on the
 machine shares it.
 
@@ -21,20 +21,20 @@ watermark, 75%.
 
 ## What one run does, in order
 
-1. It takes `~/.blaze/v2/store/gc.lock` without waiting. If another `blaze gc` holds it, the run
+1. It takes `~/.blaze/store/gc.lock` without waiting. If another `blaze gc` holds it, the run
    says so and stops (`--background` stops silently).
 2. It opens the store once and reclaims leases left by dead processes.
 3. It compacts and sweeps segments and evicts the least recently used roots, at most 1024 slices.
    A slice that aborts on a concurrent commit is retried on the refreshed manifest, up to 8 times.
 4. It unlinks retired files whose 60-second grace has passed (`GRACE_NS`).
 5. It seals unsealed local segments, so that an open after a reboot checks them without rehashing.
-6. It removes other-form store folders, and loose format-4 files directly in `v2/store/`, that
+6. It removes other-form store folders, and loose format-4 files directly in `~/.blaze/store/`, that
    have gone unused for 3 days (`EXPIRY_DAYS` in `crates/blaze-cli/src/store/forms.rs`).
    `--all-formats` removes them all now. This blaze's own folder is never removed.
-7. It sweeps stale side files: `v2/runs/`, `v2/test/tmp/`, `v2/run/records/`, `v2/native-work/`,
-   `v2/proc-macro/{compiled,expansions}`, `v2/build-script/{compiled,records,files}`,
-   `v2/sdk-answers/` and superseded packs in `v2/toolchain/`. With an unlimited budget these go by
-   age only.
+7. It sweeps stale side files: `~/.blaze/runs/`, `~/.blaze/test/tmp/`, `~/.blaze/run/records/`,
+   `~/.blaze/native-work/`, `~/.blaze/proc-macro/{compiled,expansions}`,
+   `~/.blaze/build-script/{compiled,records,files}`, `~/.blaze/sdk-answers/` and superseded packs
+   in `~/.blaze/toolchain/`. With an unlimited budget these go by age only.
 
 `--dry-run` takes no lock and deletes nothing. It prints the store's total, live and reclaimable
 bytes, the watermarks, the counts of segments, roots and retired files, and which other-form

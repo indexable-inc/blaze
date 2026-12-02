@@ -39,8 +39,9 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
 use blaze_native::descriptor::DescriptorError;
 use blaze_run::SlotId;
+use blaze_sys::posix::thread as dyld;
 #[cfg(target_os = "macos")]
-use blaze_sys::posix::thread::{self as dyld, RtldFlags};
+use blaze_sys::posix::thread::RtldFlags;
 
 use crate::run_mode::{CName, Memory, RunModeError};
 
@@ -401,13 +402,9 @@ impl DlNatives {
     }
 
     fn keep_dlerror(&mut self) {
-        #[cfg(target_os = "macos")]
-        // SAFETY: the loader's thread-local error text is copied before the next loader call.
-        let text = unsafe { dyld::dlerror() };
-        #[cfg(target_os = "linux")]
         // SAFETY: `dlerror` returns null or a NUL-terminated string owned by the dynamic loader,
         // valid until the next dl* call on this thread; it is copied out before any.
-        let text = unsafe { libc::dlerror() };
+        let text = unsafe { dyld::dlerror() };
         self.said_len = 0;
         if text.is_null() {
             return;
@@ -450,11 +447,11 @@ impl Natives for DlNatives {
         // (5) `RTLD_LOCAL`: its names do not join the process's global lookup, so nothing
         //     loaded later binds against the program's C code by accident.
         #[cfg(target_os = "macos")]
-        // SAFETY: the path names the NUL-terminated library record described above.
-        let handle = unsafe { dyld::dlopen(path.as_ptr().cast(), (RtldFlags::NOW | RtldFlags::LOCAL).bits()) };
+        let flags = (RtldFlags::NOW | RtldFlags::LOCAL).bits();
         #[cfg(target_os = "linux")]
+        let flags = dyld::RTLD_NOW | dyld::RTLD_LOCAL;
         // SAFETY: the path names the NUL-terminated library record described above.
-        let handle = unsafe { libc::dlopen(path.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let handle = unsafe { dyld::dlopen(path.as_ptr().cast(), flags) };
         if handle.is_null() {
             self.keep_dlerror();
             return Err(NativeError::Open { record });
@@ -463,12 +460,8 @@ impl Natives for DlNatives {
         // The base: the descriptor's image-relative addresses are from the image's first byte,
         // where its Mach-O header (or ELF header) is. `dladdr` of the descriptor names that
         // image's load address.
-        #[cfg(target_os = "macos")]
         // SAFETY: a lookup on a live handle by a NUL-terminated name.
         let descriptor = unsafe { dyld::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
-        #[cfg(target_os = "linux")]
-        // SAFETY: a lookup on a live handle by a NUL-terminated name.
-        let descriptor = unsafe { libc::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
         if descriptor.is_null() {
             return Err(NativeError::NoDescriptor { record });
         }
@@ -476,10 +469,9 @@ impl Natives for DlNatives {
         let info = dyld::address_info(descriptor).ok_or(NativeError::NoDescriptor { record })?;
         #[cfg(target_os = "linux")]
         let info = {
-            // SAFETY: an all-zero `Dl_info` is a valid value for the call to fill.
-            let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+            let mut info = dyld::Dl_info::ZERO;
             // SAFETY: `descriptor` is an address inside the image just loaded; `info` a live local.
-            let found = unsafe { libc::dladdr(descriptor, &mut info) };
+            let found = unsafe { dyld::dladdr(descriptor, &mut info) };
             if found == 0 {
                 return Err(NativeError::NoDescriptor { record });
             }
@@ -495,12 +487,8 @@ impl Natives for DlNatives {
         if self.handle.is_null() {
             return Err(NativeError::Open { record });
         }
-        #[cfg(target_os = "macos")]
         // SAFETY: a lookup on the live handle by a NUL-terminated name.
         let at = unsafe { dyld::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
-        #[cfg(target_os = "linux")]
-        // SAFETY: a lookup on the live handle by a NUL-terminated name.
-        let at = unsafe { libc::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
         if at.is_null() {
             return Err(NativeError::NoDescriptor { record });
         }
@@ -532,13 +520,9 @@ impl Natives for DlNatives {
         }
         let mut cname = [0u8; NAME_MOST];
         cname[..name.len()].copy_from_slice(name.as_bytes());
-        #[cfg(target_os = "macos")]
-        // SAFETY: the handle is live and the zero following the copied name terminates it.
-        let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
-        #[cfg(target_os = "linux")]
         // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
         // libraries it loaded, in load order (dlsym(3) with a handle).
-        let address = unsafe { libc::dlsym(self.handle, cname.as_ptr().cast()) };
+        let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
         (!address.is_null()).then_some(address as u64)
     }
 }

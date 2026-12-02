@@ -235,12 +235,12 @@ impl Calls for Public {
         crate::posix::io::status_flags(fd)
     }
 
-    /// [`crate::posix::io::clock_gettime`] of `CLOCK_MONOTONIC`, which on macOS is Mach's
-    /// continuous time in nanoseconds (it counts sleep).
+    /// [`crate::posix::io::clock_gettime`] of `CLOCK_MONOTONIC_RAW`, which on macOS is Mach's
+    /// unslewed continuous time in nanoseconds (it counts sleep).
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn now_ns(&self) -> Result<u64, Errno> {
-        let now = crate::posix::io::clock_gettime(ClockId::Monotonic)?;
+        let now = crate::posix::io::clock_gettime(ClockId::MonotonicRaw)?;
         let (Ok(sec), Ok(nsec)) = (u64::try_from(now.sec), u64::try_from(now.nsec)) else {
             return Err(Errno::Overflow);
         };
@@ -414,7 +414,7 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
         name: c"mach_continuous_time",
         api: Api::Public,
         why: "the clock that counts sleep as a commpage read, scaled here by the timebase: \
-              `clock_gettime(CLOCK_MONOTONIC)` reads the same clock behind a switch on the \
+              `clock_gettime(CLOCK_MONOTONIC_RAW)` reads the same clock behind a switch on the \
               clock id and a `timespec`. Apple: public (mach/mach_time.h, macOS 10.12)",
     },
 ];

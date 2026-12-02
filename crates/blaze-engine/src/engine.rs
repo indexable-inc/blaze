@@ -308,14 +308,19 @@ impl Cause {
     }
 }
 
-/// One entered task's row: its name, its phase, why it was entered, and whether its result came
-/// out the same bytes as its last row's (`out` equal): a wasted entry.
+/// One entered task's row: its name, its phase, why it was entered, whether its result came
+/// out the same bytes as its last row's (`out` equal, a wasted entry), whether it failed,
+/// how many cells it moved, and optional per-task timing (`dur_ns`, `0` unless populated by
+/// the driver).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Entered {
     pub name: Name,
     pub phase: Phase,
     pub cause: Cause,
     pub identical: bool,
+    pub failed: bool,
+    pub cells_moved: u32,
+    pub dur_ns: u64,
 }
 
 /// One stage's entries in a request: how many were entered, and of those how many came out the
@@ -2221,8 +2226,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.entered += 1;
             self.report.results += 1;
             self.entered.push(file);
+            let failed = outline.failed;
+            let before_moved = changes.len();
             let identical = self.apply(own, outline, own.phase, false, &mut changes)?;
-            self.count(own, cause, identical);
+            let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
+            self.count(own, cause, identical, failed, cells_moved);
             for (id, digest) in changes.iter() {
                 self.move_cell(*id, *digest, Some(own.phase))?;
             }
@@ -2512,13 +2520,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             // A made row re-validated as a task stays a made row (invariant 10).
             let inline = !self.planned.contains_key(&name) && self.view.row(name)?.is_some_and(|row| row.inline);
+            let failed = result.failed;
+            let before_moved = changes.len();
             let identical = self.apply(task.planned, result, phase.unwrap_or(task.planned.phase), inline, &mut changes)?;
+            let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
             // Right for this request only (invariant 13): owed AFTER `apply`'s `unowe`, so the row
             // made this request keeps its mark.
             if stands == Stands::OwedNextRequest && self.plant != Plant::OwedBeforeUnowe {
                 self.view.owe(task.planned);
             }
-            self.count(task.planned, *cause, identical);
+            self.count(task.planned, *cause, identical, failed, cells_moved);
         }
         for one in kept.into_iter() {
             let name = one.planned.name;
@@ -2533,8 +2544,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.entered += 1;
             self.report.results += 1;
             self.entered.push(name);
+            let failed = one.done.failed;
+            let before_moved = changes.len();
             let identical = self.apply(one.planned, one.done, phase.unwrap_or(one.planned.phase), true, &mut changes)?;
-            self.count(one.planned, Cause::Inline, identical);
+            let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
+            self.count(one.planned, Cause::Inline, identical, failed, cells_moved);
             // A record whose makers no longer read it is retired at finish.
             self.orphans.insert(name);
         }
@@ -2589,8 +2603,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     /// One entered task's cause row, and its stage's counts.
-    fn count(&mut self, planned: Planned, cause: Cause, identical: bool) {
-        self.causes.push(Entered { name: planned.name, phase: planned.phase, cause, identical });
+    fn count(&mut self, planned: Planned, cause: Cause, identical: bool, failed: bool, cells_moved: u32) {
+        self.causes.push(Entered {
+            name: planned.name,
+            phase: planned.phase,
+            cause,
+            identical,
+            failed,
+            cells_moved,
+            dur_ns: 0,
+        });
         let stage = &mut self.report.stages[planned.phase.stage.index()];
         stage.entered += 1;
         stage.identical += u32::from(identical);

@@ -24,7 +24,7 @@ use std::{
 };
 
 use blaze_sys::{
-    Fd,
+    Errno, Fd,
     posix::{net as sys, types::{sa_family_t, socklen_t}},
 };
 
@@ -465,27 +465,31 @@ impl Socket {
         let most = most.min(RECV_MOST);
         // alloc: none once `into` has room for `most` more, as a reused buffer has.
         into.reserve(most);
-        let room = into.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        let spare = &mut into.spare_capacity_mut()[..most];
         loop {
+            #[cfg(target_os = "linux")]
+            let res = blaze_sys::linux::recvmsg(
+                Fd::new(self.fd()),
+                &mut [blaze_sys::linux::IoSliceMut::uninit(spare)],
+                blaze_sys::linux::MsgFlags::NONE,
+            );
             #[cfg(target_os = "macos")]
-            // SAFETY: `room` has `most` writable bytes. recv initializes only the returned count.
-            let got = unsafe { sys::c::recv(self.fd(), room.cast(), most, 0) };
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: the socket's open descriptor and `most` bytes of `into`'s spare room
-            // (reserved above), which the call only writes.
-            let got = unsafe { libc::recv(self.fd(), room.cast(), most, 0) };
-            if let Ok(got) = usize::try_from(got) {
-                // SAFETY: the call wrote `got` bytes, at most `most`, from the start of the
-                // spare room, right after `into`'s length.
-                unsafe { into.set_len(into.len() + got) };
-                return Ok(got);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => continue,
+            let res = {
+                // SAFETY: `spare` has `most` writable bytes. `recv` initializes only the returned count.
+                let got = unsafe { sys::c::recv(self.fd(), spare.as_mut_ptr().cast(), spare.len(), 0) };
+                usize::try_from(got).map_err(|_| blaze_sys::posix::signal::errno())
+            };
+            match res {
+                Ok(got) => {
+                    // SAFETY: the call wrote `got` bytes, at most `most`, from the start of the
+                    // spare room, right after `into`'s length.
+                    unsafe { into.set_len(into.len() + got) };
+                    return Ok(got);
+                }
+                Err(Errno::Intr) => continue,
                 // The peer reset it: as good as hung up, for a reader.
-                io::ErrorKind::ConnectionReset => return Ok(0),
-                _ => return Err(error),
+                Err(Errno::ConnReset) => return Ok(0),
+                Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
         }
     }

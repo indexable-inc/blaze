@@ -176,7 +176,7 @@ impl Files {
         };
         let real = match disk_canonicalize(&root.join(rel)) {
             Ok(real) => real,
-            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(Real::Loop),
+            Err(err) if err.raw_os_error() == Some(i32::from(blaze_sys::Errno::Loop.raw())) => return Ok(Real::Loop),
             Err(_) => return Ok(Real::Missing),
         };
         let Ok(top) = disk_canonicalize(root) else {
@@ -319,6 +319,28 @@ impl Files {
             }
         }
     }
+}
+
+/// What kind of lookup [`Sandbox::comptime_look`] is answering.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ComptimeWant {
+    Read,
+    Stat,
+    List,
+}
+
+/// Answer returned by [`Sandbox::comptime_look`].
+#[cfg(feature = "runtime")]
+pub(crate) enum ComptimeFound {
+    File(Vec<u8>),
+    StatFile(u64),
+    StatDir,
+    /// Sorted NUL-terminated UTF-8 directory entry names.
+    Listing(Vec<u8>),
+    NotFound,
+    IsADir,
+    NotADir,
 }
 
 /// What a run read, in the order of its first read: a subject and the digest of its answer
@@ -658,6 +680,94 @@ impl Sandbox {
         let bytes = self.package.files.bytes(&rel).map_err(|why| self.refuse(why))?;
         self.record(Self::subject("file", &rel), bytes.as_deref().map(digest));
         Ok(())
+    }
+
+    /// Serves a `blaze-comptime` `Call::Look` for a `VerifiedSafe` in-process proc macro: resolves
+    /// `path` inside the served tree (refusing escapes with [`ProcLimit::Paths`]) and records the
+    /// exact `file:`, `stat:`, or `dir:` read matching [`answer_now`].
+    #[cfg(feature = "runtime")]
+    pub(crate) fn comptime_look(&mut self, path: &[u8], want: ComptimeWant) -> Result<ComptimeFound, Stop> {
+        let Ok(raw) = core::str::from_utf8(path) else {
+            return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
+        };
+        let abs = if raw.starts_with('/') {
+            raw.to_owned()
+        } else {
+            format!("{}/{raw}", self.package.cwd())
+        };
+        let Ok((rel, _)) = self.resolve_at(ROOT_FD, abs.trim_start_matches('/').as_bytes(), RIGHT_PATH_OPEN, None)? else {
+            return Ok(ComptimeFound::NotFound);
+        };
+        match want {
+            ComptimeWant::Read => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
+                Some(Found::Folder) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Directory, 0)));
+                    Ok(ComptimeFound::IsADir)
+                }
+                Some(Found::File(_)) => {
+                    let bytes = self.package.files.bytes(&rel).map_err(|w| self.refuse(w))?;
+                    self.record(Self::subject("file", &rel), bytes.as_deref().map(digest));
+                    Ok(match bytes {
+                        Some(b) => ComptimeFound::File(b),
+                        None => ComptimeFound::NotFound,
+                    })
+                }
+                _ => {
+                    self.record(Self::subject("file", &rel), None);
+                    Ok(ComptimeFound::NotFound)
+                }
+            },
+            ComptimeWant::Stat => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
+                Some(Found::Folder) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Directory, 0)));
+                    Ok(ComptimeFound::StatDir)
+                }
+                Some(Found::File(size)) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
+                    Ok(ComptimeFound::StatFile(size))
+                }
+                Some(Found::Link(size)) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::SymbolicLink, size)));
+                    Ok(ComptimeFound::NotFound)
+                }
+                Some(Found::Loop) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::Unknown, 0)));
+                    Ok(ComptimeFound::NotFound)
+                }
+                None => {
+                    self.record(Self::subject("stat", &rel), None);
+                    Ok(ComptimeFound::NotFound)
+                }
+            },
+            ComptimeWant::List => match self.package.files.find(&rel, true).map_err(|w| self.refuse(w))? {
+                Some(Found::Folder) => {
+                    let (canon, entries) = self.package.files.listing(&rel).map_err(|w| self.refuse(w))?;
+                    self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
+                    let mut words = Vec::new();
+                    for (name, _) in &entries {
+                        if let Ok(text) = core::str::from_utf8(name)
+                            && !text.is_empty()
+                            && text != "."
+                            && text != ".."
+                            && !text.contains('/')
+                            && !text.contains('\0')
+                        {
+                            words.extend_from_slice(text.as_bytes());
+                            words.push(0);
+                        }
+                    }
+                    Ok(ComptimeFound::Listing(words))
+                }
+                Some(Found::File(size)) => {
+                    self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
+                    Ok(ComptimeFound::NotADir)
+                }
+                _ => {
+                    self.record(Self::subject("dir", &rel), None);
+                    Ok(ComptimeFound::NotFound)
+                }
+            },
+        }
     }
 
     fn refuse(&mut self, why: String) -> Stop {

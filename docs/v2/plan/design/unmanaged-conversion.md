@@ -181,8 +181,8 @@ Notes, which the writer acts on:
 - 182 callers of a method that gained the arena have no arena of their own.
 - 130 growth sites were logged, not rewritten: 49 on a name bound to two kinds (or to a Frame
   and to something else), 81 inside a closure that rebinds the receiver's name.
-- 2 functions already had a parameter named `arena` (blaze-mem's `&Arena`, wasm64_compile.rs
-  `scan_wasm64_feature_rows`, `compile_unit_in`); their allocator parameter is left.
+- 2 functions already had a parameter named `arena` (blaze-mem's `&Arena`, in the superseded
+  module-compile path); their allocator parameter is left.
 - 9,328 calls whose name matches a converted signature have another arity (another family) and
   10,483 more match a name but no row places them (`std::fs::write` against a converted
   `write`): neither is an edit.
@@ -338,7 +338,7 @@ same: 67% / 33%. Where the two differ:
 2. **Drop.**
    - `into_slice` refuses, at compile time, a `T` that needs drop
      (`crates/blaze-own/src/frame_vec.rs:1661`). 60 `into_bump_slice`/`into_boxed_slice`/`leak`
-     sites are in converting functions, e.g. `crates/blaze-cli/src/engine_export.rs:970` and
+     sites are in converting functions, e.g. `crates/blaze-cli/src/build/mod.rs` and
      `crates/blaze-cli/src/engine_native.rs:1013`. Each one with a drop type becomes
      `into_boxed_slice()`, a `FrameBox<[T]>` that runs the destructors.
    - `arena.put(v)` never runs `v`'s drop; the driver writes it only where a box was already

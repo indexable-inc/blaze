@@ -13,10 +13,43 @@
 //!   blaze-sys's own references.
 
 #[cfg(target_os = "macos")]
-use core::ffi::{CStr, c_int};
-use core::ffi::{c_char, c_void};
+use core::ffi::CStr;
+use core::ffi::{c_char, c_int, c_void};
 #[cfg(target_os = "macos")]
 use core::ptr::NonNull;
+
+/// `Dl_info` (dlfcn.h): what `dladdr` says of an address: the image's path and base, and the
+/// nearest symbol at or below it with its address (null where none is exported).
+///
+/// replaces libc::Dl_info
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Dl_info {
+    pub dli_fname: *const c_char,
+    pub dli_fbase: *mut c_void,
+    pub dli_sname: *const c_char,
+    pub dli_saddr: *mut c_void,
+}
+
+impl Dl_info {
+    /// All null: the out-parameter `dladdr` fills.
+    pub const ZERO: Dl_info = Dl_info {
+        dli_fname: core::ptr::null(),
+        dli_fbase: core::ptr::null_mut(),
+        dli_sname: core::ptr::null(),
+        dli_saddr: core::ptr::null_mut(),
+    };
+}
+
+// dlfcn.h, 64-bit Linux (x86-64, aarch64) and macOS arm64: four pointers.
+const _: () = {
+    assert!(size_of::<Dl_info>() == 32);
+    assert!(align_of::<Dl_info>() == 8);
+    assert!(core::mem::offset_of!(Dl_info, dli_fname) == 0);
+    assert!(core::mem::offset_of!(Dl_info, dli_fbase) == 8);
+    assert!(core::mem::offset_of!(Dl_info, dli_sname) == 16);
+    assert!(core::mem::offset_of!(Dl_info, dli_saddr) == 24);
+};
 
 /// `RTLD_DEFAULT` (dlfcn.h): the handle that searches every image in load order. -2 on macOS.
 ///
@@ -31,6 +64,84 @@ pub const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 #[cfg(target_os = "linux")]
 pub const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
+/// `RTLD_LAZY` (bits/dlfcn.h, Linux): lazy function call binding.
+///
+/// replaces libc::RTLD_LAZY
+#[cfg(target_os = "linux")]
+pub const RTLD_LAZY: c_int = 1;
+
+/// `RTLD_NOW` (bits/dlfcn.h, Linux): immediate function call binding.
+///
+/// replaces libc::RTLD_NOW
+#[cfg(target_os = "linux")]
+pub const RTLD_NOW: c_int = 2;
+
+/// `RTLD_NOLOAD` (bits/dlfcn.h, Linux): do not load the object; return handle if already loaded.
+///
+/// replaces libc::RTLD_NOLOAD
+#[cfg(target_os = "linux")]
+pub const RTLD_NOLOAD: c_int = 4;
+
+/// `RTLD_LOCAL` (bits/dlfcn.h, Linux): symbols are not made available for subsequently loaded objects.
+///
+/// replaces libc::RTLD_LOCAL
+#[cfg(target_os = "linux")]
+pub const RTLD_LOCAL: c_int = 0;
+
+/// `RTLD_GLOBAL` (bits/dlfcn.h, Linux): symbols are made available for subsequently loaded objects.
+///
+/// replaces libc::RTLD_GLOBAL
+#[cfg(target_os = "linux")]
+pub const RTLD_GLOBAL: c_int = 0x100;
+
+/// `struct dl_phdr_info` (link.h, Linux glibc 64-bit): one loaded shared object visited by
+/// [`dl_iterate_phdr`].
+///
+/// replaces libc::dl_phdr_info
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct dl_phdr_info {
+    pub dlpi_addr: crate::posix::proc::Elf64_Addr,
+    pub dlpi_name: *const c_char,
+    pub dlpi_phdr: *const crate::posix::proc::Elf64_Phdr,
+    pub dlpi_phnum: u16,
+    pub dlpi_adds: u64,
+    pub dlpi_subs: u64,
+    pub dlpi_tls_modid: crate::posix::types::size_t,
+    pub dlpi_tls_data: *mut c_void,
+}
+
+#[cfg(target_os = "linux")]
+impl dl_phdr_info {
+    /// All zero: an empty `dl_phdr_info` value to populate without `mem::zeroed`.
+    pub const ZERO: dl_phdr_info = dl_phdr_info {
+        dlpi_addr: 0,
+        dlpi_name: core::ptr::null(),
+        dlpi_phdr: core::ptr::null(),
+        dlpi_phnum: 0,
+        dlpi_adds: 0,
+        dlpi_subs: 0,
+        dlpi_tls_modid: 0,
+        dlpi_tls_data: core::ptr::null_mut(),
+    };
+}
+
+// link.h, Linux glibc (x86-64 and aarch64): 64 bytes, aligned to 8.
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<dl_phdr_info>() == 64);
+    assert!(align_of::<dl_phdr_info>() == 8);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_addr) == 0);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_name) == 8);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phdr) == 16);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phnum) == 24);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_adds) == 32);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_subs) == 40);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_modid) == 48);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_data) == 56);
+};
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     /// `dlsym` (dlfcn.h, glibc): the address of `symbol` in `handle` (or [`RTLD_DEFAULT`]); null
@@ -41,6 +152,56 @@ unsafe extern "C" {
     #[blaze::noalloc(trusted = "POSIX dlsym C loader query")]
     #[blaze::nopanic(trusted = "POSIX dlsym C loader query")]
     pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+
+    /// `dlopen` (dlfcn.h, glibc): loads `path` with `mode` (`RTLD_*`); null on failure.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::dlopen
+    #[blaze::noalloc(trusted = "POSIX dlopen C loader call")]
+    #[blaze::nopanic(trusted = "POSIX dlopen C loader call")]
+    pub fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+
+    /// `dlerror` (dlfcn.h, glibc): returns the last dynamic-linker error string, or null.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::dlerror
+    #[blaze::noalloc(trusted = "POSIX dlerror C loader call")]
+    #[blaze::nopanic(trusted = "POSIX dlerror C loader call")]
+    pub fn dlerror() -> *mut c_char;
+
+    /// `dlclose` (dlfcn.h, glibc): releases a handle opened with [`dlopen`].
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::dlclose
+    #[blaze::noalloc(trusted = "POSIX dlclose C loader call")]
+    #[blaze::nopanic(trusted = "POSIX dlclose C loader call")]
+    pub fn dlclose(handle: *mut c_void) -> c_int;
+
+    /// `dladdr` (dlfcn.h, glibc): fills `info` for `address`; returns 0 if not in any image.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::dladdr
+    #[blaze::noalloc(trusted = "POSIX dladdr C loader call")]
+    #[blaze::nopanic(trusted = "POSIX dladdr C loader call")]
+    pub fn dladdr(address: *const c_void, info: *mut Dl_info) -> c_int;
+
+    /// `dl_iterate_phdr` (link.h, glibc): walks loaded ELF shared objects, calling `callback`
+    /// with each object's [`dl_phdr_info`]. Declaration only (never called from blaze-sys itself,
+    /// so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    ///
+    /// replaces libc::dl_iterate_phdr
+    #[blaze::noalloc(trusted = "POSIX dl_iterate_phdr C loader walk")]
+    #[blaze::nopanic(trusted = "POSIX dl_iterate_phdr C loader walk")]
+    pub fn dl_iterate_phdr(
+        callback: Option<
+            unsafe extern "C" fn(info: *mut dl_phdr_info, size: crate::posix::types::size_t, data: *mut c_void) -> c_int,
+        >,
+        data: *mut c_void,
+    ) -> c_int;
 }
 
 #[cfg(target_os = "macos")]
@@ -73,39 +234,6 @@ mod macos_dl {
             NOLOAD = 0x10;
         }
     }
-
-    /// `Dl_info` (dlfcn.h): what `dladdr` says of an address: the image's path and base, and the
-    /// nearest symbol at or below it with its address (null where none is exported).
-    ///
-    /// replaces libc::Dl_info
-    #[derive(Clone, Copy, Debug)]
-    #[repr(C)]
-    pub struct Dl_info {
-        pub dli_fname: *const c_char,
-        pub dli_fbase: *mut c_void,
-        pub dli_sname: *const c_char,
-        pub dli_saddr: *mut c_void,
-    }
-
-    impl Dl_info {
-        /// All null: the out-parameter `dladdr` fills.
-        pub const ZERO: Dl_info = Dl_info {
-            dli_fname: core::ptr::null(),
-            dli_fbase: core::ptr::null_mut(),
-            dli_sname: core::ptr::null(),
-            dli_saddr: core::ptr::null_mut(),
-        };
-    }
-
-    // dlfcn.h, macOS arm64: four pointers.
-    const _: () = {
-        assert!(size_of::<Dl_info>() == 32);
-        assert!(align_of::<Dl_info>() == 8);
-        assert!(core::mem::offset_of!(Dl_info, dli_fname) == 0);
-        assert!(core::mem::offset_of!(Dl_info, dli_fbase) == 8);
-        assert!(core::mem::offset_of!(Dl_info, dli_sname) == 16);
-        assert!(core::mem::offset_of!(Dl_info, dli_saddr) == 24);
-    };
 
     unsafe extern "C" {
         /// `dlopen` (dlfcn.h): the image at `path` loaded (or the one already loaded counted

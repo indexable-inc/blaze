@@ -66,7 +66,11 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{RegionVec, Tag as MemTag};
-use blaze_sys::{Errno, Fd, Path as SysPath, linux, posix::proc::PATH_MAX};
+use blaze_sys::{
+    Errno, Fd, Path as SysPath,
+    linux::{self, FileHandle},
+    posix::proc::{PATH_MAX, realpath_into},
+};
 use std::alloc::{Allocator, Global};
 
 use crate::{
@@ -151,26 +155,12 @@ const INFO_DFID: u8 = 3;
 /// `struct fanotify_event_metadata`.
 const METADATA: usize = 24;
 /// `MAX_HANDLE_SZ`.
-const MAX_HANDLE: usize = 128;
+const MAX_HANDLE: usize = linux::MAX_HANDLE_SZ;
 /// A [`Key`]'s most bytes: a file system's id, a handle's length and type, and its bytes.
 const KEY: usize = 16 + MAX_HANDLE;
 
 /// The most directories a [`Dirs`] table keeps: room reserved once, committed as they come.
 const DIRS: usize = 1 << 24;
-
-/// `struct file_handle` with room for the largest handle.
-#[repr(C)]
-struct Handle {
-    bytes: u32,
-    kind: i32,
-    handle: [u8; MAX_HANDLE],
-}
-
-impl Handle {
-    fn bytes(&self) -> &[u8] {
-        &self.handle[..(self.bytes as usize).min(MAX_HANDLE)]
-    }
-}
 
 /// A file system marked, and a directory of it to open its handles against.
 struct Mount {
@@ -471,7 +461,7 @@ impl Fanotify {
             .map_err(|error| keep_eperm(error, &format!("opening {}", c.to_string_lossy())))?;
         *calls += 1;
         let (fsid, handle) = mark(fanotify, mounts, c, opened, calls)?;
-        known.insert(Key::of(&fsid, handle.kind, handle.bytes()).bytes(), (), dir);
+        known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), dir);
         // Each directory above it, to the root, by path: no descriptor, two calls each.
         let mut above = dir.as_str();
         while !above.is_empty() {
@@ -488,7 +478,7 @@ impl Fanotify {
             *calls += 2;
             // One on a file system not marked sends nothing to place.
             if mounts.iter().any(|it| it.fsid == fsid) {
-                known.insert(Key::of(&fsid, handle.kind, handle.bytes()).bytes(), (), above);
+                known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), above);
             }
         }
         #[cfg(test)]
@@ -691,7 +681,7 @@ fn mark<A: Allocator>(
     path: &CStr,
     opened: OwnedFd,
     calls: &mut u32,
-) -> io::Result<([u8; 8], Handle)> {
+) -> io::Result<([u8; 8], FileHandle)> {
     let raw = opened.as_raw_fd();
     let fsid = fsid(raw)
         .map_err(|error| named(&error, &format!("statfs of {}", path.to_string_lossy())))?;
@@ -724,7 +714,7 @@ fn mark<A: Allocator>(
     // Opening a handle needs CAP_DAC_READ_SEARCH, which marking did not: asked here, once per
     // file system, so a process without it fails the start (and watches with inotify) rather
     // than fail each event.
-    open_by_handle(raw, handle.kind, handle.bytes()).map_err(|error| {
+    open_by_handle(raw, handle.handle_type, handle.bytes()).map_err(|error| {
         keep_eperm(error, &format!("open_by_handle_at in {}", path.to_string_lossy()))
     })?;
     *calls += 2;
@@ -996,58 +986,34 @@ fn fsid_of(stat: &linux::Statfs) -> [u8; 8] {
 }
 
 /// The handle of the directory open as `fd`, on the stack.
-fn handle_of(fd: RawFd) -> io::Result<Handle> {
-    name_to_handle(fd, c"", linux::AtFlags::EMPTY_PATH.bits() as core::ffi::c_int)
+fn handle_of(fd: RawFd) -> io::Result<FileHandle> {
+    name_to_handle(Fd::new(fd), SysPath::EMPTY, linux::AtFlags::EMPTY_PATH)
 }
 
 /// The handle of the directory at `path`, links followed, on the stack: no descriptor opened,
 /// so a directory this process may only pass through is had too.
-fn handle_at(path: &CStr) -> io::Result<Handle> {
-    name_to_handle(linux::CWD.raw(), path, linux::AtFlags::FOLLOW.bits() as core::ffi::c_int)
+fn handle_at(path: &CStr) -> io::Result<FileHandle> {
+    name_to_handle(linux::CWD, SysPath::new(path), linux::AtFlags::FOLLOW)
 }
 
-fn name_to_handle(fd: RawFd, path: &CStr, flags: core::ffi::c_int) -> io::Result<Handle> {
-    let mut handle = Handle { bytes: MAX_HANDLE as u32, kind: 0, handle: [0; MAX_HANDLE] };
-    let mut mount_id: core::ffi::c_int = 0;
-    // SAFETY: a descriptor (open, or `AT_FDCWD`) with a NUL-terminated path (empty with
-    // `AT_EMPTY_PATH`), a handle with room for `bytes` bytes, and an int for the mount's id.
-    let got = unsafe {
-        libc::syscall(
-            linux::nr::NAME_TO_HANDLE_AT as core::ffi::c_long,
-            fd,
-            path.as_ptr(),
-            &raw mut handle,
-            &raw mut mount_id,
-            flags,
-        )
-    };
-    if got != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(handle)
+fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Result<FileHandle> {
+    linux::name_to_handle_at(fd, path, flags)
+        .map(|(handle, _mount_id)| handle)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
 /// The file of a handle, opened as a path only, against the file system of `mount`.
 fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> {
-    if bytes.len() > MAX_HANDLE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "a file handle longer than any"));
-    }
-    let mut handle = Handle { bytes: bytes.len() as u32, kind, handle: [0; MAX_HANDLE] };
-    handle.handle[..bytes.len()].copy_from_slice(bytes);
-    // SAFETY: an open descriptor and a handle of `bytes` bytes; a descriptor of its own or -1.
-    let fd = unsafe {
-        libc::syscall(
-            linux::nr::OPEN_BY_HANDLE_AT as core::ffi::c_long,
-            mount,
-            &raw mut handle,
-            linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC).bits() as core::ffi::c_int,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call returned a descriptor of its own.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    let handle = FileHandle::new(kind, bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file handle longer than any"))?;
+    let opened = linux::open_by_handle_at(
+        Fd::new(mount),
+        &handle,
+        linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC),
+    )
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    // SAFETY: `open_by_handle_at` returned a newly opened descriptor owned exclusively by `opened`.
+    Ok(unsafe { OwnedFd::from_raw_fd(opened.into_raw()) })
 }
 
 /// Where the file open as `fd` is now, read into `link` (grown once to `PATH_MAX`): how many of
@@ -1067,23 +1033,18 @@ fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
     }
 }
 
-/// `root` with its links resolved (`realpath(3)`, as [`std::fs::canonicalize`] does), into
-/// `into`.
+/// `root` with its links resolved (as [`std::fs::canonicalize`] does), into `into`.
 fn canonical(root: &Path, into: &mut PathBuf) -> io::Result<()> {
-    let mut resolved = [0 as core::ffi::c_char; PATH_MAX as usize];
+    let mut resolved = [0u8; PATH_MAX as usize];
     blaze_mem::scratch::with_bytes(|c| {
         c.extend_from_slice(root.as_os_str().as_bytes());
         c.push(0);
         let c = CStr::from_bytes_with_nul(&c[..])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
-        // SAFETY: a NUL-terminated path and `PATH_MAX` bytes, which `realpath` writes at most.
-        if unsafe { libc::realpath(c.as_ptr(), resolved.as_mut_ptr()) }.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `realpath` succeeded, so `resolved` holds a NUL-terminated path.
-        let resolved = unsafe { CStr::from_ptr(resolved.as_ptr()) };
+        let bytes = realpath_into(SysPath::new(c), &mut resolved)
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         into.as_mut_os_string().clear();
-        into.as_mut_os_string().push(OsStr::from_bytes(resolved.to_bytes()));
+        into.as_mut_os_string().push(OsStr::from_bytes(bytes));
         Ok(())
     })
 }
