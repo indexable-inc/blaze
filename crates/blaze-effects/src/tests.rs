@@ -248,6 +248,35 @@ struct World {
     pending: &'static [u128],
 }
 
+/// `fn gpu_leaf() { gpu_barrier() }`: device + convergent intrinsic leaf.
+const GPU_LEAF: &str = "\
+local _0: t0 return
+bb0:
+  call fn k60<0,0>() -> _0 then bb1 unwind continue @0..13
+bb1:
+  return
+";
+
+/// `fn gpu_caller() { gpu_leaf() }`: convergent propagates up the call graph.
+const GPU_CALLER: &str = "\
+local _0: t0 return
+bb0:
+  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
+bb1:
+  return
+";
+
+/// `fn gpu_alloc_bad() { gpu_leaf(); __rust_alloc() }`: device body calling host alloc.
+const GPU_ALLOC_BAD: &str = "\
+local _0: t0 return
+bb0:
+  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
+bb1:
+  call fn k50<0,0>() -> _0 then bb2 unwind continue @12..24
+bb2:
+  return
+";
+
 const BODIES: &[(u128, &str)] = &[
     (0x10, CELL_SET),
     (0x11, BUMP),
@@ -266,6 +295,9 @@ const BODIES: &[(u128, &str)] = &[
     (0x32, PASS_CAPTURING),
     (0x33, PASS_NO_CAPTURE),
     (0x34, ON_MINE),
+    (0x61, GPU_LEAF),
+    (0x62, GPU_CALLER),
+    (0x63, GPU_ALLOC_BAD),
 ];
 
 const WORLD: World = World { bodies: BODIES, pending: &[] };
@@ -299,6 +331,10 @@ impl EffectFacts for World {
         Ok(Answer::Have(match key {
             0x40 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Trusted },
             0x50 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
+            0x60 => Target::Row {
+                row: crate::facts::intrinsic_effect_row("gpu_barrier").expect("gpu_barrier row"),
+                from: RowFrom::Intrinsic,
+            },
             k if self.bodies.iter().any(|(b, _)| *b == k) || self.pending.contains(&k) => Target::Body(k),
             _ => Target::Unseen(Unseen::Foreign),
         }))
@@ -509,6 +545,32 @@ fn a_missing_callee_is_a_need_then_resumes() {
     assert!(matches!(got, Ok(Answer::Have(()))));
     let Some(s) = solver.summary(0x12) else { panic!("not settled") };
     assert!(judge(s).row.contains(EffectSet::STATE));
+}
+
+#[test]
+fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
+    // Leaf and caller both acquire DEVICE | CONVERGENT from `gpu_barrier`.
+    let dev_conv = EffectSet::DEVICE.union(EffectSet::CONVERGENT);
+    let j_leaf = judged(0x61);
+    assert_eq!(j_leaf.row, dev_conv);
+    assert_eq!(check_declared(&j_leaf, Declared::Exact(dev_conv)), Ok(()));
+
+    let j_caller = judged(0x62);
+    assert_eq!(j_caller.row, dev_conv);
+    assert_eq!(check_declared(&j_caller, Declared::Exact(dev_conv)), Ok(()));
+    // Caller declaring only `expect(device)` fails because `convergent` propagated up.
+    let missing_conv = check_declared(&j_caller, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
+    assert_eq!(missing_conv.word, EffectSet::CONVERGENT);
+    assert_eq!(chain_bodies(0x62, 7), [0x62, 0x61]);
+
+    // A device body calling host `alloc` is refused even if someone forged a bound allowing ALL.
+    let j_bad = judged(0x63);
+    assert!(j_bad.row.contains(EffectSet::DEVICE));
+    assert!(j_bad.row.contains(EffectSet::ALLOC));
+    let v_exact = check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
+    assert_eq!(v_exact.word, EffectSet::ALLOC);
+    let v_bound = check_declared(&j_bad, Declared::Bound(EffectSet::ALL)).unwrap_err();
+    assert_eq!(v_bound.word, EffectSet::ALLOC);
 }
 
 /// The bound arguments of `inst`'s scan.

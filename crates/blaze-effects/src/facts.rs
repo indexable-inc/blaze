@@ -446,6 +446,18 @@ pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
         | "volatile_copy_nonoverlapping_memory"
         | "volatile_set_memory" => Some(EffectSet::STATE),
         n if n.starts_with("atomic_") => Some(EffectSet::STATE),
+        // GPU device intrinsics: barriers, subgroup ops, quad derivatives, and implicit-LOD
+        // texture sampling require convergent control flow; other device ops only require DEVICE.
+        "gpu_barrier" | "workgroup_barrier" | "storage_barrier" | "gpu_tex_sample_implicit" => {
+            Some(EffectSet::DEVICE.union(EffectSet::CONVERGENT))
+        }
+        n if n.starts_with("gpu_subgroup_") || n.starts_with("gpu_deriv_") => {
+            Some(EffectSet::DEVICE.union(EffectSet::CONVERGENT))
+        }
+        "gpu_tex_sample_lod" | "gpu_tex_sample_grad" | "gpu_tex_load" | "gpu_discard" | "gpu_ray_query" => {
+            Some(EffectSet::DEVICE)
+        }
+        n if n.starts_with("gpu_builtin_") => Some(EffectSet::DEVICE),
         _ => None,
     }
 }

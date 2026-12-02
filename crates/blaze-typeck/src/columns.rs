@@ -39,6 +39,8 @@ pub enum AdjustKind {
     UnionWiden,
     /// Structural record width-subtyping projection (`{ a, b } -> { a }`).
     RecordProject,
+    /// GPU uniformity widening (`Uniform<T> -> SubgroupUniform<T> -> Varying<T>`): runtime no-op.
+    UniformityWiden,
 }
 
 /// How a pattern binds or narrows a structural union (`PNode::Union`).

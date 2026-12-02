@@ -63,7 +63,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 }
                 Ok(self.b.fconst(ty, value))
             }
-            Scalar::None => Err(BuildError::Malformed { what: "a scalar constant of a type with no constant form" }),
+            Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+                Err(BuildError::Malformed { what: "a scalar constant of a type with no constant form" })
+            }
         }
     }
 }

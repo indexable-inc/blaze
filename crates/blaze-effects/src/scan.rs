@@ -81,6 +81,8 @@ pub enum Op {
     Abort,
     /// A cycle of the control-flow graph.
     Loop,
+    /// A coroutine suspension point (`suspend`).
+    Suspend,
 }
 
 /// Why a summary has a word.
@@ -727,6 +729,9 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
                     out.word(EffectSet::ALL, w);
                 }
+                StmtKind::Suspend { .. } => {
+                    out.word(EffectSet::SUSPEND, Witness { at, cause: Cause::Op(Op::Suspend) });
+                }
                 StmtKind::StorageLive(_)
                 | StmtKind::StorageDead(_)
                 | StmtKind::Activate(_)
@@ -735,7 +740,6 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                 | StmtKind::Deinit(_)
                 | StmtKind::Defer(_)
                 | StmtKind::Goto(_)
-                | StmtKind::Suspend { .. }
                 | StmtKind::Cancelled
                 | StmtKind::Return
                 | StmtKind::Unreachable

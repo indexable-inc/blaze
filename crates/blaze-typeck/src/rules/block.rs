@@ -116,6 +116,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             f.state = 1;
         }
         if f.state == 1 {
+            if self.in_device_body {
+                self.record_pat_uniformity(pat, f.t, init)?;
+            }
             self.resume(*f, 2)?;
             self.push_pat(pat, f.t, 0)?;
             return Ok(false);

@@ -101,6 +101,7 @@ const fn slot_kind_byte(kind: SlotKind) -> u8 {
         SlotKind::Temp => 0,
         SlotKind::Named => 1,
         SlotKind::ArgSpill => 2,
+        SlotKind::WorkgroupShared => 3,
     }
 }
 

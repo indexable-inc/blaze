@@ -230,6 +230,13 @@ pub enum DiagCode {
     /// `become` whose callee's ABI is not the caller's: at the `become`, the two signatures
     /// as `BecomeSignature`.
     BecomeAbi,
+    /// Convergent GPU call (`EffectSet::CONVERGENT`) executed inside non-uniform control flow
+    /// (`rules/uniformity.rs`); `because` is [`Because::DivergentBranch`] pointing at the
+    /// divergent branch condition range.
+    DivergentConvergentCall,
+    /// Narrowing a GPU uniformity wrapper (`Varying<T> -> Uniform<T>`, etc.;
+    /// `rules/uniformity.rs`); `expected` and `found` name the target and source wrapper types.
+    UniformityNarrowing,
 }
 
 impl DiagCode {
@@ -323,7 +330,9 @@ impl DiagCode {
             | DiagCode::BecomeInClosure
             | DiagCode::BecomeOutsideFn
             | DiagCode::BecomeSignature
-            | DiagCode::BecomeAbi => "E0000",
+            | DiagCode::BecomeAbi
+            | DiagCode::DivergentConvergentCall => "E0000",
+            DiagCode::UniformityNarrowing => "E0308",
         }
     }
 }
@@ -372,6 +381,9 @@ pub enum Because {
     NoSegment,
     /// E0133: the operation that needs `unsafe` (rules/unsafety.rs).
     Unsafe(UnsafeOp),
+    /// A convergent GPU operation was invoked under non-uniform control flow caused by the
+    /// branch condition at `branch_range` (`rules/uniformity.rs`).
+    DivergentBranch { branch_range: Range, actual: u8, required: u8 },
 }
 
 /// An operation only `unsafe` code may do (the Reference, "Unsafety": "the following language

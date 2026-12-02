@@ -1654,7 +1654,7 @@ fn format_declared(declared: Declared, out: &mut AString<'_>) {
     match declared {
         Declared::Exact(row) => {
             out.push_str("`#[blaze::");
-            out.push_str(row.canonical_label());
+            row.emit_canonical(|s| out.push_str(s));
             out.push_str("]`");
         }
         Declared::Bound(bound) => {
@@ -1740,6 +1740,7 @@ fn format_op<P: EffectProvider>(op: Op, provider: &P, out: &mut AString<'_>) {
         Op::Assert => out.push_str("runtime panic check (assert)"),
         Op::Abort => out.push_str("abort (`terminate`)"),
         Op::Loop => out.push_str("unbounded loop"),
+        Op::Suspend => out.push_str("coroutine suspension (`suspend`)"),
     }
 }
 

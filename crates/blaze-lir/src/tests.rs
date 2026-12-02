@@ -230,7 +230,7 @@ impl<S: Sink> Gen<S> {
                         };
                         self.b.iconst(ty, value)
                     }
-                    Scalar::None => self.b.uninit(Ty::I8),
+                    Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => self.b.uninit(ty),
                 }
             }
         };

@@ -269,6 +269,9 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::TryAsDyn => "try_as_dyn",
         LangItem::VaList => "va_list",
         LangItem::Request => "blaze_request",
+        LangItem::GpuUniform => "blaze_gpu_uniform",
+        LangItem::GpuSubgroupUniform => "blaze_gpu_subgroup_uniform",
+        LangItem::GpuVarying => "blaze_gpu_varying",
     })
 }
 
@@ -277,4 +280,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 104] = LangItem::ALL;
+pub const ALL: [LangItem; 107] = LangItem::ALL;

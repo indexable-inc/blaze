@@ -79,6 +79,7 @@ pub fn decimal(mut v: u128, out: &mut dyn Out) {
 enum Item {
     Node(Node),
     Text(&'static str),
+    Effects(crate::effect_ty::EffectSet),
     Num(u128),
     Def(Def),
     TyParam(u32),
@@ -159,7 +160,7 @@ impl Printer<'_, '_> {
             }
             TyKind::FnPtr(sig, h) => {
                 if let Some(effs) = h.declared_effects() {
-                    self.push(Text(effs.canonical_label()));
+                    self.push(Item::Effects(effs));
                     self.push(Text(" "));
                 }
                 let len = self.tys.list_len(sig);
@@ -322,6 +323,7 @@ pub fn print(tys: &Tys<'_>, n: Node, names: &mut dyn Names, out: &mut dyn Out) {
     while let Some(i) = p.stack.pop() {
         match i {
             Item::Text(s) => out.str(s),
+            Item::Effects(effs) => effs.emit_canonical(|s| out.str(s)),
             Item::Num(v) => decimal(v, out),
             Item::Def(d) => names.item(tys.item_key(d), out),
             Item::TyParam(i) => names.ty_param(i, out),

@@ -613,6 +613,15 @@ impl TypeAttrs {
     pub const ITEM_QUERY: u32 = 1 << 27;
     /// `#[blaze::pure]` on a function: a pure function checked by effect analysis. Bit 28.
     pub const PURE: u32 = 1 << 28;
+    /// `#[blaze::expect(device, ..)]` on a function: GPU device execution body (gates O(1)
+    /// control-flow uniformity tracking in `rules/uniformity.rs`). Bit 29.
+    pub const DEVICE: u32 = 1 << 29;
+    /// `#[blaze::expect(.., convergent)]` on a function: requires workgroup-uniform control flow
+    /// at every call site (`rules/uniformity.rs`). Bit 30.
+    pub const CONVERGENT: u32 = 1 << 30;
+    /// Subgroup-uniform convergent requirement (subgroup ops, fragment derivatives, implicit-LOD
+    /// texture sampling: requires at least `SubgroupUniform` control flow). Bit 31.
+    pub const SUBGROUP_CONVERGENT: u32 = 1 << 31;
 
     /// Whether this item carries `#[blaze::capability]`.
     pub const fn is_capability(self) -> bool {
@@ -642,6 +651,32 @@ impl TypeAttrs {
     /// Whether this item carries `#[blaze::pure]`.
     pub const fn is_pure(self) -> bool {
         (self.0 & Self::PURE) != 0
+    }
+
+    /// Whether this item executes on a GPU device (`expect(device)`).
+    pub const fn is_device(self) -> bool {
+        (self.0 & Self::DEVICE) != 0
+    }
+
+    /// Whether calling this item requires workgroup-uniform control flow (`expect(convergent)`).
+    pub const fn is_convergent(self) -> bool {
+        (self.0 & Self::CONVERGENT) != 0
+    }
+
+    /// Whether calling this item requires at least subgroup-uniform control flow.
+    pub const fn is_subgroup_convergent(self) -> bool {
+        (self.0 & Self::SUBGROUP_CONVERGENT) != 0
+    }
+
+    /// Minimum control-flow uniformity required at call sites of this item, if any.
+    pub const fn required_uniformity(self) -> Option<crate::rules::uniformity::Uniformity> {
+        if self.is_convergent() {
+            Some(crate::rules::uniformity::Uniformity::Uniform)
+        } else if self.is_subgroup_convergent() {
+            Some(crate::rules::uniformity::Uniformity::SubgroupUniform)
+        } else {
+            None
+        }
     }
 
     /// These attributes with a complexity cost contract set.

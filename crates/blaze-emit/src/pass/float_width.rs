@@ -76,7 +76,10 @@ impl FloatWidth {
             | Scalar::I32
             | Scalar::I64
             | Scalar::I128
-            | Scalar::Ptr => None,
+            | Scalar::Ptr
+            | Scalar::Tex2d
+            | Scalar::Sampler
+            | Scalar::Tlas => None,
         }
     }
 

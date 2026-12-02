@@ -1790,6 +1790,16 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 tc::Because::Reference { rule, says } => format!("the Reference, `{rule}`: \"{says}\""),
                 tc::Because::Count { expected, got } => format!("{expected} wanted, {got} written"),
                 tc::Because::NoSegment => String::from("the path written here (the body keeps no segment of it to name)"),
+                tc::Because::DivergentBranch { branch_range, actual, required } => {
+                    let actual_s = tc::Uniformity::of_code(actual)
+                        .map_or("divergent", tc::Uniformity::as_str);
+                    let req_s = tc::Uniformity::of_code(required)
+                        .map_or("uniform", tc::Uniformity::as_str);
+                    format!(
+                        "convergent GPU operation requires `{req_s}` control flow, but branch at {}..{} is `{actual_s}`",
+                        branch_range.start, branch_range.end
+                    )
+                }
                 tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
             };
             node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())

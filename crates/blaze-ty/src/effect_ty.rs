@@ -5,14 +5,18 @@
 //! `fn()` pointers, closures, and `dyn Fn` trait objects carry exact effect sets and support
 //! higher-order effect polymorphism without degrading to "may do anything".
 //!
-//! - [`EffectSet`]: 6-bit exact bitset (`PANIC | ALLOC | BLOCK | DIVERGE | STATE | SUSPEND`),
-//!   packed into bits `10..17` of [`crate::FnHeader`] with zero size or ABI overhead
+//! - [`EffectSet`]: 8-bit exact bitset
+//!   (`PANIC | ALLOC | BLOCK | DIVERGE | STATE | SUSPEND | DEVICE | CONVERGENT`),
+//!   packed into bits `10..19` of [`crate::FnHeader`] with zero size or ABI overhead
 //!   (`FnHeader::RUST` stays `0`). `state` is the fifth word (docs/v2/plan/design/effect-check.md):
 //!   the function reads or writes mutable state it was not handed exclusively, decided on the body
 //!   by one primitive (a shared pointer made mutable: what `UnsafeCell::get` is), a mutable or
 //!   interior-mutable `static`, a thread-local, or a pointer made from an integer. A memo's
 //!   compute must not have it. `suspend` is the sixth (D234): the function may suspend to a
-//!   lexical effect handler / sans-IO driver.
+//!   lexical effect handler / sans-IO driver. `device` (bit 6) marks GPU device execution, which
+//!   forbids host `alloc`/`block`/`suspend`. `convergent` (bit 7) marks operations requiring
+//!   uniform control flow at call sites (barriers, subgroup ops, fragment derivatives, implicit-LOD
+//!   texture sampling) and propagates up the call graph.
 //! - **Effect subtyping**: `e1 ⊆ e2` lets a purer `fn() expect()` coerce to `fn() expect(alloc)` or
 //!   `fn() expect(suspend)`, and rejects passing a suspending or allocating callback where `expect()`
 //!   is required.
@@ -31,16 +35,17 @@ use blaze_int::Cast;
 
 use crate::tys::FnHeader;
 
-/// 6-bit exact effect set for Blaze functions, fn pointers, and `dyn Fn` trait objects.
+/// 8-bit exact effect set for Blaze functions, fn pointers, and `dyn Fn` trait objects.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct EffectSet(u8);
 
 /// How many effect words there are: the bits of an [`EffectSet`], in [`EffectSet::WORDS`] order.
-pub const EFFECT_BITS: usize = 6;
+pub const EFFECT_BITS: usize = 8;
 
 impl EffectSet {
     /// No effects (`expect()`): non-panicking, non-allocating, non-blocking, terminating,
-    /// touching no state it was not handed exclusively, and non-suspending.
+    /// touching no state it was not handed exclusively, non-suspending, non-device, and
+    /// non-convergent.
     pub const PURE: EffectSet = EffectSet(0);
     /// May panic or abort (`panic`).
     pub const PANIC: EffectSet = EffectSet(1 << 0);
@@ -58,8 +63,21 @@ impl EffectSet {
     pub const STATE: EffectSet = EffectSet(1 << 4);
     /// May suspend to a lexical algebraic effect handler / sans-IO driver (`suspend`).
     pub const SUSPEND: EffectSet = EffectSet(1 << 5);
-    /// Unconstrained ("may do anything": unmarked Rust code / foreign FFI).
-    pub const ALL: EffectSet = EffectSet(0b11_1111);
+    /// Executes on a GPU device (`device`): forbids host `alloc`, `block`, `suspend`, host
+    /// thread-locals/`static mut`, and unwinding.
+    pub const DEVICE: EffectSet = EffectSet(1 << 6);
+    /// Requires uniform control flow at every call site (`convergent`): workgroup barriers,
+    /// subgroup ops, fragment derivatives, implicit-LOD texture sampling. Propagates up the call
+    /// graph (`callee ⊆ caller`).
+    pub const CONVERGENT: EffectSet = EffectSet(1 << 7);
+    /// Unmarked host Rust `fn()` default: every host effect (`panic | alloc | block | diverge |
+    /// state | suspend`), excluding `device` and `convergent` so unmarked host code cannot
+    /// accidentally claim GPU device execution or require convergent call sites.
+    pub const HOST_ALL: EffectSet = EffectSet(0b0011_1111);
+    /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend`).
+    pub const DEVICE_FORBIDDEN: EffectSet = EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0);
+    /// All 8 effect bits (`0xff`).
+    pub const ALL: EffectSet = EffectSet(0xff);
     /// What `pure` allows (on a fn item, in a `Fn*` bound, a fn pointer or a `dyn Fn` type):
     /// `panic`, `alloc` and `diverge`, never `state` or `block` (the owner's word, 2026-11-27,
     /// D227). A pure call's result is a function of its arguments, so a memo may keep it: it
@@ -68,7 +86,7 @@ impl EffectSet {
     /// result for a panicked call) and diverge (no loop is proved to end yet: refusing
     /// `diverge` would refuse every loop; effects.md's counted-`while` rule narrows it later).
     /// `suspend` is outside it too: a suspending call hands control to a handler another
-    /// call can observe.
+    /// call can observe. `device` and `convergent` are outside host `pure`.
     pub const PURE_BOUND: EffectSet = EffectSet(0b00_1011);
 
     /// Each word with its bit, in bit order: the one table words are read and written by.
@@ -79,15 +97,17 @@ impl EffectSet {
         ("diverge", Self::DIVERGE),
         ("state", Self::STATE),
         ("suspend", Self::SUSPEND),
+        ("device", Self::DEVICE),
+        ("convergent", Self::CONVERGENT),
     ];
 
-    /// Constructs an [`EffectSet`] from its 6 low bits.
+    /// Constructs an [`EffectSet`] from its 8 bits.
     #[inline]
     pub const fn from_bits(bits: u8) -> EffectSet {
         EffectSet(bits & Self::ALL.0)
     }
 
-    /// Raw 6-bit mask (`0..=63`).
+    /// Raw 8-bit mask (`0..=255`).
     #[inline]
     pub const fn bits(self) -> u8 {
         self.0
@@ -106,7 +126,7 @@ impl EffectSet {
     }
 
     /// Parses one Blaze effect keyword (`"panic"`, `"alloc"`, `"block"`, `"diverge"`, `"state"`,
-    /// `"suspend"`).
+    /// `"suspend"`, `"device"`, `"convergent"`).
     pub fn from_word(word: &str) -> Option<EffectSet> {
         Self::WORDS.iter().find(|(w, _)| *w == word).map(|(_, set)| *set)
     }
@@ -121,6 +141,13 @@ impl EffectSet {
     #[inline]
     pub const fn contains(self, flag: EffectSet) -> bool {
         (self.0 & flag.0) == flag.0
+    }
+
+    /// Returns the host-only effects (`alloc | block | suspend`) forbidden when `DEVICE` is set,
+    /// or [`EffectSet::PURE`] when `DEVICE` is not set or no forbidden bits are present.
+    #[inline]
+    pub const fn device_violations(self) -> EffectSet {
+        if self.contains(Self::DEVICE) { self.intersection(Self::DEVICE_FORBIDDEN) } else { Self::PURE }
     }
 
     /// Set union (`self ∪ other`).
@@ -148,85 +175,44 @@ impl EffectSet {
         (self.0 & !allowed.0) == 0
     }
 
-    /// Canonical static text spelling of this effect list (`expect()`, `expect(panic, alloc)`,
-    /// ...): its words in [`Self::WORDS`] order. The table is held to [`Self::WORDS`] by the test
-    /// `labels_follow_the_word_table`.
-    pub const fn canonical_label(self) -> &'static str {
-        LABELS[Cast::<u8, usize>::widen(self.0 & Self::ALL.0)]
+    /// Emits the canonical text spelling (`expect()`, `expect(panic, alloc)`, ...) in
+    /// [`Self::WORDS`] order into a string-piece sink without allocating.
+    pub fn emit_canonical(self, mut emit: impl FnMut(&str)) {
+        emit("expect(");
+        let mut first = true;
+        for (word, one) in Self::WORDS {
+            if self.contains(one) {
+                if !first {
+                    emit(", ");
+                }
+                emit(word);
+                first = false;
+            }
+        }
+        emit(")");
+    }
+
+    /// Writes the canonical text spelling (`expect()`, `expect(panic, alloc)`, ...) in
+    /// [`Self::WORDS`] order to `f`.
+    pub fn write_canonical(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expect(")?;
+        let mut first = true;
+        for (word, one) in Self::WORDS {
+            if self.contains(one) {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                f.write_str(word)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
     }
 }
 
-/// [`EffectSet::canonical_label`]'s table, indexed by the set's bits.
-const LABELS: [&str; 1 << EFFECT_BITS] = [
-    "expect()",
-    "expect(panic)",
-    "expect(alloc)",
-    "expect(panic, alloc)",
-    "expect(block)",
-    "expect(panic, block)",
-    "expect(alloc, block)",
-    "expect(panic, alloc, block)",
-    "expect(diverge)",
-    "expect(panic, diverge)",
-    "expect(alloc, diverge)",
-    "expect(panic, alloc, diverge)",
-    "expect(block, diverge)",
-    "expect(panic, block, diverge)",
-    "expect(alloc, block, diverge)",
-    "expect(panic, alloc, block, diverge)",
-    "expect(state)",
-    "expect(panic, state)",
-    "expect(alloc, state)",
-    "expect(panic, alloc, state)",
-    "expect(block, state)",
-    "expect(panic, block, state)",
-    "expect(alloc, block, state)",
-    "expect(panic, alloc, block, state)",
-    "expect(diverge, state)",
-    "expect(panic, diverge, state)",
-    "expect(alloc, diverge, state)",
-    "expect(panic, alloc, diverge, state)",
-    "expect(block, diverge, state)",
-    "expect(panic, block, diverge, state)",
-    "expect(alloc, block, diverge, state)",
-    "expect(panic, alloc, block, diverge, state)",
-    "expect(suspend)",
-    "expect(panic, suspend)",
-    "expect(alloc, suspend)",
-    "expect(panic, alloc, suspend)",
-    "expect(block, suspend)",
-    "expect(panic, block, suspend)",
-    "expect(alloc, block, suspend)",
-    "expect(panic, alloc, block, suspend)",
-    "expect(diverge, suspend)",
-    "expect(panic, diverge, suspend)",
-    "expect(alloc, diverge, suspend)",
-    "expect(panic, alloc, diverge, suspend)",
-    "expect(block, diverge, suspend)",
-    "expect(panic, block, diverge, suspend)",
-    "expect(alloc, block, diverge, suspend)",
-    "expect(panic, alloc, block, diverge, suspend)",
-    "expect(state, suspend)",
-    "expect(panic, state, suspend)",
-    "expect(alloc, state, suspend)",
-    "expect(panic, alloc, state, suspend)",
-    "expect(block, state, suspend)",
-    "expect(panic, block, state, suspend)",
-    "expect(alloc, block, state, suspend)",
-    "expect(panic, alloc, block, state, suspend)",
-    "expect(diverge, state, suspend)",
-    "expect(panic, diverge, state, suspend)",
-    "expect(alloc, diverge, state, suspend)",
-    "expect(panic, alloc, diverge, state, suspend)",
-    "expect(block, diverge, state, suspend)",
-    "expect(panic, block, diverge, state, suspend)",
-    "expect(alloc, block, diverge, state, suspend)",
-    "expect(panic, alloc, block, diverge, state, suspend)",
-];
-
 impl fmt::Display for EffectSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.canonical_label())
+        self.write_canonical(f)
     }
 }
 
@@ -711,12 +697,12 @@ mod tests {
 
     #[test]
     fn fn_header_packs_effects_without_changing_rust_default() {
-        // Ordinary unmarked Rust fn header stays bit-identical (`0`) and defaults to ALL effects.
+        // Ordinary unmarked Rust fn header stays bit-identical (`0`) and defaults to HOST_ALL.
         assert_eq!(FnHeader::RUST.0, 0);
         assert_eq!(FnHeader::RUST.declared_effects(), None);
-        assert_eq!(FnHeader::RUST.effective_effects(), EffectSet::ALL);
+        assert_eq!(FnHeader::RUST.effective_effects(), EffectSet::HOST_ALL);
 
-        // Explicit pure `expect()` packs into bits 10..17 cleanly without disturbing ABI/bound_vars.
+        // Explicit pure `expect()` packs into bits 10..19 cleanly without disturbing ABI/bound_vars.
         let h = FnHeader::new(3, true, false, 2).with_effects(EffectSet::PURE);
         assert_eq!(h.abi(), 3);
         assert!(h.is_unsafe());
@@ -735,12 +721,27 @@ mod tests {
     fn fn_ptr_effect_subtyping_and_exact_check() {
         let pure_fn = FnHeader::RUST.with_effects(EffectSet::PURE);
         let alloc_fn = FnHeader::RUST.with_effects(EffectSet::ALLOC);
-        let all_fn = FnHeader::RUST; // unmarked Rust `fn()`
+        let all_fn = FnHeader::RUST; // unmarked host Rust `fn()`
+        let dev_fn = FnHeader::RUST.with_effects(EffectSet::DEVICE);
+        let conv_fn = FnHeader::RUST.with_effects(EffectSet::DEVICE.union(EffectSet::CONVERGENT));
 
-        // Pure coerces to alloc and to unmarked Rust `fn()`.
+        // Pure coerces to alloc and to unmarked host Rust `fn()`.
         assert!(fn_ptr_coerces(pure_fn, alloc_fn).is_ok());
         assert!(fn_ptr_coerces(pure_fn, all_fn).is_ok());
         assert!(fn_ptr_coerces(alloc_fn, all_fn).is_ok());
+        // Device coerces to device+convergent, never to unmarked host `fn()`.
+        assert!(fn_ptr_coerces(dev_fn, conv_fn).is_ok());
+        assert_eq!(
+            fn_ptr_coerces(dev_fn, all_fn).unwrap_err(),
+            EffectError::FnPtrEffectMismatch { expected: EffectSet::HOST_ALL, found: EffectSet::DEVICE }
+        );
+        assert_eq!(
+            fn_ptr_coerces(conv_fn, dev_fn).unwrap_err(),
+            EffectError::FnPtrEffectMismatch {
+                expected: EffectSet::DEVICE,
+                found: EffectSet::DEVICE.union(EffectSet::CONVERGENT),
+            }
+        );
 
         // Allocating or unmarked `fn()` cannot coerce to pure `fn() expect()`.
         assert_eq!(
@@ -749,7 +750,7 @@ mod tests {
         );
         assert_eq!(
             fn_ptr_coerces(all_fn, alloc_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::ALLOC, found: EffectSet::ALL }
+            EffectError::FnPtrEffectMismatch { expected: EffectSet::ALLOC, found: EffectSet::HOST_ALL }
         );
 
         // Exact positive-list checking: under-declaring and stale over-declaring both fail.
@@ -766,12 +767,10 @@ mod tests {
 
     #[test]
     fn labels_follow_the_word_table() {
-        // Every one of the 64 sets prints its words in `WORDS` order, and each word parses back
-        // to its bit: the label table and the word table cannot drift apart.
-        let mut bits = 0u8;
-        while bits < 64 {
+        // Every one of the 256 sets prints its words in `WORDS` order, and each word parses back
+        // to its bit: `Display`/`write_canonical`, `emit_canonical`, and `WORDS` cannot drift apart.
+        for bits in 0u8..=255 {
             let set = EffectSet::from_bits(bits);
-            // The longest label, all six words, is under 128 bytes.
             let mut want: blaze_own::FixedString<128> = blaze_own::FixedString::new();
             want.try_push_str("expect(").expect("fits");
             let mut first = true;
@@ -785,24 +784,40 @@ mod tests {
                 }
             }
             want.try_push(')').expect("fits");
-            assert_eq!(set.canonical_label(), want.as_str(), "bits {bits:#08b}");
-            bits += 1;
+            let mut via_emit: blaze_own::FixedString<128> = blaze_own::FixedString::new();
+            set.emit_canonical(|s| via_emit.try_push_str(s).expect("fits"));
+            assert_eq!(via_emit.as_str(), want.as_str(), "emit_canonical bits {bits:#010b}");
+            let mut via_fmt: blaze_own::FixedString<128> = blaze_own::FixedString::new();
+            core::fmt::Write::write_fmt(&mut via_fmt, format_args!("{set}")).expect("fits");
+            assert_eq!(via_fmt.as_str(), want.as_str(), "Display bits {bits:#010b}");
         }
         for (word, one) in EffectSet::WORDS {
             assert_eq!(EffectSet::from_word(word), Some(one));
         }
         assert_eq!(EffectSet::from_word("mutate"), None);
-        // `pure` is every word but `state` and `block` (D227) and `suspend` (D234).
+        // `pure` is every host word but `state`, `block` (D227) and `suspend` (D234).
         assert_eq!(
             EffectSet::PURE_BOUND.union(EffectSet::STATE).union(EffectSet::BLOCK).union(EffectSet::SUSPEND),
-            EffectSet::ALL
+            EffectSet::HOST_ALL
         );
+        assert_eq!(EffectSet::HOST_ALL.union(EffectSet::DEVICE).union(EffectSet::CONVERGENT), EffectSet::ALL);
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::SUSPEND));
+        assert!(!EffectSet::PURE_BOUND.contains(EffectSet::DEVICE));
+        assert!(!EffectSet::PURE_BOUND.contains(EffectSet::CONVERGENT));
         assert_eq!(EffectSet::SUSPEND.first(), Some(5));
+        assert_eq!(EffectSet::DEVICE.first(), Some(6));
+        assert_eq!(EffectSet::CONVERGENT.first(), Some(7));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::STATE));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::BLOCK));
         assert_eq!(EffectSet::STATE.first(), Some(4));
         assert_eq!(EffectSet::PURE.first(), None);
+        // Device violations helper catches host-only bits.
+        assert_eq!(EffectSet::DEVICE.device_violations(), EffectSet::PURE);
+        assert_eq!(
+            EffectSet::DEVICE.union(EffectSet::ALLOC).union(EffectSet::SUSPEND).device_violations(),
+            EffectSet::ALLOC.union(EffectSet::SUSPEND)
+        );
+        assert_eq!(EffectSet::ALLOC.device_violations(), EffectSet::PURE);
     }
 
     #[test]
@@ -870,16 +885,23 @@ mod tests {
         out.0.clear();
         print(&cx.tys, suspend_fn.node(), &mut DefaultNames, &mut out);
         assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect(suspend)");
+
+        let dev_conv_fn = cx.tys.fn_ptr(sig, FnHeader::RUST.with_effects(EffectSet::DEVICE.union(EffectSet::CONVERGENT)));
+        out.0.clear();
+        print(&cx.tys, dev_conv_fn.node(), &mut DefaultNames, &mut out);
+        assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect(device, convergent)");
     }
 
     #[test]
     fn suspend_effect_packs_into_fn_header_bit_16_and_enforces_subtyping() {
         assert_eq!(EffectSet::from_word("suspend"), Some(EffectSet::SUSPEND));
-        let h = FnHeader::new(7, false, true, 0x7EEF).with_effects(EffectSet::SUSPEND);
+        assert_eq!(EffectSet::from_word("device"), Some(EffectSet::DEVICE));
+        assert_eq!(EffectSet::from_word("convergent"), Some(EffectSet::CONVERGENT));
+        let h = FnHeader::new(7, false, true, 0x1EEF).with_effects(EffectSet::SUSPEND);
         assert_eq!(h.abi(), 7);
         assert!(!h.is_unsafe());
         assert!(h.c_variadic());
-        assert_eq!(h.bound_vars(), 0x7EEF, "bit 16 must not clobber bound_vars in bits 17..32");
+        assert_eq!(h.bound_vars(), 0x1EEF, "bits 11..19 must not clobber bound_vars in bits 19..32");
         assert_eq!(h.declared_effects(), Some(EffectSet::SUSPEND));
 
         let pure_fn = FnHeader::RUST.with_effects(EffectSet::PURE);

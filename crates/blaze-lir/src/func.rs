@@ -153,16 +153,19 @@ impl FnAttrs {
     pub const OPT_NONE: u32 = 1 << 6;
     /// `#[unsafe(naked)]`: no compiler-generated prologue, epilogue, or parameter copies.
     pub const NAKED: u32 = 1 << 7;
-    pub const ALL: u32 = (1 << 8) - 1;
+    /// GPU function requiring convergent (uniform) control flow at every call site (`gpu_convergent`).
+    pub const GPU_CONVERGENT: u32 = 1 << 8;
+    pub const ALL: u32 = (1 << 9) - 1;
 
     /// The single-bit attributes, by their text names.
-    pub const NAMED: [(u32, &'static str); 6] = [
+    pub const NAMED: [(u32, &'static str); 7] = [
         (FnAttrs::NORETURN, "noreturn"),
         (FnAttrs::NOUNWIND, "nounwind"),
         (FnAttrs::COLD, "cold"),
         (FnAttrs::OPT_SIZE, "optsize"),
         (FnAttrs::OPT_NONE, "optnone"),
         (FnAttrs::NAKED, "naked"),
+        (FnAttrs::GPU_CONVERGENT, "gpu_convergent"),
     ];
 
     pub const fn inline(self) -> Inline {
@@ -217,17 +220,29 @@ pub enum Conv {
     /// Blaze zero-branch `Result`/`?` ABI: returns `(val, is_err)` with `val` in `X0` and
     /// `is_err` in the CPU Carry flag (`C = 0` on `Ok`, `C = 1` on `Err`), preserving the
     /// Return Address Stack (RAS) with zero tag register and single-instruction `b.cs` error branch.
-    BlazeResult,
+    BlazeResult = 5,
+    /// GPU vertex shader entry point (`gpu_vertex`).
+    GpuVertex = 6,
+    /// GPU fragment shader entry point (`gpu_fragment`).
+    GpuFragment = 7,
+    /// GPU compute kernel entry point (`gpu_kernel`).
+    GpuKernel = 8,
+    /// GPU device helper function (`gpu_device`).
+    GpuDevice = 9,
 }
 
 impl Conv {
-    pub const ALL: [Conv; 6] = [
+    pub const ALL: [Conv; 10] = [
         Conv::C,
         Conv::SysV64,
         Conv::Win64,
         Conv::Aapcs,
         Conv::PreserveMost,
         Conv::BlazeResult,
+        Conv::GpuVertex,
+        Conv::GpuFragment,
+        Conv::GpuKernel,
+        Conv::GpuDevice,
     ];
 
     pub const fn from_byte(byte: u8) -> Option<Conv> {
@@ -245,11 +260,20 @@ impl Conv {
             Conv::Aapcs => "aapcs",
             Conv::PreserveMost => "preserve_most",
             Conv::BlazeResult => "blaze_result",
+            Conv::GpuVertex => "gpu_vertex",
+            Conv::GpuFragment => "gpu_fragment",
+            Conv::GpuKernel => "gpu_kernel",
+            Conv::GpuDevice => "gpu_device",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Conv> {
         Conv::ALL.into_iter().find(|it| it.name() == name)
+    }
+
+    /// Whether this calling convention targets GPU device execution.
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice)
     }
 }
 
@@ -591,11 +615,18 @@ pub enum SlotKind {
     /// A named local, which debug info tells of.
     Named,
     /// An argument passed on the stack, spilled.
-    ArgSpill,
+    ArgSpill = 2,
+    /// GPU workgroup / threadgroup shared memory slot (`Op::SlotAddr` yields `ptr(shared)`).
+    WorkgroupShared = 3,
 }
 
 impl SlotKind {
-    pub const ALL: [SlotKind; 3] = [SlotKind::Temp, SlotKind::Named, SlotKind::ArgSpill];
+    pub const ALL: [SlotKind; 4] = [
+        SlotKind::Temp,
+        SlotKind::Named,
+        SlotKind::ArgSpill,
+        SlotKind::WorkgroupShared,
+    ];
 
     pub const fn from_byte(byte: u8) -> Option<SlotKind> {
         match (byte as usize) < SlotKind::ALL.len() {
@@ -609,6 +640,7 @@ impl SlotKind {
             SlotKind::Temp => "temp",
             SlotKind::Named => "named",
             SlotKind::ArgSpill => "arg_spill",
+            SlotKind::WorkgroupShared => "workgroup_shared",
         }
     }
 

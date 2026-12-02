@@ -963,7 +963,10 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
             | Scalar::I32
             | Scalar::I64
             | Scalar::I128
-            | Scalar::Ptr => {
+            | Scalar::Ptr
+            | Scalar::Tex2d
+            | Scalar::Sampler
+            | Scalar::Tlas => {
                 self.fail(BuildError::Operand { op: Op::Fconst, rule: "a type that is not a float" });
                 self.push(Op::Fconst, Flags::NONE, ty, 0, |w| w.word(0))
             }
@@ -1092,6 +1095,11 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
 
     pub fn slot_addr(&mut self, slot: SlotId) -> Value {
         self.push(Op::SlotAddr, Flags::NONE, Ty::PTR, 0, |w| w.word(slot.0))
+    }
+
+    /// Address of a stack or `workgroup_shared` slot in address space `space`.
+    pub fn slot_addr_in(&mut self, slot: SlotId, space: crate::ty::AddrSpace) -> Value {
+        self.push(Op::SlotAddr, Flags::NONE, Ty::ptr_in(space), 0, |w| w.word(slot.0))
     }
 
     pub fn slot_live(&mut self, slot: SlotId) {
@@ -1371,6 +1379,67 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
         self.push(Op::Cancelled, Flags::NONE, Ty::NONE, 0, |_| {});
     }
 
+    /// Converts pointer `ptr` to address-spaced pointer type `to` ([`Op::AddrSpaceCast`]).
+    pub fn addrspace_cast(&mut self, to: Ty, ptr: Value) -> Value {
+        self.push(Op::AddrSpaceCast, Flags::NONE, to, 0, |w| w.value(ptr))
+    }
+
+    /// GPU execution & memory barrier ([`Op::GpuBarrier`]).
+    pub fn gpu_barrier(&mut self, flags: Flags, bits: u32) {
+        self.push(Op::GpuBarrier, flags, Ty::NONE, 0, |w| w.word(bits));
+    }
+
+    /// GPU subgroup collective operation ([`Op::SubgroupOp`]).
+    pub fn subgroup_op(&mut self, ty: Ty, kind: crate::op::SubgroupKind, args: &[Value]) -> Value {
+        self.push(Op::SubgroupOp, Flags::NONE, ty, 0, |w| {
+            w.word(kind as u32);
+            w.values(args);
+        })
+    }
+
+    /// Reads GPU stage builtin `kind` ([`Op::GpuBuiltin`]).
+    pub fn gpu_builtin(&mut self, ty: Ty, kind: crate::op::GpuBuiltinKind) -> Value {
+        self.push(Op::GpuBuiltin, Flags::NONE, ty, 0, |w| w.word(kind as u32))
+    }
+
+    /// Fragment shader discard terminator ([`Op::GpuDiscard`]).
+    pub fn gpu_discard(&mut self) {
+        self.push(Op::GpuDiscard, Flags::NONE, Ty::NONE, 0, |_| {});
+    }
+
+    /// Fragment quad derivative ([`Op::GpuDeriv`]).
+    pub fn gpu_deriv(&mut self, flags: Flags, ty: Ty, kind: crate::op::GpuDerivKind, value: Value) -> Value {
+        self.push(Op::GpuDeriv, flags, ty, 0, |w| {
+            w.word(kind as u32);
+            w.value(value);
+        })
+    }
+
+    /// Texture sample or texel load ([`Op::TexSample`]).
+    pub fn tex_sample(
+        &mut self,
+        ty: Ty,
+        kind: crate::op::TexSampleKind,
+        tex: Value,
+        sampler: Value,
+        args: &[Value],
+    ) -> Value {
+        self.push(Op::TexSample, Flags::NONE, ty, 0, |w| {
+            w.word(kind as u32);
+            w.value(tex);
+            w.value(sampler);
+            w.values(args);
+        })
+    }
+
+    /// Inline hardware ray query ([`Op::RayQuery`]).
+    pub fn ray_query(&mut self, ty: Ty, kind: crate::op::RayQueryKind, args: &[Value]) -> Value {
+        self.push(Op::RayQuery, Flags::NONE, ty, 0, |w| {
+            w.word(kind as u32);
+            w.values(args);
+        })
+    }
+
     /// A call that may unwind to `unwind` (a landing block), returning to `normal`, whose
     /// one predecessor it must be. Its value is the call's result, usable from `normal` on.
     pub fn invoke(&mut self, flags: Flags, callee: RefId, sig: SigId, args: &[Value], normal: Block, unwind: Block) -> Value {
@@ -1458,6 +1527,13 @@ impl<A: Allocator + Clone> Builder<A, Full> {
     pub fn finish_verified(self) -> Result<crate::VerifiedFunc<A>, BuildError> {
         let func = self.finish_as(Check::ByProof)?;
         crate::VerifiedFunc::new(func).map_err(BuildError::Verify)
+    }
+
+    /// Test-only helper for building intentionally invalid LIR before passing it to a verifier
+    /// entry point directly (for example, planted-bug DST controls).
+    #[cfg(test)]
+    pub(crate) fn finish_unverified(self) -> Result<Func<A>, BuildError> {
+        self.finish_as(Check::ByProof)
     }
 
     fn finish_as(mut self, check: Check) -> Result<Func<A>, BuildError> {

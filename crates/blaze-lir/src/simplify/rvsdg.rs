@@ -329,7 +329,12 @@ fn inst_port_cost(
 
         Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit => 5,
 
-        Op::Return | Op::Resume | Op::Trap | Op::Cancelled => alu_unit,
+        Op::Return | Op::Resume | Op::Trap | Op::Cancelled | Op::GpuDiscard => alu_unit,
+
+        Op::AddrSpaceCast | Op::GpuBuiltin => alu_unit,
+        Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample | Op::RayQuery => {
+            alu_unit.saturating_mul(4)
+        }
 
         Op::Add
         | Op::Sub
