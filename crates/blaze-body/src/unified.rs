@@ -1344,16 +1344,15 @@ fn write_sub_bodies<A: Allocator>(
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
-    use blaze_typeck::{ItemKey, List, PNode, PTy, PTys, UintTy};
+    use blaze_own::testing::TestHeap;
+    use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy, PTys, UintTy};
 
     use super::{
         ClosureEntry, RefEntry, UnifiedBodyRoot, UnifiedError, UnifiedInput, VerifiedSegment,
         encode, encode_verified, open, open_verified_segment, ref_kind, unified_flags,
     };
     use crate::{
-        BlockKind, Body, BodyBuilder, Callee, ConstDecl, ConstKind, LocalDecl, LocalKind, Mutbl,
+        BlockKind, Body, BodyBuilder, Callee, ConstDecl, ConstKind, LocalDecl, LocalKind,
         Operand, Span, StmtKind, Unwind, Value,
     };
 
@@ -1362,8 +1361,8 @@ mod tests {
     const OWNER: ItemKey = ItemKey(0x1111_2222_3333_4444);
     const CALLEE_KEY: ItemKey = ItemKey(0xaaaa_bbbb_cccc_dddd);
 
-    fn body_calling_callee() -> Body<Global> {
-        let mut b = BodyBuilder::new_with_types_in(PTys::flat(&TYS, &NO_LISTS), Global);
+    fn body_calling_callee() -> Body<TestHeap> {
+        let mut b = BodyBuilder::new_with_types_in(PTys::flat(&TYS, &NO_LISTS), TestHeap);
         let u32_ty = PTy(1);
         let ret = b.new_local(LocalDecl { ty: u32_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
         let entry = b.new_block(BlockKind::Normal);
@@ -1387,8 +1386,8 @@ mod tests {
         b.finish().expect("valid body")
     }
 
-    fn simple_sub_body() -> Body<Global> {
-        let mut b = BodyBuilder::new_with_types_in(PTys::flat(&TYS, &NO_LISTS), Global);
+    fn simple_sub_body() -> Body<TestHeap> {
+        let mut b = BodyBuilder::new_with_types_in(PTys::flat(&TYS, &NO_LISTS), TestHeap);
         let u32_ty = PTy(1);
         let ret = b.new_local(LocalDecl { ty: u32_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
         let entry = b.new_block(BlockKind::Normal);
@@ -1438,7 +1437,7 @@ mod tests {
             poly_usage: &[],
             inline_for_tpl: &[],
         };
-        let bytes = encode(&input, Global).expect("encodes BZIR01");
+        let bytes = encode(&input, TestHeap).expect("encodes BZIR01");
         let opened = open(&bytes).expect("opens and verifies BZIR01");
         assert_eq!(opened.owner(), OWNER);
         assert_eq!(opened.flags(), unified_flags::DROP_ELABORATED);
@@ -1451,7 +1450,7 @@ mod tests {
         assert_eq!(sub_v.blocks(), 1);
 
         // Rule 26: decode -> re-encode is byte-identical.
-        let again = encode_verified(opened, Global).expect("re-encodes");
+        let again = encode_verified(opened, TestHeap).expect("re-encodes");
         assert_eq!(bytes.as_slice(), again.as_slice());
 
         // Rule 74: O(1) open_verified_segment with VerifiedSegment proof.
@@ -1486,7 +1485,7 @@ mod tests {
             poly_usage: &[],
             inline_for_tpl: &[],
         };
-        let bytes = encode(&input, Global).expect("raw encode succeeds");
+        let bytes = encode(&input, TestHeap).expect("raw encode succeeds");
         assert_eq!(open(&bytes).err(), Some(UnifiedError::MissingRef { key: CALLEE_KEY }));
     }
 
@@ -1516,7 +1515,7 @@ mod tests {
             poly_usage: &[],
             inline_for_tpl: &[],
         };
-        let mut bytes = encode(&input, Global).expect("encodes");
+        let mut bytes = encode(&input, TestHeap).expect("encodes");
         let hdr = blaze_format_core::header(&bytes).expect("header");
         let root_off = hdr.root as usize;
         let tid_off = root_off + core::mem::offset_of!(UnifiedBodyRoot, table_id);

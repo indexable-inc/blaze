@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-277 invariants, 49 refinements, 11 reference models.
-By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
+273 invariants, 51 refinements, 13 reference models.
+By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -48,6 +48,10 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
 - **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an unread entry not counted (`runs_unread`). Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+- **`every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay`** *simulated* (`crates/blaze-cli/src/journal_wire/helper.rs`): every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
+  Controls: `a_helper_that_answers_before_its_flush_cookie`, `an_event_id_barrier_answered_before_the_pending_batch`, `a_helper_that_survives_a_binary_change`, `a_cap_that_drops_names_silently`, `a_helper_that_vouches_past_dropped_events`, `an_ask_with_no_deadline`.
+- **`the_helper_names_every_change_since_a_place_or_cannot_vouch`** *tested* (`crates/blaze-cli/src/journal_wire/since.rs`): the change watcher names every change since a valid saved place after a flush barrier or refuses to vouch on overflow, dead instance, or forgotten place.
+  Controls: `an_answer_with_no_flush`, `an_ask_joined_to_an_earlier_flush`, `an_overflow_taken_as_whole`, `a_place_of_a_dead_instance_accepted`, `names_dropped_without_forgetting_their_places`.
 - **`a_replaced_binary_is_dead_and_an_installed_one_lives`** *tested* (`crates/blaze-cli/src/roster/tests.rs`): binary liveness is determined by build id and last-run window, never by path alone. A rebuild that replaces the running binary's file makes its entry dead at once (`Replaced`), while an installed second binary (`blaze-old`) that ran within the window stays live; a missing binary is `Gone` and one past the window `Stale`. Expected: `test roster::tests::a_replaced_binary_is_dead_and_an_installed_one_lives ... ok`
   Controls: `liveness_by_path_only`.
 - **`a_crash_at_any_point_reads_whole_old_whole_new_or_absent`** *tested* (`crates/blaze-cli/src/seal.rs`): a sealed pointer record interrupted or torn at any point reads back whole old, whole new, or absent, and never accepts bytes whose header check fails.
@@ -167,6 +171,11 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 - **`no_unpark_is_lost_on_any_schedule`** *tested* (`crates/blaze-core/src/world/threads.rs`): on every schedule of a park and an unpark of one word, no unpark is lost: where the unparker returned the parker is not asleep with no wake coming; where both returned, the park took the token and the word is `EMPTY`, or it timed out without one and the token waits in the word; and a park with no time limit returns only with a token. The statement of `no_unpark_is_lost` (Tests/ThreadsPark.lean), run on drawn schedules. Its control is `the_oracle_catches_a_lost_wakeup_in_a_drawn_schedule`.
   Controls: `a_lost_wakeup_in_a_drawn_schedule`.
 
+### blaze-data
+
+- **`property_pointer_round_trip_and_merge_patch_null_deletion`** *tested* (`crates/blaze-data/src/pointer.rs`): escaping any map key into an RFC 6901 JSON Pointer round-trips through set and get with exact unescape order, and RFC 7396 null merge patches always delete the targeted key without disturbing siblings.
+  Controls: `unescape_order_bug`.
+
 ### blaze-ecs
 
 - **`property_world_matches_reference_model_and_bijection`** *tested* (`crates/blaze-ecs/src/tests.rs`): any sequence of spawns, despawns, component sets/removals, exclusive `ChildOf` reparenting, and `IsA` inheritance links preserves exact entity liveness, direct and inherited component values, `ChildOf` exclusivity, and table-row bijection against the reference model.
@@ -200,6 +209,10 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
   Controls: `skip_slab_crc_check`, `skip_three_way_conflict`, `skip_cas_old_oid_check`, `corrupt_pack_trailer`.
 - **`run_blob_merge_oracle`** *tested* (`crates/blaze-git/src/engine_tests.rs`): non-overlapping edits merge cleanly and commute; overlapping differing edits ALWAYS report a conflict with markers.
   Controls: `skip_slab_crc_check`, `skip_three_way_conflict`, `skip_cas_old_oid_check`, `corrupt_pack_trailer`.
+- **`run_bijective_dag_roundtrip`** *tested* (`crates/blaze-git/src/merkle_tests.rs`): every Git DAG (blobs, nested trees with tricky Git sort pairs `a`/`a-b`/`a/x`, executables, symlinks, submodules, merge commits, signed/extra-header commits, annotated tags) survives PACK v2 -> 2-pass `DualObjectStore` ingest -> `MerkleVfs` edits + linear `VfsTx` signed commits -> zero-rehash PACK v2 export with exact SHA-1 bijection, canonical Git tree ordering, verbatim commit/tag headers, and Blaze `FILE_DOMAIN` leaf BLAKE3 equality.
+  Controls: `wrong_tree_sort_order`, `drop_commit_extra_headers`, `skip_sha1_recompute_on_tree_edit`, `skip_diff_when_mode_changed`, `skip_wal_crc_check`, `update_superblock_before_wal_sync`.
+- **`run_wal_crash_recovery_dst`** *tested* (`crates/blaze-git/src/merkle_tests.rs`): crashing and tearing unsynced bytes at any boundary between `BGWL` v1 WAL appends, `BGWS` v1 atomic superblock flips, and `BGOB` v2 / `BGIX` v2 compactions ALWAYS recovers cleanly to either the exact pre-op or post-op state with zero corrupt/missing objects, and any single-bit corruption inside a committed WAL record is refused by CRC-32.
+  Controls: `wrong_tree_sort_order`, `drop_commit_extra_headers`, `skip_sha1_recompute_on_tree_edit`, `skip_diff_when_mode_changed`, `skip_wal_crc_check`, `update_superblock_before_wal_sync`.
 - **`worktree_and_index_counts_match_oracle`** *tested* (`crates/blaze-git/src/tests.rs`): racy edits, deletions, staged changes, and conflicts are counted identically to the reference construction across random working-tree states.
   Controls: `skip_merge_second_parent`, `skip_racy_hash_check`, `skip_conflict_count`, `skip_staged_diff`, `ignore_negation`.
 
@@ -298,6 +311,8 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 
 ### blaze-mem
 
+- **`chunk_bump_dst_zero_leaks_zero_uaf_and_immediate_reclaim`** *tested* (`crates/blaze-mem/src/chunk_bump.rs`): under randomized alloc/dealloc/grow/shrink sequences across ZST, small, medium, and oversized layouts, `ChunkBump` preserves every live byte with zero overlap, zero UAF, zero leaks, and immediate 2 MiB chunk reclamation when drained.
+  Controls: `skipped_sub_chunk_reclaim`.
 - **`frames_after_a_build_hold_at_most_the_warm_shelf_a_worker`** *tested* (`crates/blaze-mem/src/tests.rs`): once a build's tasks have all ended, the frame memory each of its worker threads still holds is at most [`frame::WARM`], whatever the tasks held, however they nested and in whatever order they ran; nothing else of the frames outlives them. What does outlive a build is a named owner's (here a [`Frame`] of the test's, standing for a cache), and its bytes are its own count, unchanged by the tasks. A build-shaped run: four workers, each a seeded sequence of tasks of the sizes a build's are, nested up to three deep, then one of twice the bound. The control: the same reading sees the memory while it is held (each worker's measured peak is at least its largest task's scratch, far past the bound), so a bound that holds after is not a reading that sees nothing. The directed case: twelve tasks nested, each holding a span of 8 MiB at once, more spans than a shelf keeps and 96 MiB together; the thread still ends within the bound.
   Controls: `a_shelf_that_keeps_what_its_task_held`.
 
@@ -445,8 +460,12 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 
 - **`property_strip_inverts_styled_and_preserves_width`** *tested* (`crates/blaze-std/src/ansi.rs`): stripping ANSI styling recovers the original text and preserves visible width.
   Controls: `unstripped_osc`.
+- **`storage_engine_survives_torn_512b_power_cuts`** *tested* (`crates/blaze-std/src/block/storage_tests.rs`): under arbitrary sequences of WAL appends, slab writes, compactions, alternating superblock flips, and mid-operation 512-byte-torn power cuts, recovery always opens a valid superblock, never loses an acknowledged commit or synced WAL record, and never exposes torn or corrupted slab/WAL bytes.
+  Controls: `all_four_storage_plants`.
 - **`property_prefix_map_longest_match_matches_oracle`** *tested* (`crates/blaze-std/src/cidr.rs`): PrefixMap longest-prefix lookup always matches a linear brute-force scan over all inserted IPv4 and IPv6 prefixes.
   Controls: `short_prefix_override`.
+- **`property_random_argv_never_panics_and_double_dash_preserves_tail`** *tested* (`crates/blaze-std/src/cli/mod.rs`): random argv never panics and every token after `--` is preserved verbatim as a positional argument.
+  Controls: `broken_double_dash_separator`.
 - **`property_next_after_is_strictly_minimal_match`** *tested* (`crates/blaze-std/src/cron.rs`): `next_after` returns the strictly earliest future timestamp matching the schedule under Vixie DOM/DOW semantics.
   Controls: `skipped_dom_dow_or_rule`.
 - **`property_aead_round_trip_and_single_bit_tamper_rejection`** *tested* (`crates/blaze-std/src/crypto.rs`): AEAD seal/open round-trips arbitrary plaintext and rejects any single-bit tamper in ciphertext or AAD.
@@ -699,6 +718,8 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 
 ### blaze-git
 
+- **`run_merkle_diff_oracle`** *tested* (`crates/blaze-git/src/merkle_tests.rs`): `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
+  Controls: `wrong_tree_sort_order`, `drop_commit_extra_headers`, `skip_sha1_recompute_on_tree_edit`, `skip_diff_when_mode_changed`, `skip_wal_crc_check`, `update_superblock_before_wal_sync`.
 - **`ahead_behind_matches_reference_model`** *tested* (`crates/blaze-git/src/tests.rs`): ahead/behind computed by [`StatusMachine`] (both via `CGPH` commit-graph and via loose objects) equals [`ref_ahead_behind`] on every random DAG including merges.
   Controls: `skip_merge_second_parent`, `skip_racy_hash_check`, `skip_conflict_count`, `skip_staged_diff`, `ignore_negation`.
 
@@ -777,6 +798,13 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
   Controls: `a_handle_whose_grow_allocates`.
 - **`heap4_matches_a_sorted_vec`** *tested* (`crates/blaze-own/src/tests/heap4.rs`): `Heap4` matches a sorted `Vec` under random operations and frees every allocation through the counting allocator.
   Controls: `a_sift_that_skips_the_fourth_child`.
+
+### blaze-proc-macro
+
+- **`inproc_parity_sim_case`** *tested* (`crates/blaze-proc-macro/src/comptime_script_tests.rs`): `InprocTransport` (`run_traced_inproc_fn_planted`) and out-of-process `Pipe` transport (`pump_sys_host`) produce identical `ScriptRun` outputs, reads, and refusals on every drawn operation sequence, and both enforce completeness & symlink-escape isolation.
+  Controls: `inproc_comptime_plants`.
+- **`inproc_and_pipe_transports_match_dst`** *tested* (`crates/blaze-proc-macro/src/comptime_script_tests.rs`): in-process `InprocTransport` and out-of-process `Pipe` transport produce identical outputs, read lists, and refusals on every drawn build-script trace.
+  Controls: `inproc_comptime_plants`.
 
 ### blaze-run
 
@@ -859,12 +887,17 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 
 ### blaze-git
 
+- **`naive_flatten_b3_tree`** (`crates/blaze-git/src/merkle_tests.rs`): flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
 - **`ref_ahead_behind`** (`crates/blaze-git/src/tests.rs`): pure sequential symmetric difference on an in-memory DAG.
 
 ### blaze-memchr
 
 - **`naive_find`** (`crates/blaze-memchr/src/tests.rs`): the first byte of `haystack` in `needles`, one byte at a time.
 - **`naive_find_bytes`** (`crates/blaze-memchr/src/tests.rs`): the first start of `needle`, compared at every start.
+
+### blaze-std
+
+- **`Model`** (`crates/blaze-std/src/block/storage_tests.rs`): tracks durable and in-flight slab entries, WAL records, and generations.
 
 ### tests
 
@@ -877,7 +910,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5183 claims. By level: 28 none, 435 unverified, 385 obligation, 4281 checked, 14 tested, 2 simulated, 0 model-checked, 38 proved.
+5345 claims. By level: 32 none, 481 unverified, 391 obligation, 4387 checked, 14 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -890,23 +923,25 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-c | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-cas | 0 | 0 | 1 | 0 | 0 | 2 | 0 | 0 |
 | blaze-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
-| blaze-core | 0 | 0 | 39 | 0 | 0 | 0 | 0 | 16 |
+| blaze-comptime-sys | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| blaze-core | 0 | 0 | 36 | 0 | 0 | 0 | 0 | 16 |
 | blaze-expand | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-fixed | 0 | 8 | 1 | 8 | 0 | 0 | 0 | 0 |
 | blaze-format-core | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
-| blaze-graph | 0 | 0 | 10 | 8 | 0 | 0 | 0 | 1 |
+| blaze-graph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | blaze-hash | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | blaze-inproc | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
-| blaze-launch-rt | 0 | 0 | 24 | 0 | 0 | 0 | 0 | 0 |
+| blaze-launch-rt | 0 | 0 | 25 | 0 | 0 | 0 | 0 | 0 |
+| blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-mem | 0 | 0 | 29 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 18 | 22 | 63 | 143 | 14 | 0 | 0 | 0 |
+| blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
+| blaze-own | 22 | 22 | 74 | 143 | 14 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
-| blaze-proc-macro | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-radix | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -916,10 +951,10 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 68 | 19 | 1474 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 70 | 19 | 1554 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 315 | 86 | 1665 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 88 | 1699 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
@@ -939,7 +974,6 @@ A checked attribute and an obligation are counted, not listed.
 | parser | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | queue | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | ranges | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| stdx | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | syntax-tree | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | tests | 0 | 0 | 1 | 4 | 0 | 0 | 0 | 0 |
 | theorems | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
@@ -999,11 +1033,11 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-own::alloc_ref::who#2`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:576`): `who` is noalloc Unverified: erased Describe vtable entry never allocates.
 - **`blaze-own::arc::Arc#1`** *none* none (`crates/blaze-own/src/arc.rs:63`): `ptr` points to a block `alloc` (or an equivalent clone) returned for `Layout::for_value(&*ptr)`, whose `strong` count includes this owner, so `value` is live.
 - **`blaze-own::arc::Weak#1`** *none* none (`crates/blaze-own/src/arc.rs:77`): `ptr` points to a block as `Arc`'s whose `weak` count includes this reference, so the block, though maybe not the value, is live.
-- **`blaze-own::bit_col::BitCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:34`): `words.len() == len.div_ceil(64)`. Evidence: `tests::bit_col_word_boundaries_push_get_set_pop_truncate_clear`.
-- **`blaze-own::bit_col::BitCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:35`): Whenever `len % 64 != 0`, every bit at index `>= len % 64` in the final word is `0`. Evidence: `tests::bit_col_from_elem_in_tail_mask_invariant`.
-- **`blaze-own::bit_col::SmallTagCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:388`): `BITS` is `1`, `2`, or `4`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
-- **`blaze-own::bit_col::SmallTagCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:389`): `words.len() == len.div_ceil(Self::TAGS_PER_WORD)`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
-- **`blaze-own::bit_col::SmallTagCol#3`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:390`): Unused high bits in the final partial `u64` word are always `0`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
+- **`blaze-own::bit_col::BitCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:84`): `words.len() == len.div_ceil(64)`. Evidence: `tests::bit_col_word_boundaries_push_get_set_pop_truncate_clear`.
+- **`blaze-own::bit_col::BitCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:85`): Whenever `len % 64 != 0`, every bit at index `>= len % 64` in the final word is `0`. Evidence: `tests::bit_col_from_elem_in_tail_mask_invariant`.
+- **`blaze-own::bit_col::SmallTagCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:443`): `BITS` is `1`, `2`, or `4`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
+- **`blaze-own::bit_col::SmallTagCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:444`): `words.len() == len.div_ceil(Self::TAGS_PER_WORD)`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
+- **`blaze-own::bit_col::SmallTagCol#3`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:445`): Unused high bits in the final partial `u64` word are always `0`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
 - **`blaze-own::boxed::Box#1`** *none* none (`crates/blaze-own/src/boxed.rs:41`): `ptr` points to a live `T`. When `Layout::for_value` of it has a size, the block is one `alloc` returned for that layout; when the size is 0 nothing is allocated and `ptr` is dangling and aligned.
 - **`blaze-own::btree::Leaf#1`** *none* none (`crates/blaze-own/src/btree.rs:117`): `keys[..len]` and `vals[..len]` are written, the keys strictly increasing; `parent` is the internal node whose edge `parent_idx` this is, `None` for the root.
 - **`blaze-own::deque::Drain#1`** *none* none (`crates/blaze-own/src/deque.rs:499`): The ring's length is `start` and its head unchanged; indices `front..back` hold the values not yet given out, `end..len` the values after the range.
@@ -1024,13 +1058,17 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-own::raw::RawBuf#3`** *none* none (`crates/blaze-own/src/raw.rs:22`): Otherwise `ptr` is a block `alloc` returned for `Layout::array::<T>(cap)` (at least that size; the excess is not used), which this value frees when dropped.
 - **`blaze-own::raw::RawBuf#4`** *none* none (`crates/blaze-own/src/raw.rs:25`): Dropping it frees the block and drops no `T`: which slots hold values is the owner's to know.
 - **`blaze-own::rc::Rc#1`** *none* none (`crates/blaze-own/src/rc.rs:45`): As `Arc`'s: `ptr` is a block of `alloc` (or an equivalent clone) for `Layout::for_value` of it, whose `strong` count includes this owner.
-- **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:549`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; column `field` starts at `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
+- **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:584`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; column `field` starts at `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
 - **`blaze-own::sorted::SortedMap#1`** *none* none (`crates/blaze-own/src/sorted.rs:31`): The keys are strictly increasing.
 - **`blaze-own::sorted::SortedSet#1`** *none* none (`crates/blaze-own/src/sorted.rs:609`): The values are strictly increasing.
 - **`blaze-own::thin_arc::ThinArc#1`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:115`): For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc` with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`, `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are initialized, and `strong` accounts for this handle (or is immortal). Evidence: `tests::drop_counts_no_leaks_no_double_drops`.
 - **`blaze-own::thin_arc::ThinArc#2`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:119`): For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to [`EMPTY_STR`] (`strong == u32::MAX`, `len == 0`) and only `HeaderPrefix` is ever read. Evidence: `tests::thin_str_roundtrip_eq_hash_and_empty_zero_alloc`.
 - **`blaze-own::thin_vec::ThinVec#1`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:85`): When `header().cap == 0`, `ptr` points to [`EMPTY_HEADER`] (`len == 0`) and nothing is allocated; [`EMPTY_HEADER`] is never mutated. Evidence: `tests::empty_thin_vec_does_zero_allocations`.
 - **`blaze-own::thin_vec::ThinVec#2`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:87`): When `header().cap > 0`, `ptr` points to a mutable heap block allocated by `alloc` with `block_layout::<T>(cap)`, with full-block provenance; `len <= cap`, and the first `len` slots starting at `data_offset::<T>()` hold initialized `T` values. Evidence: `tests::size_and_niche`.
+- **`blaze-own::unmanaged_lists::UnmanagedLists#1`** *none* none (`crates/blaze-own/src/unmanaged_lists.rs:36`): `ends` is non-decreasing and its last element equals `items.len()` (or `ends` and `items` are both empty).
+- **`blaze-own::unmanaged_soa::RawSoa#1`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:41`): When `C::ROW_SIZE == 0`: `cap == u32::MAX`, `base == dangling_for::<C>()`, and nothing is allocated.
+- **`blaze-own::unmanaged_soa::RawSoa#2`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:43`): When `C::ROW_SIZE != 0 && cap == 0`: `len == 0`, `base == dangling_for::<C>()`, and nothing is allocated.
+- **`blaze-own::unmanaged_soa::RawSoa#3`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:45`): Otherwise `base` is a live block allocated for `layout_for::<C>(cap as usize)` by the matching branded allocator/arena, column `field` starts at `col_start_in::<C>(base, cap as usize, field)`, `len <= cap`, and rows `0..len` of every column hold initialized values.
 - **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1311`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
 - **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1223`): Slots `front..back` of `buf` hold the values not yet given out.
 - **`blaze-own::vec::Vec#1`** *none* none (`crates/blaze-own/src/vec.rs:36`): The first `len` slots of `buf` hold values; `len <= buf.capacity()`.
@@ -1061,6 +1099,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:385`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
 - **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:457`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
 - **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:91`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
+- **`blaze-std::block::superblock::superblock_digest#1`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is noalloc Unverified: BLAKE3 hashes in fixed stack state with zero heap allocation.
+- **`blaze-std::block::superblock::superblock_digest#2`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is nopanic Unverified: BLAKE3 update/finalize operates on bounded stack chunks and never panics.
 - **`blaze-std::clock::checked_add#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:54`): `checked_add` is nopanic Unverified: core::time::Duration::checked_add returns None on overflow and never panics.
 - **`blaze-std::clock::checked_sub#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:64`): `checked_sub` is nopanic Unverified: core::time::Duration::checked_sub returns None on underflow and never panics.
 - **`blaze-std::cx::stopped#1`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1117`): `stopped` is noalloc Unverified: Io::now reads the monotonic clock without allocating.
@@ -1080,17 +1120,17 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::image::png::encode#2`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
 - **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:371`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`crates/blaze-std/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
-- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:421`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:415`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:281`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
-- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:302`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
-- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:262`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:262`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:273`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
-- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:242`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:242`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:251`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:251`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:423`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:417`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:283`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
+- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:304`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
+- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:264`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:264`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:275`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
+- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:244`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:244`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:253`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:253`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
 - **`blaze-std::narrow::allows#1`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nopanic Unverified: capability key PartialEq impls never panic.
 - **`blaze-std::narrow::allows#2`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is noalloc Unverified: capability key PartialEq impls never allocate.
 - **`blaze-std::narrow::allows#3`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nonblocking Unverified: capability key PartialEq impls never block.
@@ -1133,7 +1173,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::backtrace::registers#2`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nopanic Unverified: inline register read never panics.
 - **`blaze-sys::backtrace::registers#3`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nonblocking Unverified: inline register read never blocks.
 - **`blaze-sys::linux::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/linux/mem.rs:136`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
-- **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:310`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
+- **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
 - **`blaze-sys::macos::__error#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::macos::__error#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nopanic Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::macos::__error#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nonblocking Unverified: libSystem thread-local errno pointer never blocks.
@@ -1157,7 +1197,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::macos::fcopyfile#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:196`): `fcopyfile` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::getentropy#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::getentropy#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:444`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
+- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:448`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
 - **`blaze-sys::macos::ioctl#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::ioctl#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_id#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:161`): `kevent_id` is noalloc Unverified: libSystem C syscall.
@@ -1246,16 +1286,18 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::macos_sample::thread_suspend#2`** *unverified* trusted (`crates/blaze-sys/src/macos_sample.rs:70`): `thread_suspend` is nopanic Unverified: Mach C syscall.
 - **`blaze-sys::posix::io::event::poll#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/event.rs:87`): `poll` is noalloc Unverified: POSIX poll C syscall.
 - **`blaze-sys::posix::io::event::poll#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/event.rs:87`): `poll` is nopanic Unverified: POSIX poll C syscall.
-- **`blaze-sys::posix::io::fd::close#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:143`): `close` is noalloc Unverified: POSIX close C syscall.
-- **`blaze-sys::posix::io::fd::close#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:143`): `close` is nopanic Unverified: POSIX close C syscall.
-- **`blaze-sys::posix::io::fd::dup#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:151`): `dup` is noalloc Unverified: POSIX dup C syscall.
-- **`blaze-sys::posix::io::fd::dup#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:151`): `dup` is nopanic Unverified: POSIX dup C syscall.
-- **`blaze-sys::posix::io::fd::dup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:155`): `dup2` is noalloc Unverified: POSIX dup2 C syscall.
-- **`blaze-sys::posix::io::fd::dup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:155`): `dup2` is nopanic Unverified: POSIX dup2 C syscall.
-- **`blaze-sys::posix::io::fd::pipe#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:159`): `pipe` is noalloc Unverified: POSIX pipe C syscall.
-- **`blaze-sys::posix::io::fd::pipe#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:159`): `pipe` is nopanic Unverified: POSIX pipe C syscall.
-- **`blaze-sys::posix::io::fd::write#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:147`): `write` is noalloc Unverified: POSIX write C syscall.
-- **`blaze-sys::posix::io::fd::write#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:147`): `write` is nopanic Unverified: POSIX write C syscall.
+- **`blaze-sys::posix::io::fd::close#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:149`): `close` is noalloc Unverified: POSIX close C syscall.
+- **`blaze-sys::posix::io::fd::close#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:149`): `close` is nopanic Unverified: POSIX close C syscall.
+- **`blaze-sys::posix::io::fd::dup#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:157`): `dup` is noalloc Unverified: POSIX dup C syscall.
+- **`blaze-sys::posix::io::fd::dup#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:157`): `dup` is nopanic Unverified: POSIX dup C syscall.
+- **`blaze-sys::posix::io::fd::dup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is noalloc Unverified: POSIX dup2 C syscall.
+- **`blaze-sys::posix::io::fd::dup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is nopanic Unverified: POSIX dup2 C syscall.
+- **`blaze-sys::posix::io::fd::fflush#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:898`): `fflush` is noalloc Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::fflush#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:898`): `fflush` is nopanic Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::pipe#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is noalloc Unverified: POSIX pipe C syscall.
+- **`blaze-sys::posix::io::fd::pipe#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is nopanic Unverified: POSIX pipe C syscall.
+- **`blaze-sys::posix::io::fd::write#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:153`): `write` is noalloc Unverified: POSIX write C syscall.
+- **`blaze-sys::posix::io::fd::write#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:153`): `write` is nopanic Unverified: POSIX write C syscall.
 - **`blaze-sys::posix::io::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:176`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
 - **`blaze-sys::posix::io::mem::mmap#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:79`): `mmap` is noalloc Unverified: POSIX mmap C syscall.
 - **`blaze-sys::posix::io::mem::mmap#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:79`): `mmap` is nopanic Unverified: POSIX mmap C syscall.
@@ -1265,10 +1307,10 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::io::mem::msync#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:91`): `msync` is nopanic Unverified: POSIX msync C syscall.
 - **`blaze-sys::posix::io::mem::munmap#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:83`): `munmap` is noalloc Unverified: POSIX munmap C syscall.
 - **`blaze-sys::posix::io::mem::munmap#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:83`): `munmap` is nopanic Unverified: POSIX munmap C syscall.
-- **`blaze-sys::posix::io::time::localtime_r#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:170`): `localtime_r` is noalloc Unverified: POSIX localtime_r C call.
-- **`blaze-sys::posix::io::time::localtime_r#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:170`): `localtime_r` is nopanic Unverified: POSIX localtime_r C call.
-- **`blaze-sys::posix::io::time::nanosleep#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:166`): `nanosleep` is noalloc Unverified: POSIX nanosleep C syscall.
-- **`blaze-sys::posix::io::time::nanosleep#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:166`): `nanosleep` is nopanic Unverified: POSIX nanosleep C syscall.
+- **`blaze-sys::posix::io::time::localtime_r#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:240`): `localtime_r` is noalloc Unverified: POSIX localtime_r C call.
+- **`blaze-sys::posix::io::time::localtime_r#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:240`): `localtime_r` is nopanic Unverified: POSIX localtime_r C call.
+- **`blaze-sys::posix::io::time::nanosleep#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:236`): `nanosleep` is noalloc Unverified: POSIX nanosleep C syscall.
+- **`blaze-sys::posix::io::time::nanosleep#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:236`): `nanosleep` is nopanic Unverified: POSIX nanosleep C syscall.
 - **`blaze-sys::posix::net::c::accept#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:53`): `accept` is noalloc Unverified: POSIX accept C syscall.
 - **`blaze-sys::posix::net::c::accept#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:53`): `accept` is nopanic Unverified: POSIX accept C syscall.
 - **`blaze-sys::posix::net::c::bind#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:37`): `bind` is noalloc Unverified: POSIX bind C syscall.
@@ -1297,94 +1339,117 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::proc::exec::execve#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:34`): `execve` is nopanic Unverified: POSIX execve C syscall.
 - **`blaze-sys::posix::proc::exec::fork#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:27`): `fork` is noalloc Unverified: POSIX fork C syscall.
 - **`blaze-sys::posix::proc::exec::fork#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:27`): `fork` is nopanic Unverified: POSIX fork C syscall.
+- **`blaze-sys::posix::proc::exec::getenv#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:88`): `getenv` is noalloc Unverified: POSIX getenv C query.
+- **`blaze-sys::posix::proc::exec::getenv#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:88`): `getenv` is nopanic Unverified: POSIX getenv C query.
 - **`blaze-sys::posix::proc::exec::pause#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:54`): `pause` is noalloc Unverified: POSIX pause C syscall.
 - **`blaze-sys::posix::proc::exec::pause#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:54`): `pause` is nopanic Unverified: POSIX pause C syscall.
-- **`blaze-sys::posix::proc::exec::posix_spawn#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:160`): `posix_spawn` is noalloc Unverified: POSIX posix_spawn C syscall.
-- **`blaze-sys::posix::proc::exec::posix_spawn#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:160`): `posix_spawn` is nopanic Unverified: POSIX posix_spawn C syscall.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_adddup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:216`): `posix_spawn_file_actions_adddup2` is noalloc Unverified: POSIX posix_spawn_file_actions_adddup2 C call.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_adddup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:216`): `posix_spawn_file_actions_adddup2` is nopanic Unverified: POSIX posix_spawn_file_actions_adddup2 C call.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_destroy#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:209`): `posix_spawn_file_actions_destroy` is noalloc Unverified: POSIX posix_spawn_file_actions_destroy C call.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_destroy#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:209`): `posix_spawn_file_actions_destroy` is nopanic Unverified: POSIX posix_spawn_file_actions_destroy C call.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_init#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:203`): `posix_spawn_file_actions_init` is noalloc Unverified: POSIX posix_spawn_file_actions_init C call.
-- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_init#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:203`): `posix_spawn_file_actions_init` is nopanic Unverified: POSIX posix_spawn_file_actions_init C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_destroy#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:179`): `posix_spawnattr_destroy` is noalloc Unverified: POSIX posix_spawnattr_destroy C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_destroy#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:179`): `posix_spawnattr_destroy` is nopanic Unverified: POSIX posix_spawnattr_destroy C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_init#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:173`): `posix_spawnattr_init` is noalloc Unverified: POSIX posix_spawnattr_init C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_init#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:173`): `posix_spawnattr_init` is nopanic Unverified: POSIX posix_spawnattr_init C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setflags#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:185`): `posix_spawnattr_setflags` is noalloc Unverified: POSIX posix_spawnattr_setflags C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setflags#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:185`): `posix_spawnattr_setflags` is nopanic Unverified: POSIX posix_spawnattr_setflags C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigdefault#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:191`): `posix_spawnattr_setsigdefault` is noalloc Unverified: POSIX posix_spawnattr_setsigdefault C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigdefault#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:191`): `posix_spawnattr_setsigdefault` is nopanic Unverified: POSIX posix_spawnattr_setsigdefault C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:197`): `posix_spawnattr_setsigmask` is noalloc Unverified: POSIX posix_spawnattr_setsigmask C call.
-- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:197`): `posix_spawnattr_setsigmask` is nopanic Unverified: POSIX posix_spawnattr_setsigmask C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:191`): `posix_spawn` is noalloc Unverified: POSIX posix_spawn C syscall.
+- **`blaze-sys::posix::proc::exec::posix_spawn#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:191`): `posix_spawn` is nopanic Unverified: POSIX posix_spawn C syscall.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_adddup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:247`): `posix_spawn_file_actions_adddup2` is noalloc Unverified: POSIX posix_spawn_file_actions_adddup2 C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_adddup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:247`): `posix_spawn_file_actions_adddup2` is nopanic Unverified: POSIX posix_spawn_file_actions_adddup2 C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_destroy#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:240`): `posix_spawn_file_actions_destroy` is noalloc Unverified: POSIX posix_spawn_file_actions_destroy C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_destroy#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:240`): `posix_spawn_file_actions_destroy` is nopanic Unverified: POSIX posix_spawn_file_actions_destroy C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_init#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:234`): `posix_spawn_file_actions_init` is noalloc Unverified: POSIX posix_spawn_file_actions_init C call.
+- **`blaze-sys::posix::proc::exec::posix_spawn_file_actions_init#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:234`): `posix_spawn_file_actions_init` is nopanic Unverified: POSIX posix_spawn_file_actions_init C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_destroy#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:210`): `posix_spawnattr_destroy` is noalloc Unverified: POSIX posix_spawnattr_destroy C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_destroy#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:210`): `posix_spawnattr_destroy` is nopanic Unverified: POSIX posix_spawnattr_destroy C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_init#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:204`): `posix_spawnattr_init` is noalloc Unverified: POSIX posix_spawnattr_init C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_init#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:204`): `posix_spawnattr_init` is nopanic Unverified: POSIX posix_spawnattr_init C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setflags#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:216`): `posix_spawnattr_setflags` is noalloc Unverified: POSIX posix_spawnattr_setflags C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setflags#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:216`): `posix_spawnattr_setflags` is nopanic Unverified: POSIX posix_spawnattr_setflags C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigdefault#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:222`): `posix_spawnattr_setsigdefault` is noalloc Unverified: POSIX posix_spawnattr_setsigdefault C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigdefault#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:222`): `posix_spawnattr_setsigdefault` is nopanic Unverified: POSIX posix_spawnattr_setsigdefault C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:228`): `posix_spawnattr_setsigmask` is noalloc Unverified: POSIX posix_spawnattr_setsigmask C call.
+- **`blaze-sys::posix::proc::exec::posix_spawnattr_setsigmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:228`): `posix_spawnattr_setsigmask` is nopanic Unverified: POSIX posix_spawnattr_setsigmask C call.
+- **`blaze-sys::posix::proc::exec::unsetenv#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:96`): `unsetenv` is noalloc Unverified: POSIX unsetenv C call.
+- **`blaze-sys::posix::proc::exec::unsetenv#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/exec.rs:96`): `unsetenv` is nopanic Unverified: POSIX unsetenv C call.
 - **`blaze-sys::posix::proc::sched::getloadavg#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:58`): `getloadavg` is noalloc Unverified: POSIX getloadavg C syscall.
 - **`blaze-sys::posix::proc::sched::getloadavg#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:58`): `getloadavg` is nopanic Unverified: POSIX getloadavg C syscall.
 - **`blaze-sys::posix::proc::sched::getpriority#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:45`): `getpriority` is noalloc Unverified: POSIX getpriority C syscall.
 - **`blaze-sys::posix::proc::sched::getpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:45`): `getpriority` is nopanic Unverified: POSIX getpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is noalloc Unverified: POSIX setpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is nopanic Unverified: POSIX setpriority C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:743`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:743`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:757`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:757`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
 - **`blaze-sys::posix::proc::status::fchown#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is noalloc Unverified: POSIX fchown C syscall.
 - **`blaze-sys::posix::proc::status::fchown#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is nopanic Unverified: POSIX fchown C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:923`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:923`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:937`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:937`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
 - **`blaze-sys::posix::proc::status::fstat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is noalloc Unverified: POSIX fstat C syscall.
 - **`blaze-sys::posix::proc::status::fstat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is nopanic Unverified: POSIX fstat C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:609`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:609`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:623`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:623`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is noalloc Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is nopanic Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::realpath#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is noalloc Unverified: POSIX realpath C syscall.
 - **`blaze-sys::posix::proc::status::realpath#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is nopanic Unverified: POSIX realpath C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:915`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:915`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:501`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:501`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:902`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:902`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:929`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:929`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:515`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:515`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:916`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:916`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is noalloc Unverified: POSIX waitpid C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is nopanic Unverified: POSIX waitpid C syscall.
-- **`blaze-sys::posix::signal::_exit#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1124`): `_exit` is noalloc Unverified: POSIX _exit C syscall.
-- **`blaze-sys::posix::signal::_exit#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1124`): `_exit` is nopanic Unverified: POSIX _exit C syscall.
-- **`blaze-sys::posix::signal::abort#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1129`): `abort` is noalloc Unverified: POSIX abort C call.
-- **`blaze-sys::posix::signal::abort#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1129`): `abort` is nopanic Unverified: POSIX abort C call.
-- **`blaze-sys::posix::signal::raise#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1106`): `raise` is noalloc Unverified: POSIX raise C syscall.
-- **`blaze-sys::posix::signal::raise#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1106`): `raise` is nopanic Unverified: POSIX raise C syscall.
-- **`blaze-sys::posix::signal::sigaction#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1066`): `sigaction` is noalloc Unverified: POSIX sigaction C syscall.
-- **`blaze-sys::posix::signal::sigaction#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1066`): `sigaction` is nopanic Unverified: POSIX sigaction C syscall.
-- **`blaze-sys::posix::signal::sigaddset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1092`): `sigaddset` is noalloc Unverified: POSIX sigaddset C call.
-- **`blaze-sys::posix::signal::sigaddset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1092`): `sigaddset` is nopanic Unverified: POSIX sigaddset C call.
-- **`blaze-sys::posix::signal::sigaltstack#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1073`): `sigaltstack` is noalloc Unverified: POSIX sigaltstack C syscall.
-- **`blaze-sys::posix::signal::sigaltstack#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1073`): `sigaltstack` is nopanic Unverified: POSIX sigaltstack C syscall.
-- **`blaze-sys::posix::signal::sigemptyset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1079`): `sigemptyset` is noalloc Unverified: POSIX sigemptyset C call.
-- **`blaze-sys::posix::signal::sigemptyset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1079`): `sigemptyset` is nopanic Unverified: POSIX sigemptyset C call.
-- **`blaze-sys::posix::signal::sigfillset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1085`): `sigfillset` is noalloc Unverified: POSIX sigfillset C call.
-- **`blaze-sys::posix::signal::sigfillset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1085`): `sigfillset` is nopanic Unverified: POSIX sigfillset C call.
-- **`blaze-sys::posix::signal::signal#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1114`): `signal` is noalloc Unverified: POSIX signal C syscall.
-- **`blaze-sys::posix::signal::signal#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1114`): `signal` is nopanic Unverified: POSIX signal C syscall.
-- **`blaze-sys::posix::signal::sigprocmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1099`): `sigprocmask` is noalloc Unverified: POSIX sigprocmask C syscall.
-- **`blaze-sys::posix::signal::sigprocmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1099`): `sigprocmask` is nopanic Unverified: POSIX sigprocmask C syscall.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_header#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:192`): `_dyld_get_image_header` is noalloc Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_header#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:192`): `_dyld_get_image_header` is nopanic Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_name#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:184`): `_dyld_get_image_name` is noalloc Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_name#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:184`): `_dyld_get_image_name` is nopanic Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_vmaddr_slide#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:201`): `_dyld_get_image_vmaddr_slide` is noalloc Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::_dyld_get_image_vmaddr_slide#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:201`): `_dyld_get_image_vmaddr_slide` is nopanic Unverified: libSystem dyld query.
-- **`blaze-sys::posix::thread::dl::dladdr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:113`): `dladdr` is noalloc Unverified: libSystem dladdr C call.
-- **`blaze-sys::posix::thread::dl::dladdr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:113`): `dladdr` is nopanic Unverified: libSystem dladdr C call.
-- **`blaze-sys::posix::thread::dl::dlclose#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:105`): `dlclose` is noalloc Unverified: libSystem dlclose C call.
-- **`blaze-sys::posix::thread::dl::dlclose#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:105`): `dlclose` is nopanic Unverified: libSystem dlclose C call.
-- **`blaze-sys::posix::thread::dl::dlerror#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:98`): `dlerror` is noalloc Unverified: libSystem dlerror C call.
-- **`blaze-sys::posix::thread::dl::dlerror#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:98`): `dlerror` is nopanic Unverified: libSystem dlerror C call.
-- **`blaze-sys::posix::thread::dl::dlopen#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:90`): `dlopen` is noalloc Unverified: libSystem dlopen C call.
-- **`blaze-sys::posix::thread::dl::dlopen#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:90`): `dlopen` is nopanic Unverified: libSystem dlopen C call.
-- **`blaze-sys::posix::thread::host::getpwuid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:374`): `getpwuid` is noalloc Unverified: POSIX getpwuid C call.
-- **`blaze-sys::posix::thread::host::getpwuid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:374`): `getpwuid` is nopanic Unverified: POSIX getpwuid C call.
-- **`blaze-sys::posix::thread::host::getpwuid_r#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:365`): `getpwuid_r` is noalloc Unverified: POSIX getpwuid_r C call.
-- **`blaze-sys::posix::thread::host::getpwuid_r#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:365`): `getpwuid_r` is nopanic Unverified: POSIX getpwuid_r C call.
-- **`blaze-sys::posix::thread::host::uname#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:279`): `uname` is noalloc Unverified: POSIX uname C syscall.
-- **`blaze-sys::posix::thread::host::uname#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:279`): `uname` is nopanic Unverified: POSIX uname C syscall.
+- **`blaze-sys::posix::signal::__errno_location#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1208`): `__errno_location` is noalloc Unverified: POSIX __errno_location thread-local errno pointer.
+- **`blaze-sys::posix::signal::__errno_location#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1208`): `__errno_location` is nopanic Unverified: POSIX __errno_location thread-local errno pointer.
+- **`blaze-sys::posix::signal::__errno_location#3`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1208`): `__errno_location` is nonblocking Unverified: POSIX __errno_location never blocks.
+- **`blaze-sys::posix::signal::_exit#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1127`): `_exit` is noalloc Unverified: POSIX _exit C syscall.
+- **`blaze-sys::posix::signal::_exit#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1127`): `_exit` is nopanic Unverified: POSIX _exit C syscall.
+- **`blaze-sys::posix::signal::abort#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1132`): `abort` is noalloc Unverified: POSIX abort C call.
+- **`blaze-sys::posix::signal::abort#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1132`): `abort` is nopanic Unverified: POSIX abort C call.
+- **`blaze-sys::posix::signal::exit#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1216`): `exit` is noalloc Unverified: POSIX exit C call.
+- **`blaze-sys::posix::signal::exit#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1216`): `exit` is nopanic Unverified: POSIX exit C call.
+- **`blaze-sys::posix::signal::raise#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1109`): `raise` is noalloc Unverified: POSIX raise C syscall.
+- **`blaze-sys::posix::signal::raise#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1109`): `raise` is nopanic Unverified: POSIX raise C syscall.
+- **`blaze-sys::posix::signal::sigaction#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1069`): `sigaction` is noalloc Unverified: POSIX sigaction C syscall.
+- **`blaze-sys::posix::signal::sigaction#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1069`): `sigaction` is nopanic Unverified: POSIX sigaction C syscall.
+- **`blaze-sys::posix::signal::sigaddset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1095`): `sigaddset` is noalloc Unverified: POSIX sigaddset C call.
+- **`blaze-sys::posix::signal::sigaddset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1095`): `sigaddset` is nopanic Unverified: POSIX sigaddset C call.
+- **`blaze-sys::posix::signal::sigaltstack#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1076`): `sigaltstack` is noalloc Unverified: POSIX sigaltstack C syscall.
+- **`blaze-sys::posix::signal::sigaltstack#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1076`): `sigaltstack` is nopanic Unverified: POSIX sigaltstack C syscall.
+- **`blaze-sys::posix::signal::sigemptyset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1082`): `sigemptyset` is noalloc Unverified: POSIX sigemptyset C call.
+- **`blaze-sys::posix::signal::sigemptyset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1082`): `sigemptyset` is nopanic Unverified: POSIX sigemptyset C call.
+- **`blaze-sys::posix::signal::sigfillset#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1088`): `sigfillset` is noalloc Unverified: POSIX sigfillset C call.
+- **`blaze-sys::posix::signal::sigfillset#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1088`): `sigfillset` is nopanic Unverified: POSIX sigfillset C call.
+- **`blaze-sys::posix::signal::signal#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1117`): `signal` is noalloc Unverified: POSIX signal C syscall.
+- **`blaze-sys::posix::signal::signal#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1117`): `signal` is nopanic Unverified: POSIX signal C syscall.
+- **`blaze-sys::posix::signal::sigprocmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1102`): `sigprocmask` is noalloc Unverified: POSIX sigprocmask C syscall.
+- **`blaze-sys::posix::signal::sigprocmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1102`): `sigprocmask` is nopanic Unverified: POSIX sigprocmask C syscall.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_header#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:347`): `_dyld_get_image_header` is noalloc Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_header#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:347`): `_dyld_get_image_header` is nopanic Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_name#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:339`): `_dyld_get_image_name` is noalloc Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_name#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:339`): `_dyld_get_image_name` is nopanic Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_vmaddr_slide#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:356`): `_dyld_get_image_vmaddr_slide` is noalloc Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::_dyld_get_image_vmaddr_slide#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:356`): `_dyld_get_image_vmaddr_slide` is nopanic Unverified: libSystem dyld query.
+- **`blaze-sys::posix::thread::dl::dl_iterate_phdr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:199`): `dl_iterate_phdr` is noalloc Unverified: POSIX dl_iterate_phdr C loader walk.
+- **`blaze-sys::posix::thread::dl::dl_iterate_phdr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:199`): `dl_iterate_phdr` is nopanic Unverified: POSIX dl_iterate_phdr C loader walk.
+- **`blaze-sys::posix::thread::dl::dladdr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:190`): `dladdr` is noalloc Unverified: POSIX dladdr C loader call.
+- **`blaze-sys::posix::thread::dl::dladdr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:190`): `dladdr` is nopanic Unverified: POSIX dladdr C loader call.
+- **`blaze-sys::posix::thread::dl::dladdr#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:268`): `dladdr` is noalloc Unverified: libSystem dladdr C call.
+- **`blaze-sys::posix::thread::dl::dladdr#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:268`): `dladdr` is nopanic Unverified: libSystem dladdr C call.
+- **`blaze-sys::posix::thread::dl::dlclose#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:181`): `dlclose` is noalloc Unverified: POSIX dlclose C loader call.
+- **`blaze-sys::posix::thread::dl::dlclose#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:181`): `dlclose` is nopanic Unverified: POSIX dlclose C loader call.
+- **`blaze-sys::posix::thread::dl::dlclose#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:260`): `dlclose` is noalloc Unverified: libSystem dlclose C call.
+- **`blaze-sys::posix::thread::dl::dlclose#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:260`): `dlclose` is nopanic Unverified: libSystem dlclose C call.
+- **`blaze-sys::posix::thread::dl::dlerror#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:172`): `dlerror` is noalloc Unverified: POSIX dlerror C loader call.
+- **`blaze-sys::posix::thread::dl::dlerror#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:172`): `dlerror` is nopanic Unverified: POSIX dlerror C loader call.
+- **`blaze-sys::posix::thread::dl::dlerror#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:253`): `dlerror` is noalloc Unverified: libSystem dlerror C call.
+- **`blaze-sys::posix::thread::dl::dlerror#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:253`): `dlerror` is nopanic Unverified: libSystem dlerror C call.
+- **`blaze-sys::posix::thread::dl::dlopen#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:163`): `dlopen` is noalloc Unverified: POSIX dlopen C loader call.
+- **`blaze-sys::posix::thread::dl::dlopen#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:163`): `dlopen` is nopanic Unverified: POSIX dlopen C loader call.
+- **`blaze-sys::posix::thread::dl::dlopen#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:245`): `dlopen` is noalloc Unverified: libSystem dlopen C call.
+- **`blaze-sys::posix::thread::dl::dlopen#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:245`): `dlopen` is nopanic Unverified: libSystem dlopen C call.
+- **`blaze-sys::posix::thread::dl::dlsym#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:154`): `dlsym` is noalloc Unverified: POSIX dlsym C loader query.
+- **`blaze-sys::posix::thread::dl::dlsym#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/dl.rs:154`): `dlsym` is nopanic Unverified: POSIX dlsym C loader query.
+- **`blaze-sys::posix::thread::host::getpwuid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:470`): `getpwuid` is noalloc Unverified: POSIX getpwuid C call.
+- **`blaze-sys::posix::thread::host::getpwuid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:470`): `getpwuid` is nopanic Unverified: POSIX getpwuid C call.
+- **`blaze-sys::posix::thread::host::getpwuid_r#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:396`): `getpwuid_r` is noalloc Unverified: POSIX getpwuid_r C call.
+- **`blaze-sys::posix::thread::host::getpwuid_r#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:396`): `getpwuid_r` is nopanic Unverified: POSIX getpwuid_r C call.
+- **`blaze-sys::posix::thread::host::getpwuid_r#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:461`): `getpwuid_r` is noalloc Unverified: POSIX getpwuid_r C call.
+- **`blaze-sys::posix::thread::host::getpwuid_r#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:461`): `getpwuid_r` is nopanic Unverified: POSIX getpwuid_r C call.
+- **`blaze-sys::posix::thread::host::uname#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:312`): `uname` is noalloc Unverified: POSIX uname C syscall.
+- **`blaze-sys::posix::thread::host::uname#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/host.rs:312`): `uname` is nopanic Unverified: POSIX uname C syscall.
 - **`blaze-sys::posix::thread::mach::proc_pidfdinfo#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:134`): `proc_pidfdinfo` is noalloc Unverified: libproc proc_pidfdinfo C syscall.
 - **`blaze-sys::posix::thread::mach::proc_pidfdinfo#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:134`): `proc_pidfdinfo` is nopanic Unverified: libproc proc_pidfdinfo C syscall.
 - **`blaze-sys::posix::thread::mach::proc_pidinfo#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:126`): `proc_pidinfo` is noalloc Unverified: libproc proc_pidinfo C syscall.
@@ -1393,45 +1458,64 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::thread::mach::task_info#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:118`): `task_info` is nopanic Unverified: Mach task_info C syscall.
 - **`blaze-sys::posix::thread::mach::thread_info#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:110`): `thread_info` is noalloc Unverified: Mach thread_info C syscall.
 - **`blaze-sys::posix::thread::mach::thread_info#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/mach.rs:110`): `thread_info` is nopanic Unverified: Mach thread_info C syscall.
-- **`blaze-sys::posix::thread::pthread::pthread_attr_getstack#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:224`): `pthread_attr_getstack` is noalloc Unverified: POSIX pthread_attr_getstack C call.
-- **`blaze-sys::posix::thread::pthread::pthread_attr_getstack#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:224`): `pthread_attr_getstack` is nopanic Unverified: POSIX pthread_attr_getstack C call.
-- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:208`): `pthread_cond_signal` is noalloc Unverified: POSIX pthread_cond_signal C call.
-- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:208`): `pthread_cond_signal` is nopanic Unverified: POSIX pthread_cond_signal C call.
-- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:216`): `pthread_cond_wait` is noalloc Unverified: POSIX pthread_cond_wait C call.
-- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:216`): `pthread_cond_wait` is nopanic Unverified: POSIX pthread_cond_wait C call.
-- **`blaze-sys::posix::thread::pthread::pthread_from_mach_thread_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:272`): `pthread_from_mach_thread_np` is noalloc Unverified: macOS pthread_from_mach_thread_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_from_mach_thread_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:272`): `pthread_from_mach_thread_np` is nopanic Unverified: macOS pthread_from_mach_thread_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_qos_class_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:280`): `pthread_get_qos_class_np` is noalloc Unverified: macOS pthread_get_qos_class_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_qos_class_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:280`): `pthread_get_qos_class_np` is nopanic Unverified: macOS pthread_get_qos_class_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_stackaddr_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:240`): `pthread_get_stackaddr_np` is noalloc Unverified: macOS pthread_get_stackaddr_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_stackaddr_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:240`): `pthread_get_stackaddr_np` is nopanic Unverified: macOS pthread_get_stackaddr_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_stacksize_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:247`): `pthread_get_stacksize_np` is noalloc Unverified: macOS pthread_get_stacksize_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_get_stacksize_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:247`): `pthread_get_stacksize_np` is nopanic Unverified: macOS pthread_get_stacksize_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_getname_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:232`): `pthread_getname_np` is noalloc Unverified: POSIX pthread_getname_np C call.
-- **`blaze-sys::posix::thread::pthread::pthread_getname_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:232`): `pthread_getname_np` is nopanic Unverified: POSIX pthread_getname_np C call.
-- **`blaze-sys::posix::thread::pthread::pthread_getspecific#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:180`): `pthread_getspecific` is noalloc Unverified: POSIX pthread_getspecific C query.
-- **`blaze-sys::posix::thread::pthread::pthread_getspecific#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:180`): `pthread_getspecific` is nopanic Unverified: POSIX pthread_getspecific C query.
-- **`blaze-sys::posix::thread::pthread::pthread_getspecific#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:180`): `pthread_getspecific` is nonblocking Unverified: POSIX pthread_getspecific never blocks.
-- **`blaze-sys::posix::thread::pthread::pthread_key_create#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:164`): `pthread_key_create` is noalloc Unverified: POSIX pthread_key_create C call.
-- **`blaze-sys::posix::thread::pthread::pthread_key_create#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:164`): `pthread_key_create` is nopanic Unverified: POSIX pthread_key_create C call.
-- **`blaze-sys::posix::thread::pthread::pthread_key_delete#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:171`): `pthread_key_delete` is noalloc Unverified: POSIX pthread_key_delete C call.
-- **`blaze-sys::posix::thread::pthread::pthread_key_delete#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:171`): `pthread_key_delete` is nopanic Unverified: POSIX pthread_key_delete C call.
-- **`blaze-sys::posix::thread::pthread::pthread_kill#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:146`): `pthread_kill` is noalloc Unverified: POSIX pthread_kill C syscall.
-- **`blaze-sys::posix::thread::pthread::pthread_kill#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:146`): `pthread_kill` is nopanic Unverified: POSIX pthread_kill C syscall.
-- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:264`): `pthread_mach_thread_np` is noalloc Unverified: macOS pthread_mach_thread_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:264`): `pthread_mach_thread_np` is nopanic Unverified: macOS pthread_mach_thread_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:264`): `pthread_mach_thread_np` is nonblocking Unverified: macOS pthread_mach_thread_np never blocks.
-- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:194`): `pthread_mutex_lock` is noalloc Unverified: POSIX pthread_mutex_lock C call.
-- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:194`): `pthread_mutex_lock` is nopanic Unverified: POSIX pthread_mutex_lock C call.
-- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:201`): `pthread_mutex_unlock` is noalloc Unverified: POSIX pthread_mutex_unlock C call.
-- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:201`): `pthread_mutex_unlock` is nopanic Unverified: POSIX pthread_mutex_unlock C call.
-- **`blaze-sys::posix::thread::pthread::pthread_setspecific#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:187`): `pthread_setspecific` is noalloc Unverified: POSIX pthread_setspecific C call.
-- **`blaze-sys::posix::thread::pthread::pthread_setspecific#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:187`): `pthread_setspecific` is nopanic Unverified: POSIX pthread_setspecific C call.
-- **`blaze-sys::posix::thread::pthread::pthread_sigmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:156`): `pthread_sigmask` is noalloc Unverified: POSIX pthread_sigmask C syscall.
-- **`blaze-sys::posix::thread::pthread::pthread_sigmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:156`): `pthread_sigmask` is nopanic Unverified: POSIX pthread_sigmask C syscall.
-- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:256`): `pthread_threadid_np` is noalloc Unverified: macOS pthread_threadid_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:256`): `pthread_threadid_np` is nopanic Unverified: macOS pthread_threadid_np C query.
-- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:256`): `pthread_threadid_np` is nonblocking Unverified: macOS pthread_threadid_np never blocks.
+- **`blaze-sys::posix::thread::pthread::pthread_attr_getstack#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:414`): `pthread_attr_getstack` is noalloc Unverified: POSIX pthread_attr_getstack C call.
+- **`blaze-sys::posix::thread::pthread::pthread_attr_getstack#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:414`): `pthread_attr_getstack` is nopanic Unverified: POSIX pthread_attr_getstack C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:239`): `pthread_cond_signal` is noalloc Unverified: POSIX pthread_cond_signal C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:239`): `pthread_cond_signal` is nopanic Unverified: POSIX pthread_cond_signal C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:398`): `pthread_cond_signal` is noalloc Unverified: POSIX pthread_cond_signal C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_signal#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:398`): `pthread_cond_signal` is nopanic Unverified: POSIX pthread_cond_signal C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:231`): `pthread_cond_wait` is noalloc Unverified: POSIX pthread_cond_wait C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:231`): `pthread_cond_wait` is nopanic Unverified: POSIX pthread_cond_wait C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:406`): `pthread_cond_wait` is noalloc Unverified: POSIX pthread_cond_wait C call.
+- **`blaze-sys::posix::thread::pthread::pthread_cond_wait#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:406`): `pthread_cond_wait` is nopanic Unverified: POSIX pthread_cond_wait C call.
+- **`blaze-sys::posix::thread::pthread::pthread_create#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:164`): `pthread_create` is noalloc Unverified: POSIX pthread_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_create#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:164`): `pthread_create` is nopanic Unverified: POSIX pthread_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_from_mach_thread_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:462`): `pthread_from_mach_thread_np` is noalloc Unverified: macOS pthread_from_mach_thread_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_from_mach_thread_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:462`): `pthread_from_mach_thread_np` is nopanic Unverified: macOS pthread_from_mach_thread_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_qos_class_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:470`): `pthread_get_qos_class_np` is noalloc Unverified: macOS pthread_get_qos_class_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_qos_class_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:470`): `pthread_get_qos_class_np` is nopanic Unverified: macOS pthread_get_qos_class_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_stackaddr_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:430`): `pthread_get_stackaddr_np` is noalloc Unverified: macOS pthread_get_stackaddr_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_stackaddr_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:430`): `pthread_get_stackaddr_np` is nopanic Unverified: macOS pthread_get_stackaddr_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_stacksize_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:437`): `pthread_get_stacksize_np` is noalloc Unverified: macOS pthread_get_stacksize_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_get_stacksize_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:437`): `pthread_get_stacksize_np` is nopanic Unverified: macOS pthread_get_stacksize_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_getname_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:422`): `pthread_getname_np` is noalloc Unverified: POSIX pthread_getname_np C call.
+- **`blaze-sys::posix::thread::pthread::pthread_getname_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:422`): `pthread_getname_np` is nopanic Unverified: POSIX pthread_getname_np C call.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:198`): `pthread_getspecific` is noalloc Unverified: POSIX pthread_getspecific C query.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:198`): `pthread_getspecific` is nopanic Unverified: POSIX pthread_getspecific C query.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:198`): `pthread_getspecific` is nonblocking Unverified: POSIX pthread_getspecific never blocks.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:370`): `pthread_getspecific` is noalloc Unverified: POSIX pthread_getspecific C query.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#5`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:370`): `pthread_getspecific` is nopanic Unverified: POSIX pthread_getspecific C query.
+- **`blaze-sys::posix::thread::pthread::pthread_getspecific#6`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:370`): `pthread_getspecific` is nonblocking Unverified: POSIX pthread_getspecific never blocks.
+- **`blaze-sys::posix::thread::pthread::pthread_key_create#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:179`): `pthread_key_create` is noalloc Unverified: POSIX pthread_key_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_create#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:179`): `pthread_key_create` is nopanic Unverified: POSIX pthread_key_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_create#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:354`): `pthread_key_create` is noalloc Unverified: POSIX pthread_key_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_create#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:354`): `pthread_key_create` is nopanic Unverified: POSIX pthread_key_create C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_delete#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:188`): `pthread_key_delete` is noalloc Unverified: POSIX pthread_key_delete C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_delete#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:188`): `pthread_key_delete` is nopanic Unverified: POSIX pthread_key_delete C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_delete#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:361`): `pthread_key_delete` is noalloc Unverified: POSIX pthread_key_delete C call.
+- **`blaze-sys::posix::thread::pthread::pthread_key_delete#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:361`): `pthread_key_delete` is nopanic Unverified: POSIX pthread_key_delete C call.
+- **`blaze-sys::posix::thread::pthread::pthread_kill#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:336`): `pthread_kill` is noalloc Unverified: POSIX pthread_kill C syscall.
+- **`blaze-sys::posix::thread::pthread::pthread_kill#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:336`): `pthread_kill` is nopanic Unverified: POSIX pthread_kill C syscall.
+- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:454`): `pthread_mach_thread_np` is noalloc Unverified: macOS pthread_mach_thread_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:454`): `pthread_mach_thread_np` is nopanic Unverified: macOS pthread_mach_thread_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_mach_thread_np#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:454`): `pthread_mach_thread_np` is nonblocking Unverified: macOS pthread_mach_thread_np never blocks.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:215`): `pthread_mutex_lock` is noalloc Unverified: POSIX pthread_mutex_lock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:215`): `pthread_mutex_lock` is nopanic Unverified: POSIX pthread_mutex_lock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:384`): `pthread_mutex_lock` is noalloc Unverified: POSIX pthread_mutex_lock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_lock#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:384`): `pthread_mutex_lock` is nopanic Unverified: POSIX pthread_mutex_lock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:223`): `pthread_mutex_unlock` is noalloc Unverified: POSIX pthread_mutex_unlock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:223`): `pthread_mutex_unlock` is nopanic Unverified: POSIX pthread_mutex_unlock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:391`): `pthread_mutex_unlock` is noalloc Unverified: POSIX pthread_mutex_unlock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_mutex_unlock#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:391`): `pthread_mutex_unlock` is nopanic Unverified: POSIX pthread_mutex_unlock C call.
+- **`blaze-sys::posix::thread::pthread::pthread_setspecific#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:207`): `pthread_setspecific` is noalloc Unverified: POSIX pthread_setspecific C call.
+- **`blaze-sys::posix::thread::pthread::pthread_setspecific#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:207`): `pthread_setspecific` is nopanic Unverified: POSIX pthread_setspecific C call.
+- **`blaze-sys::posix::thread::pthread::pthread_setspecific#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:377`): `pthread_setspecific` is noalloc Unverified: POSIX pthread_setspecific C call.
+- **`blaze-sys::posix::thread::pthread::pthread_setspecific#4`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:377`): `pthread_setspecific` is nopanic Unverified: POSIX pthread_setspecific C call.
+- **`blaze-sys::posix::thread::pthread::pthread_sigmask#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:346`): `pthread_sigmask` is noalloc Unverified: POSIX pthread_sigmask C syscall.
+- **`blaze-sys::posix::thread::pthread::pthread_sigmask#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:346`): `pthread_sigmask` is nopanic Unverified: POSIX pthread_sigmask C syscall.
+- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#1`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:446`): `pthread_threadid_np` is noalloc Unverified: macOS pthread_threadid_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#2`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:446`): `pthread_threadid_np` is nopanic Unverified: macOS pthread_threadid_np C query.
+- **`blaze-sys::posix::thread::pthread::pthread_threadid_np#3`** *unverified* trusted (`crates/blaze-sys/src/posix/thread/pthread.rs:446`): `pthread_threadid_np` is nonblocking Unverified: macOS pthread_threadid_np never blocks.
 - **`blaze-sys::seatbelt::__error#1`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:69`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::seatbelt::__error#2`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:69`): `__error` is nopanic Unverified: libSystem thread-local errno pointer.
 - **`blaze-sys::seatbelt::__error#3`** *unverified* trusted (`crates/blaze-sys/src/seatbelt.rs:69`): `__error` is nonblocking Unverified: libSystem thread-local errno pointer never blocks.

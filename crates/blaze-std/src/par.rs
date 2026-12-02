@@ -902,6 +902,7 @@ mod unified_fanout_tests {
             for _ in 0..len {
                 hits.push(AtomicUsize::new(0));
             }
+            let hits_slice = hits.as_slice();
             let sum = AtomicUsize::new(0);
             let res = try_for_each_dynamic_with::<usize, TestErr, _, _>(
                 &cx,
@@ -913,7 +914,7 @@ mod unified_fanout_tests {
                 || Ok(0usize),
                 |_wcx, range, local_count| {
                     for idx in range {
-                        if let Some(cell) = hits.get(idx) {
+                        if let Some(cell) = hits_slice.get(idx) {
                             cell.fetch_add(1, Ordering::Relaxed);
                         }
                         sum.fetch_add(idx + 1, Ordering::Relaxed);

@@ -1075,7 +1075,7 @@ mod tests {
 
         // Aligned 8-byte header: `{ magic: u32, ver: u16, flags: u16 }`
         let header = fx.strukt("Header", 0, &[("magic", u32_), ("ver", u16_), ("flags", u16_)]);
-        let header_ty = fx.adt(header, &[]);
+        let header_ty = Fx::adt(&mut fx, header, &[]);
 
         // Nested struct containing `Header` + `[u32; 4]` = 24 bytes, align 4, zero holes.
         let packet = fx.strukt("Packet", 0, &[("hdr", header_ty), ("words", arr4)]);
@@ -1087,7 +1087,7 @@ mod tests {
         // Generic pair `Pair<T> { a: T, b: T }` instantiated inside `TwoU32s { p: Pair<u32> }`.
         let t0 = fx.param(0);
         let pair = fx.strukt("Pair", 1, &[("a", t0), ("b", t0)]);
-        let pair_u32 = fx.adt(pair, &[u32_]);
+        let pair_u32 = Fx::adt(&mut fx, pair, &[u32_]);
         let two_u32s = fx.strukt("TwoU32s", 0, &[("p", pair_u32)]);
 
         fx.finish();
@@ -1147,7 +1147,7 @@ mod tests {
         let drop_tr = fx.tr("Drop", 1, std::vec::Vec::new(), &[]);
         fx.lang(LangItem::Drop, drop_tr);
         let droppable = fx.strukt("Droppable", 0, &[("x", u32_)]);
-        let droppable_ty = fx.adt(droppable, &[]);
+        let droppable_ty = Fx::adt(&mut fx, droppable, &[]);
         fx.imp("DropForDroppable", 0, droppable_ty, Some((drop_tr, &[])), &[], std::vec::Vec::new());
         // 6. `#[non_exhaustive]` enum -> NonExhaustiveEnum.
         let (non_ex, _) = fx.enum_("Status", 0, &[("Ok", &[]), ("Err", &[])]);
@@ -1161,7 +1161,7 @@ mod tests {
         for i in 0..35u32 {
             let name = std::format!("Deep{i}");
             let s = fx.strukt(&name, 0, &[("inner", cur_ty)]);
-            cur_ty = fx.adt(s, &[]);
+            cur_ty = Fx::adt(&mut fx, s, &[]);
             deep_adt = s;
         }
 
@@ -1229,7 +1229,7 @@ mod tests {
         // `#[repr(u8)] enum Color { Red, Green, Blue }` -> valid bytes `{0, 1, 2}`.
         let (color_adt, _) = fx.enum_("Color", 0, &[("Red", &[]), ("Green", &[]), ("Blue", &[])]);
         fx.set_attrs(color_adt, TypeAttrs(0).with_discr(DiscrRepr::Uint(UintTy::U8)));
-        let color_ty = fx.adt(color_adt, &[]);
+        let color_ty = Fx::adt(&mut fx, color_adt, &[]);
 
         // Pattern type `u32 is 1..=u32::MAX` (NonZeroU32).
         let c1 = fx.ty(PNode::ConstValue { ty: u32_, bits: 1 });

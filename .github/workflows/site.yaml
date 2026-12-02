@@ -91,6 +91,7 @@ jobs:
           path: |
             site/renderer/target/site/site.wasm
             site/renderer/target/site/site-snapshot.wasm
+            site/renderer/target/site/explore_core.wasm
           if-no-files-found: error
       - uses: oven-sh/setup-bun@v2
       # The .flecs content mapper runs under node (type stripping, node:wasi).

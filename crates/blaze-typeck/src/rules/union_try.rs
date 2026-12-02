@@ -263,16 +263,20 @@ pub fn check_union_match_narrowing<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_ty::{Def, List, Mutability, Region, UintTy};
+    use crate::infer::item_key;
+    use blaze_ty::{List, Mutability, Region, UintTy};
 
     #[test]
     fn chained_try_operator_widens_three_distinct_errors_and_sub_unions() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
 
-        let io_err = cx.tys.adt(Def(1), List::EMPTY);
-        let parse_err = cx.tys.adt(Def(2), List::EMPTY);
-        let timeout_err = cx.tys.adt(Def(3), List::EMPTY);
+        let d1 = cx.tys.def(item_key(1));
+        let d2 = cx.tys.def(item_key(2));
+        let d3 = cx.tys.def(item_key(3));
+        let io_err = cx.tys.adt(d1, List::EMPTY);
+        let parse_err = cx.tys.adt(d2, List::EMPTY);
+        let timeout_err = cx.tys.adt(d3, List::EMPTY);
         let u32_ty = Ty::uint(UintTy::U32);
         let u64_ty = Ty::uint(UintTy::U64);
 
@@ -332,10 +336,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
 
-        let io_err = cx.tys.adt(Def(10), List::EMPTY);
-        let parse_err = cx.tys.adt(Def(11), List::EMPTY);
-        let timeout_err = cx.tys.adt(Def(12), List::EMPTY);
-        let net_err = cx.tys.adt(Def(13), List::EMPTY);
+        let d10 = cx.tys.def(item_key(10));
+        let d11 = cx.tys.def(item_key(11));
+        let d12 = cx.tys.def(item_key(12));
+        let d13 = cx.tys.def(item_key(13));
+        let io_err = cx.tys.adt(d10, List::EMPTY);
+        let parse_err = cx.tys.adt(d11, List::EMPTY);
+        let timeout_err = cx.tys.adt(d12, List::EMPTY);
+        let net_err = cx.tys.adt(d13, List::EMPTY);
 
         let Ok(app_err) = UnionTy::from_members(&mut cx, &[io_err, parse_err, timeout_err], alloc)
         else {
@@ -375,10 +383,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
 
-        let io_err = cx.tys.adt(Def(20), List::EMPTY);
-        let parse_err = cx.tys.adt(Def(21), List::EMPTY);
-        let timeout_err = cx.tys.adt(Def(22), List::EMPTY);
-        let net_err = cx.tys.adt(Def(23), List::EMPTY);
+        let d20 = cx.tys.def(item_key(20));
+        let d21 = cx.tys.def(item_key(21));
+        let d22 = cx.tys.def(item_key(22));
+        let d23 = cx.tys.def(item_key(23));
+        let io_err = cx.tys.adt(d20, List::EMPTY);
+        let parse_err = cx.tys.adt(d21, List::EMPTY);
+        let timeout_err = cx.tys.adt(d22, List::EMPTY);
+        let net_err = cx.tys.adt(d23, List::EMPTY);
 
         let Ok(u3) = UnionTy::from_members(&mut cx, &[io_err, parse_err, timeout_err], alloc) else {
             panic!("failed to build 3-member error union");

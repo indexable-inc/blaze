@@ -1450,7 +1450,7 @@ fn process_cluster_actions<'id, A: Allocator>(
                 if drop_packet {
                     wire.free(alloc);
                 } else {
-                    let base_lat = tape.range(2..=25, "net_lat_to_worker");
+                    let base_lat = tape.range(2..26, "net_lat_to_worker");
                     // Inject occasional straggler stalls past hedge_after_ms on non-anchor peers.
                     let stall = if allow_faults
                         && peer_id != PeerId(3)
@@ -1704,7 +1704,7 @@ fn run_cluster_dst(
 
         // Schedule an optional mid-flight disconnect of the local helper peer (Peer 4).
         if allow_faults && workers.len() == 4 && tape.coin("disconnect_local_helper") {
-            let at_ms = tape.range(10..=120, "disconnect_at_ms");
+            let at_ms = tape.range(10..121, "disconnect_at_ms");
             enqueue_net(
                 &mut queue,
                 at_ms,
@@ -1733,7 +1733,7 @@ fn run_cluster_dst(
                 Some(&k) => k,
                 None => TaskKind::Heads,
             };
-            let cost = tape.range(100..=10_000, "task_cost");
+            let cost = tape.range(100..10_001, "task_cost");
             let req_len = tape.int_in(1usize..=blob_digests.len().min(3), "req_blob_count");
             let mut req_blobs = UnmanagedVec::with_capacity_in(&alloc, req_len);
             let mut r_i = 0usize;
@@ -1891,7 +1891,7 @@ fn run_cluster_dst(
                                         return Err(Broken::Oracle(OracleBroken::WireEncode(err)));
                                     }
                                 };
-                                let lat = tape.range(2..=20, "reply_lat");
+                                let lat = tape.range(2..21, "reply_lat");
                                 enqueue_net(
                                     &mut queue,
                                     ev.deliver_at_ms.saturating_add(lat),
@@ -1931,7 +1931,7 @@ fn run_cluster_dst(
                                         return Err(Broken::Oracle(OracleBroken::WireEncode(err)));
                                     }
                                 };
-                                let exec_lat = tape.range(5..=30, "exec_lat");
+                                let exec_lat = tape.range(5..31, "exec_lat");
                                 enqueue_net(
                                     &mut queue,
                                     ev.deliver_at_ms.saturating_add(exec_lat),

@@ -29,10 +29,9 @@ globs = ["BlazeMir.+"]
 name = "BlazeValidated"
 globs = ["BlazeValidated.+"]
 
-# blaze-graph's proofs, beside its `src/`.
+# blaze-graph's proofs (fnv1a_from model & MIR agreement over lean/BlazeModel/blaze_graph).
 [[lean_lib]]
 name = "BlazeGraph"
-srcDir = "../crates/blaze-graph/lean"
 globs = ["BlazeGraph.+"]
 
 # blaze-core's proofs, beside its `src/`: over the models of its own functions, which the deleted

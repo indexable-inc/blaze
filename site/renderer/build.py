@@ -87,6 +87,7 @@ async def main() -> None:
     # One after the other: both share target/, and cargo's lock would serialise them anyway.
     await module("site-wasm", a.out / "site.wasm")
     await module("site-snapshot", a.out / "site-snapshot.wasm")
+    await module("blaze-explore-wasm", a.out / "explore_core.wasm")
 
 
 if __name__ == "__main__":

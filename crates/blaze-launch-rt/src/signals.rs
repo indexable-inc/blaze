@@ -392,7 +392,6 @@ unsafe fn retired_at<const N: usize>(address: usize) {
 
 /// Whether the calling thread is one [`launcher_thread`] marked.
 fn is_launcher_thread() -> bool {
-    #[cfg(target_os = "macos")]
     // `pthread_self` is a register or TSD read on macOS and glibc, safe in a signal handler
     // though POSIX does not list it.
     let me = blaze_sys::posix::thread::pthread_self() as usize;

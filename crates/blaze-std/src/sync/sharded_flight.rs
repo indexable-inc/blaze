@@ -550,12 +550,12 @@ mod tests {
             };
         let f_to = Arc::clone(&flight);
         let timeout_thread = std::thread::spawn(move || {
-            f_to.claim_or_wait(5u64, true, Duration::from_millis(5), || None::<u64>)
+            matches!(f_to.claim_or_wait(5u64, true, Duration::from_millis(5), || None::<u64>), ClaimResult::TimedOut)
         });
         let Ok(timed_out) = timeout_thread.join() else {
             panic!("timeout thread panicked");
         };
-        assert!(matches!(timed_out, ClaimResult::TimedOut));
+        assert!(timed_out);
 
         // Takeover when owner abandons without publishing.
         let f_take = Arc::clone(&flight);

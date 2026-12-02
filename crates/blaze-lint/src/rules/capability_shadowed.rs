@@ -286,9 +286,10 @@ fn each_binding(view: &View<'_>, from: usize, to: usize, mut found: impl FnMut(u
         let Some(word) = view.ident(k) else { continue };
         let lower = word.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
         let keyword = matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
-        let head = view.punct(k + 1, b'(') || view.punct(k + 1, b'{') || view.punct(k + 1, b'!') || view.colons(k + 1);
-        let segment = k > 0 && view.colons(k.wrapping_sub(2)) && view.touching(k - 1);
-        let field = view.punct(k + 1, b':') && !view.colons(k + 1);
+        let head = k + 1 < to
+            && (view.punct(k + 1, b'(') || view.punct(k + 1, b'{') || view.punct(k + 1, b'!') || view.colons(k + 1));
+        let segment = k > from && view.colons(k.wrapping_sub(2)) && view.touching(k - 1);
+        let field = k + 1 < to && view.punct(k + 1, b':') && !view.colons(k + 1);
         if lower && !keyword && !head && !segment && !field {
             found(k);
         }

@@ -290,13 +290,13 @@ impl<'a> Emitter<'a> {
             while i < self.backs.len() {
                 if self.backs[i].1 == depth {
                     b.close_cycle(self.backs[i].0, s).map_err(NotCertifiable::Build)?;
-                    self.backs.swap_remove(i);
+                    self.backs.remove_swap(i);
                 } else {
                     i += 1;
                 }
             }
             if let Err(at) = self.memo.binary_search_by(|(p, _)| p.cmp(&top.goal)) {
-                self.memo.insert(at, (top.goal, s));
+                self.memo.insert_shift(at, (top.goal, s));
             }
             self.ids.push(s);
         }

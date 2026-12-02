@@ -12,7 +12,8 @@
 //! points of both names when either is not ASCII (or, for cargo's, has an upper-case letter). A
 //! refused allocation is the caller's [`AllocFailure`], never a guess.
 
-use core::{alloc::Allocator, cmp};
+use core::alloc::Allocator;
+use core::cmp;
 
 use blaze_own::{AllocFailure, Vec};
 
