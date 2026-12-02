@@ -6370,6 +6370,7 @@ mod zero_spawn_tests {
             &read_sink,
             &mut on_run,
             &mut print,
+            None,
             heap,
         );
         match result {
