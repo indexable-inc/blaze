@@ -1,0 +1,27 @@
+[package]
+name = "blaze-mcp"
+description = "Thin zero-dependency `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector exposing exactly two primitives over blaze's typed core: `blaze_eval` (persistent Rust JIT REPL) and `blaze_rpc` (`blaze-api` ADT)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-api.workspace = true
+blaze-repl.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

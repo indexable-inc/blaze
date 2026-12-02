@@ -1345,6 +1345,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-mcp"
+version = "0.0.0"
+dependencies = [
+ "blaze-api",
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-repl",
+]
+
+[[package]]
 name = "blaze-mem"
 version = "0.0.0"
 dependencies = [
@@ -1583,6 +1594,18 @@ dependencies = [
  "blaze-sim",
  "blaze-zstd",
  "ring",
+]
+
+[[package]]
+name = "blaze-repl"
+version = "0.0.0"
+dependencies = [
+ "blaze-api",
+ "blaze-blake3",
+ "blaze-data",
+ "blaze-hex",
+ "blaze-json",
+ "blaze-own",
 ]
 
 [[package]]
