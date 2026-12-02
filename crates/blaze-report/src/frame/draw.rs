@@ -7,7 +7,7 @@ use blaze_text::Writes;
 
 use super::lex::{Class, Classes, highlighter};
 use super::text::{Cell, Diff, Ink, Pen, Plant, Show, Style, Under, push_cells, safe_width};
-use super::{Caps, Colour, Counts, Finding, Fixes, Input, digits, ink, line_col, tint};
+use super::{Background, Caps, Colour, Counts, Finding, FixBox, Fixes, Input, digits, ink, line_col, tint};
 
 /// The glyphs of the frame, Unicode or ASCII.
 struct Glyphs {
@@ -212,15 +212,16 @@ pub(super) fn frames(
         if at > 0 {
             pen.end();
         }
-        group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant, true);
+        group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant, true, 0);
         at = end;
     }
 }
 
 /// Draws a single self-contained inline snippet frame (location header, syntax-highlighted lines
-/// with `source.first_line` gutter offset, span highlight/carets, label, and closing bar) without
-/// repeating a diagnostic headline — reused by [`super::unsafe_blocked`] (Rule 30).
-pub(crate) fn snippet(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) {
+/// with `source.first_line` gutter offset, span highlight/carets, and label) without repeating a
+/// diagnostic headline or emitting a dangling empty footer — reused by [`super::unsafe_blocked`]
+/// (Rule 30). `min_gutter` lets stacked snippets share one aligned vertical rail.
+pub(crate) fn snippet(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, min_gutter: u32, alloc: Alloc<'_>) {
     if input.findings.is_empty() {
         return;
     }
@@ -228,7 +229,7 @@ pub(crate) fn snippet(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, allo
     let source = &input.sources[input.findings[0].file as usize];
     let file_lines = Lines::of(source.text, alloc);
     let counts = Counts::of(input.findings);
-    group(&mut pen, input, &[0], &file_lines, counts, alloc, Plant::Clean, false);
+    group(&mut pen, input, &[0], &file_lines, counts, alloc, Plant::Clean, false, min_gutter);
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared frame group renderer for findings and inline snippets")]
@@ -241,6 +242,7 @@ fn group(
     alloc: Alloc<'_>,
     plant: Plant,
     with_headline: bool,
+    min_gutter: u32,
 ) {
     let caps = pen.caps;
     let glyphs = if caps.unicode { &UNICODE } else { &ASCII };
@@ -312,7 +314,7 @@ fn group(
     let shown = filled;
     let (Some(&top), Some(&bottom)) = (shown.first(), shown.last()) else { return };
 
-    let gutter = digits(first_line.saturating_add(bottom + 1));
+    let gutter = digits(first_line.saturating_add(bottom + 1)).max(min_gutter);
     let budget = caps.width().saturating_sub(gutter + 3).max(1);
     let classes = Classes::of(kind, text, lines.start(top), lines.end(bottom, text), alloc);
     let frame = Frame { caps, glyphs, text, lines, classes: &classes, gutter, budget, plant, alloc };
@@ -406,14 +408,17 @@ fn group(
         hung.sort_unstable_by_key(|label| label.at);
         hung.dedup_by(|later, first| later.text == first.text && later.ink == first.ink);
         hung.reverse();
-        label_rows(pen, &frame, &hung);
+        let hide_label_ticks = !with_headline && caps.colour != Colour::None;
+        label_rows(pen, &frame, &hung, hide_label_ticks);
         for &(at, _, last) in fixes.iter() {
             if last == line {
                 fix(pen, &frame, &input.findings[at as usize], &mut cells);
             }
         }
     }
-    footer(pen, &frame, input, group, counts);
+    if with_headline {
+        footer(pen, &frame, input, group, counts);
+    }
 }
 
 /// The cells of `line`, its width returned.
@@ -532,15 +537,25 @@ fn code_line(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, cells: &[Cell<'_>], n
     pen.end();
 }
 
-/// The cells of words with code in backticks; their width returned.
-fn words<'t>(cells: &mut AVec<'_, Cell<'t>>, text: &'t str, unicode: bool) -> u32 {
+/// The cells of words with code in backticks; their width returned. When `hide_ticks` is true,
+/// paired backtick delimiters are omitted so colored TTY labels rely on styling instead of raw
+/// backticks.
+fn words<'t>(cells: &mut AVec<'_, Cell<'t>>, text: &'t str, unicode: bool, hide_ticks: bool) -> u32 {
     cells.clear();
     let mut col = 0;
+    let paired_spans = text.bytes().filter(|&b| b == b'`').count() / 2;
+    let mut seen_ticks = 0usize;
     for (at, part) in text.split('`').enumerate() {
         if at > 0 {
-            col = push_cells(cells, b"`", u32::MAX, col, &|_| Class::Tick, Diff::Same, unicode, Plant::Clean);
+            let tick_idx = seen_ticks;
+            seen_ticks += 1;
+            let is_paired_tick = tick_idx < paired_spans * 2;
+            if !(hide_ticks && is_paired_tick) {
+                col = push_cells(cells, b"`", u32::MAX, col, &|_| Class::Tick, Diff::Same, unicode, Plant::Clean);
+            }
         }
-        let class = if at % 2 == 1 { Class::Code } else { Class::Plain };
+        let in_paired_code = at % 2 == 1 && (at / 2) < paired_spans;
+        let class = if in_paired_code { Class::Code } else { Class::Plain };
         col = push_cells(cells, part.as_bytes(), u32::MAX, col, &|_| class, Diff::Same, unicode, Plant::Clean);
     }
     col
@@ -657,9 +672,15 @@ fn carets(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, cells: &[Cell<'_>], wind
     pen.end();
 }
 
-/// A label's look: its severity's colour (a secondary span's: the ink), never dim, never bold.
-fn label_style(class: Class, ink: Ink) -> Style {
-    Style { fg: if ink == Ink::Secondary { None } else { ink.colour() }, inverse: class == Class::Escape, ..Style::PLAIN }
+/// A label's look: its severity's colour (a secondary span's: the ink), with `Class::Code`
+/// bold when backtick delimiters are hidden in colored TTY snippets.
+fn label_style(class: Class, ink: Ink, bold_code: bool) -> Style {
+    Style {
+        fg: if ink == Ink::Secondary { None } else { ink.colour() },
+        bold: bold_code && class == Class::Code,
+        inverse: class == Class::Escape,
+        ..Style::PLAIN
+    }
 }
 
 /// How a label hangs from its span.
@@ -692,13 +713,13 @@ fn hang(at: u32, width: u32, budget: u32) -> Hang {
 
 /// The labels of one line, rightmost first, each hung from its span; on each row, a dim `│`
 /// above each label still to come whose column the row leaves free.
-fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, labels: &[Label<'_>]) {
+fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, labels: &[Label<'_>], hide_ticks: bool) {
     let unicode = frame.caps.unicode;
     let glyphs = frame.glyphs;
     let budget = frame.budget;
     let mut cells: AVec<'_, Cell<'_>> = AVec::new_in(frame.alloc);
     for (index, label) in labels.iter().enumerate() {
-        let width = words(&mut cells, label.text, unicode);
+        let width = words(&mut cells, label.text, unicode, hide_ticks);
         let shape = hang(label.at, width, budget);
         // Where the row's drawing starts, the room of its first row and the rest, and where
         // the rest start.
@@ -729,7 +750,7 @@ fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, labels: &[Label<'_>]
                 pen.put(Style::DIM, glyphs.hook_right, 2);
                 pen.spaces(1);
             }
-            wrapped_row(pen, &cells, &words_of, range, &|class| label_style(class, ink));
+            wrapped_row(pen, &cells, &words_of, range, &|class| label_style(class, ink, hide_ticks));
             if let Hang::Left { .. } = shape {
                 pen.spaces(1);
                 pen.put(Style::DIM, glyphs.hook_left, 2);
@@ -750,7 +771,7 @@ fn headline(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, finding: &Finding<'_>)
     let indent = word.len() as u32 + 2;
     let room = caps.width().saturating_sub(indent).max(1);
     let mut cells: AVec<'_, Cell<'_>> = AVec::new_in(frame.alloc);
-    words(&mut cells, finding.message, caps.unicode);
+    words(&mut cells, finding.message, caps.unicode, false);
     let style = |class: Class| match class {
         Class::Code => Style::BOLD,
         Class::Tick => Style::DIM,
@@ -994,5 +1015,196 @@ fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, input: &Input<'_>, group
         pen.put(Style::DIM, "blaze explain ", 14);
         pen.safe(Style::DIM, rule);
     }
+    pen.end();
+}
+
+/// Box-drawing characters for [`fix_callout`], Unicode or ASCII.
+struct CalloutBox {
+    tl: &'static str,
+    tr: &'static str,
+    bl: &'static str,
+    br: &'static str,
+    h: &'static str,
+    v: &'static str,
+    dot: &'static str,
+}
+
+const CALLOUT_UNICODE: CalloutBox = CalloutBox {
+    tl: "╭",
+    tr: "╮",
+    bl: "╰",
+    br: "╯",
+    h: "─",
+    v: "│",
+    dot: " · ",
+};
+
+const CALLOUT_ASCII: CalloutBox = CalloutBox {
+    tl: "+",
+    tr: "+",
+    bl: "+",
+    br: "+",
+    h: "-",
+    v: "|",
+    dot: " - ",
+};
+
+/// Styles for [`fix_callout`]: emerald border + bold title, clean teal accent for file/section
+/// hints, high-contrast bold for copy-pasteable commands/code, and muted labels.
+fn fix_callout_styles(caps: Caps) -> (Style, Style, Style, Style, Style) {
+    let dark = caps.background != Background::Light;
+    let border = match caps.colour {
+        Colour::True => Style {
+            rgb: Some(if dark { [63, 185, 80] } else { [17, 99, 41] }),
+            dim: true,
+            ..Style::PLAIN
+        },
+        Colour::Ansi256 | Colour::Ansi16 => Style { fg: Some(2), dim: true, ..Style::PLAIN },
+        Colour::None => Style::PLAIN,
+    };
+    let title = match caps.colour {
+        Colour::True => Style {
+            rgb: Some(if dark { [63, 185, 80] } else { [17, 99, 41] }),
+            bold: true,
+            ..Style::PLAIN
+        },
+        Colour::Ansi256 | Colour::Ansi16 => Style { fg: Some(2), bold: true, ..Style::PLAIN },
+        Colour::None => Style::PLAIN,
+    };
+    let accent = match caps.colour {
+        Colour::True => Style {
+            rgb: Some(if dark { [126, 224, 210] } else { [15, 107, 98] }),
+            ..Style::PLAIN
+        },
+        Colour::Ansi256 | Colour::Ansi16 => Style::fg(6),
+        Colour::None => Style::PLAIN,
+    };
+    (border, title, accent, Style::BOLD, Style::DIM)
+}
+
+/// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in
+/// `Form::Frames`, with crisp ASCII fallback when `!caps.unicode`.
+pub(crate) fn fix_callout(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
+    if fix.options.is_empty() {
+        return;
+    }
+    let unicode = caps.unicode;
+    let box_ch = if unicode { &CALLOUT_UNICODE } else { &CALLOUT_ASCII };
+    let (border, title_style, accent, cmd_style, label_style) = fix_callout_styles(caps);
+    let title = if fix.title.is_empty() { "fix" } else { fix.title };
+    let title_w = safe_width(title, unicode);
+
+    const INDENT: u32 = 2;
+    let max_inner = caps.width().saturating_sub(INDENT + 2).max(16);
+
+    // Measure desired inner width across title + all option rows.
+    let mut content_max = title_w.saturating_add(6);
+    for opt in fix.options {
+        let has_header = !opt.label.is_empty() || !opt.file_hint.is_empty();
+        if has_header {
+            let mut w = 2u32;
+            if !opt.label.is_empty() {
+                w += safe_width(opt.label, unicode);
+            }
+            if !opt.label.is_empty() && !opt.file_hint.is_empty() {
+                w += 3;
+            }
+            if !opt.file_hint.is_empty() {
+                w += safe_width(opt.file_hint, unicode);
+            }
+            content_max = content_max.max(w + 2);
+        }
+        let lead = if has_header { 4u32 } else { 2u32 };
+        if !opt.command.is_empty() {
+            content_max = content_max.max(lead + safe_width(opt.command, unicode) + 2);
+        }
+        for &line in opt.code_lines {
+            content_max = content_max.max(lead + safe_width(line, unicode) + 2);
+        }
+    }
+    let min_inner = 44u32.min(max_inner);
+    let inner = content_max.clamp(min_inner, max_inner);
+
+    let mut pen = Pen::new(out, caps);
+
+    // Top border: `  ╭─ fix ─────────...─────────╮`
+    pen.spaces(INDENT);
+    pen.put(border, box_ch.tl, 1);
+    pen.put(border, box_ch.h, 1);
+    pen.spaces(1);
+    pen.safe(title_style, title);
+    pen.spaces(1);
+    let header_used = 3u32.saturating_add(title_w);
+    let top_fill = inner.saturating_sub(header_used);
+    for _ in 0..top_fill {
+        pen.put(border, box_ch.h, 1);
+    }
+    pen.put(border, box_ch.tr, 1);
+    pen.end();
+
+    // Helper to close a content row with padding + right border when it fits `inner`, or leave
+    // the right border open on narrow terminals so long copy-paste commands stay unbroken.
+    let close_row = |pen: &mut Pen<'_, '_>, content_start: u32| {
+        let used = pen.cols.saturating_sub(content_start);
+        if used <= inner {
+            pen.spaces(inner - used);
+            pen.put(border, box_ch.v, 1);
+        }
+        pen.end();
+    };
+
+    for (idx, opt) in fix.options.iter().enumerate() {
+        if idx > 0 {
+            pen.spaces(INDENT);
+            pen.put(border, box_ch.v, 1);
+            pen.spaces(inner);
+            pen.put(border, box_ch.v, 1);
+            pen.end();
+        }
+        let has_header = !opt.label.is_empty() || !opt.file_hint.is_empty();
+        if has_header {
+            pen.spaces(INDENT);
+            pen.put(border, box_ch.v, 1);
+            let start = pen.cols;
+            pen.spaces(2);
+            if !opt.label.is_empty() {
+                pen.safe(label_style, opt.label);
+            }
+            if !opt.label.is_empty() && !opt.file_hint.is_empty() {
+                pen.put(label_style, box_ch.dot, 3);
+            }
+            if !opt.file_hint.is_empty() {
+                pen.safe(accent, opt.file_hint);
+            }
+            close_row(&mut pen, start);
+        }
+        let lead = if has_header { 4 } else { 2 };
+        if !opt.command.is_empty() {
+            pen.spaces(INDENT);
+            pen.put(border, box_ch.v, 1);
+            let start = pen.cols;
+            pen.spaces(lead);
+            pen.safe(cmd_style, opt.command);
+            close_row(&mut pen, start);
+        }
+        for &line in opt.code_lines {
+            pen.spaces(INDENT);
+            pen.put(border, box_ch.v, 1);
+            let start = pen.cols;
+            pen.spaces(lead);
+            let trimmed = line.trim();
+            let is_section = trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']');
+            pen.safe(if is_section { accent } else { cmd_style }, line);
+            close_row(&mut pen, start);
+        }
+    }
+
+    // Bottom border: `  ╰───────────────...─────────╯`
+    pen.spaces(INDENT);
+    pen.put(border, box_ch.bl, 1);
+    for _ in 0..inner {
+        pen.put(border, box_ch.h, 1);
+    }
+    pen.put(border, box_ch.br, 1);
     pen.end();
 }

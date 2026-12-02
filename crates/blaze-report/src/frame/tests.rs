@@ -654,6 +654,87 @@ fn source_first_line_offsets_gutter_and_location() {
 }
 
 #[test]
+fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
+    use super::{FixBox, FixOption, fix_box};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let toml_lines = [
+        "[workspace.metadata.blaze.unsafe-scripts]",
+        "serde_derive = { reason = \"audited\", kind = \"proc-macro\" }",
+    ];
+    let options = [
+        FixOption {
+            label: "Run once",
+            file_hint: "",
+            command: "blaze check --allow-unsafe-script=serde_derive",
+            code_lines: &[],
+        },
+        FixOption {
+            label: "Allow in workspace",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &toml_lines,
+        },
+    ];
+    let box_ = FixBox { title: "fix", options: &options };
+
+    // 1. UTF-8 rich TTY: rounded box with ANSI styling and symmetrical borders.
+    let mut rich = AString::new_in(alloc);
+    fix_box(&mut rich, &box_, Caps { width: 100, ..Caps::RICH });
+    let r = rich.as_str();
+    assert!(r.contains('\x1b'), "Caps::RICH fix_box must emit ANSI styling:\n{r}");
+    let r_plain = strip(r);
+    assert!(r_plain.contains("╭─ fix ─"), "\n{r_plain}");
+    assert!(r_plain.contains("╮\n"), "\n{r_plain}");
+    assert!(r_plain.contains("╰─"), "\n{r_plain}");
+    assert!(r_plain.contains("╯\n"), "\n{r_plain}");
+    assert!(r_plain.contains("Run once"), "\n{r_plain}");
+    assert!(r_plain.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{r_plain}");
+    assert!(r_plain.contains("Allow in workspace · Cargo.toml"), "\n{r_plain}");
+    assert!(r_plain.contains("[workspace.metadata.blaze.unsafe-scripts]"), "\n{r_plain}");
+    assert!(r_plain.contains("serde_derive = { reason = \"audited\", kind = \"proc-macro\" }"), "\n{r_plain}");
+    assert!(!r_plain.contains('`'), "colored fix_box must not emit raw backticks:\n{r_plain}");
+    // Every box row has identical visible width when all lines fit.
+    let widths: Vec<usize> = r_plain.lines().map(blaze_unicode::str_width).collect();
+    assert!(widths.iter().all(|&w| w == widths[0] && w <= 100), "unaligned box widths {widths:?}:\n{r_plain}");
+
+    // 2. ASCII fallback: crisp +-/-| borders, no Unicode box chars, no ANSI escapes when plain.
+    let mut ascii = AString::new_in(alloc);
+    fix_box(&mut ascii, &box_, Caps { width: 100, unicode: false, ..Caps::FRAMES });
+    let a = ascii.as_str();
+    assert!(!a.contains('\x1b'), "\n{a}");
+    assert!(a.contains("+- fix -"), "\n{a}");
+    assert!(a.contains("Allow in workspace - Cargo.toml"), "\n{a}");
+    assert!(!a.contains('╭') && !a.contains('╰') && !a.contains('│'), "\n{a}");
+
+    // 3. Form::Lines: zero box-drawing chars, zero ANSI escapes.
+    let mut lines = AString::new_in(alloc);
+    fix_box(&mut lines, &box_, Caps::LINES);
+    let l = lines.as_str();
+    assert!(!l.contains('\x1b'), "\n{l}");
+    assert!(!l.contains('╭') && !l.contains('│') && !l.contains("+-"), "\n{l}");
+    assert!(l.contains("fix (Run once): blaze check --allow-unsafe-script=serde_derive"), "\n{l}");
+    assert!(l.contains("fix (Allow in workspace, Cargo.toml):"), "\n{l}");
+
+    // 4. Narrow terminal: copy-paste command stays intact (never truncated with ellipsis).
+    let mut narrow = AString::new_in(alloc);
+    fix_box(&mut narrow, &box_, Caps { width: 40, ..Caps::FRAMES });
+    assert!(narrow.as_str().contains("blaze check --allow-unsafe-script=serde_derive"), "\n{}", narrow.as_str());
+
+    // 5. Hostile bytes never reach the terminal unescaped.
+    let evil_opt = [FixOption {
+        label: "Run \x1b[2J",
+        file_hint: "Cargo\u{202e}.toml",
+        command: "blaze \x1b]0;pwn\x07check",
+        code_lines: &[],
+    }];
+    let mut evil = AString::new_in(alloc);
+    fix_box(&mut evil, &FixBox { title: "fix", options: &evil_opt }, Caps { width: 80, ..Caps::FRAMES });
+    assert!(!evil.as_str().contains('\x1b'), "hostile escape leaked:\n{:?}", evil.as_str());
+    assert!(!evil.as_str().contains('\u{202e}'), "hostile bidi leaked:\n{:?}", evil.as_str());
+}
+
+#[test]
 fn unsafe_blocked_renders_frames_lines_agent_and_json() {
     use super::{
         UnsafeBlocked, UnsafeBlockedCrate, UnsafeBlockedImpact, UnsafeBlockedSite,
@@ -722,41 +803,104 @@ fn unsafe_blocked_renders_frames_lines_agent_and_json() {
         command: "check",
     };
 
-    // 1. Form::Frames (plain unicode, no ANSI)
+    // 1. Colored TTY (`Caps::RICH`): sleek hierarchy, zero raw backticks, rounded fix callout box.
+    let mut rich_out = AString::new_in(alloc);
+    unsafe_blocked(&mut rich_out, &info, Caps { width: 100, ..Caps::RICH }, alloc);
+    let r = rich_out.as_str();
+    assert!(r.contains('\x1b'), "Caps::RICH must emit ANSI styling:\n{r}");
+    let r_plain = strip(r);
+    assert!(!r_plain.contains('`'), "colored TTY unsafe_blocked must have zero raw backticks:\n{r_plain}");
+    assert!(
+        r_plain.contains("error[unsafe-blocked]  serde_derive v1.0.229 · proc-macro  [55 unsafe sites · memory-only, 0 FFI]"),
+        "\n{r_plain}"
+    );
+    assert!(r_plain.contains("crates: syn (49) · proc-macro2 (6)"), "\n{r_plain}");
+    assert!(r_plain.contains("    ╭─ syn v2.0.100 · src/buffer.rs:142:5"), "\n{r_plain}");
+    assert!(r_plain.contains("    ╭─ proc-macro2 v1.0.95 · src/fallback.rs:88:1"), "stacked snippets must align gutters:\n{r_plain}");
+    assert!(r_plain.contains("╰─ unsafe block"), "snippet label must drop backticks in color mode:\n{r_plain}");
+    assert!(r_plain.contains("╰─ unsafe impl"), "\n{r_plain}");
+    assert!(!r_plain.lines().any(|l| l.trim() == "╰─"), "must not emit dangling empty snippet footers:\n{r_plain}");
+    assert!(r_plain.contains("╭─ fix ─"), "\n{r_plain}");
+    assert!(r_plain.contains("Run once"), "\n{r_plain}");
+    assert!(r_plain.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{r_plain}");
+    assert!(r_plain.contains("Allow in workspace · Cargo.toml"), "\n{r_plain}");
+    assert!(r_plain.contains("[workspace.metadata.blaze.unsafe-scripts]"), "\n{r_plain}");
+    assert!(r_plain.contains("serde_derive = { reason = \"audited\", kind = \"proc-macro\" }"), "\n{r_plain}");
+    assert!(r_plain.contains("blocked · 1 crate, 543 items skipped (--each to list)"), "\n{r_plain}");
+
+    // 2. Form::Frames (plain unicode, no ANSI — preserves clean backticks for identifiers/labels).
     let mut frames_out = AString::new_in(alloc);
     unsafe_blocked(&mut frames_out, &info, Caps { width: 100, ..Caps::FRAMES }, alloc);
     let f = frames_out.as_str();
-    assert!(f.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229 uses `unsafe` (55 sites · memory unsafe only, 0 FFI/syscalls)"), "\n{f}");
-    assert!(f.contains("crates: syn (49), proc-macro2 (6)"), "\n{f}");
+    assert!(
+        f.contains("error[unsafe-blocked]  `serde_derive` v1.0.229 · proc-macro  [55 unsafe sites · memory-only, 0 FFI]"),
+        "\n{f}"
+    );
+    assert!(f.contains("crates: syn (49) · proc-macro2 (6)"), "\n{f}");
     assert!(f.contains("╭─ syn v2.0.100 · src/buffer.rs:142:5"), "\n{f}");
     assert!(f.contains("142 │     unsafe { Cursor::create(self.ptr) }"), "\n{f}");
     assert!(f.contains("^^^^^^"), "\n{f}");
     assert!(f.contains("╰─ `unsafe` block"), "\n{f}");
-    assert!(f.contains("how to fix:"), "\n{f}");
+    assert!(f.contains("╭─ fix ─"), "\n{f}");
     assert!(f.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{f}");
-    assert!(f.contains("[workspace.metadata.blaze.unsafe-scripts]"), "\n{f}");
-    assert!(f.contains("blocked: 1 crate, 543 items not checked because of this refusal (--each shows all)"), "\n{f}");
+    assert!(f.contains("serde_derive = { reason = \"audited\", kind = \"proc-macro\" }"), "\n{f}");
+    assert!(f.contains("blocked · 1 crate, 543 items skipped (--each to list)"), "\n{f}");
     assert!(!f.contains('\x1b'), "Caps::FRAMES must emit zero ANSI escapes:\n{f}");
 
-    // 2. Form::Lines
+    // 3. Native FFI build script: amber/red badge + `kind = "build-script"`.
+    let ffi_crates = [UnsafeBlockedCrate {
+        package: "ring",
+        version: "0.17.8",
+        crate_name: "ring",
+        total: 247,
+        mem_unsafe: 130,
+        native_ffi: 117,
+    }];
+    let ffi_info = UnsafeBlocked {
+        target: UnsafeBlockedTarget::BuildScript,
+        package: "ring",
+        version: "0.17.8",
+        total_sites: 247,
+        ffi_sites: 117,
+        crates: &ffi_crates,
+        sites: &[],
+        impact: None,
+        command: "build",
+    };
+    let mut ffi_out = AString::new_in(alloc);
+    unsafe_blocked(&mut ffi_out, &ffi_info, Caps { width: 100, ..Caps::RICH }, alloc);
+    let ffi_plain = strip(ffi_out.as_str());
+    assert!(
+        ffi_plain.contains("error[unsafe-blocked]  ring v0.17.8 · build script  [247 unsafe sites · 117 native FFI]"),
+        "\n{ffi_plain}"
+    );
+    assert!(ffi_plain.contains("crates: ring (247 · 117 FFI)"), "\n{ffi_plain}");
+    assert!(ffi_plain.contains("blaze build --allow-unsafe-script=ring"), "\n{ffi_plain}");
+    assert!(ffi_plain.contains("ring = { reason = \"audited\", kind = \"build-script\" }"), "\n{ffi_plain}");
+    assert!(!ffi_plain.contains('`'), "\n{ffi_plain}");
+
+    // 4. Form::Lines: zero ANSI escapes, zero box-drawing chars.
     let mut lines_out = AString::new_in(alloc);
     unsafe_blocked(&mut lines_out, &info, Caps::LINES, alloc);
     let l = lines_out.as_str();
     assert!(l.contains("error[unsafe-blocked]: proc-macro `serde_derive` v1.0.229"), "\n{l}");
     assert!(l.contains("at syn v2.0.100 src/buffer.rs:142:5"), "\n{l}");
-    assert!(l.contains("blocked: 1 crate, 543 items"), "\n{l}");
-    assert!(!l.contains('\x1b'), "Caps::LINES must emit zero ANSI escapes:\n{l}");
+    assert!(l.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{l}");
+    assert!(l.contains("serde_derive = { reason = \"audited\", kind = \"proc-macro\" }"), "\n{l}");
+    assert!(l.contains("blocked - 1 crate, 543 items skipped (--each to list)"), "\n{l}");
+    assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "Caps::LINES must emit zero escapes or boxes:\n{l}");
 
-    // 3. View::Agent
+    // 5. View::Agent: clean structured plain text, zero box-drawing noise.
     let mut agent_out = AString::new_in(alloc);
     unsafe_blocked_agent(&mut agent_out, &info);
     let a = agent_out.as_str();
     assert!(a.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229"), "\n{a}");
     assert!(a.contains("unsafe { Cursor::create(self.ptr) }"), "\n{a}");
     assert!(a.contains("fix: blaze check --allow-unsafe-script=serde_derive"), "\n{a}");
-    assert!(!a.contains('\x1b'), "Agent view must emit zero ANSI escapes:\n{a}");
+    assert!(a.contains("serde_derive = { reason = \"audited\", kind = \"proc-macro\" }"), "\n{a}");
+    assert!(!a.contains('\x1b') && !a.contains('╭') && !a.contains('│'), "Agent view must emit zero escapes or boxes:\n{a}");
 
-    // 4. View::Json
+    // 6. View::Json: single-line machine-readable JSON, zero box-drawing noise.
     let mut json_out = AString::new_in(alloc);
     unsafe_blocked_json(&mut json_out, &info);
     let j = json_out.as_str();
@@ -765,4 +909,5 @@ fn unsafe_blocked_renders_frames_lines_agent_and_json() {
     assert!(j.contains("\"total_sites\":55,\"ffi_sites\":0"), "\n{j}");
     assert!(j.contains("\"blocked\":{\"crates\":1,\"items\":543}"), "\n{j}");
     assert!(j.ends_with("}\n"), "\n{j}");
+    assert!(!j.contains('╭') && !j.contains('\x1b'), "\n{j}");
 }

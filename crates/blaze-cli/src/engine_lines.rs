@@ -3687,14 +3687,40 @@ mod section_tests {
         assert_eq!(tally.unsafe_blocked_folded, 2);
         assert!(tally.all_unchecked_behind_unsafe_blocked(shown.behind.items, shown.each));
         assert_eq!(shown.counts.failures, 1);
-        assert!(text.contains("error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229"), "\n{text}");
+        assert!(text.contains("error[unsafe-blocked]  `serde_derive` v1.0.229 · proc-macro  [1 unsafe site · memory-only, 0 FFI]"), "\n{text}");
         assert!(text.contains("crates: syn (1)"), "\n{text}");
         assert!(text.contains("╭─ syn v2.0.100 · src/buffer.rs:2:5"), "\n{text}");
         assert!(text.contains("unsafe { *ptr }"), "\n{text}");
-        assert!(text.contains("blocked: 1 crate, 2 items not checked because of this refusal (--each shows all)"), "\n{text}");
+        assert!(text.contains("╭─ fix ─"), "\n{text}");
+        assert!(text.contains("blaze check --allow-unsafe-script=serde_derive"), "\n{text}");
+        assert!(text.contains("blocked · 1 crate, 2 items skipped (--each to list)"), "\n{text}");
         assert!(!text.contains("task(s) not run"), "waited cascade must be folded:\n{text}");
         assert!(!text.contains("bodies not checked"), "PlanRefused cascade must be folded:\n{text}");
         assert!(!text.contains("MacroModule("), "must not leak raw MacroModule task id:\n{text}");
+
+        // Verify the TOML block printed inside `fix_box` parses cleanly under `UnsafeScriptAllowlist::read`
+        // and actually authorizes `(serde_derive, 1.0.229, ProcMacro)`!
+        let toml_start = text
+            .find("[workspace.metadata.blaze.unsafe-scripts]")
+            .expect("fix_box must include [workspace.metadata.blaze.unsafe-scripts]");
+        let mut toml_snippet = std::string::String::new();
+        for line in text[toml_start..].lines().take(2) {
+            let clean = line.trim_matches(|c: char| c == '│' || c == ' ');
+            toml_snippet.push_str(clean);
+            toml_snippet.push('\n');
+        }
+        let doc = blaze_toml::Document::parse_in(&toml_snippet, blaze_toml::Limits::CARGO, fa)
+            .expect("rendered fix_box TOML must parse cleanly");
+        let parsed_allowlist = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(&doc, fa)
+            .expect("rendered fix_box TOML must satisfy UnsafeScriptAllowlist::read");
+        assert!(
+            parsed_allowlist.policy_digest_for(
+                "serde_derive",
+                "1.0.229",
+                blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro
+            ),
+            "rendered TOML snippet must authorize serde_derive proc-macro:\n{toml_snippet}"
+        );
 
         // 2. `--each` expands everything without folding.
         let mut shown_each = print::Shown::new(Caps { width: 100, ..Caps::FRAMES }, View::Person, "/ws", frame);
