@@ -19,6 +19,7 @@ pub mod catalog;
 pub mod worker;
 
 pub use adts::{UnifiedAdts, UnifiedAdtsConfig, UnifiedLayoutFacts};
+pub use blaze_body_eval::bzcv::{BZCV_MAGIC, BZCV_VERSION};
 pub use blaze_build::{OverflowChecks, Panic, UbChecks};
 pub use catalog::{CatalogError, ResolvedRef, ResolvedTarget, UnifiedCatalog, UnifiedCatalogBuilder};
 pub use worker::{ConstEvalOutput, MonoLirOutput, MonoWorker, MonoWorkerError};

@@ -4,8 +4,9 @@
 //! `#[cfg(blaze)]` per `docs/v2/plan/design/std.md` ("Two builders").
 
 use super::{
-    Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum,
-    has_unique_lowercase_variants, has_unique_snake_variants, variant_count,
+    Enum, EnumMeta, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr, FromVariantStr,
+    UnitEnum, has_unique_kebab_variants, has_unique_lowercase_variants,
+    has_unique_screaming_variants, has_unique_snake_variants, variant_count,
 };
 
 #[rustc_intrinsic]
@@ -49,6 +50,14 @@ impl<E: Enum> EnumMeta for E {
         inline for arm in self { arm.snake }
     }
 
+    fn as_kebab_str(&self) -> &'static str {
+        inline for arm in self { arm.kebab }
+    }
+
+    fn as_screaming_str(&self) -> &'static str {
+        inline for arm in self { arm.screaming }
+    }
+
     fn variant_index(&self) -> usize {
         inline for arm in self { arm.index }
     }
@@ -90,6 +99,34 @@ where
     fn from_snake_str(s: &str) -> Option<Self> {
         inline for v in variants::<Self>() {
             if s == v.snake {
+                return Some(v.value);
+            }
+        }
+        None
+    }
+}
+
+impl<E: UnitEnum> FromKebabStr for E
+where
+    const { has_unique_kebab_variants::<E>() }
+{
+    fn from_kebab_str(s: &str) -> Option<Self> {
+        inline for v in variants::<Self>() {
+            if s == v.kebab {
+                return Some(v.value);
+            }
+        }
+        None
+    }
+}
+
+impl<E: UnitEnum> FromScreamingStr for E
+where
+    const { has_unique_screaming_variants::<E>() }
+{
+    fn from_screaming_str(s: &str) -> Option<Self> {
+        inline for v in variants::<Self>() {
+            if s == v.screaming {
                 return Some(v.value);
             }
         }

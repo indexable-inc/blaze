@@ -70,11 +70,13 @@ const READ_DIR_LISTING_DOMAIN: &str = "blaze test read dir listing 1";
 const READ_ENV_VAR_DOMAIN: &str = "blaze test read env var 1";
 const READ_WORKSPACE_BIN_DOMAIN: &str = "blaze test read workspace bin 1";
 
-const STATE_MAGIC: [u8; 4] = *b"BZTS";
+/// Magic bytes of v4 `SuiteState` / `SuiteReceipt` records (`BZSR`, distinct from
+/// `blaze_scope::tests_record::MAGIC` = `BZTS`).
+pub(crate) const STATE_MAGIC: [u8; 4] = *b"BZSR";
 /// Version 4: extends v3 with persisted `ReadCatalog` (for reboot-proof `Head::moved_reads` and
 /// `Ask::Read` answering), reverse `item_to_fns` CSR index + `workspace_crates` facts (for
 /// `O(edited_items)` `TestCache::open`), and per-checkout head pointers (`test.head.<checkout>.<suite_id>`).
-const STATE_VERSION: u32 = 4;
+pub(crate) const STATE_VERSION: u32 = 4;
 const VERIFIED_MAGIC: [u8; 4] = *b"BZTV";
 /// Version 2: splits verified `(instance_key, content_key)` pairs into closed/toolchain entries
 /// keyed by `closed_crates_digest` (preserved across workspace edits) and workspace entries keyed

@@ -59,7 +59,7 @@ pub struct HeadRow<'i> {
     pub asks: &'i [Ask],
 }
 
-const MAGIC: [u8; 4] = *b"BZTH";
+pub const MAGIC: [u8; 4] = *b"BZTH";
 const VERSION: u32 = 1;
 const HEADER: usize = 24;
 const ROW: usize = 88;

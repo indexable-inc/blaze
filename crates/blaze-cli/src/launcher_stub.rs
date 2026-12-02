@@ -9,13 +9,10 @@ use core::fmt::{self, Write as _};
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
-/// Capacity of the in-binary stub configuration slot in `blaze-launcher` (16 KiB, 4 KiB-aligned
-/// so macOS Mach-O ad-hoc page re-hashing touches at most 4 code pages).
-pub(crate) const STUB_SLOT_SIZE: usize = 16 * 1024;
-pub(crate) const STUB_SLOT_HEADER: usize = 36; // 16-byte magic + 16-byte state tag + 4-byte LE length
-pub(crate) const STUB_SLOT_MAGIC: &[u8; 16] = b"BZSTUB_SLOT_0001";
-pub(crate) const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
-pub(crate) const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
+/// Stub configuration slot constants shared with `blaze-launcher` (owned by `blaze_launch`).
+pub(crate) use blaze_launch::{
+    STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE, STUB_SLOT_UNPATCHED,
+};
 
 /// Decodes a hex-encoded UTF-8 string (either case) into an allocated `AString`.
 fn decode_hex_str<'a>(hex: &str, alloc: Alloc<'a>) -> Result<AString<'a>, FieldWhy> {

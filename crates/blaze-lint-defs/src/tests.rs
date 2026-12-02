@@ -73,9 +73,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::capability_in_sans_io`, `blaze::local_borrow_across_do`,
     // `blaze::suspend_in_sans_io`, `blaze::linear_in_loop`,
     // `blaze::coarse_key_in_item_query`, and `blaze::unsafe_disallowed`.) Then blaze-lint's 9
-    // module rules (`blaze::discarded_error` .. `blaze::raw_key_bytes`), less the unimplemented
+    // module rules (`blaze::discarded_error` .. `blaze::string_dispatch`), less the unimplemented
     // `blaze::dropped_error` that `blaze::discarded_error` replaced.
-    assert_eq!(blaze_lints().len(), 279);
+    assert_eq!(blaze_lints().len(), 281);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
     let built: Vec<&str> =

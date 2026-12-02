@@ -61,7 +61,7 @@ use crate::run::make_one::func_needs_soft_float;
 use crate::symbols::{static_symbol, tls_symbol};
 
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
-const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
+pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
 /// Bumped to v4 to fold `opts.tier_policy` (`PgoGated` vs `OptAll`) and
 /// `opts.pgo_bytes.is_some()` so tiered Fast/Sota AOT records never collide.

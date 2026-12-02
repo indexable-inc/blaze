@@ -74,7 +74,9 @@ mod tests;
 
 use blaze_own::{AVec, Alloc};
 
-pub use allowed::{ALLOWED_STATICS, Allowed, AllowedStatic, is_hermetic_path, statics_of_path};
+pub use allowed::{
+    ALLOWED_STATICS, Allowed, AllowedStatic, is_fmt_impl_path, is_hermetic_path, statics_of_path,
+};
 pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
@@ -251,8 +253,8 @@ pub enum Rule {
     /// The lint `blaze::anon_tuple_return`.
     AnonTupleReturn = 31,
     /// A large `match` (`>= 8` arms) hand-mapping enum variants to sequential integer tags where
-    /// `#[repr(..)]`, `core::mem::discriminant`, or `bstd::comptime` derive belongs.
-    /// The lint `blaze::hand_written_derivable`.
+    /// `#[repr(..)]`, `core::mem::discriminant`, `bstd::reflect::EnumMeta`, or `bstd::comptime`
+    /// derive belongs. The lint `blaze::hand_written_derivable`.
     HandWrittenDerivable = 32,
     /// A procedural macro definition (`#[proc_macro]`, `#[proc_macro_derive]`,
     /// `#[proc_macro_attribute]`) where Blaze's `comptime` reflection should be used instead.
@@ -381,6 +383,14 @@ pub enum Rule {
     /// `#[unsafe(..)]`) disallowed when `--allow-unsafe` is not enabled. Error when enabled
     /// ([`Step::levels`]). The lint `blaze::unsafe_disallowed`.
     UnsafeDisallowed = 62,
+    /// Hand-rolled hex lookup table, JSON control-character escape, or byte-size/duration unit
+    /// formatter where `blaze-hex` / `blaze-text` already provides it: `blaze::fmt_idiom`,
+    /// rules/fmt_idiom.rs.
+    FmtIdiom = 63,
+    /// `match <expr> { ... }` with `>= 5` string-literal arms (`string_arms * 4 >= total_arms * 3`)
+    /// where `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs:
+    /// `blaze::string_dispatch`, rules/string_dispatch.rs.
+    StringDispatch = 64,
 }
 
 impl Rule {
@@ -905,6 +915,8 @@ pub enum Template {
     ThreadBoundCache = 1055,
     FreestandingBound = 1056,
     RawKeyBytes = 1057,
+    FmtIdiom = 1063,
+    StringDispatch = 1064,
 }
 
 impl Template {
@@ -1328,6 +1340,9 @@ pub struct Scope {
     /// The file belongs to `bstd::procs::hermetic` ([`is_hermetic_path`]), which is allowed to
     /// invoke the OS's `sandbox-exec` binary directly: what `raw-sandbox-exec` reads.
     pub in_hermetic: bool,
+    /// The file belongs to `crates/blaze-text/**` or `crates/blaze-hex/**`
+    /// ([`is_fmt_impl_path`]), the canonical formatting/hex crates exempt from `fmt-idiom`.
+    pub in_fmt_impl: bool,
     /// The file marks (rules.rs `FILE_MARKS`: `#![blaze::host_glue]`, ..) the file's own top
     /// carries ([`RootMarks::scope`]): the module rules' named escapes.
     pub marks: FileMarks,
@@ -1351,6 +1366,7 @@ impl Scope {
             query: false,
             trust_unsafe: false,
             in_hermetic: false,
+            in_fmt_impl: false,
             marks: FileMarks::NONE,
             context: Context {
                 clone_above: Walk::NONE,
@@ -1380,6 +1396,12 @@ impl Scope {
     /// permitted ([`is_hermetic_path`]).
     pub const fn in_hermetic(self) -> Scope {
         Scope { in_hermetic: true, ..self }
+    }
+
+    /// The same scope inside `crates/blaze-text/**` or `crates/blaze-hex/**`, exempt from
+    /// `Rule::FmtIdiom` ([`is_fmt_impl_path`]).
+    pub const fn in_fmt_impl(self) -> Scope {
+        Scope { in_fmt_impl: true, ..self }
     }
 
     /// The same scope in a file with these facts of its own text and crate: the IO module
@@ -1460,7 +1482,10 @@ impl Scope {
             | (self.lock_reason as u64) << 60
             | (self.trust_unsafe as u64) << 61
             | (seqcst_bits >> 4) << 62;
-        (low as u128) | (self.marks.0 as u128) << 64 | (self.query as u128) << 80
+        (low as u128)
+            | (self.marks.0 as u128) << 64
+            | (self.query as u128) << 80
+            | (self.in_fmt_impl as u128) << 81
     }
 }
 

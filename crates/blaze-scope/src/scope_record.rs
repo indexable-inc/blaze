@@ -59,7 +59,7 @@ use crate::names::{VariantHit, variant_in};
 use crate::names_record::{VARIANT_ROW_WIDTH, Variants, find_row, key_at, le32};
 use crate::task::{MacroBody, MacroSrc, Variant};
 
-pub(crate) const MAGIC: [u8; 4] = *b"BZCS";
+pub const MAGIC: [u8; 4] = *b"BZCS";
 // 2: a body block holding a statement-position macro call is a block module
 // (macro-block-modules-1, 2026-11-16): block ordinals and made modules change.
 // 3: a built-in derive is its own macro body (tag 5) with its `attributes(..)` text

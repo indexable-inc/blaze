@@ -118,6 +118,33 @@ pub enum Tier {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CodeId(pub [u8; 32]);
 
+/// Magic header for `WarmBootImage` version 1 (`BZBI01\0\0`), shared by `blaze-cli` (writer)
+/// and `blaze-launch-rt` (mmap loader).
+pub const WARM_BOOT_IMAGE_MAGIC: [u8; 8] = *b"BZBI01\0\0";
+
+/// Capacity of the in-binary stub configuration slot in `blaze-launcher` (16 KiB, 4 KiB-aligned
+/// so macOS Mach-O ad-hoc page re-hashing touches at most 4 code pages).
+pub const STUB_SLOT_SIZE: usize = 16 * 1024;
+/// Header length of the in-binary stub slot: 16-byte magic + 16-byte state tag + 4-byte LE len.
+pub const STUB_SLOT_HEADER: usize = 36;
+/// 16-byte magic identifying the embedded stub slot in `blaze-launcher`.
+pub const STUB_SLOT_MAGIC: &[u8; 16] = b"BZSTUB_SLOT_0001";
+/// 16-byte tag marking an unpatched `blaze-launcher` stub slot.
+pub const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
+/// 16-byte tag marking a patched `blaze-launcher` stub slot.
+pub const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
+/// Combined 32-byte initial unpatched stub slot header (`STUB_SLOT_MAGIC || STUB_SLOT_UNPATCHED`).
+pub const STUB_SLOT_UNPATCHED_HEADER: [u8; 32] = {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = STUB_SLOT_MAGIC[i];
+        out[16 + i] = STUB_SLOT_UNPATCHED[i];
+        i += 1;
+    }
+    out
+};
+
 /// Bytes of the code area, by offset from where the driver mapped it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Range {

@@ -36,8 +36,8 @@ use crate::run_parent::{
 };
 use crate::store::StoreSnapshot;
 
-/// Canonical `BLZLIR02` pre-LTO / Tier-1 cached LIR magic (matches `blaze_ladder::export_lto`).
-pub(crate) const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
+/// Canonical `BLZLIR02` pre-LTO / Tier-1 cached LIR magic (imported from `blaze_ladder::run::make_one::export_lto`).
+pub(crate) use blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC as BLZLIR02_MAGIC;
 
 /// Maximum in-memory newly encoded dep/toolchain `BZIR01` payload bytes retained for same-build
 /// reuse across workers and LTO before spilling only to post-walk CAS persistence (Rule 18).
