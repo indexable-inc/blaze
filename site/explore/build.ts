@@ -24,12 +24,12 @@ export async function buildExplorePage(out: string): Promise<void> {
 	if (!bundled.success) throw new AggregateError(bundled.logs, 'explore page bundle failed (site/explore/main.ts)');
 	copyFileSync(path.join(here, 'explore.css'), path.join(dir, 'explore.css'));
 	copyFileSync(path.join(here, 'explore.html'), path.join(out, 'explore.html'));
-	// The explore core is a member of the root workspace: it lands in the root target directory under the `wasm` profile.
-	const wasmSrc = path.join(here, '../../target/wasm32-unknown-unknown/wasm/blaze_explore_wasm.wasm');
+	// The explore core is built alongside site.wasm and site-snapshot.wasm by site/renderer/build.py.
+	const modules = process.env.SITE_WASM_DIR ? path.resolve(process.env.SITE_WASM_DIR) : path.join(here, '../renderer/target/site');
+	const wasmSrc = path.join(modules, 'explore_core.wasm');
 	if (!existsSync(wasmSrc)) {
 		throw new Error(
-			`explore page: no ${wasmSrc}; build it first, from the repository root: ` +
-				'cargo build -p blaze-explore-wasm --target wasm32-unknown-unknown --profile wasm',
+			`explore page: no ${wasmSrc}; build it first, from site/: uv run --script renderer/build.py`,
 		);
 	}
 	copyFileSync(wasmSrc, path.join(dir, 'explore_core.wasm'));
