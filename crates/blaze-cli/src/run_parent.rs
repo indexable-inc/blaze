@@ -5277,10 +5277,13 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
                     let vals_ok = if sota_view.positions() == 0 {
                         true
                     } else {
-                        front
-                            .for_publication(code.symbol.0, sota_buf.as_slice(), false, &mut sota_vals)
-                            .is_ok()
-                            && Some(sota_vals.len()) == want
+                        match front.for_publication(code.symbol.0, sota_buf.as_slice(), false, &mut sota_vals) {
+                            Ok(_) => Some(sota_vals.len()) == want,
+                            Err(error) => {
+                                bstd::error::ignored(error, Ignore::SotaTierUp);
+                                false
+                            }
+                        }
                     };
                     if vals_ok {
                         let id = folder.file(sota_buf.as_slice())?;

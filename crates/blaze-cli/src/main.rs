@@ -962,6 +962,8 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
 enum Ignore {
     /// A command's error, written on stderr as its answer.
     SaidOnStderr,
+    /// A command's error, written as a structured JSON-RPC error response as its answer.
+    SaidInRpc,
     /// A failed stderr write, met while saying an error that is returned instead.
     ErrorReturned,
 }
@@ -970,6 +972,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
+            Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
         }
     }
@@ -1870,7 +1873,9 @@ fn rpc_execute_json(
         }
         Err(error) => {
             let msg = bstd::mem::format_in!(frame, "{error}");
-            emit_rpc_error(cx, out, rpc_error_code(&error), msg.as_str(), None, diagnostics, alloc)
+            let code = rpc_error_code(&error);
+            bstd::error::ignored(error, Ignore::SaidInRpc);
+            emit_rpc_error(cx, out, code, msg.as_str(), None, diagnostics, alloc)
         }
     }
 }

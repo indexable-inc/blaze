@@ -87,7 +87,7 @@ pub const MAGIC: [u8; 4] = *b"BZCS";
 // 12: Goldilocks 3-grain widens `MODULE_ROW` from 48 to 64 bytes to store each module's canonical
 // 128-bit `export_bloom: u128` at bytes `48..64`, verified in `check()`, for O(1) zero-fault
 // `DepRecord::may_export` / `module_export_bloom`; a version-11 record is refused (`NotThisRecord`).
-pub(crate) const VERSION: u32 = 12;
+pub const VERSION: u32 = 12;
 pub(crate) const ALIGN: usize = 16;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;

@@ -2743,12 +2743,12 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
         let row = group.code();
         if tier_table.pgo_weight(&row.symbol.0) >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
             && !covered.contains(&row.symbol.0)
-            && matches!(
-                load_sota_cas_for_machine(lent, row.symbol.0, row.key.0.0, isa, features),
-                Ok(Some(_))
-            )
         {
-            return true;
+            match load_sota_cas_for_machine(lent, row.symbol.0, row.key.0.0, isa, features) {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(error) => bstd::error::ignored(error, Ignore::OptionalSotaCas),
+            }
         }
     }
     false

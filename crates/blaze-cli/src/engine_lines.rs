@@ -1796,14 +1796,13 @@ pub(crate) fn unsafe_blocked_crate_names<'b, 'f>(
                     }
                 }
                 Entry::Note { class: Class::Waited, words } => {
-                    if let Ok((on, label)) = crate::not_checked::waited::read(words) {
-                        waits.push(crate::not_checked::waited::Wait {
-                            name,
-                            on,
-                            label: work::held_str(label, frame),
-                            file: None,
-                        });
-                    }
+                    let (on, label) = crate::not_checked::waited::read(words)?;
+                    waits.push(crate::not_checked::waited::Wait {
+                        name,
+                        on,
+                        label: work::held_str(label, frame),
+                        file: None,
+                    });
                 }
                 _ => {}
             }
@@ -3709,10 +3708,14 @@ mod section_tests {
             toml_snippet.push_str(clean);
             toml_snippet.push('\n');
         }
-        let doc = blaze_toml::Document::parse_in(&toml_snippet, blaze_toml::Limits::CARGO, fa)
-            .expect("rendered fix_box TOML must parse cleanly");
-        let parsed_allowlist = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(&doc, fa)
-            .expect("rendered fix_box TOML must satisfy UnsafeScriptAllowlist::read");
+        let parsed_allowlist = blaze_toml::Document::with_parsed(
+            &toml_snippet,
+            blaze_toml::Limits::CARGO,
+            fa,
+            |doc| blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, fa),
+        )
+        .expect("rendered fix_box TOML must parse cleanly")
+        .expect("rendered fix_box TOML must satisfy UnsafeScriptAllowlist::read");
         assert!(
             parsed_allowlist.policy_digest_for(
                 "serde_derive",

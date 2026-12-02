@@ -42,27 +42,93 @@ pub fn current<'b>(file: &'static str, bytes: &'b [u8], magic: &'static [u8; 4])
     }
 }
 
+/// Record payload format versions mixed into each kind's [`Tool`] key so bumping any record
+/// schema version immediately produces a distinct CAS key even when tests or tools construct
+/// synthetic `Producers` (rule 21, rule 54).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RecordVersions {
+    pub(crate) items_record: u32,
+    pub(crate) names_record: u32,
+    pub(crate) scope_record: u32,
+    pub(crate) body_scope: u32,
+    pub(crate) head_record: u32,
+    pub(crate) extended_head_record: u32,
+    pub(crate) tables_head: u32,
+}
+
+impl RecordVersions {
+    /// Current compiled-in record schema versions across front-end record formats.
+    pub(crate) const CURRENT: Self = Self {
+        items_record: blaze_scope::items_record::VERSION,
+        names_record: blaze_scope::names_record::VERSION,
+        scope_record: blaze_scope::scope_record::VERSION,
+        body_scope: blaze_scope::body_scope::BODY_SCOPE_VERSION,
+        head_record: blaze_ladder::front2::head_record::VERSION,
+        extended_head_record: blaze_ladder::front2::head_record::EXTENDED_HEAD_VERSION,
+        tables_head: blaze_ladder::front2::tables::head::VERSION,
+    };
+
+    fn mix(self, kind: Kind, base: ContentId) -> ContentId {
+        let mut h = blaze_ids::Hasher::new("blaze-cli kind record versions 1");
+        h.id(&base);
+        match kind {
+            Kind::FileItems | Kind::Surface | Kind::Owners => {
+                h.update(&self.items_record.to_le_bytes());
+            }
+            Kind::CrateScope | Kind::ModuleScope | Kind::Group => {
+                h.update(&self.items_record.to_le_bytes())
+                    .update(&self.names_record.to_le_bytes())
+                    .update(&self.scope_record.to_le_bytes())
+                    .update(&self.body_scope.to_le_bytes());
+            }
+            Kind::Signature | Kind::ImplBucket => {
+                h.update(&self.head_record.to_le_bytes())
+                    .update(&self.extended_head_record.to_le_bytes())
+                    .update(&self.tables_head.to_le_bytes())
+                    .update(&self.items_record.to_le_bytes());
+            }
+            Kind::BodyCheck => {
+                h.update(&self.head_record.to_le_bytes())
+                    .update(&self.extended_head_record.to_le_bytes())
+                    .update(&self.tables_head.to_le_bytes())
+                    .update(&self.items_record.to_le_bytes())
+                    .update(&self.body_scope.to_le_bytes());
+            }
+            _ => return base,
+        }
+        h.finish()
+    }
+}
+
 /// Each kind's tool, by `Kind::index` (decision D105): the row of the producer that makes the
-/// kind ([`row_of`]) and every form. Every row is the binary's id today (producers.rs), so any
-/// rebuilt blaze moves every kind's key; the split stays so a producer that moves into a crate
-/// whose closure is what it runs moves only its own kinds' keys. The certificate and the
-/// pointer keep the producers' digest's tool, which every producer moves. The rule set that runs (the step's and
-/// `lints-add`'s, lints.rs `lints_of`; `blaze_lint::RuleSet::id`) joins the `FileItems` tool
-/// (whether it lists lint units) and the `Lint` tool (which rules a unit's findings are of):
-/// another step or another added rule is another key for those two kinds alone (rule 65).
+/// kind ([`row_of`]), its record schema versions ([`RecordVersions::CURRENT`]), and every drive
+/// form. The certificate and the pointer keep the producers' digest's tool, which every producer
+/// moves. The rule set that runs (the step's and `lints-add`'s, lints.rs `lints_of`;
+/// `blaze_lint::RuleSet::id`) joins the `FileItems` tool (whether it lists lint units) and the
+/// `Lint` tool (which rules a unit's findings are of): another step or another added rule is
+/// another key for those two kinds alone (rule 65).
 pub fn tools(producers: &Producers, lints: blaze_lint::RuleSet) -> [Tool; blaze_drive::key::KINDS] {
+    tools_with_versions(producers, lints, RecordVersions::CURRENT)
+}
+
+pub(crate) fn tools_with_versions(
+    producers: &Producers,
+    lints: blaze_lint::RuleSet,
+    versions: RecordVersions,
+) -> [Tool; blaze_drive::key::KINDS] {
     let rules = lints.id();
     Kind::ALL.map(|kind| {
         let row = producers.row(row_of(kind)).0;
-        match kind {
+        let base = match kind {
             Kind::FileItems | Kind::Lint => {
                 let mut chained = [0u8; 64];
                 chained[..32].copy_from_slice(&row);
                 chained[32..].copy_from_slice(&rules);
-                with_forms(ContentId::of("blaze-cli kind tool with lints 1", &chained))
+                ContentId::of("blaze-cli kind tool with lints 1", &chained)
             }
-            _ => with_forms(ContentId::of("blaze-cli kind tool 1", &row)),
-        }
+            _ => ContentId::of("blaze-cli kind tool 1", &row),
+        };
+        with_forms(versions.mix(kind, base))
     })
 }
 
@@ -152,5 +218,101 @@ mod tests {
         }
         assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
         std::println!("home: every kind maps to a source-closure row and stays stable across LC_UUID-only rebuilds");
+    }
+
+    /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,
+    /// `names_record::VERSION`, `scope_record::VERSION`, `body_scope::BODY_SCOPE_VERSION`,
+    /// `head_record::VERSION`, `extended_head_record`, `tables::head::VERSION`) moves the exact
+    /// CAS keys that read or write that format, including `Kind::FileItems`.
+    #[test]
+    fn bumping_record_versions_moves_file_items_and_neighboring_keys() {
+        let producers = crate::producers::table(b"version-check");
+        let rules = crate::lints::Lints::NONE.rules;
+        let base = tools_with_versions(&producers, rules, RecordVersions::CURRENT);
+        assert_eq!(base, tools(&producers, rules));
+
+        let file_name = blaze_drive::Name::file(b"crates/blaze-scope/src/items_record.rs");
+        let file_src = ContentId::of("version test file", b"pub const VERSION: u32 = 22;");
+        let base_file_key = blaze_drive::key::task_key(base[Kind::FileItems.index()], file_name, &file_src);
+
+        let bumped_items = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { items_record: RecordVersions::CURRENT.items_record + 1, ..RecordVersions::CURRENT },
+        );
+        let bumped_file_key =
+            blaze_drive::key::task_key(bumped_items[Kind::FileItems.index()], file_name, &file_src);
+        assert_ne!(
+            base_file_key, bumped_file_key,
+            "Rule 21: changing items_record::VERSION must change the FileItems CAS key"
+        );
+        for kind in [
+            Kind::FileItems,
+            Kind::Surface,
+            Kind::Owners,
+            Kind::CrateScope,
+            Kind::Signature,
+            Kind::ImplBucket,
+            Kind::BodyCheck,
+        ] {
+            assert_ne!(
+                base[kind.index()],
+                bumped_items[kind.index()],
+                "Rule 21: changing items_record::VERSION must move {kind:?}"
+            );
+        }
+
+        let bumped_head = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { head_record: RecordVersions::CURRENT.head_record + 1, ..RecordVersions::CURRENT },
+        );
+        for kind in [Kind::Signature, Kind::ImplBucket, Kind::BodyCheck] {
+            assert_ne!(
+                base[kind.index()],
+                bumped_head[kind.index()],
+                "Rule 21: changing head_record::VERSION must move {kind:?}"
+            );
+        }
+        assert_eq!(
+            base[Kind::FileItems.index()],
+            bumped_head[Kind::FileItems.index()],
+            "changing head_record::VERSION leaves FileItems tool warm"
+        );
+
+        let bumped_tables = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { tables_head: RecordVersions::CURRENT.tables_head + 1, ..RecordVersions::CURRENT },
+        );
+        for kind in [Kind::Signature, Kind::ImplBucket, Kind::BodyCheck] {
+            assert_ne!(
+                base[kind.index()],
+                bumped_tables[kind.index()],
+                "Rule 21: changing tables::head::VERSION must move {kind:?}"
+            );
+        }
+
+        let bumped_names = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { names_record: RecordVersions::CURRENT.names_record + 1, ..RecordVersions::CURRENT },
+        );
+        assert_ne!(base[Kind::CrateScope.index()], bumped_names[Kind::CrateScope.index()]);
+
+        let bumped_scope = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { scope_record: RecordVersions::CURRENT.scope_record + 1, ..RecordVersions::CURRENT },
+        );
+        assert_ne!(base[Kind::CrateScope.index()], bumped_scope[Kind::CrateScope.index()]);
+
+        let bumped_body_scope = tools_with_versions(
+            &producers,
+            rules,
+            RecordVersions { body_scope: RecordVersions::CURRENT.body_scope + 1, ..RecordVersions::CURRENT },
+        );
+        assert_ne!(base[Kind::CrateScope.index()], bumped_body_scope[Kind::CrateScope.index()]);
+        assert_ne!(base[Kind::BodyCheck.index()], bumped_body_scope[Kind::BodyCheck.index()]);
     }
 }

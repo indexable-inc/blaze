@@ -422,6 +422,9 @@ enum Ignore {
     /// Reading the previous outline or resplit sidecar from the snapshot failed while attempting
     /// incremental resplit: returning `None` falls through to a fresh full outline of the file.
     ResplitSnapshot,
+    /// Reading a standing member crate's snapshot record during speculative pipelined Heads/Bodies
+    /// readiness failed; the member stays deferred until the standard non-pipelined stage runs.
+    PipelinedHeldScan,
 }
 
 impl bstd::error::Why for Ignore {
@@ -431,6 +434,7 @@ impl bstd::error::Why for Ignore {
             Ignore::UnderStartPage => "under-start-page: the start's graph page was refused and that refusal (StartPage, naming the row) is returned; the start ran without the row, so its own error follows from the refusal",
             Ignore::Recovered => "recovered: the attempt's base named a record no longer in the store; the check starts again from another base or none, counted on the profile's base line (rule 78)",
             Ignore::ResplitSnapshot => "resplit-snapshot: reading the prior outline or resplit sidecar from the snapshot failed; returning None falls through to outlining the file freshly",
+            Ignore::PipelinedHeldScan => "pipelined-held-scan: reading a standing member's snapshot record during pipelined Heads/Bodies readiness failed; the member waits for the standard stage",
         }
     }
 }
@@ -9006,19 +9010,28 @@ impl PipelinedDag {
         let Some(input) = crate::engine_names::NamesInputs::ran(stage).input_of(scope_name) else {
             return;
         };
-        if snap_cache.is_none()
-            && let Ok(Some(snap)) = crate::store::Store::snapshot(store)
-        {
-            *snap_cache = Some(snap);
+        if snap_cache.is_none() {
+            match crate::store::Store::snapshot(store) {
+                Ok(Some(snap)) => *snap_cache = Some(snap),
+                Ok(None) => {}
+                Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
+            }
         }
-        if let Some(snapshot) = snap_cache.as_ref()
-            && let Ok(Some(bytes)) = snapshot.get(input.at)
-            && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(bytes)
-        {
-            for (read, out) in view.reads() {
-                if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
-                    self.held_files.insert(Name::new(Kind::FileItems, read.subject));
-                }
+        if let Some(snapshot) = snap_cache.as_ref() {
+            match snapshot.get(input.at) {
+                Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
+                    Ok(blaze_drive::record::Stored::Whole(view)) => {
+                        for (read, out) in view.reads() {
+                            if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
+                                self.held_files.insert(Name::new(Kind::FileItems, read.subject));
+                            }
+                        }
+                    }
+                    Ok(blaze_drive::record::Stored::Shape(_)) => {}
+                    Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
+                },
+                Ok(None) => {}
+                Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
             }
         }
     }
@@ -13263,7 +13276,7 @@ impl Want<'_> {
         if self.text_only_outline {
             return source_with_edition;
         }
-        crate::engine_tasks::outline_source(source_with_edition, flags)
+        crate::engine_tasks::outline_source(source_with_edition, flags, self.external)
     }
 }
 
