@@ -3516,13 +3516,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.colons_at(last + 1).then_some(owner)
     }
 
-    /// A blaze-own collection type named at `k` (`AVec`, `ADeque`, `ASoa`, `FixedVec`, or
-    /// `blaze_own::Vec` and the like), and its last token.
+    /// A blaze-own collection type named at `k` (`AVec`, `ADeque`, `UnmanagedSoa`, `FrameSoa`,
+    /// `FixedVec`, or `blaze_own::Vec` and the like), and its last token.
     fn owner_of_path(&self, k: usize) -> Option<(Owner, usize)> {
         let alias = |w: &str| match w {
             "AVec" => Some(Owner::Vec),
             "ADeque" => Some(Owner::Deque),
-            "ASoa" => Some(Owner::Soa),
+            "UnmanagedSoa" | "FrameSoa" => Some(Owner::Soa),
             "FixedVec" => Some(Owner::Fixed),
             _ => None,
         };

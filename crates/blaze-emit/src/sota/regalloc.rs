@@ -27,7 +27,7 @@ use blaze_lir::{
     cfg::CfgAnalysis,
     func::{ParamKind, SigId},
 };
-use blaze_own::{Vec, soa};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 use blaze_tier::{CallClobbers, Reg as TierReg, RegSet};
 
 use crate::enc::{FP, Reg, X0, X1, X2, X8, X9, X10, X11, X12, X13, X14, X15};
@@ -205,6 +205,7 @@ const BLK_CAN_RETURN: u8 = 1 << 0;
 const BLK_IS_COLD: u8 = 1 << 1;
 
 soa! {
+    unmanaged
     /// Per-instruction exact-CFG liveness, weights, remat, and call-clobber state in one slab.
     #[derive(Clone, Copy)]
     struct ExactInstCoreRow, ExactInstCore, ExactInstCoreRef {
@@ -219,6 +220,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-instruction exact-CFG pre-remat and coalescing hint columns in one slab.
     #[derive(Clone, Copy)]
     struct ExactInstHintRow, ExactInstHint, ExactInstHintRef {
@@ -232,6 +234,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-block exact-CFG reachability/cold flags and dense value-ID spans in one slab.
     #[derive(Clone, Copy)]
     struct ExactBlockRow, ExactBlockTable, ExactBlockRef {
@@ -245,6 +248,7 @@ const LS_HAS_ANY_USE: u8 = 1 << 0;
 const LS_IS_BACK_PHI_ARG: u8 = 1 << 1;
 
 soa! {
+    unmanaged
     /// Per-instruction RPO linear-scan intervals, weights, flags, and remat state in one slab.
     #[derive(Clone, Copy)]
     struct LinScanInstCoreRow, LinScanInstCore, LinScanInstCoreRef {
@@ -260,6 +264,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-instruction RPO linear-scan coalescing hint columns in one slab.
     #[derive(Clone, Copy)]
     struct LinScanInstHintRow, LinScanInstHint, LinScanInstHintRef {
@@ -272,6 +277,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-block RPO instruction ranges `[start, end)` in one slab.
     #[derive(Clone, Copy)]
     struct RpoBlockRow, RpoBlockTable, RpoBlockRef {
@@ -3655,35 +3661,46 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
 ) -> Result<Allocation<A>, RegAllocError> {
     let len = view.len();
     let blocks = view.blocks();
-    let mut inst_core = ExactInstCore::from_elem_in(
-        ExactInstCoreRow {
-            flags: 0,
-            use_weight: 0,
-            def_weight: 0,
-            max_use_depth: 0,
-            remat_val: None,
-            val_id: NO_VAL,
-            val_crossed_clobbers: CallClobbers::EMPTY,
-        },
-        len,
-        alloc,
+    with_brand(|brand| -> Result<Allocation<A>, RegAllocError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut inst_core = LinearGuard::new(
+        ExactInstCore::from_elem_in(
+            &balloc,
+            ExactInstCoreRow {
+                flags: 0,
+                use_weight: 0,
+                def_weight: 0,
+                max_use_depth: 0,
+                remat_val: None,
+                val_id: NO_VAL,
+                val_crossed_clobbers: CallClobbers::EMPTY,
+            },
+            len,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut inst_hint = ExactInstHint::from_elem_in(
-        ExactInstHintRow {
-            pre_remat: AllocLoc::None,
-            hint: NO_REG,
-            phi_partner: u32::MAX,
-            phi_prio: 0,
-            back_partner_of: u32::MAX,
-            back_partner_prio: 0,
-        },
-        len,
-        alloc,
+    let mut inst_hint = LinearGuard::new(
+        ExactInstHint::from_elem_in(
+            &balloc,
+            ExactInstHintRow {
+                pre_remat: AllocLoc::None,
+                hint: NO_REG,
+                phi_partner: u32::MAX,
+                phi_prio: 0,
+                back_partner_of: u32::MAX,
+                back_partner_prio: 0,
+            },
+            len,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut blk_soa = ExactBlockTable::from_elem_in(
-        ExactBlockRow { flags: 0, val_start: 0, val_end: 0 },
-        blocks,
-        alloc,
+    let mut blk_soa = LinearGuard::new(
+        ExactBlockTable::from_elem_in(
+            &balloc,
+            ExactBlockRow { flags: 0, val_start: 0, val_end: 0 },
+            blocks,
+        ),
+        |v| v.free(&balloc),
     );
 
     let (
@@ -5159,6 +5176,7 @@ fn allocate_exact_cfg<A: Allocator + Copy>(
         &call_positions,
         call_clobbers,
     ))
+    })
 }
 
 #[inline]
@@ -5195,32 +5213,43 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
     //     in O(B + E) time with zero recursion.
     let (rpo_blocks, rpo_idx, block_depth) = compute_rpo_and_loop_depth(view, alloc);
 
-    let mut inst_core = LinScanInstCore::from_elem_in(
-        LinScanInstCoreRow {
-            rpo_pos: 0,
-            inst_block: 0,
-            last_use_pos: 0,
-            flags: 0,
-            use_weight: 0,
-            def_weight: 0,
-            max_use_depth: 0,
-            remat_val: None,
-        },
-        len,
-        alloc,
+    with_brand(|brand| -> Result<Allocation<A>, RegAllocError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut inst_core = LinearGuard::new(
+        LinScanInstCore::from_elem_in(
+            &balloc,
+            LinScanInstCoreRow {
+                rpo_pos: 0,
+                inst_block: 0,
+                last_use_pos: 0,
+                flags: 0,
+                use_weight: 0,
+                def_weight: 0,
+                max_use_depth: 0,
+                remat_val: None,
+            },
+            len,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut inst_hint = LinScanInstHint::from_elem_in(
-        LinScanInstHintRow {
-            hint: NO_REG,
-            phi_partner: u32::MAX,
-            phi_prio: 0,
-            back_partner_of: u32::MAX,
-            back_partner_prio: 0,
-        },
-        len,
-        alloc,
+    let mut inst_hint = LinearGuard::new(
+        LinScanInstHint::from_elem_in(
+            &balloc,
+            LinScanInstHintRow {
+                hint: NO_REG,
+                phi_partner: u32::MAX,
+                phi_prio: 0,
+                back_partner_of: u32::MAX,
+                back_partner_prio: 0,
+            },
+            len,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut rpo_blk_soa = RpoBlockTable::from_elem_in(RpoBlockRow { start: 0, end: 0 }, blocks, alloc);
+    let mut rpo_blk_soa = LinearGuard::new(
+        RpoBlockTable::from_elem_in(&balloc, RpoBlockRow { start: 0, end: 0 }, blocks),
+        |v| v.free(&balloc),
+    );
 
     let (rpo_to_inst, call_rpo_positions, call_positions) = {
         let (
@@ -6236,6 +6265,7 @@ fn allocate_linear_scan_rpo<A: Allocator + Copy>(
         &call_positions,
         call_clobbers,
     ))
+    })
 }
 
 #[cfg(test)]

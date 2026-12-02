@@ -1669,6 +1669,7 @@ enum RematGlobalPlan {
 }
 
 soa! {
+    unmanaged
     /// Per-instruction core AArch64 ISel, packed flags, and emit metadata in one slab.
     #[derive(Clone, Copy)]
     struct InstCoreRow, InstCoreSoa, InstCoreRef {
@@ -1684,6 +1685,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-instruction Pass 2a/2b fusion & immediate-folding counters in one slab (dropped before regalloc).
     #[derive(Clone, Copy)]
     struct InstFoldRow, InstFoldSoa, InstFoldRef {
@@ -1699,6 +1701,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-block AArch64 emission word offsets and packed cleanup/emitted/align16 flags in one slab.
     #[derive(Clone, Copy)]
     struct BlockEmitRow, BlockEmitSoa, BlockEmitRef {
@@ -18651,7 +18654,7 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv},
     };
-    use blaze_own::{Alloc, Vec, soa};
+    use blaze_own::{Alloc, Vec};
     use blaze_tier::{Emitted, Machine, Names, Outside, RoutinePlaces};
 
     use super::{CallMode, emit_sota_a64};

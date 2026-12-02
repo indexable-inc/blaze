@@ -9,7 +9,7 @@
 
 use core::{alloc::Allocator, fmt, ops::Range};
 
-use blaze_own::{String, Vec};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// No node: the end of a chain.
@@ -104,6 +104,7 @@ pub(crate) fn narrow(n: usize) -> u32 {
 }
 
 blaze_own::soa! {
+    unmanaged
     pub(crate) struct Node, Nodes, NodeRef {
         pub(crate) kind: Kind => kinds / kinds_mut,
         pub(crate) origin: Origin => origins / origins_mut,
@@ -195,21 +196,25 @@ impl fmt::Display for Datetime {
 }
 
 /// A TOML text read: its nodes, the decoded strings, and the datetimes, over the text itself.
-pub struct Document<'t, A: Allocator> {
+///
+/// Stores no allocator (`#[blaze::linear]`): release via [`Document::free`] or [`DropWith`] with
+/// the matching `&BrandedAlloc<'id, A>`, or parse transiently via [`Document::with_parsed`].
+#[blaze::linear]
+pub struct Document<'t, 'id> {
     pub(crate) text: &'t str,
-    pub(crate) nodes: Nodes<A>,
-    pub(crate) arena: String<A>,
-    pub(crate) datetimes: Vec<Datetime, A>,
+    pub(crate) nodes: Nodes<'id>,
+    pub(crate) arena: UnmanagedString<'id>,
+    pub(crate) datetimes: UnmanagedVec<'id, Datetime>,
 }
 
-impl<'t, A: Allocator> Document<'t, A> {
+impl<'t, 'id> Document<'t, 'id> {
     /// The text read.
     pub fn text(&self) -> &'t str {
         self.text
     }
 
     /// The root table.
-    pub fn root(&self) -> Item<'_, 't, A> {
+    pub fn root(&self) -> Item<'_, 't, 'id> {
         Item { doc: self, id: 0 }
     }
 
@@ -220,6 +225,15 @@ impl<'t, A: Allocator> Document<'t, A> {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.len() <= 1
+    }
+
+    /// Frees the document's node columns, string arena, and datetimes in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Document { text: _, nodes, arena, datetimes } = self;
+        let _datetimes = LinearGuard::new(datetimes, move |v| v.free(alloc));
+        let _arena = LinearGuard::new(arena, move |s| s.free(alloc));
+        nodes.free(alloc);
     }
 
     pub(crate) fn text_of(&self, text: Text) -> &str {
@@ -242,21 +256,22 @@ impl<'t, A: Allocator> Document<'t, A> {
     }
 }
 
-/// One node of a [`Document`], to read.
-pub struct Item<'d, 't, A: Allocator> {
-    pub(crate) doc: &'d Document<'t, A>,
-    pub(crate) id: u32,
-}
-
-impl<A: Allocator> Clone for Item<'_, '_, A> {
-    fn clone(&self) -> Self {
-        *self
+impl<'a, 't, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Document<'t, 'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }
 
-impl<A: Allocator> Copy for Item<'_, '_, A> {}
+/// One node of a [`Document`], to read.
+#[derive(Clone, Copy)]
+pub struct Item<'d, 't, 'id> {
+    pub(crate) doc: &'d Document<'t, 'id>,
+    pub(crate) id: u32,
+}
 
-impl<'d, 't, A: Allocator> Item<'d, 't, A> {
+impl<'d, 't, 'id> Item<'d, 't, 'id> {
     fn i(&self) -> usize {
         widen(self.id)
     }
@@ -295,7 +310,7 @@ impl<'d, 't, A: Allocator> Item<'d, 't, A> {
         self.doc.nodes.payloads()[self.i()]
     }
 
-    pub fn parent(&self) -> Option<Item<'d, 't, A>> {
+    pub fn parent(&self) -> Option<Item<'d, 't, 'id>> {
         let parent = self.doc.nodes.parents()[self.i()];
         (parent != NONE).then_some(Item { doc: self.doc, id: parent })
     }
@@ -339,7 +354,7 @@ impl<'d, 't, A: Allocator> Item<'d, 't, A> {
     }
 
     /// The entry `key` of a table.
-    pub fn get(&self, key: &str) -> Option<Item<'d, 't, A>> {
+    pub fn get(&self, key: &str) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
             Kind::Table => self.doc.child(self.id, key).map(|id| Item { doc: self.doc, id }),
             _ => None,
@@ -347,7 +362,7 @@ impl<'d, 't, A: Allocator> Item<'d, 't, A> {
     }
 
     /// A table's entries or an array's elements, in the order the text names them.
-    pub fn children(&self) -> Children<'d, 't, A> {
+    pub fn children(&self) -> Children<'d, 't, 'id> {
         Children { doc: self.doc, at: self.doc.nodes.first_children()[self.i()] }
     }
 
@@ -361,7 +376,7 @@ impl<'d, 't, A: Allocator> Item<'d, 't, A> {
     }
 
     /// The element `index` of an array.
-    pub fn at(&self, index: usize) -> Option<Item<'d, 't, A>> {
+    pub fn at(&self, index: usize) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
             Kind::Array => self.children().nth(index),
             _ => None,
@@ -371,29 +386,29 @@ impl<'d, 't, A: Allocator> Item<'d, 't, A> {
 
 /// `Item(table "key" at 3..9)`: its own debug form, in place of reflection's reading of the
 /// document it points into.
-impl<A: Allocator> DebugForm for Item<'_, '_, A> {
+impl DebugForm for Item<'_, '_, '_> {
     fn debug_form(&self, out: &mut dyn Put) {
         out.str("Item(").str(self.kind().name()).byte(b' ').debug(self.key()).str(" at ").debug(&self.span()).byte(b')');
     }
 }
 
 /// The bridge for `{:?}` users (`assert_eq!`, `unwrap`): the debug form above.
-impl<A: Allocator> fmt::Debug for Item<'_, '_, A> {
+impl fmt::Debug for Item<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&Shown(Dbg(self)), f)
     }
 }
 
 /// The children of an [`Item`].
-pub struct Children<'d, 't, A: Allocator> {
-    doc: &'d Document<'t, A>,
+pub struct Children<'d, 't, 'id> {
+    doc: &'d Document<'t, 'id>,
     at: u32,
 }
 
-impl<'d, 't, A: Allocator> Iterator for Children<'d, 't, A> {
-    type Item = Item<'d, 't, A>;
+impl<'d, 't, 'id> Iterator for Children<'d, 't, 'id> {
+    type Item = Item<'d, 't, 'id>;
 
-    fn next(&mut self) -> Option<Item<'d, 't, A>> {
+    fn next(&mut self) -> Option<Item<'d, 't, 'id>> {
         if self.at == NONE {
             return None;
         }

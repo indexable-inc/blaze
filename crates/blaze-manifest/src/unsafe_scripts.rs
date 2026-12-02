@@ -24,7 +24,6 @@
 //! [`UnsafeScriptAllowlist::canonical_policy`] / [`UnsafeScriptAllowlist::write_canonical_policy`])
 //! are canonical and ignore free-form `reason` text and TOML key order (rule 21).
 
-use core::alloc::Allocator;
 use core::fmt;
 use core::ops::Range;
 
@@ -192,8 +191,8 @@ impl<'a> UnsafeScriptAllowlist<'a> {
 
     /// Reads `[workspace.metadata.blaze.unsafe-scripts]` from the workspace root `manifest`;
     /// returns an empty allowlist when the table is absent.
-    pub fn read<A: Allocator>(
-        manifest: &Document<'_, A>,
+    pub fn read(
+        manifest: &Document<'_, '_>,
         alloc: Alloc<'a>,
     ) -> Result<UnsafeScriptAllowlist<'a>, UnsafeScriptsRefused<'a>> {
         let mut entries = Vec::new_in(alloc);
@@ -302,8 +301,8 @@ impl<'a> UnsafeScriptAllowlist<'a> {
     }
 }
 
-fn refuse<'a, A: Allocator>(
-    at: &blaze_toml::Item<'_, '_, A>,
+fn refuse<'a>(
+    at: &blaze_toml::Item<'_, '_, '_>,
     error: ShapeError<Alloc<'a>>,
 ) -> UnsafeScriptsRefused<'a> {
     let (line, column) = at.line_col();
@@ -363,10 +362,10 @@ impl fmt::Display for Says {
     }
 }
 
-fn read_entry<'a, A: Allocator>(
+fn read_entry<'a>(
     raw_key: &str,
     c: &Cursor<'_, '_, Alloc<'a>>,
-    item: &blaze_toml::Item<'_, '_, A>,
+    item: &blaze_toml::Item<'_, '_, '_>,
 ) -> Result<UnsafeScriptEntry<'a>, UnsafeScriptsRefused<'a>> {
     let alloc = *c.alloc();
     let (pkg_name, key_version) = match raw_key.split_once('@') {

@@ -79,81 +79,83 @@ impl Config {
     /// error names the key and what it takes. The document and an error's words are in
     /// `alloc`.
     pub fn from_toml<'a>(text: &str, alloc: Alloc<'a>) -> Result<Config, ConfigError<'a>> {
-        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, alloc).map_err(|error| {
-            let (line, col) = error.line_col(text);
-            ConfigError::NotToml { line, col, what: error.what }
-        })?;
-        let mut config = Config::DEFAULT;
-        let Some(terminal) = doc.root().get("terminal") else { return Ok(config) };
-        if !terminal.is_table() {
-            let (line, col) = terminal.line_col();
-            return Err(ConfigError::NotATable { line, col });
-        }
-        for value in terminal.children() {
-            let key = value.key();
-            let bad = |wants: &'static str| {
-                let (line, col) = value.line_col();
-                ConfigError::Takes {
-                    key: AString::from_str_in(key, alloc),
-                    wants,
-                    found: AString::from_str_in(&text[value.span()], alloc),
-                    line,
-                    col,
-                }
-            };
-            let word = || value.as_str();
-            match key {
-                "color" => {
-                    config.color = match word() {
-                        Some("auto") => Color::Auto,
-                        Some("always") => Color::Always,
-                        Some("never") => Color::Never,
-                        _ => return Err(bad("\"auto\", \"always\" or \"never\"")),
-                    }
-                }
-                "hyperlinks" | "progress" => {
-                    let it = match word() {
-                        Some("auto") => Auto::Auto,
-                        Some("off") => Auto::Off,
-                        _ => return Err(bad("\"auto\" or \"off\"")),
-                    };
-                    match key {
-                        "hyperlinks" => config.hyperlinks = it,
-                        _ => config.progress = it,
-                    }
-                }
-                "notify" => {
-                    config.notify = match word() {
-                        Some("failure") => Notify::Failure,
-                        Some("always") => Notify::Always,
-                        Some("off") => Notify::Off,
-                        _ => return Err(bad("\"failure\", \"always\" or \"off\"")),
-                    }
-                }
-                "notify_after_secs" => {
-                    config.notify_after_secs = value
-                        .as_integer()
-                        .and_then(|it| u64::try_from(it).ok())
-                        .ok_or_else(|| bad("a number of seconds"))?
-                }
-                "background" => {
-                    config.background = match value.as_str() {
-                        Some("dark") => Some(Ground::Dark),
-                        Some("light") => Some(Ground::Light),
-                        Some("auto") => None,
-                        _ => return Err(bad("\"auto\", \"dark\" or \"light\"")),
-                    }
-                }
-                "tmux_passthrough" => {
-                    config.tmux_passthrough = value.as_bool().ok_or_else(|| bad("true or false"))?
-                }
-                _ => {
+        blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
+            let mut config = Config::DEFAULT;
+            let Some(terminal) = doc.root().get("terminal") else { return Ok(config) };
+            if !terminal.is_table() {
+                let (line, col) = terminal.line_col();
+                return Err(ConfigError::NotATable { line, col });
+            }
+            for value in terminal.children() {
+                let key = value.key();
+                let bad = |wants: &'static str| {
                     let (line, col) = value.line_col();
-                    return Err(ConfigError::Unknown { key: AString::from_str_in(key, alloc), line, col });
+                    ConfigError::Takes {
+                        key: AString::from_str_in(key, alloc),
+                        wants,
+                        found: AString::from_str_in(&text[value.span()], alloc),
+                        line,
+                        col,
+                    }
+                };
+                let word = || value.as_str();
+                match key {
+                    "color" => {
+                        config.color = match word() {
+                            Some("auto") => Color::Auto,
+                            Some("always") => Color::Always,
+                            Some("never") => Color::Never,
+                            _ => return Err(bad("\"auto\", \"always\" or \"never\"")),
+                        }
+                    }
+                    "hyperlinks" | "progress" => {
+                        let it = match word() {
+                            Some("auto") => Auto::Auto,
+                            Some("off") => Auto::Off,
+                            _ => return Err(bad("\"auto\" or \"off\"")),
+                        };
+                        match key {
+                            "hyperlinks" => config.hyperlinks = it,
+                            _ => config.progress = it,
+                        }
+                    }
+                    "notify" => {
+                        config.notify = match word() {
+                            Some("failure") => Notify::Failure,
+                            Some("always") => Notify::Always,
+                            Some("off") => Notify::Off,
+                            _ => return Err(bad("\"failure\", \"always\" or \"off\"")),
+                        }
+                    }
+                    "notify_after_secs" => {
+                        config.notify_after_secs = value
+                            .as_integer()
+                            .and_then(|it| u64::try_from(it).ok())
+                            .ok_or_else(|| bad("a number of seconds"))?
+                    }
+                    "background" => {
+                        config.background = match value.as_str() {
+                            Some("dark") => Some(Ground::Dark),
+                            Some("light") => Some(Ground::Light),
+                            Some("auto") => None,
+                            _ => return Err(bad("\"auto\", \"dark\" or \"light\"")),
+                        }
+                    }
+                    "tmux_passthrough" => {
+                        config.tmux_passthrough = value.as_bool().ok_or_else(|| bad("true or false"))?
+                    }
+                    _ => {
+                        let (line, col) = value.line_col();
+                        return Err(ConfigError::Unknown { key: AString::from_str_in(key, alloc), line, col });
+                    }
                 }
             }
-        }
-        Ok(config)
+            Ok(config)
+        })
+        .map_err(|error| {
+            let (line, col) = error.line_col(text);
+            ConfigError::NotToml { line, col, what: error.what }
+        })?
     }
 }
 

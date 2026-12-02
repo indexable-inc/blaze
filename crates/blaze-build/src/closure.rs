@@ -72,7 +72,7 @@ fn method_name(which: FnTrait) -> &'static str {
     }
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the checker resolved call `e` through a `Fn*` trait (its callee row names
     /// `call`, `call_mut` or `call_once`): a callee of a type parameter `F: Fn*(..)`, which an
     /// instance may ground to a closure. The Reference, "Call expressions": "for closures and
@@ -1269,9 +1269,15 @@ pub(crate) fn build_fn_shim<A: Allocator + Copy>(
     let owner = adts.fn_trait_method(which).ok_or(BuildError::NoLangFn { expr: None, name: method_name(which) })?;
     let checked = empty_record(subst.scratch);
     let body = empty_view(owner, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_fn_shim(callee, tuple, which, sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_fn_shim(callee, tuple, which, sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// Builds the `ReifyShim` of `#[track_caller]` fn `callee` (lib.rs `build_reify_shim`,
@@ -1286,9 +1292,15 @@ pub(crate) fn build_reify_shim<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = empty_record(subst.scratch);
     let body = empty_view(callee, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_reify_shim(callee, sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_reify_shim(callee, sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// Builds the by-value `self` `VTableShim` for `target` (lib.rs `build_vtable_shim`,
@@ -1303,9 +1315,15 @@ pub(crate) fn build_vtable_shim<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = empty_record(subst.scratch);
     let body = empty_view(target.item, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_vtable_shim(target, sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_vtable_shim(target, sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// Builds the test report shim of `#[test]` fn `test` (lib.rs `build_test_report_shim`,
@@ -1322,9 +1340,15 @@ pub(crate) fn build_test_report_shim<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = empty_record(subst.scratch);
     let body = empty_view(test, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_test_report_shim(test, test_sig, report_fn, report_sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_test_report_shim(test, test_sig, report_fn, report_sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// The body of a function the language makes, with no text of its own (a fn shim, a ctor's fn:

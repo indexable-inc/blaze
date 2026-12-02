@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::Vec as Own;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{key, oracle};
@@ -18,47 +18,50 @@ fn body(n: u64) -> CodeId {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut tests = Tests::new(blaze_own::testing::heap().alloc());
-    tests.plant = plant;
-    let mut model: BTreeMap<TestId, BTreeSet<CodeId>> = BTreeMap::new();
-    let mut known: BTreeSet<TestId> = BTreeSet::new();
-    let steps = tape.range(1..60, "steps");
-    for _ in 0..steps {
-        let test = TestId(key(100 + tape.below(TESTS, "test")));
-        match tape.below(3, "action") {
-            0 => {
-                tests.declare(test);
-                known.insert(test);
-            }
-            1 => {
-                let set: BTreeSet<CodeId> =
-                    (0..BODIES).filter(|_| tape.coin("entered")).map(body).collect();
-                let list: Vec<CodeId> = set.iter().copied().collect();
-                let verdict = if tape.coin("failed") { Verdict::Failed } else { Verdict::Passed };
-                tests.record(test, verdict, &list);
-                known.insert(test);
-                model.insert(test, set);
-            }
-            _ => {
-                let changed: Vec<CodeId> =
-                    (0..BODIES).filter(|_| tape.one_in(3, "changed")).map(body).collect();
-                let mut got = Own::new_in(blaze_own::testing::heap().alloc());
-                tests.affected(&changed, &mut got);
-                let want: Vec<TestId> = known
-                    .iter()
-                    .filter(|test| match model.get(*test) {
-                        None => true,
-                        Some(set) => changed.iter().any(|id| set.contains(id)),
-                    })
-                    .copied()
-                    .collect();
-                oracle(got.as_slice() == want.as_slice(), || {
-                    format!("affected gave {} tests where a scan gives {}", got.len(), want.len())
-                })?;
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut tests = LinearGuard::new(Tests::new(&alloc), |t| t.free(&alloc));
+        tests.plant = plant;
+        let mut model: BTreeMap<TestId, BTreeSet<CodeId>> = BTreeMap::new();
+        let mut known: BTreeSet<TestId> = BTreeSet::new();
+        let steps = tape.range(1..60, "steps");
+        for _ in 0..steps {
+            let test = TestId(key(100 + tape.below(TESTS, "test")));
+            match tape.below(3, "action") {
+                0 => {
+                    tests.declare(test, &alloc);
+                    known.insert(test);
+                }
+                1 => {
+                    let set: BTreeSet<CodeId> =
+                        (0..BODIES).filter(|_| tape.coin("entered")).map(body).collect();
+                    let list: Vec<CodeId> = set.iter().copied().collect();
+                    let verdict = if tape.coin("failed") { Verdict::Failed } else { Verdict::Passed };
+                    tests.record(test, verdict, &list, &alloc);
+                    known.insert(test);
+                    model.insert(test, set);
+                }
+                _ => {
+                    let changed: Vec<CodeId> =
+                        (0..BODIES).filter(|_| tape.one_in(3, "changed")).map(body).collect();
+                    let mut got = Own::new_in(blaze_own::testing::heap().alloc());
+                    tests.affected(&changed, &mut got);
+                    let want: Vec<TestId> = known
+                        .iter()
+                        .filter(|test| match model.get(*test) {
+                            None => true,
+                            Some(set) => changed.iter().any(|id| set.contains(id)),
+                        })
+                        .copied()
+                        .collect();
+                    oracle(got.as_slice() == want.as_slice(), || {
+                        format!("affected gave {} tests where a scan gives {}", got.len(), want.len())
+                    })?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The refinement: `Tests::affected` equals a naive scan of each test's latest entered-body record without keeping stale postings from earlier records.

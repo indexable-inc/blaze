@@ -13,10 +13,13 @@
 
 #![blaze::sans_io]
 
-use core::mem;
+use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AVec, ASoa, ASortedSet, Alloc, SortedSet, Soa, Vec};
+use blaze_own::{
+    ASortedSet, AVec, Alloc, BrandedAlloc, DropWith, SortedSet, UnmanagedSoa, UnmanagedVec,
+    replace_linear,
+};
 
 use crate::{CodeId, Plant, SlotId, TestId};
 
@@ -66,55 +69,63 @@ const VERDICT: usize = 1;
 const ENTERED: usize = 2;
 
 /// One suite's index. See the module's documentation.
-pub struct Tests<'a> {
+#[blaze::linear]
+pub struct Tests<'id, 'a> {
     alloc: Alloc<'a>,
     /// Every test the suite has, sorted by its id, a row each: its id, its last verdict (none
     /// before it ran) and the identities it entered then. Columns, since `affected` scans the
     /// verdicts alone and a lookup halves the ids alone.
-    tests: ASoa<'a, (TestId, Option<Verdict>, AVec<'a, CodeId>)>,
+    tests: UnmanagedSoa<'id, (TestId, Option<Verdict>, UnmanagedVec<'id, CodeId>)>,
     /// From each identity to the tests that entered it. Hashed: every record adds a posting for
     /// each body it entered, thousands in no order, which a sorted vector would shift for.
     postings: Map<CodeId, ASortedSet<'a, TestId>, FixedState, Alloc<'a>>,
     pub(crate) plant: Plant,
 }
 
-impl<'a> Tests<'a> {
-    pub fn new(alloc: Alloc<'a>) -> Tests<'a> {
+impl<'id, 'a> Tests<'id, 'a> {
+    pub fn new(alloc: &BrandedAlloc<'id, Alloc<'a>>) -> Tests<'id, 'a> {
+        let raw = *alloc.alloc();
         Tests {
-            tests: Soa::new_in(alloc),
-            postings: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            alloc,
+            tests: UnmanagedSoa::new(),
+            postings: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
+            alloc: raw,
             plant: Plant::None,
         }
     }
 
     /// The row of `test`, made (with no verdict) if the suite did not have it. Tests declared in
     /// id order are each an append.
-    fn row(&mut self, test: TestId) -> usize {
+    fn row<A: Allocator>(&mut self, test: TestId, alloc: &BrandedAlloc<'id, A>) -> usize {
         match self.tests.column::<TEST>().binary_search(&test) {
             Ok(row) => row,
             Err(row) => {
-                self.tests.insert_shift(row, (test, None, Vec::new_in(self.alloc)));
+                self.tests.insert_shift(alloc, row, (test, None, UnmanagedVec::new()));
                 row
             }
         }
     }
 
     /// The suite has `test` (its entry lists it).
-    pub fn declare(&mut self, test: TestId) {
-        self.row(test);
+    pub fn declare<A: Allocator>(&mut self, test: TestId, alloc: &BrandedAlloc<'id, A>) {
+        self.row(test, alloc);
     }
 
     /// `test` ended with `verdict`, having entered `entered` (sorted, each once): its record,
     /// replacing the last.
-    pub fn record(&mut self, test: TestId, verdict: Verdict, entered: &[CodeId]) {
-        let row = self.row(test);
-        let kept = Vec::from_slice_in(entered, self.alloc);
-        let old = mem::replace(&mut self.tests.column_mut::<ENTERED>()[row], kept);
+    pub fn record<A: Allocator>(
+        &mut self,
+        test: TestId,
+        verdict: Verdict,
+        entered: &[CodeId],
+        alloc: &BrandedAlloc<'id, A>,
+    ) {
+        let row = self.row(test, alloc);
+        let kept = UnmanagedVec::from_slice_in(alloc, entered);
+        let old = replace_linear(&mut self.tests.column_mut::<ENTERED>()[row], kept);
         let was_recorded = self.tests.column::<VERDICT>()[row].is_some();
         self.tests.column_mut::<VERDICT>()[row] = Some(verdict);
         if was_recorded && self.plant != Plant::StalePostings {
-            for id in &old {
+            for id in old.as_slice() {
                 if let Some(tests) = self.postings.get_mut(id) {
                     tests.remove(&test);
                     if tests.is_empty() {
@@ -123,6 +134,7 @@ impl<'a> Tests<'a> {
                 }
             }
         }
+        old.free(alloc);
         for id in entered {
             self.postings
                 .entry(*id)
@@ -152,5 +164,19 @@ impl<'a> Tests<'a> {
             }
         }
         sort_tail(out, first);
+    }
+
+    /// Consumes the index, freeing every test row's entered list and table slab in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.tests.free_rows_with(alloc, |(_, _, entered), a| entered.free(a));
+    }
+}
+
+impl<'b, 'id, 'a, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for Tests<'id, 'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'b BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }

@@ -41,7 +41,7 @@ const UNSAID: &str = "a call of a C-variadic fn whose unwind category (\"C\" or 
 const UNPROMOTED: &str = "a variable argument narrower than `c_int`, a `bool` or an `f32` (C's default promotions; the checker refuses it, E0617)";
 const AGGREGATE: &str = "an aggregate, a wide pointer or a value-less type passed to `...` (not built)";
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// Whether a C-variadic callee of `abi` whose unwind category is `nounwind`
     /// ([`crate::Adts::nounwind`]) is built (as a plain call: module doc), or its refusal by name.
     /// The builder's `Abi` has no `system` or unwinding form (the front end maps "C", "C-unwind",
@@ -167,7 +167,7 @@ mod tests {
     /// Line: `c variadic abi: C nounwind built; C-unwind, unsaid, Rust refused`.
     #[test]
     fn a_c_variadic_callee_of_an_unwinding_abi_is_refused() {
-        type W<'x, 'c, 't> = Walk<'x, 'c, 't, blaze_own::testing::TestHeap>;
+        type W<'x, 'c, 't, 'id> = Walk<'x, 'c, 't, 'id, blaze_own::testing::TestHeap>;
         let e = ExprId(0);
         assert!(W::c_variadic_abi(e, Abi::C, Some(true)).is_ok(), "\"C\" (nounwind) is built");
         assert!(W::c_variadic_abi(e, Abi::C, Some(false)).is_err(), "\"C-unwind\" is refused");

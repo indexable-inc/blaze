@@ -87,7 +87,7 @@ const NO_DROP_DEF_SITE: &str =
 const VTABLE: &str =
     "a `#[track_caller]` method called through a trait object: its vtable shim, which passes the method's definition site, is not built yet";
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// The world's answer for the fn `instance` resolves to.
     fn tracked(&mut self, instance: Instance) -> Result<Option<bool>, BuildError> {
         let adts = self.adts;

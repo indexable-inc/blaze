@@ -31,7 +31,7 @@ const CHAR_MAX: u128 = 0x10_FFFF;
 /// The surrogates, which are no `char`'s value.
 const SURROGATES: core::ops::RangeInclusive<u128> = 0xD800..=0xDFFF;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `'x'`: its scalar value as a `u32`. A value outside the scalar values is a record the
     /// checker does not make.
     pub(super) fn char_lit(&mut self, e: ExprId) -> Result<V, BuildError> {

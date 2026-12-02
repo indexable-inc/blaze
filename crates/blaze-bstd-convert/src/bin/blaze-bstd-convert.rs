@@ -348,10 +348,10 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     }
     let snap = load_workspace(crate_dir)?;
     let is_proc_macro = snap.files.get("Cargo.toml").is_some_and(|toml| {
-        blaze_toml::Document::parse_in(toml, blaze_toml::Limits::CARGO, alloc)
-            .ok()
-            .and_then(|doc| doc.root().get("lib").and_then(|lib| lib.get("proc-macro")).and_then(|v| v.as_bool()))
-            .unwrap_or(false)
+        blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
+            doc.root().get("lib").and_then(|lib| lib.get("proc-macro")).and_then(|v| v.as_bool()).unwrap_or(false)
+        })
+        .unwrap_or(false)
     });
     let mut total_edits = 0usize;
     let mut any_remaining_std = is_proc_macro;
@@ -431,7 +431,7 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
     for (rel, content) in &snap.files {
         if rel.ends_with("Cargo.toml") {
             toml_total += 1;
-            if blaze_toml::Document::parse_in(content, blaze_toml::Limits::CARGO, alloc).is_err() {
+            if blaze_toml::Document::with_parsed(content, blaze_toml::Limits::CARGO, alloc, |_| ()).is_err() {
                 toml_errors += 1;
             }
         } else if rel.ends_with(".rs") {

@@ -1147,8 +1147,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// Rule [`Rule::ParallelVecs`]: flags 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or
-    /// struct fields where a single-allocation `blaze_own::Soa` / `blaze_own::soa!` should share
-    /// one length, capacity and backing block.
+    /// struct fields where a single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` /
+    /// `blaze_own::soa!` should share one length, capacity and backing block.
     pub(crate) fn parallel_vecs_pass(&mut self) {
         const MIN_RUN: u32 = 3;
 

@@ -294,7 +294,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)
-                .str("`: prefer `blaze_own::Soa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
+                .str("`: prefer `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
         }
         Template::LinearShiftInLoop => {
             out.str("`").str(range)

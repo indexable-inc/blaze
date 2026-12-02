@@ -8,7 +8,7 @@ use core::fmt;
 
 use super::{
     DEP_TABLES, DepsError, Fixture, Place, ROOT, Tree, expand_member_pattern, expect, get_bool, get_str, get_strs, get_table, join, line_of,
-    manifest_path, read_toml, toml,
+    manifest_path, toml, with_toml,
 };
 
 /// Workspace 2 (apps / everything else) directory and manifest path, from the checkout root.
@@ -172,7 +172,7 @@ fn replacement(key: &str, features: Option<&[String]>, optional: bool, default_f
 }
 
 /// The dependency tables of a manifest's `table`, each with its name as written.
-fn dep_tables<'d, 't>(file: &str, table: toml::Node<'d, 't>) -> Result<Vec<(String, toml::Node<'d, 't>)>, DepsError> {
+fn dep_tables<'d, 't, 'id>(file: &str, table: toml::Node<'d, 't, 'id>) -> Result<Vec<(String, toml::Node<'d, 't, 'id>)>, DepsError> {
     let mut out = Vec::new();
     for (name, _) in DEP_TABLES {
         if let Some(it) = get_table(table, name, file)? {
@@ -196,7 +196,7 @@ fn entry_problems(
     dir: &str,
     file: &str,
     table: &str,
-    value: toml::Node<'_, '_>,
+    value: toml::Node<'_, '_, '_>,
     root_keys: &BTreeSet<String>,
     ws_file: &'static str,
     out: &mut Vec<ManifestProblem>,
@@ -258,8 +258,8 @@ fn ws_members_of(
     tree: &dyn Tree,
     ws_dir: &str,
     ws_file: &str,
-    root: toml::Node<'_, '_>,
-    ws: toml::Node<'_, '_>,
+    root: toml::Node<'_, '_, '_>,
+    ws: toml::Node<'_, '_, '_>,
 ) -> Result<BTreeSet<String>, DepsError> {
     let mut excluded: BTreeSet<String> = BTreeSet::new();
     if let Some((line, raw_excluded)) = get_strs(ws, "exclude", ws_file)? {
@@ -336,112 +336,116 @@ fn check_workspace(
     per_crate: &mut BTreeMap<String, (usize, usize)>,
     entries: &mut usize,
 ) -> Result<WorkspaceShape, DepsError> {
-    let doc = read_toml(ws_file, text)?;
-    let root = doc.root();
-    let Some(ws) = get_table(root, "workspace", ws_file)? else {
-        let want = if ws_file == ROOT { "a table: the root is no workspace" } else { "a table: apps/Cargo.toml is no workspace" };
-        return Err(DepsError::Shape { at: Place { file: ws_file.to_owned(), line: 1 }, key: "workspace".to_owned(), want });
-    };
-    let members = ws_members_of(tree, ws_dir, ws_file, root, ws)?;
-    // The workspace's entries: by key, by normalized path, by package.
-    let mut root_keys: BTreeSet<String> = BTreeSet::new();
-    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
-    let mut by_package: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ordered: Vec<(String, usize)> = Vec::new();
-    if let Some(deps) = get_table(ws, "dependencies", ws_file)? {
-        for value in deps.children() {
-            let key = value.key().to_owned();
-            let line = line_of(value);
-            ordered.push((key.clone(), line));
-            root_keys.insert(key.clone());
-            let at = Place { file: ws_file.to_owned(), line };
-            let package = if value.is_table() { get_str(value, "package", ws_file)?.unwrap_or_else(|| key.clone()) } else { key.clone() };
-            if let Some(first) = by_package.get(&package) {
-                problems.push(ManifestProblem::TwoEntries { at: at.clone(), package: package.clone(), first: *first });
-            } else {
-                by_package.insert(package.clone(), line);
-            }
-            let Some(raw_path) = (if value.is_table() { get_str(value, "path", ws_file)? } else { None }) else { continue };
-            let raw_path = raw_path.trim_end_matches('/').to_owned();
-            let Some(resolved) = join(ws_dir, &raw_path) else {
-                return Err(DepsError::Outside { at, path: raw_path });
-            };
-            let target_manifest = manifest_path(&resolved);
-            let Some(manifest) = tree.read(&target_manifest)? else {
-                problems.push(ManifestProblem::DeadPath { at, key, path: raw_path });
-                continue;
-            };
-            let found = read_toml(&target_manifest, &manifest)?;
-            let name = get_table(found.root(), "package", &target_manifest)?
-                .map(|it| get_str(it, "name", &target_manifest))
-                .transpose()?
-                .flatten();
-            match name {
-                Some(name) if name == package => {}
-                Some(name) => problems.push(ManifestProblem::WrongName { at, key: key.clone(), package: package.clone(), found: name }),
-                None => problems.push(ManifestProblem::WrongName { at, key: key.clone(), package: package.clone(), found: "no package".to_owned() }),
-            }
-            by_path.insert(resolved, key);
-        }
-    }
-    let descents: Vec<usize> = (1..ordered.len()).filter(|at| ordered[*at].0 < ordered[*at - 1].0).collect();
-    if descents.len() > DESCENTS {
-        let at = descents[DESCENTS];
-        problems.push(ManifestProblem::Unsorted {
-            descents: descents.len(),
-            first: Place { file: ws_file.to_owned(), line: ordered[at].1 },
-            key: ordered[at].0.clone(),
-            after: ordered[at - 1].0.clone(),
-        });
-    }
-    // Each member: its workspace entry, its dependency entries, its inherited keys.
-    let package_keys: Vec<&str> = match get_table(ws, "package", ws_file)? {
-        Some(it) => PACKAGE_KEYS.iter().copied().filter(|key| it.get(key).is_some()).collect(),
-        None => Vec::new(),
-    };
-    for dir in &members {
-        let file = manifest_path(dir);
-        let Some(text) = tree.read(&file)? else { return Err(DepsError::Missing { path: file, what: "a member's manifest".to_owned() }) };
-        let doc = read_toml(&file, &text)?;
-        let table = doc.root();
-        let package = get_table(table, "package", &file)?;
-        let name = match package {
-            Some(it) => get_str(it, "name", &file)?.unwrap_or_default(),
-            None => String::new(),
+    with_toml(ws_file, text, |doc| {
+        let root = doc.root();
+        let Some(ws) = get_table(root, "workspace", ws_file)? else {
+            let want = if ws_file == ROOT { "a table: the root is no workspace" } else { "a table: apps/Cargo.toml is no workspace" };
+            return Err(DepsError::Shape { at: Place { file: ws_file.to_owned(), line: 1 }, key: "workspace".to_owned(), want });
         };
-        if dir != ws_dir && !by_path.contains_key(dir) {
-            problems.push(ManifestProblem::NoEntry {
-                dir: dir.clone(),
-                package: name.clone(),
-                ws: ws_file,
-                rel_path: rel_from_ws(ws_dir, dir),
+        let members = ws_members_of(tree, ws_dir, ws_file, root, ws)?;
+        // The workspace's entries: by key, by normalized path, by package.
+        let mut root_keys: BTreeSet<String> = BTreeSet::new();
+        let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+        let mut by_package: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ordered: Vec<(String, usize)> = Vec::new();
+        if let Some(deps) = get_table(ws, "dependencies", ws_file)? {
+            for value in deps.children() {
+                let key = value.key().to_owned();
+                let line = line_of(value);
+                ordered.push((key.clone(), line));
+                root_keys.insert(key.clone());
+                let at = Place { file: ws_file.to_owned(), line };
+                let package = if value.is_table() { get_str(value, "package", ws_file)?.unwrap_or_else(|| key.clone()) } else { key.clone() };
+                if let Some(first) = by_package.get(&package) {
+                    problems.push(ManifestProblem::TwoEntries { at: at.clone(), package: package.clone(), first: *first });
+                } else {
+                    by_package.insert(package.clone(), line);
+                }
+                let Some(raw_path) = (if value.is_table() { get_str(value, "path", ws_file)? } else { None }) else { continue };
+                let raw_path = raw_path.trim_end_matches('/').to_owned();
+                let Some(resolved) = join(ws_dir, &raw_path) else {
+                    return Err(DepsError::Outside { at, path: raw_path });
+                };
+                let target_manifest = manifest_path(&resolved);
+                let Some(manifest) = tree.read(&target_manifest)? else {
+                    problems.push(ManifestProblem::DeadPath { at, key, path: raw_path });
+                    continue;
+                };
+                let name = with_toml(&target_manifest, &manifest, |found| {
+                    get_table(found.root(), "package", &target_manifest)?
+                        .map(|it| get_str(it, "name", &target_manifest))
+                        .transpose()
+                        .map(|opt| opt.flatten())
+                })?;
+                match name {
+                    Some(name) if name == package => {}
+                    Some(name) => problems.push(ManifestProblem::WrongName { at, key: key.clone(), package: package.clone(), found: name }),
+                    None => problems.push(ManifestProblem::WrongName { at, key: key.clone(), package: package.clone(), found: "no package".to_owned() }),
+                }
+                by_path.insert(resolved, key);
+            }
+        }
+        let descents: Vec<usize> = (1..ordered.len()).filter(|at| ordered[*at].0 < ordered[*at - 1].0).collect();
+        if descents.len() > DESCENTS {
+            let at = descents[DESCENTS];
+            problems.push(ManifestProblem::Unsorted {
+                descents: descents.len(),
+                first: Place { file: ws_file.to_owned(), line: ordered[at].1 },
+                key: ordered[at].0.clone(),
+                after: ordered[at - 1].0.clone(),
             });
         }
-        let mut off = 0;
-        for (table_name, deps) in dep_tables(&file, table)? {
-            for value in deps.children() {
-                *entries += 1;
-                if !entry_problems(dir, &file, &table_name, value, &root_keys, ws_file, problems)? {
-                    off += 1;
+        // Each member: its workspace entry, its dependency entries, its inherited keys.
+        let package_keys: Vec<&str> = match get_table(ws, "package", ws_file)? {
+            Some(it) => PACKAGE_KEYS.iter().copied().filter(|key| it.get(key).is_some()).collect(),
+            None => Vec::new(),
+        };
+        for dir in &members {
+            let file = manifest_path(dir);
+            let Some(text) = tree.read(&file)? else { return Err(DepsError::Missing { path: file, what: "a member's manifest".to_owned() }) };
+            with_toml(&file, &text, |doc| {
+                let table = doc.root();
+                let package = get_table(table, "package", &file)?;
+                let name = match package {
+                    Some(it) => get_str(it, "name", &file)?.unwrap_or_default(),
+                    None => String::new(),
+                };
+                if dir != ws_dir && !by_path.contains_key(dir) {
+                    problems.push(ManifestProblem::NoEntry {
+                        dir: dir.clone(),
+                        package: name.clone(),
+                        ws: ws_file,
+                        rel_path: rel_from_ws(ws_dir, dir),
+                    });
                 }
-            }
-        }
-        let mut not_inherited = 0;
-        if let Some(package) = package {
-            for key in &package_keys {
-                let inherits = package.get(key).is_some_and(|it| it.is_table() && it.get("workspace").and_then(|w| w.as_bool()) == Some(true));
-                if !inherits {
+                let mut off = 0;
+                for (table_name, deps) in dep_tables(&file, table)? {
+                    for value in deps.children() {
+                        *entries += 1;
+                        if !entry_problems(dir, &file, &table_name, value, &root_keys, ws_file, problems)? {
+                            off += 1;
+                        }
+                    }
+                }
+                let mut not_inherited = 0;
+                if let Some(package) = package {
+                    for key in &package_keys {
+                        let inherits = package.get(key).is_some_and(|it| it.is_table() && it.get("workspace").and_then(|w| w.as_bool()) == Some(true));
+                        if !inherits {
+                            not_inherited += 1;
+                        }
+                    }
+                }
+                let lints = get_table(table, "lints", &file)?.and_then(|it| it.get("workspace")).and_then(|it| it.as_bool()) == Some(true);
+                if !lints {
                     not_inherited += 1;
                 }
-            }
+                per_crate.insert(name, (off, not_inherited));
+                Ok(())
+            })?;
         }
-        let lints = get_table(table, "lints", &file)?.and_then(|it| it.get("workspace")).and_then(|it| it.as_bool()) == Some(true);
-        if !lints {
-            not_inherited += 1;
-        }
-        per_crate.insert(name, (off, not_inherited));
-    }
-    Ok(WorkspaceShape { members, root_entries: ordered.len(), descents: descents.len() })
+        Ok(WorkspaceShape { members, root_entries: ordered.len(), descents: descents.len() })
+    })
 }
 
 /// The manifests of `tree` checked: Workspace 1 (`Cargo.toml`), Workspace 2 (`apps/Cargo.toml`,

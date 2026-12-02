@@ -21,6 +21,7 @@ crate::id::id! {
 }
 
 crate::soa::soa! {
+    frame
     struct Point, Points, PointRef {
         x: u32 => xs / xs_mut,
         y: u32 => ys / ys_mut,
@@ -120,12 +121,13 @@ fn many_strings_are_one_buffer() {
 
 #[test]
 fn a_soa_keeps_a_column_a_field() {
-    use crate::soa::Soa;
+    use crate::soa::FrameSoa;
     let (_io, cx) = task();
-    let mut pairs: Soa<(u32, u64), &Frame> = Soa::new_in(cx.frame());
-    pairs.push((1, 2));
-    let mut points = Points::new_in(cx.frame());
-    points.push(Point { x: 3, y: 4 });
+    let arena = cx.frame().arena();
+    let mut pairs: FrameSoa<'_, (u32, u64)> = FrameSoa::new();
+    pairs.push(&arena, (1, 2));
+    let mut points = Points::new();
+    points.push(&arena, Point { x: 3, y: 4 });
     assert_eq!((pairs.len(), points.len()), (1, 1));
 }
 
@@ -299,10 +301,14 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     let cbor_bytes = crate::cbor::to_vec_in(&val, alloc);
     assert!(!cbor_bytes.is_empty());
 
-    let toml_doc =
-        crate::toml::Document::parse_in("name = \"blaze\"\n", crate::toml::Limits::SHIPPED, alloc)
-            .expect("toml");
-    assert_eq!(toml_doc.root().get("name").and_then(|v| v.as_str()), Some("blaze"));
+    let toml_name_ok = crate::toml::Document::with_parsed(
+        "name = \"blaze\"\n",
+        crate::toml::Limits::SHIPPED,
+        alloc,
+        |doc| doc.root().get("name").and_then(|v| v.as_str()) == Some("blaze"),
+    )
+    .expect("toml");
+    assert!(toml_name_ok);
 
     let ver = crate::semver::Version::parse_in("1.2.3", crate::semver::Limits::SHIPPED, alloc)
         .expect("semver");

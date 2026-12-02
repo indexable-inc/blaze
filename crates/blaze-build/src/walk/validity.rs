@@ -26,7 +26,7 @@ use crate::{BuildError, Instance};
 /// The lang fn a failed assertion calls.
 const PANIC_NOUNWIND: &str = "panic_nounwind";
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The call `e` of assertion `check` (intrinsic `which`) with generic arguments `gl` and
     /// `n` arguments (none, by its signature).
     pub(super) fn validity_check(&mut self, e: ExprId, which: Which, check: Check, gl: List, n: usize) -> Result<(), BuildError> {

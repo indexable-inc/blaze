@@ -32,7 +32,7 @@ use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Spa
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use crate::error::ExportError;
 use crate::input::{Data, DataPlace, InitStatic, Profile, Tier};
@@ -1250,10 +1250,11 @@ impl MemberFlags {
 }
 
 blaze_own::soa! {
+    unmanaged
     /// Single-slab per-member metadata table for [`bolt_order_members`] and [`pack_tier_ext_tsp`]
     /// (collapses `fn_bytes`, `trap_stub`, `is_start`, `in_calls`, `direct_reach`,
     /// `code_load_reach`, `dfs_pre`, `node_weight`, `node_rank`, and `emitted` into one 6-col
-    /// `Soa`).
+    /// `UnmanagedSoa`).
     #[derive(Clone, Copy)]
     struct BoltMember, BoltMembers, BoltMemberRef {
         fn_bytes: u64 => fn_bytes / fn_bytes_mut,
@@ -1374,7 +1375,7 @@ struct TierEdge {
 #[allow(clippy::too_many_arguments)]
 fn pack_tier_ext_tsp<'a>(
     tier_nodes: &[usize],
-    members_meta: &BoltMembers<Alloc<'_>>,
+    members_meta: &BoltMembers<'_>,
     call_head: &[usize],
     call_edges: &[RawCallEdge],
     use_profile_edge_weight: bool,
@@ -1602,17 +1603,22 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
     // 1. Build per-function canonical metadata in ONE single-slab `BoltMembers` SoA and flat CSR
     //    direct call graph in `0..n` symbol order so nothing below ever observes the raw input
     //    slice permutation.
-    let mut meta = BoltMembers::from_elem_in(
-        BoltMember {
-            fn_bytes: CODE_ALIGN_BYTES,
-            in_calls: 0,
-            node_weight: 1,
-            node_rank: u32::MAX,
-            dfs_pre: u32::MAX,
-            flags: MemberFlags::EMPTY,
-        },
-        n,
-        alloc,
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut meta = LinearGuard::new(
+        BoltMembers::from_elem_in(
+            &balloc,
+            BoltMember {
+                fn_bytes: CODE_ALIGN_BYTES,
+                in_calls: 0,
+                node_weight: 1,
+                node_rank: u32::MAX,
+                dfs_pre: u32::MAX,
+                flags: MemberFlags::EMPTY,
+            },
+            n,
+        ),
+        move |m| m.free(&balloc),
     );
     let mut call_head: AVec<'_, usize> = Vec::with_capacity_in(n.saturating_add(1), alloc);
     let mut call_edges: AVec<'_, RawCallEdge> = Vec::new_in(alloc);
@@ -2020,6 +2026,7 @@ pub(crate) fn bolt_order_members<'a, M: LayoutMember>(
         }
     }
     order
+    })
 }
 
 /// Lays the program out. `members` holds every function (the program's and the start's), in any

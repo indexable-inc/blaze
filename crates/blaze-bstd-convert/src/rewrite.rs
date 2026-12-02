@@ -2451,80 +2451,81 @@ pub fn rewrite_manifest(
     blaze_c_section: Option<&str>,
     alloc: Alloc<'_>,
 ) -> String {
-    let Ok(doc) = Document::parse_in(src, Limits::CARGO, alloc) else {
-        return src.to_owned();
-    };
-
-    let mut current = src.to_owned();
-    let mut edit = Edit::new_in(&doc, alloc);
-    let mut any_removed = false;
-    if let Some(deps_table) = doc.root().get("dependencies") {
-        for item in deps_table.children() {
-            let pkg_name = item
-                .get("package")
-                .and_then(|p| p.as_str())
-                .unwrap_or(item.key());
-            if remove_deps.iter().any(|r| r == pkg_name || r == item.key()) {
-                if edit.remove(item).is_ok() {
-                    any_removed = true;
-                }
-            }
-        }
-    }
-    if !remove_build_deps.is_empty() {
-        if let Some(bdeps_table) = doc.root().get("build-dependencies") {
-            for item in bdeps_table.children() {
+    let Ok((mut current, additions)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
+        let mut current = src.to_owned();
+        let mut edit = Edit::new_in(doc, alloc);
+        let mut any_removed = false;
+        if let Some(deps_table) = doc.root().get("dependencies") {
+            for item in deps_table.children() {
                 let pkg_name = item
                     .get("package")
                     .and_then(|p| p.as_str())
                     .unwrap_or(item.key());
-                if remove_build_deps.iter().any(|r| r == pkg_name || r == item.key()) {
+                if remove_deps.iter().any(|r| r == pkg_name || r == item.key()) {
                     if edit.remove(item).is_ok() {
                         any_removed = true;
                     }
                 }
             }
         }
-    }
-    if any_removed {
-        if let Ok(next) = edit.finish() {
-            current = next.as_str().to_owned();
-        }
-    }
-
-    let has_bstd = doc
-        .root()
-        .get("dependencies")
-        .is_some_and(|t| t.get("bstd").is_some() || t.get("blaze-std").is_some());
-
-    let mut additions = String::new();
-    if add_bstd && !has_bstd {
-        let base_spec = match bstd_path {
-            Some(path) => format!("package = \"blaze-std\", path = \"{path}\""),
-            None => "package = \"blaze-std\", workspace = true".to_owned(),
-        };
-        if bstd_features.is_empty() {
-            let _ = writeln!(additions, "bstd = {{ {base_spec} }}");
-        } else {
-            let _ = write!(additions, "bstd = {{ {base_spec}, features = [");
-            for (i, f) in bstd_features.iter().enumerate() {
-                if i > 0 {
-                    additions.push_str(", ");
+        if !remove_build_deps.is_empty() {
+            if let Some(bdeps_table) = doc.root().get("build-dependencies") {
+                for item in bdeps_table.children() {
+                    let pkg_name = item
+                        .get("package")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(item.key());
+                    if remove_build_deps.iter().any(|r| r == pkg_name || r == item.key()) {
+                        if edit.remove(item).is_ok() {
+                            any_removed = true;
+                        }
+                    }
                 }
-                let _ = write!(additions, "\"{f}\"");
             }
-            additions.push_str("] }\n");
         }
-    }
-    for extra in extra_blaze_crates {
-        let already = doc
+        if any_removed {
+            if let Ok(next) = edit.finish() {
+                current = next.as_str().to_owned();
+            }
+        }
+
+        let has_bstd = doc
             .root()
             .get("dependencies")
-            .is_some_and(|t| t.get(extra.as_str()).is_some());
-        if !already {
-            let _ = writeln!(additions, "{extra} = {{ workspace = true }}");
+            .is_some_and(|t| t.get("bstd").is_some() || t.get("blaze-std").is_some());
+
+        let mut additions = String::new();
+        if add_bstd && !has_bstd {
+            let base_spec = match bstd_path {
+                Some(path) => format!("package = \"blaze-std\", path = \"{path}\""),
+                None => "package = \"blaze-std\", workspace = true".to_owned(),
+            };
+            if bstd_features.is_empty() {
+                let _ = writeln!(additions, "bstd = {{ {base_spec} }}");
+            } else {
+                let _ = write!(additions, "bstd = {{ {base_spec}, features = [");
+                for (i, f) in bstd_features.iter().enumerate() {
+                    if i > 0 {
+                        additions.push_str(", ");
+                    }
+                    let _ = write!(additions, "\"{f}\"");
+                }
+                additions.push_str("] }\n");
+            }
         }
-    }
+        for extra in extra_blaze_crates {
+            let already = doc
+                .root()
+                .get("dependencies")
+                .is_some_and(|t| t.get(extra.as_str()).is_some());
+            if !already {
+                let _ = writeln!(additions, "{extra} = {{ workspace = true }}");
+            }
+        }
+        (current, additions)
+    }) else {
+        return src.to_owned();
+    };
 
     if !additions.is_empty() {
         if let Some(pos) = find_dependencies_insert_pos(&current) {

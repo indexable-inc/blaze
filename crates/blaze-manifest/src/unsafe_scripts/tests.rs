@@ -7,10 +7,12 @@ use super::{CanonicalPolicyEntry, UnsafeScriptAllowlist, UnsafeScriptKind};
 
 fn parse_err(text: &str) -> std::string::String {
     let alloc = blaze_own::testing::heap().alloc();
-    let doc = Document::parse_in(text, Limits::CARGO, alloc).expect("valid TOML");
-    UnsafeScriptAllowlist::read(&doc, alloc)
-        .expect_err("expected refusal")
-        .to_string()
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        UnsafeScriptAllowlist::read(doc, alloc)
+            .expect_err("expected refusal")
+            .to_string()
+    })
+    .expect("valid TOML")
 }
 
 #[test]
@@ -21,8 +23,11 @@ fn absent_or_empty_table_allows_nothing() {
         "[workspace.metadata.blaze]\nlock = \"required\"\n",
         "[workspace.metadata.blaze.unsafe-scripts]\n",
     ] {
-        let doc = Document::parse_in(text, Limits::CARGO, alloc).expect("TOML");
-        let list = UnsafeScriptAllowlist::read(&doc, alloc).expect("read");
+        let list = Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+            UnsafeScriptAllowlist::read(doc, alloc)
+        })
+        .expect("TOML")
+        .expect("read");
         assert!(list.is_empty());
         assert_eq!(list.len(), 0);
         assert!(list.matches("foo", "1.0.0", UnsafeScriptKind::BuildScript).is_none());
@@ -49,8 +54,11 @@ reason = "audited both surfaces"
 kind = "both"
 "#;
     let alloc = blaze_own::testing::heap().alloc();
-    let doc = Document::parse_in(text, Limits::CARGO, alloc).expect("TOML");
-    let list = UnsafeScriptAllowlist::read(&doc, alloc).expect("read");
+    let list = Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        UnsafeScriptAllowlist::read(doc, alloc)
+    })
+    .expect("TOML")
+    .expect("read");
     assert_eq!(list.len(), 4);
 
     // Entries are stored sorted by package name.
@@ -105,8 +113,11 @@ reason = "2.0.0 also needs build-script"
 kind = "both"
 "#;
     let alloc = blaze_own::testing::heap().alloc();
-    let doc = Document::parse_in(text, Limits::CARGO, alloc).expect("TOML");
-    let list = UnsafeScriptAllowlist::read(&doc, alloc).expect("read");
+    let list = Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        UnsafeScriptAllowlist::read(doc, alloc)
+    })
+    .expect("TOML")
+    .expect("read");
 
     // Key-pinned entry matches only 1.2.3.
     let e = list
@@ -266,10 +277,16 @@ kind = "proc-macro"
 "#;
 
     let alloc = blaze_own::testing::heap().alloc();
-    let doc_a = Document::parse_in(first, Limits::CARGO, alloc).expect("doc_a");
-    let doc_b = Document::parse_in(reordered_and_reworded, Limits::CARGO, alloc).expect("doc_b");
-    let list_a = UnsafeScriptAllowlist::read(&doc_a, alloc).expect("list_a");
-    let list_b = UnsafeScriptAllowlist::read(&doc_b, alloc).expect("list_b");
+    let list_a = Document::with_parsed(first, Limits::CARGO, alloc, |doc_a| {
+        UnsafeScriptAllowlist::read(doc_a, alloc)
+    })
+    .expect("doc_a")
+    .expect("list_a");
+    let list_b = Document::with_parsed(reordered_and_reworded, Limits::CARGO, alloc, |doc_b| {
+        UnsafeScriptAllowlist::read(doc_b, alloc)
+    })
+    .expect("doc_b")
+    .expect("list_b");
 
     assert!(list_a.policy_eq(&list_b));
 

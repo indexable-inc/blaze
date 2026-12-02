@@ -13,7 +13,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 
 use super::{
     SimplifyError,
@@ -3891,7 +3891,6 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
         }
     }
     let rec_param = compute_loop_recurrence_params(&view, &inst_block, &alloc);
-    let mut value_info: Option<ValueInfo<A>> = None;
 
     let mut func = view.to_func_in(alloc);
     func.ops.clear();
@@ -3914,6 +3913,10 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
     let mut inverted_icmps: Vec<(u32, u32), A> = Vec::new_in(alloc);
     let mut rewrites = 0u32;
 
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut value_info: LinearGuard<Option<ValueInfo<'_>>, _> =
+        LinearGuard::new(None, |v| v.drop_with(&balloc));
     for b in 0..view.blocks() {
         let b_u32 = usize_u32(b);
         combined_conds.clear();
@@ -4082,8 +4085,7 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                 };
                                 if let Some(xr) = x_raw
                                     && (cmp_const == 1
-                                        || value_info
-                                            .get_or_insert_with(|| ValueInfo::analyze(view, alloc))
+                                        || ValueInfo::get_or_analyze(&mut *value_info, view, &balloc)
                                             .is_bool_01(Block(b_u32), u32_ix(xr)))
                                     && let Some(mx) = get_u32(&val_map, u32_ix(xr))
                                     && mx != NONE
@@ -5627,6 +5629,7 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
             }
         }
     }
+    });
 
     if rewrites == 0 {
         return Ok((view.to_func_in(alloc), 0));

@@ -27,8 +27,29 @@ use crate::{
         CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Iter, col_start_in, dangling_for,
         layout_for, shift, starts_in,
     },
-    vec::{Refused, out_of_bounds},
+    vec::{Refused, Vec, out_of_bounds},
 };
+
+/// Panic-safe compaction guard for [`RawSoa::retain_with_flags`].
+struct CompactRaw<'a, C: Columns> {
+    len: &'a mut u32,
+    cols: Cols,
+    read: usize,
+    write: usize,
+    total: usize,
+    _rows: PhantomData<C>,
+}
+
+impl<C: Columns> CompactRaw<'_, C> {
+    fn finish(c: CompactRaw<'_, C>) {
+        let unseen = c.total - c.read;
+        if c.read != c.write {
+            // SAFETY: rows `read..total` hold values; `write..` below them are empty.
+            unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
+        }
+        *c.len = (c.write + unseen) as u32;
+    }
+}
 
 /// Shared 16-byte single-slab SoA storage (`base`, `len: u32`, `cap: u32`) for [`UnmanagedSoa`]
 /// and [`FrameSoa`].
@@ -329,6 +350,40 @@ impl<C: Columns> RawSoa<C> {
     #[inline]
     fn iter(&self) -> Iter<'_, C> {
         Iter { cols: self.cols(), at: 0, end: self.len as usize, _rows: PhantomData }
+    }
+
+    fn retain_with_flags(&mut self, kept: &[bool]) {
+        let len = self.len as usize;
+        debug_assert_eq!(kept.len(), len);
+        if kept.iter().all(|&k| k) {
+            return;
+        }
+        let cols = self.cols();
+        self.len = 0;
+        let compact = CompactRaw::<C> {
+            len: &mut self.len,
+            cols,
+            read: 0,
+            write: 0,
+            total: len,
+            _rows: PhantomData,
+        };
+        let mut at = DropGuard::new(compact, CompactRaw::finish);
+        while at.read < len {
+            let read = at.read;
+            at.read += 1;
+            if !kept[read] {
+                // SAFETY: row `read` holds initialized values no longer counted, dropped once.
+                drop(unsafe { C::read(cols, read) });
+                continue;
+            }
+            let write = at.write;
+            if read != write {
+                // SAFETY: row `read` holds initialized values; row `write < read` was emptied.
+                unsafe { shift::<C>(cols, read, write, 1) };
+            }
+            at.write += 1;
+        }
     }
 
     /// Clones `src`'s rows into `self`, which must be empty with `capacity >= src.len()`.
@@ -752,6 +807,63 @@ impl<'id, C: Columns> UnmanagedSoa<'id, C> {
 
     pub fn clear(&mut self) {
         self.raw.truncate(0);
+    }
+
+    /// Keeps the rows `keep(self, row)` says yes to, in order.
+    ///
+    /// Evaluates `keep` for every row before mutating (a panic in `keep` leaves `self` unchanged).
+    /// Scratch flags are allocated from `alloc` and freed before returning.
+    pub fn retain<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        mut keep: impl FnMut(&Self, usize) -> bool,
+    ) {
+        let len = self.raw.len();
+        if len == 0 {
+            return;
+        }
+        let mut kept = Vec::with_capacity_in(len, alloc.alloc());
+        for row in 0..len {
+            kept.push(keep(self, row));
+        }
+        self.raw.retain_with_flags(kept.as_slice());
+    }
+
+    /// Sorts the rows by `key(self, row)`, stable, permuting every column once through a temporary
+    /// scratch buffer allocated from `alloc` and freed before returning.
+    pub fn sort_by_key<K: Ord, A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        mut key: impl FnMut(&Self, usize) -> K,
+    ) {
+        let len = self.raw.len();
+        if len < 2 || C::ROW_SIZE == 0 {
+            return;
+        }
+        let raw_alloc = alloc.alloc();
+        let mut keyed = Vec::with_capacity_in(len, raw_alloc);
+        for row in 0..len {
+            keyed.push((key(self, row), row));
+        }
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut order = Vec::with_capacity_in(len, raw_alloc);
+        order.extend(keyed.iter().map(|&(_, row)| row));
+        drop(keyed);
+        let bytes = C::MOST_SIZE * len;
+        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
+            unreachable!("no larger than the slab, whose layout was made")
+        };
+        let Ok(scratch) = raw_alloc.allocate(layout) else {
+            fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, raw_alloc);
+        };
+        let scratch = scratch.cast::<u8>();
+        let _free = DropGuard::new(scratch, move |scratch| {
+            // SAFETY: `scratch` was allocated from `raw_alloc` with `layout`, freed once.
+            unsafe { raw_alloc.deallocate(scratch, layout) };
+        });
+        // SAFETY: `order` is a permutation of `0..len`, rows `0..len` hold initialized values,
+        // and `scratch` is sized and aligned for `C::MOST_SIZE * len` bytes.
+        unsafe { C::permute(self.raw.cols(), &order, scratch.as_ptr()) };
     }
 
     /// Tears down every live row using `f(row, alloc)` in reverse order while keeping the single
@@ -1196,6 +1308,58 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
 
     pub fn clear(&mut self) {
         self.raw.truncate(0);
+    }
+
+    /// Keeps the rows `keep(self, row)` says yes to, in order.
+    ///
+    /// Evaluates `keep` for every row before mutating (a panic in `keep` leaves `self` unchanged).
+    pub fn retain<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        mut keep: impl FnMut(&Self, usize) -> bool,
+    ) {
+        let len = self.raw.len();
+        if len == 0 {
+            return;
+        }
+        let mut kept = crate::FrameVec::with_capacity_in(arena, len);
+        for row in 0..len {
+            kept.push(arena, keep(self, row));
+        }
+        self.raw.retain_with_flags(kept.as_slice());
+    }
+
+    /// Sorts the rows by `key(self, row)`, stable, permuting every column once through a temporary
+    /// bump-allocated scratch buffer in `arena`.
+    pub fn sort_by_key<K: Ord, A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        mut key: impl FnMut(&Self, usize) -> K,
+    ) {
+        let len = self.raw.len();
+        if len < 2 || C::ROW_SIZE == 0 {
+            return;
+        }
+        let mut keyed = crate::FrameVec::with_capacity_in(arena, len);
+        for row in 0..len {
+            keyed.push(arena, (key(self, row), row));
+        }
+        keyed.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut order = crate::FrameVec::with_capacity_in(arena, len);
+        for &(_, row) in keyed.as_slice() {
+            order.push(arena, row);
+        }
+        drop(keyed);
+        let bytes = C::MOST_SIZE * len;
+        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
+            unreachable!("no larger than the slab, whose layout was made")
+        };
+        let Ok(scratch) = arena.inner().allocate(layout) else {
+            fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, arena.inner());
+        };
+        // SAFETY: `order` is a permutation of `0..len`, rows `0..len` hold initialized values,
+        // and `scratch` is sized and aligned for `C::MOST_SIZE * len` bytes.
+        unsafe { C::permute(self.raw.cols(), order.as_slice(), scratch.cast::<u8>().as_ptr()) };
     }
 
     /// Explicitly drops all live column elements and resets `len` to `0`, keeping the bump slab.

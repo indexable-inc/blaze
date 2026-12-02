@@ -372,8 +372,9 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
         let at = root.join(&dir);
         let manifest = at.join("Cargo.toml");
         if let Ok(text) = std::fs::read_to_string(&manifest)
-            && let Ok(doc) = blaze_toml::Document::parse_in(&text, blaze_toml::Limits::CARGO, alloc)
-            && doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) == Some(name)
+            && blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
+                doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) == Some(name)
+            }) == Ok(true)
         {
             found.push(dir.clone());
         }
@@ -397,9 +398,11 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
 fn patched(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
     let path = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    let doc = blaze_toml::Document::parse_in(&text, blaze_toml::Limits::CARGO, alloc).unwrap_or_else(|e| fail(&format!("{}: {}", path.display(), e.display(&text))));
-    let patches = doc.root().get("patch")?;
-    let found = patches.children().find_map(|source| source.get(name)?.get("path")?.as_str().map(str::to_string));
+    let found = blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
+        let patches = doc.root().get("patch")?;
+        patches.children().find_map(|source| source.get(name)?.get("path")?.as_str().map(str::to_string))
+    })
+    .unwrap_or_else(|e| fail(&format!("{}: {}", path.display(), e.display(&text))));
     found.map(|dir| dir.trim_start_matches("./").trim_end_matches('/').to_string())
 }
 

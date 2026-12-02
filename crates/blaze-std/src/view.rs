@@ -340,8 +340,8 @@ macro_rules! __views_construct_acc {
 /// Defines a zero-cost, `#[repr(transparent)]` packed bitflags newtype over `u8`, `u16`, or
 /// `u32` (with zero `unsafe`, zero proc macros, and compile-time bit-width overflow checking).
 ///
-/// Ideal for replacing 3–16 parallel `AVec<bool>` columns with a single compact `Soa` flag
-/// column (also exported as [`soa_bitflags!`]).
+/// Ideal for replacing 3–16 parallel `AVec<bool>` columns with a single compact
+/// `UnmanagedSoa` / `FrameSoa` flag column (also exported as [`soa_bitflags!`]).
 ///
 /// # Examples
 /// ```ignore
@@ -423,7 +423,7 @@ macro_rules! packed_flags {
 }
 
 /// Ergonomic alias for [`packed_flags!`], emphasizing its primary use case of collapsing
-/// parallel `AVec<bool>` columns into one single compact `Soa` flag column.
+/// parallel `AVec<bool>` columns into one single compact `UnmanagedSoa` / `FrameSoa` flag column.
 #[macro_export]
 macro_rules! soa_bitflags {
     ($($tt:tt)*) => {

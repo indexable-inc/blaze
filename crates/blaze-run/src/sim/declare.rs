@@ -16,12 +16,13 @@
 //! its own symbol's record; only U fails, as unresolved; at the end no thread waits, both threads
 //! called X through one slot into X's record, and the slots told are exactly `0..declared`.
 
+use core::alloc::Allocator;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier as WireTier};
-use blaze_own::{AVec, Vec as Own};
+use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -109,8 +110,9 @@ enum Got {
     Failed(Needed, bool),
 }
 
-struct Sim {
-    parent: Parent<'static>,
+#[blaze::linear]
+struct Sim<'id> {
+    parent: Parent<'id, 'static>,
     out: AVec<'static, Effect>,
     /// The program's frames to the parent, and the parent's to the program, in order.
     up: Vec<u8>,
@@ -127,7 +129,11 @@ struct Sim {
     x_calls: Vec<(usize, SlotId, CodeRef)>,
 }
 
-impl Sim {
+impl<'id> Sim<'id> {
+    #[blaze::consumes]
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.parent.free(alloc);
+    }
     /// After each call of the parent: one slot an instance, then its effects carried.
     fn after(&mut self) -> Result<(), Broke> {
         let mut seen = BTreeMap::new();
@@ -221,7 +227,11 @@ impl Sim {
     }
 
     /// The parent reads the program's next frame, if one is whole.
-    fn deliver_up(&mut self, tape: &Tape) -> Result<bool, Broke> {
+    fn deliver_up<A: Allocator>(
+        &mut self,
+        tape: &Tape,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, Broke> {
         let Some((item, took)) = split(&self.up).map_err(harness)? else { return Ok(false) };
         let (_, up) = Up::decode(item).map_err(harness)?;
         let cut = tape.index(item.len(), "cut");
@@ -233,7 +243,9 @@ impl Sim {
         let now = Nanos(0);
         match need {
             Needed::Slot(slot) => self.parent.need(thread, SlotId(slot.0), now, &mut self.out),
-            Needed::Symbol(asked) => self.parent.need_symbol(thread, Symbol(asked.0), &Manifest, now, &mut self.out),
+            Needed::Symbol(asked) => {
+                self.parent.need_symbol(thread, Symbol(asked.0), &Manifest, now, alloc, &mut self.out)
+            }
         }
         .map_err(harness)?;
         self.after()?;
@@ -348,27 +360,35 @@ impl Sim {
     }
 
     /// The store answers one lookup, in any order: the record, or a miss to compile.
-    fn look(&mut self, tape: &Tape) -> Result<bool, Broke> {
+    fn look<A: Allocator>(
+        &mut self,
+        tape: &Tape,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, Broke> {
         if self.lookups.is_empty() {
             return Ok(false);
         }
         let (slot, n) = self.lookups.remove(tape.index(self.lookups.len(), "lookup"));
         let named = targets(n);
         let found = tape.coin("in the store").then(|| Named { fast: record(n), targets: &named, optimized: None });
-        self.parent.looked_named(slot, found, &Manifest, &mut self.out).map_err(harness)?;
+        self.parent.looked_named(slot, found, &Manifest, alloc, &mut self.out).map_err(harness)?;
         self.after()?;
         Ok(true)
     }
 
     /// One compile ends, in any order, with its record naming its targets by symbol.
-    fn compile(&mut self, tape: &Tape) -> Result<bool, Broke> {
+    fn compile<A: Allocator>(
+        &mut self,
+        tape: &Tape,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, Broke> {
         if self.compiles.is_empty() {
             return Ok(false);
         }
         let (slot, n) = self.compiles.remove(tape.index(self.compiles.len(), "compile"));
         let named = targets(n);
         let ended = CompiledNamed::Record { code: record(n), targets: &named };
-        self.parent.compiled_named(slot, ended, Nanos(0), &Manifest, &mut self.out).map_err(harness)?;
+        self.parent.compiled_named(slot, ended, Nanos(0), &Manifest, alloc, &mut self.out).map_err(harness)?;
         self.after()?;
         Ok(true)
     }
@@ -393,74 +413,81 @@ fn script(tape: &Tape) -> VecDeque<Call> {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, blaze_own::testing::heap().alloc()).map_err(harness)?;
-    parent.plant = plant;
-    let mut sim = Sim {
-        parent,
-        out: Own::new_in(blaze_own::testing::heap().alloc()),
-        up: Vec::new(),
-        down: Vec::new(),
-        ids: 0,
-        lookups: Vec::new(),
-        compiles: Vec::new(),
-        slots: BTreeMap::new(),
-        symbols: BTreeMap::new(),
-        words: BTreeMap::new(),
-        threads: (0..THREADS).map(|_| Program { calls: script(tape), wait: Wait::Running }).collect(),
-        x_calls: Vec::new(),
-    };
-    sim.parent.start(&[], &[], Nanos(0), &mut sim.out).map_err(harness)?;
-    sim.after()?;
-    for _ in 0..tape.range(1..200, "steps") {
-        match tape.below(5, "event") {
-            0 => {
-                let at = tape.index(THREADS, "thread");
-                if sim.threads[at].wait == Wait::Running {
-                    sim.step(at)?;
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, &alloc).map_err(harness)?;
+        parent.plant = plant;
+        let mut sim_guard = LinearGuard::new(
+            Sim {
+                parent,
+                out: Own::new_in(blaze_own::testing::heap().alloc()),
+                up: Vec::new(),
+                down: Vec::new(),
+                ids: 0,
+                lookups: Vec::new(),
+                compiles: Vec::new(),
+                slots: BTreeMap::new(),
+                symbols: BTreeMap::new(),
+                words: BTreeMap::new(),
+                threads: (0..THREADS).map(|_| Program { calls: script(tape), wait: Wait::Running }).collect(),
+                x_calls: Vec::new(),
+            },
+            |s| s.free(&alloc),
+        );
+        let sim = &mut *sim_guard;
+        sim.parent.start(&[], &[], Nanos(0), &mut sim.out).map_err(harness)?;
+        sim.after()?;
+        for _ in 0..tape.range(1..200, "steps") {
+            match tape.below(5, "event") {
+                0 => {
+                    let at = tape.index(THREADS, "thread");
+                    if sim.threads[at].wait == Wait::Running {
+                        sim.step(at)?;
+                    }
+                }
+                1 => {
+                    sim.deliver_up(tape, &alloc)?;
+                }
+                2 => {
+                    sim.deliver_down(tape)?;
+                }
+                3 => {
+                    sim.look(tape, &alloc)?;
+                }
+                _ => {
+                    sim.compile(tape, &alloc)?;
                 }
             }
-            1 => {
-                sim.deliver_up(tape)?;
+        }
+        // Everything is carried and every thread runs to its end.
+        loop {
+            let mut moved = false;
+            for at in 0..THREADS {
+                if sim.threads[at].wait == Wait::Running {
+                    sim.step(at)?;
+                    moved = true;
+                }
             }
-            2 => {
-                sim.deliver_down(tape)?;
-            }
-            3 => {
-                sim.look(tape)?;
-            }
-            _ => {
-                sim.compile(tape)?;
+            moved |= sim.deliver_up(tape, &alloc)?;
+            moved |= sim.deliver_down(tape)?;
+            moved |= sim.look(tape, &alloc)?;
+            moved |= sim.compile(tape, &alloc)?;
+            if !moved {
+                break;
             }
         }
-    }
-    // Everything is carried and every thread runs to its end.
-    loop {
-        let mut moved = false;
-        for at in 0..THREADS {
-            if sim.threads[at].wait == Wait::Running {
-                sim.step(at)?;
-                moved = true;
-            }
+        for (at, thread) in sim.threads.iter().enumerate() {
+            oracle(thread.wait == Wait::Done, || format!("thread {at} was left waiting: {:?}", thread.wait))?;
         }
-        moved |= sim.deliver_up(tape)?;
-        moved |= sim.deliver_down(tape)?;
-        moved |= sim.look(tape)?;
-        moved |= sim.compile(tape)?;
-        if !moved {
-            break;
-        }
-    }
-    for (at, thread) in sim.threads.iter().enumerate() {
-        oracle(thread.wait == Wait::Done, || format!("thread {at} was left waiting: {:?}", thread.wait))?;
-    }
-    let reached: BTreeSet<(SlotId, CodeRef)> = sim.x_calls.iter().map(|(_, slot, code)| (*slot, *code)).collect();
-    oracle(reached.len() == 1, || format!("the callee was called through more than one slot or code: {reached:?}"))?;
-    oracle(reached.iter().all(|(_, code)| *code == record(X)), || format!("the callee's calls reached {reached:?}"))?;
-    let callers: BTreeSet<usize> = sim.x_calls.iter().map(|(at, ..)| *at).collect();
-    oracle(callers.len() == THREADS, || format!("only threads {callers:?} called the callee"))?;
-    let told: Vec<u32> = sim.symbols.keys().map(|slot| slot.0).collect();
-    let declared: Vec<u32> = (0..sim.parent.declared()).collect();
-    oracle(told == declared, || format!("the slots told, {told:?}, are not the slots declared, {declared:?}"))
+        let reached: BTreeSet<(SlotId, CodeRef)> = sim.x_calls.iter().map(|(_, slot, code)| (*slot, *code)).collect();
+        oracle(reached.len() == 1, || format!("the callee was called through more than one slot or code: {reached:?}"))?;
+        oracle(reached.iter().all(|(_, code)| *code == record(X)), || format!("the callee's calls reached {reached:?}"))?;
+        let callers: BTreeSet<usize> = sim.x_calls.iter().map(|(at, ..)| *at).collect();
+        oracle(callers.len() == THREADS, || format!("only threads {callers:?} called the callee"))?;
+        let told: Vec<u32> = sim.symbols.keys().map(|slot| slot.0).collect();
+        let declared: Vec<u32> = (0..sim.parent.declared()).collect();
+        oracle(told == declared, || format!("the slots told, {told:?}, are not the slots declared, {declared:?}"))
+    })
 }
 
 /// Expected: passes with no output.
@@ -474,51 +501,57 @@ fn a_new_callee_gets_one_slot_whichever_record_or_thread_names_it_first() {
 /// (X and A) declares nothing new. Expected: passes with no output.
 #[test]
 fn a_published_records_new_callee_gets_a_slot_once_whichever_asks_first() {
-    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, blaze_own::testing::heap().alloc()).expect("a parent");
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    parent.start(&[], &[], Nanos(0), &mut out).expect("the start");
-    out.clear();
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut parent = LinearGuard::new(
+            Parent::growing(&[], CONFIG, MOST_SLOTS, &alloc).expect("a parent"),
+            |p| p.free(&alloc),
+        );
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        parent.start(&[], &[], Nanos(0), &mut out).expect("the start");
+        out.clear();
 
-    parent.need_symbol(ThreadId(1), symbol(A), &Manifest, Nanos(0), &mut out).expect("A by symbol");
-    assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(A), slot: SlotId(0) }), "{out:?}");
-    out.clear();
-    parent.looked_named(SlotId(0), None, &Manifest, &mut out).expect("A is not in the store");
-    out.clear();
-    let a = targets(A);
-    parent
-        .compiled_named(SlotId(0), CompiledNamed::Record { code: record(A), targets: &a }, Nanos(1), &Manifest, &mut out)
-        .expect("A compiled");
-    let tell = out.iter().position(|it| *it == Effect::Declare { symbol: symbol(X), slot: SlotId(1) });
-    let publish = out.iter().position(|it| matches!(it, Effect::Publish { slot: SlotId(0), .. }));
-    assert!(matches!((tell, publish), (Some(tell), Some(publish)) if tell < publish), "{out:?}");
-    out.clear();
+        parent.need_symbol(ThreadId(1), symbol(A), &Manifest, Nanos(0), &alloc, &mut out).expect("A by symbol");
+        assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(A), slot: SlotId(0) }), "{out:?}");
+        out.clear();
+        parent.looked_named(SlotId(0), None, &Manifest, &alloc, &mut out).expect("A is not in the store");
+        out.clear();
+        let a = targets(A);
+        parent
+            .compiled_named(SlotId(0), CompiledNamed::Record { code: record(A), targets: &a }, Nanos(1), &Manifest, &alloc, &mut out)
+            .expect("A compiled");
+        let tell = out.iter().position(|it| *it == Effect::Declare { symbol: symbol(X), slot: SlotId(1) });
+        let publish = out.iter().position(|it| matches!(it, Effect::Publish { slot: SlotId(0), .. }));
+        assert!(matches!((tell, publish), (Some(tell), Some(publish)) if tell < publish), "{out:?}");
+        out.clear();
 
-    // A second thread asks for X by symbol: X's slot, told already, so nothing is told again.
-    parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), &mut out).expect("X by symbol");
-    assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
-    out.clear();
+        // A second thread asks for X by symbol: X's slot, told already, so nothing is told again.
+        parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), &alloc, &mut out).expect("X by symbol");
+        assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
+        out.clear();
 
-    // B's record names X too: B is declared (slot 2), X keeps slot 1.
-    parent.need_symbol(ThreadId(1), symbol(B), &Manifest, Nanos(3), &mut out).expect("B by symbol");
-    assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(B), slot: SlotId(2) }), "{out:?}");
-    out.clear();
-    let b = targets(B);
-    parent.looked_named(SlotId(2), Some(Named { fast: record(B), targets: &b, optimized: None }), &Manifest, &mut out).expect("B found");
-    assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
-    out.clear();
+        // B's record names X too: B is declared (slot 2), X keeps slot 1.
+        parent.need_symbol(ThreadId(1), symbol(B), &Manifest, Nanos(3), &alloc, &mut out).expect("B by symbol");
+        assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(B), slot: SlotId(2) }), "{out:?}");
+        out.clear();
+        let b = targets(B);
+        parent.looked_named(SlotId(2), Some(Named { fast: record(B), targets: &b, optimized: None }), &Manifest, &alloc, &mut out).expect("B found");
+        assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
+        out.clear();
 
-    // C names X and A: both declared already.
-    assert_eq!(parent.declare(function(C)), Ok(SlotId(3)));
-    assert_eq!(parent.declare(function(C)), Ok(SlotId(3)), "declare is idempotent per instance");
-    assert_eq!(parent.declare(function(X)), Ok(SlotId(1)));
-    assert_eq!(parent.declared(), 4);
+        // C names X and A: both declared already.
+        assert_eq!(parent.declare(function(C), &alloc), Ok(SlotId(3)));
+        assert_eq!(parent.declare(function(C), &alloc), Ok(SlotId(3)), "declare is idempotent per instance");
+        assert_eq!(parent.declare(function(X), &alloc), Ok(SlotId(1)));
+        assert_eq!(parent.declared(), 4);
 
-    // An instance declared with another code identity, and a symbol that names nothing.
-    let other = Function { instance: function(X).instance, code: CodeId(key(999)) };
-    assert_eq!(parent.declare(other), Err(crate::parent::Error::TwoCodes { instance: other.instance, slot: SlotId(1) }));
-    parent.need_symbol(ThreadId(3), symbol(U), &Manifest, Nanos(4), &mut out).expect("U by symbol");
-    assert_eq!(out.as_slice(), &[Effect::Unresolved { thread: ThreadId(3), symbol: symbol(U) }]);
-    assert_eq!(parent.declared(), 4, "an unresolved symbol declares nothing");
+        // An instance declared with another code identity, and a symbol that names nothing.
+        let other = Function { instance: function(X).instance, code: CodeId(key(999)) };
+        assert_eq!(parent.declare(other, &alloc), Err(crate::parent::Error::TwoCodes { instance: other.instance, slot: SlotId(1) }));
+        parent.need_symbol(ThreadId(3), symbol(U), &Manifest, Nanos(4), &alloc, &mut out).expect("U by symbol");
+        assert_eq!(out.as_slice(), &[Effect::Unresolved { thread: ThreadId(3), symbol: symbol(U) }]);
+        assert_eq!(parent.declared(), 4, "an unresolved symbol declares nothing");
+    });
 }
 
 #[test]

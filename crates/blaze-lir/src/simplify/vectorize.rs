@@ -28,7 +28,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 
 use super::{
     SimplifyError,
@@ -615,9 +615,9 @@ fn ptr_range_byte_len(view: &View<'_>, iv_init: u32, bound: u32) -> Option<u32> 
 /// Returns `true` when the loop's trip count (or byte span for `IvKind::Pointer`) is statically
 /// provably strictly below the minimum vectorized chunk (`min_iters` / `min_bytes`), so emitting
 /// a SIMD loop and runtime guard would only produce dead code.
-fn trip_count_provably_below<A: Allocator>(
+fn trip_count_provably_below(
     view: &View<'_>,
-    vi: &ValueInfo<A>,
+    vi: &ValueInfo<'_>,
     header: u32,
     iv_kind: IvKind,
     iv_init: u32,
@@ -1127,12 +1127,13 @@ fn is_reduction_op(op: Op, flags: Flags, elem_ty: Ty) -> bool {
     }
 }
 
-fn find_vectorizable_loop<A: Allocator + Copy>(
+fn find_vectorizable_loop<'id, A: Allocator + Copy>(
     view: &View<'_>,
     vec_bytes: u32,
-    vi: &mut Option<ValueInfo<A>>,
-    alloc: A,
+    #[blaze::consumes] vi: &mut Option<ValueInfo<'id>>,
+    balloc: &BrandedAlloc<'id, A>,
 ) -> Option<VecLoopPlan<A>> {
+    let alloc = *balloc.alloc();
     if view.head.ptr_bits != 64 {
         return None;
     }
@@ -2430,7 +2431,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
         if stores.iter().any(off_overflows) || loads.iter().any(off_overflows) {
             continue;
         }
-        let info = vi.get_or_insert_with(|| ValueInfo::analyze(*view, alloc));
+        let info = ValueInfo::get_or_analyze(vi, *view, balloc);
         if trip_count_provably_below(
             view,
             info,
@@ -2643,11 +2644,12 @@ struct PrefixScanPlan<A: Allocator> {
 /// exclusive, `IvKind::Pointer` or `IvKind::Counted`, `HeaderBody` or `SingleBlock`,
 /// `PreTerm::Jump` or `PreTerm::Br`) eligible for 8-way decoupled parallel prefix-scan
 /// transformation (`1` loop-carried `add` per 8 elements).
-fn find_prefix_scan_loop<A: Allocator + Copy>(
+fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
     view: &View<'_>,
-    vi: &mut Option<ValueInfo<A>>,
-    alloc: A,
+    #[blaze::consumes] vi: &mut Option<ValueInfo<'id>>,
+    balloc: &BrandedAlloc<'id, A>,
 ) -> Option<PrefixScanPlan<A>> {
+    let alloc = *balloc.alloc();
     if view.head.ptr_bits != 64 {
         return None;
     }
@@ -3162,7 +3164,7 @@ fn find_prefix_scan_loop<A: Allocator + Copy>(
         if ld_const_off.checked_add(max_delta).is_none() {
             continue;
         }
-        let info = vi.get_or_insert_with(|| ValueInfo::analyze(*view, alloc));
+        let info = ValueInfo::get_or_analyze(vi, *view, balloc);
         if trip_count_provably_below(
             view,
             info,
@@ -3606,9 +3608,18 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             stats: VectorizeStats::default(),
         });
     }
-    let mut vi: Option<ValueInfo<A>> = None;
-    let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &mut vi, alloc) else {
-        if let Some(scan_plan) = find_prefix_scan_loop(&view, &mut vi, alloc) {
+    let (vec_plan, scan_plan) = with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
+            LinearGuard::new(None, |v| v.drop_with(&balloc));
+        if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &mut *vi, &balloc) {
+            (Some(plan), None)
+        } else {
+            (None, find_prefix_scan_loop(&view, &mut *vi, &balloc))
+        }
+    });
+    let Some(plan) = vec_plan else {
+        if let Some(scan_plan) = scan_plan {
             return emit_prefix_scan_loop(&view, scan_plan, alloc);
         }
         return Ok(VectorizeOutput {
@@ -5191,7 +5202,11 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         body_insts: Vec<u32, A>,
     }
 
-    let mut vi: Option<ValueInfo<A>> = None;
+    const U32_FAST_MAX: u64 = 1u64 << 30;
+    let found: Option<(IvDivPlan<A>, bool)> = with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
+        LinearGuard::new(None, |v| v.drop_with(&balloc));
     let mut found: Option<IvDivPlan<A>> = None;
     for h in 1..blocks {
         let header = to_u32(h);
@@ -5440,7 +5455,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         }
 
         let iv_init = at(&pre_args, iv_pos);
-        let info = vi.get_or_insert_with(|| ValueInfo::analyze(view, alloc));
+        let info = ValueInfo::get_or_analyze(&mut *vi, view, &balloc);
         if trip_count_provably_below(
             &view,
             info,
@@ -5468,15 +5483,12 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         break;
     }
 
-    let Some(plan) = found else {
-        return Ok(VectorizeOutput { func: view.to_func_in(alloc), stats: VectorizeStats::default() });
-    };
+    let plan = found?;
 
     // Check whether the body DAG is provably non-overflowing and non-borrowing in `u32` for
     // `iv < 2^30` (over 1 billion iterations!) with additive `u64` reductions. If so, vectorize
     // 4x `<4 x i32>` = 16 elements/iter using `Op::Umulhi` (`umull.2d` + `umull2.2d` + `uzp2.4s`)
     // and widening pairwise accumulate (`uadalp.2d`)!
-    const U32_FAST_MAX: u64 = 1u64 << 30;
     let can_use_4xi32 = plan.reductions.iter().all(|r| r.op == Op::Add)
         && plan.div_sites.iter().all(|ds| ds.rshift >= 32 && ds.rshift < 64)
         && {
@@ -5644,8 +5656,14 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             128,
         )
     {
-        return Ok(VectorizeOutput { func: view.to_func_in(alloc), stats: VectorizeStats::default() });
+        return None;
     }
+    Some((plan, can_use_4xi32))
+    });
+
+    let Some((plan, can_use_4xi32)) = found else {
+        return Ok(VectorizeOutput { func: view.to_func_in(alloc), stats: VectorizeStats::default() });
+    };
 
     const UNROLL: usize = 4; // 4 x <4 x i32> = 16 iters/iter (fast) or 4 x <2 x i64> = 8 iters/iter!
     let (Some(vec_ty), Some(vec32_ty)) = (

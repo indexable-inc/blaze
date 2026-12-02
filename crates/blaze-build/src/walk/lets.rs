@@ -39,7 +39,7 @@ use crate::BuildError;
 
 pub(super) mod scope;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether `if` condition `cond` holds a `let`: alone or as a link of an `&&` chain.
     pub(super) fn cond_has_let(&self, cond: ExprId) -> Result<bool, BuildError> {
         let mut todo: Vec<ExprId, A> = Vec::new_in(self.alloc);

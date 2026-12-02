@@ -48,7 +48,7 @@ use core::{
 };
 
 use crate::{
-    Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, Soa, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
+    Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
     ThinStr, ThinVec, Vec, VecDeque, brand::Arena,
 };
 #[cfg(test)]
@@ -1042,8 +1042,6 @@ pub type ASortedSet<'a, T> = SortedSet<T, Alloc<'a>>;
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
 /// A [`BTreeSet`] over the handle.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;
-/// A [`Soa`] over the handle; a table made by `soa!` is `Rows<Alloc<'a>>`.
-pub type ASoa<'a, C> = Soa<C, Alloc<'a>>;
 /// A [`Lists`] over the handle: rows of `T` in one item array and one array of row ends.
 pub type ALists<'a, T> = Lists<T, Alloc<'a>>;
 /// A [`Texts`] over the handle: short strings in one byte buffer.

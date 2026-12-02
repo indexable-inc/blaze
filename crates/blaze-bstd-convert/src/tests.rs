@@ -598,7 +598,7 @@ mod ffi {
     assert!(c_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{c_toml}");
     assert!(c_toml.contains("sources = [\"vendor/zstd/zstd.c\"]"), "sources added:\n{c_toml}");
     assert!(
-        blaze_toml::Document::parse_in(c_toml, blaze_toml::Limits::CARGO, heap()).is_ok(),
+        blaze_toml::Document::with_parsed(c_toml, blaze_toml::Limits::CARGO, heap(), |_| ()).is_ok(),
         "C Cargo.toml valid:\n{c_toml}"
     );
 
@@ -618,7 +618,7 @@ mod ffi {
     assert!(cpp_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{cpp_toml}");
     assert!(cpp_toml.contains("std = \"c++20\""), "std = c++20 in toml:\n{cpp_toml}");
     assert!(
-        blaze_toml::Document::parse_in(cpp_toml, blaze_toml::Limits::CARGO, heap()).is_ok(),
+        blaze_toml::Document::with_parsed(cpp_toml, blaze_toml::Limits::CARGO, heap(), |_| ()).is_ok(),
         "C++ Cargo.toml valid:\n{cpp_toml}"
     );
 }

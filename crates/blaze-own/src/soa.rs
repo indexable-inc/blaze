@@ -1755,6 +1755,26 @@ macro_rules! soa {
                 self.raw.clear_with(alloc, |cols, a| f($Row::__from_columns(cols), a));
             }
 
+            pub fn retain<A: $crate::soa::Allocator>(
+                #[blaze::consumes] &mut self,
+                alloc: &$crate::BrandedAlloc<'id, A>,
+                mut keep: impl FnMut($Ref<'_>) -> bool,
+            ) {
+                self.raw.retain(alloc, |rows, row| {
+                    rows.get(row).is_some_and(|columns| keep($Ref::__from_columns(columns)))
+                });
+            }
+
+            pub fn sort_by_key<K: Ord, A: $crate::soa::Allocator>(
+                #[blaze::consumes] &mut self,
+                alloc: &$crate::BrandedAlloc<'id, A>,
+                mut key: impl FnMut($Ref<'_>) -> K,
+            ) {
+                self.raw.sort_by_key(alloc, |rows, row| {
+                    rows.get(row).map(|columns| key($Ref::__from_columns(columns)))
+                });
+            }
+
             pub fn iter(
                 &self,
             ) -> impl ::core::iter::DoubleEndedIterator<Item = $Ref<'_>> + ::core::iter::ExactSizeIterator {
@@ -1838,6 +1858,23 @@ macro_rules! soa {
                     new_len,
                     row.__into_columns(),
                 );
+            }
+
+            pub fn try_resize<A: $crate::soa::Allocator>(
+                #[blaze::consumes] &mut self,
+                alloc: &$crate::BrandedAlloc<'id, A>,
+                new_len: usize,
+                row: $Row,
+            ) -> ::core::result::Result<(), $crate::AllocFailure>
+            where
+                $crate::UnmanagedSoa<'id, ($($ty,)+)>: $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>,
+            {
+                <$crate::UnmanagedSoa<'id, ($($ty,)+)> as $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>>::try_resize(
+                    &mut self.raw,
+                    alloc,
+                    new_len,
+                    row.__into_columns(),
+                )
             }
 
             $(
@@ -2095,6 +2132,26 @@ macro_rules! soa {
                 self.raw.drop_elements();
             }
 
+            pub fn retain<A: $crate::soa::Allocator>(
+                &mut self,
+                arena: &$crate::BrandedBump<'a, A>,
+                mut keep: impl FnMut($Ref<'_>) -> bool,
+            ) {
+                self.raw.retain(arena, |rows, row| {
+                    rows.get(row).is_some_and(|columns| keep($Ref::__from_columns(columns)))
+                });
+            }
+
+            pub fn sort_by_key<K: Ord, A: $crate::soa::Allocator>(
+                &mut self,
+                arena: &$crate::BrandedBump<'a, A>,
+                mut key: impl FnMut($Ref<'_>) -> K,
+            ) {
+                self.raw.sort_by_key(arena, |rows, row| {
+                    rows.get(row).map(|columns| key($Ref::__from_columns(columns)))
+                });
+            }
+
             pub fn iter(
                 &self,
             ) -> impl ::core::iter::DoubleEndedIterator<Item = $Ref<'_>> + ::core::iter::ExactSizeIterator {
@@ -2172,6 +2229,23 @@ macro_rules! soa {
                     new_len,
                     row.__into_columns(),
                 );
+            }
+
+            pub fn try_resize<A: $crate::soa::Allocator>(
+                &mut self,
+                arena: &$crate::BrandedBump<'a, A>,
+                new_len: usize,
+                row: $Row,
+            ) -> ::core::result::Result<(), $crate::AllocFailure>
+            where
+                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>,
+            {
+                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_resize(
+                    &mut self.raw,
+                    arena,
+                    new_len,
+                    row.__into_columns(),
+                )
             }
 
             $(
@@ -2734,9 +2808,11 @@ mod tests {
 
     #[test]
     fn soa_macro_binds_directly_in_with_soa_cols_with_bit_col() {
-        let arena = Inline::<2048>::new();
-        let mut entries = Entries::from_elem_in(Entry { big: 10, tag: 2, unit: () }, 5, &arena);
-        let mut active = crate::BitCol::from_elem_in(false, 5, &arena);
+        let inline = Inline::<2048>::new();
+        let erased = crate::Erased::new(&inline);
+        let arena = crate::Arena::of_frame(&erased);
+        let mut entries = Entries::from_elem_in(Entry { big: 10, tag: 2, unit: () }, 5, &inline);
+        let mut active = crate::FrameBitCol::from_elem_in(&arena, false, 5);
 
         let updated = with_soa_cols!(
             |len|
@@ -2777,7 +2853,7 @@ mod tests {
         assert_eq!(active_sum, Ok(28));
 
         // Lifetime-parameterized `soa!` also binds directly in `with_soa_cols!`.
-        let mut named = Nameds::from_elem_in(Named { name: "x", weight: 5 }, 3, &arena);
+        let mut named = Nameds::from_elem_in(Named { name: "x", weight: 5 }, 3, &inline);
         let total_w = with_soa_cols!(
             |len|
             mut ns = &mut named

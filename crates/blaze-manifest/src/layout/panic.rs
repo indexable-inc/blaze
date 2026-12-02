@@ -97,51 +97,50 @@ impl core::error::Error for PanicError<'_> {}
 /// `inherits` in the root profile, a `panic` in a package override, or a `profile`,
 /// `profile.<name>` or `panic` of the wrong kind is refused naming the manifest and the key.
 pub fn panic_strategy<'a>(text: &str, id: ManifestId, path: &str, profile: BuiltinProfile, alloc: Alloc<'a>) -> Result<ProfilePanic, PanicError<'a>> {
-    let doc = match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => doc,
-        Err(error) => return Err(PanicError::Layout(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })),
-    };
-    let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
-    let manifest = || String::from_str_in(path, alloc);
-    let name = profile.name();
-    let Some(profiles) = doc.root().get("profile") else {
-        return Ok(ProfilePanic::Unwind);
-    };
-    if profiles.kind() != Kind::Table {
-        return Err(PanicError::Layout(LayoutError::Expected { at: at(profiles.span()), key: "profile", kind: "a table" }));
-    }
-    let Some(table) = profiles.get(name) else {
-        return Ok(ProfilePanic::Unwind);
-    };
-    if table.kind() != Kind::Table {
-        return Err(PanicError::Layout(LayoutError::Expected { at: at(table.span()), key: "profile.<name>", kind: "a table" }));
-    }
-    if let Some(inherits) = table.get("inherits") {
-        return Err(PanicError::InheritsInRoot { manifest: manifest(), profile: name, at: at(inherits.span()) });
-    }
-    if let Some(packages) = table.get("package") {
-        if packages.kind() != Kind::Table {
-            return Err(PanicError::Layout(LayoutError::Expected { at: at(packages.span()), key: "profile.<name>.package", kind: "a table" }));
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
+        let manifest = || String::from_str_in(path, alloc);
+        let name = profile.name();
+        let Some(profiles) = doc.root().get("profile") else {
+            return Ok(ProfilePanic::Unwind);
+        };
+        if profiles.kind() != Kind::Table {
+            return Err(PanicError::Layout(LayoutError::Expected { at: at(profiles.span()), key: "profile", kind: "a table" }));
         }
-        for package in packages.children() {
-            if let Some(panic) = package.get("panic") {
-                return Err(PanicError::InPackageOverride {
-                    manifest: manifest(),
-                    profile: name,
-                    package: String::from_str_in(package.key(), alloc),
-                    at: at(panic.span()),
-                });
+        let Some(table) = profiles.get(name) else {
+            return Ok(ProfilePanic::Unwind);
+        };
+        if table.kind() != Kind::Table {
+            return Err(PanicError::Layout(LayoutError::Expected { at: at(table.span()), key: "profile.<name>", kind: "a table" }));
+        }
+        if let Some(inherits) = table.get("inherits") {
+            return Err(PanicError::InheritsInRoot { manifest: manifest(), profile: name, at: at(inherits.span()) });
+        }
+        if let Some(packages) = table.get("package") {
+            if packages.kind() != Kind::Table {
+                return Err(PanicError::Layout(LayoutError::Expected { at: at(packages.span()), key: "profile.<name>.package", kind: "a table" }));
+            }
+            for package in packages.children() {
+                if let Some(panic) = package.get("panic") {
+                    return Err(PanicError::InPackageOverride {
+                        manifest: manifest(),
+                        profile: name,
+                        package: String::from_str_in(package.key(), alloc),
+                        at: at(panic.span()),
+                    });
+                }
             }
         }
-    }
-    let Some(item) = table.get("panic") else {
-        return Ok(ProfilePanic::Unwind);
-    };
-    match item.as_str() {
-        Some("unwind") => Ok(ProfilePanic::Unwind),
-        Some("abort") => Ok(ProfilePanic::Abort),
-        Some("immediate-abort") => Err(PanicError::ImmediateAbort { manifest: manifest(), profile: name, at: at(item.span()) }),
-        Some(written) => Err(PanicError::Unknown { manifest: manifest(), profile: name, written: String::from_str_in(written, alloc), at: at(item.span()) }),
-        None => Err(PanicError::Layout(LayoutError::Expected { at: at(item.span()), key: "profile.<name>.panic", kind: "a string" })),
-    }
+        let Some(item) = table.get("panic") else {
+            return Ok(ProfilePanic::Unwind);
+        };
+        match item.as_str() {
+            Some("unwind") => Ok(ProfilePanic::Unwind),
+            Some("abort") => Ok(ProfilePanic::Abort),
+            Some("immediate-abort") => Err(PanicError::ImmediateAbort { manifest: manifest(), profile: name, at: at(item.span()) }),
+            Some(written) => Err(PanicError::Unknown { manifest: manifest(), profile: name, written: String::from_str_in(written, alloc), at: at(item.span()) }),
+            None => Err(PanicError::Layout(LayoutError::Expected { at: at(item.span()), key: "profile.<name>.panic", kind: "a string" })),
+        }
+    })
+    .map_err(|error| PanicError::Layout(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }))?
 }

@@ -46,9 +46,12 @@
 
 pub mod declare;
 
+use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{ADeque, ASortedMap, AVec, Alloc, SortedMap, Vec, VecDeque, soa};
+use blaze_own::{
+    ADeque, ASortedMap, AVec, Alloc, BrandedAlloc, DropWith, SortedMap, Vec, VecDeque, soa,
+};
 
 pub use self::declare::{CompiledNamed, Named, NamedOptimized, Resolve};
 pub use crate::first_call::Symbol;
@@ -288,6 +291,7 @@ enum Asker {
 }
 
 soa! {
+    unmanaged
     /// One slot as the parent keeps it: the function it runs, its code's state, and the hooks
     /// the viewer asked for. By columns: the clock's pass reads `states` alone.
     struct Row, Rows, RowRef {
@@ -298,11 +302,12 @@ soa! {
 }
 
 /// One program's parent. See the module's documentation.
-pub struct Parent<'a> {
+#[blaze::linear]
+pub struct Parent<'id, 'a> {
     alloc: Alloc<'a>,
     config: Config,
     /// A row a slot, by columns ([`Row`]).
-    table: Rows<Alloc<'a>>,
+    table: Rows<'id>,
     /// Each instance's code identity, sorted once at the start and never inserted into.
     ids: ASortedMap<'a, InstanceKey, CodeId>,
     /// Who waits for which slot, in the order they asked.
@@ -325,15 +330,19 @@ pub struct Parent<'a> {
     pub(crate) plant: Plant,
 }
 
-impl Identities for Parent<'_> {
+impl Identities for Parent<'_, '_> {
     fn code_id(&self, instance: InstanceKey) -> Option<CodeId> {
         self.ids.get(&instance).copied()
     }
 }
 
-impl<'a> Parent<'a> {
+impl<'id, 'a> Parent<'id, 'a> {
     /// The parent of a program whose slots run `functions`, in `alloc`.
-    pub fn new(functions: &[Function], config: Config, alloc: Alloc<'a>) -> Result<Parent<'a>, Error> {
+    pub fn new(
+        functions: &[Function],
+        config: Config,
+        alloc: &BrandedAlloc<'id, Alloc<'a>>,
+    ) -> Result<Parent<'id, 'a>, Error> {
         if config.workers < 2 {
             return Err(Error::Config {
                 what: "fewer than 2 workers: none would be kept for a thread's own function",
@@ -343,29 +352,30 @@ impl<'a> Parent<'a> {
         if config.compile_bound.0 == 0 || config.most_waiters == 0 {
             return Err(Error::Config { what: "a bound of 0", value: 0 });
         }
+        let raw = *alloc.alloc();
         let n = functions.len();
-        let mut table = Rows::with_capacity_in(n, alloc);
-        for function in functions {
-            table.push(Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
-        }
-        let mut pairs = Vec::with_capacity_in(n, alloc);
+        let mut pairs = Vec::with_capacity_in(n, raw);
         pairs.extend(functions.iter().map(|function| (function.instance, function.code)));
         pairs.sort_unstable_by_key(|(instance, _)| *instance);
         let ids = SortedMap::from_sorted(pairs)
             .map_err(|twice| Error::Config { what: "two slots run one instance", value: twice.at as u64 })?;
-        let names = declare::Names::new(functions, alloc);
+        let mut table = Rows::with_capacity_in(alloc, n);
+        for function in functions {
+            table.push(alloc, Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
+        }
+        let names = declare::Names::new(functions, raw);
         Ok(Parent {
             names,
             config,
             table,
             ids,
-            waiters: Vec::new_in(alloc),
-            queues: [VecDeque::new_in(alloc), VecDeque::new_in(alloc), VecDeque::new_in(alloc)],
-            making: SortedMap::new_in(alloc),
-            placed: Vec::new_in(alloc),
-            image: Vec::new_in(alloc),
+            waiters: Vec::new_in(raw),
+            queues: [VecDeque::new_in(raw), VecDeque::new_in(raw), VecDeque::new_in(raw)],
+            making: SortedMap::new_in(raw),
+            placed: Vec::new_in(raw),
+            image: Vec::new_in(raw),
             warmed: false,
-            alloc,
+            alloc: raw,
             running: 0,
             running_background: 0,
             start: Start::NotYet,
@@ -841,5 +851,19 @@ impl<'a> Parent<'a> {
                 out.push(Effect::Say(RunEvent::Compiling { function: key.function }));
             }
         }
+    }
+
+    /// Consumes the parent, freeing its slot table in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.table.free(alloc);
+    }
+}
+
+impl<'b, 'id, 'a, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for Parent<'id, 'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'b BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }

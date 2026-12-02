@@ -8,7 +8,7 @@
 //! The result of dereferencing an expression with type `Box<T>` ...".
 #![blaze::sans_io]
 
-use blaze_own::{Soa, Vec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use core::alloc::Allocator;
 
 use crate::bits::{self, BitWorklist, BlockBits};
@@ -446,7 +446,12 @@ pub fn inits<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Res
     }
     // Compute RPO of basic blocks reachable from `eb` via iterative DFS.
     // Single SoA slab holds `(rpo_buf, rank, seen)` for all `nb` blocks.
-    let mut block_rpo: Soa<(u32, u32, u8), A> = Soa::from_elem_in((0u32, u32::MAX, 0u8), nb, alloc);
+    with_brand(|brand| -> Result<Inits<A>, Bound> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut block_rpo = LinearGuard::new(
+        UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (0u32, u32::MAX, 0u8), nb),
+        move |s| s.free(&balloc),
+    );
     let (rpo_buf, rank, seen) = block_rpo.columns_mut();
     let mut k = 0usize;
     let mut dfs = Vec::with_capacity_in(nb, alloc);
@@ -480,7 +485,10 @@ pub fn inits<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Res
     }
 
     let w = init.words();
-    let mut cur: Soa<(u64, u64), A> = Soa::from_elem_in((0u64, 0u64), w, alloc);
+    let mut cur = LinearGuard::new(
+        UnmanagedSoa::<(u64, u64)>::from_elem_in(&balloc, (0u64, 0u64), w),
+        move |s| s.free(&balloc),
+    );
     let (cur_init, cur_uninit) = cur.columns_mut();
     let mut worklist = BitWorklist::new_in(k, alloc);
     worklist.push(rank[eb] as usize);
@@ -526,6 +534,7 @@ pub fn inits<A: Allocator + Copy>(flow: &Flow<A>, plant: Plant, alloc: A) -> Res
         });
     }
     Ok(Inits { init, uninit, reached, subtrees, local_mods })
+    })
 }
 
 /// `q`, a prefix of `q` or a part of `q` may be uninitialized in `uninit`.

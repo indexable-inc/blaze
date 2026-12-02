@@ -42,7 +42,7 @@ use super::{V, Walk, malformed, unsupported};
 use crate::BuildError;
 use crate::data::{DataRead, DataTarget};
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the checker listed borrow `e` as promoted (`Checked::promoted`, sorted).
     pub(super) fn is_promoted(&self, e: ExprId) -> bool {
         self.checked.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok()

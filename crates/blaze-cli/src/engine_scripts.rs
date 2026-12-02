@@ -22,7 +22,7 @@
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, SharedAlloc, Soa, Vec};
+use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
 use blaze_unit_graph::UnitId;
 use blaze_world::Side;
 use bstd::cx::Cx;
@@ -2230,7 +2230,7 @@ const NR_UNSETTLED: u8 = 1 << 2;
 struct NamesReadiness<'s> {
     initialized: bool,
     /// Per-crate `(deps_left, flags)` in one SoA slab (`NR_SELF_UNSETTLED | NR_IN_FLIGHT | NR_UNSETTLED`).
-    states: Soa<(u32, u8), &'s Frame>,
+    states: FrameSoa<'s, (u32, u8)>,
     /// Each `(crate_idx, producer_name)` where `producer_name` is `Kind::Script` or `Kind::MacroModule`.
     script_blocked: Vec<(usize, Name), &'s Frame>,
     just_finished: Vec<usize, &'s Frame>,
@@ -2245,7 +2245,7 @@ impl<'s> NamesReadiness<'s> {
     fn new(frame: &'s Frame) -> Self {
         Self {
             initialized: false,
-            states: Soa::new_in(frame),
+            states: FrameSoa::new(),
             script_blocked: Vec::new_in(frame),
             just_finished: Vec::new_in(frame),
             need_check: Vec::new_in(frame),
@@ -2315,6 +2315,7 @@ impl<'s> NamesReadiness<'s> {
     /// Initializes once in O(V + E) or resolves script/early-cutoff checks using `unsettled_fn`.
     fn sync_with_engine(
         &mut self,
+        arena: &Arena<'s>,
         names: &NamesStage<'_>,
         scripts: &ScriptsStage<'_>,
         dag: &crate::engine_names::NamesDag<'_>,
@@ -2328,7 +2329,7 @@ impl<'s> NamesReadiness<'s> {
 
         if !self.initialized {
             let count = dag.len();
-            self.states.resize(count, (0, 0));
+            self.states.resize(arena, count, (0, 0));
             self.script_blocked.clear();
             self.ready_pending = 0;
             for u in 0..count {
@@ -2573,10 +2574,11 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             self.script_reads.clear();
             self.names_readiness.asked_ready.clear();
             let mut synced = false;
+            let jobs_arena = self.scripts.jobs.arena();
             let phase = engine.next_phase_in(Stage::Names, &mut |name, pending| {
                 if let Some(dag) = names.dag() {
                     if !synced {
-                        self.names_readiness.sync_with_engine(names, scripts, dag, pending, &mut self.script_reads);
+                        self.names_readiness.sync_with_engine(&jobs_arena, names, scripts, dag, pending, &mut self.script_reads);
                         synced = true;
                     }
                     let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(name.subject)) else {
@@ -2776,8 +2778,9 @@ mod readiness_tests {
         let dag = crate::engine_names::build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic");
 
         // Cold build: all 5 crates initially pending.
+        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(5, (0, NR_SELF_UNSETTLED));
+        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = 0u32;
@@ -2900,8 +2903,9 @@ mod readiness_tests {
         let mm_both = Name::new(Kind::MacroModule, ContentId::of("readiness-mm", b"pm_with_script"));
         let script_both = Name::new(Kind::Script, ContentId::of("readiness-script", b"pm_with_script"));
 
+        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(5, (0, NR_SELF_UNSETTLED));
+        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
         r.states.column_mut::<0>()[1] = 1;
         r.script_blocked.push((1, mm_pm));
         r.states.column_mut::<0>()[3] = 2;

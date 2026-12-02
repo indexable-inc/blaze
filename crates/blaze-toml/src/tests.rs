@@ -10,7 +10,7 @@ use core::fmt;
 use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, String};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String, with_brand};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -24,15 +24,15 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn parse(text: &str) -> Document<'_, Alloc<'static>> {
-    match Document::parse_in(text, Limits::CARGO, heap()) {
-        Ok(doc) => doc,
+fn with_doc<R>(text: &str, f: impl for<'id> FnOnce(&Document<'_, 'id>) -> R) -> R {
+    match Document::with_parsed(text, Limits::CARGO, heap(), f) {
+        Ok(value) => value,
         Err(error) => panic!("{text:?}: {}", error.display(text)),
     }
 }
 
 fn lower(text: &str) -> Value<Alloc<'static>> {
-    parse(text).to_value_in(heap())
+    with_doc(text, |doc| doc.to_value_in(heap()))
 }
 
 fn refused(text: &str) -> Error {
@@ -40,8 +40,8 @@ fn refused(text: &str) -> Error {
 }
 
 fn refused_in(text: &str, limits: Limits) -> Error {
-    match Document::parse_in(text, limits, heap()) {
-        Ok(doc) => panic!("{text:?} read as {:?}", doc.to_value_in(heap())),
+    match Document::with_parsed(text, limits, heap(), |doc| doc.to_value_in(heap())) {
+        Ok(value) => panic!("{text:?} read as {value:?}"),
         Err(error) => error,
     }
 }
@@ -97,9 +97,10 @@ k = 2
         "products": [{"name": "a"}, {"name": "b", "sub": {"x": 1}, "more": {"k": 2}}]
     });
     assert_eq!(lower(text), expected);
-    let doc = parse(text);
-    let keys: StdVec<&str> = doc.root().children().map(|item| item.key()).collect();
-    assert_eq!(keys[..3], ["title", "num", "fl"], "the text's order");
+    with_doc(text, |doc| {
+        let keys: StdVec<&str> = doc.root().children().map(|item| item.key()).collect();
+        assert_eq!(keys[..3], ["title", "num", "fl"], "the text's order");
+    });
     assert_eq!(lower("n = nan").get("n").and_then(Value::as_f64).map(f64::is_nan), Some(true));
     assert_eq!(lower("a = 9223372036854775807\nb = -9223372036854775808"), value!(in heap(); {"a": i64::MAX, "b": i64::MIN}));
     assert_eq!(lower(""), value!(in heap(); {}));
@@ -109,15 +110,19 @@ k = 2
 
 #[test]
 fn datetimes_are_typed_and_checked() {
-    let doc = parse("odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60");
-    let shown: StdVec<StdString> =
-        doc.root().children().map(|item| item.as_datetime().map(Datetime::to_string).unwrap()).collect();
-    assert_eq!(
-        shown,
-        ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
+    with_doc(
+        "odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60",
+        |doc| {
+            let shown: StdVec<StdString> =
+                doc.root().children().map(|item| item.as_datetime().map(Datetime::to_string).unwrap()).collect();
+            assert_eq!(
+                shown,
+                ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
+            );
+            assert_eq!(doc.root().get("ld").unwrap().kind(), Kind::Datetime);
+            assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&value!(in heap(); "00:32:00.5")), "lowered as RFC 3339 text");
+        },
     );
-    assert_eq!(doc.root().get("ld").unwrap().kind(), Kind::Datetime);
-    assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&value!(in heap(); "00:32:00.5")), "lowered as RFC 3339 text");
     assert_eq!(refused("a = 2026-02-29"), Error { at: 4, what: What::NoSuchDatetime });
     assert_eq!(refused("a = 2026-04-31"), Error { at: 4, what: What::NoSuchDatetime });
     assert_eq!(refused("a = 24:00:00"), Error { at: 4, what: What::NoSuchDatetime });
@@ -174,7 +179,7 @@ fn refusals_name_the_byte_and_the_first_place() {
 #[test]
 fn bounds_are_parameters_and_refused() {
     let limits = Limits { most_depth: 2, ..Limits::CARGO };
-    assert!(Document::parse_in("a = [[1]]", limits, heap()).is_ok());
+    assert!(Document::with_parsed("a = [[1]]", limits, heap(), |_| ()).is_ok());
     assert_eq!(refused_in("a = [[[1]]]", limits), Error { at: 6, what: What::TooDeep { most: 2 } });
     assert_eq!(refused_in("a = [{ b = [1] }]", limits), Error { at: 11, what: What::TooDeep { most: 2 } });
     let limits = Limits { most_nodes: 2, ..Limits::CARGO };
@@ -184,7 +189,7 @@ fn bounds_are_parameters_and_refused() {
     let long = ["k"; MOST_KEY_PARTS + 1].join(".");
     assert_eq!(refused(&format!("{long} = 1")).what, What::KeyTooLong { most: MOST_KEY_PARTS });
     let most = ["k"; MOST_KEY_PARTS].join(".");
-    assert!(Document::parse_in(&format!("{most} = 1"), Limits::CARGO, heap()).is_ok());
+    assert!(Document::with_parsed(&format!("{most} = 1"), Limits::CARGO, heap(), |_| ()).is_ok());
 }
 
 #[test]
@@ -194,7 +199,7 @@ fn a_key_twice_is_refused_in_every_table_form() {
     assert_eq!(refused("[[t]]\nx = 1\nx = 2").what, What::Duplicate { first: 6 });
     assert_eq!(refused("[t]\n\"x\" = 1\n'x' = 2").what, What::Duplicate { first: 4 });
     // One key per element of an array of tables: the same key in the next element is no twice.
-    assert!(Document::parse_in("[[t]]\nx = 1\n[[t]]\nx = 2", Limits::CARGO, heap()).is_ok());
+    assert!(Document::with_parsed("[[t]]\nx = 1\n[[t]]\nx = 2", Limits::CARGO, heap(), |_| ()).is_ok());
 }
 
 /// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
@@ -224,14 +229,13 @@ fn deep_nesting_reads_lowers_writes_and_drops_in_a_small_stack() {
         small_stack(move || {
             let inner = nested_toml(n);
             let text = format!("a = {inner}\n");
-            let doc = Document::parse_in(&text, limits, heap()).unwrap();
-            let value = doc.to_value_in(heap());
+            let value = Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())).unwrap();
             let mut out = String::new_in(heap());
             write_inline(value.get("a").unwrap(), &mut out).unwrap();
             assert_eq!(out.as_str(), inner, "write(lower(read(text))) is the text");
             let mut document = String::new_in(heap());
             write_document(value.as_map().unwrap(), &mut document, DocumentOptions::CARGO).unwrap();
-            let again = Document::parse_in(document.as_str(), limits, heap()).unwrap().to_map_in(heap());
+            let again = Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())).unwrap();
             let mut out = String::new_in(heap());
             write_inline(again.get("a").unwrap(), &mut out).unwrap();
             assert_eq!(out.as_str(), inner, "the document written reads back the same");
@@ -239,7 +243,6 @@ fn deep_nesting_reads_lowers_writes_and_drops_in_a_small_stack() {
             assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
             drop(value);
             drop(again);
-            drop(doc);
         });
     }
 }
@@ -247,19 +250,20 @@ fn deep_nesting_reads_lowers_writes_and_drops_in_a_small_stack() {
 #[test]
 fn spans_are_the_text_as_written() {
     let text = "[package]\nname = \"x\" # c\n\"a b\".c = 'y'\n[dependencies]\nserde = { version = \"1\" }\n";
-    let doc = parse(text);
-    let package = doc.root().get("package").unwrap();
-    assert_eq!(&text[package.span()], "[package]");
-    assert_eq!(package.origin(), Origin::Header);
-    let name = package.get("name").unwrap();
-    assert_eq!((&text[name.key_span()], &text[name.span()]), ("name", "\"x\""));
-    assert_eq!(name.line_col(), (2, 8));
-    let ab = package.get("a b").unwrap();
-    assert_eq!((&text[ab.key_span()], ab.origin()), ("\"a b\"", Origin::Dotted));
-    assert_eq!(ab.get("c").unwrap().as_str(), Some("y"));
-    let serde = doc.root().get("dependencies").unwrap().get("serde").unwrap();
-    assert_eq!((&text[serde.span()], serde.origin()), ("{ version = \"1\" }", Origin::Inline));
-    assert_eq!(serde.parent().map(|p| p.key()), Some("dependencies"));
+    with_doc(text, |doc| {
+        let package = doc.root().get("package").unwrap();
+        assert_eq!(&text[package.span()], "[package]");
+        assert_eq!(package.origin(), Origin::Header);
+        let name = package.get("name").unwrap();
+        assert_eq!((&text[name.key_span()], &text[name.span()]), ("name", "\"x\""));
+        assert_eq!(name.line_col(), (2, 8));
+        let ab = package.get("a b").unwrap();
+        assert_eq!((&text[ab.key_span()], ab.origin()), ("\"a b\"", Origin::Dotted));
+        assert_eq!(ab.get("c").unwrap().as_str(), Some("y"));
+        let serde = doc.root().get("dependencies").unwrap().get("serde").unwrap();
+        assert_eq!((&text[serde.span()], serde.origin()), ("{ version = \"1\" }", Origin::Inline));
+        assert_eq!(serde.parent().map(|p| p.key()), Some("dependencies"));
+    });
 }
 
 #[test]
@@ -299,26 +303,32 @@ path = "src/a.rs"
         Some(&value!(in heap(); {"opt-level": 3}))
     );
     assert_eq!(v.get("bin"), Some(&value!(in heap(); [{"name": "a", "path": "src/a.rs"}])));
-    let doc = parse(text);
-    let edit = Edit::new_in(&doc, heap());
-    assert_eq!(edit.finish().unwrap().as_str(), text, "no edits: byte for byte");
+    with_doc(text, |doc| {
+        let edit = Edit::new_in(doc, heap());
+        assert_eq!(edit.finish().unwrap().as_str(), text, "no edits: byte for byte");
+    });
 }
 
 #[test]
 fn this_workspace_manifest_reads_and_round_trips_untouched() {
     let text = include_str!("../../../Cargo.toml");
-    let doc = parse(text);
-    let members = doc.root().get("workspace").and_then(|w| w.get("members")).unwrap();
-    assert!(members.is_array() && !members.is_empty());
-    assert_eq!(Edit::new_in(&doc, heap()).finish().unwrap().as_str(), text);
+    with_doc(text, |doc| {
+        let members = doc.root().get("workspace").and_then(|w| w.get("members")).unwrap();
+        assert!(members.is_array() && !members.is_empty());
+        assert_eq!(Edit::new_in(doc, heap()).finish().unwrap().as_str(), text);
+    });
 }
 
-fn edited(text: &str, edit: impl FnOnce(&Document<'_, Alloc<'static>>, &mut Edit<'_, '_, Alloc<'static>, Alloc<'static>>)) -> StdString {
-    let doc = parse(text);
-    let mut e = Edit::new_in(&doc, heap());
-    edit(&doc, &mut e);
-    let out = e.finish().unwrap().as_str().to_string();
-    let _ = parse(&out);
+fn edited(
+    text: &str,
+    edit: impl for<'d, 't, 'id> FnOnce(&'d Document<'t, 'id>, &mut Edit<'d, 't, 'id, Alloc<'static>>),
+) -> StdString {
+    let out = with_doc(text, |doc| {
+        let mut e = Edit::new_in(doc, heap());
+        edit(doc, &mut e);
+        e.finish().unwrap().as_str().to_string()
+    });
+    with_doc(&out, |_| ());
     out
 }
 
@@ -462,37 +472,41 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
     assert_eq!(removed(bins, &["bin", "1"]), "[[bin]]\nname = \"a\"\n[lib]\n");
     assert_eq!(removed(bins, &["bin"]), "[lib]\n");
 
-    let doc = parse("x = [1, 2]\ny = { a.b = 1 }\n");
-    let mut e = Edit::new_in(&doc, heap());
-    let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
-    let root = doc.root();
-    assert!(matches!(what(e.remove(root)), EditWhat::NotEditable { origin: Origin::Header }));
-    assert!(matches!(what(e.remove(root.get("x").unwrap().at(0).unwrap())), EditWhat::NotEditable { origin: Origin::Value }));
-    let a = root.get("y").unwrap().get("a").unwrap();
-    assert!(matches!(what(e.remove(a)), EditWhat::NotEditable { origin: Origin::Dotted }));
-    assert!(matches!(what(e.remove(a.get("b").unwrap())), EditWhat::NotEditable { origin: Origin::Dotted }));
+    with_doc("x = [1, 2]\ny = { a.b = 1 }\n", |doc| {
+        let mut e = Edit::new_in(doc, heap());
+        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
+        let root = doc.root();
+        assert!(matches!(what(e.remove(root)), EditWhat::NotEditable { origin: Origin::Header }));
+        assert!(matches!(what(e.remove(root.get("x").unwrap().at(0).unwrap())), EditWhat::NotEditable { origin: Origin::Value }));
+        let a = root.get("y").unwrap().get("a").unwrap();
+        assert!(matches!(what(e.remove(a)), EditWhat::NotEditable { origin: Origin::Dotted }));
+        assert!(matches!(what(e.remove(a.get("b").unwrap())), EditWhat::NotEditable { origin: Origin::Dotted }));
+    });
 }
 
 #[test]
 fn edits_with_no_one_place_are_refused() {
     let text = "a.b = 1\n[c.d]\n[[e]]\nf = [1]\n";
-    let doc = parse(text);
-    let root = doc.root();
-    let mut e = Edit::new_in(&doc, heap());
-    let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
-    assert!(matches!(what(e.set(root.get("a").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Dotted }));
-    assert!(matches!(what(e.set(root.get("c").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Implicit }));
-    assert!(matches!(what(e.set(root, "a", &value!(in heap(); 1))), EditWhat::IsATable));
-    assert!(matches!(what(e.push(root.get("e").unwrap(), &value!(in heap(); {}))), EditWhat::NotEditable { origin: Origin::Header }));
-    let f = root.get("e").unwrap().at(0).unwrap().get("f").unwrap();
-    assert!(matches!(what(e.insert(f, 2, &value!(in heap(); 2))), EditWhat::Index { index: 2, len: 1 }));
-    assert!(matches!(what(e.set(f, "x", &value!(in heap(); 1))), EditWhat::NotATable { kind: Kind::Array }));
-    assert!(matches!(what(e.push(f, &value!(in heap(); null))), EditWhat::Value(_)));
-    let other = parse("x = 1");
-    assert!(matches!(what(e.set(other.root(), "y", &value!(in heap(); 1))), EditWhat::OtherDocument));
-    e.replace(f, &value!(in heap(); [2])).unwrap();
-    e.replace(f, &value!(in heap(); [3])).unwrap();
-    assert!(matches!(e.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(heap(), brand);
+        let doc = LinearGuard::new(Document::parse_in(text, Limits::CARGO, &alloc).unwrap(), |d| d.free(&alloc));
+        let root = doc.root();
+        let mut e = Edit::new_in(&*doc, heap());
+        let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
+        assert!(matches!(what(e.set(root.get("a").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Dotted }));
+        assert!(matches!(what(e.set(root.get("c").unwrap(), "x", &value!(in heap(); 1))), EditWhat::NotEditable { origin: Origin::Implicit }));
+        assert!(matches!(what(e.set(root, "a", &value!(in heap(); 1))), EditWhat::IsATable));
+        assert!(matches!(what(e.push(root.get("e").unwrap(), &value!(in heap(); {}))), EditWhat::NotEditable { origin: Origin::Header }));
+        let f = root.get("e").unwrap().at(0).unwrap().get("f").unwrap();
+        assert!(matches!(what(e.insert(f, 2, &value!(in heap(); 2))), EditWhat::Index { index: 2, len: 1 }));
+        assert!(matches!(what(e.set(f, "x", &value!(in heap(); 1))), EditWhat::NotATable { kind: Kind::Array }));
+        assert!(matches!(what(e.push(f, &value!(in heap(); null))), EditWhat::Value(_)));
+        let other = LinearGuard::new(Document::parse_in("x = 1", Limits::CARGO, &alloc).unwrap(), |d| d.free(&alloc));
+        assert!(matches!(what(e.set(other.root(), "y", &value!(in heap(); 1))), EditWhat::OtherDocument));
+        e.replace(f, &value!(in heap(); [2])).unwrap();
+        e.replace(f, &value!(in heap(); [3])).unwrap();
+        assert!(matches!(e.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    });
 }
 
 #[test]
@@ -637,81 +651,83 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
     let mut text = String::new_in(heap());
     write_document(map, &mut text, DocumentOptions { inline_from_depth }).map_err(harness)?;
     let text = text.as_str();
-    let doc = Document::parse_in_planted(text, Limits::CARGO, heap(), plant).map_err(|e| {
+    Document::with_parsed_planted(text, Limits::CARGO, heap(), plant, |doc| {
+        let back = doc.to_value_in(heap());
+        if back != v {
+            return Err(Broken::Oracle(TripBroken::Differs {
+                value: format!("{v:?}"),
+                text: text.to_string(),
+                back: format!("{back:?}"),
+            }));
+        }
+        // Removing a root key takes its bytes alone and reads back as the map without it.
+        if !map.is_empty() {
+            let (gone, _) = map.entry_at(tape.int_in(0usize..=map.len() - 1, "removed")).unwrap();
+            let mut edit = Edit::new_in(doc, heap());
+            edit.remove(doc.root().get(gone).unwrap()).map_err(harness)?;
+            let out = edit.finish().map_err(harness)?;
+            let out = out.as_str();
+            let mut expected = map.clone();
+            expected.remove(gone);
+            match Document::with_parsed_planted(out, Limits::CARGO, heap(), plant, |doc| doc.to_value_in(heap())) {
+                Ok(got) if got == Value::Map(expected) => {}
+                Ok(got) => {
+                    return Err(Broken::Oracle(TripBroken::RemoveDiffers {
+                        gone: gone.to_string(),
+                        text: text.to_string(),
+                        out: out.to_string(),
+                        got: format!("{got:?}"),
+                    }));
+                }
+                Err(e) => {
+                    return Err(Broken::Oracle(TripBroken::RemoveUnread {
+                        gone: gone.to_string(),
+                        text: text.to_string(),
+                        out: out.to_string(),
+                        error: e.display(out).to_string(),
+                    }));
+                }
+            }
+        }
+        let key = format!("new{}", tape.text_from("xy", 0..=2, "new key"));
+        if map.contains_key(&key) {
+            return Ok(());
+        }
+        let new = draw_value(tape, 1);
+        let mut edit = Edit::new_in(doc, heap());
+        edit.set(doc.root(), &key, &new).map_err(harness)?;
+        let out = edit.finish().map_err(harness)?;
+        let out = out.as_str();
+        let prefix = text.bytes().zip(out.bytes()).take_while(|(a, b)| a == b).count();
+        let suffix = text.bytes().rev().zip(out.bytes().rev()).take_while(|(a, b)| a == b).count();
+        if prefix + suffix < text.len() {
+            return Err(Broken::Oracle(TripBroken::SetOtherBytes {
+                key: key.clone(),
+                text: text.to_string(),
+                out: out.to_string(),
+            }));
+        }
+        let mut expected = map.clone();
+        expected.insert(String::from_str_in(&key, heap()), new);
+        match Document::with_parsed_planted(out, Limits::CARGO, heap(), plant, |doc| doc.to_value_in(heap())) {
+            Ok(got) if got == Value::Map(expected) => Ok(()),
+            Ok(got) => Err(Broken::Oracle(TripBroken::SetDiffers {
+                key,
+                out: out.to_string(),
+                got: format!("{got:?}"),
+            })),
+            Err(e) => {
+                Err(Broken::Oracle(TripBroken::SetUnread { key, out: out.to_string(), error: e.display(out).to_string() }))
+            }
+        }
+    })
+    .map_err(|e| {
         Broken::Oracle(TripBroken::Unread {
             value: format!("{v:?}"),
             text: text.to_string(),
             error: e.display(text).to_string(),
         })
-    })?;
-    let back = doc.to_value_in(heap());
-    if back != v {
-        return Err(Broken::Oracle(TripBroken::Differs {
-            value: format!("{v:?}"),
-            text: text.to_string(),
-            back: format!("{back:?}"),
-        }));
-    }
-    // Removing a root key takes its bytes alone and reads back as the map without it.
-    if !map.is_empty() {
-        let (gone, _) = map.entry_at(tape.int_in(0usize..=map.len() - 1, "removed")).unwrap();
-        let mut edit = Edit::new_in(&doc, heap());
-        edit.remove(doc.root().get(gone).unwrap()).map_err(harness)?;
-        let out = edit.finish().map_err(harness)?;
-        let out = out.as_str();
-        let mut expected = map.clone();
-        expected.remove(gone);
-        match Document::parse_in_planted(out, Limits::CARGO, heap(), plant) {
-            Ok(doc) if doc.to_value_in(heap()) == Value::Map(expected) => {}
-            Ok(doc) => {
-                return Err(Broken::Oracle(TripBroken::RemoveDiffers {
-                    gone: gone.to_string(),
-                    text: text.to_string(),
-                    out: out.to_string(),
-                    got:format!("{:?}", doc.to_value_in(heap())),
-                }));
-            }
-            Err(e) => {
-                return Err(Broken::Oracle(TripBroken::RemoveUnread {
-                    gone: gone.to_string(),
-                    text: text.to_string(),
-                    out: out.to_string(),
-                    error:e.display(out).to_string(),
-                }));
-            }
-        }
-    }
-    let key = format!("new{}", tape.text_from("xy", 0..=2, "new key"));
-    if map.contains_key(&key) {
-        return Ok(());
-    }
-    let new = draw_value(tape, 1);
-    let mut edit = Edit::new_in(&doc, heap());
-    edit.set(doc.root(), &key, &new).map_err(harness)?;
-    let out = edit.finish().map_err(harness)?;
-    let out = out.as_str();
-    let prefix = text.bytes().zip(out.bytes()).take_while(|(a, b)| a == b).count();
-    let suffix = text.bytes().rev().zip(out.bytes().rev()).take_while(|(a, b)| a == b).count();
-    if prefix + suffix < text.len() {
-        return Err(Broken::Oracle(TripBroken::SetOtherBytes {
-            key: key.clone(),
-            text: text.to_string(),
-            out: out.to_string(),
-        }));
-    }
-    let mut expected = map.clone();
-    expected.insert(String::from_str_in(&key, heap()), new);
-    match Document::parse_in_planted(out, Limits::CARGO, heap(), plant) {
-        Ok(doc) if doc.to_value_in(heap()) == Value::Map(expected) => Ok(()),
-        Ok(doc) => Err(Broken::Oracle(TripBroken::SetDiffers {
-            key,
-            out: out.to_string(),
-            got: format!("{:?}", doc.to_value_in(heap())),
-        })),
-        Err(e) => {
-            Err(Broken::Oracle(TripBroken::SetUnread { key, out: out.to_string(), error: e.display(out).to_string() }))
-        }
-    }
+    })?
 }
 
 #[test]
@@ -874,12 +890,13 @@ fn passed(m: Measures, limits: Limits) -> Option<(&'static str, usize, usize)> {
 /// must be whole, within every cap, and the value the shipped caps read.
 fn within_caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     let (text, mut m) = draw_text(tape);
-    let shipped = match Document::parse_in(&text, Limits::SHIPPED, heap()) {
-        Ok(doc) => doc,
+    let (nodes, want) = match Document::with_parsed(&text, Limits::SHIPPED, heap(), |shipped| {
+        (shipped.nodes.len(), shipped.to_value_in(heap()))
+    }) {
+        Ok(pair) => pair,
         Err(error) => return Err(Broken::Oracle(CapBroken::ShippedRefused { text: text.clone(), error })),
     };
-    m.nodes = shipped.nodes.len();
-    let want = shipped.to_value_in(heap());
+    m.nodes = nodes;
     let drawn: Limits = tape.limits();
     let mut limits = Limits::SHIPPED;
     match tape.below(5, "lowered cap") {
@@ -889,7 +906,7 @@ fn within_caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
         3 => limits.most_key_parts = drawn.most_key_parts,
         _ => limits.most_float_len = drawn.most_float_len,
     }
-    match Document::parse_in(&text, limits, heap()) {
+    match Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())) {
         Err(error) => match warranted(m, error.what) {
             Some(point) => {
                 tape.reach(point);
@@ -897,11 +914,11 @@ fn within_caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
             }
             None => Err(Broken::Oracle(CapBroken::Unwarranted { text: text.clone(), error })),
         },
-        Ok(doc) => {
+        Ok(got) => {
             if let Some((cap, value, most)) = passed(m, limits) {
                 return Err(Broken::Oracle(CapBroken::Unenforced { text: text.clone(), cap, value, most }));
             }
-            if doc.to_value_in(heap()) != want {
+            if got != want {
                 return Err(Broken::Oracle(CapBroken::Differs { text: text.clone() }));
             }
             if limits != Limits::SHIPPED {
@@ -1033,8 +1050,8 @@ fn errors_and_datetimes_show_as_write_said() {
 #[test]
 fn every_refused_allocation_is_the_documents_memory_error() {
     let text = "[package]\nname = \"big\"\nversion = \"0.1.0\"\nauthors = [\"a\\tb\", 'c', '''d''']\nwhen = 1979-05-27T07:32:00Z\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n\n[[bin]]\nname = \"x\\u00e9\"\n";
-    let events = blaze_own::testing::every_failure(&heap(), |alloc| match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => Ok(doc.nodes.len()),
+    let events = blaze_own::testing::every_failure(&heap(), |alloc| match Document::with_parsed(text, Limits::CARGO, alloc, |doc| doc.nodes.len()) {
+        Ok(len) => Ok(len),
         Err(Error { what: What::Memory(_), .. }) => Err("the document's memory error"),
         Err(other) => panic!("a refused allocation read as another error: {}", other.display(text)),
     });

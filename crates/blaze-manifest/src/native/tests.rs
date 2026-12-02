@@ -7,8 +7,10 @@ use super::{GuestPath, NativeInputs, NativePin, TreePin};
 
 fn read(text: &str) -> Result<usize, std::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
-    let doc = Document::parse_in(text, Limits::CARGO, alloc).expect("TOML");
-    NativeInputs::read(&doc, alloc).map(|inputs| inputs.inputs.len()).map_err(|refused| refused.to_string())
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        NativeInputs::read(doc, alloc).map(|inputs| inputs.inputs.len()).map_err(|refused| refused.to_string())
+    })
+    .expect("TOML")
 }
 
 const TWO: &str = r#"
@@ -26,8 +28,9 @@ packages = ["cef-dll-sys"]
 #[test]
 fn two_inputs_are_read_sorted_with_their_grants() {
     let alloc = blaze_own::testing::heap().alloc();
-    let doc = Document::parse_in(TWO, Limits::CARGO, alloc).expect("TOML");
-    let inputs = NativeInputs::read(&doc, alloc).expect("read");
+    let inputs = Document::with_parsed(TWO, Limits::CARGO, alloc, |doc| NativeInputs::read(doc, alloc))
+        .expect("TOML")
+        .expect("read");
     let names: std::vec::Vec<&str> = inputs.inputs.iter().map(|input| input.name.as_str()).collect();
     assert_eq!(names, ["cef", "llvm"]);
     let llvm = inputs.get("llvm").expect("llvm");

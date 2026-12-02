@@ -45,28 +45,27 @@ impl BuiltinProfile {
 /// is there, else the profile's built-in value. A value that is not a bool, or a `profile` or
 /// `profile.<name>` that is not a table, is refused naming its line.
 pub fn overflow_checks<'a>(text: &str, id: ManifestId, path: &str, profile: BuiltinProfile, alloc: Alloc<'a>) -> Result<bool, LayoutError<'a>> {
-    let doc = match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => doc,
-        Err(error) => return Err(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }),
-    };
-    let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
-    let Some(profiles) = doc.root().get("profile") else {
-        return Ok(profile.default_overflow_checks());
-    };
-    if profiles.kind() != Kind::Table {
-        return Err(LayoutError::Expected { at: at(profiles.span()), key: "profile", kind: "a table" });
-    }
-    let Some(table) = profiles.get(profile.name()) else {
-        return Ok(profile.default_overflow_checks());
-    };
-    if table.kind() != Kind::Table {
-        return Err(LayoutError::Expected { at: at(table.span()), key: "profile.<name>", kind: "a table" });
-    }
-    match table.get("overflow-checks") {
-        None => Ok(profile.default_overflow_checks()),
-        Some(item) => match item.as_bool() {
-            Some(on) => Ok(on),
-            None => Err(LayoutError::Expected { at: at(item.span()), key: "profile.<name>.overflow-checks", kind: "a bool" }),
-        },
-    }
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
+        let Some(profiles) = doc.root().get("profile") else {
+            return Ok(profile.default_overflow_checks());
+        };
+        if profiles.kind() != Kind::Table {
+            return Err(LayoutError::Expected { at: at(profiles.span()), key: "profile", kind: "a table" });
+        }
+        let Some(table) = profiles.get(profile.name()) else {
+            return Ok(profile.default_overflow_checks());
+        };
+        if table.kind() != Kind::Table {
+            return Err(LayoutError::Expected { at: at(table.span()), key: "profile.<name>", kind: "a table" });
+        }
+        match table.get("overflow-checks") {
+            None => Ok(profile.default_overflow_checks()),
+            Some(item) => match item.as_bool() {
+                Some(on) => Ok(on),
+                None => Err(LayoutError::Expected { at: at(item.span()), key: "profile.<name>.overflow-checks", kind: "a bool" }),
+            },
+        }
+    })
+    .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }

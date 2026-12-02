@@ -65,7 +65,7 @@ use blaze_engine::CellId;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{ASoa, AVec, Alloc};
+use blaze_own::{AVec, Alloc, Soa};
 use blaze_surface::{ItemKind, RecordBytes};
 use blaze_typeck::{ItemKey, PortableTys};
 
@@ -2181,10 +2181,10 @@ pub struct SeededHeads<'n, 'a, N> {
     /// Each kept cell's `(want, bytes, reads, values, lowered_each, meta)` in one SoA slab
     /// (`meta.flags`: `KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY`; `meta.want`/`meta.count` from
     /// the single [`FrozenHead::read`] check on insert).
-    kept: ASoa<'a, (Want, RecordBytes<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, KeptMeta)>,
+    kept: Soa<(Want, RecordBytes<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, KeptMeta), Alloc<'a>>,
     /// The cells being frozen now, innermost last: the driver's explicit stack ([`MOST_MAKING`]
     /// deep at most) holding `(want, parked MakingFrame, singleflight claim)` in one SoA slab.
-    making: ASoa<'a, (Want, Option<MakingFrame<'n, 'a>>, Option<(Want, u64)>)>,
+    making: Soa<(Want, Option<MakingFrame<'n, 'a>>, Option<(Want, u64)>), Alloc<'a>>,
     /// Singleflight claim acquired in `made` for an inner `need` right before parking on
     /// `FreezeError::Unfrozen`, transferred into `making` by `drive` (or released by
     /// `ClearScratchGuard` on error/unwind).
@@ -2442,8 +2442,8 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             pointers: o.pointers,
             frame: o.frame,
             scratch: o.scratch,
-            kept: ASoa::new_in(o.alloc),
-            making: ASoa::new_in(o.alloc),
+            kept: Soa::new_in(o.alloc),
+            making: Soa::new_in(o.alloc),
             pending_claim: None,
             free_stores: AVec::new_in(o.alloc),
             enc_scratch: head_record::EncodeScratch::new_in(o.alloc),
@@ -2798,7 +2798,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     if let (Some(frame), Some(slot)) = (active.take(), self.making.column_mut::<1>().last_mut()) {
                         *slot = Some(frame);
                     }
-                    let mut stack = core::mem::replace(&mut self.making, ASoa::new_in(alloc));
+                    let mut stack = core::mem::replace(&mut self.making, Soa::new_in(alloc));
                     if let Some(known) = self.known {
                         for claim in stack.column_mut::<2>().iter_mut().rev() {
                             if let Some((w, tok)) = claim.take() {

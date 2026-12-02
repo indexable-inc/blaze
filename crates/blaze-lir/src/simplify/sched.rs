@@ -19,7 +19,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Soa, Vec, soa};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, soa, with_brand};
 
 use super::{
     SimplifyError,
@@ -289,114 +289,122 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
 
     let total_words = blocks * words;
-    let mut sets: Soa<(u64, u64), A> = Soa::from_elem_in((0u64, 0u64), total_words, alloc);
-    let (upward_use, live_in) = sets.columns_mut();
-    let mut live_out = filled(total_words, 0u64, &alloc);
-    let mut succ_starts: Vec<usize, A> = Vec::with_capacity_in(blocks + 1, alloc);
-    let mut succ_blocks: Vec<usize, A> = Vec::with_capacity_in(blocks * 2, alloc);
+    let live_out = with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut sets = LinearGuard::new(
+            UnmanagedSoa::<(u64, u64)>::from_elem_in(&balloc, (0u64, 0u64), total_words),
+            |s| s.free(&balloc),
+        );
+        let (upward_use, live_in) = sets.columns_mut();
+        let mut live_out = filled(total_words, 0u64, &alloc);
+        let mut succ_starts: Vec<usize, A> = Vec::with_capacity_in(blocks + 1, alloc);
+        let mut succ_blocks: Vec<usize, A> = Vec::with_capacity_in(blocks * 2, alloc);
 
-    for b in 0..blocks {
+        for b in 0..blocks {
+            succ_starts.push(succ_blocks.len());
+            let range = view.block(Block(to_u32(b)));
+            let base = b * words;
+            for inst in range.start..range.end {
+                each(view, inst, |item| match item {
+                    Item::Value(v) => {
+                        let vi = to_idx(v);
+                        if vi < len
+                            && (vi < range.start || vi >= range.end)
+                            && is_gpr_live_pressure(view, vi)
+                        {
+                            bit_set(upward_use, base, vi);
+                        }
+                    }
+                    Item::Edge(edge) => {
+                        let succ = to_idx(edge.block);
+                        if succ < blocks {
+                            succ_blocks.push(succ);
+                        }
+                        if let Some((start, count)) = edge.args {
+                            for k in 0..count {
+                                let vi = to_idx(at_u32(view.extra, start + k));
+                                if vi < len
+                                    && (vi < range.start || vi >= range.end)
+                                    && is_gpr_live_pressure(view, vi)
+                                {
+                                    bit_set(upward_use, base, vi);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
         succ_starts.push(succ_blocks.len());
-        let range = view.block(Block(to_u32(b)));
-        let base = b * words;
-        for inst in range.start..range.end {
-            each(view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if vi < len
-                        && (vi < range.start || vi >= range.end)
-                        && is_gpr_live_pressure(view, vi)
-                    {
-                        bit_set(upward_use, base, vi);
-                    }
-                }
-                Item::Edge(edge) => {
-                    let succ = to_idx(edge.block);
-                    if succ < blocks {
-                        succ_blocks.push(succ);
-                    }
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let vi = to_idx(at_u32(view.extra, start + k));
-                            if vi < len
-                                && (vi < range.start || vi >= range.end)
-                                && is_gpr_live_pressure(view, vi)
-                            {
-                                bit_set(upward_use, base, vi);
+
+        for (dst, &src) in live_in.iter_mut().zip(upward_use.iter()) {
+            *dst = src;
+        }
+
+        for _ in 0..MAX_LIVENESS_ITERS {
+            let mut changed = false;
+            for b in (0..blocks).rev() {
+                let range = view.block(Block(to_u32(b)));
+                let b_base = b * words;
+                let s_start = at_usize(&succ_starts, b);
+                let s_end = at_usize(&succ_starts, b + 1);
+                for idx in s_start..s_end {
+                    let s = at_usize(&succ_blocks, idx);
+                    let s_base = s * words;
+                    for w in 0..words {
+                        let incoming = at_u64(live_in, s_base + w);
+                        if incoming != 0 {
+                            let prev = at_u64(&live_out, b_base + w);
+                            let next = prev | incoming;
+                            if next != prev {
+                                set_at(&mut live_out, b_base + w, next);
                             }
                         }
                     }
                 }
-            });
-        }
-    }
-    succ_starts.push(succ_blocks.len());
-
-    for (dst, &src) in live_in.iter_mut().zip(upward_use.iter()) {
-        *dst = src;
-    }
-
-    for _ in 0..MAX_LIVENESS_ITERS {
-        let mut changed = false;
-        for b in (0..blocks).rev() {
-            let range = view.block(Block(to_u32(b)));
-            let b_base = b * words;
-            let s_start = at_usize(&succ_starts, b);
-            let s_end = at_usize(&succ_starts, b + 1);
-            for idx in s_start..s_end {
-                let s = at_usize(&succ_blocks, idx);
-                let s_base = s * words;
+                // `live_in[b] = upward_use[b] | (live_out[b] \ [range.start, range.end))`
+                let first_def_w = range.start >> 6;
+                let last_def_w = if range.end > range.start {
+                    (range.end - 1) >> 6
+                } else {
+                    usize::MAX
+                };
+                let def_low_mask = !0u64 << (range.start & 63);
+                let def_end_rem = range.end & 63;
+                let def_high_mask = if def_end_rem == 0 {
+                    !0u64
+                } else {
+                    (1u64 << def_end_rem) - 1
+                };
                 for w in 0..words {
-                    let incoming = at_u64(live_in, s_base + w);
-                    if incoming != 0 {
-                        let prev = at_u64(&live_out, b_base + w);
-                        let next = prev | incoming;
-                        if next != prev {
-                            set_at(&mut live_out, b_base + w, next);
-                        }
+                    let mut out_w = at_u64(&live_out, b_base + w);
+                    if range.end > range.start && w >= first_def_w && w <= last_def_w {
+                        let def_mask = if first_def_w == last_def_w {
+                            def_low_mask & def_high_mask
+                        } else if w == first_def_w {
+                            def_low_mask
+                        } else if w == last_def_w {
+                            def_high_mask
+                        } else {
+                            !0u64
+                        };
+                        out_w &= !def_mask;
+                    }
+                    let prev = at_u64(live_in, b_base + w);
+                    let next = at_u64(upward_use, b_base + w) | out_w;
+                    if next != prev {
+                        set_at(live_in, b_base + w, next);
+                        changed = true;
                     }
                 }
             }
-            // `live_in[b] = upward_use[b] | (live_out[b] \ [range.start, range.end))`
-            let first_def_w = range.start >> 6;
-            let last_def_w = if range.end > range.start {
-                (range.end - 1) >> 6
-            } else {
-                usize::MAX
-            };
-            let def_low_mask = !0u64 << (range.start & 63);
-            let def_end_rem = range.end & 63;
-            let def_high_mask = if def_end_rem == 0 {
-                !0u64
-            } else {
-                (1u64 << def_end_rem) - 1
-            };
-            for w in 0..words {
-                let mut out_w = at_u64(&live_out, b_base + w);
-                if range.end > range.start && w >= first_def_w && w <= last_def_w {
-                    let def_mask = if first_def_w == last_def_w {
-                        def_low_mask & def_high_mask
-                    } else if w == first_def_w {
-                        def_low_mask
-                    } else if w == last_def_w {
-                        def_high_mask
-                    } else {
-                        !0u64
-                    };
-                    out_w &= !def_mask;
-                }
-                let prev = at_u64(live_in, b_base + w);
-                let next = at_u64(upward_use, b_base + w) | out_w;
-                if next != prev {
-                    set_at(live_in, b_base + w, next);
-                    changed = true;
-                }
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
-        }
-    }
+
+        live_out
+    });
 
     Some(CfgLiveness { words, live_out })
 }
@@ -458,6 +466,7 @@ const FUNC_SEG_LIVE_OUT: u8 = 1 << 0;
 const FUNC_LOOP_REPLACED_PARAM: u8 = 1 << 1;
 
 soa! {
+    unmanaged
     /// Per-function SSA-value scheduling & liveness state packed into one single-slab SoA.
     #[derive(Clone, Copy, Debug)]
     struct FuncInstRow, FuncInstSoa, FuncInstRef {
@@ -487,6 +496,7 @@ const SEG_IS_LOAD_ADDR: u16 = 1 << 7;
 const SEG_SELECT_ZERO_EQ: u16 = 1 << 8;
 
 soa! {
+    unmanaged
     /// Per-segment instruction DAG & heuristic metadata packed into one single-slab SoA.
     #[derive(Clone, Copy, Debug)]
     struct SegInstRow, SegInstSoa, SegInstRef {
@@ -512,13 +522,13 @@ fn is_folded_addr_inst(
 }
 
 #[inline]
-fn calc_live_delta<A: Allocator>(
+fn calc_live_delta(
     view: &View<'_>,
     cand: usize,
     seg_start: usize,
     seg_end: usize,
-    seg: &SegInstSoa<A>,
-    func: &FuncInstSoa<A>,
+    seg: &SegInstSoa<'_>,
+    func: &FuncInstSoa<'_>,
     op_starts: &[usize],
     inst_ops: &[usize],
 ) -> i32 {
@@ -628,18 +638,18 @@ fn block_of_inst(view: &View<'_>, inst: usize) -> usize {
         .saturating_sub(1)
 }
 
-struct KillCtx<'a, A: Allocator> {
+struct KillCtx<'a, 'id> {
     seg_start: usize,
     cur_stamp: u32,
-    seg: &'a SegInstSoa<A>,
-    func: &'a FuncInstSoa<A>,
+    seg: &'a SegInstSoa<'id>,
+    func: &'a FuncInstSoa<'id>,
     op_starts: &'a [usize],
     inst_ops: &'a [usize],
     rep_edges: &'a [RepEdge],
     global_rep_edges: &'a [RepEdge],
 }
 
-impl<A: Allocator> KillCtx<'_, A> {
+impl KillCtx<'_, '_> {
     #[inline]
     fn replaces_live_param(
         &self,
@@ -778,14 +788,15 @@ fn record_rep_with_converts<A: Allocator>(
     cur_vi
 }
 
-fn collect_global_loop_reps<A: Allocator + Copy>(
+fn collect_global_loop_reps<'id, A: Allocator + Copy>(
     view: &View<'_>,
-    func_inst: &mut FuncInstSoa<A>,
-    alloc: A,
+    func_inst: &mut FuncInstSoa<'id>,
+    balloc: &BrandedAlloc<'id, A>,
 ) -> Vec<RepEdge, A> {
     const BLK_VISITED: u8 = 1 << 0;
     const BLK_ACTIVE_DST: u8 = 1 << 1;
 
+    let alloc = *balloc.alloc();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 {
@@ -795,7 +806,10 @@ fn collect_global_loop_reps<A: Allocator + Copy>(
     // Iterative DFS from entry block 0 to compute reverse-postorder indices (`rpo_pos`).
     // In any CFG, a reachable edge `bb -> target` is a DFS back-edge iff
     // `rpo_pos[target] <= rpo_pos[bb]`.
-    let mut blk_meta: Soa<(u32, u8), A> = Soa::from_elem_in((NONE, 0u8), blocks, alloc);
+    let mut blk_meta = LinearGuard::new(
+        UnmanagedSoa::<(u32, u8)>::from_elem_in(balloc, (NONE, 0u8), blocks),
+        |s| s.free(balloc),
+    );
     let (rpo_pos, blk_flags) = blk_meta.columns_mut();
     let mut postorder: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
     let mut stack: Vec<(usize, bool), A> = Vec::with_capacity_in(blocks * 2, alloc);
@@ -974,29 +988,34 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         return Ok(SchedOutput { func: view.to_func_in(alloc), stats: SchedStats::default() });
     }
 
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
     // O(N) whole-function state packed into one single-slab SoA: use summary, global loop
     // parameter replacement heads, per-block liveness stamps, per-segment pressure tables,
     // and output value remapping. The walk below keeps `each`'s two arms on purpose: `use_block`/
     // `last_use_inst` take every use (edge args included), `same_block_val_uses` takes operand
     // uses only (it defines "feeds only the exit edges" below), and the Edge arm needs the target
     // block for `has_loop`. Heuristic only: no instruction moves past the terminator.
-    let mut func_inst = FuncInstSoa::from_elem_in(
-        FuncInstRow {
-            use_block: NONE,
-            last_use_inst: 0,
-            same_block_val_uses: 0,
-            seg_rem_uses: 0,
-            seg_stamp: 0,
-            rep_param_stamp: 0,
-            global_rep_head: usize::MAX,
-            val_map: NONE,
-            blk_last_use: 0,
-            blk_stamp: 0,
-            rem_non_exit_uses: 0,
-            flags: 0,
-        },
-        len,
-        alloc,
+    let mut func_inst = LinearGuard::new(
+        FuncInstSoa::from_elem_in(
+            &balloc,
+            FuncInstRow {
+                use_block: NONE,
+                last_use_inst: 0,
+                same_block_val_uses: 0,
+                seg_rem_uses: 0,
+                seg_stamp: 0,
+                rep_param_stamp: 0,
+                global_rep_head: usize::MAX,
+                val_map: NONE,
+                blk_last_use: 0,
+                blk_stamp: 0,
+                rem_non_exit_uses: 0,
+                flags: 0,
+            },
+            len,
+        ),
+        |s| s.free(&balloc),
     );
     let mut has_loop = false;
     {
@@ -1040,7 +1059,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // Whole-function loop-carried block-parameter replacement edges (computed once per function,
     // O(V + E)) so multi-block loop bodies defer exit-only replacements even when the back-edge
     // lives in a later latch block and an earlier exit block also reads the replaced parameter.
-    let global_rep_edges = collect_global_loop_reps(&view, &mut func_inst, alloc);
+    let global_rep_edges = collect_global_loop_reps(&view, &mut *func_inst, &balloc);
     if !global_rep_edges.is_empty() {
         has_loop = true;
     }
@@ -1110,19 +1129,22 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // Build intra-segment SSA dependency DAG (`pred_rem`, `succs`, `height`)
             // and register-pressure state (`region_live`, `seg_rem_uses`, `seg_live_out`).
             cur_stamp += 1;
-            let mut seg = SegInstSoa::from_elem_in(
-                SegInstRow {
-                    pred_rem: 0,
-                    lat: 0,
-                    intra_val_uses: 0,
-                    height: 0,
-                    ready_at: 0,
-                    rep_head: usize::MAX,
-                    select_fam: None,
-                    flags: 0,
-                },
-                seg_len,
-                alloc,
+            let mut seg = LinearGuard::new(
+                SegInstSoa::from_elem_in(
+                    &balloc,
+                    SegInstRow {
+                        pred_rem: 0,
+                        lat: 0,
+                        intra_val_uses: 0,
+                        height: 0,
+                        ready_at: 0,
+                        rep_head: usize::MAX,
+                        select_fam: None,
+                        flags: 0,
+                    },
+                    seg_len,
+                ),
+                |s| s.free(&balloc),
             );
             let mut succs: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(seg_len, alloc);
             let mut op_starts: Vec<usize, A> = Vec::with_capacity_in(seg_len + 1, alloc);
@@ -1667,8 +1689,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     let kill_ctx = KillCtx {
                         seg_start,
                         cur_stamp,
-                        seg: &seg,
-                        func: &func_inst,
+                        seg: &*seg,
+                        func: &*func_inst,
                         op_starts: &op_starts,
                         inst_ops: &inst_ops,
                         rep_edges: &rep_edges,
@@ -1685,8 +1707,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         first_node,
                         seg_start,
                         seg_end,
-                        &seg,
-                        &func_inst,
+                        &*seg,
+                        &*func_inst,
                         &op_starts,
                         &inst_ops,
                     );
@@ -1703,8 +1725,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                             a,
                             seg_start,
                             seg_end,
-                            &seg,
-                            &func_inst,
+                            &*seg,
+                            &*func_inst,
                             &op_starts,
                             &inst_ops,
                         );
@@ -1876,6 +1898,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     apply_val_fixups(&mut func, func_inst.val_maps(), &fixups, "unmapped operand in schedule_dag")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SchedOutput { func, stats })
+    })
 }
 
 #[cfg(test)]

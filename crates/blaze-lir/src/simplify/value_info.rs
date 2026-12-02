@@ -14,11 +14,13 @@
 //! one deterministic, `#![forbid(unsafe_code)]`, sans-IO analysis pass.
 
 use core::alloc::Allocator;
-use core::mem::swap;
 
-use blaze_own::{Soa, Vec, soa};
+use blaze_own::{
+    BrandedAlloc, DropWith, LinearGuard, UnmanagedSoa, UnmanagedVec, Vec, replace_linear, soa,
+    swap_linear,
+};
 
-use super::dce::{Edge, Item, NONE, each, filled};
+use super::dce::{Edge, Item, NONE, each};
 use crate::{
     Block, BlockKind, Flags, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, sext, wide_value},
@@ -1178,23 +1180,35 @@ struct InEdge {
 }
 
 /// Compact reachable CFG, dominators with O(1) Euler-tour timestamps, and incoming plain edges.
-struct CompactCfg<A: Allocator> {
-    inner: CfgAnalysis<A>,
-    dom_preorder: Vec<u32, A>,
-    in_start: Vec<u32, A>,
-    in_edges: Vec<InEdge, A>,
-    targets_only: Vec<bool, A>,
+#[blaze::linear]
+struct CompactCfg<'c, 'id> {
+    rpo: &'c [u32],
+    idom: &'c [u32],
+    dom_tins: &'c [u32],
+    dom_touts: &'c [u32],
+    dom_preorder: UnmanagedVec<'id, u32>,
+    in_start: UnmanagedVec<'id, u32>,
+    in_edges: UnmanagedVec<'id, InEdge>,
+    targets_only: UnmanagedVec<'id, bool>,
 }
 
-impl<A: Allocator + Copy> CompactCfg<A> {
-    fn build(view: &View<'_>, alloc: A) -> Self {
+impl<'c, 'id> CompactCfg<'c, 'id> {
+    fn build<A: Allocator>(
+        view: &View<'_>,
+        inner: &'c CfgAnalysis<A>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Self {
         let blocks = view.blocks();
 
-        let inner = CfgAnalysis::build(view, alloc);
-
-        let mut in_counts = filled(blocks + 1, 0u32, &alloc);
-        let mut targets_only = filled(blocks, true, &alloc);
-        set_at(&mut targets_only, 0, false);
+        let mut in_counts = LinearGuard::new(
+            UnmanagedVec::from_elem_in(alloc, 0u32, blocks + 1),
+            move |v| v.free(alloc),
+        );
+        let mut targets_only = LinearGuard::new(
+            UnmanagedVec::from_elem_in(alloc, true, blocks),
+            move |v| v.free(alloc),
+        );
+        set_at(targets_only.as_mut_slice(), 0, false);
         for b in 0..blocks {
             let is_landing = view
                 .block_kinds
@@ -1203,7 +1217,7 @@ impl<A: Allocator + Copy> CompactCfg<A> {
                 .and_then(BlockKind::from_byte)
                 .is_none_or(BlockKind::is_landing);
             if is_landing {
-                set_at(&mut targets_only, b, false);
+                set_at(targets_only.as_mut_slice(), b, false);
             }
         }
 
@@ -1222,7 +1236,7 @@ impl<A: Allocator + Copy> CompactCfg<A> {
                             }
                         }
                         _ => {
-                            set_at(&mut targets_only, to, false);
+                            set_at(targets_only.as_mut_slice(), to, false);
                         }
                     }
                 }
@@ -1230,16 +1244,22 @@ impl<A: Allocator + Copy> CompactCfg<A> {
         }
 
         for b in 0..blocks {
-            let prev = at(&in_counts, b, 0);
+            let prev = at(in_counts.as_slice(), b, 0);
             if let Some(cur) = in_counts.get_mut(b + 1) {
                 *cur += prev;
             }
         }
         let in_start = in_counts;
-        let total_in = to_idx(at(&in_start, blocks, 0));
-        let mut in_fill = filled(blocks, 0u32, &alloc);
+        let total_in = to_idx(at(in_start.as_slice(), blocks, 0));
+        let mut in_fill = LinearGuard::new(
+            UnmanagedVec::from_elem_in(alloc, 0u32, blocks),
+            move |v| v.free(alloc),
+        );
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0 };
-        let mut in_edges = filled(total_in, dummy, &alloc);
+        let mut in_edges = LinearGuard::new(
+            UnmanagedVec::from_elem_in(alloc, dummy, total_in),
+            move |v| v.free(alloc),
+        );
         for &b in inner.rpo.iter() {
             each(view, view.terminator(Block(b)), |item| {
                 if let Item::Edge(Edge { block: target, args: Some((args_start, argc)), ordinal }) = item {
@@ -1247,9 +1267,9 @@ impl<A: Allocator + Copy> CompactCfg<A> {
                     if to >= blocks || argc != view.params(Block(target)).len() {
                         return;
                     }
-                    let pos = to_idx(at(&in_start, to, 0)) + to_idx(at(&in_fill, to, 0));
+                    let pos = to_idx(at(in_start.as_slice(), to, 0)) + to_idx(at(in_fill.as_slice(), to, 0));
                     set_at(
-                        &mut in_edges,
+                        in_edges.as_mut_slice(),
                         pos,
                         InEdge { pred: b, ordinal, args_start: to_u32(args_start) },
                     );
@@ -1260,24 +1280,42 @@ impl<A: Allocator + Copy> CompactCfg<A> {
             });
         }
 
-        let mut dom_preorder = Vec::new_in(alloc);
+        let mut dom_preorder = LinearGuard::new(
+            if inner.dom_settled && blocks > 0 {
+                UnmanagedVec::from_elem_in(alloc, NONE, inner.rpo.len())
+            } else {
+                UnmanagedVec::new()
+            },
+            move |v| v.free(alloc),
+        );
         if inner.dom_settled && blocks > 0 {
-            dom_preorder = filled(inner.rpo.len(), NONE, &alloc);
             for &b in inner.rpo.iter() {
                 let t = inner.dom_tin(b);
                 if t != NONE {
-                    set_at(&mut dom_preorder, to_idx(t), b);
+                    set_at(dom_preorder.as_mut_slice(), to_idx(t), b);
                 }
             }
         }
 
         Self {
-            inner,
-            dom_preorder,
-            in_start,
-            in_edges,
-            targets_only,
+            rpo: inner.rpo.as_slice(),
+            idom: inner.idom.as_slice(),
+            dom_tins: inner.dom_tins(),
+            dom_touts: inner.dom_touts(),
+            dom_preorder: LinearGuard::dismiss(dom_preorder),
+            in_start: LinearGuard::dismiss(in_start),
+            in_edges: LinearGuard::dismiss(in_edges),
+            targets_only: LinearGuard::dismiss(targets_only),
         }
+    }
+
+    #[blaze::consumes]
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Self { dom_preorder, in_start, in_edges, targets_only, .. } = self;
+        let _targets = LinearGuard::new(targets_only, move |v| v.free(alloc));
+        let _edges = LinearGuard::new(in_edges, move |v| v.free(alloc));
+        let _start = LinearGuard::new(in_start, move |v| v.free(alloc));
+        dom_preorder.free(alloc);
     }
 
     #[inline]
@@ -1291,7 +1329,24 @@ impl<A: Allocator + Copy> CompactCfg<A> {
     /// O(1) dominance test: `true` when reachable block `anc` dominates reachable block `b`.
     #[inline]
     fn is_dom(&self, b: u32, anc: u32) -> bool {
-        self.inner.dominates(anc, b)
+        let ai = to_idx(anc);
+        let bi = to_idx(b);
+        let ta = at(self.dom_tins, ai, NONE);
+        let tb = at(self.dom_tins, bi, NONE);
+        if ta == NONE || tb == NONE {
+            return false;
+        }
+        let oa = at(self.dom_touts, ai, 0);
+        let ob = at(self.dom_touts, bi, NONE);
+        ta <= tb && ob <= oa
+    }
+}
+
+impl<'a, 'c, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CompactCfg<'c, 'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }
 
@@ -1394,6 +1449,7 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
 }
 
 soa! {
+    unmanaged
     /// Per-instruction facts, scalar integer widths, stability, compact expression operands, and
     /// defining block packed into one single-slab SoA.
     #[derive(Clone, Copy, Debug)]
@@ -1410,6 +1466,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-block dominator Euler-tour timestamps and nearest-refinement dominator in one SoA slab.
     #[derive(Clone, Copy, Debug)]
     struct BlockDomRow, BlockDomSoa, BlockDomRef {
@@ -1424,6 +1481,7 @@ const INST_WIDENED: u8 = 1 << 1;
 const INST_PARAM_CHANGED: u8 = 1 << 2;
 
 soa! {
+    unmanaged
     /// Per-instruction scratch state during [`ValueInfo::analyze`] (visited/widened/param_changed
     /// flags + refinement stamp in one SoA slab).
     #[derive(Clone, Copy, Debug)]
@@ -1436,6 +1494,7 @@ soa! {
 const BLK_COMPUTED: u8 = 1 << 0;
 
 soa! {
+    unmanaged
     /// Per-block scratch refinement spans & nearest-dominator links during [`ValueInfo::analyze`].
     #[derive(Clone, Copy, Debug)]
     struct AnalyzeBlockRow, AnalyzeBlockSoa, AnalyzeBlockRef {
@@ -1455,20 +1514,24 @@ soa! {
 /// - `dom_ref`: O(1) reject via `has_ref` bitset, else O(log K) virtual dom-tree lookup over
 ///   value-indexed inverted CSR `val_ref_off` / `val_ref_entries`.
 /// - `fact_at`: O(1) `nearest_ref_dom` early-stop + fixed 16-slot stack DAG memo.
+///
+/// Stores zero allocator (`#[blaze::linear]`): tear down with [`ValueInfo::free`] or
+/// [`DropWith::drop_with`] using the matching `&BrandedAlloc<'id, A>`.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct ValueInfo<A: Allocator> {
+pub struct ValueInfo<'id> {
     inst_count: usize,
     block_count: usize,
     /// Per-instruction global sound facts, scalar widths, stability, expression columns, and owner.
-    insts: InstExprSoa<A>,
+    insts: InstExprSoa<'id>,
     /// Per-block dominator Euler-tour timestamps and nearest-refinement dominator (empty if skipped).
-    block_dom: BlockDomSoa<A>,
+    block_dom: BlockDomSoa<'id>,
     /// Bitset over instructions: bit `v` is set iff `v` has at least one refinement.
-    has_ref: Vec<u64, A>,
+    has_ref: UnmanagedVec<'id, u64>,
     /// Inverted CSR offsets keyed by instruction id (`inst_count + 1`, or empty if no refs).
-    val_ref_off: Vec<u32, A>,
+    val_ref_off: UnmanagedVec<'id, u32>,
     /// Inverted refinement entries grouped by `val`, sorted by ascending `tin`.
-    val_ref_entries: Vec<ValRefEntry, A>,
+    val_ref_entries: UnmanagedVec<'id, ValRefEntry>,
     /// Deterministic analysis work counter for complexity regression tests.
     #[cfg(test)]
     analyze_work: u64,
@@ -1547,8 +1610,8 @@ impl EvalFrame {
 ///
 /// `direct(inst, work)` returns `(fact, early_stop)` where `early_stop == true` guarantees
 /// `fact` already incorporates every active dominator refinement and needs no child expansion.
-fn eval_expr_at<A: Allocator>(
-    insts: &InstExprSoa<A>,
+fn eval_expr_at(
+    insts: &InstExprSoa<'_>,
     root: usize,
     memo: &mut EvalMemo,
     work: &mut u64,
@@ -1797,14 +1860,15 @@ fn eval_expr_at<A: Allocator>(
 }
 
 /// Internal scratch state during [`ValueInfo::analyze`].
-struct Analyzer<'v, 'a, A: Allocator> {
+#[blaze::linear]
+struct Analyzer<'v, 'a, 'c, 'id> {
     view: &'a View<'v>,
-    cfg: &'a CompactCfg<A>,
-    insts: InstExprSoa<A>,
-    inst_state: AnalyzeInstSoa<A>,
-    block_state: AnalyzeBlockSoa<A>,
-    cur_entries: Vec<RefEntry, A>,
-    next_entries: Vec<RefEntry, A>,
+    cfg: &'a CompactCfg<'c, 'id>,
+    insts: InstExprSoa<'id>,
+    inst_state: AnalyzeInstSoa<'id>,
+    block_state: AnalyzeBlockSoa<'id>,
+    cur_entries: UnmanagedVec<'id, RefEntry>,
+    next_entries: UnmanagedVec<'id, RefEntry>,
     /// Current monotonic round id (incremented at the start of every `run_round`).
     cur_round_id: u32,
     /// Minimum stamp that may still exist in `cur_entries` or `next_entries`.
@@ -1813,7 +1877,21 @@ struct Analyzer<'v, 'a, A: Allocator> {
     work: u64,
 }
 
-impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
+impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
+    #[blaze::consumes]
+    fn into_insts<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) -> InstExprSoa<'id> {
+        let Self { insts, inst_state, block_state, cur_entries, next_entries, .. } = self;
+        let _next = LinearGuard::new(next_entries, move |v| v.free(alloc));
+        let _cur = LinearGuard::new(cur_entries, move |v| v.free(alloc));
+        let _block = LinearGuard::new(block_state, move |v| v.free(alloc));
+        inst_state.free(alloc);
+        insts
+    }
+
+    #[blaze::consumes]
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.into_insts(alloc).free(alloc);
+    }
     #[inline]
     fn width_of(&self, inst: usize) -> u32 {
         u32::from(at(self.insts.widths(), inst, 0))
@@ -1878,7 +1956,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         let mut acc = ValFact::unknown(mask);
         let mut has_any = false;
         let mut cur = self.nearest_ref_dom_of(b);
-        let limit = self.cfg.inner.idom.len().min(MAX_DOM_WALK).saturating_add(1);
+        let limit = self.cfg.idom.len().min(MAX_DOM_WALK).saturating_add(1);
         for _ in 0..limit {
             if cur == NONE {
                 break;
@@ -1894,7 +1972,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             if cur == 0 {
                 break;
             }
-            let parent = at(&self.cfg.inner.idom, to_idx(cur), NONE);
+            let parent = at(self.cfg.idom, to_idx(cur), NONE);
             if parent == NONE || parent == cur {
                 break;
             }
@@ -2570,7 +2648,11 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
     /// in strictly `O(V + E + N)` time by hoisting per-edge refinements out of inner candidate
     /// and block-parameter loops.
     /// Returns `true` if any `base_fact` or block refinement changed.
-    fn run_round(&mut self, widen_changed_params: bool, alloc: A) -> bool {
+    fn run_round<A: Allocator + Copy>(
+        &mut self,
+        widen_changed_params: bool,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> bool {
         let mut changed = false;
         let mut work: u64 = 0;
         self.cur_round_id = self.cur_round_id.saturating_add(1);
@@ -2590,11 +2672,12 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             blk_flags.fill(0);
         }
 
-        let mut param_acc: Vec<(ValFact, bool), A> = Vec::new_in(alloc);
+        let raw_alloc = *alloc.alloc();
+        let mut param_acc: Vec<(ValFact, bool), A> = Vec::new_in(raw_alloc);
         // Reusable per-block buffer holding edge refinements computed ONCE per incoming edge.
-        let mut edge_refs_buf: Vec<EdgeRefinements, A> = Vec::new_in(alloc);
+        let mut edge_refs_buf: Vec<EdgeRefinements, A> = Vec::new_in(raw_alloc);
 
-        for &b in self.cfg.inner.rpo.iter() {
+        for &b in self.cfg.rpo.iter() {
             work += 1;
             let b_idx = to_idx(b);
             let mut refs = EdgeRefinements::empty();
@@ -2646,7 +2729,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                             add_cand(entry.val);
                         }
                     }
-                    let idom_b = at(&self.cfg.inner.idom, b_idx, NONE);
+                    let idom_b = at(self.cfg.idom, b_idx, NONE);
                     let mut walk_p = self.nearest_ref_dom_of(first.pred);
                     for _ in 0..4 {
                         if walk_p == NONE || (idom_b != NONE && self.cfg.is_dom(idom_b, walk_p)) {
@@ -2658,7 +2741,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         if walk_p == 0 {
                             break;
                         }
-                        let parent_p = at(&self.cfg.inner.idom, to_idx(walk_p), NONE);
+                        let parent_p = at(self.cfg.idom, to_idx(walk_p), NONE);
                         if parent_p == NONE || parent_p == walk_p {
                             break;
                         }
@@ -2724,14 +2807,14 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     set_at(ref_stamps, to_idx(entry.val), self.cur_round_id);
                 }
             }
-            self.next_entries.extend_from_slice(refs.entries());
+            self.next_entries.extend_from_slice(alloc, refs.entries());
             let rlen = to_u32(refs.entries().len());
             let nrd = if rlen > 0 {
                 b
             } else if b == 0 {
                 NONE
             } else {
-                let idom_b = at(&self.cfg.inner.idom, b_idx, NONE);
+                let idom_b = at(self.cfg.idom, b_idx, NONE);
                 if idom_b != NONE { self.nearest_ref_dom_of(idom_b) } else { NONE }
             };
             {
@@ -2856,31 +2939,44 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 *dst = src;
             }
         }
-        swap(&mut self.cur_entries, &mut self.next_entries);
+        swap_linear(&mut self.cur_entries, &mut self.next_entries);
         self.work = self.work.saturating_add(work);
         changed
     }
 }
 
-impl<A: Allocator + Copy> ValueInfo<A> {
-    /// Runs unified abstract interpretation over `view` in explicit allocator `alloc`.
-    pub fn analyze(view: View<'_>, alloc: A) -> ValueInfo<A> {
+impl<'a, 'v, 'b, 'c, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
+    for Analyzer<'v, 'b, 'c, 'id>
+{
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+impl<'id> ValueInfo<'id> {
+    /// Runs unified abstract interpretation over `view` in branded allocator `alloc`.
+    pub fn analyze<A: Allocator + Copy>(view: View<'_>, alloc: &BrandedAlloc<'id, A>) -> ValueInfo<'id> {
         let len = view.len();
         let blocks = view.blocks();
 
-        let mut insts = InstExprSoa::from_elem_in(
-            InstExprRow {
-                base_fact: ValFact::UNKNOWN_ANY,
-                op0: NONE,
-                op1: NONE,
-                op2: NONE,
-                owner: NONE,
-                expr_kind: ExprKind::None,
-                width: 0,
-                stable: true,
-            },
-            len,
-            alloc,
+        let mut insts = LinearGuard::new(
+            InstExprSoa::from_elem_in(
+                alloc,
+                InstExprRow {
+                    base_fact: ValFact::UNKNOWN_ANY,
+                    op0: NONE,
+                    op1: NONE,
+                    op2: NONE,
+                    owner: NONE,
+                    expr_kind: ExprKind::None,
+                    width: 0,
+                    stable: true,
+                },
+                len,
+            ),
+            move |s| s.free(alloc),
         );
 
         {
@@ -2917,30 +3013,31 @@ impl<A: Allocator + Copy> ValueInfo<A> {
             return ValueInfo {
                 inst_count: len,
                 block_count: blocks,
-                insts,
-                block_dom: BlockDomSoa::new_in(alloc),
-                has_ref: Vec::new_in(alloc),
-                val_ref_off: Vec::new_in(alloc),
-                val_ref_entries: Vec::new_in(alloc),
+                insts: LinearGuard::dismiss(insts),
+                block_dom: BlockDomSoa::new(),
+                has_ref: UnmanagedVec::new(),
+                val_ref_off: UnmanagedVec::new(),
+                val_ref_entries: UnmanagedVec::new(),
                 #[cfg(test)]
                 analyze_work: 0,
             };
         }
 
-        let cfg = CompactCfg::build(&view, alloc);
-        if !cfg.inner.dom_settled {
+        let inner = CfgAnalysis::build(&view, *alloc.alloc());
+        if !inner.dom_settled {
             return ValueInfo {
                 inst_count: len,
                 block_count: blocks,
-                insts,
-                block_dom: BlockDomSoa::new_in(alloc),
-                has_ref: Vec::new_in(alloc),
-                val_ref_off: Vec::new_in(alloc),
-                val_ref_entries: Vec::new_in(alloc),
+                insts: LinearGuard::dismiss(insts),
+                block_dom: BlockDomSoa::new(),
+                has_ref: UnmanagedVec::new(),
+                val_ref_off: UnmanagedVec::new(),
+                val_ref_entries: UnmanagedVec::new(),
                 #[cfg(test)]
                 analyze_work: 0,
             };
         }
+        let cfg = LinearGuard::new(CompactCfg::build(&view, &inner, alloc), move |c| c.free(alloc));
 
         {
             let owners = insts.owners_mut();
@@ -2955,7 +3052,7 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         // Mark strictly-acyclic 1- or 2-predecessor block parameters for local re-evaluation.
         {
             let (_, op0, op1, _, _, expr_kind, widths, _) = insts.columns_mut();
-            for &b in cfg.inner.rpo.iter() {
+            for &b in inner.rpo.iter() {
                 let b_idx = to_idx(b);
                 if !at(&cfg.targets_only, b_idx, false) {
                     continue;
@@ -2964,8 +3061,8 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                 if edges.is_empty() || edges.len() > 2 {
                     continue;
                 }
-                let b_ord = cfg.inner.rpo_num(b);
-                let all_earlier = edges.iter().all(|e| cfg.inner.rpo_num(e.pred) < b_ord);
+                let b_ord = inner.rpo_num(b);
+                let all_earlier = edges.iter().all(|e| inner.rpo_num(e.pred) < b_ord);
                 if !all_earlier {
                     continue;
                 }
@@ -2990,16 +3087,13 @@ impl<A: Allocator + Copy> ValueInfo<A> {
             }
         }
 
-        let mut analyzer = Analyzer {
-            view: &view,
-            cfg: &cfg,
-            insts,
-            inst_state: AnalyzeInstSoa::from_elem_in(
-                AnalyzeInstRow { ref_stamp: 0, flags: 0 },
-                len,
+        let inst_state = LinearGuard::new(
+            AnalyzeInstSoa::from_elem_in(alloc, AnalyzeInstRow { ref_stamp: 0, flags: 0 }, len),
+            move |s| s.free(alloc),
+        );
+        let block_state = LinearGuard::new(
+            AnalyzeBlockSoa::from_elem_in(
                 alloc,
-            ),
-            block_state: AnalyzeBlockSoa::from_elem_in(
                 AnalyzeBlockRow {
                     cur_span: (0u32, 0u32),
                     cur_nearest_ref_dom: NONE,
@@ -3008,14 +3102,24 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                     flags: 0,
                 },
                 blocks,
-                alloc,
             ),
-            cur_entries: Vec::new_in(alloc),
-            next_entries: Vec::new_in(alloc),
-            cur_round_id: 0,
-            min_active_round: 1,
-            work: 0,
-        };
+            move |s| s.free(alloc),
+        );
+        let mut analyzer = LinearGuard::new(
+            Analyzer {
+                view: &view,
+                cfg: &cfg,
+                insts: LinearGuard::dismiss(insts),
+                inst_state: LinearGuard::dismiss(inst_state),
+                block_state: LinearGuard::dismiss(block_state),
+                cur_entries: UnmanagedVec::new(),
+                next_entries: UnmanagedVec::new(),
+                cur_round_id: 0,
+                min_active_round: 1,
+                work: 0,
+            },
+            move |a| a.free(alloc),
+        );
 
         // Constants are immediately visited; entry params & non-target params are visited at unknown.
         for inst in 0..len {
@@ -3080,21 +3184,24 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         }
 
         // Compute `block_dom` (`dom_tin`, `dom_tout`, `nearest_ref_dom`) in one O(B) RPO pass.
-        let mut block_dom = BlockDomSoa::from_elem_in(
-            BlockDomRow { dom_tin: NONE, dom_tout: NONE, nearest_ref_dom: NONE },
-            blocks,
-            alloc,
+        let mut block_dom = LinearGuard::new(
+            BlockDomSoa::from_elem_in(
+                alloc,
+                BlockDomRow { dom_tin: NONE, dom_tout: NONE, nearest_ref_dom: NONE },
+                blocks,
+            ),
+            move |s| s.free(alloc),
         );
         {
             let (dom_tins, dom_touts, nearest_ref_doms) = block_dom.columns_mut();
-            for (dst, &src) in dom_tins.iter_mut().zip(cfg.inner.dom_tins().iter()) {
+            for (dst, &src) in dom_tins.iter_mut().zip(inner.dom_tins().iter()) {
                 *dst = src;
             }
-            for (dst, &src) in dom_touts.iter_mut().zip(cfg.inner.dom_touts().iter()) {
+            for (dst, &src) in dom_touts.iter_mut().zip(inner.dom_touts().iter()) {
                 *dst = src;
             }
             let cur_spans = analyzer.block_state.cur_spans();
-            for &b in cfg.inner.rpo.iter() {
+            for &b in inner.rpo.iter() {
                 let b_idx = to_idx(b);
                 let (_, rlen) = at(cur_spans, b_idx, (0, 0));
                 let nrd = if rlen > 0 {
@@ -3102,7 +3209,7 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                 } else if b == 0 {
                     NONE
                 } else {
-                    let idom_b = cfg.inner.idom(b);
+                    let idom_b = inner.idom(b);
                     if idom_b != NONE { at(nearest_ref_doms, to_idx(idom_b), NONE) } else { NONE }
                 };
                 set_at(nearest_ref_doms, b_idx, nrd);
@@ -3112,12 +3219,24 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         // Pack sparse refinements into an inverted value-indexed CSR ordered by dominator DFS
         // preorder (`dom_tin` strictly increasing per value), with `has_ref` bitset and
         // pre-accumulated virtual dom-tree ancestor links (`parent_rel`).
-        let mut has_ref = Vec::new_in(alloc);
-        let mut val_ref_off = Vec::new_in(alloc);
-        let mut val_ref_entries = Vec::new_in(alloc);
+        let mut has_ref = LinearGuard::new(
+            if analyzer.cur_entries.is_empty() {
+                UnmanagedVec::new()
+            } else {
+                UnmanagedVec::from_elem_in(alloc, 0u64, len.div_ceil(64))
+            },
+            move |v| v.free(alloc),
+        );
+        let mut val_ref_off = LinearGuard::new(
+            if analyzer.cur_entries.is_empty() {
+                UnmanagedVec::new()
+            } else {
+                UnmanagedVec::from_elem_in(alloc, 0u32, len + 1)
+            },
+            move |v| v.free(alloc),
+        );
+        let mut val_ref_entries = LinearGuard::new(UnmanagedVec::new(), move |v| v.free(alloc));
         if !analyzer.cur_entries.is_empty() {
-            has_ref = filled(len.div_ceil(64), 0u64, &alloc);
-            val_ref_off = filled(len + 1, 0u32, &alloc);
             let cur_spans = analyzer.block_state.cur_spans();
             for &b in cfg.dom_preorder.iter() {
                 let (s, l) = at(cur_spans, to_idx(b), (0, 0));
@@ -3138,21 +3257,24 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                 }
             }
             for v in 0..len {
-                let prev = at(&val_ref_off, v, 0);
+                let prev = at(val_ref_off.as_slice(), v, 0);
                 if let Some(cur) = val_ref_off.get_mut(v + 1) {
                     *cur += prev;
                 }
             }
-            let total_refs = to_idx(at(&val_ref_off, len, 0));
-            val_ref_entries = filled(total_refs, ValRefEntry::EMPTY, &alloc);
-            let mut val_csr: Soa<(u32, u32), A> = Soa::from_elem_in((0u32, NONE), len, alloc);
+            let total_refs = to_idx(at(val_ref_off.as_slice(), len, 0));
+            val_ref_entries.resize(alloc, total_refs, ValRefEntry::EMPTY);
+            let mut val_csr = LinearGuard::new(
+                UnmanagedSoa::<(u32, u32)>::from_elem_in(alloc, (0u32, NONE), len),
+                move |s| s.free(alloc),
+            );
             let (val_fill, val_top) = val_csr.columns_mut();
             let widths = analyzer.insts.widths();
 
             for &b in cfg.dom_preorder.iter() {
                 let b_idx = to_idx(b);
-                let b_tin = cfg.inner.dom_tin(b);
-                let b_tout = at(cfg.inner.dom_touts(), b_idx, 0);
+                let b_tin = inner.dom_tin(b);
+                let b_tout = at(inner.dom_touts(), b_idx, 0);
                 if b_tin == NONE {
                     continue;
                 }
@@ -3165,11 +3287,11 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                         if v >= len {
                             continue;
                         }
-                        let start = to_idx(at(&val_ref_off, v, 0));
+                        let start = to_idx(at(val_ref_off.as_slice(), v, 0));
                         let count = to_idx(at(val_fill, v, 0));
                         let mut p = at(val_top, v, NONE);
                         while p != NONE {
-                            let pe = at(&val_ref_entries, start + to_idx(p), ValRefEntry::EMPTY);
+                            let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
                             if pe.tout >= b_tout {
                                 break;
                             }
@@ -3182,13 +3304,13 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                         }
                         let m = width_mask(u32::from(at(widths, v, 0)));
                         let cum_fact = if p != NONE {
-                            let pe = at(&val_ref_entries, start + to_idx(p), ValRefEntry::EMPTY);
+                            let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
                             pe.fact.refine(entry.fact, m)
                         } else {
                             entry.fact.tighten(m)
                         };
                         set_at(
-                            &mut val_ref_entries,
+                            val_ref_entries.as_mut_slice(),
                             start + count,
                             ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, fact: cum_fact },
                         );
@@ -3204,21 +3326,48 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         #[cfg(not(test))]
         let _ = analyzer.work;
 
+        let insts = LinearGuard::dismiss(analyzer).into_insts(alloc);
         ValueInfo {
             inst_count: len,
             block_count: blocks,
-            insts: analyzer.insts,
-            block_dom,
-            has_ref,
-            val_ref_off,
-            val_ref_entries,
+            insts,
+            block_dom: LinearGuard::dismiss(block_dom),
+            has_ref: LinearGuard::dismiss(has_ref),
+            val_ref_off: LinearGuard::dismiss(val_ref_off),
+            val_ref_entries: LinearGuard::dismiss(val_ref_entries),
             #[cfg(test)]
             analyze_work,
         }
     }
-}
 
-impl<A: Allocator> ValueInfo<A> {
+    /// Lazily populates `slot` with [`ValueInfo::analyze`] if `None` and returns a shared
+    /// reference, preserving linearity with zero implicit drop.
+    pub fn get_or_analyze<'s, A: Allocator + Copy>(
+        #[blaze::consumes] slot: &'s mut Option<Self>,
+        view: View<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> &'s Self {
+        if slot.is_none() {
+            let info = Self::analyze(view, alloc);
+            replace_linear(slot, Some(info)).drop_with(alloc);
+        }
+        match slot.as_ref() {
+            Some(info) => info,
+            None => unreachable!("slot was just populated"),
+        }
+    }
+
+    /// Consumes `self`, freeing all owned SoA and CSR buffers in `alloc` (panic-safe).
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Self { insts, block_dom, has_ref, val_ref_off, val_ref_entries, .. } = self;
+        let _entries = LinearGuard::new(val_ref_entries, move |v| v.free(alloc));
+        let _off = LinearGuard::new(val_ref_off, move |v| v.free(alloc));
+        let _has_ref = LinearGuard::new(has_ref, move |v| v.free(alloc));
+        let _block_dom = LinearGuard::new(block_dom, move |v| v.free(alloc));
+        insts.free(alloc);
+    }
+
     #[inline]
     fn width_of(&self, inst: usize) -> u32 {
         u32::from(at(self.insts.widths(), inst, 0))
@@ -3446,9 +3595,17 @@ impl<A: Allocator> ValueInfo<A> {
     }
 }
 
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{BrandedAlloc, LinearGuard, testing::TestHeap, with_brand};
 
     use super::{ConstRange, KnownBits, ValFact, ValueInfo, eval_icmp_facts, eval_op_fact, width_mask};
     use crate::{
@@ -3498,19 +3655,22 @@ mod tests {
         b.ret(&[mret]);
 
         let func = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(func.view(), TestHeap);
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
 
-        assert!(info.is_nonzero(hit, a.index()));
-        assert_ne!(info.known_bits(hit, a.index()).ones & 0x40_0000, 0);
-        assert_eq!(info.eval_icmp(hit, IntCond::Eq, a.index(), zero.index()), Some(false));
-        assert_eq!(info.eval_icmp(hit, IntCond::Ne, a.index(), zero.index()), Some(true));
-        assert_eq!(info.eval_icmp(hit, IntCond::Uge, a.index(), bit22.index()), Some(true));
-        // Widened `a64 = zext(a)` also proves `a64 != 0` in `hit`.
-        assert!(info.is_nonzero(hit, a64.index()));
-        assert_eq!(info.eval_icmp(hit, IntCond::Eq, a64.index(), zero64.index()), Some(false));
-        // On `miss`, `a` is NOT proven nonzero.
-        assert!(!info.is_nonzero(miss, a.index()));
-        assert_eq!(info.eval_icmp(miss, IntCond::Eq, a.index(), zero.index()), None);
+            assert!(info.is_nonzero(hit, a.index()));
+            assert_ne!(info.known_bits(hit, a.index()).ones & 0x40_0000, 0);
+            assert_eq!(info.eval_icmp(hit, IntCond::Eq, a.index(), zero.index()), Some(false));
+            assert_eq!(info.eval_icmp(hit, IntCond::Ne, a.index(), zero.index()), Some(true));
+            assert_eq!(info.eval_icmp(hit, IntCond::Uge, a.index(), bit22.index()), Some(true));
+            // Widened `a64 = zext(a)` also proves `a64 != 0` in `hit`.
+            assert!(info.is_nonzero(hit, a64.index()));
+            assert_eq!(info.eval_icmp(hit, IntCond::Eq, a64.index(), zero64.index()), Some(false));
+            // On `miss`, `a` is NOT proven nonzero.
+            assert!(!info.is_nonzero(miss, a.index()));
+            assert_eq!(info.eval_icmp(miss, IntCond::Eq, a.index(), zero.index()), None);
+        });
 
         // Negative control: bit 21 (`0x20_0000`) is strictly below bound `0x40_0000`, so `a == 0`
         // is satisfiable (`y = 0`) and MUST NOT be reported nonzero.
@@ -3533,9 +3693,12 @@ mod tests {
         bn.ret(&[zn]);
 
         let func_n = bn.finish_checked().expect("builds");
-        let info_n = ValueInfo::analyze(func_n.view(), TestHeap);
-        assert!(!info_n.is_nonzero(hn, an.index()));
-        assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, an.index(), zn.index()), None);
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+            assert!(!info_n.is_nonzero(hn, an.index()));
+            assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, an.index(), zn.index()), None);
+        });
 
         // `Lshr(Xor(a, b), 22) == 0` and `And(Xor(a, b), 0xffc0_0000) == 0` forms also propagate bits.
         let mut bl = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -3558,10 +3721,13 @@ mod tests {
         bl.ret(&[zl]);
 
         let func_l = bl.finish_checked().expect("builds");
-        let info_l = ValueInfo::analyze(func_l.view(), TestHeap);
-        assert!(info_l.is_nonzero(hl, al.index()));
-        assert_ne!(info_l.known_bits(hl, al.index()).ones & 0x40_0000, 0);
-        assert!(!info_l.is_nonzero(ml, al.index()));
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), &balloc), |v| v.free(&balloc));
+            assert!(info_l.is_nonzero(hl, al.index()));
+            assert_ne!(info_l.known_bits(hl, al.index()).ones & 0x40_0000, 0);
+            assert!(!info_l.is_nonzero(ml, al.index()));
+        });
     }
 
     #[test]
@@ -3601,11 +3767,14 @@ mod tests {
         b.ret(&[mret]);
 
         let func = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(func.view(), TestHeap);
-        assert!(info.is_nonzero(hit, prev_entry.index()));
-        assert_ne!(info.known_bits(hit, prev_entry.index()).ones & 0x40_0000, 0);
-        assert_eq!(info.eval_icmp(hit, IntCond::Eq, prev_entry.index(), zero.index()), Some(false));
-        assert_eq!(info.eval_icmp(hit, IntCond::Ne, prev_entry.index(), zero.index()), Some(true));
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+            assert!(info.is_nonzero(hit, prev_entry.index()));
+            assert_ne!(info.known_bits(hit, prev_entry.index()).ones & 0x40_0000, 0);
+            assert_eq!(info.eval_icmp(hit, IntCond::Eq, prev_entry.index(), zero.index()), Some(false));
+            assert_eq!(info.eval_icmp(hit, IntCond::Ne, prev_entry.index(), zero.index()), Some(true));
+        });
 
         // Negative 2-pred merge: one edge satisfies XOR-range, the other passes `0`.
         let mut bn = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -3630,9 +3799,12 @@ mod tests {
         bn.ret(&[merged]);
 
         let func_n = bn.finish_checked().expect("builds");
-        let info_n = ValueInfo::analyze(func_n.view(), TestHeap);
-        assert!(!info_n.is_nonzero(hn, merged.index()));
-        assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, merged.index(), zn.index()), None);
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+            assert!(!info_n.is_nonzero(hn, merged.index()));
+            assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, merged.index(), zn.index()), None);
+        });
     }
 
     #[test]
@@ -3663,20 +3835,23 @@ mod tests {
         b.ret(&[sel]);
 
         let func = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(func.view(), TestHeap);
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
 
-        assert_eq!(info.max_u64(guarded, offset.index()), Some(7));
-        assert_eq!(info.max_u64(guarded, shl.index()), Some(14));
-        assert_eq!(info.max_u64(guarded, sel.index()), Some(14));
-        assert_eq!(info.range(guarded, sel.index()), ConstRange { lo: 0, hi: 14 });
-        assert_eq!(info.known_bits(guarded, offset.index()).zeros, !7u128);
+            assert_eq!(info.max_u64(guarded, offset.index()), Some(7));
+            assert_eq!(info.max_u64(guarded, shl.index()), Some(14));
+            assert_eq!(info.max_u64(guarded, sel.index()), Some(14));
+            assert_eq!(info.range(guarded, sel.index()), ConstRange { lo: 0, hi: 14 });
+            assert_eq!(info.known_bits(guarded, offset.index()).zeros, !7u128);
 
-        // Negative control on `entry` and `unguarded` (no `< 8` guard): upper bound must exceed 64.
-        assert!(info.max_u64(entry, sel.index()).is_none_or(|m| m > 64));
-        assert!(info.max_u64(unguarded, sel.index()).is_none_or(|m| m > 64));
-        // On `unguarded`, `!(offset < 8)` implies `offset >= 8` (nonzero).
-        assert!(info.is_nonzero(unguarded, offset.index()));
-        assert_eq!(info.range(unguarded, offset.index()).lo, 8);
+            // Negative control on `entry` and `unguarded` (no `< 8` guard): upper bound must exceed 64.
+            assert!(info.max_u64(entry, sel.index()).is_none_or(|m| m > 64));
+            assert!(info.max_u64(unguarded, sel.index()).is_none_or(|m| m > 64));
+            // On `unguarded`, `!(offset < 8)` implies `offset >= 8` (nonzero).
+            assert!(info.is_nonzero(unguarded, offset.index()));
+            assert_eq!(info.range(unguarded, offset.index()).lo, 8);
+        });
     }
 
     #[test]
@@ -3699,10 +3874,13 @@ mod tests {
         b.ret(&[c4]);
 
         let func = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(func.view(), TestHeap);
-        assert_eq!(info.range(in_range, x.index()), ConstRange { lo: 4, hi: 9 });
-        assert!(info.is_nonzero(in_range, x.index()));
-        assert_eq!(info.max_u64(in_range, x.index()), Some(9));
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+            assert_eq!(info.range(in_range, x.index()), ConstRange { lo: 4, hi: 9 });
+            assert!(info.is_nonzero(in_range, x.index()));
+            assert_eq!(info.max_u64(in_range, x.index()), Some(9));
+        });
     }
 
     #[test]
@@ -3742,16 +3920,19 @@ mod tests {
         b.ret(&[was_rep]);
 
         let func = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(func.view(), TestHeap);
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
 
-        assert!(info.is_bool_01(header, was_rep.index()));
-        assert!(info.is_bool_01(body, was_rep.index()));
-        assert!(info.is_bool_01(exit, was_rep.index()));
-        assert!(info.is_bool_01_global(was_rep.index()));
-        assert_eq!(info.range(header, was_rep.index()), ConstRange { lo: 0, hi: 1 });
-        // Counter `i` must have widened soundly (not stuck at `[0, 3]`).
-        assert!(!info.is_bool_01(header, i.index()));
-        assert_eq!(info.range(header, i.index()), ConstRange::full(width_mask(64)));
+            assert!(info.is_bool_01(header, was_rep.index()));
+            assert!(info.is_bool_01(body, was_rep.index()));
+            assert!(info.is_bool_01(exit, was_rep.index()));
+            assert!(info.is_bool_01_global(was_rep.index()));
+            assert_eq!(info.range(header, was_rep.index()), ConstRange { lo: 0, hi: 1 });
+            // Counter `i` must have widened soundly (not stuck at `[0, 3]`).
+            assert!(!info.is_bool_01(header, i.index()));
+            assert_eq!(info.range(header, i.index()), ConstRange::full(width_mask(64)));
+        });
 
         // Negative control: incoming `2` on back-edge breaks `{0, 1}` invariant.
         let mut bn = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -3783,10 +3964,13 @@ mod tests {
         bn.ret(&[rep_bad]);
 
         let func_n = bn.finish_checked().expect("builds");
-        let info_n = ValueInfo::analyze(func_n.view(), TestHeap);
-        assert!(!info_n.is_bool_01(hn, rep_bad.index()));
-        assert!(!info_n.is_bool_01_global(rep_bad.index()));
-        assert_eq!(info_n.range(hn, rep_bad.index()), ConstRange { lo: 0, hi: 2 });
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+            assert!(!info_n.is_bool_01(hn, rep_bad.index()));
+            assert!(!info_n.is_bool_01_global(rep_bad.index()));
+            assert_eq!(info_n.range(hn, rep_bad.index()), ConstRange { lo: 0, hi: 2 });
+        });
     }
 
     #[test]
@@ -3949,9 +4133,12 @@ mod tests {
         let c = b.iconst(Ty::I32, 5);
         b.ret(&[c]);
         let f = b.finish_checked().expect("builds");
-        let info = ValueInfo::analyze(f.view(), TestHeap);
-        assert!(info.dominates(Block(0), Block(0)));
-        assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let info = LinearGuard::new(ValueInfo::analyze(f.view(), &balloc), |v| v.free(&balloc));
+            assert!(info.dominates(Block(0), Block(0)));
+            assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
+        });
     }
 
     #[test]
@@ -4104,37 +4291,44 @@ mod tests {
 
         // Measure 64-way vs 256-way switch (4x scale).
         let (f_sw64, _, _, _, _, _) = build_switch_cfg(64);
-        let vi_sw64 = ValueInfo::analyze(f_sw64.view(), TestHeap);
-        let mut q_sw64 = 0u64;
-        for blk in 0..f_sw64.view().blocks() {
-            let block = Block(u32::try_from(blk).unwrap_or(0));
-            for inst in f_sw64.view().block(block) {
-                let _ = vi_sw64.fact_at_counted(block, inst, &mut q_sw64);
+        let work_sw64 = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), &balloc), |v| v.free(&balloc));
+            let mut q_sw64 = 0u64;
+            for blk in 0..f_sw64.view().blocks() {
+                let block = Block(u32::try_from(blk).unwrap_or(0));
+                for inst in f_sw64.view().block(block) {
+                    let _ = vi_sw64.fact_at_counted(block, inst, &mut q_sw64);
+                }
             }
-        }
-        let work_sw64 = vi_sw64.analyze_work().saturating_add(q_sw64);
+            vi_sw64.analyze_work().saturating_add(q_sw64)
+        });
 
         let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256);
-        let vi_sw256 = ValueInfo::analyze(f_sw256.view(), TestHeap);
-        let mut q_sw256 = 0u64;
-        for blk in 0..f_sw256.view().blocks() {
-            let block = Block(u32::try_from(blk).unwrap_or(0));
-            for inst in f_sw256.view().block(block) {
-                let _ = vi_sw256.fact_at_counted(block, inst, &mut q_sw256);
+        let work_sw256 = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), &balloc), |v| v.free(&balloc));
+            let mut q_sw256 = 0u64;
+            for blk in 0..f_sw256.view().blocks() {
+                let block = Block(u32::try_from(blk).unwrap_or(0));
+                for inst in f_sw256.view().block(block) {
+                    let _ = vi_sw256.fact_at_counted(block, inst, &mut q_sw256);
+                }
             }
-        }
-        let work_sw256 = vi_sw256.analyze_work().saturating_add(q_sw256);
+            let work_sw256 = vi_sw256.analyze_work().saturating_add(q_sw256);
 
-        // Correctness on 256-way switch: O(1) dominance, case >= 64 refinement, and DAG memo.
-        let Some(&case0) = cases_sw.first() else { panic!("missing case 0") };
-        let Some(&case127) = cases_sw.get(127) else { panic!("missing case 127") };
-        let Some(&case255) = cases_sw.get(255) else { panic!("missing case 255") };
-        assert!(vi_sw256.dominates(entry_sw, case255));
-        assert!(!vi_sw256.dominates(case0, case255));
-        assert_eq!(vi_sw256.fact_at(case0, scrut_sw.index()).is_constant(), Some(0));
-        assert_eq!(vi_sw256.fact_at(case127, scrut_sw.index()).is_constant(), Some(127));
-        assert_eq!(vi_sw256.fact_at(case255, scrut_sw.index()).is_constant(), Some(255));
-        assert_eq!(vi_sw256.fact_at(case255, d5_sw.index()).is_constant(), Some(13 * 255));
+            // Correctness on 256-way switch: O(1) dominance, case >= 64 refinement, and DAG memo.
+            let Some(&case0) = cases_sw.first() else { panic!("missing case 0") };
+            let Some(&case127) = cases_sw.get(127) else { panic!("missing case 127") };
+            let Some(&case255) = cases_sw.get(255) else { panic!("missing case 255") };
+            assert!(vi_sw256.dominates(entry_sw, case255));
+            assert!(!vi_sw256.dominates(case0, case255));
+            assert_eq!(vi_sw256.fact_at(case0, scrut_sw.index()).is_constant(), Some(0));
+            assert_eq!(vi_sw256.fact_at(case127, scrut_sw.index()).is_constant(), Some(127));
+            assert_eq!(vi_sw256.fact_at(case255, scrut_sw.index()).is_constant(), Some(255));
+            assert_eq!(vi_sw256.fact_at(case255, d5_sw.index()).is_constant(), Some(13 * 255));
+            work_sw256
+        });
 
         // Hard linear-time assertions (quadratic 4x scale would be ~16x; linear is ~4x).
         assert!(
@@ -4149,34 +4343,41 @@ mod tests {
 
         // Measure 64-deep vs 256-deep diamond CFG (4x scale; 256-deep has ~770 blocks, depth > 256).
         let (f_d64, _, _, _, _, _, _) = build_deep_diamond_cfg(64);
-        let vi_d64 = ValueInfo::analyze(f_d64.view(), TestHeap);
-        let mut q_d64 = 0u64;
-        for blk in 0..f_d64.view().blocks() {
-            let block = Block(u32::try_from(blk).unwrap_or(0));
-            for inst in f_d64.view().block(block) {
-                let _ = vi_d64.fact_at_counted(block, inst, &mut q_d64);
+        let work_d64 = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let vi_d64 = LinearGuard::new(ValueInfo::analyze(f_d64.view(), &balloc), |v| v.free(&balloc));
+            let mut q_d64 = 0u64;
+            for blk in 0..f_d64.view().blocks() {
+                let block = Block(u32::try_from(blk).unwrap_or(0));
+                for inst in f_d64.view().block(block) {
+                    let _ = vi_d64.fact_at_counted(block, inst, &mut q_d64);
+                }
             }
-        }
-        let work_d64 = vi_d64.analyze_work().saturating_add(q_d64);
+            vi_d64.analyze_work().saturating_add(q_d64)
+        });
 
         let (f_d256, h0, l0, h256, x_d, c100_d, g3_d) = build_deep_diamond_cfg(256);
-        let vi_d256 = ValueInfo::analyze(f_d256.view(), TestHeap);
-        let mut q_d256 = 0u64;
-        for blk in 0..f_d256.view().blocks() {
-            let block = Block(u32::try_from(blk).unwrap_or(0));
-            for inst in f_d256.view().block(block) {
-                let _ = vi_d256.fact_at_counted(block, inst, &mut q_d256);
+        let work_d256 = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(TestHeap, brand);
+            let vi_d256 = LinearGuard::new(ValueInfo::analyze(f_d256.view(), &balloc), |v| v.free(&balloc));
+            let mut q_d256 = 0u64;
+            for blk in 0..f_d256.view().blocks() {
+                let block = Block(u32::try_from(blk).unwrap_or(0));
+                for inst in f_d256.view().block(block) {
+                    let _ = vi_d256.fact_at_counted(block, inst, &mut q_d256);
+                }
             }
-        }
-        let work_d256 = vi_d256.analyze_work().saturating_add(q_d256);
+            let work_d256 = vi_d256.analyze_work().saturating_add(q_d256);
 
-        // Correctness at dom depth 256+ (no MAX_DOM_WALK=32 truncation!).
-        assert!(vi_d256.dominates(h0, h256));
-        assert!(!vi_d256.dominates(l0, h256));
-        assert_eq!(vi_d256.max_u64(h256, x_d.index()), Some(99));
-        assert_eq!(vi_d256.eval_icmp(h256, IntCond::Ult, x_d.index(), c100_d.index()), Some(true));
-        // `g3 = 5 * (x + 1)` with `x in [0, 99]` => `g3 in [5, 500]`.
-        assert_eq!(vi_d256.max_u64(h256, g3_d.index()), Some(500));
+            // Correctness at dom depth 256+ (no MAX_DOM_WALK=32 truncation!).
+            assert!(vi_d256.dominates(h0, h256));
+            assert!(!vi_d256.dominates(l0, h256));
+            assert_eq!(vi_d256.max_u64(h256, x_d.index()), Some(99));
+            assert_eq!(vi_d256.eval_icmp(h256, IntCond::Ult, x_d.index(), c100_d.index()), Some(true));
+            // `g3 = 5 * (x + 1)` with `x in [0, 99]` => `g3 in [5, 500]`.
+            assert_eq!(vi_d256.max_u64(h256, g3_d.index()), Some(500));
+            work_d256
+        });
 
         // Hard linear-time assertions for deep diamond CFG.
         assert!(

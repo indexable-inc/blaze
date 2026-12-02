@@ -100,7 +100,7 @@ pub(super) enum Rung {
     Lands(Block),
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether drops built now get unwind ladders: the build unwinds, the block is live, it is
     /// not cleanup code, and the body may unwind.
     fn ladder_applies(&self) -> bool {
@@ -448,7 +448,7 @@ mod tests {
     use blaze_lir::builder::Variadic;
     use blaze_lir::func::{BlockKind, Conv, RefKind, SlotKind};
     use blaze_lir::{Block, Op};
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
     use blaze_typeck::{
         Adt, AdtKind, CtorKind, Field, ItemKey, List, Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Range, UintTy,
         Variant,
@@ -567,34 +567,40 @@ mod tests {
         let checked = empty_record_for_tests(alloc);
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let mut w = Walk::new(&body, &checked, &mut subst, &adts, alloc);
-        let void_sig = w.b.sig(Conv::C, Variadic::No, &[], &[]);
-        w.b.set_signature(void_sig);
-        let entry = w.create();
-        w.reach(entry);
-        w.begin(entry);
+        let built = with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut w = LinearGuard::new(
+                Walk::new(&body, &checked, &mut subst, &adts, alloc, &balloc),
+                move |w| w.free(&balloc),
+            );
+            let void_sig = w.b.sig(Conv::C, Variadic::No, &[], &[]);
+            w.b.set_signature(void_sig);
+            let entry = w.create();
+            w.reach(entry);
+            w.begin(entry);
 
-        let g_ty = w.ground.intern(PNode::Adt(DROP_ADT, List::EMPTY)).expect("intern G");
-        let g_repr = w.repr(g_ty).unwrap_or_else(|_| panic!("layout G failed"));
-        for i in 0..live_locals {
-            let slot = w.b.slot(4, 2, SlotKind::Named);
-            w.b.slot_live(slot);
-            w.pat_state.slots_mut()[i] = Some((Home::Slot(slot), g_repr));
-            w.pat_state.owned_mut()[i] = LocalOwn::Drop(Owned { ty: g_ty, flag: None, rest: None });
-            w.pat_state.flags_mut()[i] |= PAT_INIT;
-            w.scope_pats.push(Held::Pat(PatId(i as u32)));
-        }
+            let g_ty = w.ground.intern(PNode::Adt(DROP_ADT, List::EMPTY)).expect("intern G");
+            let g_repr = w.repr(g_ty).unwrap_or_else(|_| panic!("layout G failed"));
+            for i in 0..live_locals {
+                let slot = w.b.slot(4, 2, SlotKind::Named);
+                w.b.slot_live(slot);
+                w.pat_state.slots_mut()[i] = Some((Home::Slot(slot), g_repr));
+                w.pat_state.owned_mut()[i] = LocalOwn::Drop(Owned { ty: g_ty, flag: None, rest: None });
+                w.pat_state.flags_mut()[i] |= PAT_INIT;
+                w.scope_pats.push(Held::Pat(PatId(i as u32)));
+            }
 
-        let place = w.refs.len() as u32;
-        w.refs.push(Instance { item: CALLEE, args: List::EMPTY });
-        let callee_ref = w.b.reference(RefKind::Func, place);
-        for _ in 0..calls {
-            w.call_unwinding(Callee::Direct(callee_ref), void_sig, &[]).expect("call_unwinding");
-        }
-        w.drop_scope(0, true).expect("drop_scope");
-        w.b.ret(&[]);
+            let place = w.refs.len() as u32;
+            w.refs.push(Instance { item: CALLEE, args: List::EMPTY });
+            let callee_ref = w.b.reference(RefKind::Func, place);
+            for _ in 0..calls {
+                w.call_unwinding(Callee::Direct(callee_ref), void_sig, &[]).expect("call_unwinding");
+            }
+            w.drop_scope(0, true).expect("drop_scope");
+            w.b.ret(&[]);
 
-        let built = w.into_built().expect("verified LIR");
+            LinearGuard::dismiss(w).into_built(&balloc).expect("verified LIR")
+        });
         let view = built.func.view();
         let mut cleanup_pads = 0usize;
         let mut cold_steps = 0usize;

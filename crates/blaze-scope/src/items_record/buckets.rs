@@ -41,7 +41,7 @@
 //! a function of the impl table and the names: any worker writes equal bytes.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, with_brand};
 use blaze_surface::{CrateRootBuilder, DefKind, ItemKind, Namespace, PathKind, RecordBytes, ScopeBuilder};
 
 use super::cols::{BucketCol, BucketColsBuf, OptId, OptInt, encode_opt_id, encode_opt_u64, id_col_bound, int_col_bound, patch_dir, read_dir};
@@ -556,23 +556,30 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing], alloc: Alloc
         for _ in 0..4 {
             put32(out, 0);
         }
-        let mut buf = BucketColsBuf::with_capacity_in(filed.len(), alloc);
-        for (key, row) in filed.iter() {
-            let kind = u64::from(key.bytes[0]);
-            let head_code = u64::from(key.bytes[33]);
-            let arity = u64::from(u16::from_be_bytes([key.bytes[34], key.bytes[35]]));
-            let mut trait_key = [0u8; 32];
-            trait_key.copy_from_slice(&key.bytes[1..33]);
-            let mut head_key = [0u8; 32];
-            head_key.copy_from_slice(&key.bytes[36..68]);
-            buf.push(BucketCol { meta: kind | (head_code << 8) | (arity << 16), trait_key, head_key, impl_row: u64::from(*row) });
-        }
-        let mut scratch = AVec::with_capacity_in(id_col_bound(filed.len()), alloc);
-        let l0 = encode_opt_u64(buf.metas(), 0, "the bucket table's meta", alloc, &mut scratch, out)?;
-        let l1 = encode_opt_id(buf.trait_keys(), "the bucket table's trait keys", alloc, &mut scratch, out)?;
-        let l2 = encode_opt_id(buf.head_keys(), "the bucket table's head keys", alloc, &mut scratch, out)?;
-        let l3 = encode_opt_u64(buf.impl_rows(), 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
-        patch_dir(out, dir_at, [l0, l1, l2, l3]);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut buf = LinearGuard::new(
+                BucketColsBuf::with_capacity_in(&balloc, filed.len()),
+                move |b| b.free(&balloc),
+            );
+            for (key, row) in filed.iter() {
+                let kind = u64::from(key.bytes[0]);
+                let head_code = u64::from(key.bytes[33]);
+                let arity = u64::from(u16::from_be_bytes([key.bytes[34], key.bytes[35]]));
+                let mut trait_key = [0u8; 32];
+                trait_key.copy_from_slice(&key.bytes[1..33]);
+                let mut head_key = [0u8; 32];
+                head_key.copy_from_slice(&key.bytes[36..68]);
+                buf.push(&balloc, BucketCol { meta: kind | (head_code << 8) | (arity << 16), trait_key, head_key, impl_row: u64::from(*row) });
+            }
+            let mut scratch = AVec::with_capacity_in(id_col_bound(filed.len()), alloc);
+            let l0 = encode_opt_u64(buf.metas(), 0, "the bucket table's meta", alloc, &mut scratch, out)?;
+            let l1 = encode_opt_id(buf.trait_keys(), "the bucket table's trait keys", alloc, &mut scratch, out)?;
+            let l2 = encode_opt_id(buf.head_keys(), "the bucket table's head keys", alloc, &mut scratch, out)?;
+            let l3 = encode_opt_u64(buf.impl_rows(), 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
+            patch_dir(out, dir_at, [l0, l1, l2, l3]);
+            Ok(())
+        })?;
     }
     set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);
     set(out, F_BUCKETS_AT, at);

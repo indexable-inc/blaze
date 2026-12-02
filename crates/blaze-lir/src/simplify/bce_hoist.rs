@@ -24,7 +24,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
     SimplifyError,
@@ -1756,8 +1756,8 @@ pub(crate) fn assumes_prove_ult(view: &View<'_>, assumes: &[AssumeRel], lhs: u32
 }
 
 /// Returns the provable unsigned `[lo, hi]` range of `tv` at `block` from [`ValueInfo`].
-fn term_val_range<A: Allocator>(
-    value_info: &ValueInfo<A>,
+fn term_val_range(
+    value_info: &ValueInfo<'_>,
     block: Block,
     tv: TermVal,
 ) -> (u128, u128) {
@@ -1770,9 +1770,9 @@ fn term_val_range<A: Allocator>(
     }
 }
 
-fn is_guard_trivially_true<A: Allocator>(
+fn is_guard_trivially_true(
     view: &View<'_>,
-    value_info: &ValueInfo<A>,
+    value_info: &ValueInfo<'_>,
     preheader: Block,
     assumes: &[AssumeRel],
     guard: GuardCond,
@@ -2032,7 +2032,9 @@ fn find_version_plan<A: Allocator + Copy>(
     if counted.is_empty() {
         return None;
     }
-    let value_info = ValueInfo::analyze(*view, alloc);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let value_info = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
     let mut order: Vec<usize, A> = Vec::with_capacity_in(counted.len(), alloc);
@@ -2372,6 +2374,7 @@ fn find_version_plan<A: Allocator + Copy>(
     }
 
     None
+    })
 }
 
 // ---------------------------------------------------------------------------

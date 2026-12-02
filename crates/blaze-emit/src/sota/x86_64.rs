@@ -22,7 +22,7 @@ use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{Conv, IntrinsicId, ParamKind, RefId, RefKind, SigId},
 };
-use blaze_own::{Alloc, Vec, soa};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
 
 use super::CallMode;
@@ -199,6 +199,7 @@ const X64_SKIP_EMIT: u8 = 1 << 0;
 const X64_HAS_ANY_USE: u8 = 1 << 1;
 
 soa! {
+    unmanaged
     /// Per-instruction x86-64 ISel, fusion, and register-allocation state in a single slab.
     #[derive(Clone, Copy)]
     struct X64InstRow, X64InstTable, X64InstRef {
@@ -218,6 +219,7 @@ soa! {
 }
 
 soa! {
+    unmanaged
     /// Per-block x86-64 loop-depth, header-alignment, and emitted byte-offset state in a single slab.
     #[derive(Clone, Copy)]
     struct X64BlockRow, X64BlockTable, X64BlockRef {
@@ -933,28 +935,36 @@ pub(crate) fn emit_sota_x64<'a>(
     };
 
     // 1. Precompute block ownership, use counts, constants, and loop depths (single-slab SoAs).
-    let mut inst_soa = X64InstTable::from_elem_in(
-        X64InstRow {
-            inst_block: 0,
-            use_count: 0,
-            const_u64: None,
-            fusion: X64Fusion::None,
-            flags: 0,
-            slot_folded: 0,
-            imm_uses: 0,
-            last_use: 0,
-            use_weight: 0,
-            loc_of: X64Loc::None,
-            hint: u8::MAX,
-            phi_partner: u32::MAX,
-        },
-        len,
-        alloc,
+    with_brand(|brand| -> Result<Emitted<'a>, TierError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut inst_soa = LinearGuard::new(
+        X64InstTable::from_elem_in(
+            &balloc,
+            X64InstRow {
+                inst_block: 0,
+                use_count: 0,
+                const_u64: None,
+                fusion: X64Fusion::None,
+                flags: 0,
+                slot_folded: 0,
+                imm_uses: 0,
+                last_use: 0,
+                use_weight: 0,
+                loc_of: X64Loc::None,
+                hint: u8::MAX,
+                phi_partner: u32::MAX,
+            },
+            len,
+        ),
+        |v| v.free(&balloc),
     );
-    let mut blk_soa = X64BlockTable::from_elem_in(
-        X64BlockRow { depth: 0, is_loop_header: false, byte_off: 0 },
-        blocks,
-        alloc,
+    let mut blk_soa = LinearGuard::new(
+        X64BlockTable::from_elem_in(
+            &balloc,
+            X64BlockRow { depth: 0, is_loop_header: false, byte_off: 0 },
+            blocks,
+        ),
+        |v| v.free(&balloc),
     );
     let entry_params = view.params(Block(0));
     let mut call_pos: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
@@ -4204,6 +4214,7 @@ pub(crate) fn emit_sota_x64<'a>(
 
     out.code = code;
     Ok(out)
+    })
 }
 
 #[cfg(test)]

@@ -62,8 +62,8 @@ macro_rules! config_type {
                 unreachable!()
             }
 
-            fn from_toml<A: ::core::alloc::Allocator>(
-                item: ::blaze_toml::Item<'_, '_, A>,
+            fn from_toml(
+                item: ::blaze_toml::Item<'_, '_, '_>,
             ) -> Result<Self, $crate::config::config_type::OptionRefusal> {
                 use $crate::config::config_type::{OptionRefusal, Refusal};
                 let Some(s) = item.as_str() else {

@@ -10,7 +10,7 @@ use edition::PackageEdition;
 use super::meta::{AUTHORS, META_KEYS, README};
 use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
-type It<'d, 't, 'a> = Item<'d, 't, Alloc<'a>>;
+type It<'d, 't, 'id> = Item<'d, 't, 'id>;
 
 /// What a manifest's `[workspace]` says.
 pub(super) struct RawWorkspace<'a> {
@@ -165,33 +165,32 @@ pub(super) struct Raw<'a> {
 
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
 pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
-    let doc = match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => doc,
-        Err(error) => return Err(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }),
-    };
-    let r = Reader { text, id, alloc };
-    let root = doc.root();
-    let workspace = match root.get("workspace") {
-        Some(ws) => Some(r.workspace(ws)?),
-        None => None,
-    };
-    let package = match root.get("package") {
-        Some(package) => Some(r.package(root, package)?),
-        None => None,
-    };
-    let mut patches = Vec::new_in(alloc);
-    if let Some(patch) = root.get("patch") {
-        r.table(patch, "patch")?;
-        for source in patch.children() {
-            let source_key = source.key();
-            let mut deps = Vec::new_in(alloc);
-            r.deps(source, "patch", DepKind::Normal, None, &mut deps)?;
-            for dep in deps {
-                patches.push((String::from_str_in(source_key, alloc), dep));
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let r = Reader { text, id, alloc };
+        let root = doc.root();
+        let workspace = match root.get("workspace") {
+            Some(ws) => Some(r.workspace(ws)?),
+            None => None,
+        };
+        let package = match root.get("package") {
+            Some(package) => Some(r.package(root, package)?),
+            None => None,
+        };
+        let mut patches = Vec::new_in(alloc);
+        if let Some(patch) = root.get("patch") {
+            r.table(patch, "patch")?;
+            for source in patch.children() {
+                let source_key = source.key();
+                let mut deps = Vec::new_in(alloc);
+                r.deps(source, "patch", DepKind::Normal, None, &mut deps)?;
+                for dep in deps {
+                    patches.push((String::from_str_in(source_key, alloc), dep));
+                }
             }
         }
-    }
-    Ok(Raw { workspace, package, patches })
+        Ok(Raw { workspace, package, patches })
+    })
+    .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }
 
 struct Reader<'s, 'a> {
@@ -204,7 +203,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The range of `item`'s line: from the start of the line its key (or header) starts on,
     /// to the end of its value (or header); a table made by dotted keys ends at its last
     /// value's end.
-    fn line(&self, item: It<'_, '_, 'a>) -> Span {
+    fn line(&self, item: It<'_, '_, '_>) -> Span {
         let from = match item.key_span().is_empty() {
             true => item.span().start,
             false => item.key_span().start.min(item.span().start),
@@ -219,25 +218,25 @@ impl<'s, 'a> Reader<'s, 'a> {
         Span::new(self.id, start, end)
     }
 
-    fn expected(&self, item: It<'_, '_, 'a>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
+    fn expected(&self, item: It<'_, '_, '_>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
         LayoutError::Expected { at: self.line(item), key, kind }
     }
 
-    fn text(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn text(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
         match item.as_str() {
             Some(text) => Ok(String::from_str_in(text, self.alloc)),
             None => Err(self.expected(item, key, "a string")),
         }
     }
 
-    fn opt_text(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
+    fn opt_text(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => self.text(item, key).map(Some),
             None => Ok(None),
         }
     }
 
-    fn opt_bool(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
+    fn opt_bool(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => match item.as_bool() {
                 Some(b) => Ok(Some(b)),
@@ -247,7 +246,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn texts(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
+    fn texts(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
         if item.kind() != Kind::Array {
             return Err(self.expected(item, key, "an array of strings"));
         }
@@ -258,14 +257,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok(out)
     }
 
-    fn table(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<(), LayoutError<'a>> {
+    fn table(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
         match item.kind() {
             Kind::Table => Ok(()),
             _ => Err(self.expected(item, key, "a table")),
         }
     }
 
-    fn workspace(&self, ws: It<'_, '_, 'a>) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
+    fn workspace(&self, ws: It<'_, '_, '_>) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
         let members = match ws.get("members") {
             Some(members) => {
@@ -310,7 +309,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(&self, item: It<'_, '_, 'a>, at: usize) -> Result<Text<'a>, LayoutError<'a>> {
+    fn meta_value(&self, item: It<'_, '_, '_>, at: usize) -> Result<Text<'a>, LayoutError<'a>> {
         let key = META_KEYS[at];
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
@@ -331,14 +330,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.text(item, key)
     }
 
-    fn resolver(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
+    fn resolver(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
         match table.get("resolver") {
             Some(item) => Ok(Some((self.text(item, key)?, self.line(item)))),
             None => Ok(None),
         }
     }
 
-    fn edition_value(&self, item: It<'_, '_, 'a>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
+    fn edition_value(&self, item: It<'_, '_, '_>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
         let span = self.line(item);
         let Some(written) = item.as_str() else { return Err(self.expected(item, "edition", "a string")) };
         match PackageEdition::of_manifest(written) {
@@ -348,7 +347,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// `true` when `item` is `{ workspace = true }` (or `x.workspace = true`).
-    fn inherits(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<bool, LayoutError<'a>> {
+    fn inherits(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<bool, LayoutError<'a>> {
         if item.kind() != Kind::Table {
             return Ok(false);
         }
@@ -358,7 +357,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn package(&self, root: It<'_, '_, 'a>, package: It<'_, '_, 'a>) -> Result<RawPackage<'a>, LayoutError<'a>> {
+    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
@@ -486,7 +485,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// A `[[test]]`, `[[example]]` or `[[bench]]` table: `name`, `path`, `harness`, `test` and
     /// `required-features` (the Cargo Book, "Cargo Targets", "Configuring a target").
-    fn extra(&self, table: It<'_, '_, 'a>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
+    fn extra(&self, table: It<'_, '_, '_>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
@@ -503,7 +502,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         })
     }
 
-    fn target(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
+    fn target(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let proc_macro = match self.opt_bool(table, "proc-macro")? {
             Some(it) => it,
@@ -525,7 +524,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The three dependency tables of `table` (the root, or a `target.<cfg>`).
     fn dep_tables(
         &self,
-        table: It<'_, '_, 'a>,
+        table: It<'_, '_, '_>,
         target: Option<&Text<'a>>,
         underscores_refused: bool,
         out: &mut Vec<RawDep<'a>, Alloc<'a>>,
@@ -555,7 +554,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn deps(
         &self,
-        deps: It<'_, '_, 'a>,
+        deps: It<'_, '_, '_>,
         key: &'static str,
         kind: DepKind,
         target: Option<&Text<'a>>,
@@ -570,7 +569,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn dep(
         &self,
-        dep: It<'_, '_, 'a>,
+        dep: It<'_, '_, '_>,
         key: &'static str,
         kind: DepKind,
         target: Option<&Text<'a>>,

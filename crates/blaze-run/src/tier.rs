@@ -26,14 +26,16 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ADeque, ASortedMap, AVec, Alloc, SortedMap, Vec, VecDeque, soa};
+use blaze_own::{ADeque, ASortedMap, AVec, Alloc, BrandedAlloc, DropWith, SortedMap, Vec, VecDeque, soa};
 
 use crate::{CodeId, CodeRef, CompileError, InstanceKey, Made, Plant, RecordKey, SlotId, Snapshot, Why};
 
 soa! {
+    unmanaged
     /// One slot as the tier sees it: its state, and the instance it runs once it is hot (set by
     /// [`Tier::hot`] before any state but `Fast`).
     struct Row, Rows, RowRef {
@@ -203,9 +205,10 @@ enum State {
 }
 
 /// The optimizing tier of one run. See the module's documentation.
-pub struct Tier<'a> {
+#[blaze::linear]
+pub struct Tier<'id, 'a> {
     alloc: Alloc<'a>,
-    slots: Rows<Alloc<'a>>,
+    slots: Rows<'id>,
     queue: ADeque<'a, SlotId>,
     workers: u32,
     running: u32,
@@ -219,26 +222,33 @@ pub struct Tier<'a> {
     making: ASortedMap<'a, RecordKey, AVec<'a, SlotId>>,
 }
 
-impl<'a> Tier<'a> {
+impl<'id, 'a> Tier<'id, 'a> {
     /// A tier of `slots` functions running at most `workers` optimizations at once.
-    pub fn new(slots: u32, workers: u32, snapshot: Snapshot, alloc: Alloc<'a>) -> Result<Tier<'a>, Error> {
+    pub fn new(
+        slots: u32,
+        workers: u32,
+        snapshot: Snapshot,
+        alloc: &BrandedAlloc<'id, Alloc<'a>>,
+    ) -> Result<Tier<'id, 'a>, Error> {
         if workers == 0 {
             return Err(Error::Config { what: "no worker" });
         }
-        let mut rows = Rows::with_capacity_in(slots as usize, alloc);
-        for _ in 0..slots {
-            rows.push(Row { state: State::Fast, instance: None });
-        }
+        let raw = *alloc.alloc();
+        let rows = Rows::from_elem_in(
+            alloc,
+            Row { state: State::Fast, instance: None },
+            slots as usize,
+        );
         Ok(Tier {
             slots: rows,
-            queue: VecDeque::new_in(alloc),
+            queue: VecDeque::new_in(raw),
             workers,
             running: 0,
             snapshot,
-            records: SortedMap::new_in(alloc),
-            inlined_into: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            making: SortedMap::new_in(alloc),
-            alloc,
+            records: SortedMap::new_in(raw),
+            inlined_into: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
+            making: SortedMap::new_in(raw),
+            alloc: raw,
         })
     }
 
@@ -405,5 +415,19 @@ impl<'a> Tier<'a> {
 
     pub fn running(&self) -> u32 {
         self.running
+    }
+
+    /// Consumes the tier, freeing its slot table in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.slots.free(alloc);
+    }
+}
+
+impl<'b, 'id, 'a, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for Tier<'id, 'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'b BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }

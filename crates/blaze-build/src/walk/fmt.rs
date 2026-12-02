@@ -312,7 +312,7 @@ const fn counts_of(o: Options) -> usize {
     matches!(o.width, Some(Count::Arg)) as usize + matches!(o.precision, Some(Count::Arg)) as usize
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `format_args!` expression `e`: checks its template against its uses, then evaluates the
     /// arguments left to right; `Task::FormatArgs` builds the value from them.
     pub(super) fn format_args(&mut self, e: ExprId, args: List, uses: List) -> Result<(), BuildError> {
