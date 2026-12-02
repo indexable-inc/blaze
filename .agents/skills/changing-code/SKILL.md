@@ -69,9 +69,10 @@ refactors rapidly across hundreds of files (via `blaze codemod`, `astlog`, `ast-
 subagents), always perform the whole-tree breaking refactor in one atomic batch so strictly one
 canonical name and one best path exist everywhere and the tree compiles at every save point. When
 renaming, replacing, or retiring a flag, command, config key, API, container, or slow path (e.g.
-branded zero-cost `FrameVec`/`UnmanagedVec`, parallel encoder, memo, pooled worker, stored
-selection), delete the old name/API/module completely (zero aliases) and port EVERY sibling command
-(`check`, `build`, `run`, `test`), script, doc, and caller in the same batch.
+unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder,
+memo, pooled worker, stored selection), delete the old name/API/module completely (zero aliases) and
+port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc, and caller in the same
+batch.
 
 ## best-long-term-design (rule 28)
 
@@ -307,36 +308,35 @@ When you see suboptimal, WET, drifted, or error-prone code (yours, a lane's, or 
 tree), diagnose **why** it was written that way and apply the highest-leverage fix along this strict
 ladder, then sweep the whole class and land it agentically (PR + smoke + admin-merge). (1)
 **Language/`#[comptime]` or `bstd` primitive -> closed/proof type** so the wrong or duplicated code
-cannot even be written: a missing zero-stored-allocator `bstd` container (`UnmanagedSoa`,
-`UnmanagedBuckets`, `UnmanagedLists`, `UnmanagedBitCol`), `#[comptime]` reflection
-(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
-item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
-one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
-a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
-line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
-for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
-own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
-`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
-are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
-data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
-consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
-dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
-At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
-`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
-avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
-is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
-(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
-`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
-Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
-**Compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix, a `.clippy.toml`
-ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
-(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
-the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
-`scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and is the
-weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
-one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
-already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
-covers it, or say in the change why none does.
+cannot even be written: a missing unified `using alloc` `bstd` container (`Soa`, `Buckets`, `Lists`,
+`BitCol`), `#[comptime]` reflection (`bstd::reflect::Enum`), an allocator parameter with no default,
+a position type that is item-relative, a lock that cannot be made without a name, a key type built
+only from all its inputs, one home for a closed vocabulary, a tool whose only mode is the right one.
+Embrace the newtype: when a number, a string or a `bool` means something (an id, an index into one
+table, a byte offset, a line, a length, a count, a tick, a size in bytes, a percentage, a name of
+one kind), wrap it, even for one use, and when in doubt, wrap; it costs nothing at run time. A key,
+a digest or an id is its own type per kind (a digest per record kind, a dense id per table), never
+raw bytes, a `u64` or a `usize`; a length, an offset or a count has checked arithmetic;
+item-relative and absolute positions are two types (`item-relative-positions`); a state is an enum
+or a typestate, not a flag beside the data; a unit (bytes, pages, nanoseconds) is in the type. A
+value that must be handed over or consumed (a lease, a reservation, a write to commit or abort) is
+linear (`#[blaze::linear]`): dropping it is an error. What was checked is a proof type only its
+checker can make (`verify-once`). At function and capability boundaries, a bare `bool` flag is a
+two-variant enum or a `#[blaze::args]` options struct (`options-struct`), adjacent parameters of one
+primitive type are avoided (`blaze::bool_param`, `blaze::swappable_parameters`,
+`blaze::primitive_meaning`), a result is a named struct, never an anonymous tuple like `(Option<T>,
+bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities narrow monotonically
+(`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
+language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
+once, naming itself. (3) **Compiler lint or ambient ratchet** — a `blaze-lint` with a
+MachineApplicable fix, a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an
+`ambient` ratchet (`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by
+default and sweep the whole tree in the same change. (4) **Instruction/skill/rule last:** only last,
+a line in `scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and
+is the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
+short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
+that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
+that covers it, or say in the change why none does.
 
 ## correct-by-construction (rule 76)
 
@@ -443,22 +443,22 @@ than repeating `impl From<T> for E` blocks by hand.
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel
-`Vec`/`UnmanagedVec`/`FrameVec`/`AVec` columns indexed by the same entity/node/block/row id, nor `K`
-separate same-type vectors for fixed-`K` partitions, nor `Vec<Vec<T>>`, nor parallel
-`Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate `(ptr, len, cap)` headers,
-multiply allocator traffic and power-of-two doubling waste, and repeat bounds checks on every column
-access. Reach for the zero-stored-allocator data-oriented primitives in `bstd::brand` (heap/linear
-with `DropWith`) and `bstd::arena` (bump/frame): (1) **`bstd::brand::UnmanagedSoa` /
-`bstd::arena::FrameSoa`** (+ `soa! { unmanaged ... }` / `soa! { frame ... }` + `BrandedIdx<'len>` /
-`with_soa_branded` / `with_soa_cols!`) — 16 B header, 1 alignment-sorted slab, single length proof;
-(2) **`UnmanagedBuckets` / `FrameBuckets`** (`BucketCounts` / `BucketBuilder`) — 1 contiguous
-backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3) **`UnmanagedLists` /
-`FrameLists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`UnmanagedBitCol` / `FrameBitCol` /
-`UnmanagedSmallTagCol` / `FrameSmallTagCol`** (wired into `BrandedBitCol`),
-**`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous enum tables. Keep
-separate vectors only for genuinely different-length append logs, and wrap those in narrow
-push-only/drain-only views (`narrow-collection-views`).
+Never pass or store bundles of three or more equal-length parallel `Vec` columns indexed by the same
+entity/node/block/row id, nor `K` separate same-type vectors for fixed-`K` partitions, nor
+`Vec<Vec<T>>`, nor parallel `Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate
+`(ptr, len, cap)` headers, multiply allocator traffic and power-of-two doubling waste, and repeat
+bounds checks on every column access. Reach for the canonical 0-byte-stored-allocator `using alloc:
+Alloc<'_>` data-oriented primitives (migrating existing `Unmanaged*`/`Frame*`/`A*` duplicates toward
+them; never adding new duplicates, see `docs/plan/design/using-alloc-unification.md`): (1)
+**`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
+1 alignment-sorted slab, single length proof; (2) **`Buckets`** (`BucketCounts` / `BucketBuilder`) —
+1 contiguous backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3)
+**`Lists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`BitCol` / `SmallTagCol`** (wired into
+`BrandedBitCol`), **`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous
+enum tables. Keep separate vectors only for genuinely different-length append logs, and wrap those
+in narrow push-only/drain-only views (`narrow-collection-views`).
+
+See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
 ## refactor-friction-by-construction (rule 96)
 

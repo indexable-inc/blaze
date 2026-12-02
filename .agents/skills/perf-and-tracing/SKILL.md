@@ -89,22 +89,22 @@ pays for itself on iteration two and compounds across every agent that touches t
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel
-`Vec`/`UnmanagedVec`/`FrameVec`/`AVec` columns indexed by the same entity/node/block/row id, nor `K`
-separate same-type vectors for fixed-`K` partitions, nor `Vec<Vec<T>>`, nor parallel
-`Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate `(ptr, len, cap)` headers,
-multiply allocator traffic and power-of-two doubling waste, and repeat bounds checks on every column
-access. Reach for the zero-stored-allocator data-oriented primitives in `bstd::brand` (heap/linear
-with `DropWith`) and `bstd::arena` (bump/frame): (1) **`bstd::brand::UnmanagedSoa` /
-`bstd::arena::FrameSoa`** (+ `soa! { unmanaged ... }` / `soa! { frame ... }` + `BrandedIdx<'len>` /
-`with_soa_branded` / `with_soa_cols!`) — 16 B header, 1 alignment-sorted slab, single length proof;
-(2) **`UnmanagedBuckets` / `FrameBuckets`** (`BucketCounts` / `BucketBuilder`) — 1 contiguous
-backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3) **`UnmanagedLists` /
-`FrameLists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`UnmanagedBitCol` / `FrameBitCol` /
-`UnmanagedSmallTagCol` / `FrameSmallTagCol`** (wired into `BrandedBitCol`),
-**`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous enum tables. Keep
-separate vectors only for genuinely different-length append logs, and wrap those in narrow
-push-only/drain-only views (`narrow-collection-views`).
+Never pass or store bundles of three or more equal-length parallel `Vec` columns indexed by the same
+entity/node/block/row id, nor `K` separate same-type vectors for fixed-`K` partitions, nor
+`Vec<Vec<T>>`, nor parallel `Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate
+`(ptr, len, cap)` headers, multiply allocator traffic and power-of-two doubling waste, and repeat
+bounds checks on every column access. Reach for the canonical 0-byte-stored-allocator `using alloc:
+Alloc<'_>` data-oriented primitives (migrating existing `Unmanaged*`/`Frame*`/`A*` duplicates toward
+them; never adding new duplicates, see `docs/plan/design/using-alloc-unification.md`): (1)
+**`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
+1 alignment-sorted slab, single length proof; (2) **`Buckets`** (`BucketCounts` / `BucketBuilder`) —
+1 contiguous backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3)
+**`Lists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`BitCol` / `SmallTagCol`** (wired into
+`BrandedBitCol`), **`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous
+enum tables. Keep separate vectors only for genuinely different-length append logs, and wrap those
+in narrow push-only/drain-only views (`narrow-collection-views`).
+
+See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

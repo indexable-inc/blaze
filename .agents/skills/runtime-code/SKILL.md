@@ -51,23 +51,20 @@ banned in `.clippy.toml` outside `crates/blaze-core/src/lock.rs`, and a contende
 waited behind whom into the profile's `lock_waits` (`blaze debug locks` ranks them and says what to
 use instead: arc-swap or RCU for reads, papaya for a map, an atomic for an integer, a channel for a
 queue, an owner for one holder); a shared map is `papaya::HashMap`; single-owner collections in ADTs
-are **zero-stored-allocator branded collections** — `bstd::arena::{FrameVec, FrameString, FrameSoa,
-FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol, FrameMap, FrameSet, FrameSortedMap,
-FrameDeque, FrameBox, FrameTexts}` + `&Arena<'a>` for bump/frame lifetimes, and
-`bstd::brand::{UnmanagedVec, UnmanagedString, UnmanagedSoa, UnmanagedLists, UnmanagedBuckets,
-UnmanagedBitCol, UnmanagedSmallTagCol}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes
-(never introduce new stored-allocator `<A: Allocator>` / `Vec<T, A>` / `String<A>` / `AVec` /
-`AString` ADTs; `blaze_hash::{Map, Set}` with `FixedState`/`KeyHasher`/`Blake3Hasher` only at
-legacy/non-ADT edges until unmanaged hash tables land); parallel same-length columns are
-`bstd::brand::UnmanagedSoa` / `bstd::arena::FrameSoa` (+ `soa!` + `BrandedIdx<'len>` /
-`with_soa_branded`), fixed-`K` same-type partitions are `UnmanagedBuckets` / `FrameBuckets` (1
-allocation instead of `K` vectors), ragged rows are `UnmanagedLists` / `FrameLists` (CSR, never
-`Vec<Vec<T>>`), dense booleans/tags/flags are `UnmanagedBitCol` / `UnmanagedSmallTagCol` /
-`bstd::packed_flags!`, and heterogeneous enum tables are `archetypal!`; results of parallel items
-come back from `blaze_graph::par` in order, never pushed into a `Mutex<Vec>`; a queue is
-`crossbeam::queue::{SegQueue, ArrayQueue}`; a channel is `crossbeam-channel`; a counter or flag is
-an atomic. How a thread or fiber waits is `bounded-progress`. `BTreeMap` only where iteration order
-is part of the output.
+use **one canonical 0-byte-stored-allocator container per family** taking `using alloc: Alloc<'_>`
+with `region`/`T in r` and automatic `DropWith<Alloc<'_>>` (`Vec`, `String`, `Soa`, `Map`, `Set`,
+`OrderMap`, `OrderSet`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box`,
+`VecDeque`/`FlatMap`/`BTreeMap`; never add new `Unmanaged*`, `Frame*`, `A*`/`B*`, or `<..., A:
+Allocator>` duplicates — migrate existing ones toward unified `using alloc` types and delete
+duplicates, see `docs/plan/design/using-alloc-unification.md`; hash tables use
+`FixedState`/`KeyHasher`/`Blake3Hasher`); parallel same-length columns are `Soa<C>` (+ `soa!` +
+`BrandedIdx<'len>` / `with_soa_branded`), fixed-`K` same-type partitions are `Buckets` (1 allocation
+instead of `K` vectors), ragged rows are `Lists` (CSR, never `Vec<Vec<T>>`), dense
+booleans/tags/flags are `BitCol` / `SmallTagCol` / `bstd::packed_flags!`, and heterogeneous enum
+tables are `archetypal!`; results of parallel items come back from `blaze_graph::par` in order,
+never pushed into a `Mutex<Vec>`; a queue is `crossbeam::queue::{SegQueue, ArrayQueue}`; a channel
+is `crossbeam-channel`; a counter or flag is an atomic. How a thread or fiber waits is
+`bounded-progress`. `BTreeMap` only where iteration order is part of the output.
 
 ## sans-io-cores (rule 14)
 
@@ -213,36 +210,35 @@ When you see suboptimal, WET, drifted, or error-prone code (yours, a lane's, or 
 tree), diagnose **why** it was written that way and apply the highest-leverage fix along this strict
 ladder, then sweep the whole class and land it agentically (PR + smoke + admin-merge). (1)
 **Language/`#[comptime]` or `bstd` primitive -> closed/proof type** so the wrong or duplicated code
-cannot even be written: a missing zero-stored-allocator `bstd` container (`UnmanagedSoa`,
-`UnmanagedBuckets`, `UnmanagedLists`, `UnmanagedBitCol`), `#[comptime]` reflection
-(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
-item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
-one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
-a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
-line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
-for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
-own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
-`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
-are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
-data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
-consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
-dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
-At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
-`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
-avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
-is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
-(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
-`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
-Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
-**Compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix, a `.clippy.toml`
-ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
-(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
-the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
-`scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and is the
-weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
-one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
-already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
-covers it, or say in the change why none does.
+cannot even be written: a missing unified `using alloc` `bstd` container (`Soa`, `Buckets`, `Lists`,
+`BitCol`), `#[comptime]` reflection (`bstd::reflect::Enum`), an allocator parameter with no default,
+a position type that is item-relative, a lock that cannot be made without a name, a key type built
+only from all its inputs, one home for a closed vocabulary, a tool whose only mode is the right one.
+Embrace the newtype: when a number, a string or a `bool` means something (an id, an index into one
+table, a byte offset, a line, a length, a count, a tick, a size in bytes, a percentage, a name of
+one kind), wrap it, even for one use, and when in doubt, wrap; it costs nothing at run time. A key,
+a digest or an id is its own type per kind (a digest per record kind, a dense id per table), never
+raw bytes, a `u64` or a `usize`; a length, an offset or a count has checked arithmetic;
+item-relative and absolute positions are two types (`item-relative-positions`); a state is an enum
+or a typestate, not a flag beside the data; a unit (bytes, pages, nanoseconds) is in the type. A
+value that must be handed over or consumed (a lease, a reservation, a write to commit or abort) is
+linear (`#[blaze::linear]`): dropping it is an error. What was checked is a proof type only its
+checker can make (`verify-once`). At function and capability boundaries, a bare `bool` flag is a
+two-variant enum or a `#[blaze::args]` options struct (`options-struct`), adjacent parameters of one
+primitive type are avoided (`blaze::bool_param`, `blaze::swappable_parameters`,
+`blaze::primitive_meaning`), a result is a named struct, never an anonymous tuple like `(Option<T>,
+bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities narrow monotonically
+(`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
+language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
+once, naming itself. (3) **Compiler lint or ambient ratchet** — a `blaze-lint` with a
+MachineApplicable fix, a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an
+`ambient` ratchet (`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by
+default and sweep the whole tree in the same change. (4) **Instruction/skill/rule last:** only last,
+a line in `scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and
+is the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
+short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
+that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
+that covers it, or say in the change why none does.
 
 ## nothing-ambient (rule 75)
 
