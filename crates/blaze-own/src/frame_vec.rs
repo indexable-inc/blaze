@@ -372,6 +372,23 @@ impl<T, I: LenIdx> RawParts<T, I> {
         value
     }
 
+    #[track_caller]
+    #[inline]
+    fn remove_shift(&mut self, index: usize) -> T {
+        let len = self.len();
+        assert!(index < len, "removal index (is {index}) should be < len (is {len})");
+        let base = self.as_mut_ptr();
+        // SAFETY: `index < len`, so the slot holds an initialized value read once; slots
+        // `index + 1..len` shift one left (overlapping copy) and `len` decrements by one.
+        unsafe {
+            let at = base.add(index);
+            let value = at.read();
+            ptr::copy(at.add(1), at, len - index - 1);
+            self.len = I::from_usize(len - 1).unwrap_unchecked();
+            value
+        }
+    }
+
     /// Drops all initialized elements and frees the backing block in `alloc`, even if an element's
     /// destructor unwinds.
     ///
@@ -1512,6 +1529,47 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         self.raw.remove_swap(index)
     }
 
+    /// Removes and returns the element at `index`, shifting all subsequent elements left (`O(n)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index >= self.len()`.
+    #[inline]
+    #[track_caller]
+    pub fn remove_shift(#[blaze::consumes] &mut self, index: usize) -> T {
+        self.raw.remove_shift(index)
+    }
+
+    /// Tears down every element via `f(elem, alloc)` in reverse order while keeping the backing
+    /// buffer allocated for reuse (for nested branded/linear elements).
+    ///
+    /// Panic-safe: if `f` unwinds on one element, all remaining unconsumed elements are still
+    /// passed to `f` and `self` ends empty (`len == 0`).
+    pub fn clear_elements_with<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        f: impl FnMut(T, &BrandedAlloc<'id, A>),
+    ) {
+        let ptr = self.raw.as_mut_ptr();
+        let len = self.raw.len();
+        self.raw.len = I::ZERO;
+        let mut guard = DropGuard::new((len, f), |(mut remaining, mut f)| {
+            while remaining > 0 {
+                remaining -= 1;
+                // SAFETY: slots `0..remaining` hold initialized `T`s not yet moved out.
+                let elem = unsafe { ptr.add(remaining).read() };
+                f(elem, alloc);
+            }
+        });
+        while guard.0 > 0 {
+            guard.0 -= 1;
+            // SAFETY: `guard.0` was decremented from an initialized index `< len`.
+            let elem = unsafe { ptr.add(guard.0).read() };
+            (guard.1)(elem, alloc);
+        }
+        DropGuard::dismiss(guard);
+    }
+
     /// Consumes the vector, dropping all initialized elements and freeing its backing block in
     /// `alloc` (even if an element's destructor unwinds).
     #[blaze::consumes]
@@ -1571,6 +1629,66 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
             elem.drop_with(alloc);
         }
         DropGuard::dismiss(rem);
+    }
+}
+
+impl<'id, T, I: LenIdx> FrameVecIdx<'id, MaybeUninit<T>, I> {
+    /// Sets `len` to `new_len` without initializing slots.
+    ///
+    /// # Safety
+    ///
+    /// `new_len <= self.capacity()`.
+    #[inline]
+    pub(crate) unsafe fn set_len_uninit(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.capacity());
+        // SAFETY: `new_len <= capacity <= I::MAX_USIZE`.
+        self.raw.len = unsafe { I::from_usize(new_len).unwrap_unchecked() };
+    }
+
+    /// Reinterprets a fully initialized `FrameVecIdx<'id, MaybeUninit<T>, I>` as
+    /// `FrameVecIdx<'id, T, I>` in O(1) with zero copies.
+    ///
+    /// # Safety
+    ///
+    /// Every element in `0..self.len()` must be initialized.
+    #[inline]
+    pub(crate) unsafe fn assume_init(self) -> FrameVecIdx<'id, T, I> {
+        let this = ManuallyDrop::new(self);
+        let ptr = I::Ptr::<T>::from_non_null(this.raw.ptr_non_null().cast::<T>());
+        FrameVecIdx {
+            raw: RawParts { ptr, len: this.raw.len, cap: this.raw.cap, _owns: PhantomData },
+            _brand: PhantomData,
+        }
+    }
+}
+
+impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, MaybeUninit<T>, I> {
+    /// Sets `len` to `new_len` without initializing slots.
+    ///
+    /// # Safety
+    ///
+    /// `new_len <= self.capacity()`.
+    #[inline]
+    pub(crate) unsafe fn set_len_uninit(#[blaze::consumes] &mut self, new_len: usize) {
+        debug_assert!(new_len <= self.capacity());
+        // SAFETY: `new_len <= capacity <= I::MAX_USIZE`.
+        self.raw.len = unsafe { I::from_usize(new_len).unwrap_unchecked() };
+    }
+
+    /// Reinterprets a fully initialized `UnmanagedVecIdx<'id, MaybeUninit<T>, I>` as
+    /// `UnmanagedVecIdx<'id, T, I>` in O(1) with zero copies.
+    ///
+    /// # Safety
+    ///
+    /// Every element in `0..self.len()` must be initialized.
+    #[inline]
+    #[blaze::consumes]
+    pub(crate) unsafe fn assume_init(self) -> UnmanagedVecIdx<'id, T, I> {
+        let ptr = I::Ptr::<T>::from_non_null(self.raw.ptr_non_null().cast::<T>());
+        UnmanagedVecIdx {
+            raw: RawParts { ptr, len: self.raw.len, cap: self.raw.cap, _owns: PhantomData },
+            _brand: PhantomData,
+        }
     }
 }
 
@@ -1782,23 +1900,11 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_shift(&mut self, index: usize) -> T {
-        let len = self.len();
-        assert!(index < len, "removal index (is {index}) should be < len (is {len})");
         #[cfg(test)]
         if crate::plant::on(crate::plant::Plant::FrameRemoveSwaps) {
             return self.raw.remove_swap(index);
         }
-        let base = self.raw.as_mut_ptr();
-        // SAFETY: `index < len`, so the slot holds a value, read once; the slots after it move
-        // one left over it (an overlapping copy), and the length drops by one, so the old last
-        // slot is no longer counted.
-        unsafe {
-            let at = base.add(index);
-            let value = at.read();
-            ptr::copy(at.add(1), at, len - index - 1);
-            self.raw.len = I::from_usize(len - 1).unwrap_unchecked();
-            value
-        }
+        self.raw.remove_shift(index)
     }
 
     /// Keeps the elements `keep` accepts, in order, dropping the rest.

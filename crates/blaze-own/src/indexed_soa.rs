@@ -51,12 +51,15 @@ use core::{
     marker::PhantomData,
     mem::{align_of, size_of},
     ops::{Index, IndexMut},
+    ptr::NonNull,
+    slice,
 };
 
 use crate::{
-    BitCol, FrameVecIdx, LenIdx, Soa, UnmanagedVecIdx, Vec,
+    BitCol, FrameBitCol, FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, UnmanagedSoa,
+    UnmanagedVecIdx, Vec,
     blaze_int::Cast,
-    soa::{ColumnAt, Columns},
+    soa::{ColumnAt, Columns, col_start_in, starts_in},
 };
 
 /// Invariant phantom marker ensuring two `'id` lifetimes from distinct scopes never unify.
@@ -443,60 +446,74 @@ impl<'id> BrandedLen<'id> {
         }
     }
 
-    /// Verifies `soa.len() == self.len()` **once** and returns a [`BrandedSoa`] whose columns all
-    /// project to [`BrandedCol`] with **zero** further length checks.
+    /// Verifies `soa.len() == self.len()` **once** and returns an allocator-free [`BrandedSoa`]
+    /// whose columns all project to [`BrandedCol`] with **zero** further length checks.
+    ///
+    /// Works identically with [`UnmanagedSoa`], [`FrameSoa`], and legacy [`Soa`].
     #[inline]
-    pub fn bind_soa<'a, C: Columns, A: Allocator>(
+    pub fn bind_soa<'a, S: SoaView>(
         &self,
-        soa: &'a Soa<C, A>,
-    ) -> Result<BrandedSoa<'a, 'id, C, A>, LenMismatch> {
-        if soa.len() == self.0 {
-            Ok(BrandedSoa(soa, PhantomData))
+        soa: &'a S,
+    ) -> Result<BrandedSoa<'a, 'id, S::Columns>, LenMismatch> {
+        let (base, len, cap) = soa.soa_raw_parts();
+        if len == self.0 {
+            Ok(BrandedSoa { base, len, cap, _borrow: PhantomData, _brand: PhantomData })
         } else {
-            Err(LenMismatch { expected: self.0, actual: soa.len() })
+            Err(LenMismatch { expected: self.0, actual: len })
         }
     }
 
-    /// Verifies `soa.len() == self.len()` **once** and returns a [`BrandedSoaMut`] whose columns
-    /// all project to [`BrandedCol`] / [`BrandedColMut`] with **zero** further length checks.
+    /// Verifies `soa.len() == self.len()` **once** and returns an allocator-free [`BrandedSoaMut`]
+    /// whose columns all project to [`BrandedCol`] / [`BrandedColMut`] with **zero** further
+    /// length checks.
+    ///
+    /// Works identically with [`UnmanagedSoa`], [`FrameSoa`], and legacy [`Soa`].
     #[inline]
-    pub fn bind_soa_mut<'a, C: Columns, A: Allocator>(
+    pub fn bind_soa_mut<'a, S: SoaViewMut>(
         &self,
-        soa: &'a mut Soa<C, A>,
-    ) -> Result<BrandedSoaMut<'a, 'id, C, A>, LenMismatch> {
-        if soa.len() == self.0 {
-            Ok(BrandedSoaMut(soa, PhantomData))
+        #[blaze::consumes] soa: &'a mut S,
+    ) -> Result<BrandedSoaMut<'a, 'id, S::Columns>, LenMismatch> {
+        let (base, len, cap) = soa.soa_raw_parts_mut();
+        if len == self.0 {
+            Ok(BrandedSoaMut { base, len, cap, _borrow: PhantomData, _brand: PhantomData })
         } else {
-            Err(LenMismatch { expected: self.0, actual: soa.len() })
+            Err(LenMismatch { expected: self.0, actual: len })
         }
     }
 
     /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free
     /// [`BrandedBitCol<'a, 'id>`].
+    ///
+    /// Works identically with [`UnmanagedBitCol`], [`FrameBitCol`], and legacy [`BitCol`].
     #[inline]
-    pub fn bind_bit_col<'a, A: Allocator>(
+    pub fn bind_bit_col<'a, B: BitColView>(
         &self,
-        col: &'a BitCol<A>,
+        col: &'a B,
     ) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
-        let words = col.words();
-        if col.len() == self.0 && words.len() >= self.0.div_ceil(64) {
+        let len = col.bit_col_len();
+        let words = col.bit_col_words();
+        if len == self.0 && words.len() >= self.0.div_ceil(64) {
             Ok(BrandedBitCol { words, len: self.0, _brand: PhantomData })
         } else {
-            Err(LenMismatch { expected: self.0, actual: col.len() })
+            Err(LenMismatch { expected: self.0, actual: len })
         }
     }
 
-    /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free mutable
-    /// [`BrandedBitColMut<'a, 'id, A>`].
+    /// Verifies `col.len() == self.len()` **once** and returns an allocator-free bounds-check-free
+    /// mutable [`BrandedBitColMut<'a, 'id>`].
+    ///
+    /// Works identically with [`UnmanagedBitCol`], [`FrameBitCol`], and legacy [`BitCol`].
     #[inline]
-    pub fn bind_bit_col_mut<'a, A: Allocator>(
+    pub fn bind_bit_col_mut<'a, B: BitColViewMut>(
         &self,
-        col: &'a mut BitCol<A>,
-    ) -> Result<BrandedBitColMut<'a, 'id, A>, LenMismatch> {
-        if col.len() == self.0 && col.words().len() >= self.0.div_ceil(64) {
-            Ok(BrandedBitColMut(col, PhantomData))
+        #[blaze::consumes] col: &'a mut B,
+    ) -> Result<BrandedBitColMut<'a, 'id>, LenMismatch> {
+        let len = col.bit_col_len();
+        let words = col.bit_col_words_mut();
+        if len == self.0 && words.len() >= self.0.div_ceil(64) {
+            Ok(BrandedBitColMut { words, len: self.0, _brand: PhantomData })
         } else {
-            Err(LenMismatch { expected: self.0, actual: col.len() })
+            Err(LenMismatch { expected: self.0, actual: len })
         }
     }
 }
@@ -793,39 +810,171 @@ branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10);
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10, 11 T11);
 
-/// Borrowed [`Soa<C, A>`] bound to a [`BrandedLen<'id>`].
+/// Sealed view over any single-slab SoA container ([`UnmanagedSoa`], [`FrameSoa`], [`Soa`]) so
+/// [`BrandedSoa`], [`BrandedSoaMut`], [`with_soa_branded`], and [`with_soa_branded_mut`] are
+/// completely allocator-free and work identically across every SoA tier.
+pub trait SoaView: sealed_branded::Sealed {
+    type Columns: Columns;
+
+    #[doc(hidden)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize);
+}
+
+/// Mutable sealed view over any single-slab SoA container ([`UnmanagedSoa`], [`FrameSoa`], [`Soa`]).
+pub trait SoaViewMut: SoaView {
+    #[doc(hidden)]
+    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize);
+}
+
+impl<C: Columns, A: Allocator> sealed_branded::Sealed for Soa<C, A> {}
+impl<C: Columns, A: Allocator> SoaView for Soa<C, A> {
+    type Columns = C;
+
+    #[inline(always)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+impl<C: Columns, A: Allocator> SoaViewMut for Soa<C, A> {
+    #[inline(always)]
+    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+
+impl<C: Columns> sealed_branded::Sealed for UnmanagedSoa<'_, C> {}
+impl<C: Columns> SoaView for UnmanagedSoa<'_, C> {
+    type Columns = C;
+
+    #[inline(always)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+impl<C: Columns> SoaViewMut for UnmanagedSoa<'_, C> {
+    #[inline(always)]
+    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+
+impl<C: Columns> sealed_branded::Sealed for FrameSoa<'_, C> {}
+impl<C: Columns> SoaView for FrameSoa<'_, C> {
+    type Columns = C;
+
+    #[inline(always)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+impl<C: Columns> SoaViewMut for FrameSoa<'_, C> {
+    #[inline(always)]
+    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+
+/// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`], [`BitCol`]).
+pub trait BitColView: sealed_branded::Sealed {
+    #[doc(hidden)]
+    fn bit_col_len(&self) -> usize;
+    #[doc(hidden)]
+    fn bit_col_words(&self) -> &[u64];
+}
+
+/// Mutable sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`], [`BitCol`]).
+pub trait BitColViewMut: BitColView {
+    #[doc(hidden)]
+    fn bit_col_words_mut(&mut self) -> &mut [u64];
+}
+
+impl<A: Allocator> sealed_branded::Sealed for BitCol<A> {}
+impl<A: Allocator> BitColView for BitCol<A> {
+    #[inline(always)]
+    fn bit_col_len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn bit_col_words(&self) -> &[u64] {
+        self.words()
+    }
+}
+impl<A: Allocator> BitColViewMut for BitCol<A> {
+    #[inline(always)]
+    fn bit_col_words_mut(&mut self) -> &mut [u64] {
+        self.words_mut()
+    }
+}
+
+impl sealed_branded::Sealed for UnmanagedBitCol<'_> {}
+impl BitColView for UnmanagedBitCol<'_> {
+    #[inline(always)]
+    fn bit_col_len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn bit_col_words(&self) -> &[u64] {
+        self.words()
+    }
+}
+impl BitColViewMut for UnmanagedBitCol<'_> {
+    #[inline(always)]
+    fn bit_col_words_mut(&mut self) -> &mut [u64] {
+        self.words_mut()
+    }
+}
+
+impl sealed_branded::Sealed for FrameBitCol<'_> {}
+impl BitColView for FrameBitCol<'_> {
+    #[inline(always)]
+    fn bit_col_len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn bit_col_words(&self) -> &[u64] {
+        self.words()
+    }
+}
+impl BitColViewMut for FrameBitCol<'_> {
+    #[inline(always)]
+    fn bit_col_words_mut(&mut self) -> &mut [u64] {
+        self.words_mut()
+    }
+}
+
+/// Allocator-free borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Every column of a `Soa` shares `soa.len()` by construction, so [`BrandedSoa::col`] and
-/// [`BrandedSoa::columns`] project columns to [`BrandedCol<'a, 'id, T>`] with **zero** runtime
-/// length checks.
-pub struct BrandedSoa<'a, 'id, C: Columns, A: Allocator>(&'a Soa<C, A>, InvariantBrand<'id>);
+/// Works identically over [`UnmanagedSoa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// `len('id)` by construction, so [`BrandedSoa::col`] and [`BrandedSoa::columns`] project columns
+/// to [`BrandedCol<'a, 'id, T>`] with **zero** runtime length checks.
+pub struct BrandedSoa<'a, 'id, C: Columns> {
+    base: NonNull<u8>,
+    len: usize,
+    cap: usize,
+    _borrow: PhantomData<&'a C>,
+    _brand: InvariantBrand<'id>,
+}
 
-impl<C: Columns, A: Allocator> Copy for BrandedSoa<'_, '_, C, A> {}
+impl<C: Columns> Copy for BrandedSoa<'_, '_, C> {}
 
-impl<C: Columns, A: Allocator> Clone for BrandedSoa<'_, '_, C, A> {
+impl<C: Columns> Clone for BrandedSoa<'_, '_, C> {
     #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, 'id, C: Columns, A: Allocator> BrandedSoa<'a, 'id, C, A> {
-    /// Row count of the underlying `Soa` (equal to `len('id)`).
+impl<'a, 'id, C: Columns> BrandedSoa<'a, 'id, C> {
+    /// Row count of the underlying SoA (equal to `len('id)`).
     #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.0.len()
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
-    /// Returns `true` iff the underlying `Soa` is empty.
+    /// Returns `true` iff the underlying SoA is empty.
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Underlying immutable [`Soa`] view.
-    #[inline(always)]
-    pub const fn as_soa(&self) -> &'a Soa<C, A> {
-        self.0
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Projects column `I` as a bounds-check-free [`BrandedCol<'a, 'id, T>`] with zero runtime checks.
@@ -834,8 +983,15 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoa<'a, 'id, C, A> {
     where
         C: ColumnAt<I>,
     {
-        // `Soa::column::<I>()` always returns a slice of length `self.0.len() == len('id)`.
-        BrandedCol(self.0.column::<I>(), PhantomData)
+        // SAFETY: `self.base` is borrowed immutably for `'a` from a valid SoA slab with `self.len`
+        // initialized rows and capacity `self.cap`; column `I` starts aligned at `col_start_in`.
+        let s = unsafe {
+            slice::from_raw_parts(
+                col_start_in::<C>(self.base, self.cap, I).cast::<<C as ColumnAt<I>>::T>(),
+                self.len,
+            )
+        };
+        BrandedCol(s, PhantomData)
     }
 
     /// Projects every column at once as a tuple of bounds-check-free [`BrandedCol<'a, 'id, T_i>`]s.
@@ -844,39 +1000,49 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoa<'a, 'id, C, A> {
     where
         C: BrandedColumns,
     {
-        // SAFETY: every slice returned by `Soa::columns()` has length `self.0.len() == len('id)`.
-        unsafe { C::wrap_slices(self.0.columns()) }
+        // SAFETY: every column slice in `0..self.len` is live for `'a` and has length `len('id)`.
+        unsafe { C::wrap_slices(C::slices(starts_in::<C>(self.base, self.cap), self.len)) }
     }
 }
 
-/// Mutably borrowed [`Soa<C, A>`] bound to a [`BrandedLen<'id>`].
+/// Allocator-free mutably borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Every column of a `Soa` shares `soa.len()` by construction, and its length cannot change while
-/// borrowed through `BrandedSoaMut`, so [`BrandedSoaMut::col`], [`BrandedSoaMut::col_mut`],
-/// [`BrandedSoaMut::columns`], and [`BrandedSoaMut::columns_mut`] project to bounds-check-free
-/// [`BrandedCol`] / [`BrandedColMut`] handles with **zero** runtime length checks.
-pub struct BrandedSoaMut<'a, 'id, C: Columns, A: Allocator>(
-    &'a mut Soa<C, A>,
-    InvariantBrand<'id>,
-);
+/// Works identically over [`UnmanagedSoa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// `len('id)` by construction, and length cannot change while borrowed through `BrandedSoaMut`,
+/// so [`BrandedSoaMut::col`], [`BrandedSoaMut::col_mut`], [`BrandedSoaMut::columns`], and
+/// [`BrandedSoaMut::columns_mut`] project to bounds-check-free [`BrandedCol`] / [`BrandedColMut`]
+/// handles with **zero** runtime length checks.
+pub struct BrandedSoaMut<'a, 'id, C: Columns> {
+    base: NonNull<u8>,
+    len: usize,
+    cap: usize,
+    _borrow: PhantomData<&'a mut C>,
+    _brand: InvariantBrand<'id>,
+}
 
-impl<'a, 'id, C: Columns, A: Allocator> BrandedSoaMut<'a, 'id, C, A> {
-    /// Row count of the underlying `Soa` (equal to `len('id)`).
+impl<'a, 'id, C: Columns> BrandedSoaMut<'a, 'id, C> {
+    /// Row count of the underlying SoA (equal to `len('id)`).
     #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.0.len()
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
-    /// Returns `true` iff the underlying `Soa` is empty.
+    /// Returns `true` iff the underlying SoA is empty.
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    /// Reborrows this mutable `Soa` as an immutable [`BrandedSoa`] with the exact same `'id`.
+    /// Reborrows this mutable SoA as an immutable [`BrandedSoa`] with the exact same `'id`.
     #[inline(always)]
-    pub const fn as_ref_soa(&self) -> BrandedSoa<'_, 'id, C, A> {
-        BrandedSoa(self.0, PhantomData)
+    pub const fn as_ref_soa(&self) -> BrandedSoa<'_, 'id, C> {
+        BrandedSoa {
+            base: self.base,
+            len: self.len,
+            cap: self.cap,
+            _borrow: PhantomData,
+            _brand: PhantomData,
+        }
     }
 
     /// Projects column `I` as a bounds-check-free [`BrandedCol<'_, 'id, T>`].
@@ -885,8 +1051,7 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoaMut<'a, 'id, C, A> {
     where
         C: ColumnAt<I>,
     {
-        // `Soa::column::<I>()` always returns a slice of length `self.0.len() == len('id)`.
-        BrandedCol(self.0.column::<I>(), PhantomData)
+        self.as_ref_soa().col::<I>()
     }
 
     /// Projects column `I` as a bounds-check-free mutable [`BrandedColMut<'_, 'id, T>`].
@@ -895,8 +1060,15 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoaMut<'a, 'id, C, A> {
     where
         C: ColumnAt<I>,
     {
-        // `Soa::column_mut::<I>()` always returns a slice of length `self.0.len() == len('id)`.
-        BrandedColMut(self.0.column_mut::<I>(), PhantomData)
+        // SAFETY: `&mut self` grants exclusive access to the slab for this borrow; column `I`
+        // holds `self.len` initialized elements at aligned start `col_start_in`.
+        let s = unsafe {
+            slice::from_raw_parts_mut(
+                col_start_in::<C>(self.base, self.cap, I).cast::<<C as ColumnAt<I>>::T>(),
+                self.len,
+            )
+        };
+        BrandedColMut(s, PhantomData)
     }
 
     /// Projects every column at once as a tuple of bounds-check-free [`BrandedCol<'_, 'id, T_i>`]s.
@@ -905,8 +1077,7 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoaMut<'a, 'id, C, A> {
     where
         C: BrandedColumns,
     {
-        // SAFETY: every slice returned by `Soa::columns()` has length `self.0.len() == len('id)`.
-        unsafe { C::wrap_slices(self.0.columns()) }
+        self.as_ref_soa().columns()
     }
 
     /// Projects every column at once as a tuple of simultaneous disjoint mutable
@@ -916,21 +1087,21 @@ impl<'a, 'id, C: Columns, A: Allocator> BrandedSoaMut<'a, 'id, C, A> {
     where
         C: BrandedColumns,
     {
-        // SAFETY: every slice returned by `Soa::columns_mut()` is disjoint and has length
-        // `self.0.len() == len('id)`.
-        unsafe { C::wrap_slices_mut(self.0.columns_mut()) }
+        // SAFETY: `&mut self` grants exclusive access; every non-ZST column is disjoint in the
+        // single slab and has length `self.len == len('id)`.
+        unsafe { C::wrap_slices_mut(C::slices_mut(starts_in::<C>(self.base, self.cap), self.len)) }
     }
 
-    /// Consumes this handle and splits the underlying `Soa` into a tuple of disjoint mutable
+    /// Consumes this handle and splits the underlying SoA into a tuple of disjoint mutable
     /// [`BrandedColMut<'a, 'id, T_i>`]s carrying the full borrow lifetime `'a`.
     #[inline(always)]
     pub fn into_columns_mut(self) -> C::ColsMut<'a, 'id>
     where
         C: BrandedColumns,
     {
-        // SAFETY: every slice returned by `Soa::columns_mut()` is disjoint and has length
-        // `self.0.len() == len('id)`.
-        unsafe { C::wrap_slices_mut(self.0.columns_mut()) }
+        // SAFETY: `self` exclusively owns the `&'a mut` borrow of the slab; every non-ZST column
+        // is disjoint and has length `self.len == len('id)`.
+        unsafe { C::wrap_slices_mut(C::slices_mut(starts_in::<C>(self.base, self.cap), self.len)) }
     }
 }
 
@@ -1089,52 +1260,58 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
     }
 }
 
-/// Mutable bit-packed boolean column whose length is statically proven equal to `len('id)`.
+/// Allocator-free mutable bit-packed boolean column whose length is statically proven equal to
+/// `len('id)`.
 ///
+/// Works identically over [`UnmanagedBitCol`], [`FrameBitCol`], and [`BitCol`].
 /// [`BrandedBitColMut::get`] and [`BrandedBitColMut::set`] perform **zero** runtime bounds checks.
-pub struct BrandedBitColMut<'a, 'id, A: Allocator>(&'a mut BitCol<A>, InvariantBrand<'id>);
+pub struct BrandedBitColMut<'a, 'id> {
+    words: &'a mut [u64],
+    len: usize,
+    _brand: InvariantBrand<'id>,
+}
 
-impl<A: Allocator> PartialEq for BrandedBitColMut<'_, '_, A> {
+impl PartialEq for BrandedBitColMut<'_, '_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.len == other.len && self.words == other.words
     }
 }
 
-impl<A: Allocator> Eq for BrandedBitColMut<'_, '_, A> {}
+impl Eq for BrandedBitColMut<'_, '_> {}
 
-impl<A: Allocator> fmt::Debug for BrandedBitColMut<'_, '_, A> {
+impl fmt::Debug for BrandedBitColMut<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrandedBitColMut")
-            .field("len", &self.0.len())
-            .field("ones", &self.0.count_ones())
+            .field("len", &self.len)
+            .field("ones", &self.count_ones())
             .finish()
     }
 }
 
-impl<'a, 'id, A: Allocator> BrandedBitColMut<'a, 'id, A> {
+impl<'a, 'id> BrandedBitColMut<'a, 'id> {
     /// Bit count (guaranteed equal to `len('id)`).
     #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.0.len()
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
     /// Returns `true` iff this bit column has zero bits.
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Underlying packed `u64` words.
     #[inline(always)]
-    pub fn words(&self) -> &[u64] {
-        self.0.words()
+    pub const fn words(&self) -> &[u64] {
+        self.words
     }
 
     /// Reborrows this mutable bit column as an immutable [`BrandedBitCol`] with the exact same `'id`.
     #[inline(always)]
-    pub fn as_ref_col(&self) -> BrandedBitCol<'_, 'id> {
-        BrandedBitCol { words: self.0.words(), len: self.0.len(), _brand: PhantomData }
+    pub const fn as_ref_col(&self) -> BrandedBitCol<'_, 'id> {
+        BrandedBitCol { words: self.words, len: self.len, _brand: PhantomData }
     }
 
     /// Bounds-check-free bit lookup at `idx`.
@@ -1142,10 +1319,10 @@ impl<'a, 'id, A: Allocator> BrandedBitColMut<'a, 'id, A> {
     pub fn get(&self, idx: BrandedIdx<'id>) -> bool {
         let i = idx.as_usize();
         let word_idx = i >> 6;
-        // SAFETY: `'id` is invariant and `BrandedBitColMut` never changes the column's length.
-        // `BrandedIdx<'id>` proves `i < self.0.len()`, and `bind_bit_col_mut` verified
-        // `self.0.words().len() >= self.0.len().div_ceil(64)`, so `word_idx < self.0.words().len()`.
-        let word = unsafe { *self.0.words().get_unchecked(word_idx) };
+        // SAFETY: `'id` is invariant and `BrandedBitColMut` never changes length. `BrandedIdx<'id>`
+        // proves `i < self.len`, and `bind_bit_col_mut` verified
+        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        let word = unsafe { *self.words.get_unchecked(word_idx) };
         ((word >> (i & 63)) & 1) != 0
     }
 
@@ -1153,36 +1330,38 @@ impl<'a, 'id, A: Allocator> BrandedBitColMut<'a, 'id, A> {
     #[inline(always)]
     pub fn set(&mut self, idx: BrandedIdx<'id>, val: bool) {
         let i = idx.as_usize();
-        // SAFETY: `'id` proves `i < self.0.len()`, and `bind_bit_col_mut` verified
-        // `self.0.words().len() >= self.0.len().div_ceil(64)` (and `BrandedBitColMut` never
-        // mutates length), so both bounds checks inside `BitCol::set` are guaranteed true.
-        unsafe {
-            core::hint::assert_unchecked(i < self.0.len());
-            core::hint::assert_unchecked((i >> 6) < self.0.words().len());
+        let word_idx = i >> 6;
+        let mask = 1u64 << (i & 63);
+        // SAFETY: `'id` proves `i < self.len`, and `bind_bit_col_mut` verified
+        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        let word = unsafe { self.words.get_unchecked_mut(word_idx) };
+        if val {
+            *word |= mask;
+        } else {
+            *word &= !mask;
         }
-        self.0.set(i, val);
     }
 
     /// Counts set (`true`) bits at 64 rows per instruction via `u64::count_ones`.
     #[inline]
     pub fn count_ones(&self) -> usize {
-        self.0.count_ones()
+        self.as_ref_col().count_ones()
     }
 
     /// Counts clear (`false`) bits at 64 rows per instruction.
     #[inline]
     pub fn count_zeros(&self) -> usize {
-        self.0.count_zeros()
+        self.len - self.count_ones()
     }
 
     /// Iterates over the [`BrandedIdx<'id>`] positions of all set (`true`) bits in ascending order.
     #[inline]
-    pub fn iter_ones(&self) -> BrandedOnesIter<'_, 'id> {
+    pub const fn iter_ones(&self) -> BrandedOnesIter<'_, 'id> {
         BrandedOnesIter {
-            words: self.0.words(),
+            words: self.words,
             next_word: 0,
             current: 0,
-            len: self.0.len(),
+            len: self.len,
             _brand: PhantomData,
         }
     }
@@ -1214,31 +1393,36 @@ pub fn with_shared_len<R>(len: usize, f: impl for<'id> FnOnce(BrandedLen<'id>) -
     }
 }
 
-/// Enters a length-branded scope directly over a [`Soa<C, A>`], giving both [`BrandedLen<'id>`]
-/// and [`BrandedSoa<'_, 'id, C, A>`] with zero length-mismatch checks on any column projection.
+/// Enters a length-branded scope directly over any SoA table ([`UnmanagedSoa`], [`FrameSoa`], or
+/// [`Soa`]), giving both [`BrandedLen<'id>`] and [`BrandedSoa<'_, 'id, S::Columns>`] with zero
+/// length-mismatch checks on any column projection.
 #[inline]
 #[track_caller]
-pub fn with_soa_branded<C: Columns, A: Allocator, R>(
-    soa: &Soa<C, A>,
-    f: impl for<'id> FnOnce(BrandedLen<'id>, BrandedSoa<'_, 'id, C, A>) -> R,
+pub fn with_soa_branded<S: SoaView, R>(
+    soa: &S,
+    f: impl for<'id> FnOnce(BrandedLen<'id>, BrandedSoa<'_, 'id, S::Columns>) -> R,
 ) -> R {
-    with_shared_len(soa.len(), |len| {
-        let branded = BrandedSoa(soa, PhantomData);
+    let (base, len_val, cap) = soa.soa_raw_parts();
+    with_shared_len(len_val, |len| {
+        let branded = BrandedSoa { base, len: len_val, cap, _borrow: PhantomData, _brand: PhantomData };
         f(len, branded)
     })
 }
 
-/// Enters a length-branded scope directly over a mutable [`Soa<C, A>`], giving both
-/// [`BrandedLen<'id>`] and [`BrandedSoaMut<'_, 'id, C, A>`] with zero length-mismatch checks on
-/// any column projection or simultaneous [`BrandedSoaMut::columns_mut`] borrow.
+/// Enters a length-branded scope directly over any mutable SoA table ([`UnmanagedSoa`],
+/// [`FrameSoa`], or [`Soa`]), giving both [`BrandedLen<'id>`] and
+/// [`BrandedSoaMut<'_, 'id, S::Columns>`] with zero length-mismatch checks on any column
+/// projection or simultaneous [`BrandedSoaMut::columns_mut`] borrow.
 #[inline]
 #[track_caller]
-pub fn with_soa_branded_mut<C: Columns, A: Allocator, R>(
-    soa: &mut Soa<C, A>,
-    f: impl for<'id> FnOnce(BrandedLen<'id>, BrandedSoaMut<'_, 'id, C, A>) -> R,
+pub fn with_soa_branded_mut<S: SoaViewMut, R>(
+    #[blaze::consumes] soa: &mut S,
+    f: impl for<'id> FnOnce(BrandedLen<'id>, BrandedSoaMut<'_, 'id, S::Columns>) -> R,
 ) -> R {
-    with_shared_len(soa.len(), |len| {
-        let branded = BrandedSoaMut(soa, PhantomData);
+    let (base, len_val, cap) = soa.soa_raw_parts_mut();
+    with_shared_len(len_val, |len| {
+        let branded =
+            BrandedSoaMut { base, len: len_val, cap, _borrow: PhantomData, _brand: PhantomData };
         f(len, branded)
     })
 }
@@ -1399,7 +1583,7 @@ impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut UnmanagedVecIdx<'f, T, 
 }
 
 impl<'a, 'id, C: Columns, A: Allocator> BindCol<'id> for &'a Soa<C, A> {
-    type Output = BrandedSoa<'a, 'id, C, A>;
+    type Output = BrandedSoa<'a, 'id, C>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
@@ -1413,11 +1597,67 @@ impl<'a, 'id, C: Columns, A: Allocator> BindCol<'id> for &'a Soa<C, A> {
 }
 
 impl<'a, 'id, C: Columns, A: Allocator> BindCol<'id> for &'a mut Soa<C, A> {
-    type Output = BrandedSoaMut<'a, 'id, C, A>;
+    type Output = BrandedSoaMut<'a, 'id, C>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
         Soa::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_soa_mut(self)
+    }
+}
+
+impl<'a, 'alloc, 'id, C: Columns> BindCol<'id> for &'a UnmanagedSoa<'alloc, C> {
+    type Output = BrandedSoa<'a, 'id, C>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        UnmanagedSoa::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_soa(self)
+    }
+}
+
+impl<'a, 'alloc, 'id, C: Columns> BindCol<'id> for &'a mut UnmanagedSoa<'alloc, C> {
+    type Output = BrandedSoaMut<'a, 'id, C>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        UnmanagedSoa::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_soa_mut(self)
+    }
+}
+
+impl<'a, 'frame, 'id, C: Columns> BindCol<'id> for &'a FrameSoa<'frame, C> {
+    type Output = BrandedSoa<'a, 'id, C>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        FrameSoa::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_soa(self)
+    }
+}
+
+impl<'a, 'frame, 'id, C: Columns> BindCol<'id> for &'a mut FrameSoa<'frame, C> {
+    type Output = BrandedSoaMut<'a, 'id, C>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        FrameSoa::len(self)
     }
 
     #[inline(always)]
@@ -1441,11 +1681,67 @@ impl<'a, 'id, A: Allocator> BindCol<'id> for &'a BitCol<A> {
 }
 
 impl<'a, 'id, A: Allocator> BindCol<'id> for &'a mut BitCol<A> {
-    type Output = BrandedBitColMut<'a, 'id, A>;
+    type Output = BrandedBitColMut<'a, 'id>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
         BitCol::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_bit_col_mut(self)
+    }
+}
+
+impl<'a, 'alloc, 'id> BindCol<'id> for &'a UnmanagedBitCol<'alloc> {
+    type Output = BrandedBitCol<'a, 'id>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        UnmanagedBitCol::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_bit_col(self)
+    }
+}
+
+impl<'a, 'alloc, 'id> BindCol<'id> for &'a mut UnmanagedBitCol<'alloc> {
+    type Output = BrandedBitColMut<'a, 'id>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        UnmanagedBitCol::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_bit_col_mut(self)
+    }
+}
+
+impl<'a, 'frame, 'id> BindCol<'id> for &'a FrameBitCol<'frame> {
+    type Output = BrandedBitCol<'a, 'id>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        FrameBitCol::len(self)
+    }
+
+    #[inline(always)]
+    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+        len.bind_bit_col(self)
+    }
+}
+
+impl<'a, 'frame, 'id> BindCol<'id> for &'a mut FrameBitCol<'frame> {
+    type Output = BrandedBitColMut<'a, 'id>;
+
+    #[inline(always)]
+    fn col_len(&self) -> usize {
+        FrameBitCol::len(self)
     }
 
     #[inline(always)]

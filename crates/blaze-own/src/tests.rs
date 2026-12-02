@@ -83,6 +83,10 @@ mod heap4;
 // The arena containers that do not carry their allocator (`Arena`, `FrameVec`'s added methods,
 // `FrameString`, `FrameDeque`) against std's, never calling the arena back.
 mod arena;
+// Zero-stored-allocator data-oriented primitives (`UnmanagedSoa`, `FrameSoa`, `UnmanagedLists`,
+// `UnmanagedBuckets`, `FrameBuckets`, `UnmanagedBitCol`, `UnmanagedSmallTagCol`, branded indexing,
+// and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
+mod unmanaged_dod;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.

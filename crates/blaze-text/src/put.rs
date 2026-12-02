@@ -109,6 +109,26 @@ impl Put for blaze_own::FrameSink<'_, '_> {
     }
 }
 
+/// An [`UnmanagedString`](blaze_own::UnmanagedString) lent with its `&BrandedAlloc`
+/// (`UnmanagedString::sink`): grows in the branded allocator with zero stored allocator.
+impl<A: core::alloc::Allocator, I: blaze_own::LenIdx> Put for blaze_own::UnmanagedSink<'_, '_, A, I> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        self.push_str(text);
+    }
+
+    #[inline]
+    fn put_byte(&mut self, byte: u8) {
+        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
+        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        blaze_own::UnmanagedSink::reserve(self, additional);
+    }
+}
+
 /// Up to `N` bytes on the stack. A write that does not fit is refused whole, and every later
 /// write too (the refusal is sticky until `clear`), so the text is never a silently cut one;
 /// `FixedString::text` gives it, or the `Overflow` with the bytes all writes wanted.

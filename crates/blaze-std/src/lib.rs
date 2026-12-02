@@ -510,19 +510,31 @@ pub mod boxed {
 /// |---|---|---|
 /// | [`rows::Lists`] | `Vec<Vec<T>>`; a `HashMap<K, Vec<V>>` keyed by a dense index (`Lists::from_pairs_in`) | two blocks in all, 4 bytes a row past its items (`Vec<Vec<T>>` is a block and 24 bytes a row); a row is pushed whole or opened and filled, and cannot grow once a later one is pushed |
 pub mod rows {
-    pub use blaze_own::Lists;
     pub use blaze_own::lists::OpenRow;
+    pub use blaze_own::{
+        BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets, FrameLists,
+        Lists, UnmanagedBucketWriter, UnmanagedBuckets, UnmanagedLists, UnmanagedOpenRow,
+    };
 }
 
-/// A struct-of-arrays vector (blaze-own's [`soa::Soa`], and [`soa!`](soa::soa!), which names the
-/// columns of a struct).
+/// Struct-of-arrays and length-branded zero-bounds-check indexing (blaze-own's
+/// [`soa::UnmanagedSoa`], [`soa::FrameSoa`], [`soa::Soa`], [`soa!`](soa::soa!), and
+/// [`soa::BrandedIdx`] / [`soa::with_soa_branded`] / [`soa::with_soa_cols!`]).
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`soa::Soa`] | a `Vec` of a struct whose passes each read one or two fields | one block, one packed column a field: a pass over one field reads only that field's bytes, and no field pads another |
+/// | [`soa::UnmanagedSoa`] / [`soa::FrameSoa`] | parallel `UnmanagedVec`/`FrameVec` columns | 16 B header, 0 stored allocator, 1 alignment-sorted slab |
+/// | [`soa::BrandedIdx`] / [`soa::with_soa_branded`] | repeated bounds checks across parallel columns | 4 B index, length verified once at scope entry |
 pub mod soa {
-    pub use blaze_own::soa::{ColumnAt, Columns};
-    pub use blaze_own::{Soa, soa};
+    pub use blaze_own::soa::{CloneColumns, ColumnAt, Columns, DebugColumns};
+    pub use blaze_own::{
+        BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
+        BrandedColMut, BrandedColumns, BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange,
+        BrandedSoa, BrandedSoaMut, FrameBitCol, FrameSmallTagCol, FrameSoa, LenMismatch,
+        LenOverflow, Soa, SoaView, SoaViewMut, UnmanagedBitCol, UnmanagedSmallTagCol,
+        UnmanagedSoa, soa, try_with_shared_len, with_shared_len, with_soa_branded,
+        with_soa_branded_mut, with_soa_cols,
+    };
 }
 
 /// The bit set, one: blaze-kit's [`bits::ChunkedBitSet`], and beside it the sparse set of ids.
@@ -656,26 +668,36 @@ pub mod set {
 pub mod arena {
     pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
     pub use blaze_own::{
-        Arena, FrameBox, FrameBytes, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink, FrameSortedEntry, FrameSortedMap,
-        FrameSortedSet, FrameString, FrameTexts, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry, frame_format,
+        Arena, BucketBuilder, BucketCounts, BucketsIter, FrameBitCol, FrameBox, FrameBucketWriter,
+        FrameBuckets, FrameBytes, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink,
+        FrameSmallTagCol, FrameSoa, FrameSortedEntry, FrameSortedMap, FrameSortedSet, FrameString,
+        FrameStringIdx, FrameTexts, FrameVec, FrameVecIdx, LargeFrameString, LargeFrameVec,
+        OccupiedFrameSortedEntry, SmallFrameString, SmallFrameVec, VacantFrameSortedEntry,
+        frame_format,
     };
     /// One chain of writers to arena text (blaze-text put.rs).
     pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
 }
 
 /// Branded zero-stored-allocator heap collections and contextual teardown (`blaze-own`,
-/// `docs/v2/plan/design/drop-with.md`, rule 11).
+/// `docs/v2/plan/design/drop-with.md`, rule 11 / rule 95).
 ///
 /// Pair an allocator with a unique invariant [`brand::Brand<'id>`] via [`brand::with_brand`] and
-/// [`brand::BrandedAlloc<'id, A>`], store [`brand::UnmanagedVec<'id, T>`] /
-/// [`brand::UnmanagedString<'id>`] in `#![blaze::sans_io]` ADTs with zero stored allocator, and
-/// pass `&BrandedAlloc<'id, A>` to mutating methods and [`brand::DropWith::drop_with`] on teardown.
-/// For bump/frame lifetimes with O(1) bulk reclaim, use [`arena`].
+/// [`brand::BrandedAlloc<'id, A>`], store [`brand::UnmanagedVec<'id, T>`],
+/// [`brand::UnmanagedString<'id>`], [`brand::UnmanagedSoa<'id, C>`], [`brand::UnmanagedLists<'id, T>`],
+/// [`brand::UnmanagedBuckets<'id, T, K>`], [`brand::UnmanagedBitCol<'id>`], or
+/// [`brand::UnmanagedSmallTagCol<'id, BITS>`] in `#![blaze::sans_io]` ADTs with zero stored
+/// allocator, and pass `&BrandedAlloc<'id, A>` to mutating methods and
+/// [`brand::DropWith::drop_with`] on teardown. For bump/frame lifetimes with O(1) bulk reclaim, use
+/// [`arena`].
 pub mod brand {
     pub use blaze_own::{
-        Brand, BrandedAlloc, BrandedBump, DropWith, LargeUnmanagedString, LargeUnmanagedVec,
-        LenIdx, LinearGuard, SmallUnmanagedString, SmallUnmanagedVec, UnmanagedString,
-        UnmanagedVec, UnmanagedVecIdx, replace_linear, swap_linear, take_option, with_brand,
+        Brand, BrandedAlloc, BrandedBump, BucketBuilder, BucketCounts, BucketsIter, DropWith,
+        LargeUnmanagedString, LargeUnmanagedVec, LenIdx, LinearGuard, SmallUnmanagedString,
+        SmallUnmanagedVec, UnmanagedBitCol, UnmanagedBucketWriter, UnmanagedBuckets,
+        UnmanagedLists, UnmanagedOpenRow, UnmanagedSink, UnmanagedSmallTagCol, UnmanagedSoa,
+        UnmanagedString, UnmanagedStringIdx, UnmanagedVec, UnmanagedVecIdx, replace_linear,
+        swap_linear, take_option, with_brand,
     };
 }
 

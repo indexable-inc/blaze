@@ -32,26 +32,34 @@ use crate::{
 /// Branded, linear, heap-backed unmanaged UTF-8 string (`16` bytes default, `12` bytes for
 /// `I = u16`, `24` bytes for `I = usize`).
 ///
-/// Stores **no allocator** and has **no `Drop` impl**: consume via [`UnmanagedString::free`],
-/// [`UnmanagedString::into_bytes`], or [`DropWith::drop_with`] with the matching
+/// Stores **no allocator** and has **no `Drop` impl**: consume via [`UnmanagedStringIdx::free`],
+/// [`UnmanagedStringIdx::into_bytes`], or [`DropWith::drop_with`] with the matching
 /// `&BrandedAlloc<'id, A>`.
+///
+/// The width `I` is named by the three fixed-width aliases (matching [`crate::FrameStringIdx`] and
+/// [`crate::UnmanagedVecIdx`]) so `UnmanagedString::new()` infers `I = u32` with zero turbofish:
+/// [`UnmanagedString`] (`u32`), [`SmallUnmanagedString`] (`u16`), [`LargeUnmanagedString`]
+/// (`usize`).
 #[blaze::linear]
-pub struct UnmanagedString<'id, I: LenIdx = u32> {
+pub struct UnmanagedStringIdx<'id, I: LenIdx> {
     /// Always valid UTF-8: only `&str` slices and UTF-8-encoded `char`s are appended, and
     /// truncation only happens at UTF-8 character boundaries.
     bytes: UnmanagedVecIdx<'id, u8, I>,
 }
 
+/// 16-byte linear unmanaged UTF-8 string (`u32` len/cap): the default width.
+pub type UnmanagedString<'id> = UnmanagedStringIdx<'id, u32>;
+
 /// 12-byte (align 4) linear unmanaged UTF-8 string (`u16` len/cap, up to `65,535` bytes).
 ///
 /// Packs with a `u32` tag into **16 bytes total**:
 /// `size_of::<(u32, SmallUnmanagedString<'_>)>() == 16`.
-pub type SmallUnmanagedString<'id> = UnmanagedString<'id, u16>;
+pub type SmallUnmanagedString<'id> = UnmanagedStringIdx<'id, u16>;
 
 /// 24-byte linear unmanaged UTF-8 string (`usize` len/cap) for > 4 GiB strings.
-pub type LargeUnmanagedString<'id> = UnmanagedString<'id, usize>;
+pub type LargeUnmanagedString<'id> = UnmanagedStringIdx<'id, usize>;
 
-impl<'id, I: LenIdx> UnmanagedString<'id, I> {
+impl<'id, I: LenIdx> UnmanagedStringIdx<'id, I> {
     /// Creates an empty `UnmanagedString` with zero allocations (needs no allocator handle).
     #[inline]
     pub const fn new() -> Self {
@@ -282,6 +290,16 @@ impl<'id, I: LenIdx> UnmanagedString<'id, I> {
         Some(ch)
     }
 
+    /// Lends `self` paired with `alloc` for one formatted write (`write!(s.sink(&alloc), ...)` or
+    /// `blaze_text::Put`). Panics with [`AllocFailure`] on OOM, matching [`Self::push_str`].
+    #[inline]
+    pub fn sink<'s, A: Allocator>(
+        #[blaze::consumes] &'s mut self,
+        alloc: &'s BrandedAlloc<'id, A>,
+    ) -> UnmanagedSink<'s, 'id, A, I> {
+        UnmanagedSink { string: self, alloc }
+    }
+
     /// Consumes the string and returns its underlying UTF-8 byte vector.
     #[inline]
     #[blaze::consumes]
@@ -297,8 +315,57 @@ impl<'id, I: LenIdx> UnmanagedString<'id, I> {
     }
 }
 
+/// An [`UnmanagedStringIdx`] lent with its `&BrandedAlloc` for one write
+/// ([`UnmanagedStringIdx::sink`]): implements [`core::fmt::Write`] (and `blaze_text::Put`).
+pub struct UnmanagedSink<'s, 'id, A: Allocator, I: LenIdx = u32> {
+    string: &'s mut UnmanagedStringIdx<'id, I>,
+    alloc: &'s BrandedAlloc<'id, A>,
+}
+
+impl<'id, A: Allocator, I: LenIdx> UnmanagedSink<'_, 'id, A, I> {
+    /// Appends `text` to the underlying string; panics with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn push_str(&mut self, text: &str) {
+        self.string.push_str(self.alloc, text);
+    }
+
+    /// Fallible form of [`Self::push_str`].
+    #[inline]
+    pub fn try_push_str(&mut self, text: &str) -> Result<(), AllocFailure> {
+        self.string.try_push_str(self.alloc, text)
+    }
+
+    /// Reserves room for `additional` more bytes; panics with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) {
+        self.string.reserve(self.alloc, additional);
+    }
+
+    /// The string contents written so far.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.string.as_str()
+    }
+}
+
+impl<A: Allocator, I: LenIdx> fmt::Debug for UnmanagedSink<'_, '_, A, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("UnmanagedSink").field(&self.string.as_str()).finish()
+    }
+}
+
+impl<A: Allocator, I: LenIdx> fmt::Write for UnmanagedSink<'_, '_, A, I> {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
 impl<'a, 'id, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedString<'id, I>
+    for UnmanagedStringIdx<'id, I>
 {
     #[inline]
     #[blaze::consumes]
@@ -307,7 +374,7 @@ impl<'a, 'id, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
     }
 }
 
-impl<I: LenIdx> Deref for UnmanagedString<'_, I> {
+impl<I: LenIdx> Deref for UnmanagedStringIdx<'_, I> {
     type Target = str;
 
     #[inline]
@@ -316,105 +383,105 @@ impl<I: LenIdx> Deref for UnmanagedString<'_, I> {
     }
 }
 
-impl<I: LenIdx> DerefMut for UnmanagedString<'_, I> {
+impl<I: LenIdx> DerefMut for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn deref_mut(&mut self) -> &mut str {
         self.as_mut_str()
     }
 }
 
-impl<I: LenIdx> AsRef<str> for UnmanagedString<'_, I> {
+impl<I: LenIdx> AsRef<str> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl<I: LenIdx> AsRef<[u8]> for UnmanagedString<'_, I> {
+impl<I: LenIdx> AsRef<[u8]> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
-impl<I: LenIdx> Borrow<str> for UnmanagedString<'_, I> {
+impl<I: LenIdx> Borrow<str> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
-impl<I: LenIdx> BorrowMut<str> for UnmanagedString<'_, I> {
+impl<I: LenIdx> BorrowMut<str> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn borrow_mut(&mut self) -> &mut str {
         self.as_mut_str()
     }
 }
 
-impl<I: LenIdx> fmt::Debug for UnmanagedString<'_, I> {
+impl<I: LenIdx> fmt::Debug for UnmanagedStringIdx<'_, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
-impl<I: LenIdx> fmt::Display for UnmanagedString<'_, I> {
+impl<I: LenIdx> fmt::Display for UnmanagedStringIdx<'_, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.as_str(), f)
     }
 }
 
-impl<I: LenIdx, J: LenIdx> PartialEq<UnmanagedString<'_, J>> for UnmanagedString<'_, I> {
+impl<I: LenIdx, J: LenIdx> PartialEq<UnmanagedStringIdx<'_, J>> for UnmanagedStringIdx<'_, I> {
     #[inline]
-    fn eq(&self, other: &UnmanagedString<'_, J>) -> bool {
+    fn eq(&self, other: &UnmanagedStringIdx<'_, J>) -> bool {
         self.as_str() == other.as_str()
     }
 }
 
-impl<I: LenIdx> PartialEq<str> for UnmanagedString<'_, I> {
+impl<I: LenIdx> PartialEq<str> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn eq(&self, other: &str) -> bool {
         self.as_str() == other
     }
 }
 
-impl<I: LenIdx> PartialEq<&str> for UnmanagedString<'_, I> {
+impl<I: LenIdx> PartialEq<&str> for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
         self.as_str() == *other
     }
 }
 
-impl<I: LenIdx> PartialEq<UnmanagedString<'_, I>> for str {
+impl<I: LenIdx> PartialEq<UnmanagedStringIdx<'_, I>> for str {
     #[inline]
-    fn eq(&self, other: &UnmanagedString<'_, I>) -> bool {
+    fn eq(&self, other: &UnmanagedStringIdx<'_, I>) -> bool {
         self == other.as_str()
     }
 }
 
-impl<I: LenIdx> PartialEq<UnmanagedString<'_, I>> for &str {
+impl<I: LenIdx> PartialEq<UnmanagedStringIdx<'_, I>> for &str {
     #[inline]
-    fn eq(&self, other: &UnmanagedString<'_, I>) -> bool {
+    fn eq(&self, other: &UnmanagedStringIdx<'_, I>) -> bool {
         *self == other.as_str()
     }
 }
 
-impl<I: LenIdx> Eq for UnmanagedString<'_, I> {}
+impl<I: LenIdx> Eq for UnmanagedStringIdx<'_, I> {}
 
-impl<I: LenIdx> PartialOrd for UnmanagedString<'_, I> {
+impl<I: LenIdx> PartialOrd for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<I: LenIdx> Ord for UnmanagedString<'_, I> {
+impl<I: LenIdx> Ord for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.as_str().cmp(other.as_str())
     }
 }
 
-impl<I: LenIdx> Hash for UnmanagedString<'_, I> {
+impl<I: LenIdx> Hash for UnmanagedStringIdx<'_, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
