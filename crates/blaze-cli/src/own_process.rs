@@ -2022,8 +2022,8 @@ const SOTA_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
 const SOTA_DEPS_PTR_DOMAIN: &str = "blaze-cli sota inlined deps ptr 1";
 /// CAS payload domain for `BZS1` SOTA inline-dependency manifests.
 const SOTA_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
-/// Magic header for `BZS1` SOTA inline-dependency manifests.
-const SOTA_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZS1";
+/// Magic header for `BZSI` SOTA inline-dependency manifests.
+const SOTA_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
 /// Explicit upper bound on inlined callee dependencies persisted per SOTA record (Rule 18).
 const MAX_SOTA_INLINED_DEPS: usize = 256;
 /// Maximum direct callees probed from CAS per Tier-1 SOTA dispatch to warm [`BlzlirBodyCache`] (Rule 18).
@@ -2805,7 +2805,16 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
             ) {
                 Ok(Some(_)) => return true,
                 Ok(None) => {}
-                Err(err) => bstd::error::ignored(err),
+                Err(err) => {
+                    #[derive(Clone, Copy)]
+                    struct SotaProbeIgnore;
+                    impl bstd::error::Why for SotaProbeIgnore {
+                        fn id(self) -> &'static str {
+                            "sota-cas-probe: best-effort prefetch check; the tier-up worker recomputes on miss"
+                        }
+                    }
+                    bstd::error::ignored(err, SotaProbeIgnore);
+                }
             }
         }
     }
@@ -7593,5 +7602,21 @@ mod tests {
             Err(err) => panic!("load v2: {err:?}"),
         };
         assert_eq!(hit_v2.2, code_v2.as_slice());
+    }
+
+    #[test]
+    fn sota_inlined_deps_previous_magic_is_rejected() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let dep = SotaInlinedDep {
+            callee_sym: [0x11u8; 32],
+            callee_base_key: [0x22u8; 32],
+            callee_lir_digest: [0x33u8; 32],
+        };
+        let mut cur = encode_sota_inlined_deps_in(&[dep], alloc).expect("encode current BZSI");
+        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_some());
+
+        // Old magic `BZS1` (which collided with wire_segment) MUST be rejected.
+        cur[0..4].copy_from_slice(b"BZS1");
+        assert!(decode_sota_inlined_deps_in(cur.as_slice(), alloc).is_none());
     }
 }

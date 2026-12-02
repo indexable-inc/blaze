@@ -64,7 +64,7 @@ crates/blaze-cli/src/journal_checkpoint.rs	MAGIC	none
 crates/blaze-cli/src/layout.rs	LAYOUT	test previous_layout_without_daemon_folder_is_handled
 crates/blaze-cli/src/main.rs	BLAZE_VERSION	not persisted: binary release version string
 crates/blaze-cli/src/names/sections.rs	MAGIC	none
-crates/blaze-cli/src/own_process.rs	SOTA_INLINED_DEPS_MAGIC	test sota_inlined_cas_key_and_bzs1_manifest_invalidate_when_callee_changes
+crates/blaze-cli/src/own_process.rs	SOTA_INLINED_DEPS_MAGIC	test sota_inlined_deps_previous_magic_is_rejected
 crates/blaze-cli/src/roster.rs	MAGIC	none
 crates/blaze-cli/src/roster.rs	VERSION	none
 crates/blaze-cli/src/run_ids.rs	TABLE_MAGIC	none
@@ -180,8 +180,8 @@ crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
 crates/blaze-lir/src/legalize/mod.rs	VERSION	none
 crates/blaze-lir/src/lib.rs	VERSION	test previous_version_3_is_rejected
 crates/blaze-lir/src/persist.rs	SCHEMA	none
-crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_decay_and_malformed_rejection
-crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_malformed_rejection
+crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
+crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none

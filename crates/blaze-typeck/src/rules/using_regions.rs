@@ -650,7 +650,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether `ty` (after resolving inference vars) is a plain scalar/unit primitive (`bool`,
     /// `char`, integer, float, `!`, `()`) that cannot hold a region-bound pointer or handle.
-    fn is_region_free_primitive(&self, ty: Ty) -> bool {
+    fn is_region_free_primitive(&mut self, ty: Ty) -> bool {
         let Ok(resolved) = self.ty.resolve(ty) else {
             return false;
         };

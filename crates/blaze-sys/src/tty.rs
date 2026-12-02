@@ -146,7 +146,7 @@ impl Termios {
     ))]
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub const fn to_raw(self, mode: RawMode) -> Termios {
+    pub fn to_raw(self, mode: RawMode) -> Termios {
         #[cfg(target_os = "macos")]
         {
             const BRKINT: u64 = 0x0002;

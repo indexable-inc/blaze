@@ -620,7 +620,7 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
 }
 
 #[test]
-fn bpg1_v2_indirect_site_round_trip_decay_and_malformed_rejection() {
+fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection() {
     use blaze_own::Vec as OwnVec;
     use crate::pgo::{
         BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_PGO_INDIRECT_SITES, PGO_MAGIC,

@@ -1241,10 +1241,10 @@ fn put_at_place<T: Copy>(vec: &mut AVec<'_, T>, place: usize, val: T, fill: T) {
     vec[place] = val;
 }
 
-fn resolve_built_callee<'a>(
-    built: &'a BuiltLir<Alloc<'a>>,
+fn resolve_built_callee<'b, 'a>(
+    built: &'b BuiltLir<Alloc<'a>>,
     place: usize,
-) -> Option<Callee<'a>> {
+) -> Option<Callee<'b>> {
     match *built.funcs.get(place)? {
         BuiltCallee::Symbol(sym) => Some(Callee::Symbol(sym)),
         BuiltCallee::C { start, len } => {
@@ -1274,13 +1274,20 @@ fn emit_sota_code_record_with_cache_in<'a>(
         .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
         .count();
 
-    let mut funcs: AVec<'a, Callee<'a>> = Vec::with_capacity_in(built.funcs.len(), scratch);
+    // Cross-function Tier-1 SOTA inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
+    // Declared before `funcs`/`c_statics` so any borrowed C symbol slices from spliced callees
+    // strictly outlive `funcs`/`c_statics` across `emit_code_record_for_machine`.
+    let bodies_opt = body_cache
+        .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch))
+        .filter(|b| !b.callees.is_empty());
+
+    let mut funcs: AVec<'a, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), scratch);
     for place in 0..built.funcs.len() {
         funcs.push(resolve_built_callee(&built, place)?);
     }
     let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(built.statics.len(), scratch);
     statics.extend_from_slice(built.statics.as_slice());
-    let mut c_statics: AVec<'a, ForeignStatic<'a>> =
+    let mut c_statics: AVec<'a, ForeignStatic<'_>> =
         Vec::with_capacity_in(built.c_statics.len(), scratch);
     for cs in built.c_statics.iter() {
         let st = usize::try_from(cs.start).ok()?;
@@ -1295,13 +1302,6 @@ fn emit_sota_code_record_with_cache_in<'a>(
 
     let mut inlined_callees: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(scratch);
     let mut inlined_func: Option<blaze_lir::Func<Alloc<'a>>> = None;
-
-    // Cross-function Tier-1 SOTA inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
-    // Keep `bodies_opt` alive across `emit_code_record_for_machine` so any borrowed C symbol
-    // slices from spliced callees remain valid for the duration of `scratch`.
-    let bodies_opt = body_cache
-        .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch))
-        .filter(|b| !b.callees.is_empty());
 
     if let Some(ref bodies) = bodies_opt {
         let mut summaries: Map<BodyId, FnSummary, FixedState, Alloc<'a>> = Map::new(MapOpts {

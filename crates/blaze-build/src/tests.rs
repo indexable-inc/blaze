@@ -591,6 +591,7 @@ impl TestWorld {
             explicit_empty_using: false,
             return_region: None,
             param_regions: &[],
+            param_views: &[],
         })
     }
 

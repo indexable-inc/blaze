@@ -820,6 +820,7 @@ mod d119_oracle_parity {
             explicit_empty_using: false,
             return_region: None,
             param_regions: &[],
+            param_views: &[],
         }
     }
 

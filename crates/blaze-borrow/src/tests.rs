@@ -236,9 +236,6 @@ impl Arity for Facts {
     fn trait_lifetimes(&self, trait_: ItemKey) -> Count {
         known(self.traits.iter().find(|a| a.0 == trait_).map(|a| a.1))
     }
-    fn fn_def_lifetimes(&self, item: ItemKey) -> Count {
-        known(self.fn_defs.iter().find(|a| a.0 == item).map(|a| a.1))
-    }
 }
 
 impl Variances for Facts {
@@ -3319,6 +3316,7 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         fn is_future_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FUT
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     // 1. `fn block_on<F: Future>(f: F) -> F::Output`:

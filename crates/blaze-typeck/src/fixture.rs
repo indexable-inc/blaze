@@ -161,6 +161,7 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
+        PNode::OutRef(_) => Shape::Ref(Mutbl::Mut),
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -2000,6 +2001,10 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                 }
                 PNode::Ref(Mutbl::Mut, x) => {
                     out.push_str("&mut ");
+                    stack.push(Task::Ty(x));
+                }
+                PNode::OutRef(x) => {
+                    out.push_str("&out ");
                     stack.push(Task::Ty(x));
                 }
                 PNode::Ptr(Mutbl::Not, x) => {
