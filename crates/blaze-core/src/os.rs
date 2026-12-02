@@ -72,12 +72,6 @@ pub fn native_in(_os: &Os, root: &Path, threads: usize) -> io::Result<Native> {
 pub fn native_in(_os: &Os, root: &Path, threads: usize) -> io::Result<Native> {
     crate::iocp::Iocp::new(root, threads)
 }
-/// This target's [`Native`] driver over `root`, made with the root of real-OS authority
-/// `_os`. `threads` is not used: WASI starts none.
-#[cfg(target_os = "wasi")]
-pub fn native_in(_os: &Os, root: &Path, threads: usize) -> io::Result<Native> {
-    Ok(crate::threads::Threads::new(root, threads))
-}
 
 /// The system's wall clock now, in nanoseconds since the Unix epoch, read with the root of
 /// real-OS authority `_os`: what every native [`Driver::wall_ns`](crate::Driver::wall_ns)

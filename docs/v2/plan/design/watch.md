@@ -2,6 +2,7 @@
 status: plan
 summary: "The monitor's plumbing (bottom.md section 14): per-thread wait-free seqlock rings in every blaze process, the flight recorder over the same rings, a framed transport with credit flow control and resume by sequence number, and the viewer helper's core (live runs from the registry, pages on ix.dev over loopback HTTP/1.1 and server-sent events, pairing by a code a person compares, one permitted action, an opt-in relay uplink), with a fixed expiry. Built as sans-IO machines with simulations in crates/blaze-watch; not built: the drivers."
 date: 2026-11-15
+unbuilt: [crates/blaze-watch]
 ---
 # Watch: from a thread's event to a browser
 

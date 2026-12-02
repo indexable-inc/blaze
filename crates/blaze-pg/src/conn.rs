@@ -40,7 +40,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::ops::Range;
 
-use blaze_cast::{u64_from_usize, usize_from_u32};
+use blaze_int::{Int, idx};
 
 use blaze_sql::desc::{Storage, ValueRef};
 
@@ -1027,7 +1027,7 @@ impl<A: Allocator + Copy> Connection<A> {
 
     /// Where the stream has been read to.
     fn read_to(&self) -> u64 {
-        self.base + u64_from_usize(self.parsed)
+        self.base + self.parsed.widen_to::<u64>()
     }
 
     fn push(&mut self, from: u64, kind: Kind) {
@@ -1057,7 +1057,7 @@ impl<A: Allocator + Copy> Connection<A> {
         let drop = ahead.min(self.parsed);
         if drop > 0 && drop >= self.inbox.len().saturating_sub(drop) {
             drop_prefix(&mut self.inbox, drop);
-            self.base += u64_from_usize(drop);
+            self.base += drop.widen_to::<u64>();
             self.parsed -= drop;
             shrink(&mut self.inbox);
         }
@@ -1127,7 +1127,7 @@ impl<A: Allocator + Copy> Connection<A> {
             let Some((&tag, rest)) = avail.split_first() else { break };
             let Some(len) = rest.first_chunk::<INT32_BYTES>() else { break };
             let len = u32::from_be_bytes(*len);
-            let size = usize_from_u32(len);
+            let size = idx(len);
             let from = self.read_to();
             let most = if matches!(self.phase, Phase::Ready) {
                 MESSAGE_MOST
@@ -1215,7 +1215,7 @@ impl<A: Allocator + Copy> Connection<A> {
             if core::str::from_utf8(value).is_err() {
                 return Err(What::NotUtf8 { field: "field value" });
             }
-            let span = Span { at: from + u64_from_usize(HEADER_BYTES + at), len: value.len() };
+            let span = Span { at: from + (HEADER_BYTES + at).widen_to::<u64>(), len: value.len() };
             match field {
                 b'S' => severity = Some(span),
                 b'C' => code = Some(span),
@@ -1595,7 +1595,7 @@ impl<A: Allocator + Copy> Connection<A> {
                 } else {
                     // The values after the count.
                     let span = Span {
-                        at: from + u64_from_usize(HEADER_BYTES + COUNT_BYTES),
+                        at: from + (HEADER_BYTES + COUNT_BYTES).widen_to::<u64>(),
                         len: body.len().saturating_sub(COUNT_BYTES),
                     };
                     self.push(from, Kind::Row { id, key, body: span });
@@ -2021,7 +2021,7 @@ fn row_description<A: Allocator>(
         }
         let i = usize::from(index);
         if name != held.name(i) {
-            let got = Span { at: from + u64_from_usize(HEADER_BYTES + at), len: name.len() };
+            let got = Span { at: from + (HEADER_BYTES + at).widen_to::<u64>(), len: name.len() };
             mismatch = Some(Stored::ColumnName { index, got });
         } else if let Some(&storage) = held.storages.get(i)
             && codec::scalar_oid(storage) != oid

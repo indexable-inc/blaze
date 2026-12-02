@@ -1,5 +1,6 @@
 [package]
 name = "blaze-sqlite"
+workspace = "../../apps"
 description = "blaze's C SQLite driver (docs/v2/plan/design/sql.md): runs statements blaze-sql checked on the bundled amalgamation through libsqlite3-sys's raw FFI, and compares every answer SQLite gives with the checker's description"
 publish = false
 
@@ -14,7 +15,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-cast.workspace = true
+blaze-int.workspace = true
 blaze-sql.workspace = true
 libsqlite3-sys.workspace = true
 

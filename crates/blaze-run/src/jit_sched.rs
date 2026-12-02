@@ -406,6 +406,7 @@ struct CompileJobState<'a> {
     status: CompileStatus,
     weight: u64,
     seq: u64,
+    affinity: Option<u64>,
     waiters: AVec<'a, Waiter>,
     dependents: AVec<'a, JobKey>,
 }
@@ -607,20 +608,42 @@ impl<'a> JitScheduler<'a> {
         self.plant == p
     }
 
+    /// Deterministic preferred Tier-0 worker `(affinity % compile_workers)` for `affinity`
+    /// (e.g. `tabled.0 as u64` so monomorphizations of the same generic item warm one worker's caches).
+    pub fn home_worker(&self, affinity: u64) -> JitWorkerId {
+        let cw = u64::from(self.config.compile_workers);
+        JitWorkerId(u32::try_from(affinity % cw).unwrap_or(0))
+    }
+
     /// Feeds one event into the scheduler and appends all resulting effects to `out` in order.
     pub fn step(&mut self, event: JitEvent, out: &mut AVec<'_, JitEffect>) -> Result<(), JitSchedError> {
+        self.step_with_affinity(event, None, out)
+    }
+
+    /// Like [`Self::step`], attaching an optional Tier-0 worker affinity hint (`affinity`, e.g.
+    /// `tabled.0 as u64`) to any compile job created or queued by `event`.
+    ///
+    /// When dispatching, `JitScheduler` prefers idle home worker `(affinity % compile_workers)`
+    /// and deterministically falls back to the nearest clockwise idle worker when the home worker
+    /// is busy (zero starvation).
+    pub fn step_with_affinity(
+        &mut self,
+        event: JitEvent,
+        affinity: Option<u64>,
+        out: &mut AVec<'_, JitEffect>,
+    ) -> Result<(), JitSchedError> {
         match event {
             JitEvent::DemandTrap { run, symbol, waiter } => {
                 self.observe_now(waiter.asked_at);
-                self.on_demand_trap(JobKey { run, symbol }, waiter, out);
+                self.on_demand_trap(JobKey { run, symbol }, waiter, affinity, out);
             }
             JitEvent::BlockDemandOn { run, symbol, dep, waiter, now } => {
                 self.observe_now(now);
-                self.on_block_demand_on(JobKey { run, symbol }, JobKey { run, symbol: dep }, waiter, now, out);
+                self.on_block_demand_on(JobKey { run, symbol }, JobKey { run, symbol: dep }, waiter, now, affinity, out);
             }
             JitEvent::EnqueueSpeculative { run, symbol, weight, now } => {
                 self.observe_now(now);
-                self.on_enqueue_speculative(JobKey { run, symbol }, weight, out);
+                self.on_enqueue_speculative(JobKey { run, symbol }, weight, affinity, out);
             }
             JitEvent::CompileFinished { worker, run, symbol, ok, now } => {
                 self.observe_now(now);
@@ -682,6 +705,17 @@ impl<'a> JitScheduler<'a> {
         symbol: Symbol,
         out: &mut AVec<'_, JitEffect>,
     ) {
+        self.promote_resumed_to_compile_with_affinity(run, symbol, None, out);
+    }
+
+    /// Like [`Self::promote_resumed_to_compile`], attaching an optional Tier-0 worker `affinity` hint.
+    pub fn promote_resumed_to_compile_with_affinity(
+        &mut self,
+        run: RunId,
+        symbol: Symbol,
+        affinity: Option<u64>,
+        out: &mut AVec<'_, JitEffect>,
+    ) {
         let key = JobKey { run, symbol };
         let Some(blk) = self.blocked.remove(&key) else {
             return;
@@ -689,6 +723,9 @@ impl<'a> JitScheduler<'a> {
         if let Some(job) = self.jobs.get_mut(&key) {
             let was_spec = job.class == JobClass::Speculative;
             job.class = JobClass::Demand;
+            if job.affinity.is_none() {
+                job.affinity = affinity;
+            }
             for waiter in blk.waiters.iter().copied() {
                 job.waiters.push(waiter);
             }
@@ -711,6 +748,7 @@ impl<'a> JitScheduler<'a> {
                 status: CompileStatus::Queued,
                 weight: u64::MAX,
                 seq,
+                affinity,
                 waiters: blk.waiters,
                 dependents: Vec::new_in(self.alloc),
             };
@@ -720,7 +758,7 @@ impl<'a> JitScheduler<'a> {
         self.dispatch_compile(out);
     }
 
-    fn on_demand_trap(&mut self, key: JobKey, waiter: Waiter, out: &mut AVec<'_, JitEffect>) {
+    fn on_demand_trap(&mut self, key: JobKey, waiter: Waiter, affinity: Option<u64>, out: &mut AVec<'_, JitEffect>) {
         #[cfg(test)]
         let drop_extra_plant = self.is_plant(JitPlant::DropExtraWaiters);
         #[cfg(test)]
@@ -754,6 +792,9 @@ impl<'a> JitScheduler<'a> {
 
             let was_spec = job.class == JobClass::Speculative;
             job.class = JobClass::Demand;
+            if job.affinity.is_none() {
+                job.affinity = affinity;
+            }
             #[cfg(test)]
             let skip_waiter = drop_extra_plant && !job.waiters.is_empty();
             #[cfg(not(test))]
@@ -788,6 +829,7 @@ impl<'a> JitScheduler<'a> {
                 status: CompileStatus::Queued,
                 weight: u64::MAX,
                 seq,
+                affinity,
                 waiters,
                 dependents: Vec::new_in(self.alloc),
             },
@@ -802,12 +844,13 @@ impl<'a> JitScheduler<'a> {
         dep_key: JobKey,
         waiter: Option<Waiter>,
         _now: Nanos,
+        dep_affinity: Option<u64>,
         out: &mut AVec<'_, JitEffect>,
     ) {
         // Guard against self-block cycles.
         if symbol_key == dep_key {
             if let Some(w) = waiter {
-                self.on_demand_trap(symbol_key, w, out);
+                self.on_demand_trap(symbol_key, w, dep_affinity, out);
             }
             return;
         }
@@ -836,6 +879,9 @@ impl<'a> JitScheduler<'a> {
 
         // Schedule or upgrade `dep_key` as a Demand job and link `symbol_key` as a dependent.
         if let Some(dep_job) = self.jobs.get_mut(&dep_key) {
+            if dep_job.affinity.is_none() {
+                dep_job.affinity = dep_affinity;
+            }
             if !dep_job.dependents.contains(&symbol_key) {
                 dep_job.dependents.push(symbol_key);
             }
@@ -864,6 +910,7 @@ impl<'a> JitScheduler<'a> {
                     status: CompileStatus::Queued,
                     weight: u64::MAX,
                     seq,
+                    affinity: dep_affinity,
                     waiters: Vec::new_in(self.alloc),
                     dependents,
                 },
@@ -873,13 +920,22 @@ impl<'a> JitScheduler<'a> {
         }
     }
 
-    fn on_enqueue_speculative(&mut self, key: JobKey, weight: u64, out: &mut AVec<'_, JitEffect>) {
+    fn on_enqueue_speculative(
+        &mut self,
+        key: JobKey,
+        weight: u64,
+        affinity: Option<u64>,
+        out: &mut AVec<'_, JitEffect>,
+    ) {
         if self.blocked.contains_key(&key) {
             return;
         }
         if let Some(job) = self.jobs.get_mut(&key) {
             if job.class == JobClass::Speculative && weight > job.weight {
                 job.weight = weight;
+            }
+            if job.affinity.is_none() {
+                job.affinity = affinity;
             }
             return;
         }
@@ -920,6 +976,7 @@ impl<'a> JitScheduler<'a> {
                 status: CompileStatus::Queued,
                 weight,
                 seq,
+                affinity,
                 waiters: Vec::new_in(self.alloc),
                 dependents: Vec::new_in(self.alloc),
             },
@@ -928,31 +985,69 @@ impl<'a> JitScheduler<'a> {
         self.dispatch_compile(out);
     }
 
+    /// Selects and removes one idle Tier-0 compile worker:
+    /// - When `affinity` is `Some(key)`, prefers the idle home worker `(key % compile_workers)`
+    ///   and otherwise deterministically selects the nearest clockwise idle worker (zero starvation).
+    /// - When `affinity` is `None`, pops the most recently idle worker (LIFO cache locality).
+    fn take_idle_compile_worker(&mut self, affinity: Option<u64>) -> Option<JitWorkerId> {
+        if self.compile_idle.is_empty() {
+            return None;
+        }
+        let Some(key) = affinity else {
+            return self.compile_idle.pop();
+        };
+        let cw = self.config.compile_workers;
+        let home = self.home_worker(key).0;
+        let mut best_pos = 0usize;
+        let mut best_dist = u32::MAX;
+        for (pos, &worker) in self.compile_idle.iter().enumerate() {
+            let dist = if worker.0 >= home {
+                worker.0 - home
+            } else {
+                (cw - home) + worker.0
+            };
+            if dist < best_dist {
+                best_dist = dist;
+                best_pos = pos;
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+        Some(self.compile_idle.remove_shift(best_pos))
+    }
+
     fn dispatch_compile(&mut self, out: &mut AVec<'_, JitEffect>) {
-        // 1. Always dispatch Demand jobs first to any idle worker.
+        // 1. Always dispatch Demand jobs first to any idle worker (honoring affinity when idle).
         while !self.compile_idle.is_empty() {
             let Some(key) = self.demand_queue.pop_front() else {
                 break;
             };
-            let Some(job) = self.jobs.get_mut(&key) else {
+            let Some((is_queued, affinity)) =
+                self.jobs.get(&key).map(|job| (job.status == CompileStatus::Queued, job.affinity))
+            else {
                 continue;
             };
-            if job.status != CompileStatus::Queued {
+            if !is_queued {
                 continue;
             }
-            let Some(worker) = self.compile_idle.pop() else {
+            let Some(worker) = self.take_idle_compile_worker(affinity) else {
                 self.demand_queue.push_front(key);
                 break;
             };
-            job.status = CompileStatus::Running { worker, started_at: self.last_now };
-            self.compile_busy[worker.0 as usize] = Some(key);
-            self.busy_demand_count += 1;
-            out.push(JitEffect::DispatchCompile {
-                worker,
-                run: key.run,
-                symbol: key.symbol,
-                class: JobClass::Demand,
-            });
+            if let Some(job) = self.jobs.get_mut(&key) {
+                job.status = CompileStatus::Running { worker, started_at: self.last_now };
+                self.compile_busy[worker.0 as usize] = Some(key);
+                self.busy_demand_count += 1;
+                out.push(JitEffect::DispatchCompile {
+                    worker,
+                    run: key.run,
+                    symbol: key.symbol,
+                    class: JobClass::Demand,
+                });
+            } else {
+                self.compile_idle.push(worker);
+            }
         }
 
         // 2. Dispatch Speculative jobs by descending PGO weight (FIFO tie-break), strictly
@@ -987,7 +1082,8 @@ impl<'a> JitScheduler<'a> {
                 break;
             };
             let key = self.spec_queue.remove_swap(idx);
-            let Some(worker) = self.compile_idle.pop() else {
+            let affinity = self.jobs.get(&key).and_then(|job| job.affinity);
+            let Some(worker) = self.take_idle_compile_worker(affinity) else {
                 self.spec_queue.push(key);
                 break;
             };
@@ -2482,5 +2578,295 @@ mod tests {
     #[test]
     fn jit_scheduler_18_core_speculative_saturation_dst() {
         check(Config::cases(64), |tape| eighteen_core_saturation_case(tape, JitPlant::None));
+    }
+
+    #[test]
+    fn jit_scheduler_affinity_prefers_home_worker_without_starvation() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = JitConfig {
+            compile_workers: 4,
+            tier_up_workers: 0,
+            reserve_demand_workers: 1,
+            max_speculative_queued: 8,
+            max_tier_up_inflight: 0,
+            demand_bound: Nanos(1000),
+        };
+        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut out: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let run = RunId(0);
+
+        assert_eq!(sched.home_worker(6), JitWorkerId(2));
+        assert_eq!(sched.home_worker(10), JitWorkerId(2));
+
+        // 1. Demand with affinity 6 -> home worker 2 (idle) must be selected.
+        let w1 = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(1)), asked_at: Nanos(0) };
+        sched
+            .step_with_affinity(JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, Some(6), &mut out)
+            .expect("demand 1");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile {
+                worker: JitWorkerId(2),
+                run,
+                symbol: sym(1),
+                class: JobClass::Demand,
+            }],
+            "idle home worker 2 must be picked for affinity 6"
+        );
+        out.clear();
+
+        // 2. While home worker 2 is busy, second Demand with affinity 10 (home 2) must NOT starve;
+        //    it deterministically falls back to nearest clockwise idle worker 3.
+        let w2 = Waiter { run, thread: ThreadId(2), slot: Some(SlotId(2)), asked_at: Nanos(1) };
+        sched
+            .step_with_affinity(JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, Some(10), &mut out)
+            .expect("demand 2");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile {
+                worker: JitWorkerId(3),
+                run,
+                symbol: sym(2),
+                class: JobClass::Demand,
+            }],
+            "busy home worker 2 must fall back clockwise to idle worker 3 with zero starvation"
+        );
+        out.clear();
+
+        // 3. While workers 2 and 3 are busy, Speculative with affinity 2 (home 2) wraps clockwise
+        //    to idle worker 0 (leaving worker 1 idle for Demand reserve).
+        sched
+            .step_with_affinity(
+                JitEvent::EnqueueSpeculative { run, symbol: sym(3), weight: 500, now: Nanos(2) },
+                Some(2),
+                &mut out,
+            )
+            .expect("spec 3");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile {
+                worker: JitWorkerId(0),
+                run,
+                symbol: sym(3),
+                class: JobClass::Speculative,
+            }],
+            "speculative job must wrap clockwise to idle worker 0 without starving"
+        );
+        assert_eq!(sched.compile_idle_count(), 1, "worker 1 remains reserved for Demand");
+        out.clear();
+
+        // 4. Once worker 2 finishes, a new job with affinity 14 (home 2) re-acquires home worker 2.
+        sched
+            .step(
+                JitEvent::CompileFinished { worker: JitWorkerId(2), run, symbol: sym(1), ok: true, now: Nanos(10) },
+                &mut out,
+            )
+            .expect("finish 1");
+        out.clear();
+
+        let w4 = Waiter { run, thread: ThreadId(4), slot: Some(SlotId(4)), asked_at: Nanos(11) };
+        sched
+            .step_with_affinity(JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, Some(14), &mut out)
+            .expect("demand 4");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile {
+                worker: JitWorkerId(2),
+                run,
+                symbol: sym(4),
+                class: JobClass::Demand,
+            }],
+            "newly freed home worker 2 must be re-acquired by affinity 14"
+        );
+    }
+
+    #[test]
+    fn jit_scheduler_affinity_64_seed_dst() {
+        check(Config::cases(64), |tape| -> Result<(), Broken<JitBroken>> {
+            let cw = u32::try_from(tape.range(2..8, "compile_workers")).expect("small");
+            let cfg = JitConfig {
+                compile_workers: cw,
+                tier_up_workers: 0,
+                reserve_demand_workers: 1,
+                max_speculative_queued: 16,
+                max_tier_up_inflight: 0,
+                demand_bound: Nanos(10_000),
+            };
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut sched = JitScheduler::new(cfg, alloc).map_err(harness)?;
+            let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+            let mut busy: std::vec::Vec<Option<Symbol>> = vec![None; cw as usize];
+            let mut pending_waiters: BTreeMap<(u64, [u8; 32]), ()> = BTreeMap::new();
+            let run = RunId(0);
+            let mut now = 0u64;
+            let mut next_sym = 1u16;
+            let mut next_thread = 1u64;
+
+            let nearest_clockwise_idle = |busy: &[Option<Symbol>], home: usize| -> Option<usize> {
+                let n = busy.len();
+                (0..n).map(|d| (home + d) % n).find(|&w| busy[w].is_none())
+            };
+
+            let steps = usize::try_from(tape.range(25..70, "steps")).expect("small");
+            for _ in 0..steps {
+                now += 1;
+                effects.clear();
+                let action = tape.below(3, "action");
+                match action {
+                    0 => {
+                        let s = sym_u16(next_sym);
+                        next_sym += 1;
+                        let aff = tape.range(0..64, "affinity");
+                        let tid = next_thread;
+                        next_thread += 1;
+                        let waiter = Waiter { run, thread: ThreadId(tid), slot: None, asked_at: Nanos(now) };
+                        pending_waiters.insert((tid, s.0), ());
+                        let home = sched.home_worker(aff).0 as usize;
+                        let expected_worker = nearest_clockwise_idle(&busy, home);
+                        sched
+                            .step_with_affinity(JitEvent::DemandTrap { run, symbol: s, waiter }, Some(aff), &mut effects)
+                            .map_err(harness)?;
+                        let mut dispatched_worker = None;
+                        for eff in effects.iter().copied() {
+                            if let JitEffect::DispatchCompile { worker, symbol, .. } = eff {
+                                let w = worker.0 as usize;
+                                if busy[w].is_some() {
+                                    return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                                }
+                                busy[w] = Some(symbol);
+                                if symbol == s {
+                                    dispatched_worker = Some(w);
+                                }
+                            }
+                        }
+                        if let Some(expected) = expected_worker
+                            && dispatched_worker != Some(expected)
+                        {
+                            return Err(harness(format!(
+                                "demand affinity {aff} (home {home}): expected worker {expected}, got {dispatched_worker:?}"
+                            )));
+                        }
+                    }
+                    1 => {
+                        let s = sym_u16(next_sym);
+                        next_sym += 1;
+                        let aff = tape.range(0..64, "spec_affinity");
+                        let weight = tape.range(1..1000, "weight");
+                        let home = sched.home_worker(aff).0 as usize;
+                        let idle_before = busy.iter().filter(|x| x.is_none()).count();
+                        let expected_worker = (idle_before > cfg.effective_reserve())
+                            .then(|| nearest_clockwise_idle(&busy, home))
+                            .flatten();
+                        sched
+                            .step_with_affinity(
+                                JitEvent::EnqueueSpeculative { run, symbol: s, weight, now: Nanos(now) },
+                                Some(aff),
+                                &mut effects,
+                            )
+                            .map_err(harness)?;
+                        let mut dispatched_worker = None;
+                        for eff in effects.iter().copied() {
+                            if let JitEffect::DispatchCompile { worker, symbol, .. } = eff {
+                                let w = worker.0 as usize;
+                                if busy[w].is_some() {
+                                    return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                                }
+                                busy[w] = Some(symbol);
+                                if symbol == s {
+                                    dispatched_worker = Some(w);
+                                }
+                            }
+                        }
+                        if let Some(expected) = expected_worker
+                            && dispatched_worker != Some(expected)
+                        {
+                            return Err(harness(format!(
+                                "spec affinity {aff} (home {home}): expected worker {expected}, got {dispatched_worker:?}"
+                            )));
+                        }
+                    }
+                    _ => {
+                        let busy_workers: std::vec::Vec<usize> = busy
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| s.map(|_| i))
+                            .collect();
+                        if let Some(&w) = tape.pick(&busy_workers, "finish_w") {
+                            let s = busy[w].take().expect("busy");
+                            sched
+                                .step(
+                                    JitEvent::CompileFinished {
+                                        worker: JitWorkerId(u32::try_from(w).expect("small")),
+                                        run,
+                                        symbol: s,
+                                        ok: true,
+                                        now: Nanos(now),
+                                    },
+                                    &mut effects,
+                                )
+                                .map_err(harness)?;
+                            for eff in effects.iter().copied() {
+                                match eff {
+                                    JitEffect::DispatchCompile { worker, symbol, .. } => {
+                                        let wi = worker.0 as usize;
+                                        if busy[wi].is_some() {
+                                            return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                                        }
+                                        busy[wi] = Some(symbol);
+                                    }
+                                    JitEffect::WakeWaiter { symbol, waiter, .. } => {
+                                        pending_waiters.remove(&(waiter.thread.0, symbol.0));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drain all remaining busy workers.
+            let mut guard = 0usize;
+            while let Some(w) = busy.iter().position(Option::is_some) {
+                guard += 1;
+                if guard > 1_000 {
+                    return Err(harness("affinity DST drain exceeded 1000 steps"));
+                }
+                now += 1;
+                effects.clear();
+                let s = busy[w].take().expect("busy");
+                sched
+                    .step(
+                        JitEvent::CompileFinished {
+                            worker: JitWorkerId(u32::try_from(w).expect("small")),
+                            run,
+                            symbol: s,
+                            ok: true,
+                            now: Nanos(now),
+                        },
+                        &mut effects,
+                    )
+                    .map_err(harness)?;
+                for eff in effects.iter().copied() {
+                    match eff {
+                        JitEffect::DispatchCompile { worker, symbol, .. } => {
+                            let wi = worker.0 as usize;
+                            if busy[wi].is_some() {
+                                return Err(broke(JitBroken::WorkerOverbooked { worker: worker.0 }));
+                            }
+                            busy[wi] = Some(symbol);
+                        }
+                        JitEffect::WakeWaiter { symbol, waiter, .. } => {
+                            pending_waiters.remove(&(waiter.thread.0, symbol.0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((&(tid, s), _)) = pending_waiters.iter().next() {
+                return Err(broke(JitBroken::LostWaiter { run: run.0, thread: tid, sym: s[0] }));
+            }
+            Ok(())
+        });
     }
 }

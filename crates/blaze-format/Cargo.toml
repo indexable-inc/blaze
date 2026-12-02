@@ -25,8 +25,6 @@ std = ["blaze-format-core/alloc"]
 # bring a third-party package.
 blaze-format-core.workspace = true
 blaze-ids.workspace = true
-# Hex: `hex::decode`, kept for blaze-cas's plain store until it calls blaze-hex itself.
-blaze-hex.workspace = true
 # LEB128 for the cursor's `uleb`/`sleb` reads and `Put` writes: the one home.
 blaze-leb128.workspace = true
 # The own collections the `_in` forms write into (`blaze_own::Vec<u8, A>`, `String<A>`), in the
@@ -38,7 +36,6 @@ blaze-alloc-count.workspace = true
 # `Alloc::global()`, the allocator a test names at its top (blaze-own's `std` feature).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true
-blaze-v2-proof.workspace = true
 
 [lints]
 workspace = true

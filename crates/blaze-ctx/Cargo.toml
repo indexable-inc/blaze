@@ -1,5 +1,6 @@
 [package]
 name = "blaze-ctx"
+workspace = "../../apps"
 description = "Hierarchical 3-level repository context engine and hybrid search core (BM25 + char 3-grams + pluggable dense embeddings + 1-hop concept graph) emitting token-budgeted blaze-tab tables over an incremental BLAKE3/CBOR index; no_std sans-IO core, zero third-party deps"
 publish = false
 

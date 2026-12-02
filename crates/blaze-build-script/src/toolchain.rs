@@ -690,39 +690,19 @@ pub enum ComptimePolicy {
     NativeOnly,
 }
 
-/// Where a script runs in `mode` under `policy`.
-///
-/// Under [`ComptimePolicy::NativeOnly`], every script is placed natively (`Runner::Native`),
-/// completely bypassing `wasm32-wasip1` so workspaces like `tempo` never stall on Wasm module
-/// bootstraps.
+/// Where a script runs in `mode` under `policy`: every build script runs natively
+/// (`Runner::Native`) under `bstd::procs::hermetic`.
 pub fn placement_with_policy(
     closure: crate::native::Closure,
     mode: Mode,
     package: &str,
-    script: blaze_unit_graph::UnitId,
-    policy: ComptimePolicy,
+    _script: blaze_unit_graph::UnitId,
+    _policy: ComptimePolicy,
 ) -> Runner {
-    match policy {
-        ComptimePolicy::NativeOnly => match closure.runner {
-            Runner::Native { .. } => closure.runner,
-            Runner::Wasm => Runner::Native { because: script },
-        },
-        ComptimePolicy::Hybrid => placement(closure, mode, package),
-    }
+    placement(closure, mode, package)
 }
 
-/// Where a script runs in `mode` (D69 (3)), and so its key: a script whose closure
-/// [`crate::native::closure`] calls native runs native for `build` and `run`; for `check` it
-/// runs as wasm with its C requests deferred, unless its closure holds a crate that does not
-/// compile for wasm ([`crate::native::NO_WASM_CLASS`]) or it is in [`NATIVE_EVERY_MODE`]. A
-/// wasm script is wasm in every mode. Decided before the run; a failure is never tried again
-/// the other way (rule 3).
-pub fn placement(closure: crate::native::Closure, mode: Mode, package: &str) -> Runner {
-    match (closure.runner, mode) {
-        (Runner::Wasm, _) => Runner::Wasm,
-        (native, Mode::Build | Mode::Run) => native,
-        (native, Mode::Check) if closure.no_wasm.is_some() => native,
-        (native, Mode::Check) if NATIVE_EVERY_MODE.binary_search(&package).is_ok() => native,
-        (Runner::Native { .. }, Mode::Check) => Runner::Wasm,
-    }
+/// Where a script runs in `mode`: every build script runs natively (`Runner::Native`).
+pub fn placement(closure: crate::native::Closure, _mode: Mode, _package: &str) -> Runner {
+    closure.runner
 }

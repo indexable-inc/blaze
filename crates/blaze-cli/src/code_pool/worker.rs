@@ -1,0 +1,2205 @@
+//! THE ONE canonical [`Maker`] construction home and persistent per-epoch worker loops for
+//! `blaze-cli` (Rules 11, 14, 18, 20, 30, 51, 74).
+//!
+//! Every production `Maker::of_start` in `blaze-cli` lives in [`construct_maker_of_start`]
+//! inside this module, sealed behind [`PoolGrant`]. This module provides:
+//!
+//! - [`SerialMaker`]: coordinator-side single-threaded maker sealed over [`PoolGrant`].
+//! - [`WorkerSource`] + [`RunCratesSource`]: shared source abstraction for `build/walk`,
+//!   `own_process`, and `native_module_compile`.
+//! - [`run_walk_worker_loop`]: Tier-0 batch-walk / JIT compile worker with `WorkerEpochBudget`,
+//!   `SharedTyping` + `reader_persisting`, `BZIR01` fast path, `BLZLIR02` side-car capture,
+//!   deferred `Maker::verify`, worker-side BLAKE3 hashing, `ActiveWorkerSlots`, and warm-epoch
+//!   panic isolation (Rule 20).
+//! - [`run_tier_up_worker_loop`]: persistent per-epoch Tier-1 SOTA worker reusing one `Frame` +
+//!   `NamesRecords` + `Maker` across all `LowerAndOptimize` jobs within an epoch (fixing the
+//!   58× per-job `Maker` rebuild bug), with lazy initialization so `FromCachedLir`-only runs
+//!   allocate zero front-end state.
+//! - [`run_suite_worker_loop`]: multi-suite worker for `test_drive` and `test_bins`, maintaining
+//!   LRU-bounded `(SuiteId, MakerKind)` resident makers with `MakerStart::Direct` retargeting,
+//!   [`SuiteFront`] sharing, refusal enrichment, adaptive frame resets, and warm-frame panic
+//!   retry.
+
+use core::alloc::Allocator;
+use core::cell::Cell;
+use core::fmt::{self, Write as _};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+
+use blaze_code::record::Symbol as CodeSymbol;
+use blaze_engine::code_pool::Worker;
+use blaze_ladder::body_ids::{
+    DeclaredList, LocalEnclosers, Make, Order, RowKind, WalkError,
+};
+use blaze_ladder::code_records::reads::Verdict;
+use blaze_ladder::code_records::{Builder, CodeKey, content_key};
+use blaze_ladder::front2::buckets::ShelfSource;
+use blaze_ladder::front2::program::lazy::{
+    BackingHeadsHandle, SharedLazyFront, SharedLazyFrontHandle,
+};
+use blaze_ladder::front2::source::Records;
+use blaze_ladder::run::closure::{EpochReset, SharedTyping, WorkerEpochBudget};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
+use blaze_ladder::run::make_one::{
+    BuiltLir, EmitMode, InstanceShown, LoweringCounts, MakeSizes, MakeWatch, Maker, NamesRecords,
+    RecordsProgram, Typing,
+};
+use blaze_ladder::run::special::{MakerKind, MakerStart};
+use blaze_ladder::run::RunError;
+use blaze_launch::Slot;
+use blaze_mem::Arena;
+use blaze_own::{AVec, Alloc, Heap, SharedAlloc, String, Vec};
+use blaze_run::jit_sched::TierUpWorkerId;
+use blaze_typeck::ItemKey;
+use bstd::cx::Cx;
+use bstd::fs::{Dir, ReadWrite};
+use bstd::mem::Frame;
+use bstd::sync::chan::OwnedChan;
+
+use crate::body_types::TreesSeen;
+use crate::engine_body_record::{SnapshotTyped, SyncTypedFrom, WorkerTypedBatch};
+use crate::job_texts::Procs;
+use crate::code_pool::progress::ActiveWorkerSlots;
+use crate::run_ids::Runnable;
+use crate::run_names::{RunCrates, names_in};
+use crate::run_parent::{
+    CodeRefusal, CrossedSite, MOST_REFUSAL_WORDS, UnifiedFastPathStats,
+};
+use crate::test_loop::SuiteId;
+
+use super::permit::PoolGrant;
+use super::procs::{PROCS_WAIT, PoolClock, ProcsSide, WorkerProcsClient, WorkerProcsRelay};
+use super::unified::{
+    DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
+    capture_built_lir_in, compile_blzlir_to_sota_in, maybe_encode_dep_body_ir, try_make_unified,
+};
+
+/// Default per-suite resident maker cap on multi-suite test/bin workers (Rule 18).
+pub(crate) const SUITE_WORKER_MOST_MAKERS: usize = 2;
+
+/// Soft frame reset threshold for multi-suite workers (256 MiB).
+const SUITE_FRAME_RESET_AT: usize = 256 << 20;
+/// Lower frame reset threshold after LRU suite eviction (64 MiB).
+const SUITE_FRAME_EVICT_RESET_AT: usize = 64 << 20;
+/// Adaptive cold-baseline hard ceiling for multi-suite workers (3 GiB).
+const SUITE_FRAME_HARD_RESET_AT: usize = 3 << 30;
+/// Warm bytes kept across multi-suite worker frame resets (16 MiB).
+const SUITE_FRAME_KEEP: usize = 16 << 20;
+
+/// Virtual reservation for a Tier-1 worker's resettable per-function LIR/SOTA scratch frame.
+const TIER1_LIR_SCRATCH_RESERVE: usize = 16 << 20;
+
+// ---------------------------------------------------------------------------
+// THE ONE `Maker::of_start` site in `blaze-cli` (sealed via `PoolGrant`)
+// ---------------------------------------------------------------------------
+
+/// THE ONE canonical [`Maker`] constructor in `blaze-cli`, gated by [`PoolGrant`].
+///
+/// Every worker pool (walk, Tier-0 JIT, Tier-1 SOTA, multi-suite test/bins, native self-compile)
+/// and every coordinator [`SerialMaker`] flows through this single site.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single canonical Maker construction site combining names, entry, start, typing, builder, watch, shared front, LTO mode, and overrides"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "THE ONE canonical Maker::of_start site in blaze-cli, sealed by PoolGrant (Rule 30)"
+)]
+pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
+    names: NamesRecords<'n>,
+    entry: Option<ItemKey>,
+    start: MakerStart,
+    typing: T,
+    builder: &Builder,
+    watch: Option<MakeWatch<'n>>,
+    shared_front: Option<&SharedLazyFrontHandle>,
+    lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
+    export_override_crates: Option<&[usize]>,
+    tables: Alloc<'static>,
+) -> Maker<'n, PoolGrant<G>, T>
+where
+    T: Typing<RecordsProgram<'n>>,
+{
+    let mut maker = Maker::of_start(names, entry, start, typing, builder, watch, tables);
+    if let Some(sf) = shared_front {
+        maker.share_front(SharedLazyFrontHandle::clone(sf));
+    }
+    if let Some((machine, mode, shared)) = lto_lir {
+        match mode {
+            EmitMode::LirOnly => maker.enable_lto_lir_only(machine, shared),
+            EmitMode::Full => maker.enable_lto_lir_capture(machine, shared),
+        }
+    }
+    if let Some(overrides) = export_override_crates {
+        maker.set_export_override_crates(overrides);
+    }
+    maker
+}
+
+/// Sealed single-threaded [`Maker`] handed to coordinator / serial callers via
+/// [`super::CodePool::serial_maker`].
+///
+/// Implements [`Make`] over the caller's own `Copy` proof `G` by sealing it into [`PoolGrant<G>`]
+/// internally, keeping `Maker::of_start` / `Maker::of_roots` unreachable outside `code_pool`.
+pub(crate) struct SerialMaker<'n, G, T: Typing<RecordsProgram<'n>>> {
+    inner: Maker<'n, PoolGrant<G>, T>,
+}
+
+impl<'n, G, T> SerialMaker<'n, G, T>
+where
+    T: Typing<RecordsProgram<'n>>,
+{
+    #[inline]
+    pub(in crate::code_pool) fn new(inner: Maker<'n, PoolGrant<G>, T>) -> Self {
+        Self { inner }
+    }
+
+    /// Read-only borrow of the underlying [`Maker`] (e.g. for symbol formatting).
+    #[inline]
+    pub(crate) fn as_maker(&self) -> &Maker<'n, PoolGrant<G>, T> {
+        &self.inner
+    }
+
+    #[inline]
+    pub(crate) fn prepare_local(&mut self, locals: &[ItemKey], enclosers: &[ItemKey]) {
+        self.inner.prepare_local(locals, enclosers);
+    }
+
+    #[inline]
+    pub(crate) fn share_front(&mut self, shared: SharedLazyFrontHandle) {
+        self.inner.share_front(shared);
+    }
+
+    #[inline]
+    pub(crate) fn set_export_override_crates(&mut self, crates: &[usize]) {
+        self.inner.set_export_override_crates(crates);
+    }
+
+    #[inline]
+    pub(crate) fn enable_lto_lir_capture(
+        &mut self,
+        machine: ExportLtoMachine,
+        shared: SharedAlloc<'static>,
+    ) {
+        self.inner.enable_lto_lir_capture(machine, shared);
+    }
+
+    #[inline]
+    pub(crate) fn enable_lto_lir_only(
+        &mut self,
+        machine: ExportLtoMachine,
+        shared: SharedAlloc<'static>,
+    ) {
+        self.inner.enable_lto_lir_only(machine, shared);
+    }
+
+    #[inline]
+    pub(crate) fn take_captured_lir(&mut self) -> Option<Vec<u8, SharedAlloc<'static>>> {
+        self.inner.take_captured_lir()
+    }
+
+    #[inline]
+    pub(crate) fn take_last_make(&mut self) -> Option<MakeSizes> {
+        self.inner.take_last_make()
+    }
+
+    #[inline]
+    pub(crate) fn lowering_counts(&self) -> LoweringCounts {
+        self.inner.lowering_counts()
+    }
+
+    #[inline]
+    pub(crate) fn typing(&self) -> &T {
+        self.inner.typing()
+    }
+
+    #[inline]
+    pub(crate) fn program(&self) -> Option<&RecordsProgram<'n>> {
+        self.inner.program()
+    }
+
+    #[inline]
+    pub(crate) fn records(&self) -> &'n Records<'n> {
+        self.inner.records()
+    }
+
+    #[inline]
+    pub(crate) fn encode_bzir01_in<A: Allocator + Copy>(
+        &mut self,
+        item: ItemKey,
+        alloc: A,
+    ) -> Option<Vec<u8, A>> {
+        self.inner.encode_bzir01_in(item, alloc)
+    }
+
+    #[inline]
+    pub(crate) fn instance_shown(&self, tabled: ItemKey, name: &[u8]) -> Option<InstanceShown> {
+        self.inner.instance_shown(tabled, name)
+    }
+
+    #[inline]
+    pub(crate) fn site_shown(&self, item: ItemKey, site: u32) -> Option<(&'n str, u32, u32)> {
+        self.inner.site_shown(item, site)
+    }
+
+    #[inline]
+    pub(crate) fn made_for(&self) -> MakerKind {
+        self.inner.made_for()
+    }
+
+    #[inline]
+    pub(crate) fn set_direct_entry(&mut self, entry: Option<ItemKey>, start: MakerStart) -> bool {
+        self.inner.set_direct_entry(entry, start)
+    }
+
+    #[inline]
+    pub(crate) fn build_lir_with_reach_in<'r, A: Allocator + Copy>(
+        &mut self,
+        grant: &G,
+        tabled: ItemKey,
+        name: &[u8],
+        declared: Option<&mut DeclaredList<'r>>,
+        alloc: A,
+    ) -> Result<BuiltLir<A>, RunError>
+    where
+        G: Copy,
+    {
+        let sealed = PoolGrant::wrap(*grant);
+        self.inner.build_lir_with_reach_in(&sealed, tabled, name, declared, alloc)
+    }
+
+    #[inline]
+    pub(crate) fn set_emit_mode(&mut self, mode: EmitMode) {
+        self.inner.set_emit_mode(mode);
+    }
+
+    #[inline]
+    pub(crate) fn make_order(
+        &mut self,
+        order: Order,
+        grant: &G,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), WalkError<RunError>>
+    where
+        G: Copy,
+    {
+        let sealed = PoolGrant::wrap(*grant);
+        order.make(&mut self.inner, &sealed, name, entry)
+    }
+
+    #[inline]
+    pub(crate) fn capture_blzlir_in(
+        &mut self,
+        grant: &G,
+        tabled: ItemKey,
+        name: &[u8],
+        machine: ExportLtoMachine,
+        scratch_frame: &mut Frame,
+        out: &mut AVec<'_, u8>,
+    ) -> bool
+    where
+        G: Copy,
+    {
+        let sealed = PoolGrant::wrap(*grant);
+        capture_built_lir_in(&mut self.inner, &sealed, tabled, name, machine, scratch_frame, out)
+    }
+}
+
+impl<'n, G, T> Make for SerialMaker<'n, G, T>
+where
+    G: Copy,
+    T: Typing<RecordsProgram<'n>>,
+{
+    type Error = RunError;
+    type Grant = PoolGrant<G>;
+
+    fn make(
+        &mut self,
+        grant: &Self::Grant,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.inner.make(grant, tabled, name, entry)
+    }
+
+    fn make_static(
+        &mut self,
+        grant: &Self::Grant,
+        item: ItemKey,
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.inner.make_static(grant, item, entry)
+    }
+
+    fn make_thread_local(
+        &mut self,
+        grant: &Self::Grant,
+        item: ItemKey,
+        entry: &mut AVec<'_, u8>,
+    ) -> Result<(), Self::Error> {
+        self.inner.make_thread_local(grant, item, entry)
+    }
+
+    fn verify(
+        &mut self,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<Verdict>, Self::Error> {
+        self.inner.verify(tabled, name, entry)
+    }
+
+    fn verify_keyed(
+        &mut self,
+        key: CodeKey,
+        under: CodeKey,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+    ) -> Result<Option<Verdict>, Self::Error> {
+        self.inner.verify_keyed(key, under, tabled, name, entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error / Refusal Crossing (one home shared by all 5 worker pools)
+// ---------------------------------------------------------------------------
+
+pub(in crate::code_pool) fn shared_fmt(
+    args: fmt::Arguments<'_>,
+    alloc: SharedAlloc<'static>,
+) -> String<SharedAlloc<'static>> {
+    let mut s = String::new_in(alloc);
+    let _ = write!(s, "{args}");
+    s
+}
+
+struct CappedWords {
+    into: String<SharedAlloc<'static>>,
+}
+
+impl fmt::Write for CappedWords {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = MOST_REFUSAL_WORDS.saturating_sub(self.into.len());
+        if text.len() <= room {
+            return self.into.try_push_str(text).map_err(|_| fmt::Error);
+        }
+        let mut end = room;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.into.try_push_str(&text[..end]).map_err(|_| fmt::Error)?;
+        Err(fmt::Error)
+    }
+}
+
+fn capped_words(
+    shown: &dyn fmt::Display,
+    alloc: SharedAlloc<'static>,
+    whole: &mut bool,
+) -> String<SharedAlloc<'static>> {
+    let mut words = CappedWords { into: String::new_in(alloc) };
+    if write!(words, "{shown}").is_err() {
+        *whole = false;
+    }
+    words.into
+}
+
+fn refused_byte(why: &RunError) -> u32 {
+    use blaze_ladder::front2::program::Front2Refusal;
+    match why {
+        RunError::Build { range, .. } => range.map_or(0, |range| range.start),
+        RunError::NotBuilt { refusal, .. } => refused_byte(refusal),
+        RunError::Front2(Front2Refusal::Literal { range, .. }) => range.start,
+        _ => 0,
+    }
+}
+
+/// Converts a non-`Send` [`WalkError<RunError>`] into a bounded, `Send` [`CodeRefusal`] for
+/// crossing from any worker thread back to the coordinator, preserving exact scope sorting
+/// (`Scope::One` vs `Scope::Suite`) and source-byte attribution.
+pub(crate) fn cross_walk_error(
+    why: WalkError<RunError>,
+    alloc: SharedAlloc<'static>,
+) -> CodeRefusal {
+    let mut whole = true;
+    let walk = capped_words(&why, alloc, &mut whole);
+    let cause = match &why {
+        WalkError::Make { why: RunError::Build { error, .. }, .. } => {
+            Some(capped_words(error, alloc, &mut whole))
+        }
+        WalkError::Make { why, .. } => Some(capped_words(why, alloc, &mut whole)),
+        _ => None,
+    };
+    let at = if why.scope() == blaze_ladder::scope::Scope::Suite {
+        None
+    } else {
+        match &why {
+            WalkError::Make { tabled, why } | WalkError::Verify { tabled, why } => {
+                Some((*tabled, refused_byte(why)))
+            }
+            WalkError::NoBody { tabled }
+            | WalkError::NoCrateFact { tabled, .. }
+            | WalkError::Name { tabled, .. }
+            | WalkError::NameTooLarge { tabled, .. }
+            | WalkError::ArenaFull { tabled, .. }
+            | WalkError::RecursionLimit { tabled, .. } => Some((*tabled, 0)),
+            _ => None,
+        }
+    };
+    CodeRefusal { at, cause, walk, instance: None, site: None, whole }
+}
+
+/// Constructs a typed [`CodeRefusal`] for an isolated worker panic (Rule 20).
+pub(crate) fn panicked_refusal(
+    tabled: Option<ItemKey>,
+    msg: fmt::Arguments<'_>,
+    alloc: SharedAlloc<'static>,
+) -> CodeRefusal {
+    let walk = shared_fmt(msg, alloc);
+    CodeRefusal {
+        at: tabled.map(|item| (item, 0)),
+        cause: None,
+        walk,
+        instance: None,
+        site: None,
+        whole: true,
+    }
+}
+
+struct ShownInstance<'a>(&'a InstanceShown);
+
+impl fmt::Display for ShownInstance<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.item)?;
+        if let Some(args) = &self.0.args {
+            write!(f, " {args}")?;
+        }
+        Ok(())
+    }
+}
+
+fn enrich_refusal_from_maker<'n, G, T>(
+    maker: &Maker<'n, PoolGrant<G>, T>,
+    tabled: ItemKey,
+    name: &[u8],
+    refusal: &mut CodeRefusal,
+) where
+    T: Typing<RecordsProgram<'n>>,
+{
+    let alloc = *refusal.walk.allocator();
+    let mut whole = refusal.whole;
+    if let Some(shown) = maker.instance_shown(tabled, name) {
+        refusal.instance = Some(capped_words(&ShownInstance(&shown), alloc, &mut whole));
+    }
+    if let Some((item, byte)) = refusal.at
+        && let Some((file, line, column)) = maker.site_shown(item, byte)
+    {
+        refusal.site =
+            Some(CrossedSite { file: capped_words(&file, alloc, &mut whole), line, column });
+    }
+    refusal.whole = whole;
+}
+
+// ---------------------------------------------------------------------------
+// Core Request / Outcome / Source abstractions
+// ---------------------------------------------------------------------------
+
+/// Typed failure returned when a worker epoch cannot initialize its `NamesRecords` / `Typing`
+/// (Rule 19).
+#[derive(Debug)]
+pub(crate) struct WorkerInitError {
+    pub message: String<SharedAlloc<'static>>,
+}
+
+impl WorkerInitError {
+    #[inline]
+    pub(crate) fn of(message: String<SharedAlloc<'static>>) -> Self {
+        Self { message }
+    }
+}
+
+impl fmt::Display for WorkerInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message.as_str())
+    }
+}
+
+impl core::error::Error for WorkerInitError {}
+
+/// Per-epoch front-end parts produced by [`WorkerSource::open_epoch`] and handed to
+/// [`construct_maker_of_start`] inside `code_pool::worker`.
+pub(crate) struct WorkerEpochParts<'w, T> {
+    pub names: NamesRecords<'w>,
+    pub typing: T,
+}
+
+/// Source of per-epoch `NamesRecords`, `Typing`, builder settings, and optional `BZIR01` fast
+/// path for single-program worker pools (`build/walk`, `own_process`, `native_module_compile`).
+///
+/// Implementors never call `Maker::of_start` or `Maker::of_roots` directly: they return
+/// [`WorkerEpochParts`], and `code_pool::worker` constructs the sealed [`Maker`].
+pub(crate) trait WorkerSource: Sync {
+    type Grant: Copy + Send + 'static;
+    type Typing<'w>: Typing<RecordsProgram<'w>> + 'w
+    where
+        Self: 'w;
+    type PendingBatch: Send + 'static;
+
+    fn open_epoch<'w>(
+        &'w self,
+        worker: usize,
+        wcx: &'w Cx,
+        frame: &'w Frame,
+        shared_front: &SharedLazyFrontHandle,
+        procs: Procs<'w>,
+    ) -> Result<WorkerEpochParts<'w, Self::Typing<'w>>, WorkerInitError>;
+
+    fn builder(&self) -> &Builder;
+    fn maker_entry(&self) -> Option<ItemKey>;
+    fn maker_start(&self) -> MakerStart;
+
+    fn make_watch(&self) -> Option<MakeWatch<'static>> {
+        Some(MakeWatch::silent())
+    }
+
+    fn lto_lir_mode(&self) -> Option<(ExportLtoMachine, EmitMode)> {
+        None
+    }
+
+    fn export_override_crates(&self) -> Option<&[usize]> {
+        None
+    }
+
+    fn epoch_budget(&self) -> WorkerEpochBudget {
+        WorkerEpochBudget::EXPORT_DEFAULT
+    }
+
+    fn take_pending<'w>(&self, _typing: &Self::Typing<'w>) -> Option<Self::PendingBatch>
+    where
+        Self: 'w,
+    {
+        None
+    }
+
+    fn try_make_unified<'w>(
+        &'w self,
+        _shared_front: &SharedLazyFrontHandle,
+        _records: &'w Records<'w>,
+        _tabled: ItemKey,
+        _name: &[u8],
+        _entry: &mut AVec<'_, u8>,
+        _scratch: &mut UnifiedScratch,
+    ) -> UnifiedMakeOutcome {
+        UnifiedMakeOutcome::Fallback
+    }
+
+    fn maybe_encode_dep_body_ir<'w>(
+        &self,
+        _maker: &mut Maker<'w, PoolGrant<Self::Grant>, Self::Typing<'w>>,
+        _tabled: ItemKey,
+        _shared: SharedAlloc<'static>,
+    ) -> Option<DepBodyIrRecord>
+    where
+        Self: 'w,
+    {
+        None
+    }
+}
+
+/// Pre-fetched inputs for computing a row's `built_lir_cache_key` BLAKE3 hash off the
+/// coordinator thread (Rules 16, 21).
+pub(crate) struct LirKeySpec {
+    pub producer_digest: [u8; 32],
+    pub machine: ExportLtoMachine,
+    pub symbol: [u8; 32],
+    pub body_key: [u8; 32],
+    pub reads: Vec<blaze_ladder::body_ids::Read, SharedAlloc<'static>>,
+}
+
+/// Cached store entry whose read-list verification (`Maker::verify`) was deferred onto a
+/// parallel worker (Rule 16).
+pub(crate) struct VerifyCandidate {
+    pub key: CodeKey,
+    pub under: CodeKey,
+    pub entry_bytes: Vec<u8, SharedAlloc<'static>>,
+}
+
+/// One unit of Tier-0 compilation or deferred verification dispatched to a `code_pool` worker.
+pub(crate) struct CompileRequest<G> {
+    pub row: usize,
+    pub symbol: [u8; 32],
+    pub order: Order,
+    pub proof: G,
+    pub name: Vec<u8, SharedAlloc<'static>>,
+    pub enclosers: LocalEnclosers,
+    pub lir_key_spec: Option<LirKeySpec>,
+    pub verify_candidate: Option<VerifyCandidate>,
+}
+
+/// Successful completion of one [`CompileRequest`].
+pub(crate) enum CompileSuccess {
+    /// Deferred `Maker::verify` returned `Verdict::Holds`: coordinator records `(key, under)`.
+    VerifiedHit { key: CodeKey, under: CodeKey },
+    /// Row was lowered and compiled (store miss or stale after deferred verify).
+    Made(Vec<u8, SharedAlloc<'static>>),
+}
+
+/// Typed failure of one [`CompileRequest`] (Rule 20).
+pub(crate) enum CompileError {
+    /// Item-scoped refusal (`Scope::One`), crossed safely with optional formatted instance/site.
+    Refused(CodeRefusal),
+    /// Fatal / suite-scoped failure (`Scope::Suite`), naming what and where.
+    Fatal(String<SharedAlloc<'static>>),
+}
+
+/// Completed Tier-0 work item returned from a `code_pool` worker to its coordinator.
+pub(crate) struct CompileOutcome<B = ()> {
+    pub row: usize,
+    pub symbol: [u8; 32],
+    pub result: Result<CompileSuccess, CompileError>,
+    pub pending: Option<B>,
+    pub lir_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
+    pub content_key: Option<CodeKey>,
+    pub built_lir_key: Option<[u8; 32]>,
+    pub dep_body_ir: Option<DepBodyIrRecord>,
+    pub make_ns: u64,
+    pub sizes: Option<MakeSizes>,
+}
+
+pub(in crate::code_pool) struct WorkerDone<B> {
+    pub worker: usize,
+    pub outcome: CompileOutcome<B>,
+}
+
+/// Tier-1 SOTA optimization work item dispatched to a persistent per-epoch Tier-1 worker.
+pub(crate) enum TierUpWork<'t, G> {
+    /// Fast path: compile a pre-cached `BLZLIR02` byte slice directly to SOTA machine code
+    /// without touching `NamesRecords` or `Maker`.
+    FromCachedLir {
+        slot: Slot,
+        symbol: [u8; 32],
+        base_key: [u8; 32],
+        blzlir_bytes: &'t [u8],
+    },
+    /// Lower `(tabled, name)` through the worker's persistent per-epoch `Maker` to `BLZLIR02`,
+    /// then compile to SOTA machine code.
+    LowerAndOptimize {
+        slot: Slot,
+        symbol: [u8; 32],
+        base_key: [u8; 32],
+        tabled: ItemKey,
+        name: Vec<u8, SharedAlloc<'static>>,
+        proof: G,
+        enclosers: LocalEnclosers,
+        lir_cas_key: Option<[u8; 32]>,
+    },
+}
+
+/// Completed Tier-1 SOTA tier-up outcome returned to the JIT coordinator.
+#[derive(Clone, Copy)]
+pub(crate) struct TierUpOutcome<'t> {
+    pub worker: TierUpWorkerId,
+    pub slot: Slot,
+    pub symbol: [u8; 32],
+    pub base_key: [u8; 32],
+    pub compiled: Option<([u8; 32], &'t [u8])>,
+    pub built_lir: Option<([u8; 32], &'t [u8])>,
+}
+
+// ---------------------------------------------------------------------------
+// Standard `RunCratesSource` shared by `build/walk` and `own_process`
+// ---------------------------------------------------------------------------
+
+/// Standard [`WorkerSource`] over post-check [`RunCrates`] + [`SyncTypedFrom`], using
+/// [`SharedTyping<SnapshotTyped>`] (with optional `reader_persisting` for dependency/toolchain
+/// typed-record write-back), optional `DepBodyIrPool` `BZIR01` fast path, and optional `BLZLIR02`
+/// side-car capture.
+pub(crate) struct RunCratesSource<'c, 'f, 't, 'b> {
+    root: &'c Dir<ReadWrite>,
+    crates: RunCrates<'f>,
+    sync_typed: SyncTypedFrom<'t>,
+    dep_bzir_pool: Option<&'c DepBodyIrPool>,
+    impl_shelf: Option<&'c dyn ShelfSource>,
+    builder: &'b Builder,
+    maker_entry: Option<ItemKey>,
+    maker_start: MakerStart,
+    make_watch: MakeWatch<'static>,
+    lto_lir_mode: Option<(ExportLtoMachine, EmitMode)>,
+    persist_typed: bool,
+    enable_unified: bool,
+    epoch_budget: WorkerEpochBudget,
+    heap: &'static Heap,
+    unified_hits: AtomicU64,
+    unified_fallbacks: AtomicU64,
+    hit_program_bzir: blaze_core::lock::Lock<Vec<blaze_cas::Key, SharedAlloc<'static>>>,
+}
+
+impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs canonical RunCratesSource over read-only post-check program handles"
+    )]
+    pub(crate) fn new(
+        root: &'c Dir<ReadWrite>,
+        crates: RunCrates<'f>,
+        sync_typed: SyncTypedFrom<'t>,
+        dep_bzir_pool: Option<&'c DepBodyIrPool>,
+        impl_shelf: Option<&'c dyn ShelfSource>,
+        builder: &'b Builder,
+        maker_entry: Option<ItemKey>,
+        maker_start: MakerStart,
+        lto_lir_mode: Option<(ExportLtoMachine, EmitMode)>,
+        persist_typed: bool,
+        enable_unified: bool,
+        heap: &'static Heap,
+    ) -> Self {
+        let shared = heap.shared();
+        Self {
+            root,
+            crates,
+            sync_typed,
+            dep_bzir_pool,
+            impl_shelf,
+            builder,
+            maker_entry,
+            maker_start,
+            make_watch: MakeWatch::silent(),
+            lto_lir_mode,
+            persist_typed,
+            enable_unified,
+            epoch_budget: WorkerEpochBudget::EXPORT_DEFAULT,
+            heap,
+            unified_hits: AtomicU64::new(0),
+            unified_fallbacks: AtomicU64::new(0),
+            hit_program_bzir: blaze_core::lock::Lock::new(
+                "blaze code_pool: hit program bzir01",
+                Vec::new_in(shared),
+            ),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_make_watch(mut self, watch: MakeWatch<'static>) -> Self {
+        self.make_watch = watch;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn with_epoch_budget(mut self, budget: WorkerEpochBudget) -> Self {
+        self.epoch_budget = budget;
+        self
+    }
+
+    pub(crate) fn unified_stats(&self) -> UnifiedFastPathStats {
+        UnifiedFastPathStats {
+            unified_hits: self.unified_hits.load(Ordering::Relaxed),
+            legacy_fallback: self.unified_fallbacks.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn drain_hit_program_bzir<'a>(&self, out: &mut AVec<'a, blaze_cas::Key>) {
+        let mut guard = self.hit_program_bzir.lock();
+        out.extend_from_slice(guard.as_slice());
+        guard.clear();
+    }
+
+    fn record_hit_program_bzir(&self, key: blaze_cas::Key) {
+        let mut guard = self.hit_program_bzir.lock();
+        if guard.len() < MAX_DEP_BZIR_ATTEMPTED {
+            guard.push(key);
+        }
+    }
+}
+
+impl<'c, 'f, 't, 'b> WorkerSource for RunCratesSource<'c, 'f, 't, 'b> {
+    type Grant = Runnable;
+    type Typing<'w> = SharedTyping<SnapshotTyped<'w>>
+    where
+        Self: 'w;
+    type PendingBatch = WorkerTypedBatch;
+
+    fn open_epoch<'w>(
+        &'w self,
+        _worker: usize,
+        wcx: &'w Cx,
+        frame: &'w Frame,
+        shared_front: &SharedLazyFrontHandle,
+        procs: Procs<'w>,
+    ) -> Result<WorkerEpochParts<'w, Self::Typing<'w>>, WorkerInitError> {
+        let shared = self.heap.shared();
+        let seen: &'w TreesSeen = frame.alloc(TreesSeen::default());
+        let names = names_in(wcx, self.root, self.crates, procs, seen, self.impl_shelf, frame)
+            .map_err(|why| {
+                WorkerInitError::of(shared_fmt(
+                    format_args!("code_pool worker names_in failed: {why}"),
+                    shared,
+                ))
+            })?;
+        let reader = if self.persist_typed {
+            self.sync_typed.reader_persisting(wcx, self.crates.snapshot(), self.heap.alloc(), shared)
+        } else {
+            self.sync_typed.reader(wcx, self.crates.snapshot(), self.heap.alloc())
+        };
+        let typing = SharedTyping::new(reader, shared_front, self.heap.alloc());
+        Ok(WorkerEpochParts { names, typing })
+    }
+
+    #[inline]
+    fn builder(&self) -> &Builder {
+        self.builder
+    }
+
+    #[inline]
+    fn maker_entry(&self) -> Option<ItemKey> {
+        self.maker_entry
+    }
+
+    #[inline]
+    fn maker_start(&self) -> MakerStart {
+        self.maker_start
+    }
+
+    #[inline]
+    fn make_watch(&self) -> Option<MakeWatch<'static>> {
+        Some(self.make_watch)
+    }
+
+    #[inline]
+    fn lto_lir_mode(&self) -> Option<(ExportLtoMachine, EmitMode)> {
+        self.lto_lir_mode
+    }
+
+    #[inline]
+    fn epoch_budget(&self) -> WorkerEpochBudget {
+        self.epoch_budget
+    }
+
+    fn take_pending<'w>(&self, typing: &Self::Typing<'w>) -> Option<Self::PendingBatch>
+    where
+        Self: 'w,
+    {
+        typing.kept.take_pending()
+    }
+
+    fn try_make_unified<'w>(
+        &'w self,
+        shared_front: &SharedLazyFrontHandle,
+        records: &'w Records<'w>,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+        scratch: &mut UnifiedScratch,
+    ) -> UnifiedMakeOutcome {
+        if !self.enable_unified {
+            return UnifiedMakeOutcome::Fallback;
+        }
+        let (lto_machine, emit_mode) = match self.lto_lir_mode {
+            Some((m, mode)) => (Some(m), mode),
+            None => (None, EmitMode::Full),
+        };
+        let mut local_stats = UnifiedFastPathStats::default();
+        let mut hit_prog: Option<blaze_cas::Key> = None;
+        let outcome = try_make_unified(
+            self.sync_typed,
+            self.crates.snapshot(),
+            self.dep_bzir_pool,
+            shared_front,
+            records,
+            self.builder,
+            lto_machine,
+            emit_mode,
+            scratch,
+            tabled,
+            name,
+            entry,
+            self.heap.shared(),
+            &mut local_stats,
+            &mut hit_prog,
+        );
+        if local_stats.unified_hits > 0 {
+            self.unified_hits.fetch_add(local_stats.unified_hits, Ordering::Relaxed);
+        }
+        if local_stats.legacy_fallback > 0 {
+            self.unified_fallbacks.fetch_add(local_stats.legacy_fallback, Ordering::Relaxed);
+        }
+        if let Some(cas_key) = hit_prog {
+            self.record_hit_program_bzir(cas_key);
+        }
+        outcome
+    }
+
+    fn maybe_encode_dep_body_ir<'w>(
+        &self,
+        maker: &mut Maker<'w, PoolGrant<Self::Grant>, Self::Typing<'w>>,
+        tabled: ItemKey,
+        shared: SharedAlloc<'static>,
+    ) -> Option<DepBodyIrRecord>
+    where
+        Self: 'w,
+    {
+        let dep_bzir_pool = self.dep_bzir_pool?;
+        let mut hit_prog: Option<blaze_cas::Key> = None;
+        let rec = maybe_encode_dep_body_ir(
+            self.sync_typed,
+            self.crates.snapshot(),
+            dep_bzir_pool,
+            maker,
+            tabled,
+            shared,
+            &mut hit_prog,
+        );
+        if let Some(cas_key) = hit_prog {
+            self.record_hit_program_bzir(cas_key);
+        }
+        rec
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Loop 1: Canonical Tier-0 Walk & JIT Worker (epoch-persistent)
+// ---------------------------------------------------------------------------
+
+enum EpochEnd<J> {
+    Done,
+    Reset(Option<J>),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single Tier-0 worker epoch over source, shared front, procs relay, inbox/done channels, slots, and frame"
+)]
+fn run_walk_worker_epoch<'w, S: WorkerSource>(
+    worker: usize,
+    relay_slot: usize,
+    wcx: &'w Cx,
+    clock: PoolClock<'w>,
+    started_ns: u64,
+    hand_wait: Duration,
+    source: &'w S,
+    shared_front: &SharedLazyFrontHandle,
+    procs_side: ProcsSide<'w>,
+    procs_relay: &'w WorkerProcsRelay,
+    jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
+    done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
+    active_slots: Option<&ActiveWorkerSlots>,
+    worker_frame: &'w Frame,
+    carry: &mut Option<CompileRequest<S::Grant>>,
+    reset_at: &mut usize,
+    collect_sizes: bool,
+    enrich_refusals: bool,
+    heap: &'static Heap,
+) -> EpochEnd<CompileRequest<S::Grant>> {
+    let shared = heap.shared();
+    let budget = source.epoch_budget();
+    let worker_procs: &'w WorkerProcsClient<'w, 'w> =
+        worker_frame.alloc(procs_relay.client(relay_slot, wcx, clock, PROCS_WAIT, worker_frame));
+    let procs = procs_relay.procs_for(procs_side, worker_procs);
+    let parts = match source.open_epoch(worker, wcx, worker_frame, shared_front, procs) {
+        Ok(parts) => parts,
+        Err(err) => {
+            if let Some(job) = carry.take() {
+                let _ = done.send(
+                    wcx,
+                    WorkerDone {
+                        worker,
+                        outcome: CompileOutcome {
+                            row: job.row,
+                            symbol: job.symbol,
+                            result: Err(CompileError::Fatal(err.message)),
+                            pending: None,
+                            lir_bytes: None,
+                            content_key: None,
+                            built_lir_key: None,
+                            dep_body_ir: None,
+                            make_ns: 0,
+                            sizes: None,
+                        },
+                    },
+                );
+            }
+            return EpochEnd::Done;
+        }
+    };
+    let lto_lir = source.lto_lir_mode().map(|(m, mode)| (m, mode, shared));
+    let mut maker = construct_maker_of_start::<S::Grant, S::Typing<'w>>(
+        parts.names,
+        source.maker_entry(),
+        source.maker_start(),
+        parts.typing,
+        source.builder(),
+        source.make_watch(),
+        Some(shared_front),
+        lto_lir,
+        source.export_override_crates(),
+        heap.alloc(),
+    );
+
+    let mut scratch: AVec<'_, u8> = Vec::new_in(heap.alloc());
+    let mut unified_scratch = UnifiedScratch::new();
+    let mut makes = 0usize;
+
+    enum ExecOk {
+        VerifiedHit { key: CodeKey, under: CodeKey },
+        Made { unified_lir: Option<Vec<u8, SharedAlloc<'static>>>, used_unified: bool },
+    }
+
+    loop {
+        let job = match carry.take() {
+            Some(j) => j,
+            None => match jobs.recv(wcx) {
+                Ok(j) => j,
+                Err(_) => return EpochEnd::Done,
+            },
+        };
+        let last_tabled = job.order.tabled;
+        scratch.clear();
+        let was_warm = makes > 0;
+        let t0_ns = clock.now_ns();
+        if let Some(slots) = active_slots
+            && slots.is_enabled()
+        {
+            let elapsed_ms = t0_ns.saturating_sub(started_ns) / 1_000_000;
+            slots.begin(worker, job.row, elapsed_ms);
+        }
+
+        let made = {
+            let _span = wcx.span("blaze code_pool: worker compiles one entry");
+            crate::work::unwinding(|| -> Result<ExecOk, WalkError<RunError>> {
+                let mut prepared = false;
+                if let Some(cand) = job.verify_candidate.as_ref() {
+                    if let Some(prog) = maker.program() {
+                        prog.attach_shared(shared_front);
+                    }
+                    maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
+                    if let Some(prog) = maker.program() {
+                        prog.attach_shared(shared_front);
+                    }
+                    prepared = true;
+                    let verdict = Make::verify(
+                        &mut maker,
+                        job.order.tabled,
+                        job.name.as_slice(),
+                        cand.entry_bytes.as_slice(),
+                    )
+                    .map_err(|why| WalkError::Verify { tabled: job.order.tabled, why })?;
+                    match verdict {
+                        Some(Verdict::Holds) => {
+                            return Ok(ExecOk::VerifiedHit { key: cand.key, under: cand.under });
+                        }
+                        Some(Verdict::Stale { .. } | Verdict::Needs { .. }) => {
+                            // Stale cached entry: compile fresh on this worker immediately.
+                        }
+                        None => {
+                            return Err(WalkError::Verify {
+                                tabled: job.order.tabled,
+                                why: RunError::OneBody {
+                                    key: job.order.tabled,
+                                    why: "code worker verifier returned no verdict (code_pool/worker.rs)",
+                                },
+                            });
+                        }
+                    }
+                }
+                if job.order.kind == RowKind::Instance {
+                    if let UnifiedMakeOutcome::Made { captured_lir } = source.try_make_unified(
+                        shared_front,
+                        maker.records(),
+                        job.order.tabled,
+                        job.name.as_slice(),
+                        &mut scratch,
+                        &mut unified_scratch,
+                    ) {
+                        return Ok(ExecOk::Made { unified_lir: captured_lir, used_unified: true });
+                    }
+                }
+                if !prepared {
+                    if let Some(prog) = maker.program() {
+                        prog.attach_shared(shared_front);
+                    }
+                    maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
+                    if let Some(prog) = maker.program() {
+                        prog.attach_shared(shared_front);
+                    }
+                }
+                let sealed = PoolGrant::wrap(job.proof);
+                job.order.make(&mut maker, &sealed, job.name.as_slice(), &mut scratch)?;
+                Ok(ExecOk::Made { unified_lir: None, used_unified: false })
+            })
+        };
+
+        let make_ns = clock.now_ns().saturating_sub(t0_ns);
+        if let Some(slots) = active_slots {
+            slots.end(worker);
+        }
+        if let Some(prog) = maker.program() {
+            prog.attach_shared(shared_front);
+        }
+
+        let mut sizes = None;
+        let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
+        let mut dep_body_ir: Option<DepBodyIrRecord> = None;
+        let result = match made {
+            Ok(Ok(ExecOk::VerifiedHit { key, under })) => {
+                makes = makes.saturating_add(1);
+                if makes == 1 {
+                    *reset_at = budget.first_make_reset_at(worker_frame.used());
+                }
+                Ok(CompileSuccess::VerifiedHit { key, under })
+            }
+            Ok(Ok(ExecOk::Made { unified_lir, used_unified })) => {
+                makes = makes.saturating_add(1);
+                if makes == 1 {
+                    *reset_at = budget.first_make_reset_at(worker_frame.used());
+                }
+                if collect_sizes && !used_unified {
+                    sizes = maker.take_last_make();
+                } else {
+                    let _ = maker.take_last_make();
+                }
+                lir_bytes = if used_unified { unified_lir } else { maker.take_captured_lir() };
+                if !used_unified && job.order.kind == RowKind::Instance {
+                    dep_body_ir = crate::work::unwinding(|| {
+                        source.maybe_encode_dep_body_ir(&mut maker, job.order.tabled, shared)
+                    })
+                    .ok()
+                    .flatten();
+                }
+                let mut out = Vec::with_capacity_in(scratch.len(), shared);
+                out.extend_from_slice(scratch.as_slice());
+                Ok(CompileSuccess::Made(out))
+            }
+            Ok(Err(why)) => {
+                makes = makes.saturating_add(1);
+                let _ = maker.take_last_make();
+                if why.scope() == blaze_ladder::scope::Scope::One {
+                    let mut refusal = cross_walk_error(why, shared);
+                    if enrich_refusals {
+                        let _ = crate::work::unwinding(|| {
+                            enrich_refusal_from_maker(
+                                &maker,
+                                job.order.tabled,
+                                job.name.as_slice(),
+                                &mut refusal,
+                            );
+                        });
+                    }
+                    Err(CompileError::Refused(refusal))
+                } else {
+                    Err(CompileError::Fatal(shared_fmt(format_args!("{why}"), shared)))
+                }
+            }
+            Err(_panicked) => {
+                if was_warm {
+                    unified_scratch.reset_and_trim();
+                    return EpochEnd::Reset(Some(job));
+                }
+                let msg = shared_fmt(
+                    format_args!(
+                        "code_pool worker panicked while compiling item {:?} (Rule 20)",
+                        job.order.tabled
+                    ),
+                    shared,
+                );
+                Err(CompileError::Fatal(msg))
+            }
+        };
+
+        let pending = source.take_pending(maker.typing());
+        let (content_key_val, built_lir_key) = match &result {
+            Ok(CompileSuccess::Made(entry_bytes)) => {
+                let ck = content_key(entry_bytes.as_slice());
+                let blk = match (lir_bytes.as_ref(), job.lir_key_spec.as_ref()) {
+                    (Some(_), Some(spec)) if !spec.reads.is_empty() => Some(built_lir_cache_key(
+                        spec.producer_digest,
+                        spec.machine,
+                        CodeSymbol(spec.symbol),
+                        ck.0.0,
+                        spec.body_key,
+                        spec.reads.as_slice(),
+                    )),
+                    _ => None,
+                };
+                (Some(ck), blk)
+            }
+            Ok(CompileSuccess::VerifiedHit { .. }) | Err(_) => (None, None),
+        };
+
+        let by = wcx.until(clock.deadline_after(hand_wait));
+        let sending = by.span("blaze code_pool: send compiled entry");
+        if done
+            .send(
+                &sending,
+                WorkerDone {
+                    worker,
+                    outcome: CompileOutcome {
+                        row: job.row,
+                        symbol: job.symbol,
+                        result,
+                        pending,
+                        lir_bytes,
+                        content_key: content_key_val,
+                        built_lir_key,
+                        dep_body_ir,
+                        make_ns,
+                        sizes,
+                    },
+                },
+            )
+            .is_err()
+        {
+            return EpochEnd::Done;
+        }
+
+        let (live_bodies, store_tys) = maker.program().map_or((0, 0), |p| p.worker_epoch_load());
+        match budget.check(worker_frame.used(), *reset_at, live_bodies, store_tys) {
+            EpochReset::Continue => {}
+            EpochReset::Hard => {
+                unified_scratch.reset_and_trim();
+                return EpochEnd::Reset(None);
+            }
+            EpochReset::Soft => match jobs.try_recv() {
+                Ok(next_job) if next_job.order.tabled == last_tabled => {
+                    *carry = Some(next_job);
+                }
+                Ok(next_job) => {
+                    unified_scratch.reset_and_trim();
+                    return EpochEnd::Reset(Some(next_job));
+                }
+                Err(_) => {
+                    unified_scratch.reset_and_trim();
+                    return EpochEnd::Reset(None);
+                }
+            },
+        }
+    }
+}
+
+/// Top-level entry point for a Tier-0 walk or JIT worker thread across frame-reset epochs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outer epoch loop for a Tier-0 walk/JIT worker thread"
+)]
+pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
+    worker: usize,
+    relay_slot: usize,
+    wcx: &Cx,
+    clock: PoolClock<'_>,
+    started_ns: u64,
+    hand_wait: Duration,
+    source: &S,
+    shared_front: &SharedLazyFrontHandle,
+    procs_side: ProcsSide<'_>,
+    procs_relay: &WorkerProcsRelay,
+    jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
+    done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
+    active_slots: Option<&ActiveWorkerSlots>,
+    collect_sizes: bool,
+    enrich_refusals: bool,
+    heap: &'static Heap,
+) -> Result<(), core::convert::Infallible> {
+    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        return Ok(());
+    };
+    let budget = source.epoch_budget();
+    let mut carry: Option<CompileRequest<S::Grant>> = None;
+    let mut reset_at = budget.frame_headroom;
+    loop {
+        worker_frame.reset();
+        worker_frame.trim(budget.frame_keep);
+        match run_walk_worker_epoch(
+            worker,
+            relay_slot,
+            wcx,
+            clock,
+            started_ns,
+            hand_wait,
+            source,
+            shared_front,
+            procs_side,
+            procs_relay,
+            jobs,
+            done,
+            active_slots,
+            &worker_frame,
+            &mut carry,
+            &mut reset_at,
+            collect_sizes,
+            enrich_refusals,
+            heap,
+        ) {
+            EpochEnd::Done => return Ok(()),
+            EpochEnd::Reset(next) => carry = next,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Loop 2: Persistent Per-Epoch Tier-1 SOTA Worker (fixes 58× rebuild!)
+// ---------------------------------------------------------------------------
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single persistent Tier-1 SOTA worker epoch over reusable names_frame and lir_scratch_frame"
+)]
+fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
+    worker: TierUpWorkerId,
+    relay_slot: usize,
+    wcx: &'w Cx,
+    clock: PoolClock<'w>,
+    source: &'w S,
+    shared_front: &SharedLazyFrontHandle,
+    procs_side: ProcsSide<'w>,
+    procs_relay: &'w WorkerProcsRelay,
+    inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
+    done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    out_local: &blaze_mem::ArenaLocal<'t>,
+    machine: ExportLtoMachine,
+    names_frame: &'w Frame,
+    lir_scratch_frame: &mut Frame,
+    carry: &mut Option<TierUpWork<'t, S::Grant>>,
+    reset_at: &mut usize,
+    heap: &'static Heap,
+) -> EpochEnd<TierUpWork<'t, S::Grant>> {
+    let budget = source.epoch_budget();
+    let tables = heap.alloc();
+    // Lazily constructed on the FIRST `LowerAndOptimize` job of this epoch, then reused across
+    // all subsequent hot functions until `WorkerEpochBudget` triggers a soft/hard reset (fixing
+    // the 58× per-job `Maker` rebuild regression in `own_process.rs`).
+    let mut maker_opt: Option<Maker<'w, PoolGrant<S::Grant>, S::Typing<'w>>> = None;
+    let mut lowers = 0usize;
+    let mut encoded_buf: AVec<'static, u8> = Vec::new_in(tables);
+
+    loop {
+        let job = match carry.take() {
+            Some(j) => j,
+            None => match inbox.recv(wcx) {
+                Ok(j) => j,
+                Err(_) => return EpochEnd::Done,
+            },
+        };
+        match job {
+            TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
+                let compiled = crate::work::unwinding(|| {
+                    compile_blzlir_to_sota_in(blzlir_bytes, machine, lir_scratch_frame, out_local)
+                })
+                .ok()
+                .flatten();
+                if compiled.is_none() {
+                    lir_scratch_frame.reset();
+                }
+                if done_ch
+                    .send(
+                        wcx,
+                        TierUpOutcome {
+                            worker,
+                            slot,
+                            symbol,
+                            base_key,
+                            compiled,
+                            built_lir: None,
+                        },
+                    )
+                    .is_err()
+                {
+                    return EpochEnd::Done;
+                }
+            }
+            job @ TierUpWork::LowerAndOptimize { .. } => {
+                let TierUpWork::LowerAndOptimize {
+                    slot,
+                    symbol,
+                    base_key,
+                    tabled,
+                    ref name,
+                    proof,
+                    ref enclosers,
+                    lir_cas_key,
+                } = job
+                else {
+                    unreachable!("matched LowerAndOptimize");
+                };
+                let was_warm = lowers > 0;
+                if maker_opt.is_none() {
+                    let worker_procs: &'w WorkerProcsClient<'w, 'w> = names_frame.alloc(
+                        procs_relay.client(relay_slot, wcx, clock, PROCS_WAIT, names_frame),
+                    );
+                    let procs = procs_relay.procs_for(procs_side, worker_procs);
+                    match source.open_epoch(
+                        worker.0 as usize,
+                        wcx,
+                        names_frame,
+                        shared_front,
+                        procs,
+                    ) {
+                        Ok(parts) => {
+                            let maker = construct_maker_of_start::<S::Grant, S::Typing<'w>>(
+                                parts.names,
+                                source.maker_entry(),
+                                source.maker_start(),
+                                parts.typing,
+                                source.builder(),
+                                source.make_watch(),
+                                Some(shared_front),
+                                None,
+                                source.export_override_crates(),
+                                tables,
+                            );
+                            maker_opt = Some(maker);
+                        }
+                        Err(_) => {
+                            if done_ch
+                                .send(
+                                    wcx,
+                                    TierUpOutcome {
+                                        worker,
+                                        slot,
+                                        symbol,
+                                        base_key,
+                                        compiled: None,
+                                        built_lir: None,
+                                    },
+                                )
+                                .is_err()
+                            {
+                                return EpochEnd::Done;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let outcome = {
+                    let Some(maker) = maker_opt.as_mut() else {
+                        unreachable!("maker_opt initialized above");
+                    };
+                    let _span = wcx.span("blaze code_pool: Tier-1 SOTA lower and optimize");
+                    crate::work::unwinding(|| {
+                        if let Some(prog) = maker.program() {
+                            prog.attach_shared(shared_front);
+                        }
+                        maker.prepare_local(enclosers.locals(), enclosers.enclosers());
+                        if let Some(prog) = maker.program() {
+                            prog.attach_shared(shared_front);
+                        }
+                        encoded_buf.clear();
+                        let sealed = PoolGrant::wrap(proof);
+                        if !capture_built_lir_in(
+                            maker,
+                            &sealed,
+                            tabled,
+                            name.as_slice(),
+                            machine,
+                            lir_scratch_frame,
+                            &mut encoded_buf,
+                        ) {
+                            return (None, None);
+                        }
+                        let lir_bytes: &'t [u8] = out_local.alloc_slice_copy(encoded_buf.as_slice());
+                        let built_lir = lir_cas_key.map(|k| (k, lir_bytes));
+                        let compiled = compile_blzlir_to_sota_in(
+                            lir_bytes,
+                            machine,
+                            lir_scratch_frame,
+                            out_local,
+                        );
+                        (compiled, built_lir)
+                    })
+                };
+
+                match outcome {
+                    Ok((compiled, built_lir)) => {
+                        lowers = lowers.saturating_add(1);
+                        if lowers == 1 {
+                            *reset_at = budget.first_make_reset_at(names_frame.used());
+                        }
+                        if done_ch
+                            .send(
+                                wcx,
+                                TierUpOutcome {
+                                    worker,
+                                    slot,
+                                    symbol,
+                                    base_key,
+                                    compiled,
+                                    built_lir,
+                                },
+                            )
+                            .is_err()
+                        {
+                            return EpochEnd::Done;
+                        }
+                        let (live_bodies, store_tys) = maker_opt
+                            .as_ref()
+                            .and_then(|m| m.program())
+                            .map_or((0, 0), |p| p.worker_epoch_load());
+                        match budget.check(names_frame.used(), *reset_at, live_bodies, store_tys) {
+                            EpochReset::Continue => {}
+                            EpochReset::Hard => return EpochEnd::Reset(None),
+                            EpochReset::Soft => match inbox.try_recv() {
+                                Ok(next) => {
+                                    let same_fn = matches!(
+                                        &next,
+                                        TierUpWork::LowerAndOptimize { tabled: t, .. } if *t == tabled
+                                    );
+                                    if same_fn {
+                                        *carry = Some(next);
+                                    } else {
+                                        return EpochEnd::Reset(Some(next));
+                                    }
+                                }
+                                Err(_) => return EpochEnd::Reset(None),
+                            },
+                        }
+                    }
+                    Err(_panicked) => {
+                        lir_scratch_frame.reset();
+                        if was_warm {
+                            return EpochEnd::Reset(Some(job));
+                        }
+                        if done_ch
+                            .send(
+                                wcx,
+                                TierUpOutcome {
+                                    worker,
+                                    slot,
+                                    symbol,
+                                    base_key,
+                                    compiled: None,
+                                    built_lir: None,
+                                },
+                            )
+                            .is_err()
+                        {
+                            return EpochEnd::Done;
+                        }
+                        return EpochEnd::Reset(None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Top-level entry point for a persistent per-epoch Tier-1 SOTA worker thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outer epoch loop for a persistent Tier-1 SOTA worker thread"
+)]
+pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
+    worker: TierUpWorkerId,
+    relay_slot: usize,
+    wcx: &Cx,
+    clock: PoolClock<'_>,
+    source: &S,
+    shared_front: &SharedLazyFrontHandle,
+    procs_side: ProcsSide<'_>,
+    procs_relay: &WorkerProcsRelay,
+    inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
+    done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    tier_arena: &'t Arena,
+    machine: ExportLtoMachine,
+    heap: &'static Heap,
+) -> Result<(), core::convert::Infallible> {
+    let out_local = tier_arena.local();
+    let Ok(mut names_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        return Ok(());
+    };
+    let Ok(mut lir_scratch_frame) =
+        Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
+    else {
+        return Ok(());
+    };
+    let budget = source.epoch_budget();
+    let mut carry: Option<TierUpWork<'t, S::Grant>> = None;
+    let mut reset_at = budget.frame_headroom;
+    loop {
+        names_frame.reset();
+        names_frame.trim(budget.frame_keep);
+        lir_scratch_frame.reset();
+        match run_tier_up_epoch(
+            worker,
+            relay_slot,
+            wcx,
+            clock,
+            source,
+            shared_front,
+            procs_side,
+            procs_relay,
+            inbox,
+            done_ch,
+            &out_local,
+            machine,
+            &names_frame,
+            &mut lir_scratch_frame,
+            &mut carry,
+            &mut reset_at,
+            heap,
+        ) {
+            EpochEnd::Done => return Ok(()),
+            EpochEnd::Reset(next) => carry = next,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Loop 3: Canonical Multi-Suite Worker (`test_drive` & `test_bins`)
+// ---------------------------------------------------------------------------
+
+/// Weakly-held per-suite [`SharedLazyFront`] shared across all workers compiling a given suite.
+///
+/// Freed automatically once every worker evicts or drops its makers for that suite (Rule 50).
+pub(crate) struct SuiteFront {
+    live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
+    alloc: SharedAlloc<'static>,
+    backing_heads: Option<BackingHeadsHandle>,
+}
+
+impl SuiteFront {
+    pub(crate) fn new(
+        alloc: SharedAlloc<'static>,
+        backing_heads: Option<BackingHeadsHandle>,
+    ) -> Self {
+        Self {
+            live: blaze_core::lock::Lock::new("blaze code_pool: suite shared lazy front", None),
+            alloc,
+            backing_heads,
+        }
+    }
+
+    /// Returns the live [`SharedLazyFrontHandle`] for this suite, or creates one.
+    pub(crate) fn handle(&self) -> SharedLazyFrontHandle {
+        if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(
+            SharedLazyFront::new_in(self.alloc).with_backing_heads(self.backing_heads.clone()),
+            self.alloc,
+        );
+        let mut live = self.live.lock();
+        if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
+            return raced;
+        }
+        *live = Some(std::sync::Arc::downgrade(&made));
+        made
+    }
+}
+
+/// Read-only per-suite source descriptor shared across all workers of a multi-suite pool
+/// (used identically by `test_drive` test suites and `test_bins` helper binaries).
+#[derive(Clone, Copy)]
+pub(crate) struct SuiteSource<'s> {
+    pub crates: RunCrates<'s>,
+    pub builder: Builder,
+    pub make_watch: MakeWatch<'static>,
+    pub front: &'s SuiteFront,
+    pub impl_shelf: Option<&'s dyn ShelfSource>,
+}
+
+/// One compilation request sent to a multi-suite worker.
+pub(crate) struct SuiteRequest {
+    pub suite: SuiteId,
+    pub order: Order,
+    pub name: Vec<u8, SharedAlloc<'static>>,
+    pub proof: Runnable,
+    pub entry: Option<ItemKey>,
+    pub start: MakerStart,
+    pub enclosers: LocalEnclosers,
+}
+
+/// Completion sent back from a multi-suite worker to [`super::sched::MultiSuitePool`].
+pub(in crate::code_pool) type SuiteDone =
+    (Worker, Result<Vec<u8, SharedAlloc<'static>>, CodeRefusal>);
+
+type SuiteWorkerMaker<'w> =
+    Maker<'w, PoolGrant<Runnable>, SharedTyping<SnapshotTyped<'w>>>;
+
+const SUITE_NO_SUITE: &str =
+    "the make names a suite this code_pool does not have (code_pool/worker.rs)";
+const SUITE_NO_NAMES: &str =
+    "its suite's names records could not be made on the code worker (code_pool/worker.rs)";
+const SUITE_ANOTHER_START: &str =
+    "the make was handed a maker made for another entry or start (code_pool/worker.rs)";
+const SUITE_PANICKED: &str =
+    "the make of this instance panicked on its code worker; the worker forgot this suite's makers (code_pool/worker.rs)";
+
+fn suite_refused(tabled: ItemKey, why: &'static str) -> WalkError<RunError> {
+    WalkError::Make { tabled, why: RunError::OneBody { key: tabled, why } }
+}
+
+/// LRU-bounded `(SuiteId, MakerKind)` resident maker cache on one multi-suite worker.
+///
+/// All `MakerStart::Direct(_)` tests in the same suite share ONE resident maker retargeted via
+/// `set_direct_entry`.
+pub(in crate::code_pool) struct SuiteMakersCache<M> {
+    kept: AVec<'static, (SuiteId, MakerKind, M)>,
+    cap: usize,
+    evicted: bool,
+}
+
+impl<M> SuiteMakersCache<M> {
+    pub(in crate::code_pool) fn new(alloc: Alloc<'static>, cap: usize) -> Self {
+        Self { kept: Vec::new_in(alloc), cap: cap.max(1), evicted: false }
+    }
+
+    #[inline]
+    pub(in crate::code_pool) fn evicted(&self) -> bool {
+        self.evicted
+    }
+
+    #[inline]
+    pub(in crate::code_pool) fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    pub(in crate::code_pool) fn get_or_insert_with(
+        &mut self,
+        suite: SuiteId,
+        entry: Option<ItemKey>,
+        start: MakerStart,
+        tabled: ItemKey,
+        make: impl FnOnce() -> Result<M, WalkError<RunError>>,
+        made_for: impl Fn(&M) -> MakerKind,
+        retarget_direct: impl Fn(&mut M, Option<ItemKey>, MakerStart) -> bool,
+    ) -> Result<&mut M, WalkError<RunError>> {
+        let kind = MakerKind::of(entry, start);
+        let found = self
+            .kept
+            .iter()
+            .position(|(kept_suite, kept_kind, _)| *kept_suite == suite && *kept_kind == kind);
+        let at = match found {
+            Some(at) => {
+                if at + 1 < self.kept.len()
+                    && let Some(tail) = self.kept.get_mut(at..)
+                {
+                    tail.rotate_left(1);
+                }
+                self.kept.len() - 1
+            }
+            None => {
+                let maker = make()?;
+                if self.kept.len() >= self.cap {
+                    drop(self.kept.remove_shift(0));
+                    self.evicted = true;
+                }
+                self.kept.push((suite, kind, maker));
+                self.kept.len() - 1
+            }
+        };
+        let Some((_, _, maker)) = self.kept.get_mut(at) else {
+            return Err(suite_refused(tabled, SUITE_ANOTHER_START));
+        };
+        if made_for(maker) != kind {
+            return Err(suite_refused(tabled, SUITE_ANOTHER_START));
+        }
+        if matches!(start, MakerStart::Direct(_)) && !retarget_direct(maker, entry, start) {
+            return Err(suite_refused(tabled, SUITE_ANOTHER_START));
+        }
+        Ok(maker)
+    }
+
+    pub(in crate::code_pool) fn kept(
+        &self,
+        suite: SuiteId,
+        entry: Option<ItemKey>,
+        start: MakerStart,
+    ) -> Option<&M> {
+        let kind = MakerKind::of(entry, start);
+        self.kept
+            .iter()
+            .find(|(kept_suite, kept_kind, _)| *kept_suite == suite && *kept_kind == kind)
+            .map(|(_, _, maker)| maker)
+    }
+
+    pub(in crate::code_pool) fn forget(&mut self, suite: SuiteId) {
+        self.kept.retain(|(kept_suite, ..)| *kept_suite != suite);
+    }
+}
+
+const SUITE_FRAME_LEVELS: [(usize, &str); 8] = [
+    (64 << 20, "blaze code_pool: suite worker frame reached 64 MiB"),
+    (128 << 20, "blaze code_pool: suite worker frame reached 128 MiB"),
+    (256 << 20, "blaze code_pool: suite worker frame reached 256 MiB"),
+    (512 << 20, "blaze code_pool: suite worker frame reached 512 MiB"),
+    (1 << 30, "blaze code_pool: suite worker frame reached 1 GiB"),
+    (2 << 30, "blaze code_pool: suite worker frame reached 2 GiB"),
+    (3 << 30, "blaze code_pool: suite worker frame reached 3 GiB"),
+    (4 << 30, "blaze code_pool: suite worker frame reached 4 GiB"),
+];
+
+fn say_suite_frame_levels(cx: &Cx, frame: &Frame, reached: &Cell<usize>) {
+    let committed = frame.committed();
+    let mut at = reached.get();
+    while let Some(&(bytes, name)) = SUITE_FRAME_LEVELS.get(at) {
+        if committed < bytes {
+            break;
+        }
+        let _span = cx.span(name);
+        at += 1;
+    }
+    reached.set(at);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single multi-suite worker epoch over shared suites, procs relay, inbox/done channels, and reusable frame"
+)]
+fn run_suite_worker_epoch<'w, 't: 'w>(
+    worker: Worker,
+    wcx: &'w Cx,
+    clock: PoolClock<'w>,
+    hand_wait: Duration,
+    root: &'w Dir<ReadWrite>,
+    suites: &'w [Option<SuiteSource<'w>>],
+    typed: SyncTypedFrom<'t>,
+    procs_side: ProcsSide<'w>,
+    procs_relay: &'w WorkerProcsRelay,
+    inbox: &OwnedChan<SuiteRequest, SharedAlloc<'static>>,
+    done: &OwnedChan<SuiteDone, SharedAlloc<'static>>,
+    worker_frame: &'w Frame,
+    reached: &Cell<usize>,
+    carry: &mut Option<SuiteRequest>,
+    heap: &'static Heap,
+) -> EpochEnd<SuiteRequest> {
+    let shared = heap.shared();
+    let tables = heap.alloc();
+    let worker_procs: &'w WorkerProcsClient<'w, 'w> =
+        worker_frame.alloc(procs_relay.client(worker.0, wcx, clock, PROCS_WAIT, worker_frame));
+    let procs = procs_relay.procs_for(procs_side, worker_procs);
+
+    let mut names_by_suite: AVec<'static, Option<NamesRecords<'w>>> =
+        Vec::with_capacity_in(suites.len(), tables);
+    names_by_suite.resize(suites.len(), None);
+    let mut makers: SuiteMakersCache<SuiteWorkerMaker<'w>> =
+        SuiteMakersCache::new(tables, SUITE_WORKER_MOST_MAKERS);
+    let mut scratch: AVec<'static, u8> = Vec::new_in(tables);
+    let mut reset_needed = false;
+    let mut reset_at = SUITE_FRAME_RESET_AT;
+
+    loop {
+        let (job, allow_retry) = match carry.take() {
+            Some(j) => (j, false),
+            None => match inbox.recv(wcx) {
+                Ok(j) => (j, true),
+                Err(_) => return EpochEnd::Done,
+            },
+        };
+        scratch.clear();
+        let was_warm = allow_retry && worker_frame.used() > 0;
+        let outcome = {
+            let _span = wcx.span("blaze code_pool: suite worker compiles one entry");
+            crate::work::unwinding(|| -> Result<(), WalkError<RunError>> {
+                let at = usize::try_from(job.suite.0)
+                    .map_err(|_| suite_refused(job.order.tabled, SUITE_NO_SUITE))?;
+                let side: &'w SuiteSource<'w> = suites
+                    .get(at)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| suite_refused(job.order.tabled, SUITE_NO_SUITE))?;
+                let names = match names_by_suite.get(at).copied().flatten() {
+                    Some(n) => n,
+                    None => {
+                        let seen: &'w TreesSeen = worker_frame.alloc(TreesSeen::default());
+                        let opened = names_in(
+                            wcx,
+                            root,
+                            side.crates,
+                            procs,
+                            seen,
+                            side.impl_shelf,
+                            worker_frame,
+                        )
+                        .map_err(|_| suite_refused(job.order.tabled, SUITE_NO_NAMES))?;
+                        if let Some(slot) = names_by_suite.get_mut(at) {
+                            *slot = Some(opened);
+                        }
+                        opened
+                    }
+                };
+                let before_makers = makers.len();
+                let maker = makers.get_or_insert_with(
+                    job.suite,
+                    job.entry,
+                    job.start,
+                    job.order.tabled,
+                    || {
+                        let shared_front = side.front.handle();
+                        let reader = typed.reader(wcx, side.crates.snapshot(), tables);
+                        let typing = SharedTyping::new(reader, &shared_front, tables);
+                        Ok(construct_maker_of_start::<Runnable, _>(
+                            names,
+                            job.entry,
+                            job.start,
+                            typing,
+                            &side.builder,
+                            Some(side.make_watch),
+                            Some(&shared_front),
+                            None,
+                            None,
+                            tables,
+                        ))
+                    },
+                    Maker::made_for,
+                    Maker::set_direct_entry,
+                )?;
+                maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
+                let sealed = PoolGrant::wrap(job.proof);
+                let res = job.order.make(maker, &sealed, job.name.as_slice(), &mut scratch);
+                say_suite_frame_levels(wcx, worker_frame, reached);
+                let cold_resident = makers.len() > before_makers && !makers.evicted();
+                if cold_resident {
+                    let used = worker_frame.used();
+                    if used >= reset_at && used < SUITE_FRAME_HARD_RESET_AT {
+                        reset_at = used.saturating_add(256 << 20).min(SUITE_FRAME_HARD_RESET_AT);
+                    }
+                }
+                res
+            })
+        };
+
+        let reply = match outcome {
+            Ok(Ok(())) => {
+                let mut bytes = Vec::with_capacity_in(scratch.len(), shared);
+                bytes.extend_from_slice(scratch.as_slice());
+                Ok(bytes)
+            }
+            Ok(Err(why)) => {
+                let mut refusal = cross_walk_error(why, shared);
+                let enrich_panicked = makers
+                    .kept(job.suite, job.entry, job.start)
+                    .is_some_and(|maker| {
+                        crate::work::unwinding(|| {
+                            enrich_refusal_from_maker(
+                                maker,
+                                job.order.tabled,
+                                job.name.as_slice(),
+                                &mut refusal,
+                            );
+                        })
+                        .is_err()
+                    });
+                if enrich_panicked {
+                    makers.forget(job.suite);
+                    if let Ok(at) = usize::try_from(job.suite.0)
+                        && let Some(slot) = names_by_suite.get_mut(at)
+                    {
+                        *slot = None;
+                    }
+                    reset_needed = true;
+                }
+                Err(refusal)
+            }
+            Err(_panicked) => {
+                makers.forget(job.suite);
+                if let Ok(at) = usize::try_from(job.suite.0)
+                    && let Some(slot) = names_by_suite.get_mut(at)
+                {
+                    *slot = None;
+                }
+                reset_needed = true;
+                if was_warm {
+                    return EpochEnd::Reset(Some(job));
+                }
+                Err(cross_walk_error(suite_refused(job.order.tabled, SUITE_PANICKED), shared))
+            }
+        };
+
+        let by = wcx.until(clock.deadline_after(hand_wait));
+        let sending = by.span("blaze code_pool: suite worker hands back entry");
+        if done.send(&sending, (worker, reply)).is_err() {
+            return EpochEnd::Done;
+        }
+
+        let used = worker_frame.used();
+        if reset_needed
+            || used >= reset_at
+            || (makers.evicted() && used >= SUITE_FRAME_EVICT_RESET_AT)
+        {
+            return EpochEnd::Reset(None);
+        }
+    }
+}
+
+/// Top-level entry point for a multi-suite test / helper-binary worker thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outer epoch loop for a multi-suite worker thread"
+)]
+pub(in crate::code_pool) fn run_suite_worker_loop<'s, 't>(
+    worker: Worker,
+    wcx: &Cx,
+    clock: PoolClock<'_>,
+    hand_wait: Duration,
+    root: &'s Dir<ReadWrite>,
+    suites: &'s [Option<SuiteSource<'s>>],
+    typed: SyncTypedFrom<'t>,
+    procs_side: ProcsSide<'s>,
+    procs_relay: &WorkerProcsRelay,
+    inbox: &OwnedChan<SuiteRequest, SharedAlloc<'static>>,
+    done: &OwnedChan<SuiteDone, SharedAlloc<'static>>,
+    heap: &'static Heap,
+) -> Result<(), core::convert::Infallible> {
+    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        return Ok(());
+    };
+    let reached = Cell::new(0usize);
+    let mut carry: Option<SuiteRequest> = None;
+    loop {
+        worker_frame.reset();
+        worker_frame.trim(SUITE_FRAME_KEEP);
+        match run_suite_worker_epoch(
+            worker,
+            wcx,
+            clock,
+            hand_wait,
+            root,
+            suites,
+            typed,
+            procs_side,
+            procs_relay,
+            inbox,
+            done,
+            &worker_frame,
+            &reached,
+            &mut carry,
+            heap,
+        ) {
+            EpochEnd::Done => return Ok(()),
+            EpochEnd::Reset(next) => carry = next,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_ladder::code_records::{CodeRecordError, StoreError};
+    use blaze_ladder::run::Named;
+    use blaze_own::testing::heap;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeMaker {
+        entry: Option<ItemKey>,
+        start: MakerStart,
+        retargets: usize,
+    }
+
+    impl FakeMaker {
+        fn kind(&self) -> MakerKind {
+            MakerKind::of(self.entry, self.start)
+        }
+
+        fn retarget(&mut self, entry: Option<ItemKey>, start: MakerStart) -> bool {
+            if matches!((self.start, start), (MakerStart::Direct(_), MakerStart::Direct(_))) {
+                self.entry = entry;
+                self.start = start;
+                self.retargets += 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn suite_makers_cache_shares_direct_entry_and_evicts_lru() {
+        let alloc = heap().alloc();
+        let mut cache = SuiteMakersCache::<FakeMaker>::new(alloc, 2);
+        let direct_a = MakerStart::Direct(blaze_id::ItemKey(blaze_ids::ContentId([1; 32])));
+        let direct_b = MakerStart::Direct(blaze_id::ItemKey(blaze_ids::ContentId([2; 32])));
+
+        let mut created = 0usize;
+        let m1 = cache
+            .get_or_insert_with(
+                SuiteId(0),
+                Some(ItemKey(10)),
+                direct_a,
+                ItemKey(10),
+                || {
+                    created += 1;
+                    Ok(FakeMaker { entry: Some(ItemKey(10)), start: direct_a, retargets: 0 })
+                },
+                FakeMaker::kind,
+                FakeMaker::retarget,
+            )
+            .expect("first direct maker");
+        assert_eq!(m1.retargets, 1);
+        assert_eq!(created, 1);
+
+        // Second direct test in the SAME suite reuses and retargets the single resident maker.
+        let m2 = cache
+            .get_or_insert_with(
+                SuiteId(0),
+                Some(ItemKey(11)),
+                direct_b,
+                ItemKey(11),
+                || {
+                    created += 1;
+                    Ok(FakeMaker { entry: Some(ItemKey(11)), start: direct_b, retargets: 0 })
+                },
+                FakeMaker::kind,
+                FakeMaker::retarget,
+            )
+            .expect("retargeted direct maker");
+        assert_eq!(created, 1, "same-suite Direct tests must share one maker");
+        assert_eq!(m2.entry, Some(ItemKey(11)));
+        assert_eq!(m2.retargets, 2);
+        assert!(!cache.evicted());
+
+        // Inserting suite 1 fills cap 2; inserting suite 2 evicts LRU suite 0.
+        for s in [SuiteId(1), SuiteId(2)] {
+            let _ = cache
+                .get_or_insert_with(
+                    s,
+                    None,
+                    MakerStart::ByRule,
+                    ItemKey(20),
+                    || {
+                        created += 1;
+                        Ok(FakeMaker { entry: None, start: MakerStart::ByRule, retargets: 0 })
+                    },
+                    FakeMaker::kind,
+                    FakeMaker::retarget,
+                )
+                .expect("suite maker");
+        }
+        assert!(cache.evicted());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.kept(SuiteId(0), Some(ItemKey(11)), direct_b).is_none());
+        assert!(cache.kept(SuiteId(1), None, MakerStart::ByRule).is_some());
+        assert!(cache.kept(SuiteId(2), None, MakerStart::ByRule).is_some());
+    }
+
+    #[test]
+    fn cross_walk_error_preserves_one_vs_suite_scope() {
+        let shared = heap().shared();
+        let item = ItemKey(7);
+
+        let one_err = WalkError::Make {
+            tabled: item,
+            why: RunError::OneBody { key: item, why: "body refusal" },
+        };
+        let crossed_one = cross_walk_error(one_err, shared);
+        assert_eq!(crossed_one.scope(), blaze_ladder::scope::Scope::One);
+        assert_eq!(crossed_one.at, Some((item, 0)));
+
+        let named = Named {
+            path: "lib::f".into(),
+            at: blaze_ladder::front_words::At { file: 0, place: 0 },
+        };
+        let store_err = WalkError::Make {
+            tabled: item,
+            why: RunError::CodeRecord {
+                function: named,
+                error: CodeRecordError::Store(StoreError::TwoValues {
+                    key: CodeKey(blaze_ids::ContentId([9; 32])),
+                }),
+            },
+        };
+        let crossed_suite = cross_walk_error(store_err, shared);
+        assert_eq!(crossed_suite.scope(), blaze_ladder::scope::Scope::Suite);
+        assert_eq!(crossed_suite.at, None);
+    }
+}

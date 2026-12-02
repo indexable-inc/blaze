@@ -70,8 +70,6 @@ pub struct KeyInputs<'k> {
 /// dependency closure before the run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunnerKey<'k> {
-    /// Wasm: adds nothing, so the keys of wasm records made before D65 stand.
-    Wasm,
     /// Native: the pinned C toolchain's shelf digest, the host target the binary is for, and the
     /// C headers' identity known before the run (D69): `macos-sdk <version>` (the version from
     /// the SDK's `SDKSettings.json`), or a pinned sysroot's digest. The headers actually read
@@ -131,21 +129,12 @@ pub fn base(inputs: &KeyInputs<'_>, scratch: &mut blaze_own::AVec<'_, u8>) -> Co
         .update(&l.out_dir_files.to_le_bytes())
         .update(&l.output.to_le_bytes())
         .update(&l.line.to_le_bytes());
-    #[cfg(not(target_os = "linux"))]
-    if let RunnerKey::Wasm = inputs.runner {
-        // On non-Linux hosts, wasm compiler probes still use the pinned table in
-        // `pins/answers/clang.json` (preserving main's exact behavior until a descriptor-bound
-        // macOS execution backend lands). On Linux, probes execute hermetically and record
-        // per-probe `cc-probe` read subjects instead of hashing the whole table into every key.
-        hasher.part(b"clang answers").id(&crate::c_tasks_probe::table_id(blaze_pins::CLANG_ANSWERS_JSON.as_bytes()));
-    }
-    if let RunnerKey::Native { compiler, target, sysroot, host_tools } = inputs.runner {
-        hasher.part(b"native").part(&compiler).part(target.as_bytes()).part(sysroot.as_bytes());
-        if !host_tools.is_empty() {
-            hasher.part(b"host-tools").update(&(host_tools.len() as u64).to_le_bytes());
-            for tool in host_tools {
-                hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[tool.runs_out_dir as u8]);
-            }
+    let RunnerKey::Native { compiler, target, sysroot, host_tools } = inputs.runner;
+    hasher.part(b"native").part(&compiler).part(target.as_bytes()).part(sysroot.as_bytes());
+    if !host_tools.is_empty() {
+        hasher.part(b"host-tools").update(&(host_tools.len() as u64).to_le_bytes());
+        for tool in host_tools {
+            hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[tool.runs_out_dir as u8]);
         }
     }
     hasher.finish()

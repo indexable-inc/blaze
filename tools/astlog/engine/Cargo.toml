@@ -1,5 +1,6 @@
 [package]
 name = "astlog-engine"
+workspace = "../../../apps"
 description = "astlog's language and evaluator, generic over a fact source: the reader, the checked program, semi-naive Datalog with stratified negation and count, and rewrite planning"
 publish = false
 

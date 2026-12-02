@@ -3281,45 +3281,6 @@ impl core::fmt::Display for ScopeRefusal {
     }
 }
 
-/// Per-phase cache of each crate's opened `(Input, CrateRecords)` indexed by world crate index
-/// (`0..list.len()`), so building check scopes for many crates in one phase (`HeadsStage`) asks
-/// `EngineRecords` at most once per unique crate instead of repeating lookups across overlapping
-/// dependency closures.
-pub(crate) struct ScopeCache<'r> {
-    slots: blaze_own::Vec<Option<(blaze_drive::Input, crate::front_load::CrateRecords<'r>)>, blaze_own::Alloc<'static>>,
-}
-
-impl<'r> ScopeCache<'r> {
-    pub(crate) fn new(len: usize, alloc: blaze_own::Alloc<'static>) -> ScopeCache<'r> {
-        let mut slots = blaze_own::Vec::with_capacity_in(len, alloc);
-        slots.resize(len, None);
-        ScopeCache { slots }
-    }
-
-    pub(crate) fn records_of(
-        &mut self,
-        read: &mut EngineRecords<'r>,
-        cx: &Cx,
-        store: &mut dyn crate::store::Store<'r>,
-        names: NamesInputs<'_, '_>,
-        list: &blaze_world::crate_list::CrateList<'static>,
-        at: usize,
-        g: blaze_own::Alloc<'static>,
-    ) -> Result<(blaze_drive::Input, crate::front_load::CrateRecords<'r>), ScopeRefusal> {
-        if let Some(cached) = self.slots.get(at).copied().flatten() {
-            return Ok(cached);
-        }
-        let name = blaze_drive::key::crate_scope_name(&list.key(at));
-        let krate = CrateGraph::name(list, at);
-        let input = names.input_of(name).ok_or_else(|| ScopeRefusal::NoNamesRecord { krate, at, failed: names.failed(name) })?;
-        let records = read.scope_records(cx, store, &input, list.key(at), krate, g).map_err(|error| ScopeRefusal::Records { krate, at, error })?;
-        if let Some(slot) = self.slots.get_mut(at) {
-            *slot = Some((input, records));
-        }
-        Ok((input, records))
-    }
-}
-
 /// Toolchain crate names that may declare `#[lang]` items or incoherent inherent impls
 /// (`#![rustc_coherence_is_core]` / `#[rustc_allow_incoherent_impl]`), matching
 /// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`) and `personality.rs`.
@@ -3357,7 +3318,7 @@ pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
 /// `cache`.
 #[expect(clippy::too_many_arguments, reason = "a stage's handles, each named")]
 pub(crate) fn scope_of_cached<'r>(
-    cache: &mut ScopeCache<'r>,
+    cache: &mut crate::front_load::CrateRecordsCache<'r>,
     read: &mut EngineRecords<'r>,
     cx: &Cx,
     store: &mut dyn crate::store::Store<'r>,
@@ -3402,7 +3363,7 @@ pub(crate) fn scope_of_cached<'r>(
 /// ([`ScopeRefusal`]); nothing is dropped (rule 3).
 #[expect(clippy::too_many_arguments, reason = "a stage's handles, each named")]
 pub(crate) fn scope_of<'r>(read: &mut EngineRecords<'r>, cx: &Cx, store: &mut dyn crate::store::Store<'r>, names: NamesInputs<'_, '_>, list: &blaze_world::crate_list::CrateList<'static>, at: usize, heap: &'static blaze_own::Heap) -> Result<(Scope<'r>, bool), ScopeRefusal> {
-    let mut cache = ScopeCache::new(CrateGraph::len(list), heap.alloc());
+    let mut cache = crate::front_load::CrateRecordsCache::new(CrateGraph::len(list), heap.alloc());
     scope_of_cached(&mut cache, read, cx, store, names, list, at, heap)
 }
 

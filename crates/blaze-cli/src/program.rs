@@ -11,6 +11,7 @@ use blaze_manifest::layout::panic;
 use blaze_manifest::layout::profile::{self, BuiltinProfile};
 use blaze_manifest::layout::ManifestId;
 use bstd::Cx;
+use bstd::clock::Clock;
 use bstd::env::Env;
 use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::host::Host;
@@ -21,13 +22,14 @@ use bstd::path::Path;
 use crate::CliError;
 
 /// What `blaze run` hands the program: the specific capabilities the launcher uses (`fs`, `env`,
-/// `host`, `out`, `err`), which program (`-p`, `--bin`: run_package.rs), whether `--open` asked
-/// to open the Explore web page, the grants named on its command line (`--grant name=value`,
+/// `host`, `clock`, `out`, `err`), which program (`-p`, `--bin`: run_package.rs), whether `--open`
+/// asked to open the Explore web page, the grants named on its command line (`--grant name=value`,
 /// run.md), and the words after `--`.
 pub struct Launch<'a> {
     pub fs: &'a Fs,
     pub env: Option<&'a Env>,
     pub host: &'a Host,
+    pub clock: &'a Clock,
     pub out: &'a Out,
     pub err: &'a Out,
     pub select: crate::run_package::Select<'a>,

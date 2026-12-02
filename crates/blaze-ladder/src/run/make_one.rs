@@ -50,12 +50,17 @@
 
 use super::*;
 
+#[cfg(any(test, feature = "testing"))]
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_own::AVec;
 
-use crate::body_ids::{BodyIds, Counts, EntryForm, Fixture, Grant, Make, Walk, WalkError};
+#[cfg(any(test, feature = "testing"))]
+use crate::body_ids::{BodyIds, Counts, EntryForm, Fixture, Walk};
+use crate::body_ids::{Grant, Make, WalkError};
 use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, ReadsError, Recorded, Verdict};
-use crate::code_records::{Builder, Callee, CodeRecordError, CodeStore, Declared, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables};
+#[cfg(any(test, feature = "testing"))]
+use crate::code_records::CodeStore;
+use crate::code_records::{Builder, Callee, CodeRecordError, Declared, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
@@ -2498,9 +2503,17 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
         };
         let has_drop = if let Some(&cached) = self.cache.borrow().drop_impl.get(&adt) {
             cached
+        } else if let Some(shared) = self.front.0.shared_front()
+            && let Some(cached) = shared.get_drop_impl(adt)
+        {
+            self.cache.borrow_mut().drop_impl.insert(adt, cached);
+            cached
         } else {
             let found = self.front.0.adt_drop_impl(self.front.1, trait_, adt, ground.alloc()).map_err(BuildError::Select)?;
             self.cache.borrow_mut().drop_impl.insert(adt, found);
+            if let Some(shared) = self.front.0.shared_front() {
+                let _ = shared.put_drop_impl(adt, found);
+            }
             found
         };
         if has_drop.is_none() {
@@ -2524,10 +2537,19 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
         if let Some(&hit) = self.cache.borrow().track_caller.get(&item) {
             return Ok(Some(hit));
         }
+        if let Some(shared) = self.front.0.shared_front()
+            && let Some(hit) = shared.get_track_caller(item)
+        {
+            self.cache.borrow_mut().track_caller.insert(item, hit);
+            return Ok(Some(hit));
+        }
         let Some(ans) = self.front.0.track_caller(item) else {
             return Ok(None);
         };
         self.cache.borrow_mut().track_caller.insert(item, ans);
+        if let Some(shared) = self.front.0.shared_front() {
+            let _ = shared.put_track_caller(item, ans);
+        }
         Ok(Some(ans))
     }
     fn location_adt(&self) -> Option<ItemKey> { self.front.location_adt() }
@@ -2543,6 +2565,37 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn const_fn_instance(&self, key: blaze_build::InstanceKey, ground: &mut PortableTys<'_>) -> Option<Instance> { self.front.const_fn_instance(key, ground) }
     fn const_vtable_ref(&self, key: blaze_build::vtable::VtableKey, ground: &mut PortableTys<'_>) -> Option<blaze_build::vtable::VtableRef> { self.front.const_vtable_ref(key, ground) }
     fn intrinsic(&self, item: ItemKey) -> Option<blaze_build::Intrinsic> { self.front.intrinsic(item) }
+}
+
+fn shared_resolve_lookup(
+    shared: &crate::front2::program::lazy::SharedLazyFront,
+    item: ItemKey,
+    args: List,
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+    key_bytes: &mut AVec<'_, u8>,
+) -> (bool, Option<(ItemKey, List)>) {
+    key_bytes.clear();
+    if encode_instance(item, args, ground.view(), scratch, key_bytes).is_err() {
+        return (false, None);
+    }
+    let Some(val_bytes) = shared.get_resolve(key_bytes.as_slice()) else {
+        return (true, None);
+    };
+    (true, decode_instance(val_bytes.as_slice(), ground, scratch).ok())
+}
+
+fn shared_resolve_publish(
+    shared: &crate::front2::program::lazy::SharedLazyFront,
+    key_bytes: &[u8],
+    hit: (ItemKey, List),
+    ground: PTys<'_>,
+    scratch: Alloc<'_>,
+) {
+    let mut val_bytes: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
+    if encode_instance(hit.0, hit.1, ground, scratch, &mut val_bytes).is_ok() {
+        let _ = shared.put_resolve(key_bytes, val_bytes.as_slice());
+    }
 }
 
 /// The one interface a build asks the world through (F20; rule 30: the recorder of
@@ -2584,9 +2637,27 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
             self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
             return Ok(hit);
         }
+        let shared = self.front.front.0.shared_front();
+        let mut key_bytes: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
+        let key_encoded = if let Some(ref shared) = shared {
+            let (ok, hit) = shared_resolve_lookup(shared, called.item, called.args, ground, scratch, &mut key_bytes);
+            if let Some(hit) = hit {
+                self.front.cache.borrow_mut().resolve.insert(key, hit);
+                self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
+                return Ok(hit);
+            }
+            ok
+        } else {
+            false
+        };
         let answer = self.front.front.0.resolve(self.front.front.1, called.item, called.args, ground);
         if let Ok(hit) = answer {
             self.front.cache.borrow_mut().resolve.insert(key, hit);
+            if key_encoded
+                && let Some(ref shared) = shared
+            {
+                shared_resolve_publish(shared, key_bytes.as_slice(), hit, ground.view(), scratch);
+            }
         }
         self.log.ask_resolve(called, answer, ground.view(), scratch);
         answer
@@ -2628,7 +2699,26 @@ struct Today<'p, P> {
 
 impl<P: FrontEnd> reads::Beyond for Today<'_, P> {
     fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), blaze_typeck::ResolveError> {
-        self.program.resolve(self.i, item, args, ground)
+        let shared = self.program.shared_front();
+        let scratch = ground.alloc();
+        let mut key_bytes: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
+        let key_encoded = if let Some(ref shared) = shared {
+            let (ok, hit) = shared_resolve_lookup(shared, item, args, ground, scratch, &mut key_bytes);
+            if let Some(hit) = hit {
+                return Ok(hit);
+            }
+            ok
+        } else {
+            false
+        };
+        let answer = self.program.resolve(self.i, item, args, ground);
+        if let Ok(hit) = answer
+            && key_encoded
+            && let Some(ref shared) = shared
+        {
+            shared_resolve_publish(shared, key_bytes.as_slice(), hit, ground.view(), scratch);
+        }
+        answer
     }
 
     fn foreign_static(&mut self, item: ItemKey) -> Result<Option<&str>, ReadsError> {
@@ -5051,12 +5141,20 @@ fn finish_poly_summary<P: FrontEnd>(
                 let resolved = match drop_trait {
                     None => Some(false),
                     Some(tr) => {
-                        let cached = core.work.query_cache.borrow().drop_impl.get(&k).copied();
+                        let local = core.work.query_cache.borrow().drop_impl.get(&k).copied();
+                        let cached = local.or_else(|| {
+                            let hit = program.shared_front()?.get_drop_impl(k)?;
+                            core.work.query_cache.borrow_mut().drop_impl.insert(k, hit);
+                            Some(hit)
+                        });
                         match cached {
                             Some(opt) => Some(opt.is_some()),
                             None => match program.adt_drop_impl(root_row, tr, k, fn_alloc) {
                                 Ok(opt) => {
                                     core.work.query_cache.borrow_mut().drop_impl.insert(k, opt);
+                                    if let Some(shared) = program.shared_front() {
+                                        let _ = shared.put_drop_impl(k, opt);
+                                    }
                                     Some(opt.is_some())
                                 }
                                 Err(error @ blaze_typeck::ResolveError::Missing(_)) => {
@@ -6121,65 +6219,81 @@ pub struct InstanceShown {
     pub args: Option<Box<str>>,
 }
 
-/// THE RECORD WALK'S MAKER, held by the parent for the whole program (D124): one owned session
-/// over the names READ FROM RECORDS. [`Maker::new`] resolves, reads and checks nothing; the
-/// first [`Make::make`] constructs the lazy program over the records (no `resolve_crates`
-/// anywhere under it), and every make after it types only the bodies its instance needs
-/// (`check_one`). A run that finds every record constructs no program and reads no record.
-///
-/// What the records could not answer is in their log (front2 source.rs): after each make the
-/// log is read, and a make over a log that is not empty is refused
-/// ([`LazyRefusal::RecordsVoid`]), as is every make after it (the session is void).
-///
-/// Two type parameters, each a seam chosen by type (rule 78): `G`, the proof a make is handed
-/// (body_ids.rs `Grant`: blaze-cli's run gate's `Runnable` in production, `Fixture` in this
-/// crate's walks), and `T`, where a body's checked columns come from ([`Typing`]).
-pub struct Maker<'n, G: Grant = Fixture, T: Typing<RecordsProgram<'n>> = SecondCheck> {
-    /// Where each body's checked columns come from.
-    typing: T,
-    /// The proof the maker's makes are handed: a type only.
-    grant: core::marker::PhantomData<fn(&G)>,
-    names: NamesRecords<'n>,
-    entry: Option<ItemKey>,
-    /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
-    start: crate::run::special::MakerStart,
-    made: Option<(RecordsProgram<'n>, MakerState)>,
-    isa: Isa,
-    overflow: OverflowChecks,
-    ub: blaze_build::UbChecks,
-    panic: blaze_build::Panic,
-    alloc: Alloc<'static>,
-    checks: CheckCount,
-    /// Where a large or slow make is reported (passed at construction); `None`: nowhere, untimed.
-    watch: Option<MakeWatch<'n>>,
-    /// How its builds record their read lists ([`Maker::plant_reads`]): `ReadPlant::None` but
-    /// in the planted control.
-    plant: ReadPlant,
-    /// Optional side-car `BLZLIR02` capture target for cold `--release` export walks.
-    lto_lir_capture: Option<(blaze_tier::Machine, blaze_own::SharedAlloc<'static>)>,
-    /// Whether `Order::make` emits full machine-code entries or lightweight `BLZLRS01` stubs.
-    emit_mode: EmitMode,
-    /// Whether slow/large function reports are emitted directly via `(watch.report)(sizes)`.
-    report_slow_makes: bool,
-    /// Most recently captured encoded `BLZLIR02` payload from [`Self::make_over`].
-    captured_lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
-    /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
-    /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
-    routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
-    /// The command's shared lazy front ([`Maker::share_front`]), attached to the program in the
-    /// make that makes it ([`Maker::construct`]), so that FIRST make reads and fills it too.
-    /// `None`: the program's heads and constants are its own.
-    shared: Option<crate::front2::program::lazy::SharedLazyFrontHandle>,
-    /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
-    /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
-    /// override sysroot defaults in [`RecordsProgram`].
-    export_override_crates: AVec<'static, usize>,
-    /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`)
-    /// is permitted for this maker (disabled by default on production `of_roots`/`of_start` makers,
-    /// which run zero-`try_ensure` `WitnessFree` by default; enabled on fixture `new`/`typed` makers).
-    interproc_poly: bool,
+macro_rules! define_maker_struct {
+    ($(#[$cfg:meta])* ; $($generics:tt)*) => {
+        /// THE RECORD WALK'S MAKER, held by the parent for the whole program (D124): one owned session
+        /// over the names READ FROM RECORDS. Construction resolves, reads and checks nothing; the
+        /// first [`Make::make`] constructs the lazy program over the records (no `resolve_crates`
+        /// anywhere under it), and every make after it types only the bodies its instance needs
+        /// (`check_one`). A run that finds every record constructs no program and reads no record.
+        ///
+        /// What the records could not answer is in their log (front2 source.rs): after each make the
+        /// log is read, and a make over a log that is not empty is refused
+        /// ([`LazyRefusal::RecordsVoid`]), as is every make after it (the session is void).
+        ///
+        /// Two type parameters, each a seam chosen by type (rule 78): `G`, the proof a make is handed
+        /// (body_ids.rs `Grant`: blaze-cli's run gate's `Runnable` in production, `Fixture` in
+        /// test/testing builds), and `T`, where a body's checked columns come from ([`Typing`]).
+        $(#[$cfg])*
+        pub struct Maker<$($generics)*> {
+            /// Where each body's checked columns come from.
+            typing: T,
+            /// The proof the maker's makes are handed: a type only.
+            grant: core::marker::PhantomData<fn(&G)>,
+            names: NamesRecords<'n>,
+            entry: Option<ItemKey>,
+            /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
+            start: crate::run::special::MakerStart,
+            made: Option<(RecordsProgram<'n>, MakerState)>,
+            isa: Isa,
+            overflow: OverflowChecks,
+            ub: blaze_build::UbChecks,
+            panic: blaze_build::Panic,
+            alloc: Alloc<'static>,
+            checks: CheckCount,
+            /// Where a large or slow make is reported (passed at construction); `None`: nowhere, untimed.
+            watch: Option<MakeWatch<'n>>,
+            /// How its builds record their read lists ([`Maker::plant_reads`]): `ReadPlant::None` but
+            /// in the planted control.
+            plant: ReadPlant,
+            /// Optional side-car `BLZLIR02` capture target for cold `--release` export walks.
+            lto_lir_capture: Option<(blaze_tier::Machine, blaze_own::SharedAlloc<'static>)>,
+            /// Whether `Order::make` emits full machine-code entries or lightweight `BLZLRS01` stubs.
+            emit_mode: EmitMode,
+            /// Whether slow/large function reports are emitted directly via `(watch.report)(sizes)`.
+            report_slow_makes: bool,
+            /// Most recently captured encoded `BLZLIR02` payload from [`Self::make_over`].
+            captured_lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
+            /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
+            /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
+            routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
+            /// The command's shared lazy front ([`Maker::share_front`]), attached to the program in the
+            /// make that makes it ([`Maker::construct`]), so that FIRST make reads and fills it too.
+            /// `None`: the program's heads and constants are its own.
+            shared: Option<crate::front2::program::lazy::SharedLazyFrontHandle>,
+            /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
+            /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
+            /// override sysroot defaults in [`RecordsProgram`].
+            export_override_crates: AVec<'static, usize>,
+            /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`)
+            /// is permitted for this maker (disabled by default on production `of_roots`/`of_start` makers,
+            /// which run zero-`try_ensure` `WitnessFree` by default; enabled on fixture `new`/`typed` makers).
+            interproc_poly: bool,
+        }
+    };
 }
 
+define_maker_struct!(
+    #[cfg(any(test, feature = "testing"))] ;
+    'n, G: Grant = Fixture, T: Typing<RecordsProgram<'n>> = SecondCheck
+);
+
+define_maker_struct!(
+    #[cfg(not(any(test, feature = "testing")))] ;
+    'n, G: Grant, T: Typing<RecordsProgram<'n>> = SecondCheck
+);
+
+#[cfg(any(test, feature = "testing"))]
 impl<'n> Maker<'n, Fixture, SecondCheck> {
     /// The maker over `names`. `entry`: the checker key of the fn the process starts at, as
     /// `LazyProgram::from_records` takes it (nothing lowers it until a make asks). `builder`:
@@ -6196,6 +6310,7 @@ impl<'n> Maker<'n, Fixture, SecondCheck> {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl<'n, T: Typing<RecordsProgram<'n>>> Maker<'n, Fixture, T> {
     /// [`Maker::new`] with the body's checked columns from `typing`: the oracle's two sides.
     pub fn typed(names: NamesRecords<'n>, entry: Option<ItemKey>, typing: T, builder: &Builder, alloc: Alloc<'static>) -> Maker<'n, Fixture, T> {
@@ -7109,11 +7224,11 @@ impl<A, B> Twin<A, B> {
     }
 }
 
-impl<A: Make<Error = RunError, Grant = Fixture>, B: Make<Error = RunError, Grant = Fixture>> Make for Twin<A, B> {
+impl<G: Grant, A: Make<Error = RunError, Grant = G>, B: Make<Error = RunError, Grant = G>> Make for Twin<A, B> {
     type Error = RunError;
-    type Grant = Fixture;
+    type Grant = G;
 
-    fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make(&mut self, grant: &G, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
         let at = entry.len();
         self.checking.make(grant, tabled, name, entry)?;
         self.scratch.clear();
@@ -7121,7 +7236,7 @@ impl<A: Make<Error = RunError, Grant = Fixture>, B: Make<Error = RunError, Grant
         self.same(tabled, entry, at)
     }
 
-    fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_static(&mut self, grant: &G, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
         let at = entry.len();
         self.checking.make_static(grant, item, entry)?;
         self.scratch.clear();
@@ -7129,7 +7244,7 @@ impl<A: Make<Error = RunError, Grant = Fixture>, B: Make<Error = RunError, Grant
         self.same(item, entry, at)
     }
 
-    fn make_thread_local(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_thread_local(&mut self, grant: &G, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
         let at = entry.len();
         self.checking.make_thread_local(grant, item, entry)?;
         self.scratch.clear();
@@ -7367,6 +7482,7 @@ mod lazy_lowering;
 /// the command reads it from crate 0's names record) every instance reached is FOUND in `store`
 /// by its key from text (`ids`) or made by `maker` and put. Returns the walk (its rows: symbol,
 /// key, tabled fn, name, how) for the launcher, and the counts line.
+#[cfg(any(test, feature = "testing"))]
 pub fn walk_records<M: Make<Error = RunError, Grant = Fixture>>(
     entry: ItemKey,
     ids: &dyn BodyIds,
@@ -8549,5 +8665,204 @@ fn main() -> i32 {
             }
             other => panic!("expected max_state_bytes BuildError::Malformed, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn shared_front_caches_fn_row_facts_and_canonical_queries_preserving_read_log() {
+        use super::{CheckCount, MakerState, SecondCheck, make_instance};
+        use crate::code_records::EntryView;
+        use crate::crates::{Inputs, Toolchain};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, OverflowChecks};
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{List, PortableTys};
+
+        const SRC: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for u32 {}
+
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "panic_location"]
+struct Location<'a> {
+    file: &'a str,
+    line: u32,
+    col: u32,
+}
+
+#[rustc_intrinsic]
+const fn caller_location() -> &'static Location<'static>;
+
+struct Token(u32);
+
+impl Drop for Token {
+    fn drop(&mut self) {}
+}
+
+trait Compute {
+    #[track_caller]
+    fn compute(&self) -> u32;
+}
+
+impl Compute for Token {
+    #[inline(never)]
+    fn compute(&self) -> u32 {
+        self.0 + caller_location().line
+    }
+}
+
+#[inline(never)]
+fn helper<T: Compute>(x: &T) -> u32 {
+    x.compute()
+}
+
+fn entry_work(v: u32) -> u32 {
+    let tok = Token(v);
+    let a = tok.compute();
+    let b = helper(&tok);
+    a + b
+}
+
+fn main() -> i32 {
+    entry_work(7) as i32
+}
+"#;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared_alloc = blaze_own::testing::heap().shared();
+        let shared: SharedLazyFrontHandle = std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront {
+            package: "shared_query_caches",
+            edition: "blaze-2026.11",
+            shelf: None,
+            overflow: OverflowChecks::Off,
+        };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+        };
+        let main_key = value_key("main");
+        let work_key = value_key("entry_work");
+
+        let ground = PortableTys::new_in(alloc);
+        let mut work_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(work_key, List::EMPTY, ground.view(), alloc, &mut work_name).expect("work name");
+        let isa = Isa { lse: true, os: Os::MacOs };
+
+        // Worker A: populates `fn_row_facts`, `resolve_cache`, `drop_impl_cache`, and `track_caller_cache`.
+        let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");
+        let mut lazy_a = LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc).expect("lazy_a");
+        lazy_a.attach_shared(&shared);
+        let mut state_a = MakerState::new(
+            &lazy_a,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Unwind,
+            alloc,
+        )
+        .expect("state_a");
+        let mut typing_a = SecondCheck;
+        let mut checks_a = CheckCount::default();
+        let mut entry_a = blaze_own::Vec::new_in(alloc);
+        make_instance(
+            &mut lazy_a,
+            &mut typing_a,
+            &mut state_a,
+            &mut checks_a,
+            work_key,
+            work_name.as_slice(),
+            &mut entry_a,
+        )
+        .unwrap_or_else(|e| panic!("worker A entry_work failed: {e}"));
+
+        let stats_after_a = shared.stats();
+        assert!(stats_after_a.fn_row_facts_puts >= 1, "worker A must populate fn_row_facts");
+        assert!(stats_after_a.resolve_puts >= 1, "worker A must populate resolve_cache");
+        assert!(stats_after_a.drop_impl_puts >= 1, "worker A must populate drop_impl_cache");
+        assert!(stats_after_a.track_caller_puts >= 1, "worker A must populate track_caller_cache");
+
+        // Worker B: fresh `LazyProgram` and fresh `MakerState` sharing `shared` must hit every
+        // shared cache AND emit a byte-for-byte identical entry (including exact `ReadLog` rows).
+        let frame_b = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_b");
+        let mut lazy_b = LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc).expect("lazy_b");
+        lazy_b.attach_shared(&shared);
+        let mut state_b = MakerState::new(
+            &lazy_b,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Unwind,
+            alloc,
+        )
+        .expect("state_b");
+        let mut typing_b = SecondCheck;
+        let mut checks_b = CheckCount::default();
+        let mut entry_b = blaze_own::Vec::new_in(alloc);
+        make_instance(
+            &mut lazy_b,
+            &mut typing_b,
+            &mut state_b,
+            &mut checks_b,
+            work_key,
+            work_name.as_slice(),
+            &mut entry_b,
+        )
+        .unwrap_or_else(|e| panic!("worker B entry_work failed: {e}"));
+
+        let stats_after_b = shared.stats();
+        assert!(stats_after_b.fn_row_facts_hits >= 1, "worker B must hit shared fn_row_facts");
+        assert!(stats_after_b.resolve_hits >= 1, "worker B must hit shared resolve_cache");
+        assert!(stats_after_b.drop_impl_hits >= 1, "worker B must hit shared drop_impl_cache");
+        assert!(stats_after_b.track_caller_hits >= 1, "worker B must hit shared track_caller_cache");
+
+        let view_a = EntryView::read(entry_a.as_slice()).expect("worker A entry view");
+        let view_b = EntryView::read(entry_b.as_slice()).expect("worker B entry view");
+        assert!(view_a.reads_count() > 0, "entry_work must record non-empty ReadLog");
+        assert_eq!(
+            view_a.reads_count(),
+            view_b.reads_count(),
+            "shared query cache hits must preserve exact ReadLog row count (Rules 21, 25)"
+        );
+        for (ra, rb) in view_a.reads().zip(view_b.reads()) {
+            let (qa, aa) = ra.expect("worker A read row");
+            let (qb, ab) = rb.expect("worker B read row");
+            assert_eq!(qa, qb, "shared query cache hit must record identical ReadLog question");
+            assert_eq!(aa, ab, "shared query cache hit must record identical ReadLog answer");
+        }
+        assert_eq!(
+            entry_a.as_slice(),
+            entry_b.as_slice(),
+            "worker B hitting SharedLazyFront caches must produce byte-identical code entry (Rule 25)"
+        );
     }
 }

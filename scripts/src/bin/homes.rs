@@ -21,6 +21,7 @@ const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-port
     blaze run -q -p scripts --bin homes -- '{"command": "orphans-write"}'
     blaze run -q -p scripts --bin homes -- '{"command": "switches-check", "base": "<rev>"}'
     blaze run -q -p scripts --bin homes -- '{"command": "homes-check"}'
+    blaze run -q -p scripts --bin homes -- '{"command": "maker-sites-check"}'
     blaze run -q -p scripts --bin homes -- selftest
 
     command   orphans-check   every orphan (below) has its line in tools/ratchets/orphans.txt
@@ -38,6 +39,10 @@ const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-port
                               holding a Cargo.toml; the list must exist; also refuses legacy v2
                               path literals and scattered raw `.blaze/...` path literals in Rust
                               code under crates/ and scripts/ outside crates/blaze-paths/src/lib.rs
+              maker-sites-check
+                              verifies the 1-site `Maker::of_start` / `Maker::of_roots` invariant
+                              in `crates/blaze-cli/src/` (only `crates/blaze-cli/src/code_pool/worker.rs`
+                              may construct a `Maker`, and at most once)
     root      the checkout (".")
     base      the commit the change is against, or null (switches-check only)
 
@@ -107,7 +112,11 @@ impl Input for Args {
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         Ok(Args {
-            command: f.one_of("command", &["orphans-check", "orphans-write", "switches-check", "homes-check"], None)?,
+            command: f.one_of(
+                "command",
+                &["orphans-check", "orphans-write", "switches-check", "homes-check", "maker-sites-check"],
+                None,
+            )?,
             root: f.str("root", Some("."))?,
             base: f.str_or_null("base")?,
         })
@@ -249,11 +258,9 @@ impl Graph {
     }
 }
 
-/// The root's members, as directories from the root: `members` less `exclude`, each a path or
-/// `<dir>/*` (every directory of `<dir>` with a Cargo.toml), as `blaze_script::ratchet::Members`
-/// reads them.
-fn member_dirs(root: &Path, root_text: &str) -> Result<BTreeSet<String>, ReadError> {
-    let members = Members::of(root_text);
+/// One workspace root's members, as directories normalized from the repo root.
+fn member_dirs_of(root: &Path, ws_dir: &str, ws_text: &str) -> Result<BTreeSet<String>, ReadError> {
+    let members = Members::of_in(ws_dir, ws_text);
     let mut out = BTreeSet::new();
     for glob in &members.globs {
         let glob = glob.trim_end_matches('/');
@@ -287,8 +294,8 @@ fn path_dir(dir: &str, file: &str, value: toml::Node<'_, '_>) -> Result<Option<S
 }
 
 /// The directory the dependency `value` resolves to: its own `path`, or for `workspace = true`
-/// the root's entry's; `None` for a registry or git package.
-fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_>, root_deps: Option<toml::Node<'_, '_>>) -> Result<Option<String>, ReadError> {
+/// its workspace root's entry's; `None` for a registry or git package.
+fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_>, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_>>) -> Result<Option<String>, ReadError> {
     if !value.is_table() {
         // A version string: a registry package.
         return Ok(None);
@@ -296,17 +303,17 @@ fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_>, root_deps: Option<t
     if value.get("workspace").and_then(|it| it.as_bool()) != Some(true) {
         return path_dir(dir, file, value);
     }
-    let Some(entry) = root_deps.and_then(|it| it.get(value.key())) else {
+    let Some(entry) = ws_deps.and_then(|it| it.get(value.key())) else {
         return Err(ReadError::NoWorkspaceDep { file: file.to_owned(), line: value.line_col().0, key: value.key().to_owned() });
     };
     if !entry.is_table() {
         return Ok(None);
     }
-    path_dir("", ROOT, entry)
+    path_dir(ws_dir, ws_file, entry)
 }
 
 /// The package of the directory `dir`.
-fn package_of(root: &Path, dir: &str, member: bool, root_deps: Option<toml::Node<'_, '_>>) -> Result<Package, ReadError> {
+fn package_of(root: &Path, dir: &str, member: bool, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_>>) -> Result<Package, ReadError> {
     let file = format!("{dir}/Cargo.toml");
     let Some(text) = read_file(root, &file)? else { return Err(ReadError::Missing { path: file, what: "the manifest of a package the workspace reaches" }) };
     let doc = read_toml(&file, &text)?;
@@ -331,7 +338,7 @@ fn package_of(root: &Path, dir: &str, member: bool, root_deps: Option<toml::Node
             return Err(ReadError::Shape { file: file.clone(), line: deps.line_col().0, key: deps.key().to_owned(), want: "a table" });
         }
         for value in deps.children() {
-            if let Some(used) = dep_dir(dir, &file, value, root_deps)? {
+            if let Some(used) = dep_dir(dir, &file, value, ws_dir, ws_file, ws_deps)? {
                 if used != dir {
                     uses.insert(used);
                 }
@@ -341,22 +348,49 @@ fn package_of(root: &Path, dir: &str, member: bool, root_deps: Option<toml::Node
     Ok(Package { member, binary, description, uses })
 }
 
-/// Every package the workspace at `root` reaches: the members, and what their normal and build
-/// dependencies reach by path.
+/// Every package the workspaces at `root` reach (W1 `Cargo.toml` + W2 `apps/Cargo.toml` when
+/// present): all members, and what their normal and build dependencies reach by path.
 fn graph(root: &Path) -> Result<Graph, ReadError> {
     let Some(text) = read_file(root, ROOT)? else { return Err(ReadError::Missing { path: ROOT.to_owned(), what: "the root manifest" }) };
     let doc = read_toml(ROOT, &text)?;
     let root_deps = doc.root().get("workspace").and_then(|it| it.get("dependencies"));
-    let members = member_dirs(root, &text)?;
-    let mut todo: Vec<String> = members.iter().rev().cloned().collect();
+    let w1_members = member_dirs_of(root, "", &text)?;
+
+    let apps_text = read_file(root, "apps/Cargo.toml")?;
+    let apps_doc = apps_text.as_deref().map(|t| read_toml("apps/Cargo.toml", t)).transpose()?;
+    let apps_deps = apps_doc.as_ref().and_then(|d| d.root().get("workspace")).and_then(|it| it.get("dependencies"));
+    let w2_members = match apps_text.as_deref() {
+        Some(t) => member_dirs_of(root, "apps", t)?,
+        None => BTreeSet::new(),
+    };
+
+    let mut all_members = w1_members.clone();
+    all_members.extend(w2_members.iter().cloned());
+    let mut todo: Vec<(String, bool)> = Vec::new();
+    for dir in w1_members.iter().rev() {
+        todo.push((dir.clone(), false));
+    }
+    for dir in w2_members.iter().rev() {
+        todo.push((dir.clone(), true));
+    }
     let mut packages: BTreeMap<String, Package> = BTreeMap::new();
     // Bounded: a directory is read once, and each read adds only the directories it names.
-    while let Some(dir) = todo.pop() {
+    while let Some((dir, in_w2)) = todo.pop() {
         if packages.contains_key(&dir) {
             continue;
         }
-        let package = package_of(root, &dir, members.contains(&dir), root_deps)?;
-        todo.extend(package.uses.iter().filter(|it| !packages.contains_key(*it)).cloned());
+        let is_w2 = in_w2 || w2_members.contains(&dir);
+        let (ws_dir, ws_file, ws_deps) = if is_w2 {
+            ("apps", "apps/Cargo.toml", apps_deps)
+        } else {
+            ("", ROOT, root_deps)
+        };
+        let package = package_of(root, &dir, all_members.contains(&dir), ws_dir, ws_file, ws_deps)?;
+        for used in &package.uses {
+            if !packages.contains_key(used) {
+                todo.push((used.clone(), w2_members.contains(used)));
+            }
+        }
         packages.insert(dir, package);
     }
     Ok(Graph { packages })
@@ -1040,6 +1074,302 @@ fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadErr
     Ok(out)
 }
 
+/// The one canonical production home for `Maker::of_start` / `Maker::of_roots` in `blaze-cli`
+/// (AGENTS.md rule 30, Wave 3 Lane D1).
+const CODE_POOL_WORKER_HOME: &str = "crates/blaze-cli/src/code_pool/worker.rs";
+const BLAZE_CLI_SRC: &str = "crates/blaze-cli/src";
+const MAKER_CONSTRUCTORS: [&str; 2] = ["Maker::of_start", "Maker::of_roots"];
+/// Gate for `homes-check`: flip to `true` once Batch 2 finishes porting the remaining callers
+/// (`build/`, `own_process.rs`, `run_parent.rs`, `test_drive.rs`, `test_suite_cache.rs`,
+/// `native_module_compile.rs`) into `crates/blaze-cli/src/code_pool/`.
+const ENFORCE_SINGLE_MAKER_SITE: bool = true;
+
+/// A violation of the 1-site `Maker::of_start` / `Maker::of_roots` invariant in `blaze-cli`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MakerSiteProblem {
+    /// A `Maker::of_start` or `Maker::of_roots` call outside [`CODE_POOL_WORKER_HOME`].
+    OutsideHome { file: String, line: usize, ctor: &'static str },
+    /// More than one `Maker::of_start` / `Maker::of_roots` call inside [`CODE_POOL_WORKER_HOME`].
+    MultipleInHome { file: String, line: usize, first_line: usize, ctor: &'static str },
+}
+
+impl fmt::Display for MakerSiteProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MakerSiteProblem::OutsideHome { file, line, ctor } => write!(
+                f,
+                "{file}:{line}: `{ctor}` outside `{CODE_POOL_WORKER_HOME}`; route through `crate::code_pool::CodePool` ({RULE})"
+            ),
+            MakerSiteProblem::MultipleInHome { file, line, first_line, ctor } => write!(
+                f,
+                "{file}:{line}: second `{ctor}` in `{CODE_POOL_WORKER_HOME}` (first at line {first_line}); keep exactly ONE `Maker` construction site ({RULE})"
+            ),
+        }
+    }
+}
+
+/// Visits every non-comment, non-string Rust code slice `(start_line_1_based, slice)` in `text`,
+/// skipping line comments (`//`, `///`, `//!`), nested block comments (`/* ... */`), char
+/// literals, normal/byte/C string literals, and raw string literals (`r"..."`, `r#"..."#`).
+fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut seg_start = 0usize;
+    let mut seg_line = 1usize;
+
+    let flush = |seg_start: &mut usize, seg_line: usize, end: usize, visit: &mut dyn FnMut(usize, &str)| {
+        if *seg_start < end {
+            visit(seg_line, &text[*seg_start..end]);
+        }
+        *seg_start = end;
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Line comment (`//`, `///`, `//!`).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            flush(&mut seg_start, seg_line, i, &mut visit);
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            seg_start = i;
+            seg_line = line;
+            continue;
+        }
+        // Nested block comment (`/* ... /* ... */ ... */`).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            flush(&mut seg_start, seg_line, i, &mut visit);
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            seg_start = i;
+            seg_line = line;
+            continue;
+        }
+        // Character literal vs lifetime.
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                flush(&mut seg_start, seg_line, i, &mut visit);
+                let mut j = i + 3;
+                while j < len && j < i + 16 && bytes[j] != b'\n' {
+                    if bytes[j] == b'\'' {
+                        i = j + 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                if i < j {
+                    i += 1;
+                }
+                seg_start = i;
+                seg_line = line;
+                continue;
+            }
+            if let Some(rest) = text.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next() {
+                    if ch != '\'' && ch != '\n' && chars.next() == Some('\'') {
+                        flush(&mut seg_start, seg_line, i, &mut visit);
+                        i += 1 + ch.len_utf8() + 1;
+                        seg_start = i;
+                        seg_line = line;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        let raw_r_pos = if b == b'r' {
+            Some(i)
+        } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_pos + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    let hashes = j - (r_pos + 1);
+                    flush(&mut seg_start, seg_line, i, &mut visit);
+                    i = j + 1;
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'"'
+                            && i + 1 + hashes <= len
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    seg_start = i;
+                    seg_line = line;
+                    continue;
+                }
+            }
+        }
+        // Normal / byte / C string literal (`"..."`, `b"..."`, `c"..."`).
+        if b == b'"' {
+            flush(&mut seg_start, seg_line, i, &mut visit);
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        line += 1;
+                    }
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            seg_start = i;
+            seg_line = line;
+            continue;
+        }
+        i += 1;
+    }
+    flush(&mut seg_start, seg_line, len, &mut visit);
+}
+
+#[inline]
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Scans one Rust source file `text` (at repo-relative path `rel_path`) for violations of the
+/// 1-site `Maker::of_start` / `Maker::of_roots` invariant under `crates/blaze-cli/src/`.
+fn maker_site_problems_in_source(rel_path: &str, text: &str) -> Vec<MakerSiteProblem> {
+    if !rel_path.starts_with("crates/blaze-cli/src/") {
+        return Vec::new();
+    }
+    let mut hits: Vec<(usize, &'static str)> = Vec::new();
+    visit_rust_code_segments(text, |start_line, seg| {
+        for ctor in MAKER_CONSTRUCTORS {
+            let mut from = 0usize;
+            while let Some(rel_idx) = seg[from..].find(ctor) {
+                let at = from + rel_idx;
+                let end = at + ctor.len();
+                from = end;
+                let prev_ident = at > 0 && is_rust_ident_byte(seg.as_bytes()[at - 1]);
+                let next_ident = seg.as_bytes().get(end).is_some_and(|&b| is_rust_ident_byte(b));
+                if prev_ident || next_ident {
+                    continue;
+                }
+                let line = start_line + seg[..at].bytes().filter(|&b| b == b'\n').count();
+                hits.push((line, ctor));
+            }
+        }
+    });
+    hits.sort_by_key(|&(line, _)| line);
+
+    let mut out = Vec::new();
+    if rel_path == CODE_POOL_WORKER_HOME {
+        if let Some(&(first_line, _)) = hits.first() {
+            for &(line, ctor) in hits.iter().skip(1) {
+                out.push(MakerSiteProblem::MultipleInHome {
+                    file: rel_path.to_owned(),
+                    line,
+                    first_line,
+                    ctor,
+                });
+            }
+        }
+    } else {
+        for (line, ctor) in hits {
+            out.push(MakerSiteProblem::OutsideHome { file: rel_path.to_owned(), line, ctor });
+        }
+    }
+    out
+}
+
+/// Walks `.rs` files under `crates/blaze-cli/src/` (up to [`MAX_SCAN_DEPTH`]) in sorted path order
+/// and reports every [`MakerSiteProblem`].
+fn maker_site_problems(root: &Path) -> Result<Vec<MakerSiteProblem>, ReadError> {
+    if !root.join(BLAZE_CLI_SRC).is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut stack: Vec<(String, usize)> = vec![(BLAZE_CLI_SRC.to_owned(), 0)];
+    let mut files: Vec<String> = Vec::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_SCAN_DEPTH {
+            continue;
+        }
+        let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
+        let mut entries: Vec<(String, bool, bool)> = Vec::new();
+        for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), "target" | ".git") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let rel = format!("{dir}/{name}");
+            entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, is_dir, is_rs) in entries {
+            if is_dir {
+                stack.push((rel, depth + 1));
+            } else if is_rs {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for rel in files {
+        let Some(text) = read_file(root, &rel)? else { continue };
+        out.extend(maker_site_problems_in_source(&rel, &text));
+    }
+    Ok(out)
+}
+
+fn maker_sites(root: &Path) {
+    let problems = maker_site_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    report("maker-sites", &said, &format!("exactly 1 `Maker` construction site, in `{CODE_POOL_WORKER_HOME}`"));
+}
+
 fn homes(root: &Path) {
     let text = match read_file(root, HOMES) {
         Ok(Some(text)) => text,
@@ -1052,6 +1382,10 @@ fn homes(root: &Path) {
     said.extend(home_problems(&rows, &exists).iter().map(ToString::to_string));
     let path_problems = path_literal_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     said.extend(path_problems.iter().map(ToString::to_string));
+    if ENFORCE_SINGLE_MAKER_SITE {
+        let maker_problems = maker_site_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        said.extend(maker_problems.iter().map(ToString::to_string));
+    }
     report("homes", &said, &format!("{} concepts, each with one home; zero legacy v2 or scattered `.blaze/` literals", rows.len()));
 }
 
@@ -1068,6 +1402,7 @@ fn main_with(it: &Args) {
         "orphans-write" => orphans(&root, true),
         "switches-check" => switches(&root, it.base.as_deref()),
         "homes-check" => homes(&root),
+        "maker-sites-check" => maker_sites(&root),
         other => fail(SCRIPT, &format!("no command {other:?}")),
     }
 }
@@ -1295,6 +1630,67 @@ fn selftest() {
         segment: blaze_paths::checkout::names::PROFILE.to_owned(),
     };
     expect(walked.len() == 2 && walked[0] == want_walked, &format!("tree walk catches violations: {walked:?}"));
+
+    // 1-site Maker::of_start / Maker::of_roots gate: ignores comments/strings, permits 1 site in
+    // CODE_POOL_WORKER_HOME, refuses extra sites in home and any site outside home.
+    let maker_comments_only = "\
+        //! doc mentioning Maker::of_start and Maker::of_roots\n\
+        // line comment Maker::of_start()\n\
+        /* nested /* Maker::of_roots() */ comment */\n\
+        const S: &str = \"Maker::of_start\";\n\
+        const R: &str = r#\"Maker::of_roots\"#;\n\
+        fn NotMaker_of_start() {}\n";
+    expect(
+        maker_site_problems_in_source("crates/blaze-cli/src/own_process.rs", maker_comments_only).is_empty(),
+        "comments, strings, and unrelated identifiers have zero false positives for maker-sites gate",
+    );
+    let one_in_home = "fn build() { let _ = Maker::of_start(a, b); }\n";
+    expect(
+        maker_site_problems_in_source(CODE_POOL_WORKER_HOME, one_in_home).is_empty(),
+        "single Maker::of_start inside code_pool/worker.rs is allowed",
+    );
+    let two_in_home = "fn a() { Maker::of_start(); }\nfn b() { Maker::of_roots(); }\n";
+    expect(
+        maker_site_problems_in_source(CODE_POOL_WORKER_HOME, two_in_home)
+            == [MakerSiteProblem::MultipleInHome {
+                file: CODE_POOL_WORKER_HOME.to_owned(),
+                line: 2,
+                first_line: 1,
+                ctor: "Maker::of_roots",
+            }],
+        "second Maker constructor inside code_pool/worker.rs is refused",
+    );
+    let outside_home = "fn bad() { blaze_ladder::run::make_one::Maker::of_start(); }\nfn bad2() { Maker::of_roots(); }\n";
+    expect(
+        maker_site_problems_in_source("crates/blaze-cli/src/own_process.rs", outside_home)
+            == [
+                MakerSiteProblem::OutsideHome {
+                    file: "crates/blaze-cli/src/own_process.rs".to_owned(),
+                    line: 1,
+                    ctor: "Maker::of_start",
+                },
+                MakerSiteProblem::OutsideHome {
+                    file: "crates/blaze-cli/src/own_process.rs".to_owned(),
+                    line: 2,
+                    ctor: "Maker::of_roots",
+                },
+            ],
+        "Maker::of_start and Maker::of_roots outside code_pool/worker.rs are refused",
+    );
+    put(CODE_POOL_WORKER_HOME, one_in_home);
+    put("crates/blaze-cli/src/rogue.rs", outside_home);
+    let walked_makers = maker_site_problems(tmp.path())
+        .unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(
+        walked_makers.len() == 2
+            && walked_makers[0]
+                == MakerSiteProblem::OutsideHome {
+                    file: "crates/blaze-cli/src/rogue.rs".to_owned(),
+                    line: 1,
+                    ctor: "Maker::of_start",
+                },
+        &format!("tree walk catches rogue Maker constructors: {walked_makers:?}"),
+    );
 
     println!("{SCRIPT} selftest: ok");
 }

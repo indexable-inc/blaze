@@ -1,0 +1,1304 @@
+//! Clean scheduling and pool-driver adapters over `code_pool::worker` (Rules 14, 18, 25, 30):
+//!
+//! 1. [`BatchWalkDriver`]: drives [`AffinityScheduler`] for batch closure walks (`build/walk` and
+//!    `native_module_compile`) with lock-free [`ActiveWorkerSlots`] and [`ProgressReporter`].
+//! 2. [`TieredJitDriver`] / [`TieredJitScheduler`] / [`TieredJitPool`]: drives [`JitScheduler`]
+//!    with affinity-routed Tier-0 workers and persistent per-epoch Tier-1 SOTA workers for
+//!    `own_process`.
+//! 3. [`MultiSuiteDriver`] / [`MultiSuitePool`]: drives [`PoolRelay`] over [`SuiteId`] for both
+//!    `test_drive` (test suites) and `test_bins` (`CARGO_BIN_EXE_*` helper binaries) sharing one
+//!    worker pool.
+
+use core::cell::{Cell, RefCell};
+use core::fmt;
+use core::num::NonZeroUsize;
+use core::time::Duration;
+
+use blaze_engine::code_pool::relay::{self as code_relay, Relay as PoolRelay, RelayError, Reply};
+use blaze_engine::code_pool::{Affinity, Child, CodeKey as EngineCodeKey, Time, Worker};
+use blaze_engine::{SMap, SVec};
+use blaze_ladder::code_records::CodeKey;
+use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
+use blaze_ladder::run::closure::AffinityScheduler;
+use blaze_ladder::run::make_one::export_lto::ExportLtoMachine;
+use blaze_mem::Arena;
+use blaze_own::{AVec, Alloc, Arc, Heap, SharedAlloc, String, Vec};
+use blaze_run::Nanos;
+use blaze_run::jit_sched::{
+    JitConfig, JitEffect, JitEvent, JitSchedError, JitScheduler, JitWorkerId, TierUpWorkerId,
+};
+use blaze_typeck::ItemKey;
+use bstd::clock::Clock;
+use bstd::cx::Cx;
+use bstd::fs::{Dir, ReadWrite};
+use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned};
+use bstd::task::{Scope, Task, TaskError};
+
+use crate::engine_body_record::SyncTypedFrom;
+use crate::engine_status::Label;
+use crate::job_texts::Procs;
+use crate::code_pool::progress::{ActiveWorkerSlots, ProgressReporter, WalkProgress};
+use crate::run_parent::CodeRefusal;
+use crate::test_loop::SuiteId;
+
+use super::procs::{PROCS_HAND_WAIT, PoolClock, ProcsRelayError, ProcsSide, WorkerProcsRelay};
+use super::worker::{
+    CompileOutcome, CompileRequest, SuiteDone, SuiteRequest, SuiteSource, TierUpOutcome,
+    TierUpWork, WorkerDone, WorkerSource, run_suite_worker_loop, run_tier_up_worker_loop,
+    run_walk_worker_loop, shared_fmt,
+};
+
+/// Maximum concurrent workers in any `code_pool` mode (bounded per Rule 18).
+pub(crate) const MAX_WORKERS: usize = 256;
+/// Per-worker bstd task scratch reservation (1 MiB).
+pub(crate) const WORKER_SCRATCH: usize = 1 << 20;
+/// Default in-flight inbox depth per batch-walk worker.
+pub(crate) const PER_WORKER_IN_FLIGHT: usize = 4;
+/// Default work-stealing low-water mark for [`AffinityScheduler`].
+pub(crate) const STEAL_LOW_WATER: usize = 2;
+/// Safety backlog cap per active batch-walk worker (Rule 18).
+pub(crate) const MAX_QUEUED_PER_WORKER: usize = 8192;
+/// Bounded hand-off wait for batch-walk channels (Rule 18).
+pub(crate) const WALK_HAND_WAIT: Duration = Duration::from_secs(120);
+/// Bounded coordinator recv slice for responsive live progress and proc-macro polling.
+pub(crate) const WALK_RECV_SLICE: Duration = Duration::from_millis(2);
+/// Bounded join wait at batch-walk completion (Rule 18).
+pub(crate) const WALK_END_WAIT: Duration = Duration::from_secs(300);
+/// Bounded hand-off wait for interactive JIT and multi-suite channels (Rule 18).
+pub(crate) const INTERACTIVE_HAND_WAIT: Duration = Duration::from_secs(5);
+/// Default demand budget for [`MultiSuiteConfig`] (Rule 18).
+pub(crate) const SUITE_MOST_ASKS: usize = 1 << 20;
+/// Default kept-bytes budget for [`MultiSuiteConfig`] (Rule 18).
+pub(crate) const SUITE_MOST_KEPT: usize = 1 << 30;
+/// Default per-ask timeout for [`MultiSuiteConfig`] (Rule 18).
+pub(crate) const SUITE_CODE_WAIT: Duration = Duration::from_secs(180);
+
+/// Deterministic Knuth multiplicative hash mapping an [`ItemKey`] to a worker index in
+/// `0..workers` (matching [`AffinityScheduler::home_of`]).
+#[inline]
+pub(crate) fn item_home_worker(tabled: ItemKey, workers: usize) -> usize {
+    let workers = workers.max(1);
+    let b = tabled.0.to_le_bytes();
+    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let mixed = (lo ^ hi).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    let w = u64::try_from(workers).unwrap_or(1).max(1);
+    usize::try_from(mixed % w).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Adapter 1: `BatchWalkDriver` (`AffinityScheduler` — `build/walk`, `native_module_compile`)
+// ---------------------------------------------------------------------------
+
+/// Result of preparing one row on the batch-walk coordinator.
+pub(crate) enum BatchWalkBegin<G> {
+    /// Row resolved synchronously on the coordinator (cached hit, inline make, or stub).
+    Done,
+    /// Row requires worker verification and/or compilation.
+    Dispatch(CompileRequest<G>),
+}
+
+/// Coordinator-side callbacks for [`BatchWalkDriver::run`].
+pub(crate) trait BatchWalkHost<G, B> {
+    type Error;
+
+    fn total_rows(&self) -> usize;
+    fn done_rows(&self) -> usize;
+    fn run_serial_row(&mut self, row: usize) -> Result<(), Self::Error>;
+    fn begin_row(&mut self, row: usize) -> Result<BatchWalkBegin<G>, Self::Error>;
+    fn finish_row(&mut self, done: CompileOutcome<B>) -> Result<(), Self::Error>;
+    fn format_row_label(&self, row: usize, out: &mut Label);
+    fn infra_error(&self, msg: fmt::Arguments<'_>) -> Self::Error;
+    fn poll_coordinator(&mut self, _cx: &Cx) {}
+}
+
+/// Tuning parameters for [`BatchWalkDriver::run`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchWalkConfig {
+    pub worker_budget: usize,
+    pub collect_sizes: bool,
+    pub enrich_refusals: bool,
+    pub per_worker_in_flight: usize,
+    pub steal_low_water: usize,
+    pub max_queued_per_worker: usize,
+    pub hand_wait: Duration,
+    pub recv_slice: Duration,
+    pub end_wait: Duration,
+}
+
+impl BatchWalkConfig {
+    pub(crate) const fn for_workers(worker_budget: usize, collect_sizes: bool) -> Self {
+        Self {
+            worker_budget,
+            collect_sizes,
+            enrich_refusals: false,
+            per_worker_in_flight: PER_WORKER_IN_FLIGHT,
+            steal_low_water: STEAL_LOW_WATER,
+            max_queued_per_worker: MAX_QUEUED_PER_WORKER,
+            hand_wait: WALK_HAND_WAIT,
+            recv_slice: WALK_RECV_SLICE,
+            end_wait: WALK_END_WAIT,
+        }
+    }
+}
+
+/// Parallel work-stealing batch closure walk driver over [`AffinityScheduler`],
+/// [`WorkerProcsRelay`], and [`ActiveWorkerSlots`].
+pub(crate) struct BatchWalkDriver;
+
+impl BatchWalkDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batch walk driver over cx, clock, source, shared front, procs, config, progress, host, and allocators"
+    )]
+    pub(crate) fn run<S, H>(
+        cx: &Cx,
+        clock: &Clock,
+        source: &S,
+        shared_front: &SharedLazyFrontHandle,
+        procs: Procs<'_>,
+        config: BatchWalkConfig,
+        next_row: &mut usize,
+        progress: WalkProgress<'_>,
+        host: &mut H,
+        alloc: Alloc<'_>,
+        heap: &'static Heap,
+    ) -> Result<(), H::Error>
+    where
+        S: WorkerSource,
+        H: BatchWalkHost<S::Grant, S::PendingBatch>,
+    {
+        let shared = heap.shared();
+        let pool_clock = PoolClock::Bstd(clock);
+        let max_workers = config.worker_budget.min(MAX_WORKERS);
+        let mut reporter = ProgressReporter::new(progress, clock);
+        let started_ns = pool_clock.now_ns();
+
+        if max_workers == 0 {
+            let slots = ActiveWorkerSlots::new_in(1, reporter.is_active(), shared);
+            while *next_row < host.total_rows() {
+                let row = *next_row;
+                *next_row += 1;
+                let now_ms = if slots.is_enabled() { reporter.now_ms(clock) } else { 0 };
+                slots.begin(0, row, now_ms);
+                reporter.maybe_report(
+                    clock,
+                    &slots,
+                    host.done_rows(),
+                    host.total_rows(),
+                    1,
+                    |r, out| host.format_row_label(r, out),
+                );
+                let step = host.run_serial_row(row);
+                slots.end(0);
+                step?;
+            }
+            return Ok(());
+        }
+
+        let per_worker = config.per_worker_in_flight.max(1);
+        let inbox_cap = NonZeroUsize::new(per_worker.saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
+        let done_cap = NonZeroUsize::new(max_workers.saturating_mul(per_worker).max(16))
+            .unwrap_or(NonZeroUsize::MIN);
+        let mut inboxes: Vec<OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>, SharedAlloc<'static>> =
+            Vec::with_capacity_in(max_workers, shared);
+        for _ in 0..max_workers {
+            inboxes.push(owned("blaze code_pool: walk worker inbox", inbox_cap, shared));
+        }
+        let done_ch =
+            owned::<WorkerDone<S::PendingBatch>, _>("blaze code_pool: walk done", done_cap, shared);
+        let procs_relay = WorkerProcsRelay::new(max_workers, shared);
+        let procs_side = ProcsSide::of(procs);
+        let active_slots = ActiveWorkerSlots::new_in(max_workers, reporter.is_active(), shared);
+
+        let scope = cx.scope();
+        let mut tasks = Vec::with_capacity_in(max_workers, heap.alloc());
+        for worker_id in 0..max_workers {
+            let Some(jobs_ref) = inboxes.get(worker_id) else {
+                break;
+            };
+            let done_ref = &done_ch;
+            let relay_ref = &procs_relay;
+            let slots_ref = &active_slots;
+            let hand_wait = config.hand_wait;
+            let collect_sizes = config.collect_sizes;
+            let enrich_refusals = config.enrich_refusals;
+            match scope.must_overlap("blaze code_pool: walk worker", WORKER_SCRATCH, move |wcx| {
+                run_walk_worker_loop(
+                    worker_id,
+                    worker_id,
+                    wcx,
+                    pool_clock,
+                    started_ns,
+                    hand_wait,
+                    source,
+                    shared_front,
+                    procs_side,
+                    relay_ref,
+                    jobs_ref,
+                    done_ref,
+                    Some(slots_ref),
+                    collect_sizes,
+                    enrich_refusals,
+                    heap,
+                )
+            }) {
+                Ok(task) => tasks.push(task),
+                Err(_) => break,
+            }
+        }
+
+        let active_workers = tasks.len();
+        let run_res: Result<(), H::Error> = (|| {
+            if active_workers == 0 {
+                let inline_slots = ActiveWorkerSlots::new_in(1, reporter.is_active(), shared);
+                while *next_row < host.total_rows() {
+                    let row = *next_row;
+                    *next_row += 1;
+                    let now_ms =
+                        if inline_slots.is_enabled() { reporter.now_ms(clock) } else { 0 };
+                    inline_slots.begin(0, row, now_ms);
+                    reporter.maybe_report(
+                        clock,
+                        &inline_slots,
+                        host.done_rows(),
+                        host.total_rows(),
+                        1,
+                        |r, out| host.format_row_label(r, out),
+                    );
+                    let step = host.run_serial_row(row);
+                    inline_slots.end(0);
+                    step?;
+                }
+                return Ok(());
+            }
+
+            let max_queued = active_workers.saturating_mul(config.max_queued_per_worker).max(1);
+            let mut scheduler: AffinityScheduler<'_, CompileRequest<S::Grant>> =
+                AffinityScheduler::new_in(active_workers, per_worker, config.steal_low_water, alloc);
+            let max_in_flight = scheduler.max_in_flight();
+            let drain_burst = active_workers.max(8);
+
+            let send_job = |worker: usize,
+                            job: CompileRequest<S::Grant>,
+                            inboxes: &[OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>],
+                            host: &H|
+             -> Result<(), H::Error> {
+                let row = job.row;
+                let by = cx.until(pool_clock.deadline_after(config.hand_wait));
+                let sending = by.span("blaze code_pool: dispatch walk job");
+                let closed = match inboxes.get(worker) {
+                    Some(ch) => ch.send(&sending, job).is_err(),
+                    None => true,
+                };
+                if closed {
+                    return Err(host.infra_error(format_args!(
+                        "code_pool walk worker {worker} inbox closed while dispatching row {row}"
+                    )));
+                }
+                Ok(())
+            };
+
+            while *next_row < host.total_rows()
+                || scheduler.in_flight() > 0
+                || scheduler.queued() > 0
+            {
+                if let Err(err) =
+                    procs_relay.poll_coordinator(cx, pool_clock, config.hand_wait, procs)
+                {
+                    return Err(host.infra_error(format_args!("{err}")));
+                }
+                host.poll_coordinator(cx);
+                reporter.maybe_report(
+                    clock,
+                    &active_slots,
+                    host.done_rows(),
+                    host.total_rows(),
+                    scheduler.in_flight(),
+                    |r, out| host.format_row_label(r, out),
+                );
+
+                let mut drained = 0usize;
+                while drained < drain_burst {
+                    let Ok(done) = done_ch.try_recv() else { break };
+                    drained += 1;
+                    scheduler.on_complete(done.worker);
+                    while let Some(job) = scheduler.next_dispatch_for(done.worker) {
+                        send_job(done.worker, job, inboxes.as_slice(), host)?;
+                    }
+                    host.finish_row(done.outcome)?;
+                }
+                while let Some((worker, job)) = scheduler.next_refill() {
+                    send_job(worker, job, inboxes.as_slice(), host)?;
+                }
+
+                while *next_row < host.total_rows()
+                    && scheduler.in_flight() < max_in_flight
+                    && scheduler.queued() < max_queued
+                {
+                    let row = *next_row;
+                    *next_row += 1;
+                    match host.begin_row(row)? {
+                        BatchWalkBegin::Done => {}
+                        BatchWalkBegin::Dispatch(job) => {
+                            let tabled = job.order.tabled;
+                            if let Some((target_worker, dispatch_job)) =
+                                scheduler.enqueue(tabled, job)
+                            {
+                                send_job(target_worker, dispatch_job, inboxes.as_slice(), host)?;
+                            }
+                        }
+                    }
+                }
+                while let Some((worker, job)) = scheduler.next_refill() {
+                    send_job(worker, job, inboxes.as_slice(), host)?;
+                }
+
+                if scheduler.in_flight() > 0
+                    && (*next_row >= host.total_rows()
+                        || scheduler.in_flight() >= max_in_flight
+                        || scheduler.queued() >= max_queued)
+                {
+                    if cx.check().is_err() {
+                        return Err(host.infra_error(format_args!(
+                            "code_pool walk cancelled while waiting for workers"
+                        )));
+                    }
+                    let slice_cx = cx.until(pool_clock.deadline_after(config.recv_slice));
+                    match done_ch.recv(&slice_cx) {
+                        Ok(done) => {
+                            scheduler.on_complete(done.worker);
+                            while let Some(job) = scheduler.next_dispatch_for(done.worker) {
+                                send_job(done.worker, job, inboxes.as_slice(), host)?;
+                            }
+                            host.finish_row(done.outcome)?;
+                            while let Some((worker, job)) = scheduler.next_refill() {
+                                send_job(worker, job, inboxes.as_slice(), host)?;
+                            }
+                        }
+                        Err(RecvError::Stopped { .. } | RecvError::Empty { .. }) => {}
+                        Err(RecvError::Closed { .. }) => {
+                            let in_flight = scheduler.in_flight();
+                            return Err(host.infra_error(format_args!(
+                                "code_pool walk done channel closed with {in_flight} jobs in flight"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        for ch in inboxes.iter() {
+            ch.close();
+            while ch.try_recv().is_ok() {}
+        }
+        done_ch.close();
+        procs_relay.close();
+        while done_ch.try_recv().is_ok() {}
+        let ending = cx.until(pool_clock.deadline_after(config.end_wait));
+        for task in tasks {
+            let _ = task.join(&ending);
+        }
+        let _ = scope.join(&ending);
+        run_res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter 2: `TieredJitDriver` (`JitScheduler` + affinity — `own_process`)
+// ---------------------------------------------------------------------------
+
+/// Sans-IO adapter coupling [`JitScheduler`] with deterministic `ItemKey` worker affinity.
+pub(crate) struct TieredJitScheduler<'a> {
+    inner: JitScheduler<'a>,
+    config: JitConfig,
+}
+
+impl<'a> TieredJitScheduler<'a> {
+    pub(crate) fn new(config: JitConfig, alloc: Alloc<'a>) -> Result<Self, JitSchedError> {
+        let inner = JitScheduler::new(config, alloc)?;
+        Ok(Self { inner, config })
+    }
+
+    #[inline]
+    pub(crate) fn config(&self) -> JitConfig {
+        self.config
+    }
+
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        event: JitEvent,
+        out: &mut AVec<'_, JitEffect>,
+    ) -> Result<(), JitSchedError> {
+        self.inner.step(event, out)
+    }
+
+    #[inline]
+    pub(crate) fn has_inflight(&self) -> bool {
+        self.inner.has_inflight()
+    }
+
+    #[inline]
+    pub(crate) fn tier_up_inflight(&self) -> usize {
+        self.inner.tier_up_inflight()
+    }
+
+    #[inline]
+    pub(crate) fn next_deadline(&self) -> Option<Nanos> {
+        self.inner.next_deadline()
+    }
+
+    /// Preferred Tier-0 worker id for `tabled` (routes sibling monomorphizations to one warm epoch).
+    #[inline]
+    pub(crate) fn home_compile_worker(&self, tabled: ItemKey) -> JitWorkerId {
+        let idx = item_home_worker(tabled, self.config.compile_workers as usize);
+        JitWorkerId(u32::try_from(idx).unwrap_or(0))
+    }
+
+    /// Preferred Tier-1 SOTA worker id for `tabled` (`None` if Tier-1 pool is disabled).
+    #[inline]
+    pub(crate) fn home_tier_up_worker(&self, tabled: ItemKey) -> Option<TierUpWorkerId> {
+        if self.config.tier_up_workers == 0 {
+            return None;
+        }
+        let idx = item_home_worker(tabled, self.config.tier_up_workers as usize);
+        Some(TierUpWorkerId(u32::try_from(idx).unwrap_or(0)))
+    }
+}
+
+/// Typed coordinator-side failure of [`TieredJitPool`].
+#[derive(Debug)]
+pub(crate) enum TieredJitError {
+    NoCompileWorkers { wanted: usize, scope_workers: u32 },
+    Procs(ProcsRelayError),
+    HandOff { channel: &'static str, worker: usize, why: String<SharedAlloc<'static>> },
+}
+
+impl fmt::Display for TieredJitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TieredJitError::NoCompileWorkers { wanted, scope_workers } => write!(
+                f,
+                "code_pool tiered JIT pool spawned 0 Tier-0 workers (wanted {wanted}, scope workers {scope_workers})"
+            ),
+            TieredJitError::Procs(err) => fmt::Display::fmt(err, f),
+            TieredJitError::HandOff { channel, worker, why } => write!(
+                f,
+                "code_pool tiered JIT hand-off to worker {worker} on `{channel}` failed: {why}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for TieredJitError {}
+
+struct TieredJitChannels<'t, G, B> {
+    compile_inboxes: Vec<OwnedChan<CompileRequest<G>, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    compile_done: OwnedChan<WorkerDone<B>, SharedAlloc<'static>>,
+    tier_up_inboxes:
+        Vec<OwnedChan<TierUpWork<'t, G>, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    tier_up_done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    procs_relay: WorkerProcsRelay,
+}
+
+impl<G, B> TieredJitChannels<'_, G, B> {
+    fn close(&self) {
+        for ch in self.compile_inboxes.iter() {
+            ch.close();
+        }
+        self.compile_done.close();
+        for ch in self.tier_up_inboxes.iter() {
+            ch.close();
+        }
+        self.tier_up_done.close();
+        self.procs_relay.close();
+    }
+
+    fn drain(&self) -> usize {
+        let mut dropped = 0usize;
+        for ch in self.compile_inboxes.iter() {
+            while ch.try_recv().is_ok() {
+                dropped += 1;
+            }
+        }
+        while self.compile_done.try_recv().is_ok() {
+            dropped += 1;
+        }
+        for ch in self.tier_up_inboxes.iter() {
+            while ch.try_recv().is_ok() {
+                dropped += 1;
+            }
+        }
+        while self.tier_up_done.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
+    }
+}
+
+/// Live handle to a spawned tiered JIT worker pool (affinity-routed Tier-0 workers + persistent
+/// per-epoch Tier-1 SOTA workers + shared [`WorkerProcsRelay`]).
+///
+/// Closes all channels on `Drop` so early return or panic unwind never deadlocks worker tasks.
+pub(crate) struct TieredJitPool<'s, 'n, 't, G, B> {
+    cx: &'s Cx,
+    clock: PoolClock<'s>,
+    hand_wait: Duration,
+    procs: Procs<'n>,
+    shared: SharedAlloc<'static>,
+    channels: Arc<TieredJitChannels<'t, G, B>, SharedAlloc<'static>>,
+    compile_spawned: usize,
+    tier_up_spawned: usize,
+    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+}
+
+impl<G, B> Drop for TieredJitPool<'_, '_, '_, G, B> {
+    fn drop(&mut self) {
+        self.channels.close();
+    }
+}
+
+impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
+    #[inline]
+    pub(crate) fn compile_workers(&self) -> usize {
+        self.compile_spawned
+    }
+
+    #[inline]
+    pub(crate) fn tier_up_workers(&self) -> usize {
+        self.tier_up_spawned
+    }
+
+    /// Non-blockingly answers any pending worker proc-macro runner asks on the coordinator thread.
+    pub(crate) fn serve_procs(&self) -> Result<usize, TieredJitError> {
+        self.channels
+            .procs_relay
+            .poll_coordinator(self.cx, self.clock, self.hand_wait, self.procs)
+            .map_err(TieredJitError::Procs)
+    }
+
+    /// Dispatches one Tier-0 [`CompileRequest`] onto worker `worker` (bounded by `hand_wait`).
+    pub(crate) fn dispatch_compile(
+        &self,
+        worker: JitWorkerId,
+        req: CompileRequest<G>,
+    ) -> Result<(), TieredJitError> {
+        if self.compile_spawned == 0 {
+            return Err(TieredJitError::NoCompileWorkers { wanted: 1, scope_workers: 0 });
+        }
+        let slot = (worker.0 as usize) % self.compile_spawned;
+        let Some(ch) = self.channels.compile_inboxes.get(slot) else {
+            return Err(TieredJitError::HandOff {
+                channel: "compile_inbox",
+                worker: slot,
+                why: shared_fmt(format_args!("worker slot {slot} out of range"), self.shared),
+            });
+        };
+        let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
+        let handing = by.span("blaze code_pool: hand Tier-0 compile request");
+        ch.send(&handing, req).map_err(|err| self.hand_off_err(ch.name(), slot, err))
+    }
+
+    /// Non-blockingly receives one completed Tier-0 `(JitWorkerId, CompileOutcome<B>)`.
+    pub(crate) fn try_recv_compile(&self) -> Option<(JitWorkerId, CompileOutcome<B>)> {
+        self.channels.compile_done.try_recv().ok().map(|done| {
+            (JitWorkerId(u32::try_from(done.worker).unwrap_or(0)), done.outcome)
+        })
+    }
+
+    /// Dispatches one Tier-1 SOTA [`TierUpWork`] onto persistent worker `worker`.
+    /// Returns `Ok(false)` when no Tier-1 workers were spawned.
+    pub(crate) fn dispatch_tier_up(
+        &self,
+        worker: TierUpWorkerId,
+        work: TierUpWork<'t, G>,
+    ) -> Result<bool, TieredJitError> {
+        if self.tier_up_spawned == 0 {
+            return Ok(false);
+        }
+        let slot = (worker.0 as usize) % self.tier_up_spawned;
+        let Some(ch) = self.channels.tier_up_inboxes.get(slot) else {
+            return Err(TieredJitError::HandOff {
+                channel: "tier_up_inbox",
+                worker: slot,
+                why: shared_fmt(format_args!("tier-up worker slot {slot} out of range"), self.shared),
+            });
+        };
+        let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
+        let handing = by.span("blaze code_pool: hand Tier-1 SOTA request");
+        ch.send(&handing, work).map_err(|err| self.hand_off_err(ch.name(), slot, err))?;
+        Ok(true)
+    }
+
+    /// Non-blockingly receives one completed Tier-1 [`TierUpOutcome`].
+    pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
+        self.channels.tier_up_done.try_recv().ok()
+    }
+
+    /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
+    /// of unconsumed messages drained.
+    pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
+        self.channels.close();
+        let ending = self.cx.until(self.clock.deadline_after(end_wait));
+        let mut first_err: Option<TaskError> = None;
+        for task in self.tasks.drain(..) {
+            if let Err(err) = task.join(&ending)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        let dropped = self.channels.drain();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(dropped),
+        }
+    }
+
+    fn hand_off_err<T>(&self, channel: &'static str, worker: usize, err: SendError<T>) -> TieredJitError {
+        let why = match err {
+            SendError::Closed(_) => shared_fmt(format_args!("channel closed"), self.shared),
+            SendError::Full { .. } => shared_fmt(format_args!("channel full"), self.shared),
+            SendError::Stopped { stopped, .. } => {
+                shared_fmt(format_args!("bounded send stopped ({stopped})"), self.shared)
+            }
+        };
+        TieredJitError::HandOff { channel, worker, why }
+    }
+}
+
+/// Spawns a live [`TieredJitPool`] on `scope`.
+pub(crate) struct TieredJitDriver;
+
+impl TieredJitDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawns Tier-0 and persistent Tier-1 SOTA workers over scope, source, shared front, arena, and config"
+    )]
+    pub(crate) fn start<'s, 'p, 'n, 't, S>(
+        cx: &'s Cx,
+        scope: &'s Scope<'p>,
+        clock: PoolClock<'s>,
+        source: &'s S,
+        shared_front: &'s SharedLazyFrontHandle,
+        procs: Procs<'n>,
+        config: JitConfig,
+        tier_arena: &'t Arena,
+        machine: ExportLtoMachine,
+        collect_sizes: bool,
+        heap: &'static Heap,
+    ) -> Result<TieredJitPool<'s, 'n, 't, S::Grant, S::PendingBatch>, TieredJitError>
+    where
+        S: WorkerSource + 's,
+        'n: 's,
+        't: 's,
+    {
+        let shared = heap.shared();
+        let compile_want = (config.compile_workers as usize).clamp(1, MAX_WORKERS);
+        let tier_up_want = (config.tier_up_workers as usize).min(MAX_WORKERS);
+        let total_slots = compile_want.saturating_add(tier_up_want).max(1);
+
+        let inbox_cap = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
+        let compile_done_cap =
+            NonZeroUsize::new(compile_want.saturating_mul(4).max(16)).unwrap_or(NonZeroUsize::MIN);
+        let tier_done_cap = NonZeroUsize::new(tier_up_want.saturating_mul(4).max(16))
+            .unwrap_or(NonZeroUsize::MIN);
+
+        let mut compile_inboxes = Vec::with_capacity_in(compile_want, shared);
+        for _ in 0..compile_want {
+            compile_inboxes.push(owned("blaze code_pool: Tier-0 inbox", inbox_cap, shared));
+        }
+        let mut tier_up_inboxes = Vec::with_capacity_in(tier_up_want, shared);
+        for _ in 0..tier_up_want {
+            tier_up_inboxes.push(owned("blaze code_pool: Tier-1 SOTA inbox", inbox_cap, shared));
+        }
+        let channels = Arc::new_in(
+            TieredJitChannels {
+                compile_inboxes,
+                compile_done: owned("blaze code_pool: Tier-0 done", compile_done_cap, shared),
+                tier_up_inboxes,
+                tier_up_done: owned("blaze code_pool: Tier-1 SOTA done", tier_done_cap, shared),
+                procs_relay: WorkerProcsRelay::new(total_slots, shared),
+            },
+            shared,
+        );
+
+        let procs_side = ProcsSide::of(procs);
+        let started_ns = clock.now_ns();
+        let hand_wait = INTERACTIVE_HAND_WAIT;
+        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> =
+            Vec::with_capacity_in(total_slots, heap.alloc());
+
+        let mut compile_spawned = 0usize;
+        for w in 0..compile_want {
+            let chans = Arc::clone(&channels);
+            match scope.must_overlap("blaze code_pool: Tier-0 JIT worker", WORKER_SCRATCH, move |wcx| {
+                let inbox = &chans.compile_inboxes[w];
+                run_walk_worker_loop(
+                    w,
+                    w,
+                    wcx,
+                    clock,
+                    started_ns,
+                    hand_wait,
+                    source,
+                    shared_front,
+                    procs_side,
+                    &chans.procs_relay,
+                    inbox,
+                    &chans.compile_done,
+                    None,
+                    collect_sizes,
+                    true,
+                    heap,
+                )
+            }) {
+                Ok(task) => {
+                    tasks.push(task);
+                    compile_spawned += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if compile_spawned == 0 {
+            channels.close();
+            return Err(TieredJitError::NoCompileWorkers {
+                wanted: compile_want,
+                scope_workers: scope.workers(),
+            });
+        }
+
+        let mut tier_up_spawned = 0usize;
+        for tw in 0..tier_up_want {
+            let chans = Arc::clone(&channels);
+            let relay_slot = compile_want.saturating_add(tw);
+            let worker_id = TierUpWorkerId(u32::try_from(tw).unwrap_or(0));
+            match scope.must_overlap(
+                "blaze code_pool: Tier-1 SOTA worker",
+                WORKER_SCRATCH,
+                move |wcx| {
+                    let inbox = &chans.tier_up_inboxes[tw];
+                    run_tier_up_worker_loop(
+                        worker_id,
+                        relay_slot,
+                        wcx,
+                        clock,
+                        source,
+                        shared_front,
+                        procs_side,
+                        &chans.procs_relay,
+                        inbox,
+                        &chans.tier_up_done,
+                        tier_arena,
+                        machine,
+                        heap,
+                    )
+                },
+            ) {
+                Ok(task) => {
+                    tasks.push(task);
+                    tier_up_spawned += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        Ok(TieredJitPool {
+            cx,
+            clock,
+            hand_wait,
+            procs,
+            shared,
+            channels,
+            compile_spawned,
+            tier_up_spawned,
+            tasks,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter 3: `MultiSuiteDriver` (`PoolRelay` + `SuiteId` — `test_drive` & `test_bins`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`MultiSuiteDriver::start`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MultiSuiteConfig {
+    pub children: usize,
+    pub workers: usize,
+    pub hash_seed: u64,
+    pub code_wait: Duration,
+    pub most_asks: usize,
+    pub most_kept: usize,
+    pub hand_wait: Duration,
+}
+
+impl MultiSuiteConfig {
+    pub(crate) const fn new(children: usize, workers: usize, hash_seed: u64) -> Self {
+        Self {
+            children,
+            workers,
+            hash_seed,
+            code_wait: SUITE_CODE_WAIT,
+            most_asks: SUITE_MOST_ASKS,
+            most_kept: SUITE_MOST_KEPT,
+            hand_wait: INTERACTIVE_HAND_WAIT,
+        }
+    }
+}
+
+/// Typed coordinator-side error of [`MultiSuitePool`].
+#[derive(Debug)]
+pub(crate) enum MultiSuiteError {
+    Relay(RelayError),
+    Procs(ProcsRelayError),
+    NoWorkers { have: u32 },
+    HandOff { chan: &'static str, worker: usize, why: &'static str },
+}
+
+impl fmt::Display for MultiSuiteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MultiSuiteError::Relay(err) => fmt::Display::fmt(err, f),
+            MultiSuiteError::Procs(err) => fmt::Display::fmt(err, f),
+            MultiSuiteError::NoWorkers { have } => write!(
+                f,
+                "code_pool multi-suite pool needs at least one worker beside coordinator (scope has {have})"
+            ),
+            MultiSuiteError::HandOff { chan, worker, why } => write!(
+                f,
+                "code_pool multi-suite worker {worker} channel `{chan}` {why}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for MultiSuiteError {}
+
+struct MultiSuiteChannels {
+    inboxes: Vec<OwnedChan<SuiteRequest, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    done: OwnedChan<SuiteDone, SharedAlloc<'static>>,
+    procs_relay: WorkerProcsRelay,
+}
+
+impl MultiSuiteChannels {
+    fn new(count: usize, shared: SharedAlloc<'static>) -> Self {
+        let cap = count.clamp(1, MAX_WORKERS);
+        let cap_nz = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
+        let mut inboxes = Vec::with_capacity_in(cap, shared);
+        for _ in 0..cap {
+            inboxes.push(owned("blaze code_pool: suite worker inbox", NonZeroUsize::MIN, shared));
+        }
+        Self {
+            inboxes,
+            done: owned("blaze code_pool: suite workers done", cap_nz, shared),
+            procs_relay: WorkerProcsRelay::new(cap, shared),
+        }
+    }
+
+    fn close(&self) {
+        for ch in self.inboxes.iter() {
+            ch.close();
+        }
+        self.done.close();
+        self.procs_relay.close();
+    }
+
+    fn drain(&self) -> usize {
+        let mut dropped = 0usize;
+        while self.done.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
+    }
+}
+
+/// Live multi-suite code worker pool uniting `test_drive` test children and `test_bins`
+/// `CARGO_BIN_EXE_*` helper binary suites over a single [`PoolRelay`] and worker set.
+///
+/// Closes all channels on `Drop` so early return or panic unwind never deadlocks worker tasks.
+pub(crate) struct MultiSuitePool<'s, 'n> {
+    cx: &'s Cx,
+    clock: PoolClock<'s>,
+    hand_wait: Duration,
+    procs: Procs<'n>,
+    worker_count: usize,
+    channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
+    relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal>>,
+    entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
+    child_key: RefCell<SVec<'static, Option<EngineCodeKey>>>,
+    fault: Cell<Option<RelayError>>,
+    tasks: Vec<Task<'s, ()>, Alloc<'static>>,
+}
+
+impl Drop for MultiSuitePool<'_, '_> {
+    fn drop(&mut self) {
+        self.channels.close();
+    }
+}
+
+impl<'s, 'n> MultiSuitePool<'s, 'n> {
+    #[inline]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    #[inline]
+    fn now_time(&self) -> Time {
+        Time(self.clock.now_ns())
+    }
+
+    /// Non-blockingly pumps worker proc-macro runner asks, completed entries, relay deadlines, and
+    /// queued dispatches. Returns `true` if at least one finished entry was drained.
+    pub(crate) fn pump(&self) -> Result<bool, MultiSuiteError> {
+        if let Some(fault) = self.fault.take() {
+            return Err(MultiSuiteError::Relay(fault));
+        }
+        self.channels
+            .procs_relay
+            .poll_coordinator(self.cx, self.clock, PROCS_HAND_WAIT, self.procs)
+            .map_err(MultiSuiteError::Procs)?;
+
+        let now = self.now_time();
+        let mut relay = self.relay.borrow_mut();
+        let mut drained = false;
+        while let Ok((worker, result)) = self.channels.done.try_recv() {
+            drained = true;
+            match result {
+                Ok(bytes) => relay.made(now, worker, bytes),
+                Err(why) => relay.refused(now, worker, why),
+            }
+            .map_err(MultiSuiteError::Relay)?;
+        }
+        relay.tick(now).map_err(MultiSuiteError::Relay)?;
+        while let Some((worker, key, job)) = relay.job() {
+            if let Some(slot) = self.entry_suite.borrow_mut().get_mut(&key) {
+                *slot = job.suite;
+            }
+            self.give_job(worker, job)?;
+        }
+        Ok(drained)
+    }
+
+    fn give_job(&self, worker: Worker, job: SuiteRequest) -> Result<(), MultiSuiteError> {
+        let chan = "blaze code_pool: suite worker inbox";
+        let Some(inbox) =
+            self.channels.inboxes.get(worker.0).filter(|_| worker.0 < self.worker_count)
+        else {
+            return Err(MultiSuiteError::HandOff {
+                chan,
+                worker: worker.0,
+                why: "does not exist",
+            });
+        };
+        let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
+        let handing = by.span("blaze code_pool: hand multi-suite make");
+        match inbox.send(&handing, job) {
+            Ok(()) => Ok(()),
+            Err(SendError::Closed(_)) => {
+                Err(MultiSuiteError::HandOff { chan, worker: worker.0, why: "was closed" })
+            }
+            Err(SendError::Full { .. }) => {
+                Err(MultiSuiteError::HandOff { chan, worker: worker.0, why: "had no room" })
+            }
+            Err(SendError::Stopped { .. }) => Err(MultiSuiteError::HandOff {
+                chan,
+                worker: worker.0,
+                why: "stopped its hand-over (hand_wait)",
+            }),
+        }
+    }
+
+    /// Child `child` asks for `key` (`None`: unkeyed, private to `child`), compiled via `job`.
+    pub(crate) fn ask(
+        &self,
+        child: Child,
+        key: Option<CodeKey>,
+        job: SuiteRequest,
+    ) -> Result<(), MultiSuiteError> {
+        let engine_key = key.map(|k| EngineCodeKey(k.0));
+        let suite = job.suite;
+        self.relay
+            .borrow_mut()
+            .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
+            .map_err(MultiSuiteError::Relay)?;
+        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
+            *slot = engine_key;
+        }
+        if let Some(ek) = engine_key {
+            self.entry_suite.borrow_mut().entry(ek).or_insert(suite);
+        }
+        let _ = self.pump()?;
+        Ok(())
+    }
+
+    /// Consumes `child`'s ready answer (if any), passing its producing `SuiteId` for keyed entries.
+    pub(crate) fn answer<R>(
+        &self,
+        child: Child,
+        with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal>) -> R,
+    ) -> Result<Option<R>, MultiSuiteError> {
+        let producer = self
+            .child_key
+            .borrow()
+            .get(child.0)
+            .copied()
+            .flatten()
+            .and_then(|key| self.entry_suite.borrow().get(&key).copied());
+        let answered = self
+            .relay
+            .borrow_mut()
+            .answer(child, |reply| with(producer, reply))
+            .map_err(MultiSuiteError::Relay)?;
+        if answered.is_some()
+            && let Some(slot) = self.child_key.borrow_mut().get_mut(child.0)
+        {
+            *slot = None;
+        }
+        Ok(answered)
+    }
+
+    /// Notifies the relay that `child` exited and withdraws any open ask.
+    pub(crate) fn exited(&self, child: Child) -> Result<(), MultiSuiteError> {
+        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
+            *slot = None;
+        }
+        self.relay.borrow_mut().exited(self.now_time(), child).map_err(MultiSuiteError::Relay)
+    }
+
+    /// Creates a RAII [`SuiteAsker`] guard that withdraws `child` on drop.
+    #[inline]
+    pub(crate) fn asker(&self, child: Child) -> SuiteAsker<'_, 's, 'n> {
+        SuiteAsker { pool: self, child }
+    }
+
+    /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
+    /// of unconsumed replies drained.
+    pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
+        self.channels.close();
+        let ending = self.cx.until(self.clock.deadline_after(end_wait));
+        let mut first_err: Option<TaskError> = None;
+        for task in self.tasks.drain(..) {
+            if let Err(err) = task.join(&ending)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        let dropped = self.channels.drain();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(dropped),
+        }
+    }
+}
+
+/// RAII child-lifetime guard for [`MultiSuitePool`]: notifies the relay on drop so no ended
+/// child ever leaves an open ask behind (Rule 3).
+pub(crate) struct SuiteAsker<'r, 's, 'n> {
+    pool: &'r MultiSuitePool<'s, 'n>,
+    child: Child,
+}
+
+impl Drop for SuiteAsker<'_, '_, '_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.pool.child_key.borrow_mut().get_mut(self.child.0) {
+            *slot = None;
+        }
+        if let Err(fault) = self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
+            && self.pool.fault.get().is_none()
+        {
+            self.pool.fault.set(Some(fault));
+        }
+    }
+}
+
+/// Spawns a live [`MultiSuitePool`] on `scope`.
+pub(crate) struct MultiSuiteDriver;
+
+impl MultiSuiteDriver {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawns multi-suite worker pool over scope, suites slice, typed lookup, root dir, procs, and config"
+    )]
+    pub(crate) fn start<'s, 'p, 'n, 't>(
+        cx: &'s Cx,
+        scope: &'s Scope<'p>,
+        clock: PoolClock<'s>,
+        root: &'s Dir<ReadWrite>,
+        suites: &'s [Option<SuiteSource<'s>>],
+        typed: SyncTypedFrom<'t>,
+        procs: Procs<'n>,
+        config: MultiSuiteConfig,
+        heap: &'static Heap,
+    ) -> Result<MultiSuitePool<'s, 'n>, MultiSuiteError>
+    where
+        'n: 's,
+        't: 's,
+    {
+        let shared = heap.shared();
+        let want_workers = config.workers.clamp(1, MAX_WORKERS);
+        let channels = Arc::new_in(MultiSuiteChannels::new(want_workers, shared), shared);
+        let procs_side = ProcsSide::of(procs);
+        let hand_wait = config.hand_wait;
+
+        let mut tasks: Vec<Task<'s, ()>, Alloc<'static>> =
+            Vec::with_capacity_in(want_workers, heap.alloc());
+        for w in 0..want_workers {
+            let chans = Arc::clone(&channels);
+            match scope.must_overlap(
+                "blaze code_pool: multi-suite worker",
+                WORKER_SCRATCH,
+                move |wcx| {
+                    let inbox = &chans.inboxes[w];
+                    run_suite_worker_loop(
+                        Worker(w),
+                        wcx,
+                        clock,
+                        hand_wait,
+                        root,
+                        suites,
+                        typed,
+                        procs_side,
+                        &chans.procs_relay,
+                        inbox,
+                        &chans.done,
+                        heap,
+                    )
+                },
+            ) {
+                Ok(task) => tasks.push(task),
+                Err(_) => break,
+            }
+        }
+
+        let worker_count = tasks.len();
+        if worker_count == 0 {
+            channels.close();
+            return Err(MultiSuiteError::NoWorkers { have: scope.workers() });
+        }
+
+        let opts = code_relay::Options {
+            alloc: shared,
+            hash_seed: config.hash_seed,
+            children: config.children,
+            workers: worker_count,
+            asks: config.most_asks,
+            deadline: Time(u64::MAX),
+            code_wait: u64::try_from(config.code_wait.as_nanos()).unwrap_or(u64::MAX),
+            most_bytes: config.most_kept,
+        };
+        let relay = match PoolRelay::new(Time(clock.now_ns()), opts) {
+            Ok(relay) => relay,
+            Err(err) => {
+                channels.close();
+                let ending = cx.until(clock.deadline_after(INTERACTIVE_HAND_WAIT));
+                for task in tasks {
+                    let _ = task.join(&ending);
+                }
+                return Err(MultiSuiteError::Relay(err));
+            }
+        };
+        let mut child_key = SVec::with_capacity_in(config.children, shared);
+        child_key.resize(config.children, None);
+
+        Ok(MultiSuitePool {
+            cx,
+            clock,
+            hand_wait,
+            procs,
+            worker_count,
+            channels,
+            relay: RefCell::new(relay),
+            entry_suite: RefCell::new(SMap::new_in(shared)),
+            child_key: RefCell::new(child_key),
+            fault: Cell::new(None),
+            tasks,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::heap;
+    use blaze_run::first_call::Symbol as RunSymbol;
+    use blaze_run::jit_sched::{JobClass, RunId, Waiter};
+    use blaze_run::ThreadId;
+
+    use super::*;
+
+    #[test]
+    fn item_home_worker_is_deterministic_and_bounded() {
+        let key = ItemKey(0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0);
+        let h1 = item_home_worker(key, 8);
+        let h2 = item_home_worker(key, 8);
+        assert_eq!(h1, h2);
+        assert!(h1 < 8);
+        assert_eq!(item_home_worker(key, 0), 0);
+    }
+
+    #[test]
+    fn tiered_jit_scheduler_reserves_demand_worker_and_routes_affinity() {
+        let alloc = heap().alloc();
+        let cfg = JitConfig::new(2, 1, Nanos(10_000_000_000));
+        let mut sched = TieredJitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+
+        // Speculative work may occupy at most 1 of 2 workers (1 reserved for Demand).
+        sched
+            .step(
+                JitEvent::EnqueueSpeculative {
+                    run: RunId(0),
+                    symbol: RunSymbol([1; 32]),
+                    weight: 100,
+                    now: Nanos(1),
+                },
+                &mut effects,
+            )
+            .expect("spec 1");
+        sched
+            .step(
+                JitEvent::EnqueueSpeculative {
+                    run: RunId(0),
+                    symbol: RunSymbol([2; 32]),
+                    weight: 50,
+                    now: Nanos(2),
+                },
+                &mut effects,
+            )
+            .expect("spec 2");
+        let spec_dispatched = effects
+            .iter()
+            .filter(|e| matches!(e, JitEffect::DispatchCompile { class: JobClass::Speculative, .. }))
+            .count();
+        assert_eq!(spec_dispatched, 1, "one worker must stay reserved for Demand");
+
+        effects.clear();
+        sched
+            .step(
+                JitEvent::DemandTrap {
+                    run: RunId(0),
+                    symbol: RunSymbol([3; 32]),
+                    waiter: Waiter {
+                        run: RunId(0),
+                        thread: ThreadId(0),
+                        slot: None,
+                        asked_at: Nanos(3),
+                    },
+                },
+                &mut effects,
+            )
+            .expect("demand");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, JitEffect::DispatchCompile { class: JobClass::Demand, .. })),
+            "reserved worker dispatches Demand immediately"
+        );
+        assert!(sched.home_compile_worker(ItemKey(99)).0 < 2);
+        assert_eq!(sched.home_tier_up_worker(ItemKey(99)), Some(TierUpWorkerId(0)));
+    }
+}

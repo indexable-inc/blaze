@@ -2,7 +2,7 @@
 
 //! This module contains types and functions to support formatting specific macros.
 
-use stdx::iter::IterExt;
+use crate::iter::IterExt;
 use std::alloc::Global;
 use core::{fmt, str};
 

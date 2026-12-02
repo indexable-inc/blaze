@@ -100,32 +100,26 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     assert_eq!(clang_major("{}"), Err(PinError::NoVersion));
 }
 
-/// D69 (3): native for build and run; check keeps wasm but for the five that give nothing so.
+/// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving its
+/// closure's `because` unit.
 #[test]
 fn the_mode_decides_the_runner() {
     let native = Runner::Native { because: UnitId(3) };
-    let wasm = crate::native::Closure { runner: Runner::Wasm, no_wasm: None };
+    let pure_script = Runner::Native { because: UnitId(7) };
+    let pure = crate::native::Closure { runner: pure_script, no_wasm: None };
     let spawns = crate::native::Closure { runner: native, no_wasm: None };
     let no_wasm = crate::native::Closure { runner: native, no_wasm: Some(UnitId(3)) };
     assert!(NATIVE_EVERY_MODE.is_sorted());
     assert!(crate::native::NO_WASM_CLASS.is_sorted());
     assert!(crate::native::TOOLCHAIN_CLASS.is_sorted());
     for mode in [Mode::Check, Mode::Build, Mode::Run] {
-        assert_eq!(placement(wasm, mode, "sha3-asm"), Runner::Wasm);
+        assert_eq!(placement(pure, mode, "sha3-asm"), pure_script);
         assert_eq!(placement(spawns, mode, "sha3-asm"), native);
-        // turso's pg_query: bindgen in its closure, native in every mode, by no name.
         assert_eq!(placement(no_wasm, mode, "pg_query"), native);
+        assert_eq!(placement(spawns, mode, "zstd-sys"), native);
+        assert_eq!(placement(spawns, mode, "pg_query"), native);
+        assert_eq!(placement(spawns, mode, "libusb1-sys"), native);
     }
-    assert_eq!(placement(spawns, Mode::Check, "zstd-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "zstd-sys"), native);
-    assert_eq!(placement(spawns, Mode::Run, "zstd-sys"), native);
-    // CONTROL (rule 23): pg_query's name with a closure that compiles to wasm checks as wasm:
-    // the closure's class, not the name, placed it.
-    assert_eq!(placement(spawns, Mode::Check, "pg_query"), Runner::Wasm);
-    // N7: libusb1-sys checks as wasm (no sw_vers there; pkg-config from the pins) and builds
-    // native (its C compile).
-    assert_eq!(placement(spawns, Mode::Check, "libusb1-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "libusb1-sys"), native);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad-field"
+workspace = "../../apps"
 description = "The implicit CAD kernel's bottom (D183): a hash-consed field graph built from named options with exactness in its types, placement kept apart from geometry and parameters quantized before they are keyed; a tape compiler; three interpreters over one tape (points in SIMD with a bit-equal scalar twin, intervals with choices and simplification, forward-mode gradients); and the inspection primitives a model and its checks call (bounds, classify, distance between, section, ray). `no_std`, no `alloc`, no registry package"
 publish = false
 

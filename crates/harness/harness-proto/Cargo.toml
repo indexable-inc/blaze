@@ -1,5 +1,6 @@
 [package]
 name = "harness-proto"
+workspace = "../../../apps"
 description = "The one versioned schema harness's daemon, its clients and its chat logs speak: typed messages and chat events in deterministic CBOR, framed"
 license = "Apache-2.0"
 publish = false

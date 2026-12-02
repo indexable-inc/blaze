@@ -1,5 +1,6 @@
 [package]
 name = "harness-browser"
+workspace = "../../../apps"
 description = "The harness's embedded browser host: CEF's browser process and every helper in one binary; off-screen views drawn by the app over Mach, driven by the kernel over a Unix socket (README.md)"
 license = "Apache-2.0"
 publish = false

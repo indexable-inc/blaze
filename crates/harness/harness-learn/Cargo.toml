@@ -1,5 +1,6 @@
 [package]
 name = "harness-learn"
+workspace = "../../../apps"
 description = "Active learning for the harness app: short lessons, checks, and a memory of what was learned"
 publish = false
 

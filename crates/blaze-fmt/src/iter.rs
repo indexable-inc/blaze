@@ -1,0 +1,190 @@
+//! The iterator adaptors `blaze-fmt` calls that std lacks, moved in when `stdx` was retired
+//! (D172).
+
+use core::cell::Cell;
+use core::fmt::{self, Write as _};
+use std::collections::VecDeque;
+
+/// The adaptors, on every iterator.
+pub(crate) trait IterExt: Iterator {
+    /// The items' `Display` forms with `sep` between them.
+    fn join(&mut self, sep: &str) -> String
+    where
+        Self::Item: fmt::Display,
+    {
+        let mut out = String::new();
+        if let Some(first) = self.next() {
+            write!(out, "{first}").expect("a write to a String does not fail");
+            for item in self {
+                out.push_str(sep);
+                write!(out, "{item}").expect("a write to a String does not fail");
+            }
+        }
+        out
+    }
+
+    /// Displays the items with `sep` between them, without collecting them. It can be
+    /// displayed once: it consumes the iterator.
+    fn format(self, sep: &str) -> Format<'_, Self>
+    where
+        Self: Sized,
+    {
+        Format { sep, iter: Cell::new(Some(self)) }
+    }
+
+    /// As [`IterExt::format`], each item written by `with(item, write)`.
+    fn format_with<F>(self, sep: &str, with: F) -> FormatWith<'_, Self, F>
+    where
+        Self: Sized,
+        F: FnMut(Self::Item, &mut dyn FnMut(&dyn fmt::Display) -> fmt::Result) -> fmt::Result,
+    {
+        FormatWith { sep, inner: Cell::new(Some((self, with))) }
+    }
+
+    /// Pairs of this iterator's and `other`'s items, then the rest of the longer one.
+    fn zip_longest<J: IntoIterator>(self, other: J) -> ZipLongest<Self, J::IntoIter>
+    where
+        Self: Sized,
+    {
+        ZipLongest { a: self, b: other.into_iter() }
+    }
+
+    /// This iterator without its last `n` items.
+    fn dropping_back(mut self, n: usize) -> Self
+    where
+        Self: Sized + DoubleEndedIterator,
+    {
+        for _ in self.by_ref().rev().take(n) {}
+        self
+    }
+}
+
+impl<I: Iterator + ?Sized> IterExt for I {}
+
+/// [`IterExt::format`].
+pub(crate) struct Format<'a, I> {
+    sep: &'a str,
+    iter: Cell<Option<I>>,
+}
+
+impl<I: Iterator<Item: fmt::Display>> fmt::Display for Format<'_, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut iter = self.iter.take().expect("a `Format` is displayed once");
+        if let Some(first) = iter.next() {
+            fmt::Display::fmt(&first, f)?;
+            for item in iter {
+                f.write_str(self.sep)?;
+                fmt::Display::fmt(&item, f)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`IterExt::format_with`].
+pub(crate) struct FormatWith<'a, I, F> {
+    sep: &'a str,
+    inner: Cell<Option<(I, F)>>,
+}
+
+impl<I, F> fmt::Display for FormatWith<'_, I, F>
+where
+    I: Iterator,
+    F: FnMut(I::Item, &mut dyn FnMut(&dyn fmt::Display) -> fmt::Result) -> fmt::Result,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mut iter, mut with) = self.inner.take().expect("a `FormatWith` is displayed once");
+        if let Some(first) = iter.next() {
+            with(first, &mut |shown: &dyn fmt::Display| fmt::Display::fmt(shown, f))?;
+            for item in iter {
+                f.write_str(self.sep)?;
+                with(item, &mut |shown: &dyn fmt::Display| fmt::Display::fmt(shown, f))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An item of [`IterExt::zip_longest`]: from both sides, or from one when the other has ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EitherOrBoth<A, B> {
+    Both(A, B),
+    Left(A),
+    Right(B),
+}
+
+/// [`IterExt::zip_longest`].
+pub(crate) struct ZipLongest<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: Iterator, B: Iterator> Iterator for ZipLongest<A, B> {
+    type Item = EitherOrBoth<A::Item, B::Item>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.a.next(), self.b.next()) {
+            (Some(a), Some(b)) => Some(EitherOrBoth::Both(a, b)),
+            (Some(a), None) => Some(EitherOrBoth::Left(a)),
+            (None, Some(b)) => Some(EitherOrBoth::Right(b)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// An iterator whose items can be peeked at any depth: each [`MultiPeek::peek`] looks one
+/// further ahead, and [`Iterator::next`] takes the first item and resets the depth.
+pub(crate) struct MultiPeek<I: Iterator> {
+    iter: I,
+    ahead: VecDeque<I::Item>,
+    depth: usize,
+}
+
+/// [`MultiPeek`] over `iter`.
+pub(crate) fn multipeek<I: IntoIterator>(iter: I) -> MultiPeek<I::IntoIter> {
+    MultiPeek { iter: iter.into_iter(), ahead: VecDeque::new(), depth: 0 }
+}
+
+impl<I: Iterator> MultiPeek<I> {
+    /// The item after the ones peeked since the last `next`.
+    pub(crate) fn peek(&mut self) -> Option<&I::Item> {
+        if self.depth == self.ahead.len() {
+            self.ahead.push_back(self.iter.next()?);
+        }
+        self.depth += 1;
+        self.ahead.get(self.depth - 1)
+    }
+}
+
+impl<I: Iterator> Iterator for MultiPeek<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.depth = 0;
+        self.ahead.pop_front().or_else(|| self.iter.next())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EitherOrBoth, IterExt, multipeek};
+
+    #[test]
+    fn adaptors() {
+        assert_eq!([1, 2, 3].iter().join(", "), "1, 2, 3");
+        assert_eq!(format!("{}", [1, 2].iter().format("+")), "1+2");
+        assert_eq!(
+            format!("{}", [1, 2].iter().format_with("|", |x, f| f(&(x * 10)))),
+            "10|20"
+        );
+        assert_eq!(
+            [1, 2].into_iter().zip_longest([3]).collect::<Vec<_>>(),
+            [EitherOrBoth::Both(1, 3), EitherOrBoth::Left(2)]
+        );
+        assert_eq!([1, 2, 3].into_iter().dropping_back(1).collect::<Vec<_>>(), [1, 2]);
+        let mut peek = multipeek([1, 2, 3]);
+        assert_eq!((peek.peek().copied(), peek.peek().copied()), (Some(1), Some(2)));
+        assert_eq!(peek.next(), Some(1));
+        assert_eq!(peek.peek().copied(), Some(2));
+    }
+}

@@ -95,16 +95,16 @@ impl<N: AstNode> AstPtr<N> {
         N::can_cast(raw.kind()).then_some(AstPtr { raw, _ty: PhantomData })
     }
 
-    pub fn wrap_left<R>(self) -> AstPtr<stdx::Either<N, R>>
+    pub fn wrap_left<R>(self) -> AstPtr<crate::Either<N, R>>
     where
-        stdx::Either<N, R>: AstNode,
+        crate::Either<N, R>: AstNode,
     {
         AstPtr { raw: self.raw, _ty: PhantomData }
     }
 
-    pub fn wrap_right<L>(self) -> AstPtr<stdx::Either<L, N>>
+    pub fn wrap_right<L>(self) -> AstPtr<crate::Either<L, N>>
     where
-        stdx::Either<L, N>: AstNode,
+        crate::Either<L, N>: AstNode,
     {
         AstPtr { raw: self.raw, _ty: PhantomData }
     }

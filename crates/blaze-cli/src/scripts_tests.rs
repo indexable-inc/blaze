@@ -160,16 +160,15 @@ fn scripts_a_side_cfg_atom_list_keeps_the_rows_order_and_values() {
 }
 
 /// A native run's key holds the macOS SDK's identity (its version) and never its folder: two
-/// SDKs of one version in two folders key one run, two versions key two, and a wasm run's key
-/// moves with neither. Prints "sdk keyed by version". Control: drop `sdk_bytes` from `parts` and
-/// the second assertion fails with "two SDK versions keyed one native run"; hash the folder in
-/// and the first fails.
+/// SDKs of one version in two folders key one run, two versions key two. Prints "sdk keyed by
+/// version". Control: drop `sdk_bytes` from `parts` and the second assertion fails with "two SDK
+/// versions keyed one native run"; hash the folder in and the first fails.
 #[test]
 fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     use blaze_apple_sdk::{Sdk, Unread, XcrunFailed, resolve};
     use blaze_ids::ContentId;
 
-    use super::{RanAs, parts};
+    use super::{RanAs, parts, payload_parts, run_is_public};
 
     let sdk = |folder: &'static str, settings: &'static str, build: &'static str| -> Sdk<'static> {
         resolve(
@@ -191,8 +190,10 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&older)), "two SDK versions keyed one native run");
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&beta)), "two builds of one SDK version keyed one native run");
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, None), "a native run with no SDK keyed as one with an SDK");
-    assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, Some(&older)), "a wasm run's key moved with the SDK");
-    assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, None), "a wasm run's key moved with the SDK's presence");
+    assert_eq!(payload_parts(&[2, b'o', b'k']), Some((RanAs::Native, &b"ok"[..])));
+    assert_eq!(payload_parts(&[1, b'o', b'k']), None, "legacy wasm tag byte 1 must return None so stale records recompute");
+    assert!(!run_is_public(true, RanAs::Native), "native script records stay local");
+    assert!(!run_is_public(false, RanAs::Native), "native script records stay local");
     println!("sdk keyed by version");
 }
 

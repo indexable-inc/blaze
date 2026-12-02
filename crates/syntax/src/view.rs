@@ -21,9 +21,7 @@ mod tests;
 use core::marker::PhantomData;
 use std::sync::Arc;
 
-use stdx::Either;
-
-use crate::{AstPtr, FlatTree, Parse, RustLanguage, SyntaxKind, SyntaxNodePtr, TextRange};
+use crate::{AstPtr, Either, FlatTree, Parse, RustLanguage, SyntaxKind, SyntaxNodePtr, TextRange};
 
 pub use self::{
     expr_ext::*,

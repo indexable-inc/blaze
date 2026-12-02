@@ -1412,7 +1412,7 @@ mod tests {
         let outputs = Outputs::read(printed, "/out", OutputLimits::DEFAULT, alloc).expect("the script's lines read");
         let mut record = AVec::new_in(alloc);
         outputs.encode(&mut record);
-        let mut payload = std::vec![1u8];
+        let mut payload = std::vec![crate::scripts::RanAs::Native as u8];
         payload.extend_from_slice(&record);
         payload
     }

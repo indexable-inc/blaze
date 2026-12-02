@@ -1,5 +1,6 @@
 [package]
 name = "blaze-ecs-wasm"
+workspace = "../../apps"
 description = "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) C-ABI host over `blaze-ecs::ui::ExplorerApp` for the Blaze ECS Explorer UI and WebGPU scene buffers"
 publish = false
 

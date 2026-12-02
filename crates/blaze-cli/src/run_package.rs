@@ -369,14 +369,14 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
                 }
             }
         }
-        (None, None, None) => match members.iter().find(|member| member.dir.as_str().is_empty()) {
+        (None, None, None) => match members.iter().find(|member| member.manifest == units.root) {
             // The root's own package.
             Some(member) => member,
             None => {
                 // The members `default-members` names that have a binary (each once); with none
                 // written, every member.
                 let mut programs: Vec<&Member<'_>, &Frame> = Vec::new_in(frame);
-                let defaults = for_defaults(root_text, members, frame, |member| {
+                let defaults = for_defaults(root_dir_of(units), root_text, members, frame, |member| {
                     if !member.bins.is_empty() && !programs.iter().any(|seen| core::ptr::eq(*seen, member)) {
                         programs.push(member);
                     }
@@ -418,10 +418,20 @@ enum DefaultPaths {
     Listed,
 }
 
+/// Anchor-relative directory of `units.root` (`""` for `"Cargo.toml"`, `"apps"` for `"apps/Cargo.toml"`).
+fn root_dir_of<'a>(units: &'a Units<'_>) -> &'a str {
+    units
+        .manifests
+        .get(units.root.0 as usize)
+        .and_then(|m| m.as_str().strip_suffix(MANIFEST))
+        .map(|dir| dir.strip_suffix('/').unwrap_or(dir))
+        .unwrap_or("")
+}
+
 /// Visit the members named by the root's `workspace.default-members`. An explicitly empty
 /// array selects zero test packages. The existing single-program picker treats it as absent.
 fn for_defaults<'u, 'a>(
-    root_text: &str, members: &'u [Member<'a>], frame: &Frame, mut visit: impl FnMut(&'u Member<'a>),
+    root_dir: &str, root_text: &str, members: &'u [Member<'a>], frame: &Frame, mut visit: impl FnMut(&'u Member<'a>),
 ) -> Result<DefaultPaths, PickError> {
     let doc = blaze_toml::Document::parse_in(root_text, blaze_toml::Limits::CARGO, frame).map_err(PickError::RootToml)?;
     let Some(item) = doc.root().get("workspace").and_then(|workspace| workspace.get("default-members")) else { return Ok(DefaultPaths::Absent) };
@@ -440,7 +450,18 @@ fn for_defaults<'u, 'a>(
             path = rest;
         }
         let path = if path == "." { "" } else { path };
-        let member = members.iter().find(|member| member.dir.as_str() == path)
+        let mut joined = blaze_own::String::new_in(frame);
+        let full_path = if root_dir.is_empty() {
+            path
+        } else if path.is_empty() {
+            root_dir
+        } else {
+            joined.push_str(root_dir);
+            joined.push('/');
+            joined.push_str(path);
+            joined.as_str()
+        };
+        let member = members.iter().find(|member| member.dir.as_str() == full_path)
             .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
         visit(member);
         paths = DefaultPaths::Listed;
@@ -460,7 +481,56 @@ fn for_defaults<'u, 'a>(
 /// listings; only a member inside a workspace beneath the start folder (or a manifest needing
 /// `Layout`'s refusal) walks the layout.
 pub(crate) fn locate<'f>(cx: &Cx, fs: &Fs, checkout: &Checkout, frame: &'f Frame) -> Result<Located<'f>, CliError> {
+    let manifest_path = crate::units::active_manifest_path(frame);
+    locate_with_manifest(cx, fs, checkout, manifest_path, frame)
+}
+
+/// Like [`locate`], with an explicit optional `--manifest-path` (e.g. `Some("apps/Cargo.toml")`).
+/// When `manifest_path` is `Some`, keeps the checkout root anchored at the repository root (`.`)
+/// so sibling path dependencies (`../crates/*`) remain inside the anchor while `Layout::new(start, alloc)`
+/// starts at the manifest's parent directory.
+pub(crate) fn locate_with_manifest<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    checkout: &Checkout,
+    manifest_path: Option<&str>,
+    frame: &'f Frame,
+) -> Result<Located<'f>, CliError> {
     let cx = cx.span("blaze: the workspace's root");
+    if let Some(raw) = manifest_path {
+        let start = crate::units::manifest_start_dir(raw, frame)?;
+        let (anchor_dir, at): (Dir<ReadWrite>, &'f str) = match checkout {
+            Checkout::Here => (fs.root(), ""),
+            Checkout::Under(dir) => (fs.open_dir(&cx, dir)?, kept(dir.as_str(), frame)?),
+        };
+        let manifest = manifest_in(start, frame);
+        let mut text = Bytes::new_in(frame, "the manifest");
+        match anchor_dir.read_all(&cx, &Path::new(manifest)?, &mut text) {
+            Ok(_) => {}
+            Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => {
+                return Err(CliError::RunPackage(PickError::NoManifest { start: owned(manifest) }));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if starts_with_workspace_header(text.as_slice()) {
+            return Ok(Located { root: anchor_dir, at, member: "" });
+        }
+        if let Ok(text_str) = core::str::from_utf8(text.as_slice())
+            && let Ok(doc) = blaze_toml::Document::parse_in(text_str, blaze_toml::Limits::CARGO, frame)
+            && doc.root().get("workspace").is_some()
+        {
+            return Ok(Located { root: anchor_dir, at, member: "" });
+        }
+        let is_root = with_layout(&cx, &anchor_dir, start, frame, |units, _| {
+            let root_manifest = units
+                .manifests
+                .get(units.root.0 as usize)
+                .ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
+            Ok(root_manifest.as_str() == manifest)
+        })?;
+        let member = if is_root { "" } else { start };
+        return Ok(Located { root: anchor_dir, at, member });
+    }
     let start: &'f str = match checkout {
         Checkout::Here => "",
         Checkout::Under(dir) => kept(dir.as_str(), frame)?,
@@ -863,8 +933,24 @@ fn beneath(path: &str, entry: &str) -> bool {
 /// read by the workspace's manifest reader (blaze-manifest `Layout`) through `root`, every text
 /// kept in `frame`.
 pub(crate) fn pick<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<Program<'f>, CliError> {
+    let manifest_path = crate::units::active_manifest_path(frame);
+    pick_with_manifest(cx, root, select, manifest_path, frame)
+}
+
+/// Like [`pick`], starting `Layout` at `manifest_path`'s parent directory when given.
+pub(crate) fn pick_with_manifest<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    select: Select<'_>,
+    manifest_path: Option<&str>,
+    frame: &'f Frame,
+) -> Result<Program<'f>, CliError> {
     let cx = cx.span("blaze run: which program");
-    with_layout(&cx, root, "", frame, |units, root_text| {
+    let start = match manifest_path {
+        Some(path) => crate::units::manifest_start_dir(path, frame)?,
+        None => "",
+    };
+    with_layout(&cx, root, start, frame, |units, root_text| {
         let (member, bin) = choose(units, root_text, select, frame).map_err(CliError::RunPackage)?;
         let manifest = units.manifests.get(member.manifest.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
         let edition = match member.edition.blaze {
@@ -905,7 +991,11 @@ pub(crate) enum FastTestSelection<'f> {
 /// [`FastTestSelection::NeedsMembers`] whenever member manifests, `default-members`, `--bin`,
 /// `-p`, subdir `member`, or full layout error diagnostics are needed.
 pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<FastTestSelection<'f>, CliError> {
-    if !select.test_packages.is_empty() || select.bin.is_some() || !select.member.is_empty() {
+    if !select.test_packages.is_empty()
+        || select.bin.is_some()
+        || !select.member.is_empty()
+        || crate::units::active_manifest_path(frame).is_some()
+    {
         return Ok(FastTestSelection::NeedsMembers);
     }
     let cx = cx.span("blaze test: root manifest fast selection");
@@ -971,8 +1061,24 @@ pub(crate) struct TestSelection<'f> {
 /// workspace and every member of a virtual one. With `--bin <name>`, the selected packages that
 /// have that binary, at least one.
 pub(crate) fn test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<TestSelection<'f>, CliError> {
+    let manifest_path = crate::units::active_manifest_path(frame);
+    test_selection_with_manifest(cx, root, select, manifest_path, frame)
+}
+
+/// Like [`test_selection`], starting `Layout` at `manifest_path`'s parent directory when given.
+pub(crate) fn test_selection_with_manifest<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    select: Select<'_>,
+    manifest_path: Option<&str>,
+    frame: &'f Frame,
+) -> Result<TestSelection<'f>, CliError> {
     let cx = cx.span("blaze test: selected packages");
-    with_layout(&cx, root, "", frame, |units, root_text| {
+    let start = match manifest_path {
+        Some(path) => crate::units::manifest_start_dir(path, frame)?,
+        None => "",
+    };
+    with_layout(&cx, root, start, frame, |units, root_text| {
         let members = units.members.as_slice();
         let total_members = members.len();
         let mut selected = Vec::new_in(frame);
@@ -982,7 +1088,7 @@ pub(crate) fn test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<
             }
         } else if let Some(member) = at_dir(members, select.member).map_err(CliError::RunPackage)? {
             selected.push(member);
-        } else if for_defaults(root_text, members, frame, |member| selected.push(member)).map_err(CliError::RunPackage)? == DefaultPaths::Absent {
+        } else if for_defaults(root_dir_of(units), root_text, members, frame, |member| selected.push(member)).map_err(CliError::RunPackage)? == DefaultPaths::Absent {
             match members.iter().find(|member| member.manifest == units.root) {
                 Some(member) => selected.push(member),
                 None => selected.extend(members),
@@ -1619,6 +1725,67 @@ mod tests {
         started(&files, above_with("child", "[workspace]\nmembers = [\"child\"]\n"), |cx, fs| {
             let located = locate(cx, fs, &Checkout::Here, cx.frame()).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!((located.at, located.member), ("", ""));
+        });
+    }
+
+    #[test]
+    fn manifest_path_apps_workspace_locates_at_repo_root_and_selects_members() {
+        let root_ws = "[workspace]\nmembers = [\"crates/shared\"]\n";
+        let shared_toml = package("shared");
+        let apps_ws = "\
+[workspace]
+members = [\"demo\", \"helper\"]
+default-members = [\"demo\"]
+
+[workspace.dependencies]
+shared = { path = \"../crates/shared\" }
+";
+        let demo_toml = "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+shared.workspace = true
+";
+        let helper_toml = package("helper");
+        let files = [
+            ("Cargo.toml", root_ws),
+            ("crates/shared/Cargo.toml", shared_toml.as_str()),
+            ("crates/shared/src/lib.rs", "pub fn shared() {}\n"),
+            ("apps/Cargo.toml", apps_ws),
+            ("apps/demo/Cargo.toml", demo_toml),
+            ("apps/demo/src/main.rs", "fn main() {}\n"),
+            ("apps/helper/Cargo.toml", helper_toml.as_str()),
+            ("apps/helper/src/lib.rs", ""),
+        ];
+        started(&files, std::vec::Vec::new(), |cx, fs| {
+            let located = locate_with_manifest(cx, fs, &Checkout::Here, Some("apps/Cargo.toml"), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((located.at, located.member), ("", ""), "anchor stays at repo root");
+
+            let picked = pick_with_manifest(cx, &located.root, Select::NONE, Some("apps/Cargo.toml"), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                (picked.package, picked.bin, picked.manifest, picked.root),
+                ("demo", "demo", "apps/demo/Cargo.toml", "apps/demo/src/main.rs")
+            );
+
+            let sel = test_selection_with_manifest(cx, &located.root, Select::NONE, Some("apps/Cargo.toml"), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(sel.packages.as_slice(), &["demo"]);
+            assert_eq!(sel.total_members, 2);
+
+            let member_loc = locate_with_manifest(cx, fs, &Checkout::Here, Some("apps/demo/Cargo.toml"), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((member_loc.at, member_loc.member), ("", "apps/demo"));
+
+            refused_as(
+                locate_with_manifest(cx, fs, &Checkout::Here, Some("missing/Cargo.toml"), cx.frame()),
+                |e| matches!(e, CliError::RunPackage(PickError::NoManifest { .. })),
+                "missing --manifest-path is refused",
+            );
         });
     }
 }

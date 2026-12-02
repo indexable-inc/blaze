@@ -683,37 +683,21 @@ pub fn records_named(store: &Path, name: &str, version: &str) -> Result<Vec<(Pat
     Ok(found)
 }
 
-/// The process shim this binary's build-script host answers (guest/script_process.rs, as built
-/// into it): the bootstrap builder writes `shim <its SHA-256>` into a wasm module's identity
-/// (scripts proc_macro_modules build_scripts.rs `library`), the same digest of the same file.
-const SHIM: &[u8] = include_bytes!("../guest/script_process.rs");
-
-/// Current build-script module identity header (`blaze build-script module native 1`):
-/// native host binaries only; stale `.wasm` records from older homes (`wasm64 8` and earlier)
-/// never match. Shares [`NATIVE_BOOTSTRAP_HEADER`] so the header literal has one home.
-pub const WASM_MODULE_HEADER: &str = NATIVE_BOOTSTRAP_HEADER;
-
 /// Current native host build-script module identity header (`blaze build-script module 3`): kept
 /// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while
 /// still selecting one version cleanly (no `Ambiguous` collisions).
 pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 3";
 
-/// Native host build-script module identity header written by the native bootstrap builder
+/// Native host build-script module identity header written by the native module compiler
 /// (`blaze build-script module native 1`, D69). Accepted by native lookups alongside
 /// [`NATIVE_MODULE_HEADER`] so pre-built Tier-2 native host binaries (`reth-mdbx-sys`,
 /// `sha3-asm`, `libproc`, `librocksdb-sys`, etc.) resolve cleanly without re-bootstrapping.
 pub const NATIVE_BOOTSTRAP_HEADER: &str = "blaze build-script module native 1";
 
-/// The identity line a wasm module must carry to be run by this host: `shim <sha256 hex>`.
-pub fn shim_line() -> String {
-    format!("shim {}", crate::module::sha256_hex(SHIM))
-}
-
-/// The record whose header matches [`NATIVE_MODULE_HEADER`] (for `host: Some`) or
-/// [`WASM_MODULE_HEADER`] (for `host: None`), and whose identity names `name`, `version`,
-/// `features` and, for `host`, `target <host>`; for `None`, one with no `target` line and this
-/// host's [`shim_line`] (a wasm module). Two such records are a typed refusal, never the first in
-/// the listing's order.
+/// The record whose header matches [`NATIVE_MODULE_HEADER`] or [`NATIVE_BOOTSTRAP_HEADER`]
+/// (for `host: Some`) or [`NATIVE_BOOTSTRAP_HEADER`] (for `host: None`), and whose identity names
+/// `name`, `version`, `features` and, for `host`, `target <host>`; for `None`, one with no
+/// `target` line. Two such records are a typed refusal, never the first in the listing's order.
 fn module_where(
     store: &Path,
     name: &str,
@@ -727,24 +711,18 @@ fn module_where(
     sorted.sort_unstable();
     let lines = [format!("name {name}"), format!("version {version}"), format!("features {}", sorted.join(","))];
     let target = host.map(|host| format!("target {host}"));
-    let expected_header = if target.is_some() { NATIVE_MODULE_HEADER } else { WASM_MODULE_HEADER };
     let files_line = files.map(|hex| format!("files {hex}"));
     let deps_line = deps.map(|hex| format!("deps {hex}"));
-    let shim = shim_line();
     let mut fits = records(store)?.into_iter().filter(|(_, identity)| {
-        // Every build-script record must carry the expected header for its runner (`WASM_MODULE_HEADER`
-        // for wasm, `NATIVE_MODULE_HEADER` or `NATIVE_BOOTSTRAP_HEADER` for native), and a wasm
-        // module must also carry the shim this host speaks to: one built with another header or
-        // shim is not this ask's record, so stale records never match and never collide as `Ambiguous`.
         let first_line = identity.lines().next();
         let header_fits = if target.is_some() {
             first_line == Some(NATIVE_MODULE_HEADER) || first_line == Some(NATIVE_BOOTSTRAP_HEADER)
         } else {
-            first_line == Some(expected_header)
+            first_line == Some(NATIVE_BOOTSTRAP_HEADER)
         };
         let runner_fits = match &target {
             Some(want) => identity.lines().any(|l| l == want),
-            None => !identity.lines().any(|l| l.starts_with("target ")) && identity.lines().any(|l| l == shim),
+            None => !identity.lines().any(|l| l.starts_with("target ")),
         };
         let files_fits = match &files_line {
             Some(want) => identity.lines().any(|l| l == want),
@@ -1244,17 +1222,9 @@ mod tests {
     }
 
     #[test]
-    fn wasm_lookup_requires_current_module_header_and_ignores_stale_v3() {
+    fn bootstrap_lookup_requires_native_bootstrap_header_and_ignores_stale_wasm() {
         let store = env::temp_dir().join(format!("blaze-script-unit-header-test-{}", process::id()));
         let _ = fs::remove_dir_all(&store);
-        let shim = super::shim_line();
-        let v3_dir = store.join("build-script/modules/stale-v3");
-        fs::create_dir_all(&v3_dir).expect("create v3 dir");
-        fs::write(
-            v3_dir.join("identity"),
-            format!("blaze build-script module 3\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n"),
-        )
-        .expect("write v3 identity");
 
         // Stale v3..v5, wasm32-bootstrap v5, and wasm64 v6..v8 modules are not returned.
         for (dir_name, stale_header) in [
@@ -1270,22 +1240,22 @@ mod tests {
             fs::create_dir_all(&stale_dir).expect("create stale dir");
             fs::write(
                 stale_dir.join("identity"),
-                format!("{stale_header}\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n"),
+                format!("{stale_header}\nname demo\nversion 0.1.0\nfeatures \nbuilder blaze-wasm64\n"),
             )
             .expect("write stale identity");
         }
         let miss = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup stale");
-        assert_eq!(miss, None, "stale/wasm32 modules must not match WASM_MODULE_HEADER ({})", super::WASM_MODULE_HEADER);
+        assert_eq!(miss, None, "stale/wasm modules must not match NATIVE_BOOTSTRAP_HEADER ({})", super::NATIVE_BOOTSTRAP_HEADER);
 
-        // Current wasm64 v8 module placed alongside stale/wasm32 modules matches uniquely (never Ambiguous).
-        let fresh_dir = store.join("build-script/modules/fresh-wasm64-v8");
+        // Current native bootstrap header placed alongside stale/wasm modules matches uniquely (never Ambiguous).
+        let fresh_dir = store.join("build-script/modules/fresh-native-1");
         fs::create_dir_all(&fresh_dir).expect("create fresh dir");
         fs::write(
             fresh_dir.join("identity"),
-            format!("{}\nname demo\nversion 0.1.0\nfeatures \n{shim}\nbuilder blaze-wasm64\n", super::WASM_MODULE_HEADER),
+            format!("{}\nname demo\nversion 0.1.0\nfeatures \nbuilder native\n", super::NATIVE_BOOTSTRAP_HEADER),
         )
         .expect("write fresh identity");
-        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup v7");
+        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup native 1");
         assert_eq!(hit, Some(fresh_dir));
 
         let _ = fs::remove_dir_all(&store);

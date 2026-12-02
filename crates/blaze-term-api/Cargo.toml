@@ -1,5 +1,6 @@
 [package]
 name = "blaze-term-api"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO terminal entity and symbol registry protocol (JSON-RPC, OSC 7770, canonical snapshots)"
 version = "0.0.0"
 edition = "2024"

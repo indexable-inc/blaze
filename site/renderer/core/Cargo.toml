@@ -1,5 +1,6 @@
 [package]
 name = "site-render"
+workspace = "../../../apps"
 description = "The blaze site's renderer: a Flecs world of pages in, one page's HTML out. Sans-IO: no files, clock or globals."
 publish = false
 

@@ -90,6 +90,7 @@ mod getopts;
 pub(crate) mod header;
 mod ignore_path;
 mod imports;
+mod iter;
 mod items;
 mod lists;
 mod macros;

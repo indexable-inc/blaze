@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use core::str::FromStr;
 
 use crate::config::config_type_macro::config_type;
-use stdx::iter::IterExt;
+use crate::iter::IterExt;
 
 use crate::config::Config;
 use crate::config::file_lines::FileLines;

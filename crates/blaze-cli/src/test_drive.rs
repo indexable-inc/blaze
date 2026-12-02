@@ -49,12 +49,11 @@ use core::time::Duration;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::code_records::Builder;
-use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
-use blaze_ladder::run::make_one::{ByKind, Maker, NamesRecords};
+use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
 use blaze_launch::wire::run::Symbol;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, SharedAlloc, String, Vec};
 use blaze_run::head::{Head, ReadDigest};
 use blaze_run::plan::{Address, NotKept};
 use blaze_run::postings::{Ask, FnName, Postings, ReadName};
@@ -72,22 +71,18 @@ use bstd::mem::Frame;
 use bstd::path::{Path, PathError};
 use bstd::procs::{ChannelError, Exit, GRACE, Held, Message, OutPipe, ParentDeath, ParentSignals, Read as Piped, Relay, RelayAct, RunChild, RunError as ProcError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write as ChannelWrite};
 
+use blaze_engine::code_pool::Child;
+use blaze_engine::code_pool::relay::{RelayError, Reply};
+
+use crate::code_pool::{
+    CodePool, MultiSuiteConfig, MultiSuiteError, MultiSuitePool, PoolClock, SuiteFront,
+    SuiteSource,
+};
 use crate::code_store::HomeCodeStore;
 use crate::run_names::{Found, TestRows, TestUnit};
 use crate::run_ids::{ReadableRunIds, RunIds};
 use crate::run_loop::LoopError as RunLoopError;
 use crate::run_parent::{self, CodeRefusal, Codes, Needs, ParentError, RECORDS, WRITE_BOUND};
-
-/// THE TEST WORKER'S MAKER: reads each workspace body's checked columns directly from the
-/// post-check [`StoreSnapshot`](crate::store::StoreSnapshot) via [`SnapshotTyped`](crate::engine_body_record::SnapshotTyped)
-/// (`ByKind`, zero lock contention across worker threads), matching `RunMaker` (`FromRecord`)
-/// without re-typechecking workspace bodies on worker threads.
-pub(crate) type TestMaker<'h> = Maker<'h, crate::run_ids::Runnable, ByKind<crate::engine_body_record::SnapshotTyped<'h>>>;
-use blaze_engine::{SMap, SVec};
-use blaze_engine::code_pool::relay::{self as code_relay, Relay as PoolRelay, RelayError, Reply};
-use blaze_engine::code_pool::{Affinity, Child, Time, Worker};
-use blaze_ladder::run::special::{MakerKind, MakerStart};
-use blaze_own::SharedAlloc;
 use crate::store::CommandLent;
 use crate::test_loop::{CannotRun, Effect, Event, LoopConfig, LoopError, Status, SuiteId, TestLoop};
 use crate::test_run::{Answers, ChildEnd, Heard, Host as TestHost, RunError, Runner, Start, Zygotes};
@@ -418,7 +413,7 @@ impl fmt::Display for InstanceRefusal {
                 why: blaze_ladder::body_ids::WalkError::Make { why: blaze_ladder::run::RunError::Build { error, .. }, .. }, ..
             } => write!(f, ": {error}"),
             ParentError::Walk { why: blaze_ladder::body_ids::WalkError::Make { why, .. }, .. } => write!(f, ": {why}"),
-            // The two arms above, as the refusal's worker printed them (test_drive.rs `crossing`).
+            // The two arms above, as the refusal's worker printed them (`code_pool::cross_walk_error`).
             ParentError::CodeRefused { why: CodeRefusal { cause: Some(cause), whole, .. }, .. } => {
                 write!(f, ": {cause}")?;
                 if !whole {
@@ -2235,8 +2230,8 @@ impl Refuse for EntryCheck<'_, '_, '_> {
 /// Where `blaze test`'s code is made (D194, rule 78: THE seam, one line to flip). `Serial`: in
 /// the turn of the test that asked, on the command thread. `Pooled`: cache hits (`SuiteCache` /
 /// CAS store) answer immediately on the command thread, while cold misses are handed to off-thread
-/// [`CodeWorkers`] through [`CodeRelay`] in parallel whenever `workers > 1` (falling back cleanly
-/// to `Serial` when `--workers 1`, only one test runs, or the thread pool has 1 thread).
+/// `code_pool` workers through [`MultiSuitePool`] in parallel whenever `workers > 1` (falling back
+/// cleanly to `Serial` when `--workers 1`, only one test runs, or the thread pool has 1 thread).
 pub(crate) const CODES: Codes = Codes::Pooled;
 
 /// Upper cap on concurrent `CodePool` compiler workers, added (#2439) so per-worker `Maker`
@@ -2266,1157 +2261,35 @@ const MAX_CODE_WORKERS: usize = 64;
 /// 77 s (the first real run's stop 3); this is about four of those.
 pub(crate) const CODE_WAIT: Duration = Duration::from_secs(300);
 
-/// The most asks one command's relay takes over its life: the pool's demand budget (rule 18).
-const MOST_ASKS: usize = 1 << 20;
-
-/// The most bytes of made entries the relay keeps at once for later askers (rule 18).
-const MOST_KEPT: usize = 1 << 30;
-
-/// One make handed to a worker (D194): all it needs, owned, so it crosses to the worker's thread.
-pub(crate) struct Job<'a> {
-    /// The suite whose names records the make reads.
-    pub suite: SuiteId,
-    /// The row's tabled fn and kind (body_ids.rs `Order`).
-    pub order: blaze_ladder::body_ids::Order,
-    /// The row's instance name, copied out of the asking test's walk.
-    pub name: SVec<'a, u8>,
-    /// The gate's proof for the row's fn, which the make takes (D163).
-    pub proof: crate::run_ids::Runnable,
-    /// The asking test's roots as its maker is made of them ([`TestFront::maker`]).
-    pub entry: Option<ItemKey>,
-    pub start: MakerStart,
-    /// Outermost-first declarer chain for a body-local item (`LibKey::INNER` set), empty otherwise.
-    pub enclosers: suite_cache::LocalEnclosers,
-}
-
-/// A worker's refusal of one make: the walk's error of it, as the serial step's would be.
-pub(crate) type Unmade = blaze_ladder::body_ids::WalkError<blaze_ladder::run::RunError>;
-
-/// The command's workers as the relay sees them (D194): each is handed at most one make at a
-/// time by the relay, and nothing here waits (the command thread only relays).
-pub(crate) trait CodeWorkers<'a> {
-    /// How many workers: their ids are dense from zero.
-    fn count(&self) -> usize;
-    /// Hands `job` to `worker`, which the relay gave no other make in flight.
-    fn give(&self, worker: Worker, job: Job<'a>) -> Result<(), OneError>;
-    /// One make finished since the last call, if any: the entry's bytes, or the make's refusal;
-    /// `Err`: what the workers asked of the command thread meanwhile could not be answered.
-    fn finished(&self) -> Result<Option<(Worker, Result<SVec<'a, u8>, CodeRefusal>)>, OneError>;
-}
-
-/// The relay of D194 over the command's [`CodeWorkers`], shared by every test's run on the
-/// command thread. Its state is borrowed only inside one call, never across a turn (rule 27).
-///
-/// What it holds (its asks, the made entries kept for later askers, at most [`MOST_KEPT`] bytes:
-/// past it a make is the relay's `Full`) is in the command's own heap, handed in (`heap.shared()`),
-/// and freed with the relay at the command's end. Its data is `'static` for that reason, and its
-/// one lifetime is its borrows', so a run may borrow it for less than it lives (`Launched::codes`).
-pub(crate) struct CodeRelay<'a> {
-    relay: RefCell<PoolRelay<'static, Job<'static>, CodeRefusal>>,
-    workers: &'a dyn CodeWorkers<'static>,
-    now: &'a dyn Fn() -> Nanos,
-    alloc: SharedAlloc<'static>,
-    /// A step refused where no error could be returned (a run's end, [`Asking`]'s drop): said by
-    /// the next [`CodeRelay::pump`], so nothing is quietly dropped (rule 3).
-    fault: Cell<Option<RelayError>>,
-    /// Which suite actually produced each keyed entry currently in the relay, so a child from a
-    /// different suite knows to verify the entry against its own crates and bindings before
-    /// accepting it.
-    entry_suite: RefCell<SMap<'static, blaze_engine::code_pool::CodeKey, SuiteId>>,
-    /// Keyed ask currently open for each child (`None` when idle or on an unkeyed ask).
-    child_key: RefCell<SVec<'static, Option<blaze_engine::code_pool::CodeKey>>>,
-}
-
-impl<'a> CodeRelay<'a> {
-    /// A relay for `children` tests (ids dense from zero, [`Launched::child_base`]) over `workers`,
-    /// on the clock `now`; `hash_seed` is the command's (rule 75).
-    pub(crate) fn new(children: usize, workers: &'a dyn CodeWorkers<'static>, now: &'a dyn Fn() -> Nanos, alloc: SharedAlloc<'static>, hash_seed: u64) -> Result<CodeRelay<'a>, RelayError> {
-        let opts = code_relay::Options {
-            alloc,
-            hash_seed,
-            children,
-            workers: workers.count(),
-            asks: MOST_ASKS,
-            // Each ask's own `code_wait` bounds every wait a test makes on the relay; the makes
-            // themselves are bounded by the command's deadline, which the task carries.
-            deadline: Time(u64::MAX),
-            code_wait: u64::try_from(CODE_WAIT.as_nanos()).unwrap_or(u64::MAX),
-            most_bytes: MOST_KEPT,
-        };
-        let relay = PoolRelay::new(Time(now().0), opts)?;
-        let mut child_key = SVec::with_capacity_in(children, alloc);
-        child_key.resize(children, None);
-        Ok(CodeRelay {
-            relay: RefCell::new(relay),
-            workers,
-            now,
-            alloc,
-            fault: Cell::new(None),
-            entry_suite: RefCell::new(SMap::new_in(alloc)),
-            child_key: RefCell::new(child_key),
-        })
-    }
-
-    fn time(&self) -> Time {
-        Time((self.now)().0)
-    }
-
-    /// One turn of relaying, never waiting: every finished make given back, the asks' deadlines
-    /// ticked, every make the pool wants handed to its worker. Returns whether any finished make
-    /// was drained from the workers.
-    pub(crate) fn pump(&self) -> Result<bool, OneError> {
-        if let Some(fault) = self.fault.take() {
-            return Err(OneError::Relay(fault));
-        }
-        let now = self.time();
-        let mut relay = self.relay.borrow_mut();
-        let mut drained = false;
-        while let Some((worker, result)) = self.workers.finished()? {
-            drained = true;
-            match result {
-                Ok(bytes) => relay.made(now, worker, bytes),
-                Err(why) => relay.refused(now, worker, why),
-            }
-            .map_err(OneError::Relay)?;
-        }
-        relay.tick(now).map_err(OneError::Relay)?;
-        while let Some((worker, key, job)) = relay.job() {
-            if let Some(slot) = self.entry_suite.borrow_mut().get_mut(&key) {
-                *slot = job.suite;
-            }
-            self.workers.give(worker, job)?;
-        }
-        Ok(drained)
-    }
-
-    /// Child `child` asks for the code of `key` (`None`: unkeyed, its own), to be made by `job`.
-    pub(crate) fn ask(&self, child: Child, key: Option<blaze_ladder::code_records::CodeKey>, job: Job<'static>) -> Result<(), OneError> {
-        let key = key.map(|key| blaze_engine::code_pool::CodeKey(key.0));
-        let suite = job.suite;
-        self.relay.borrow_mut().ask(self.time(), child, key, Affinity(suite.0), job).map_err(OneError::Relay)?;
-        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-            *slot = key;
-        }
-        if let Some(key) = key {
-            self.entry_suite.borrow_mut().entry(key).or_insert(suite);
-        }
-        let _ = self.pump()?;
-        Ok(())
-    }
-
-    /// Child `child`'s answer through `with`, once it came; `None` while it has not. Passes the
-    /// producing suite (`Some(suite)` for a keyed entry, `None` for an unkeyed child-private ask).
-    pub(crate) fn answer<R>(&self, child: Child, with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal>) -> R) -> Result<Option<R>, OneError> {
-        let producer = self
-            .child_key
-            .borrow()
-            .get(child.0)
-            .copied()
-            .flatten()
-            .and_then(|key| self.entry_suite.borrow().get(&key).copied());
-        let answered = self.relay.borrow_mut().answer(child, |reply| with(producer, reply)).map_err(OneError::Relay)?;
-        if answered.is_some()
-            && let Some(slot) = self.child_key.borrow_mut().get_mut(child.0)
-        {
-            *slot = None;
-        }
-        Ok(answered)
-    }
-}
-
-/// A test's place in the relay for as long as its run lives: its end tells the relay, however
-/// the run ends (its own end, an error, or its future dropped by [`OneEach::kill`]).
-struct Asking<'r, 'a> {
-    code: &'r CodeRelay<'a>,
-    child: Child,
-}
-
-impl Drop for Asking<'_, '_> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.code.child_key.borrow_mut().get_mut(self.child.0) {
-            *slot = None;
-        }
-        let now = self.code.time();
-        if let Err(fault) = self.code.relay.borrow_mut().exited(now, self.child)
-            && self.code.fault.get().is_none()
-        {
-            self.code.fault.set(Some(fault));
-        }
-    }
-}
-
-/// How long a hand-over on a code workers' channel may wait (rule 18): a make to its worker's
-/// inbox, a made entry to the done channel, an answer of the proc-macro runner. Each has room by
-/// construction (the doc of [`Lanes`]), so the wait is for the channel's lock alone, held for a
-/// move.
-const HAND_WAIT: Duration = Duration::from_secs(5);
-
 /// How long the command waits, after its run, for its code workers to end (rule 18): a make in
 /// flight is not cancelled inside the maker, so this is a make's bound ([`CODE_WAIT`]). Past it
 /// the command fails naming the workers ([`DriveError::CodeWorkers`]), never waits on.
 const END_WAIT: Duration = CODE_WAIT;
 
-/// Default cap for [`Makers::new`] (rule 18: a table has a cap; unit tests exercise 4-slot LRU
-/// eviction). Real code workers in [`SuiteMakers`] use the tighter [`WORKER_MOST_MAKERS`] cap so
-/// multi-suite cold test runs evict finished suites' `LazyProgram` tables aggressively.
-const MOST_MAKERS: usize = 4;
-
-/// Tighter per-worker resident maker cap for [`SuiteMakers`] (at most 2 `(suite, MakerKind)`
-/// makers kept per worker) so multi-suite cold `blaze test` runs stay well under 500 MB RSS.
-const WORKER_MOST_MAKERS: usize = 2;
-
-/// Soft frame budget per code worker: once a worker's `Frame` reaches this usage between makes,
-/// the worker drops its [`SuiteMakers`], resets and trims its `Frame` back to
-/// [`WORKER_FRAME_KEEP`], and rebuilds cleanly so multi-suite and heavy-suite test runs never
-/// exhaust `FRAME_RESERVE` (4 GiB) or accumulate unbounded RSS. Set to 256 MiB so multi-suite
-/// cold test runs stay bounded while heavy single-suite cold makes still bump adaptively up to
-/// [`WORKER_FRAME_HARD_RESET_AT`].
-const WORKER_FRAME_RESET_AT: usize = 256 << 20;
-
-/// Hard frame ceiling per code worker (still 1 GiB below `FRAME_RESERVE`) for the adaptive
-/// cold-baseline bump: if a single cold make already fills past [`WORKER_FRAME_RESET_AT`], the
-/// worker keeps warm headroom up to this ceiling rather than thrashing on every make.
-const WORKER_FRAME_HARD_RESET_AT: usize = 3 << 30;
-
-/// Lower frame budget applied once [`Makers`] has evicted a suite at its cap: if the
-/// worker's `Frame` holds at least this much memory from evicted suites, reclaim it between
-/// makes instead of retaining dead suites' `NamesRecords` and `Front2` arenas.
-const WORKER_FRAME_EVICT_RESET_AT: usize = 64 << 20;
-
-/// Warm bytes kept in a code worker's `Frame` across resets; blocks past this are returned via
-/// `Frame::trim`.
-const WORKER_FRAME_KEEP: usize = 16 << 20;
-
-/// The scratch of a code worker's task (bstd `Scope::must_overlap`): its waits and spans; its
-/// names records and makers are in a frame of its own ([`work`]).
-const WORKER_SCRATCH: usize = 1 << 20;
-
-/// The words of a make that panicked on its worker (rule 20): that make alone fails, typed, and
-/// the worker forgets what it kept for the suite ([`KeptMakers::forget`]).
-const PANICKED: &str = "the make of this instance panicked on its code worker; the worker forgot this suite's names records and makers (test_drive.rs `make_one`, D194)";
-
-/// The words of a make handed a maker of another start (the seam test's control, rule 78).
-const ANOTHER_START: &str = "the make was handed a maker made for another entry or start than its test's roots say (test_drive.rs `Makers::of`, D194)";
-
-/// What a code worker sends back: its id, and the entry it made or the make's refusal.
-/// The refusal crosses as a [`CodeRefusal`]: `Unmade` is not `Send`.
-pub(crate) type Done = (Worker, Result<SVec<'static, u8>, CodeRefusal>);
-
-/// The command's proc-macro runner as a worker may reach it (D194 piece 2): the runner itself,
-/// made already (`Sync`: check's stretches share it, engine_bodies.rs `Shared::procs`); asked of
-/// the command thread at a worker's first call, as the command's by-need maker is the command
-/// thread's (engine_start.rs `RunProcs`, over its context and frame); or none.
-#[derive(Clone, Copy)]
-pub(crate) enum ProcsSide<'p> {
-    None,
-    Made(&'p crate::proc_runner::ProcRunner<'p>),
-    ByNeed,
-}
-
-impl<'p> ProcsSide<'p> {
-    pub(crate) fn of(procs: crate::job_texts::Procs<'p>) -> ProcsSide<'p> {
-        match procs {
-            crate::job_texts::Procs::None => ProcsSide::None,
-            crate::job_texts::Procs::Made(made) => ProcsSide::Made(made),
-            crate::job_texts::Procs::ByNeed(_) => ProcsSide::ByNeed,
-        }
+/// Maps a coordinator-side [`MultiSuiteError`] into [`OneError`] while serving a test child.
+fn multi_suite_one_error(err: MultiSuiteError) -> OneError {
+    match err {
+        MultiSuiteError::Relay(err) => OneError::Relay(err),
+        MultiSuiteError::HandOff { chan, worker, why } => OneError::CodeHandOff { chan, worker, why },
+        MultiSuiteError::Procs(err) => OneError::CodeHandOff {
+            chan: "code_pool proc-macro runner",
+            worker: err.worker,
+            why: err.why,
+        },
+        MultiSuiteError::NoWorkers { .. } => OneError::CodeHandOff {
+            chan: "code_pool multi-suite workers",
+            worker: 0,
+            why: "no code workers available",
+        },
     }
 }
 
-/// The channels between the command thread and its code workers (D194 piece 2), in the
-/// command's heap (handed in), every one bounded and every one with room by construction, so
-/// a hand-over waits only for a channel's lock ([`HAND_WAIT`]):
-/// - each worker's inbox holds one make: the relay hands a worker its next make only once its
-///   last came back (code_pool_relay.rs `Relay::job`);
-/// - the done channel holds one entry a worker: a worker sends one, then waits for its next;
-/// - a worker asks for the proc-macro runner at most once (its memo, [`WorkerProcs`]), and its
-///   answer has one place.
-///
-/// No lock is held across a wait: a channel's lock is held for a move (bstd sync/chan.rs). Each
-/// wait is named by a span and bounded by a deadline (rules 15, 18). [`Lanes::close`] ends them
-/// all: a worker waiting for its next make sees the close and ends.
-pub(crate) struct Lanes<'p> {
-    inboxes: SVec<'static, bstd::sync::chan::OwnedChan<Job<'static>, SharedAlloc<'static>>>,
-    done: bstd::sync::chan::OwnedChan<Done, SharedAlloc<'static>>,
-    procs_asked: bstd::sync::chan::OwnedChan<Worker, SharedAlloc<'static>>,
-    procs_answers: SVec<'static, bstd::sync::chan::OwnedChan<crate::job_texts::MadeProcs<'p>, SharedAlloc<'static>>>,
-}
-
-impl<'p> Lanes<'p> {
-    /// The channels of `count` workers, in `heap`.
-    pub(crate) fn new(count: core::num::NonZeroUsize, heap: &'static blaze_own::Heap) -> Lanes<'p> {
-        use bstd::sync::chan::owned;
-        let alloc = heap.shared();
-        let one = core::num::NonZeroUsize::MIN;
-        let mut inboxes = SVec::with_capacity_in(count.get(), alloc);
-        let mut procs_answers = SVec::with_capacity_in(count.get(), alloc);
-        for _ in 0..count.get() {
-            inboxes.push(owned("blaze test: a code worker's inbox", one, alloc));
-            procs_answers.push(owned("blaze test: a code worker's proc-macro runner", one, alloc));
-        }
-        Lanes {
-            inboxes,
-            done: owned("blaze test: the code workers' made entries", count, alloc),
-            procs_asked: owned("blaze test: the code workers' asks for the proc-macro runner", count, alloc),
-            procs_answers,
-        }
-    }
-
-    /// Worker `worker`'s ends.
-    pub(crate) fn lane(&self, worker: usize) -> WorkerLane<'_, 'p> {
-        WorkerLane { me: Worker(worker), lanes: self }
-    }
-
-    /// Every channel closed: each worker's next wait ends, and a worker's late send is refused
-    /// as `Closed` (the command ended: its entry is dropped, [`WorkerLane::answer`]).
-    pub(crate) fn close(&self) {
-        for inbox in self.inboxes.iter() {
-            inbox.close();
-        }
-        for answer in self.procs_answers.iter() {
-            answer.close();
-        }
-        self.done.close();
-        self.procs_asked.close();
-    }
-
-    /// What was sent and not taken, dropped once the workers ended: entries made for tests that
-    /// ended (rule 3: by design, said here; the relay drops a result for a child that exited the
-    /// same way, code_pool_relay.rs `Relay::made`). How many.
-    pub(crate) fn drain(&self) -> usize {
-        let mut dropped = 0;
-        while self.done.try_recv().is_ok() {
-            dropped += 1;
-        }
-        dropped
-    }
-}
-
-/// Why a code worker ended other than by the command's close (each names its wait, rule 19).
-#[derive(Debug)]
-pub(crate) enum WorkerEnd {
-    /// Its frame for its names records could not be made.
-    Frame(blaze_mem::MemError),
-    /// The wait `what` stopped so (its deadline, or the scope's cancel).
-    Stopped { what: &'static str, stopped: bstd::Stopped },
-    /// No inbox for this worker: the pool made fewer lanes than workers.
-    NoLane { worker: usize },
-    /// The channel `chan` answered what its use rules out ([`Lanes`]): no room for a send, or
-    /// empty after a wait that ends only with a value, the close, or a stop.
-    Full { chan: &'static str },
-}
-
-impl fmt::Display for WorkerEnd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            WorkerEnd::Frame(error) => write!(f, "a code worker's frame could not be made: {error:?}"),
-            WorkerEnd::Stopped { what, stopped } => write!(f, "a code worker's wait ({what}) stopped: {stopped}"),
-            WorkerEnd::NoLane { worker } => write!(f, "code worker {worker} has no channels (test_drive.rs `Lanes`)"),
-            WorkerEnd::Full { chan } => write!(f, "the code workers' channel `{chan}` had no room, which its construction rules out (test_drive.rs `Lanes`)"),
-        }
-    }
-}
-
-/// One worker's makers (rule 78: the command's suites' [`SuiteMakers`], or a test's): each make
-/// handed to the maker of its own suite and start.
-pub(crate) trait KeptMakers {
-    /// The entry of `job` appended to `entry`.
-    fn make(&mut self, job: &Job<'static>, entry: &mut AVec<'_, u8>) -> Result<(), Unmade>;
-    /// Everything kept for `suite` forgotten (after one of its makes panicked).
-    fn forget(&mut self, suite: SuiteId);
-    /// `job`'s refused instance named, and `refusal.at` placed in its file, by the kept maker
-    /// that refused it, into `refusal` (in the command's heap): what the asking test's NOT RUN
-    /// prints, as the serial step's names and places it (run_parent.rs `Lazy::name_of`,
-    /// `Lazy::site_of`). A maker never made (the make refused before it) names nothing. Read
-    /// only on a refusal's path.
-    fn shown(&mut self, job: &Job<'static>, refusal: &mut CodeRefusal);
-    /// Whether the worker should drop this keeper, reset and trim its `Frame`, and rebuild
-    /// before the next make (after [`KeptMakers::forget`], LRU eviction past budget, or frame
-    /// growth past [`WORKER_FRAME_RESET_AT`]).
-    fn needs_reset(&self) -> bool {
-        false
-    }
-    /// Whether this keeper already holds frame allocations from prior makes, so a panic during
-    /// `make` (such as frame exhaustion) should be retried once on a freshly reset empty frame.
-    fn is_warm(&self) -> bool {
-        false
-    }
-}
-
-/// Builds a [`KeptMakers`] borrowing a worker's reusable [`Frame`], so [`WorkerLane::run_with_frame`]
-/// can drop the keeper, call `Frame::reset` + `Frame::trim` safely (`#![forbid(unsafe_code)]`),
-/// and rebuild on the reclaimed frame between makes or before retrying a warm-frame panic.
-pub(crate) trait MakerFactory {
-    type Makers<'f>: KeptMakers + 'f
-    where
-        Self: 'f;
-    fn build<'f>(&'f self, frame: &'f Frame) -> Self::Makers<'f>;
-}
-
-/// Result of attempting one make on a code worker.
-pub(crate) enum MakeOutcome {
-    Done(Result<SVec<'static, u8>, CodeRefusal>),
-    /// The make panicked while the worker's frame held allocations from prior makes; the worker
-    /// should drop its keeper, reset and trim its `Frame`, and retry this exact job ONCE.
-    RetryOnFreshFrame,
-}
-
-/// The one make of a worker (sans-IO, rule 14): `job` made into `scratch` by `makers`, copied
-/// into the command's heap (`alloc`, handed in); a panic in it fails this make alone, typed,
-/// naming the instance's fn (rule 20; the asking test's NOT RUN names the instance, run_parent.rs
-/// `Lazy::refused`), and the suite's state is forgotten, as it may be half made. The refusal
-/// crosses as a [`CodeRefusal`] ([`crossing`]).
-pub(crate) fn make_one(makers: &mut dyn KeptMakers, job: &Job<'static>, scratch: &mut AVec<'_, u8>, alloc: SharedAlloc<'static>) -> Result<SVec<'static, u8>, CodeRefusal> {
-    match make_one_or_retry(makers, job, scratch, alloc, false) {
-        MakeOutcome::Done(result) => result,
-        MakeOutcome::RetryOnFreshFrame => Err(crossing(refused(job, PANICKED), alloc)),
-    }
-}
-
-/// [`make_one`] with optional single retry on a fresh frame when `allow_retry` is true and
-/// `makers.is_warm()` was true before the panic.
-pub(crate) fn make_one_or_retry(
-    makers: &mut dyn KeptMakers,
-    job: &Job<'static>,
-    scratch: &mut AVec<'_, u8>,
-    alloc: SharedAlloc<'static>,
-    allow_retry: bool,
-) -> MakeOutcome {
-    scratch.clear();
-    let was_warm = allow_retry && makers.is_warm();
-    match crate::work::unwinding(|| makers.make(job, scratch)) {
-        Ok(Ok(())) => {
-            let mut made = SVec::with_capacity_in(scratch.len(), alloc);
-            made.extend_from_slice(scratch.as_slice());
-            MakeOutcome::Done(Ok(made))
-        }
-        Ok(Err(why)) => {
-            let mut refusal = crossing(why, alloc);
-            // `shown` walks the maker's records/loader, which may allocate into the worker frame
-            // (e.g. `StoreLoad::unserved`); isolate any panic here too (rule 20) so a refusal
-            // never crashes the code worker task.
-            if crate::work::unwinding(|| makers.shown(job, &mut refusal)).is_err() {
-                makers.forget(job.suite);
-            }
-            MakeOutcome::Done(Err(refusal))
-        }
-        // The suite's makers are forgotten (half made): if the frame was warm from prior makes
-        // (e.g. frame exhaustion after earlier suites), ask the worker loop to reset & trim its
-        // frame and retry once; otherwise fail this make alone as `PANICKED`.
-        Err(_panicked) => {
-            makers.forget(job.suite);
-            if was_warm {
-                MakeOutcome::RetryOnFreshFrame
-            } else {
-                MakeOutcome::Done(Err(crossing(refused(job, PANICKED), alloc)))
-            }
-        }
-    }
-}
-
-/// `why` as it crosses to the command thread (run_parent.rs [`CodeRefusal`]): whose and where by
-/// [`instance_site`] over [`ParentError::scope`], the serial path's own sorting, and its words as [`InstanceRefusal`] and
-/// `ParentError::Walk` print them, in `alloc` (the command's heap).
-pub(crate) fn crossing(why: Unmade, alloc: SharedAlloc<'static>) -> CodeRefusal {
-    use blaze_ladder::body_ids::WalkError;
-
-    let mut whole = true;
-    let walk = words(&why, alloc, &mut whole);
-    let cause = match &why {
-        WalkError::Make { why: blaze_ladder::run::RunError::Build { error, .. }, .. } => Some(words(error, alloc, &mut whole)),
-        WalkError::Make { why, .. } => Some(words(why, alloc, &mut whole)),
-        _ => None,
-    };
-    // The symbol is the command thread's (its asking row's), and the sorting does not read it.
-    let at = instance_site(&ParentError::Walk { symbol: [0; 32], why }).and_then(|(_, at)| at);
-    // Named and placed by the maker that refused it ([`KeptMakers::shown`]).
-    CodeRefusal { at, cause, walk, instance: None, site: None, whole }
-}
-
-/// `shown`'s words in `alloc`, at most [`run_parent::MOST_REFUSAL_WORDS`] bytes (cut at a char's
-/// edge); `whole` cleared when they were cut there or the heap refused part of them.
-fn words(shown: &dyn fmt::Display, alloc: SharedAlloc<'static>, whole: &mut bool) -> String<SharedAlloc<'static>> {
-    let mut words = Capped { into: String::new_in(alloc) };
-    if write!(words, "{shown}").is_err() {
-        *whole = false;
-    }
-    words.into
-}
-
-/// Words written up to [`run_parent::MOST_REFUSAL_WORDS`] bytes: past it the write fails, as
-/// the heap's refusal does, so [`words`] says the cut.
-struct Capped {
-    into: String<SharedAlloc<'static>>,
-}
-
-impl fmt::Write for Capped {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let room = run_parent::MOST_REFUSAL_WORDS.saturating_sub(self.into.len());
-        if text.len() <= room {
-            return self.into.try_push_str(text).map_err(|_| fmt::Error);
-        }
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.into.try_push_str(&text[..end]).map_err(|_| fmt::Error)?;
-        Err(fmt::Error)
-    }
-}
-
-/// `job`'s instance and the place `refusal.at`, as `maker` shows them, into `refusal` (in its
-/// words' heap): the serial NOT RUN's printers ([`InstanceName`], lazy fill.rs `site_shown`).
-fn shown_by(maker: &TestMaker<'_>, job: &Job<'static>, refusal: &mut CodeRefusal) {
-    let alloc = *refusal.walk.allocator();
-    let mut whole = refusal.whole;
-    if let Some(shown) = maker.instance_shown(job.order.tabled, job.name.as_slice()) {
-        let named = crate::run_fault::Named::Shown { item: shown.item, args: shown.args };
-        // The symbol is printed only for a row-less name, which `Shown` is not.
-        refusal.instance = Some(words(&InstanceName(&named, [0; 32]), alloc, &mut whole));
-    }
-    if let Some((item, byte)) = refusal.at
-        && let Some((file, line, column)) = maker.site_shown(item, byte)
-    {
-        refusal.site = Some(run_parent::CrossedSite { file: words(&file, alloc, &mut whole), line, column });
-    }
-    refusal.whole = whole;
-}
-
-/// `job`'s refusal for `why`, as a make's (`Order::make`'s `WalkError::Make`).
-fn refused(job: &Job<'_>, why: &'static str) -> Unmade {
-    let tabled = job.order.tabled;
-    blaze_ladder::body_ids::WalkError::Make { tabled, why: blaze_ladder::run::RunError::OneBody { key: tabled, why } }
-}
-
-/// Worker `me`'s ends of [`Lanes`].
-#[derive(Clone, Copy)]
-pub(crate) struct WorkerLane<'l, 'p> {
-    me: Worker,
-    lanes: &'l Lanes<'p>,
-}
-
-/// A worker's wait for its next make.
-const WAIT_JOB: &str = "blaze test: a code worker waits for its next make";
-/// A worker's hand-over of what it made.
-const WAIT_DONE: &str = "blaze test: a code worker hands back what it made";
-/// A worker's wait for the command's proc-macro runner.
-const WAIT_PROCS: &str = "blaze test: a code worker waits for the command's proc-macro runner";
-
-impl<'l, 'p> WorkerLane<'l, 'p> {
-    fn inbox(&self) -> Result<&'l bstd::sync::chan::OwnedChan<Job<'static>, SharedAlloc<'static>>, WorkerEnd> {
-        self.lanes.inboxes.get(self.me.0).ok_or(WorkerEnd::NoLane { worker: self.me.0 })
-    }
-
-    /// The worker's loop over a reusable [`Frame`]: each make waited for (named, until `cx`'s
-    /// deadline, which is the command's, and ended by the close), made and handed back; `Ok`
-    /// once the command closed it. When `makers` requests a reset (after `forget`, LRU eviction
-    /// past budget, or frame growth past [`WORKER_FRAME_RESET_AT`]) or a warm-frame panic asks
-    /// for a single retry on a fresh frame, drops `makers`, calls `frame.reset()` and
-    /// `frame.trim(trim_keep)`, and rebuilds `makers` on the reclaimed frame.
-    pub(crate) fn run_with_frame<F: MakerFactory>(
-        self,
-        cx: &Cx,
-        clock: &bstd::clock::Clock,
-        frame: &mut Frame,
-        trim_keep: usize,
-        factory: &F,
-        heap: &'static blaze_own::Heap,
-    ) -> Result<(), WorkerEnd> {
-        use bstd::sync::RecvError;
-        let inbox = self.inbox()?;
-        drive_with_frame(
-            frame,
-            trim_keep,
-            factory,
-            || {
-                let waiting = cx.span(WAIT_JOB);
-                match inbox.recv(&waiting) {
-                    Ok(job) => Ok(Some(job)),
-                    Err(RecvError::Closed { .. }) => Ok(None),
-                    Err(RecvError::Empty { chan }) => Err(WorkerEnd::Full { chan }),
-                    Err(RecvError::Stopped(stopped)) => Err(WorkerEnd::Stopped { what: WAIT_JOB, stopped }),
-                }
-            },
-            |made| self.send_done(cx, clock, made),
-            |job, makers, scratch, allow_retry| {
-                let _making = cx.span("blaze test: a code worker makes one entry");
-                make_one_or_retry(makers, job, scratch, heap.shared(), allow_retry)
-            },
-            heap,
-        )
-    }
-
-    /// The seam test's turn of this worker (rule 78: the same make and hand-back as
-    /// [`run_with_frame`]'s, driven inline): the make in its inbox now, if one is, made and
-    /// handed back. Whether one was.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the seam test's inline worker (run_parent_tests.rs `pooled_codes_equal_serial`)"))]
-    pub(crate) fn step(self, cx: &Cx, clock: &bstd::clock::Clock, makers: &mut dyn KeptMakers, scratch: &mut AVec<'_, u8>, heap: &'static blaze_own::Heap) -> Result<bool, WorkerEnd> {
-        match self.inbox()?.try_recv() {
-            Ok(job) => {
-                let made = {
-                    let _making = cx.span("blaze test: a code worker makes one entry");
-                    make_one(makers, &job, scratch, heap.shared())
-                };
-                self.send_done(cx, clock, made)?;
-                Ok(true)
-            }
-            Err(_) => Ok(false),
-        }
-    }
-
-    /// Hands back a finished make. A done channel closed is the command's end: what was made
-    /// is dropped (its asker is gone), by design and said here, never an error of the worker.
-    fn send_done(self, cx: &Cx, clock: &bstd::clock::Clock, made: Result<SVec<'static, u8>, CodeRefusal>) -> Result<(), WorkerEnd> {
-        use bstd::sync::SendError;
-        let by = cx.until(Deadline::after(clock.now().since_start(), HAND_WAIT));
-        let handing = by.span(WAIT_DONE);
-        match self.lanes.done.send(&handing, (self.me, made)) {
-            Ok(()) | Err(SendError::Closed(_)) => Ok(()),
-            Err(SendError::Full { chan, .. }) => Err(WorkerEnd::Full { chan }),
-            Err(SendError::Stopped { stopped, .. }) => Err(WorkerEnd::Stopped { what: WAIT_DONE, stopped }),
-        }
-    }
-
-    /// The command's proc-macro runner, asked of the command thread ([`CodePool::finished`]
-    /// answers it): named, and bounded by [`CODE_WAIT`] (making the runner is the command's
-    /// longest one-off, engine_start.rs `RunProcs::make`).
-    fn ask_procs(self, cx: &Cx, clock: &bstd::clock::Clock) -> crate::job_texts::MadeProcs<'p> {
-        let Some(answer) = self.lanes.procs_answers.get(self.me.0) else {
-            return Err("no proc-macro runner: this code worker has no channel to ask for it (test_drive.rs `Lanes`)");
-        };
-        let by = cx.until(Deadline::after(clock.now().since_start(), CODE_WAIT));
-        let waiting = by.span(WAIT_PROCS);
-        if self.lanes.procs_asked.send(&waiting, self.me).is_err() {
-            return Err("no proc-macro runner: the command ended, or its hand-over stopped, before this code worker's ask for it was taken (test_drive.rs `WorkerLane::ask_procs`)");
-        }
-        match answer.recv(&waiting) {
-            Ok(made) => made,
-            Err(_) => Err("no proc-macro runner: the command ended, or `CODE_WAIT` passed, before it answered this code worker's ask (test_drive.rs `WorkerLane::ask_procs`)"),
-        }
-    }
-}
-
-/// Sans-IO frame-epoch loop behind [`WorkerLane::run_with_frame`]: rebuilds `factory.build(frame)`
-/// after `frame.reset()` + `frame.trim(trim_keep)` whenever a keeper requests a reset (after
-/// `forget`, LRU suite eviction past budget, or frame growth past [`WORKER_FRAME_RESET_AT`]) or
-/// when a warm-frame panic triggers a single clean retry on a fresh empty frame.
-pub(crate) fn drive_with_frame<F: MakerFactory>(
-    frame: &mut Frame,
-    trim_keep: usize,
-    factory: &F,
-    mut next_job: impl FnMut() -> Result<Option<Job<'static>>, WorkerEnd>,
-    mut on_done: impl FnMut(Result<SVec<'static, u8>, CodeRefusal>) -> Result<(), WorkerEnd>,
-    mut run_make: impl FnMut(&Job<'static>, &mut dyn KeptMakers, &mut AVec<'_, u8>, bool) -> MakeOutcome,
-    heap: &'static blaze_own::Heap,
-) -> Result<(), WorkerEnd> {
-    let mut scratch: AVec<'static, u8> = Vec::new_in(heap.alloc());
-    let mut pending: Option<Job<'static>> = None;
-    loop {
-        let reset = {
-            let mut makers = factory.build(frame);
-            let mut want_reset = false;
-            loop {
-                let (job, allow_retry) = match pending.take() {
-                    Some(job) => (job, false),
-                    None => match next_job()? {
-                        Some(job) => (job, true),
-                        None => break,
-                    },
-                };
-                match run_make(&job, &mut makers, &mut scratch, allow_retry) {
-                    MakeOutcome::RetryOnFreshFrame => {
-                        pending = Some(job);
-                        want_reset = true;
-                        break;
-                    }
-                    MakeOutcome::Done(made) => {
-                        on_done(made)?;
-                        if makers.needs_reset() {
-                            want_reset = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            want_reset
-        };
-        if !reset {
-            return Ok(());
-        }
-        frame.reset();
-        frame.trim(trim_keep);
-    }
-}
-
-/// A worker's proc-macro runner by need (job_texts.rs `ProcsByNeed`): asked of the command
-/// thread at its first call, once (the same answer on every later call, as `MadeOnce`).
-pub(crate) struct WorkerProcs<'w, 'p> {
-    cx: &'w Cx,
-    clock: &'w bstd::clock::Clock,
-    lane: WorkerLane<'w, 'p>,
-    got: core::cell::OnceCell<crate::job_texts::MadeProcs<'p>>,
-}
-
-impl<'f, 'w, 'p: 'f> crate::job_texts::ProcsByNeed<'f> for WorkerProcs<'w, 'p> {
-    fn procs(&self) -> Result<&'static crate::proc_runner::ProcRunner<'static>, &'f str> {
-        *self.got.get_or_init(|| self.lane.ask_procs(self.cx, self.clock))
-    }
-}
-
-/// What start class a maker was made for (make_one.rs `Maker::made_for`): `ByRule(entry)` or
-/// `Direct`. All `MakerStart::Direct(_)` tests in one suite share a single `Direct` maker,
-/// retargeted cleanly via [`MadeFor::set_direct_entry`] without rebuilding cached program state.
-pub(crate) trait MadeFor {
-    fn made_for(&self) -> MakerKind;
-    fn set_direct_entry(&mut self, entry: Option<ItemKey>, start: MakerStart) -> bool;
-}
-
-impl MadeFor for TestMaker<'_> {
-    fn made_for(&self) -> MakerKind {
-        Maker::made_for(self)
-    }
-
-    fn set_direct_entry(&mut self, entry: Option<ItemKey>, start: MakerStart) -> bool {
-        Maker::set_direct_entry(self, entry, start)
-    }
-}
-
-/// A PLANTED BUG for the seam test's control (skill `testing`): `BySuiteAlone` finds a kept
-/// maker by its suite alone, so a make may be handed a maker of another start class (e.g. a
-/// different `ByRule` entry or `ByRule` vs `Direct`), which [`Makers::of`] must catch. Always
-/// `None` outside the test.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum MakersPlant {
-    None,
-    BySuiteAlone,
-}
-
-/// One worker's makers, one per `(suite, MakerKind)` its makes asked, made at the first and kept
-/// (at most [`MOST_MAKERS`], the oldest dropped first), in the command's heap. All
-/// `MakerStart::Direct(_)` tests in the same suite share ONE persistent `Direct` maker per
-/// worker rather than allocating or evicting one per test function.
-pub(crate) struct Makers<M> {
-    kept: AVec<'static, (SuiteId, MakerKind, M)>,
-    plant: MakersPlant,
-    cap: usize,
-    evicted: bool,
-}
-
-impl<M: MadeFor> Makers<M> {
-    pub(crate) fn new(alloc: Alloc<'static>, plant: MakersPlant) -> Makers<M> {
-        Self::capped(alloc, plant, MOST_MAKERS)
-    }
-
-    pub(crate) fn capped(alloc: Alloc<'static>, plant: MakersPlant, cap: usize) -> Makers<M> {
-        Makers { kept: Vec::new_in(alloc), plant, cap: cap.max(1), evicted: false }
-    }
-
-    /// Whether any LRU eviction occurred since this `Makers` was constructed.
-    pub(crate) fn evicted(&self) -> bool {
-        self.evicted
-    }
-
-    /// Number of resident `(suite, MakerKind)` makers currently kept on this worker.
-    pub(crate) fn len(&self) -> usize {
-        self.kept.len()
-    }
-
-    /// The maker of `job`'s suite and start class: kept, or made by `make` and kept. A kept
-    /// maker made for another start class than `job`'s is refused by name (its control:
-    /// [`MakersPlant::BySuiteAlone`]), never used. For `MakerStart::Direct(_)`, retargets the
-    /// shared suite maker to `job`'s direct entry without recreating its program or tables.
-    pub(crate) fn of(&mut self, job: &Job<'_>, make: impl FnOnce() -> Result<M, Unmade>) -> Result<&mut M, Unmade> {
-        let plant = self.plant;
-        let kind = MakerKind::of(job.entry, job.start);
-        let found = self.kept.iter().position(|(suite, kept_kind, _)| *suite == job.suite && (plant == MakersPlant::BySuiteAlone || *kept_kind == kind));
-        let at = match found {
-            Some(at) => {
-                if at + 1 < self.kept.len()
-                    && let Some(tail) = self.kept.get_mut(at..)
-                {
-                    tail.rotate_left(1);
-                }
-                self.kept.len() - 1
-            }
-            None => {
-                let maker = make()?;
-                if self.kept.len() >= self.cap {
-                    // Least-recently-used first: at most `self.cap` moved, once a maker is made.
-                    drop(self.kept.remove_shift(0));
-                    self.evicted = true;
-                }
-                self.kept.push((job.suite, kind, maker));
-                self.kept.len() - 1
-            }
-        };
-        let Some((_, _, maker)) = self.kept.get_mut(at) else { return Err(refused(job, ANOTHER_START)) };
-        if maker.made_for() != kind {
-            return Err(refused(job, ANOTHER_START));
-        }
-        if matches!(job.start, MakerStart::Direct(_)) && !maker.set_direct_entry(job.entry, job.start) {
-            return Err(refused(job, ANOTHER_START));
-        }
-        Ok(maker)
-    }
-
-    pub(crate) fn forget(&mut self, suite: SuiteId) {
-        self.kept.retain(|(kept, ..)| *kept != suite);
-    }
-
-    /// The kept maker of `job`'s suite and start class, never made here: `None` when none is kept.
-    pub(crate) fn kept(&self, job: &Job<'_>) -> Option<&M> {
-        let kind = MakerKind::of(job.entry, job.start);
-        let (_, _, maker) = self.kept.iter().find(|(suite, kept_kind, _)| *suite == job.suite && *kept_kind == kind)?;
-        Some(maker)
-    }
-}
-
-/// What one suite's makes read, shared read only by every worker (run_names.rs `RunCrates`):
-/// its crates and its builder.
-#[derive(Clone, Copy)]
-pub(crate) struct SuiteSide<'s> {
-    pub crates: crate::run_names::RunCrates<'s>,
-    pub builder: Builder,
-    /// The command's make watch (run_parent.rs `command_make_watch`): every worker's makers are handed it.
-    pub make_watch: blaze_ladder::run::make_one::MakeWatch<'static>,
-    /// The suite's lowered heads, constants and member indexes, one for all its workers.
-    pub front: &'s SuiteFront,
-    /// Pre-built impl tables paged on demand from check's stored `CrateImpls` rows.
-    pub impl_shelf: Option<&'s dyn blaze_ladder::front2::buckets::ShelfSource>,
-}
-
-/// One suite's [`SharedLazyFront`], shared by every code worker's makers of that suite (the
-/// mechanism parallel export runs 128 workers on, engine_export.rs `SharedExportTyping`), so
-/// no head is lowered and no constant evaluated twice across workers or worker frame resets.
-/// Per suite, never per command: a type's members are the impls its program's crates hold, so
-/// two suites' heads of one item may differ. Each maker is handed it as it is made
-/// (`Maker::share_front`), so its program reads it from its first make on. It lives while some
-/// worker's maker holds it: the slot keeps only a weak one, so a suite
-/// whose makers every worker has dropped frees its front with them (rule 50: nothing kept for
-/// memory's sake, nothing kept past its use).
-pub(crate) struct SuiteFront {
-    live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
-    alloc: SharedAlloc<'static>,
-    backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
-}
-
-impl SuiteFront {
-    pub(crate) fn new(
-        alloc: SharedAlloc<'static>,
-        backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
-    ) -> SuiteFront {
-        SuiteFront {
-            live: blaze_core::lock::Lock::new("blaze test: a suite's shared lazy front", None),
-            alloc,
-            backing_heads,
-        }
-    }
-
-    /// The suite's front: the live one, or a new one stored for the next worker to find. The
-    /// lock is held for a pointer's upgrade or store, never for the making.
-    fn handle(&self) -> SharedLazyFrontHandle {
-        if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
-            return live;
-        }
-        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(
-            SharedLazyFront::new_in(self.alloc).with_backing_heads(self.backing_heads.clone()),
-            self.alloc,
-        );
-        let mut live = self.live.lock();
-        // Another worker of the suite made one meanwhile: that one is the suite's.
-        if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
-            return raced;
-        }
-        *live = Some(std::sync::Arc::downgrade(&made));
-        made
-    }
-}
-
-/// The sizes a code worker's frame is said to have reached, one span each in `--stats` the
-/// first time a worker's frame holds that many bytes (`Frame::committed`): a row's count is how
-/// many workers reached it, so the rows are the workers' peak footprint by level (test-serving.md,
-/// "Measurement"). The frame is where a worker's names records, programs and makes live.
-const FRAME_LEVELS: [(usize, &str); 8] = [
-    (64 << 20, "blaze test: a code worker's frame reached 64 MiB"),
-    (128 << 20, "blaze test: a code worker's frame reached 128 MiB"),
-    (256 << 20, "blaze test: a code worker's frame reached 256 MiB"),
-    (512 << 20, "blaze test: a code worker's frame reached 512 MiB"),
-    (1 << 30, "blaze test: a code worker's frame reached 1 GiB"),
-    (2 << 30, "blaze test: a code worker's frame reached 2 GiB"),
-    (3 << 30, "blaze test: a code worker's frame reached 3 GiB"),
-    (4 << 30, "blaze test: a code worker's frame reached 4 GiB"),
-];
-
-/// One span per level `frame` newly reached, from `reached` (the levels said already).
-fn say_frame_levels(cx: &Cx, frame: &Frame, reached: &Cell<usize>) {
-    let committed = frame.committed();
-    let mut at = reached.get();
-    while let Some(&(bytes, name)) = FRAME_LEVELS.get(at) {
-        if committed < bytes {
-            break;
-        }
-        let _reached = cx.span(name);
-        at += 1;
-    }
-    reached.set(at);
-}
-
-/// The words of a make whose suite's names records could not be made on its worker.
-const NO_NAMES: &str = "its suite's names records could not be made on the code worker (run_names.rs `names_in`, D194)";
-/// The words of a make naming a suite the command does not have.
-const NO_SUITE: &str = "the make names a suite this command does not have (test_drive.rs `SuiteMakers`, D194)";
-
-/// THE [`KeptMakers`] of the command (D194 piece 2): on one worker, each suite's names records
-/// made at its first make, of the suite's shared [`RunCrates`](crate::run_names::RunCrates),
-/// in the worker's own frame (its trees, environments and records' memo its own), and each
-/// (suite, entry, start)'s maker over them, made as the asking test's serial step would make it
-/// (`TestFront::maker`: the same entry, start, typing and builder).
-pub(crate) struct SuiteMakers<'w, 't> {
-    cx: &'w Cx,
-    root: &'w Dir<ReadWrite>,
-    sides: &'w [Option<SuiteSide<'w>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'t>,
-    procs: crate::job_texts::Procs<'w>,
-    frame: &'w Frame,
-    tables: Alloc<'static>,
-    names: AVec<'static, Option<NamesRecords<'w>>>,
-    makers: Makers<TestMaker<'w>>,
-    reset_needed: bool,
-    makes: usize,
-    reset_at: usize,
-    evict_reset_at: usize,
-    /// The [`FRAME_LEVELS`] this worker's frame was said to reach, across its frame's resets.
-    reached: &'w Cell<usize>,
-}
-
-impl<'w, 't> SuiteMakers<'w, 't> {
-    #[expect(clippy::too_many_arguments, reason = "a worker's makers take the shared suite sides, typed lookup, procs, frame and its level count")]
-    pub(crate) fn new(
-        cx: &'w Cx,
-        root: &'w Dir<ReadWrite>,
-        sides: &'w [Option<SuiteSide<'w>>],
-        typed: crate::engine_body_record::SyncTypedFrom<'t>,
-        procs: crate::job_texts::Procs<'w>,
-        frame: &'w Frame,
-        reached: &'w Cell<usize>,
-        heap: &'static blaze_own::Heap,
-    ) -> SuiteMakers<'w, 't> {
-        let mut names = Vec::with_capacity_in(sides.len(), heap.alloc());
-        names.resize(sides.len(), None);
-        SuiteMakers {
-            cx,
-            root,
-            sides,
-            typed,
-            procs,
-            frame,
-            tables: heap.alloc(),
-            names,
-            makers: Makers::capped(heap.alloc(), MakersPlant::None, WORKER_MOST_MAKERS),
-            reset_needed: false,
-            makes: 0,
-            reset_at: WORKER_FRAME_RESET_AT,
-            evict_reset_at: WORKER_FRAME_EVICT_RESET_AT,
-            reached,
-        }
-    }
-}
-
-impl<'w, 't: 'w> KeptMakers for SuiteMakers<'w, 't> {
-    fn make(&mut self, job: &Job<'static>, entry: &mut AVec<'_, u8>) -> Result<(), Unmade> {
-        let at = usize::try_from(job.suite.0).map_err(|_| refused(job, NO_SUITE))?;
-        let side = self.sides.get(at).and_then(|side| *side).ok_or_else(|| refused(job, NO_SUITE))?;
-        let names = match self.names.get(at).copied().flatten() {
-            Some(names) => names,
-            None => {
-                let frame = self.frame;
-                // Its own count of the trees it opened: the command's closing line counts the
-                // command thread's (run_names.rs `NamesRead`), a worker's are its own.
-                let seen: &crate::body_types::TreesSeen = frame.alloc(crate::body_types::TreesSeen::default());
-                let names = crate::run_names::names_in(self.cx, self.root, side.crates, self.procs, seen, side.impl_shelf, frame).map_err(|_| refused(job, NO_NAMES))?;
-                if let Some(slot) = self.names.get_mut(at) {
-                    *slot = Some(names);
-                }
-                names
-            }
-        };
-        let cx = self.cx;
-        let typed = self.typed;
-        let tables = self.tables;
-        let before_makers = self.makers.len();
-        let maker = self.makers.of(job, || {
-            let reader = typed.reader(cx, side.crates.snapshot(), tables);
-            let mut made = Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables);
-            // Before its program exists: the first make lowers through the suite's front too.
-            made.share_front(side.front.handle());
-            Ok(made)
-        })?;
-        maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
-        let out = job.order.make(maker, &job.proof, job.name.as_slice(), entry);
-        say_frame_levels(self.cx, self.frame, self.reached);
-        let cold_resident = self.makers.len() > before_makers && !self.makers.evicted();
-        self.makes = self.makes.saturating_add(1);
-        if cold_resident {
-            let used = self.frame.used();
-            if used >= self.reset_at && used < WORKER_FRAME_HARD_RESET_AT {
-                self.reset_at = used.saturating_add(256 << 20).min(WORKER_FRAME_HARD_RESET_AT);
-            }
-        }
-        out
-    }
-
-    fn forget(&mut self, suite: SuiteId) {
-        self.makers.forget(suite);
-        if let Ok(at) = usize::try_from(suite.0)
-            && let Some(slot) = self.names.get_mut(at)
-        {
-            *slot = None;
-        }
-        self.reset_needed = true;
-    }
-
-    fn shown(&mut self, job: &Job<'static>, refusal: &mut CodeRefusal) {
-        if let Some(maker) = self.makers.kept(job) {
-            shown_by(maker, job, refusal);
-        }
-    }
-
-    fn needs_reset(&self) -> bool {
-        let used = self.frame.used();
-        self.reset_needed || used >= self.reset_at || (self.makers.evicted() && used >= self.evict_reset_at)
-    }
-
-    fn is_warm(&self) -> bool {
-        self.frame.used() > 0
-    }
-}
-
-struct SuiteMakersFactory<'w, 't, 'p> {
-    cx: &'w Cx,
-    root: &'w Dir<ReadWrite>,
-    sides: &'w [Option<SuiteSide<'w>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'t>,
-    procs: ProcsSide<'p>,
-    by_need: WorkerProcs<'w, 'p>,
-    /// The worker's [`FRAME_LEVELS`] said so far: the factory outlives each epoch's makers.
-    reached: Cell<usize>,
-    heap: &'static blaze_own::Heap,
-}
-
-impl<'w, 't: 'w, 'p: 'w> MakerFactory for SuiteMakersFactory<'w, 't, 'p> {
-    type Makers<'f> = SuiteMakers<'f, 't>
-    where
-        Self: 'f;
-
-    fn build<'f>(&'f self, frame: &'f Frame) -> SuiteMakers<'f, 't> {
-        let procs = match self.procs {
-            ProcsSide::None => crate::job_texts::Procs::None,
-            ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
-            ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&self.by_need),
-        };
-        SuiteMakers::new(self.cx, self.root, self.sides, self.typed, procs, frame, &self.reached, self.heap)
-    }
-}
-
-/// The span each code worker opens once as it starts: in `--stats` its count is the command's
-/// code-worker width (test-serving.md, "Measurement").
-const CODE_WORKER_STARTED: &str = "blaze test: a code worker started (the count is the code workers' width)";
-
-/// One code worker's task (D194 piece 2): its reusable frame, its proc-macro runner by need,
-/// its makers over every suite, then its loop until the command closes its lane.
-#[expect(clippy::too_many_arguments, reason = "worker task entry receives the shared read-only suite sides and typed lookup")]
-pub(crate) fn work<'p>(
-    cx: &Cx,
-    lane: WorkerLane<'_, 'p>,
-    clock: &bstd::clock::Clock,
-    sides: &[Option<SuiteSide<'_>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'_>,
-    root: &Dir<ReadWrite>,
-    procs: ProcsSide<'p>,
-    heap: &'static blaze_own::Heap,
-) -> Result<(), WorkerEnd> {
-    drop(cx.span(CODE_WORKER_STARTED));
-    let mut frame = Frame::new(bstd::mem::Tag::Other).map_err(WorkerEnd::Frame)?;
-    let factory = SuiteMakersFactory {
-        cx,
-        root,
-        sides,
-        typed,
-        procs,
-        by_need: WorkerProcs { cx, clock, lane, got: core::cell::OnceCell::new() },
-        reached: Cell::new(0),
-        heap,
-    };
-    lane.run_with_frame(cx, clock, &mut frame, WORKER_FRAME_KEEP, &factory, heap)
-}
-
-/// THE [`CodeWorkers`] of the command (D194 piece 2), on the command thread: a make handed to
-/// its worker's inbox, a finished one taken from the done channel, and, at each turn, every
-/// worker's ask for the proc-macro runner answered from the command's own (`procs`, made by need
-/// on this thread at the first ask, engine_start.rs `RunProcs`). Never waits but for a
-/// channel's lock ([`HAND_WAIT`]).
-pub(crate) struct CodePool<'l, 'p> {
-    pub lanes: &'l Lanes<'p>,
-    /// How many workers run: the lanes beyond are unused.
-    pub count: usize,
-    pub cx: &'l Cx,
-    pub clock: &'l bstd::clock::Clock,
-    pub procs: crate::job_texts::Procs<'p>,
-}
-
-impl CodePool<'_, '_> {
-    fn hand_off(&self, chan: &'static str, worker: usize, why: &'static str) -> OneError {
-        OneError::CodeHandOff { chan, worker, why }
-    }
-
-    /// Every worker's ask for the proc-macro runner answered.
-    fn serve_procs(&self) -> Result<(), OneError> {
-        use bstd::sync::SendError;
-        while let Ok(worker) = self.lanes.procs_asked.try_recv() {
-            let made = match self.procs {
-                crate::job_texts::Procs::None => Err("no proc-macro runner: this command has none (job_texts.rs `Procs::None`)"),
-                // Handed made to every worker (`ProcsSide::Made`), which then never asks.
-                crate::job_texts::Procs::Made(_) => Err("no proc-macro runner by ask: this command handed its runner made to every code worker, and a worker asked anyway (test_drive.rs `ProcsSide`, a bug)"),
-                crate::job_texts::Procs::ByNeed(maker) => maker.procs(),
-            };
-            let chan = "blaze test: a code worker's proc-macro runner";
-            let answer = self.lanes.procs_answers.get(worker.0).ok_or_else(|| self.hand_off(chan, worker.0, "does not exist"))?;
-            let by = self.cx.until(Deadline::after(self.clock.now().since_start(), HAND_WAIT));
-            let handing = by.span("blaze test: answer a code worker's ask for the proc-macro runner");
-            match answer.send(&handing, made) {
-                Ok(()) => {}
-                Err(SendError::Closed(_)) => return Err(self.hand_off(chan, worker.0, "was closed")),
-                Err(SendError::Full { .. }) => return Err(self.hand_off(chan, worker.0, "had no room")),
-                Err(SendError::Stopped { .. }) => return Err(self.hand_off(chan, worker.0, "stopped its hand-over (`HAND_WAIT`)")),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl CodeWorkers<'static> for CodePool<'_, '_> {
-    fn count(&self) -> usize {
-        self.count
-    }
-
-    fn give(&self, worker: Worker, job: Job<'static>) -> Result<(), OneError> {
-        use bstd::sync::SendError;
-        let chan = "blaze test: a code worker's inbox";
-        let inbox = self.lanes.inboxes.get(worker.0).filter(|_| worker.0 < self.count).ok_or_else(|| self.hand_off(chan, worker.0, "does not exist"))?;
-        let by = self.cx.until(Deadline::after(self.clock.now().since_start(), HAND_WAIT));
-        let handing = by.span("blaze test: hand a make to its code worker");
-        match inbox.send(&handing, job) {
-            Ok(()) => Ok(()),
-            Err(SendError::Closed(_)) => Err(self.hand_off(chan, worker.0, "was closed")),
-            Err(SendError::Full { .. }) => Err(self.hand_off(chan, worker.0, "had no room")),
-            Err(SendError::Stopped { .. }) => Err(self.hand_off(chan, worker.0, "stopped its hand-over (`HAND_WAIT`)")),
-        }
-    }
-
-    fn finished(&self) -> Result<Option<Done>, OneError> {
-        self.serve_procs()?;
-        // Empty now (or the channel's lock taken this instant): the next turn takes it.
-        Ok(self.lanes.done.try_recv().ok())
+/// Maps a startup [`MultiSuiteError`] from [`CodePool::start_multi_suite`] into [`DriveError`].
+fn multi_suite_drive_error(err: MultiSuiteError) -> DriveError {
+    match err {
+        MultiSuiteError::NoWorkers { have } => DriveError::NoCodeWorkers { have },
+        MultiSuiteError::Relay(err) => DriveError::Relay(err),
+        other => DriveError::One(multi_suite_one_error(other)),
     }
 }
 
@@ -3482,8 +2355,9 @@ impl<'c> LazySuiteDir<'c> {
 
 /// A test's run under the lazy parent, as `blaze run`'s program runs (own_process.rs
 /// `run_own`), with the test's roots, its own folder and profile, piped output and a deadline.
-pub(crate) struct Launched<'c, 'h, 'a> {
+pub(crate) struct Launched<'c, 'h, 'a, 'p, 's, 'n> {
     pub cx: &'c Cx,
+    pub clock: PoolClock<'c>,
     pub err: &'c bstd::out::Out,
     pub package: &'c str,
     pub target: &'c str,
@@ -3509,6 +2383,7 @@ pub(crate) struct Launched<'c, 'h, 'a> {
     pub builder: Builder,
     pub lent: &'c CommandLent,
     pub tables: Alloc<'static>,
+    pub shared_alloc: SharedAlloc<'static>,
     pub watch: &'c dyn Watch,
     /// Its suite's native library ([`Suite::native`]), as `blaze run` starts its program
     /// (own_process.rs `run_own`): named in the start (`BLAZE_LAUNCH_NATIVE`), told as the first
@@ -3516,9 +2391,9 @@ pub(crate) struct Launched<'c, 'h, 'a> {
     /// profile lets the launcher map executable. `None` sends neither.
     pub native: Option<crate::engine_native::NativeSend<'c>>,
     /// Where its code is made ([`CODES`]): `None`, in its own turn (`Serial`); else the
-    /// command's relay (`Pooled`, D194).
-    pub codes: Option<&'c CodeRelay<'c>>,
-    /// Its suite, named in each make it hands a worker ([`Job::suite`]).
+    /// shared `code_pool` [`MultiSuitePool`] (`Pooled`, D194).
+    pub codes: Option<&'p MultiSuitePool<'s, 'n>>,
+    /// Its suite, named in each make it hands a worker (`SuiteRequest::suite`).
     pub suite: SuiteId,
     /// Its suite's first child id in the relay: row `n`'s test is child `child_base + n`.
     pub child_base: usize,
@@ -3532,7 +2407,7 @@ pub(crate) struct Launched<'c, 'h, 'a> {
     pub suite_cache: &'c RefCell<suite_cache::SuiteCache<'h>>,
     /// Command-wide binary launcher stub server (`CARGO_BIN_EXE_*`, `test.md` piece 17), borrowed
     /// strictly within synchronous calls (never across `.await`, rule 27).
-    pub bins: Option<&'c RefCell<crate::test_bins::BinServer<'a, 'h>>>,
+    pub bins: Option<&'c RefCell<crate::test_bins::BinServer<'a, 'h, 'p, 's, 'n>>>,
     /// Whether this suite exposes `CARGO_BIN_EXE_*` (integration tests and benchmarks only).
     pub expose_bins: bool,
     /// Per-suite validated `Roots<'a>` populated by [`EntryCheck::refusal`] and consumed here
@@ -3575,7 +2450,7 @@ fn with_unwound<'a>(mut profile: AString<'a>, unwound: Option<&str>) -> Result<A
     Ok(profile)
 }
 
-impl RunOne for Launched<'_, '_, '_> {
+impl RunOne for Launched<'_, '_, '_, '_, '_, '_> {
     async fn run(&self, row: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let frame = Frame::new(bstd::mem::Tag::Other).map_err(OneError::Frame)?;
         let suite_dir = self.temps.get_or_create(self.cx, &frame)?;
@@ -3767,7 +2642,7 @@ fn stop_after<C: RunChild, #[blaze::linear] E>(run: C, error: E) -> E {
     error
 }
 
-impl<'c> Launched<'c, '_, '_> {
+impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
     /// Unified suite-cached test execution path for BOTH `Codes::Serial` (`self.codes.is_none()`)
     /// and `Codes::Pooled` (`self.codes.is_some()`):
     /// - Cache hits (`SuiteCache` RAM / CAS store) answer immediately on the command thread with
@@ -3824,7 +2699,7 @@ impl<'c> Launched<'c, '_, '_> {
         let codes = &mut codes_guard.codes;
         // Its place in the relay, told its end however the run ends (D194).
         let child = Child(self.child_base + usize::try_from(row).unwrap_or(0));
-        let _asking = self.codes.map(|code| Asking { code, child });
+        let _asking = self.codes.map(|code| code.asker(child));
         let code_mode = if self.codes.is_some() { Codes::Pooled } else { Codes::Serial };
         let mut needs = Needs::new(alloc);
         let mut child_sent = ChildSent::new(alloc);
@@ -4050,7 +2925,7 @@ impl<'c> Launched<'c, '_, '_> {
             let before_pump = run.now();
             let mut pump_credited = false;
             if let Some(code) = self.codes {
-                let drained = code.pump()?;
+                let drained = code.pump().map_err(multi_suite_one_error)?;
                 let pumped = run.now().saturating_sub(before_pump);
                 if drained {
                     signals.progress.set(true);
@@ -4131,7 +3006,8 @@ impl<'c> Launched<'c, '_, '_> {
                             }
                             Reply::Late { waited, .. } => Came::Late { waited },
                         }
-                    })?;
+                    })
+                    .map_err(multi_suite_one_error)?;
                     if let Some(came) = came {
                         let park_end = if pump_credited { before_pump } else { answering };
                         parked_for = parked_for.saturating_add(park_end.saturating_sub(park.since));
@@ -4151,7 +3027,7 @@ impl<'c> Launched<'c, '_, '_> {
                                 let decision = self
                                     .suite_cache
                                     .borrow_mut()
-                                    .begin_suite_private_retry(self.suite, park.row, park.epoch, code.alloc);
+                                    .begin_suite_private_retry(self.suite, park.row, park.epoch, self.shared_alloc);
                                 match decision {
                                     RetryDecision::AlreadyDone => {
                                         let elapsed = run.now().saturating_sub(answering);
@@ -4177,7 +3053,7 @@ impl<'c> Launched<'c, '_, '_> {
                                         signals.parked_now.set(true);
                                     }
                                     RetryDecision::Submit(job) => {
-                                        if let Err(error) = code.ask(child, None, job) {
+                                        if let Err(error) = code.ask(child, None, job).map_err(multi_suite_one_error) {
                                             self.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, true);
                                             return Err(stop_after(run, error));
                                         }
@@ -4395,8 +3271,8 @@ impl<'c> Launched<'c, '_, '_> {
                                 NeedCode::Ask(ask) => {
                                     let asked = match self.codes {
                                         Some(code) => {
-                                            let job = self.suite_cache.borrow().job_for(self.suite, &ask, code.alloc);
-                                            code.ask(child, ask.key, job)
+                                            let job = self.suite_cache.borrow().job_for(self.suite, &ask, self.shared_alloc);
+                                            code.ask(child, ask.key, job).map_err(multi_suite_one_error)
                                         }
                                         None => Err(OneError::Parent(ParentError::NotReady { symbol: ask.symbol })),
                                     };
@@ -5031,7 +3907,7 @@ pub(crate) struct Suite<'s, 'h> {
     pub unit: TestUnit<'s>,
     pub names: NamesRecords<'h>,
     /// What its names records were made of (run_names.rs `RunCrates`): each code worker makes
-    /// its own of them under `Codes::Pooled` ([`SuiteMakers`]).
+    /// its own of them under `Codes::Pooled` (`code_pool::MultiSuitePool`).
     pub crates: crate::run_names::RunCrates<'h>,
     pub builder: Builder,
     /// Where its tests run and what of their package they are told ([`package_run`]).
@@ -5142,7 +4018,7 @@ impl Refuse for Selected<'_, Option<EntryCheck<'_, '_, '_>>> {
     }
 }
 
-impl RunOne for Selected<'_, Option<Launched<'_, '_, '_>>> {
+impl RunOne for Selected<'_, Option<Launched<'_, '_, '_, '_, '_, '_>>> {
     async fn run(&self, flat: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let flat_idx = usize::try_from(flat).map_err(|_| OneError::NoRow { row: flat })?;
         let loc = self.rows.get(flat_idx).ok_or_else(|| OneError::NoRow { row: flat })?;
@@ -5155,7 +4031,7 @@ impl RunOne for Selected<'_, Option<Launched<'_, '_, '_>>> {
         let Some(first) = self.suites.iter().find_map(|s| s.as_ref()) else { return Ok(false) };
         let Some(bins) = first.bins else { return Ok(false) };
         let mut bins = bins.borrow_mut();
-        let pumped = bins.pump(first.cx, first.ids, first.lent, first.watch);
+        let pumped = bins.pump(first.cx, first.clock, first.ids, first.lent, first.watch);
         for why in bins.not_served() {
             // A test's own failure names its spawning test; one naming no row of this run is
             // blaze's own fault and stops the command.
@@ -5564,29 +4440,31 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         let want_workers = if TestHost::THIS.has_sandbox() {
             usize::try_from(config.plan.width)
                 .unwrap_or(MAX_CODE_WORKERS)
-                .min(self.pending_runs.len())
+                .min(self.pending_runs.len().saturating_add(bins.len()))
                 .min(MAX_CODE_WORKERS)
         } else {
             0
         };
-        let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(suites.len(), heap.alloc());
-        fronts.extend(suites.iter().map(|_| SuiteFront::new(heap.shared(), self.backing_heads.clone())));
+        let total_fronts = suites.len().saturating_add(bins.len());
+        let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(total_fronts, heap.alloc());
+        fronts.extend((0..total_fronts).map(|_| SuiteFront::new(heap.shared(), self.backing_heads.clone())));
         let backing_heads = self.backing_heads.as_ref();
         let status = match CODES {
             Codes::Pooled if want_workers > 1 && cx.workers() > 1 => {
                 let sync_typed = typed.sync_over(*ids);
-                pooled(cx, clock, rng, suites, fronts.as_slice(), sync_typed, want_workers, root, procs, heap, make_watch, |relay| {
+                pooled(cx, clock, rng, suites, bins, fronts.as_slice(), sync_typed, want_workers, root, procs, heap, make_watch, |pool, bin_suite_base, bin_child_base| {
                     run_dirty(
                         &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
-                        tables, watch, make_watch, frame, self.alloc, Some(relay), &mut self.machine, self.pending_runs,
+                        tables, watch, make_watch, frame, self.alloc, Some((pool, bin_suite_base, bin_child_base)), &mut self.machine, self.pending_runs,
                         self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                     )
                 })
             }
             Codes::Serial | Codes::Pooled => {
+                let no_pool: Option<(&MultiSuitePool<'_, '_>, u32, usize)> = None;
                 run_dirty(
                     &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
-                    tables, watch, make_watch, frame, self.alloc, None, &mut self.machine, self.pending_runs,
+                    tables, watch, make_watch, frame, self.alloc, no_pool, &mut self.machine, self.pending_runs,
                     self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                 )
             }
@@ -5596,91 +4474,93 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
     }
 }
 
-/// [`DirtySuites::run`] under `Codes::Pooled` (D194 piece 2): spawns up to `want_workers` code workers
-/// (bounded by available pool threads beside the command thread and [`MAX_CODE_WORKERS`]), runs
-/// `run` over the shared [`CodeRelay`], then closes every lane and joins all workers within
-/// [`END_WAIT`].
-///
-/// What is shared and what is not (the doc of run_names.rs `RunCrates`): each worker reads the
-/// suites' crates and post-check typed records (`SyncTypedFrom` + `StoreSnapshot`) lock-free in
-/// place and maintains ONE persistent per-suite `Maker` (`Makers`), lazily initialized on its
-/// first cold miss; the proc-macro runner, made by need on this thread, is relayed
-/// ([`CodePool::finished`]).
-#[expect(clippy::too_many_arguments, reason = "the command supplies the suites, the workers' inputs and the run")]
-fn pooled<'h, 'id: 'h>(
+/// [`DirtySuites::run`] under `Codes::Pooled` (D194 piece 2): spawns up to `want_workers` code
+/// workers via [`CodePool::start_multi_suite`] (sharing one [`MultiSuitePool`] across both test
+/// suites and `CARGO_BIN_EXE_*` helper binaries), runs `run`, then shuts down the pool and joins
+/// the scope within [`END_WAIT`].
+#[expect(clippy::too_many_arguments, reason = "the command supplies the suites, helper binaries, workers' inputs, and the run")]
+fn pooled<'h, 'id: 'h, 'p>(
     cx: &Cx,
     clock: &bstd::clock::Clock,
     rng: &mut bstd::rng::Rng,
     suites: &[Option<Suite<'_, 'h>>],
+    bins: &[crate::test_bins::BinSuite<'_, 'h>],
     fronts: &[SuiteFront],
     typed: crate::engine_body_record::SyncTypedFrom<'id>,
     want_workers: usize,
     root: &Dir<ReadWrite>,
-    procs: crate::job_texts::Procs<'_>,
+    procs: crate::job_texts::Procs<'p>,
     heap: &'static blaze_own::Heap,
     make_watch: blaze_ladder::run::make_one::MakeWatch<'static>,
-    run: impl FnOnce(&CodeRelay<'_>) -> Result<Status, DriveError>,
+    run: impl FnOnce(&MultiSuitePool<'_, 'p>, u32, usize) -> Result<Status, DriveError>,
 ) -> Result<Status, DriveError> {
-    let cx = cx.span("blaze test: the command's code workers");
+    let pool_cx = cx.span("blaze test: the command's code workers");
     let hash_seed = rng.next_u64();
-    let have = cx.workers();
+    let have = pool_cx.workers();
     let avail = usize::try_from(have.saturating_sub(1)).unwrap_or(0);
     let Some(most) = core::num::NonZeroUsize::new(avail.min(want_workers).min(MAX_CODE_WORKERS)) else {
         return Err(DriveError::NoCodeWorkers { have });
     };
-    let lanes = Lanes::new(most, heap);
-    let mut sides: AVec<'static, Option<SuiteSide<'_>>> = Vec::with_capacity_in(suites.len(), heap.alloc());
-    sides.extend(suites.iter().zip(fronts.iter()).map(|(suite, front)| {
-        suite.as_ref().map(|suite| SuiteSide {
+    let bin_suite_base = u32::try_from(suites.len()).map_err(|_| DriveError::TooManyRows { count: suites.len() })?;
+    let total_suites = suites.len().saturating_add(bins.len());
+    let _ = u32::try_from(total_suites).map_err(|_| DriveError::TooManyRows { count: total_suites })?;
+
+    let mut sides: AVec<'static, Option<SuiteSource<'_>>> = Vec::with_capacity_in(total_suites, heap.alloc());
+    for (index, suite) in suites.iter().enumerate() {
+        let front = fronts.get(index);
+        sides.push(suite.as_ref().zip(front).map(|(suite, front)| SuiteSource {
             crates: suite.crates,
             builder: suite.builder,
             make_watch,
             front,
             impl_shelf: suite.names.impl_shelf,
-        })
-    }));
-    let sides = sides.as_slice();
-    let side = ProcsSide::of(procs);
-    let children = suites.iter().map(|suite| suite.as_ref().map_or(0, |suite| suite.unit.tests.len())).sum::<usize>();
-    let now = || Nanos(u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX));
-    // The scope is linear: nothing returns between it and its join.
-    let scope = cx.scope();
-    let mut tasks = Vec::with_capacity_in(most.get(), heap.alloc());
-    for at in 0..most.get() {
-        let lane = lanes.lane(at);
-        let clock = clock.clone();
-        match scope.must_overlap("blaze test: a code worker", WORKER_SCRATCH, move |cx: &Cx| work(cx, lane, &clock, sides, typed, root, side, heap)) {
-            Ok(task) => tasks.push(task),
-            // No worker idle now: the workers are the ones the pool gave at the start.
-            Err(_) => break,
-        }
+        }));
     }
-    let ran = match core::num::NonZeroUsize::new(tasks.len()) {
-        None => Err(DriveError::NoCodeWorkers { have }),
-        Some(count) => {
-            let pool = CodePool { lanes: &lanes, count: count.get(), cx: &cx, clock, procs };
-            match CodeRelay::new(children, &pool, &now, heap.shared(), hash_seed) {
-                Ok(relay) => run(&relay),
-                Err(error) => Err(DriveError::Relay(error)),
+    for (idx, bin) in bins.iter().enumerate() {
+        let front = fronts.get(suites.len().saturating_add(idx));
+        sides.push(front.map(|front| SuiteSource {
+            crates: bin.crates,
+            builder: bin.builder,
+            make_watch,
+            front,
+            impl_shelf: bin.names.impl_shelf,
+        }));
+    }
+    let test_children: usize = suites.iter().map(|suite| suite.as_ref().map_or(0, |suite| suite.unit.tests.len())).sum();
+    let bin_children: usize = if bins.is_empty() { 0 } else { crate::test_bins::MAX_CONNS };
+    let total_children = test_children.saturating_add(bin_children);
+    let mut config = MultiSuiteConfig::new(total_children, most.get(), hash_seed);
+    config.code_wait = CODE_WAIT;
+
+    // The scope is linear: nothing returns between it and its join.
+    let scope = pool_cx.scope();
+    let (started, ended) = {
+        match CodePool::start_multi_suite(
+            &pool_cx,
+            &scope,
+            PoolClock::Bstd(clock),
+            root,
+            sides.as_slice(),
+            typed,
+            procs,
+            config,
+            heap,
+        ) {
+            Ok(pool) => {
+                let ran = run(&pool, bin_suite_base, test_children);
+                let ended = pool.shutdown(END_WAIT);
+                (Ok(ran), Some(ended))
             }
+            Err(err) => (Err(err), None),
         }
     };
-    // The end: every lane closed, so a worker waiting for its next make ends; one making ends
-    // after its make, its entry refused by the closed channel and dropped (its asker is gone).
-    lanes.close();
-    let ending = cx.until(Deadline::after(clock.now().since_start(), END_WAIT));
-    let mut ended = Ok(());
-    for task in tasks {
-        if let Err(error) = task.join(&ending)
-            && ended.is_ok()
-        {
-            ended = Err(error);
-        }
-    }
+    let ending = pool_cx.until(Deadline::after(clock.now().since_start(), END_WAIT));
     let joined = scope.join(&ending);
-    let _dropped = lanes.drain();
+    let ran = started.map_err(multi_suite_drive_error)?;
     let status = ran?;
-    ended.map_err(DriveError::CodeWorkers)?;
+    if let Some(ended) = ended {
+        let _dropped = ended.map_err(DriveError::CodeWorkers)?;
+    }
     joined.map_err(DriveError::CodeWorkers)?;
     Ok(status)
 }
@@ -5813,7 +4693,7 @@ fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, b
 }
 
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
-fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
+fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     cx: &Cx,
     fs: &'a bstd::fs::Fs,
     env: Option<&bstd::env::Env>,
@@ -5826,7 +4706,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     shared_alloc: SharedAlloc<'static>,
     bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &ReadableRunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
-    alloc: Alloc<'a>, relay: Option<&CodeRelay<'_>>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
+    alloc: Alloc<'a>, pool: Option<(&'p MultiSuitePool<'s, 'n>, u32, usize)>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
     steps_left: usize, most: usize, locations: &[Location], cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     grants_wire: Option<&str>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
@@ -5869,6 +4749,13 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     vars.extend(env.each());
     let sock_nonce = u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(0)
         ^ (u64::from(host.pid()).rotate_left(32));
+    let bin_fronts = fronts.get(suites.len()..).unwrap_or(&[]);
+    let bin_pool = pool.map(|(pool, suite_base, child_base)| crate::test_bins::BinPool {
+        pool,
+        suite_base,
+        child_base,
+        shared_alloc,
+    });
     let bin_server = if !bins.is_empty() && TestHost::THIS.has_sandbox() {
         Some(RefCell::new(
             crate::test_bins::BinServer::start(
@@ -5878,6 +4765,8 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
                 launcher.as_str(),
                 store.as_str(),
                 bins,
+                bin_fronts,
+                bin_pool,
                 lent,
                 &certificate,
                 typed,
@@ -5910,7 +4799,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     let read_sink: RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>> = RefCell::new(Vec::new_in(alloc));
     let mut suite_caches = Vec::with_capacity_in(suites.len(), alloc);
     let mut roots_caches = Vec::with_capacity_in(suites.len(), alloc);
-    let share_front = relay.is_some() || backing_heads.is_some();
+    let share_front = pool.is_some() || backing_heads.is_some();
     for (index, suite) in suites.iter().enumerate() {
         match suite {
             Some(suite) => {
@@ -5927,6 +4816,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     }
     let mut launches = Vec::with_capacity_in(suites.len(), alloc);
     let mut checks = Vec::with_capacity_in(suites.len(), alloc);
+    let pool_clock = PoolClock::Bstd(clock);
     for (index, ((suite, suite_cache), roots_cache)) in suites.iter().zip(suite_caches.iter()).zip(roots_caches.iter()).enumerate() {
         let Some(suite) = suite else {
             launches.push(None);
@@ -5947,12 +4837,12 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
         };
         launches.push(Some(Launched {
             err, package: unit.package, target: unit.target,
-            cx, spawner: &spawner, launcher: launcher.as_str(), store: store.as_str(),
+            cx, clock: pool_clock, spawner: &spawner, launcher: launcher.as_str(), store: store.as_str(),
             temps: dir, temp: temp.as_str(), env: vars.as_slice(), place: suite.place, tests, names: suite.names, ids,
-            builder: suite.builder, lent, tables, watch,
+            builder: suite.builder, lent, tables, shared_alloc, watch,
             args: if tests.harnessed() { &[] } else { args },
             native: suite.native.ok().flatten(),
-            codes: relay,
+            codes: pool.map(|(p, _, _)| p),
             suite: suite_id,
             child_base,
             entered_sink: &entered_sink,

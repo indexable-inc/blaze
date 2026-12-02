@@ -351,8 +351,8 @@ pub(crate) fn due(used: Stored<'_>, now: Stored<'_>, every: u64) -> Option<Due> 
     // raise the event-ID threshold to `HELPER_DUE_EVENTS` so volume-wide FSEvents ticks do not
     // trigger a checkpoint write + fsync on every warm check.
     let (new_helper, same_helper) = match (
-        used.helper_place().and_then(|bytes| blaze_watch::since::Place::decode(&bytes)),
-        now.helper_place().and_then(|bytes| blaze_watch::since::Place::decode(&bytes)),
+        used.helper_place().and_then(|bytes| crate::journal_wire::since::Place::decode(&bytes)),
+        now.helper_place().and_then(|bytes| crate::journal_wire::since::Place::decode(&bytes)),
     ) {
         (_, None) => (false, false),
         (None, Some(_)) => (true, false),

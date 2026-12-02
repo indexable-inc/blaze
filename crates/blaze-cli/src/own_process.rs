@@ -39,25 +39,20 @@
 
 use core::cell::RefCell;
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
-use blaze_code::record::{CodeView, Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
+use blaze_code::record::{CodeView, Symbol as CodeSymbol};
 use blaze_core::Driver;
 use blaze_emit::{Isa, Os};
 use blaze_hash::ByHash;
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::body_ids::{BodyIds, Form};
-use blaze_ladder::code_records::{
-    Builder, Callee, CodeKey, CodeStore, EntryError, ForeignStatic, InstanceNames, TierName,
-    emit_code_record_for_machine, export_machine,
-};
-use blaze_ladder::front2::builtins_shim::Routines;
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key, prepare_built_lir_in_place};
-use blaze_ladder::run::make_one::{BuiltCallee, BuiltForeignStatic, BuiltLir};
+use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryError, TierName, export_machine};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
 use blaze_ladder::run::special::EntryForm;
 use blaze_launch::Slot;
 use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
@@ -66,7 +61,7 @@ use blaze_launch::wire::tier_up::{
     MAX_INFLIGHT_TIERUP, TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame,
 };
 use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
-use blaze_mem::{Arena, ArenaLocal};
+use blaze_mem::Arena;
 use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
 use blaze_run::jit_sched::{
     DemandFailWhy, JitConfig, JitEffect, JitEvent, JitScheduler, JitWorkerId, RunId, TierUpWorkerId, Waiter,
@@ -77,6 +72,7 @@ use blaze_screen::{Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::Deadline;
+use bstd::clock::Clock;
 use bstd::env::VarName;
 use bstd::io::Missing;
 use bstd::mem::Frame;
@@ -85,10 +81,15 @@ use bstd::procs::{
     ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
     RunFault, RunSpec, Spawner, Started, Streams, Waited,
 };
-use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned as owned_chan};
 
 use crate::boot_image::{FLAG_SOTA_PROMOTED, SotaOverride};
+use crate::code_pool::{
+    BLZLIR02_MAGIC, CodePool, CompileError, CompileRequest, CompileSuccess, DepBodyIrPool,
+    DepBodyIrRecord, PoolClock, RunCratesSource, TierUpOutcome, TierUpWork, TieredJitError,
+    TieredJitPool, WALK_END_WAIT,
+};
 use crate::code_store::HomeCodeStore;
+use crate::engine_body_record::WorkerTypedBatch;
 use crate::host_grants::{HostGrantError, host_grant};
 use crate::program::Launch;
 use crate::run_bytes::{Chosen, Delivery};
@@ -430,28 +431,30 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let shared = heap.shared();
     let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
     let startup_jit_config =
-        JitConfig::for_cores(startup_avail_cores, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
+        JitConfig::for_cores(startup_avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
     let spec_limit = startup_jit_config.max_speculative_queued;
     // Load persisted cross-run `BPG1` PGO hot-set weights (if present); refuse corrupt `BPG1`
     // records explicitly instead of swallowing them (Rule 3).
     let pgo_weights = load_pgo_weights_in(lent, overrides.pgo_key.as_ref(), alloc)?;
     let mut startup_spec_jobs: AVec<'_, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
     let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
-    // The native library first: before any `Declare` (the child hands the entry over only once
-    // it has loaded it).
-    if let Some(send) = native {
-        needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
-    }
+    let native_library = native.map(|send| send.library.0);
     let head = match list {
         Some(start_list::Held::Today(rows)) => {
             listed = run_parent::ListHeld::Today;
             let today_head = rows.head();
             let mut hit = false;
-            if native.is_none()
-                && today_head.line.form != EntryForm::Comptime
+            if today_head.line.form != EntryForm::Comptime
                 && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
             {
-                let img_key = crate::boot_image::ImageKey::full(&today.certificate, today_head, held_bytes, geom, builder.isa);
+                let img_key = crate::boot_image::ImageKey::full(
+                    &today.certificate,
+                    today_head,
+                    held_bytes,
+                    geom,
+                    builder.isa,
+                    native_library,
+                );
                 let name_buf = img_key.file_name();
                 if let Ok(name) = core::str::from_utf8(&name_buf) {
                     placed.extend(rows.groups());
@@ -580,9 +583,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
             }
             if hit {
+                if let Some(send) = native {
+                    needs.tell_native_lazy(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                }
                 today_head
             } else {
                 placed.clear();
+                if let Some(send) = native {
+                    needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                }
                 run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
             }
         }
@@ -595,9 +604,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             lazy.make_by(run_parent::Codes::Pooled);
             let closed = lazy.verified_closed_contents(alloc);
             let mut hit_head = None;
-            if native.is_none()
-                && let Some(geom) = boot_geom
-            {
+            if let Some(geom) = boot_geom {
                 let closed_groups = if closed.is_empty() {
                     Vec::new_in(alloc)
                 } else {
@@ -661,6 +668,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             &overlay_tag.0,
                             geom,
                             builder.isa,
+                            native_library,
                         );
                         let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut lookup_sota = |code: start_list::Row| {
@@ -780,6 +788,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             closed_groups.as_slice(),
                             geom,
                             builder.isa,
+                            native_library,
                         );
                         let name_buf = closed_key.file_name();
                         if let Ok(name) = core::str::from_utf8(&name_buf) {
@@ -926,8 +935,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
             }
             match hit_head {
-                Some(h) => h,
+                Some(h) => {
+                    if let Some(send) = native {
+                        needs.tell_native_lazy(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                    }
+                    h
+                }
                 None => {
+                    if let Some(send) = native {
+                        needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+                    }
                     let h = run_parent::ahead_of_closed(symbols, &closed, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
                     if h.line.form != EntryForm::Comptime {
                         let _ = lazy.prewarm_pgo_frontier(
@@ -945,6 +962,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
         None => {
+            if let Some(send) = native {
+                needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
+            }
             let h = run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
             if h.line.form != EntryForm::Comptime && pgo_weights.is_some() {
                 lazy.make_by(run_parent::Codes::Pooled);
@@ -1061,6 +1081,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut promoted_sota: ByHash<[u8; 32], SotaPromoted<'_>, Alloc<'_>> = ByHash::new_in(alloc);
     let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
+    let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut pending_dep_bzir: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut hit_program_bzir: AVec<'_, CasKey> = Vec::new_in(alloc);
     let ran = {
         let cx = cx.span(PROGRAM_SPAN);
         if line.form == EntryForm::Comptime {
@@ -1084,24 +1107,28 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
             let ran = run_program_tiered(
                 &cx,
+                launch.clock,
                 &spawner,
                 &started,
                 &mut needs,
                 &mut lazy,
                 &ahead,
                 lent,
-                builder.isa,
+                &builder,
                 machine,
                 &tier_arena,
                 procs,
                 host.cores().get(),
-                shared,
+                heap,
                 pgo_weights.as_ref(),
                 &mut startup_spec_jobs,
                 &loaded_sota_symbols,
                 &mut promoted_sota,
                 &mut sota_cas_keys,
                 &mut blzlir_cas_keys,
+                &mut pending_typed_batches,
+                &mut pending_dep_bzir,
+                &mut hit_program_bzir,
                 alloc,
             );
             if let Err(why) = lazy.withdraw_all_in_flight() {
@@ -1227,7 +1254,6 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let encoded_list = needs.first().encode(&today.certificate, head, &mut bytes);
     let verified = lazy.take_verified();
     if ran.is_ok()
-        && native.is_none()
         && line.form != EntryForm::Comptime
         && encoded_list.is_ok()
         && let Some(geom) = boot_geom
@@ -1270,7 +1296,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let sota_arg = has_sota.then_some(&sota_overrides);
         let newly_promoted = !promoted_sota.is_empty();
         // 1. Full `Held::Today` warm-boot image (preferring SOTA records over -O0 when available).
-        let full_key = crate::boot_image::ImageKey::full(&today.certificate, head, bytes.as_slice(), geom, builder.isa);
+        let full_key = crate::boot_image::ImageKey::full(
+            &today.certificate,
+            head,
+            bytes.as_slice(),
+            geom,
+            builder.isa,
+            native_library,
+        );
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
                 let existing_has_sota = match crate::boot_image::ImageView::read(existing) {
@@ -1371,6 +1404,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         closed_groups.as_slice(),
                         geom,
                         builder.isa,
+                        native_library,
                     );
                     match crate::boot_image::load_cas(lent, closed_key) {
                         Ok(Some((ptr, rec, existing))) => {
@@ -1495,7 +1529,72 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
     }
+    for &key in hit_program_bzir.iter() {
+        walked.push(key);
+    }
     let mut toolchain_made = codes.toolchain_made();
+    // Flush worker-persisted dependency/toolchain `Typed` and `BZIR01` records from `RunCratesSource`
+    // (`reader_persisting` + `DepBodyIrPool`) into CAS and root them under program/toolchain roots.
+    if !pending_typed_batches.is_empty() {
+        let mut seen_puts: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for batch in pending_typed_batches.drain(..) {
+            for &key in batch.hit_program.iter() {
+                walked.push(key);
+            }
+            for &key in batch.hit_toolchain.iter() {
+                toolchain_made.push(key);
+            }
+            for put in batch.puts {
+                let cas_key = CasKey(put.key.0);
+                if seen_puts.insert(put.key.0.0, ()).is_some() {
+                    match put.class {
+                        blaze_ladder::code_records::CodeClass::Program => walked.push(cas_key),
+                        blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                            toolchain_made.push(cas_key);
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain => {}
+                    }
+                    continue;
+                }
+                match crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice()) {
+                    Ok(wrote) => match put.class {
+                        blaze_ladder::code_records::CodeClass::Program => walked.push(cas_key),
+                        blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
+                            toolchain_made.push(cas_key);
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain => {}
+                    },
+                    Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+                }
+            }
+        }
+    }
+    if !pending_dep_bzir.is_empty() {
+        let mut seen_bzir: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for put in pending_dep_bzir.drain(..) {
+            if seen_bzir.insert(put.key.0.0, ()).is_some() {
+                continue;
+            }
+            let wrote = match lent.tag_of(&put.key) {
+                Ok(Some(_)) => Ok(false),
+                Ok(None) => {
+                    let ns = crate::engine_body_record::namespace_for_class(put.class);
+                    lent.put(&put.key, ns, ReservedTag::Drive.tag(), put.bytes.as_slice()).map(|_| true)
+                }
+                Err(why) => Err(why),
+            };
+            match wrote {
+                Ok(wrote) => match put.class {
+                    blaze_ladder::code_records::CodeClass::Program => walked.push(put.key),
+                    blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
+                        toolchain_made.push(put.key);
+                    }
+                    blaze_ladder::code_records::CodeClass::Toolchain => {}
+                },
+                Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+            }
+        }
+    }
     if crate::store::TRUSTED_BUILDER {
         // Root `Namespace::PUBLIC` SOTA code records under `tool.<toolchain>` so
         // `blaze store publish` bundles them for R2 fetch.
@@ -1712,8 +1811,6 @@ const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v1";
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
 /// persisted `BLZLIR02` record so warm `BZBI01` runs hit `BLZLIR02` in O(1) with zero front-end work.
 const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
-/// `BLZLIR02` cached LIR magic (matches `blaze-ladder` `export_lto.rs`).
-const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
 
 /// Deterministic CAS pointer key from `(symbol, base_key, producer, isa, features)` to a
 /// persisted `BLZLIR02` record (Rule 21: covers schema, producer, target ISA/features, symbol, and
@@ -2014,6 +2111,10 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         false
     }
 
+    fn item_text_bytes(&mut self, item: ItemKey) -> Option<usize> {
+        self.inner.item_text_bytes(item)
+    }
+
     fn clock(&self) -> Option<blaze_core::wait::Monotonic> {
         self.inner.clock()
     }
@@ -2198,249 +2299,6 @@ pub(crate) fn save_sota_cas<D: Driver>(
     Ok((ptr, rec))
 }
 
-struct LirReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> LirReader<'a> {
-    fn new(bytes: &'a [u8]) -> LirReader<'a> {
-        LirReader { bytes, at: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(n)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        let raw: [u8; 4] = self.take(4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(raw))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        let raw: [u8; 8] = self.take(8)?.try_into().ok()?;
-        Some(u64::from_le_bytes(raw))
-    }
-
-    fn u128(&mut self) -> Option<u128> {
-        let raw: [u8; 16] = self.take(16)?.try_into().ok()?;
-        Some(u128::from_le_bytes(raw))
-    }
-
-    fn len(&mut self) -> Option<usize> {
-        usize::try_from(self.u32()?).ok()
-    }
-
-    fn sym(&mut self) -> Option<CodeSymbol> {
-        let raw: [u8; 32] = self.take(32)?.try_into().ok()?;
-        Some(CodeSymbol(raw))
-    }
-
-    fn at_end(&self) -> bool {
-        self.at == self.bytes.len()
-    }
-}
-
-fn trap_kind_from_byte(byte: u8) -> Option<TrapKind> {
-    match byte {
-        0 => Some(TrapKind::MatchNoArm),
-        1 => Some(TrapKind::LetElse),
-        2 => Some(TrapKind::NeverValue),
-        3 => Some(TrapKind::AfterDivergingCall),
-        4 => Some(TrapKind::Intrinsic),
-        5 => Some(TrapKind::Discriminant),
-        6 => Some(TrapKind::SliceLength),
-        7 => Some(TrapKind::NoreturnAsm),
-        8 => Some(TrapKind::BodyEnd),
-        9 => Some(TrapKind::AfterPanic),
-        _ => None,
-    }
-}
-
-/// Decodes a `BLZLIR02` cached LIR payload directly into a worker's bump `Alloc<'a>` (Rule 11).
-fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<BuiltLir<Alloc<'a>>> {
-    let mut r = LirReader::new(bytes);
-    if r.take(8)? != BLZLIR02_MAGIC {
-        return None;
-    }
-    let func_len = usize::try_from(r.u64()?).ok()?;
-    let func_bytes = r.take(func_len)?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).ok()?;
-
-    let funcs_len = r.len()?;
-    let mut funcs: AVec<'a, BuiltCallee> = Vec::with_capacity_in(funcs_len, alloc);
-    for _ in 0..funcs_len {
-        match r.u8()? {
-            0 => funcs.push(BuiltCallee::Symbol(r.sym()?)),
-            1 => {
-                let start = r.u32()?;
-                let len = r.u32()?;
-                funcs.push(BuiltCallee::C { start, len });
-            }
-            _ => return None,
-        }
-    }
-
-    let statics_len = r.len()?;
-    let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(statics_len, alloc);
-    for _ in 0..statics_len {
-        statics.push(ItemKey(r.u128()?));
-    }
-
-    let c_statics_len = r.len()?;
-    let mut c_statics: AVec<'a, BuiltForeignStatic> = Vec::with_capacity_in(c_statics_len, alloc);
-    for _ in 0..c_statics_len {
-        let item = ItemKey(r.u128()?);
-        let start = r.u32()?;
-        let len = r.u32()?;
-        let weak = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        c_statics.push(BuiltForeignStatic { item, start, len, weak });
-    }
-
-    let vtables_len = r.len()?;
-    let mut vtables: AVec<'a, CodeSymbol> = Vec::with_capacity_in(vtables_len, alloc);
-    for _ in 0..vtables_len {
-        vtables.push(r.sym()?);
-    }
-
-    let vtable_data_len = r.len()?;
-    let mut vtable_data: AVec<'a, (CodeSymbol, AVec<'a, u8>)> = Vec::with_capacity_in(vtable_data_len, alloc);
-    for _ in 0..vtable_data_len {
-        let vsym = r.sym()?;
-        let dlen = r.len()?;
-        let dbytes = r.take(dlen)?;
-        let mut copy: AVec<'a, u8> = Vec::with_capacity_in(dlen, alloc);
-        copy.extend_from_slice(dbytes);
-        vtable_data.push((vsym, copy));
-    }
-
-    let tls_len = r.len()?;
-    let mut tls: AVec<'a, ItemKey> = Vec::with_capacity_in(tls_len, alloc);
-    for _ in 0..tls_len {
-        tls.push(ItemKey(r.u128()?));
-    }
-
-    let traps_len = r.len()?;
-    let mut traps: AVec<'a, TrapSource> = Vec::with_capacity_in(traps_len, alloc);
-    for _ in 0..traps_len {
-        let ordinal = r.u32()?;
-        let kind = trap_kind_from_byte(r.u8()?)?;
-        let site = match r.u8()? {
-            0 => None,
-            1 => Some((r.u128()?, r.u32()?)),
-            _ => return None,
-        };
-        let subject = match r.u8()? {
-            0 => None,
-            1 => {
-                let item = r.u128()?;
-                let count = r.u32()?;
-                let mut discriminants = [0u64; 8];
-                for d in discriminants.iter_mut() {
-                    *d = r.u64()?;
-                }
-                Some(Subject { item, count, discriminants })
-            }
-            _ => return None,
-        };
-        traps.push(TrapSource { ordinal, kind, site, subject });
-    }
-
-    let c_text_len = r.len()?;
-    let c_text_slice = r.take(c_text_len)?;
-    let mut c_text: AVec<'a, u8> = Vec::with_capacity_in(c_text_len, alloc);
-    c_text.extend_from_slice(c_text_slice);
-
-    // Validate trailing declared-instance rows framing (`BLZLIR02`).
-    let declared_len = r.len()?;
-    for _ in 0..declared_len {
-        let _item = r.u128()?;
-        let nlen = r.len()?;
-        let _name = r.take(nlen)?;
-    }
-    if !r.at_end() {
-        return None;
-    }
-
-    Some(BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text })
-}
-
-/// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
-/// background worker's resettable `worker_frame`, copying only the finished record bytes into
-/// `out_arena`. Returns `None` if legalization requires extra undeclared soft-float symbols or
-/// source-position rows that cannot be pushed asynchronously.
-fn compile_blzlir_to_sota_in<'t>(
-    blzlir_bytes: &[u8],
-    machine: ExportLtoMachine,
-    worker_frame: &mut Frame,
-    out_arena: &ArenaLocal<'t>,
-) -> Option<([u8; 32], &'t [u8])> {
-    worker_frame.reset();
-    let erased = blaze_own::Erased::new(&*worker_frame);
-    let scratch = erased.handle();
-    let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
-    prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
-    let verified = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
-
-    let c_text = built.c_text.as_slice();
-    let mut funcs: AVec<'_, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), scratch);
-    for callee in built.funcs.iter() {
-        match *callee {
-            BuiltCallee::Symbol(sym) => funcs.push(Callee::Symbol(sym)),
-            BuiltCallee::C { start, len } => {
-                let st = usize::try_from(start).ok()?;
-                let end = st.checked_add(usize::try_from(len).ok()?)?;
-                let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
-                funcs.push(Callee::C(cname));
-            }
-        }
-    }
-    let mut c_statics: AVec<'_, ForeignStatic<'_>> = Vec::with_capacity_in(built.c_statics.len(), scratch);
-    for cs in built.c_statics.iter() {
-        let st = usize::try_from(cs.start).ok()?;
-        let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
-        let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
-        c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
-    }
-    let names = InstanceNames {
-        funcs: funcs.as_slice(),
-        statics: built.statics.as_slice(),
-        c_statics: c_statics.as_slice(),
-        vtables: built.vtables.as_slice(),
-        tls: built.tls.as_slice(),
-    };
-    let (code, extra_declared) = emit_code_record_for_machine(
-        verified,
-        &names,
-        Routines::NONE,
-        built.traps.as_slice(),
-        machine,
-        scratch,
-    )
-    .ok()?;
-    if !extra_declared.is_empty() {
-        return None;
-    }
-    let view = CodeView::read(code.as_slice()).ok()?;
-    if view.positions() != 0 {
-        return None;
-    }
-    let record_id = blaze_blake3::hash(code.as_slice());
-    let persisted: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
-    Some((record_id, persisted))
-}
-
 #[derive(Clone, Copy)]
 struct SotaPromoted<'t> {
     record_id: [u8; 32],
@@ -2457,64 +2315,14 @@ const ACTIVE_POLL_TICK: Duration = Duration::from_millis(2);
 /// launcher's `ASK_BOUND = 300s`.
 const DEMAND_BOUND: Nanos = Nanos(180_000_000_000);
 
-/// Maximum bounded wait for handing a compile job, tier-up job, or proc-macro runner reply
-/// across an in-process worker channel (Rule 18, matching `test_drive.rs::HAND_WAIT`).
-const HAND_WAIT: Duration = Duration::from_secs(5);
-
-/// Maximum wait for a worker thread awaiting the parent's `Procs` runner relay (Rule 18).
-const RUN_PROCS_WAIT: Duration = Duration::from_secs(60);
-
 /// Fixed `RunId` for the single child process driven by `drive_tiered`.
 const TIERED_RUN_ID: RunId = RunId(0);
-
-type RunProcsAnswer = Result<&'static crate::proc_runner::ProcRunner<'static>, blaze_own::String<SharedAlloc<'static>>>;
 
 fn run_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> blaze_own::String<SharedAlloc<'static>> {
     use core::fmt::Write as _;
     let mut s = blaze_own::String::new_in(alloc);
     let _ = write!(s, "{why}");
     s
-}
-
-/// Worker-side `ProcsByNeed` proxy relaying proc-macro runner creation to the parent thread
-/// (`Procs::ByNeed`) so proc-macro bodies compile on Tier-0 / Tier-1 worker threads with zero
-/// serial fallback (Rule 3).
-struct RunWorkerProcs<'c, 'f> {
-    worker: usize,
-    cx: &'c Cx,
-    clock: blaze_core::wait::Monotonic,
-    frame: &'f Frame,
-    procs_asked: &'c OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answer: &'c OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
-    got: core::cell::OnceCell<crate::job_texts::MadeProcs<'f>>,
-}
-
-impl<'f> crate::job_texts::ProcsByNeed<'f> for RunWorkerProcs<'_, 'f> {
-    fn procs(&self) -> crate::job_texts::MadeProcs<'f> {
-        *self.got.get_or_init(|| {
-            let now = blaze_core::wait::Clock::now(&self.clock);
-            let by = self.cx.until(Deadline::after(now, RUN_PROCS_WAIT));
-            let waiting = by.span("blaze run: wait for proc-macro runner");
-            if self.procs_asked.send(&waiting, self.worker).is_err() {
-                return Err("no proc-macro runner: JIT worker channel closed before request was taken (own_process.rs)");
-            }
-            match self.procs_answer.recv(&waiting) {
-                Ok(Ok(runner)) => Ok(runner),
-                Ok(Err(why)) => Err(self.frame.alloc_str(why.as_str())),
-                Err(_) => Err("no proc-macro runner: JIT worker channel closed or timed out awaiting answer (own_process.rs)"),
-            }
-        })
-    }
-}
-
-fn panicked_refusal(alloc: SharedAlloc<'static>) -> run_parent::CodeRefusal {
-    let walk = run_err_string(format_args!("Tier-0 JIT worker panicked compiling function (Rule 20)"), alloc);
-    run_parent::CodeRefusal { at: None, cause: None, walk, instance: None, site: None, whole: true }
-}
-
-struct CompileJob {
-    worker: JitWorkerId,
-    job: run_parent::PooledJob,
 }
 
 struct CompileMade {
@@ -2530,22 +2338,6 @@ struct CompileDone {
     result: Result<CompileMade, run_parent::CodeRefusal>,
 }
 
-enum CompileReply {
-    Done(CompileDone),
-    WorkerInitFailed {
-        why: blaze_own::String<SharedAlloc<'static>>,
-    },
-}
-
-#[derive(Debug)]
-struct CompileWorkerInitError(blaze_own::String<SharedAlloc<'static>>);
-
-impl fmt::Display for CompileWorkerInitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.as_str())
-    }
-}
-
 enum TierUpDispatch<'t> {
     FromCachedLir {
         slot: Slot,
@@ -2559,34 +2351,9 @@ enum TierUpDispatch<'t> {
     },
 }
 
-enum TierUpJob<'h, 't> {
-    FromCachedLir {
-        worker: TierUpWorkerId,
-        slot: Slot,
-        symbol: [u8; 32],
-        base_key: [u8; 32],
-        blzlir_bytes: &'t [u8],
-    },
-    LowerAndOptimize {
-        worker: TierUpWorkerId,
-        slot: Slot,
-        job: run_parent::BlzlirJob,
-        pctx: run_parent::PrefetchContext<'h>,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct TierUpDone<'t> {
-    worker: TierUpWorkerId,
-    slot: Slot,
-    symbol: [u8; 32],
-    base_key: [u8; 32],
-    compiled: Option<([u8; 32], &'t [u8])>,
-    built_lir: Option<([u8; 32], &'t [u8])>,
-}
-
-/// Worker-pool seam driven by [`drive_tiered`]: implemented by [`LiveTieredPool`] for real OS
-/// threads and by simulated pools in multi-thread `SimChild` DST tests.
+/// Worker-pool seam driven by [`drive_tiered`]: implemented by [`LiveTieredPool`] (over
+/// `crate::code_pool::CodePool::start_tiered_jit`) for real OS threads and by simulated pools in
+/// multi-thread `SimChild` DST tests.
 trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
     fn serve_procs(&mut self) -> Result<(), LoopError>;
     fn dispatch_compile(
@@ -2602,478 +2369,127 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
         job: TierUpDispatch<'t>,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError>;
-    fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>>;
+    fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>>;
 }
 
-#[expect(clippy::too_many_arguments, reason = "Tier-0 JIT worker thread entry over shared MPMC inbox and front")]
-fn run_compile_worker<'h, 't, 'n>(
-    wcx: &Cx,
-    relay_slot: usize,
-    inbox: &OwnedChan<CompileJob, ArenaLocal<'t>>,
-    done_ch: &OwnedChan<CompileReply, ArenaLocal<'t>>,
-    procs_side: crate::test_drive::ProcsSide<'n>,
-    procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
-    pctx: run_parent::PrefetchContext<'h>,
-    clock: blaze_core::wait::Monotonic,
-) -> Result<(), CompileWorkerInitError> {
-    let shared = pctx.heap.shared();
-    let frame = match Frame::new(bstd::mem::Tag::Other) {
-        Ok(frame) => frame,
-        Err(why) => {
-            let msg = run_err_string(
-                format_args!("Tier-0 JIT compile worker {relay_slot} Frame::new failed: {why} (own_process.rs)"),
-                shared,
-            );
-            let copy = run_err_string(format_args!("{}", msg.as_str()), shared);
-            let _ = done_ch.send(wcx, CompileReply::WorkerInitFailed { why: copy });
-            return Err(CompileWorkerInitError(msg));
-        }
-    };
-    let tables = pctx.heap.alloc();
-    let seen = crate::body_types::TreesSeen::default();
-    let worker_procs = RunWorkerProcs {
-        worker: relay_slot,
-        cx: wcx,
-        clock,
-        frame: &frame,
-        procs_asked,
-        procs_answer,
-        got: core::cell::OnceCell::new(),
-    };
-    let procs = match procs_side {
-        crate::test_drive::ProcsSide::None => crate::job_texts::Procs::None,
-        crate::test_drive::ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
-        crate::test_drive::ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&worker_procs),
-    };
-    let names = match crate::run_names::names_in(
-        wcx,
-        pctx.root,
-        pctx.crates,
-        procs,
-        &seen,
-        pctx.impl_shelf,
-        &frame,
-    ) {
-        Ok(names) => names,
-        Err(why) => {
-            let msg = run_err_string(
-                format_args!("Tier-0 JIT compile worker {relay_slot} names_in failed: {why} (own_process.rs)"),
-                shared,
-            );
-            let copy = run_err_string(format_args!("{}", msg.as_str()), shared);
-            let _ = done_ch.send(wcx, CompileReply::WorkerInitFailed { why: copy });
-            return Err(CompileWorkerInitError(msg));
-        }
-    };
-    let make_worker_maker = || {
-        let reader = pctx.typed.reader(wcx, pctx.crates.snapshot(), tables);
-        let mut maker = blaze_ladder::run::make_one::Maker::of_start(
-            names,
-            pctx.entry,
-            pctx.maker_start,
-            blaze_ladder::run::closure::SharedTyping::new(reader, &pctx.shared_front, tables),
-            &pctx.builder,
-            Some(blaze_ladder::run::make_one::MakeWatch::silent()),
-            tables,
-        );
-        maker.share_front(pctx.shared_front.clone());
-        maker
-    };
-    let mut maker = Some(make_worker_maker());
-    let mut entry_scratch: AVec<'static, u8> = Vec::new_in(tables);
-    loop {
-        match inbox.recv(wcx) {
-            Ok(CompileJob { worker, job }) => {
-                entry_scratch.clear();
-                let t0 = blaze_core::wait::Clock::now(&clock);
-                // Rule 20: isolate any panic inside a Tier-0 JIT compile so the worker discards
-                // corrupted state and reports a typed `CodeRefusal` for this job alone.
-                let outcome = {
-                    let m = maker.get_or_insert_with(make_worker_maker);
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        m.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
-                        job.order.make(m, &job.proof, job.name.as_slice(), &mut entry_scratch)
-                    }))
-                };
-                let make_ns = u64::try_from(
-                    blaze_core::wait::Clock::now(&clock).saturating_sub(t0).as_nanos(),
-                )
-                .unwrap_or(u64::MAX);
-                let result = match outcome {
-                    Ok(Ok(())) => {
-                        let mut entry = Vec::with_capacity_in(entry_scratch.len(), shared);
-                        entry.extend_from_slice(entry_scratch.as_slice());
-                        let sizes = maker.as_mut().and_then(|m| m.take_last_make());
-                        Ok(CompileMade { entry, lir: None, make_ns, sizes })
-                    }
-                    Ok(Err(walk_err)) => {
-                        if let Some(m) = maker.as_mut() {
-                            let _ = m.take_last_make();
-                        }
-                        Err(crate::test_drive::crossing(walk_err, shared))
-                    }
-                    Err(_) => {
-                        maker = None;
-                        Err(panicked_refusal(shared))
-                    }
-                };
-                if done_ch.send(wcx, CompileReply::Done(CompileDone { worker, symbol: job.symbol, result })).is_err() {
-                    break;
-                }
-            }
-            Err(RecvError::Closed { .. } | RecvError::Stopped(_) | RecvError::Empty { .. }) => break,
-        }
-    }
-    Ok(())
+/// Backing [`RunCratesSource`] and [`SharedLazyFrontHandle`] kept in a coordinator-scoped
+/// [`core::cell::OnceCell`] outliving [`TieredJitPool`] so warm runs initialize zero front-end
+/// state until the first cache miss or Tier-1 lowering, while cold/incremental runs start
+/// `CodePool::start_tiered_jit` eagerly.
+struct PoolBacking<'h, 'b> {
+    source: RunCratesSource<'b, 'h, 'h, 'b>,
+    shared_front: blaze_ladder::front2::program::lazy::SharedLazyFrontHandle,
 }
 
-#[expect(clippy::too_many_arguments, reason = "background LIR lowering + SOTA emission inside Tier-1 worker")]
-fn lower_and_optimize_in_worker<'h, 't, 'n>(
-    wcx: &Cx,
-    relay_slot: usize,
-    job: &run_parent::BlzlirJob,
+fn build_pool_backing<'h, 'b>(
     pctx: &run_parent::PrefetchContext<'h>,
-    procs_side: crate::test_drive::ProcsSide<'n>,
-    procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
+    builder: &'b Builder,
+    dep_bzir_pool: &'b DepBodyIrPool,
     machine: ExportLtoMachine,
-    clock: blaze_core::wait::Monotonic,
-    worker_frame: &mut Frame,
-    out_local: &ArenaLocal<'t>,
-) -> (Option<([u8; 32], &'t [u8])>, Option<([u8; 32], &'t [u8])>) {
-    let Ok(names_frame) = Frame::new(bstd::mem::Tag::Other) else {
-        return (None, None);
-    };
-    let tables = pctx.heap.alloc();
-    let seen = crate::body_types::TreesSeen::default();
-    let worker_procs = RunWorkerProcs {
-        worker: relay_slot,
-        cx: wcx,
-        clock,
-        frame: &names_frame,
-        procs_asked,
-        procs_answer,
-        got: core::cell::OnceCell::new(),
-    };
-    let procs = match procs_side {
-        crate::test_drive::ProcsSide::None => crate::job_texts::Procs::None,
-        crate::test_drive::ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
-        crate::test_drive::ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&worker_procs),
-    };
-    let Ok(names) = crate::run_names::names_in(
-        wcx,
+) -> PoolBacking<'h, 'b>
+where
+    'h: 'b,
+{
+    let source = RunCratesSource::new(
         pctx.root,
         pctx.crates,
-        procs,
-        &seen,
+        pctx.typed,
+        Some(dep_bzir_pool),
         pctx.impl_shelf,
-        &names_frame,
-    ) else {
-        return (None, None);
-    };
-    let reader = pctx.typed.reader(wcx, pctx.crates.snapshot(), tables);
-    let mut maker = blaze_ladder::run::make_one::Maker::of_start(
-        names,
+        builder,
         pctx.entry,
         pctx.maker_start,
-        blaze_ladder::run::closure::SharedTyping::new(reader, &pctx.shared_front, tables),
-        &pctx.builder,
-        Some(blaze_ladder::run::make_one::MakeWatch::silent()),
-        tables,
+        Some((machine, blaze_ladder::run::make_one::EmitMode::Full)),
+        true,
+        true,
+        pctx.heap,
     );
-    maker.share_front(pctx.shared_front.clone());
-    maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
-
-    worker_frame.reset();
-    let lir_slice: Option<&'t [u8]> = {
-        let scratch_erased = blaze_own::Erased::new(&*worker_frame);
-        let scratch = scratch_erased.handle();
-        let mut declared = blaze_ladder::body_ids::DeclaredList::new_in(scratch);
-        match maker.build_lir_with_reach_in(&job.proof, job.tabled, job.name.as_slice(), Some(&mut declared), scratch) {
-            Ok(mut built) => {
-                let is_noreturn = (built.func.view().head.attrs & blaze_lir::func::FnAttrs::NORETURN) != 0;
-                if is_noreturn
-                    || prepare_built_lir_in_place(&mut built, machine, scratch).is_err()
-                    || blaze_lir::verify::verify_in(built.func.view(), scratch).is_err()
-                {
-                    None
-                } else {
-                    let mut encoded: AVec<'_, u8> = Vec::new_in(scratch);
-                    if run_parent::encode_built_lir_in(&built, &declared, scratch, &mut encoded).is_some()
-                        && !encoded.is_empty()
-                    {
-                        Some(out_local.alloc_slice_copy(encoded.as_slice()))
-                    } else {
-                        None
-                    }
-                }
-            }
-            Err(_) => None,
-        }
-    };
-    let Some(lir_bytes) = lir_slice else {
-        worker_frame.reset();
-        return (None, None);
-    };
-    let built_lir = job.lir_cas_key.map(|k| (k, lir_bytes));
-    let compiled = compile_blzlir_to_sota_in(lir_bytes, machine, worker_frame, out_local);
-    (compiled, built_lir)
+    PoolBacking { source, shared_front: pctx.shared_front.clone() }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Tier-1 background SOTA worker thread entry")]
-fn run_tier_up_worker<'h, 't, 'n>(
-    wcx: &Cx,
-    relay_slot: usize,
-    inbox: &OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
-    done_ch: &OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
-    procs_side: crate::test_drive::ProcsSide<'n>,
-    procs_asked: &OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answer: &OwnedChan<RunProcsAnswer, SharedAlloc<'static>>,
-    tier_arena: &'t Arena,
-    machine: ExportLtoMachine,
-    clock: blaze_core::wait::Monotonic,
-) -> Result<(), core::convert::Infallible> {
-    let out_local = tier_arena.local();
-    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
-        return Ok(());
-    };
-    loop {
-        match inbox.recv(wcx) {
-            Ok(job) => {
-                let done = match job {
-                    TierUpJob::FromCachedLir { worker, slot, symbol, base_key, blzlir_bytes } => {
-                        // Rule 20: isolate any panic inside background SOTA optimization.
-                        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            compile_blzlir_to_sota_in(blzlir_bytes, machine, &mut worker_frame, &out_local)
-                        }))
-                        .ok()
-                        .flatten();
-                        if compiled.is_none() {
-                            worker_frame.reset();
-                        }
-                        TierUpDone { worker, slot, symbol, base_key, compiled, built_lir: None }
-                    }
-                    TierUpJob::LowerAndOptimize { worker, slot, job, pctx } => {
-                        let symbol = job.symbol;
-                        let base_key = job.base_key;
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            lower_and_optimize_in_worker(
-                                wcx,
-                                relay_slot,
-                                &job,
-                                &pctx,
-                                procs_side,
-                                procs_asked,
-                                procs_answer,
-                                machine,
-                                clock,
-                                &mut worker_frame,
-                                &out_local,
-                            )
-                        }));
-                        let (compiled, built_lir) = match outcome {
-                            Ok(pair) => pair,
-                            Err(_) => {
-                                worker_frame.reset();
-                                (None, None)
-                            }
-                        };
-                        TierUpDone { worker, slot, symbol, base_key, compiled, built_lir }
-                    }
-                };
-                if done_ch.send(wcx, done).is_err() {
-                    break;
-                }
-            }
-            Err(RecvError::Closed { .. } | RecvError::Stopped(_) | RecvError::Empty { .. }) => break,
-        }
-    }
-    Ok(())
+fn tiered_jit_error(symbol: [u8; 32], err: TieredJitError, shared: SharedAlloc<'static>) -> LoopError {
+    let walk = run_err_string(format_args!("{err}"), shared);
+    LoopError::Parent(ParentError::CodeRefused {
+        symbol,
+        why: run_parent::CodeRefusal {
+            at: None,
+            cause: None,
+            walk,
+            instance: None,
+            site: None,
+            whole: true,
+        },
+    })
 }
 
-/// Closes all worker inbox, completion, and proc-relay channels on drop so background workers
-/// never deadlock on early return or unwind before `scope.join`.
-struct ClosePoolOnDrop<'c, 'h, 't> {
-    compile_inbox: &'c OwnedChan<CompileJob, ArenaLocal<'t>>,
-    compile_done: &'c OwnedChan<CompileReply, ArenaLocal<'t>>,
-    tier_up_inbox: &'c OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
-    tier_up_done: &'c OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
-    procs_asked: &'c OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answers: &'c [OwnedChan<RunProcsAnswer, SharedAlloc<'static>>],
-}
-
-impl Drop for ClosePoolOnDrop<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.compile_inbox.close();
-        self.compile_done.close();
-        self.tier_up_inbox.close();
-        self.tier_up_done.close();
-        self.procs_asked.close();
-        for ch in self.procs_answers {
-            ch.close();
-        }
-    }
-}
-
-struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 't, 'a> {
+struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     cx: &'s Cx,
     scope: &'s bstd::task::Scope<'p>,
-    compile_inbox: &'s OwnedChan<CompileJob, ArenaLocal<'t>>,
-    compile_done: &'s OwnedChan<CompileReply, ArenaLocal<'t>>,
-    tier_up_inbox: &'s OwnedChan<TierUpJob<'h, 't>, ArenaLocal<'t>>,
-    tier_up_done: &'s OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
-    procs_asked: &'s OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answers: &'s [OwnedChan<RunProcsAnswer, SharedAlloc<'static>>],
+    pool_clock: PoolClock<'s>,
     procs: crate::job_texts::Procs<'n>,
-    compile_workers: usize,
-    shared: SharedAlloc<'static>,
-    worker_clock: blaze_core::wait::Monotonic,
-    pctx: Option<run_parent::PrefetchContext<'h>>,
-    compile_handles: &'l mut AVec<'a, bstd::task::Task<'s, ()>>,
-    tier_up_spawned: usize,
+    builder: &'b Builder,
+    dep_bzir_pool: &'b DepBodyIrPool,
+    backing_slot: &'s core::cell::OnceCell<PoolBacking<'h, 'b>>,
+    tier_arena: &'t Arena,
+    machine: ExportLtoMachine,
+    pool_config: JitConfig,
+    heap: &'static blaze_own::Heap,
+    pool: Option<TieredJitPool<'s, 'n, 't, crate::run_ids::Runnable, WorkerTypedBatch>>,
+    pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
+    pending_dep_bzir: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    next_row: usize,
 }
 
-impl<'s, 'p, 'n, 'h, 't, 'a> LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a>
+impl<'s, 'p, 'n, 'h, 'b, 't> LiveTieredPool<'_, 's, 'p, 'n, 'h, 'b, 't>
 where
+    'h: 'b,
+    'b: 's,
     'n: 's,
+    't: 's,
 {
-    fn send_error<T>(&self, symbol: [u8; 32], chan: &str, err: SendError<T>) -> LoopError {
-        let walk = match err {
-            SendError::Closed(_) => run_err_string(
-                format_args!("{chan}: channel closed before hand-off (own_process.rs)"),
-                self.shared,
-            ),
-            SendError::Full { .. } => run_err_string(
-                format_args!("{chan}: channel full on bounded send (own_process.rs)"),
-                self.shared,
-            ),
-            SendError::Stopped { stopped, .. } => run_err_string(
-                format_args!("{chan}: bounded send stopped after HAND_WAIT ({stopped}) (own_process.rs)"),
-                self.shared,
-            ),
-        };
-        LoopError::Parent(ParentError::CodeRefused {
-            symbol,
-            why: run_parent::CodeRefusal {
-                at: None,
-                cause: None,
-                walk,
-                instance: None,
-                site: None,
-                whole: true,
-            },
-        })
-    }
-
-    fn ensure_pctx<'r, 'm, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
+    fn ensure_pool<'r, 'a, 'm, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
         &mut self,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
-    ) -> Result<Option<run_parent::PrefetchContext<'h>>, LoopError> {
-        if self.pctx.is_none() {
-            self.pctx = lazy.ensure_pooled_context().map_err(LoopError::Parent)?;
+    ) -> Result<bool, LoopError> {
+        if self.pool.is_some() {
+            return Ok(true);
         }
-        Ok(self.pctx.clone())
-    }
-
-    fn ensure_compile_workers<'r, 'm, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
-        &mut self,
-        lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
-    ) -> Result<(), LoopError> {
-        if !self.compile_handles.is_empty() {
-            return Ok(());
-        }
-        let Some(pctx) = self.ensure_pctx(lazy)? else {
-            return Err(LoopError::Parent(ParentError::NothingAsked));
+        let Some(pctx) = lazy.ensure_pooled_context().map_err(LoopError::Parent)? else {
+            return Ok(false);
         };
-        let procs_side = crate::test_drive::ProcsSide::of(self.procs);
-        for w in 0..self.compile_workers {
-            let inbox = self.compile_inbox;
-            let done_ch = self.compile_done;
-            let procs_asked = self.procs_asked;
-            let procs_answer = &self.procs_answers[w];
-            let pctx_clone = pctx.clone();
-            let clock = self.worker_clock;
-            if let Ok(handle) = self.scope.must_overlap(
-                "blaze run: Tier-0 JIT compile worker",
-                bstd::mem::TASK_FRAME,
-                move |wcx: &Cx| {
-                    run_compile_worker(wcx, w, inbox, done_ch, procs_side, procs_asked, procs_answer, pctx_clone, clock)
-                },
-            ) {
-                self.compile_handles.push(handle);
-            }
-        }
-        if self.compile_handles.is_empty() {
-            let walk = run_err_string(
-                format_args!(
-                    "Tier-0 JIT compile worker pool failed to spawn any worker (wanted {}, scope workers {}) (own_process.rs)",
-                    self.compile_workers,
-                    self.scope.workers(),
-                ),
-                self.shared,
-            );
-            return Err(LoopError::Parent(ParentError::CodeRefused {
-                symbol: [0; 32],
-                why: run_parent::CodeRefusal {
-                    at: None,
-                    cause: None,
-                    walk,
-                    instance: None,
-                    site: None,
-                    whole: true,
-                },
-            }));
-        }
-        Ok(())
+        let backing = self.backing_slot.get_or_init(|| {
+            build_pool_backing(&pctx, self.builder, self.dep_bzir_pool, self.machine)
+        });
+        let started = CodePool::start_tiered_jit(
+            self.cx,
+            self.scope,
+            self.pool_clock,
+            &backing.source,
+            &backing.shared_front,
+            self.procs,
+            self.pool_config,
+            self.tier_arena,
+            self.machine,
+            true,
+            self.heap,
+        )
+        .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
+        self.pool = Some(started);
+        Ok(true)
     }
 }
 
-impl<'s, 'p, 'n, 'h, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>
-    TieredPool<'r, 'a, 'm, 't, F, bstd::io::LentDriver> for LiveTieredPool<'_, 's, 'p, 'n, 'h, 't, 'a>
+impl<'s, 'p, 'n, 'h, 'b, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>
+    TieredPool<'r, 'a, 'm, 't, F, bstd::io::LentDriver> for LiveTieredPool<'_, 's, 'p, 'n, 'h, 'b, 't>
 where
+    'h: 'b,
+    'b: 's,
     'n: 's,
+    't: 's,
 {
     fn serve_procs(&mut self) -> Result<(), LoopError> {
-        while let Ok(worker_slot) = self.procs_asked.try_recv() {
-            let answer: RunProcsAnswer = match self.procs {
-                crate::job_texts::Procs::ByNeed(maker) => {
-                    maker.procs().map_err(|why| run_err_string(format_args!("{why}"), self.shared))
-                }
-                crate::job_texts::Procs::Made(_) => Err(run_err_string(
-                    format_args!("proc-macro runner already handed directly to workers via ProcsSide::Made (own_process.rs)"),
-                    self.shared,
-                )),
-                crate::job_texts::Procs::None => {
-                    Err(run_err_string(format_args!("no proc-macro runner configured (own_process.rs)"), self.shared))
-                }
-            };
-            let Some(ch) = self.procs_answers.get(worker_slot) else {
-                let walk = run_err_string(
-                    format_args!(
-                        "blaze run: worker procs answer slot {worker_slot} out of range (len {}) (own_process.rs)",
-                        self.procs_answers.len(),
-                    ),
-                    self.shared,
-                );
-                return Err(LoopError::Parent(ParentError::CodeRefused {
-                    symbol: [0; 32],
-                    why: run_parent::CodeRefusal {
-                        at: None,
-                        cause: None,
-                        walk,
-                        instance: None,
-                        site: None,
-                        whole: true,
-                    },
-                }));
-            };
-            let now = blaze_core::wait::Clock::now(&self.worker_clock);
-            let by = self.cx.until(Deadline::after(now, HAND_WAIT));
-            let handing = by.span("blaze run: answer JIT worker proc-macro runner ask");
-            if let Err(err) = ch.send(&handing, answer) {
-                return Err(self.send_error([0; 32], ch.name(), err));
-            }
+        if let Some(pool) = self.pool.as_ref() {
+            pool.serve_procs().map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
         }
         Ok(())
     }
@@ -3084,33 +2500,72 @@ where
         job: run_parent::PooledJob,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ) -> Result<(), LoopError> {
-        self.ensure_compile_workers(lazy)?;
-        let symbol = job.symbol;
-        let now = blaze_core::wait::Clock::now(&self.worker_clock);
-        let by = self.cx.until(Deadline::after(now, HAND_WAIT));
-        let handing = by.span("blaze run: hand Tier-0 compile job to worker pool");
-        if let Err(err) = self.compile_inbox.send(&handing, CompileJob { worker, job }) {
-            return Err(self.send_error(symbol, self.compile_inbox.name(), err));
+        if !self.ensure_pool(lazy)? {
+            return Err(LoopError::Parent(ParentError::NothingAsked));
         }
-        Ok(())
+        let row = self.next_row;
+        self.next_row = self.next_row.wrapping_add(1);
+        let symbol = job.symbol;
+        let req = CompileRequest {
+            row,
+            symbol,
+            order: job.order,
+            proof: job.proof,
+            name: job.name,
+            enclosers: job.enclosers,
+            lir_key_spec: None,
+            verify_candidate: None,
+        };
+        let Some(pool) = self.pool.as_ref() else {
+            return Err(LoopError::Parent(ParentError::NothingAsked));
+        };
+        pool.dispatch_compile(worker, req)
+            .map_err(|err| tiered_jit_error(symbol, err, self.heap.shared()))
     }
 
     fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
-        match self.compile_done.try_recv() {
-            Ok(CompileReply::Done(done)) => Ok(Some(done)),
-            Ok(CompileReply::WorkerInitFailed { why }) => Err(LoopError::Parent(ParentError::CodeRefused {
-                symbol: [0; 32],
-                why: run_parent::CodeRefusal {
-                    at: None,
-                    cause: None,
-                    walk: why,
-                    instance: None,
-                    site: None,
-                    whole: true,
-                },
-            })),
-            Err(_) => Ok(None),
+        let Some(pool) = self.pool.as_ref() else {
+            return Ok(None);
+        };
+        let Some((worker, outcome)) = pool.try_recv_compile() else {
+            return Ok(None);
+        };
+        if let Some(batch) = outcome.pending {
+            self.pending_typed.push(batch);
         }
+        if let Some(dep_ir) = outcome.dep_body_ir {
+            self.pending_dep_bzir.push(dep_ir);
+        }
+        let shared = self.heap.shared();
+        let result = match outcome.result {
+            Ok(CompileSuccess::Made(entry)) => Ok(CompileMade {
+                entry,
+                lir: outcome.lir_bytes,
+                make_ns: outcome.make_ns,
+                sizes: outcome.sizes,
+            }),
+            Ok(CompileSuccess::VerifiedHit { .. }) => Err(run_parent::CodeRefusal {
+                at: None,
+                cause: None,
+                walk: run_err_string(
+                    format_args!("unexpected VerifiedHit on unverified Tier-0 JIT compile (own_process.rs)"),
+                    shared,
+                ),
+                instance: None,
+                site: None,
+                whole: true,
+            }),
+            Err(CompileError::Refused(refusal)) => Err(refusal),
+            Err(CompileError::Fatal(msg)) => Err(run_parent::CodeRefusal {
+                at: None,
+                cause: None,
+                walk: msg,
+                instance: None,
+                site: None,
+                whole: true,
+            }),
+        };
+        Ok(Some(CompileDone { worker, symbol: outcome.symbol, result }))
     }
 
     fn dispatch_tier_up(
@@ -3119,32 +2574,37 @@ where
         dispatch: TierUpDispatch<'t>,
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError> {
-        if self.tier_up_spawned == 0 {
+        if !self.ensure_pool(lazy)? {
             return Ok(false);
         }
-        let (symbol, job) = match dispatch {
+        let (symbol, work) = match dispatch {
             TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => (
                 symbol,
-                TierUpJob::FromCachedLir { worker, slot, symbol, base_key, blzlir_bytes },
+                TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes },
             ),
-            TierUpDispatch::LowerAndOptimize { slot, job } => {
-                let Some(pctx) = self.ensure_pctx(lazy)? else {
-                    return Ok(false);
-                };
-                (job.symbol, TierUpJob::LowerAndOptimize { worker, slot, job, pctx })
-            }
+            TierUpDispatch::LowerAndOptimize { slot, job } => (
+                job.symbol,
+                TierUpWork::LowerAndOptimize {
+                    slot,
+                    symbol: job.symbol,
+                    base_key: job.base_key,
+                    tabled: job.tabled,
+                    name: job.name,
+                    proof: job.proof,
+                    enclosers: job.enclosers,
+                    lir_cas_key: job.lir_cas_key,
+                },
+            ),
         };
-        let now = blaze_core::wait::Clock::now(&self.worker_clock);
-        let by = self.cx.until(Deadline::after(now, HAND_WAIT));
-        let handing = by.span("blaze run: hand Tier-1 SOTA job to worker pool");
-        if let Err(err) = self.tier_up_inbox.send(&handing, job) {
-            return Err(self.send_error(symbol, self.tier_up_inbox.name(), err));
-        }
-        Ok(true)
+        let Some(pool) = self.pool.as_ref() else {
+            return Ok(false);
+        };
+        pool.dispatch_tier_up(worker, work)
+            .map_err(|err| tiered_jit_error(symbol, err, self.heap.shared()))
     }
 
-    fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>> {
-        self.tier_up_done.try_recv().ok()
+    fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
+        self.pool.as_ref().and_then(TieredJitPool::try_recv_tier_up)
     }
 }
 
@@ -3199,30 +2659,35 @@ fn waiter_need(symbol: RunSymbol, waiter: Waiter) -> Needed {
 }
 
 #[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
-fn run_program_tiered<'h, 'r, 'a, 'm, 't, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
+fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
+    clock: &Clock,
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ahead: &[u8],
     lent: &'m crate::store::CommandLent,
-    isa: Isa,
+    builder: &'b Builder,
     machine: ExportLtoMachine,
     tier_arena: &'t Arena,
     procs: crate::job_texts::Procs<'_>,
     host_cores: usize,
-    shared: SharedAlloc<'static>,
+    heap: &'static blaze_own::Heap,
     pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'a>>>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
+    pending_dep_bzir: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    hit_program_bzir: &mut AVec<'a, CasKey>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
     'm: 't,
+    'h: 'b,
 {
     let spec = RunSpec {
         program: launch.launcher,
@@ -3238,115 +2703,47 @@ where
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
-    let avail_cores = host_cores.min(cx.workers() as usize);
-    let base_jit_config =
-        JitConfig::for_cores(avail_cores, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
-    let tier_up_workers = base_jit_config.tier_up_workers;
-    let compile_workers = base_jit_config.compile_workers;
-    let total_workers = (compile_workers as usize).saturating_add(tier_up_workers as usize);
-
-    let compile_inbox_cap = NonZeroUsize::new((compile_workers as usize).saturating_mul(4).max(16))
-        .unwrap_or(NonZeroUsize::MIN);
-    let compile_done_cap = NonZeroUsize::new(
-        (compile_workers as usize)
-            .saturating_mul(4)
-            .saturating_add(base_jit_config.max_speculative_queued.saturating_mul(2))
-            .max(16),
-    )
-    .unwrap_or(NonZeroUsize::MIN);
-    let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
-    let tier_up_inbox_cap = NonZeroUsize::new(
-        tier_up_inflight.max((tier_up_workers as usize).saturating_mul(4)).max(8),
-    )
-    .unwrap_or(NonZeroUsize::MIN);
-    let tier_up_done_cap = NonZeroUsize::new(tier_up_inflight.saturating_mul(2).max(8)).unwrap_or(NonZeroUsize::MIN);
-    let procs_cap = NonZeroUsize::new(total_workers.max(1)).unwrap_or(NonZeroUsize::MIN);
-
-    let compile_inbox = owned_chan::<CompileJob, _>("blaze run: Tier-0 compile inbox", compile_inbox_cap, tier_arena.local());
-    let compile_done_ch = owned_chan::<CompileReply, _>("blaze run: Tier-0 compile done", compile_done_cap, tier_arena.local());
-
-    let tier_up_inbox = owned_chan::<TierUpJob<'h, 't>, _>("blaze run: Tier-1 SOTA inbox", tier_up_inbox_cap, tier_arena.local());
-    let tier_up_done_ch = owned_chan::<TierUpDone<'t>, _>("blaze run: Tier-1 SOTA done", tier_up_done_cap, tier_arena.local());
-
-    let procs_asked = owned_chan::<usize, _>("blaze run: worker procs asks", procs_cap, shared);
-    let mut procs_answers: Vec<OwnedChan<RunProcsAnswer, SharedAlloc<'static>>, SharedAlloc<'static>> =
-        Vec::with_capacity_in(total_workers, shared);
-    for _ in 0..total_workers {
-        procs_answers.push(owned_chan::<RunProcsAnswer, _>("blaze run: worker procs answer", NonZeroUsize::MIN, shared));
-    }
+    let shared = heap.shared();
+    let isa = builder.isa;
+    let dep_bzir_pool = DepBodyIrPool::new_in(shared);
+    let backing_slot: core::cell::OnceCell<PoolBacking<'h, '_>> = core::cell::OnceCell::new();
 
     let mut inbox = Vec::new_in(alloc);
     let mut out = wire_out(alloc);
     let bounds = Bounds::run();
-    let worker_clock = lazy.clock().unwrap_or_else(blaze_core::wait::Monotonic::new);
-    // Warm `Held::Today` boot-image hit stays 100% cold (`lazy.is_cold() == true`) with 0 Tier-0
-    // workers spawned upfront; cold/incremental runs spawn the Tier-0 pool eagerly so startup
+    let pool_clock = PoolClock::Bstd(clock);
+    // Warm `Held::Today` boot-image hit stays 100% cold (`lazy.is_cold() == true`) with 0 workers
+    // spawned upfront; cold/incremental runs spawn `CodePool::start_tiered_jit` eagerly so startup
     // speculative jobs compile while the child boots.
     let initial_pctx = if !lazy.is_cold() { lazy.prefetch_context() } else { None };
-    let procs_side = crate::test_drive::ProcsSide::of(procs);
 
     let ran = {
-        let compile_scope = cx.scope();
-        let tier_up_scope = cx.scope();
-        compile_scope.narrow_workers(
-            NonZeroU32::MIN.saturating_add(compile_workers),
+        let scope = cx.scope();
+        let avail_cores = host_cores.min(cx.workers() as usize);
+        let base_jit_config =
+            JitConfig::for_cores(avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
+        let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
+        // `Scope::must_overlap` reserves 1 worker for this coordinator thread, so at most
+        // `scope.workers().saturating_sub(1)` Tier-0 + Tier-1 workers can overlap concurrently.
+        // Partition that budget upfront so Tier-1 SOTA workers are never starved by Tier-0 workers
+        // and `effective_compile_workers` stays exact even when `initial_pctx.is_none()`.
+        let overlap_cap = scope.workers().saturating_sub(1);
+        let (compile_want, tier_up_want) = if overlap_cap >= 2 && base_jit_config.tier_up_workers > 0 {
+            let tu = base_jit_config.tier_up_workers.min(overlap_cap.saturating_sub(1));
+            let cw = base_jit_config.compile_workers.min(overlap_cap.saturating_sub(tu)).max(1);
+            (cw, tu)
+        } else {
+            (base_jit_config.compile_workers.min(overlap_cap.max(1)).max(1), 0)
+        };
+        scope.narrow_workers(
+            NonZeroU32::MIN.saturating_add(compile_want.saturating_add(tier_up_want)),
             bstd::task::Class::Foreground,
         );
-        tier_up_scope.narrow_workers(
-            NonZeroU32::MIN.saturating_add(tier_up_workers),
-            bstd::task::Class::Background,
-        );
-
-        let mut compile_handles: AVec<'a, bstd::task::Task<'_, ()>> = Vec::with_capacity_in(compile_workers as usize, alloc);
-        if let Some(ref pctx) = initial_pctx {
-            for w in 0..compile_workers as usize {
-                let c_inbox = &compile_inbox;
-                let c_done = &compile_done_ch;
-                let p_asked = &procs_asked;
-                let p_answer = &procs_answers[w];
-                let pctx_clone = pctx.clone();
-                if let Ok(handle) = compile_scope.must_overlap(
-                    "blaze run: Tier-0 JIT compile worker",
-                    bstd::mem::TASK_FRAME,
-                    move |wcx: &Cx| {
-                        run_compile_worker(wcx, w, c_inbox, c_done, procs_side, p_asked, p_answer, pctx_clone, worker_clock)
-                    },
-                ) {
-                    compile_handles.push(handle);
-                }
-            }
-        }
-
-        let mut tier_up_handles: AVec<'a, bstd::task::Task<'_, ()>> = Vec::with_capacity_in(tier_up_workers as usize, alloc);
-        for t in 0..tier_up_workers as usize {
-            let relay_slot = (compile_workers as usize).saturating_add(t);
-            let t_inbox = &tier_up_inbox;
-            let t_done = &tier_up_done_ch;
-            let p_asked = &procs_asked;
-            let p_answer = &procs_answers[relay_slot];
-            if let Ok(handle) = tier_up_scope.must_overlap(
-                "blaze run: background SOTA tier-up worker",
-                bstd::mem::TASK_FRAME,
-                move |wcx: &Cx| {
-                    run_tier_up_worker(wcx, relay_slot, t_inbox, t_done, procs_side, p_asked, p_answer, tier_arena, machine, worker_clock)
-                },
-            ) {
-                tier_up_handles.push(handle);
-            }
-        }
-        let tier_up_spawned = tier_up_handles.len();
-
-        let effective_compile_workers = if initial_pctx.is_some() && !compile_handles.is_empty() {
-            u32::try_from(compile_handles.len()).unwrap_or(1)
-        } else {
-            compile_workers
-        };
-        let effective_tier_up_workers = u32::try_from(tier_up_spawned).unwrap_or(0);
-        let jit_config = JitConfig {
-            compile_workers: effective_compile_workers,
-            tier_up_workers: effective_tier_up_workers,
-            reserve_demand_workers: if effective_compile_workers >= 2 {
-                base_jit_config.reserve_demand_workers.min(effective_compile_workers - 1).max(1)
+        let pool_config = JitConfig {
+            compile_workers: compile_want,
+            tier_up_workers: tier_up_want,
+            reserve_demand_workers: if compile_want >= 2 {
+                base_jit_config.reserve_demand_workers.min(compile_want - 1).max(1)
             } else {
                 0
             },
@@ -3355,83 +2752,139 @@ where
             demand_bound: base_jit_config.demand_bound,
         };
 
-        let close_guard = ClosePoolOnDrop {
-            compile_inbox: &compile_inbox,
-            compile_done: &compile_done_ch,
-            tier_up_inbox: &tier_up_inbox,
-            tier_up_done: &tier_up_done_ch,
-            procs_asked: &procs_asked,
-            procs_answers: procs_answers.as_slice(),
-        };
-
         let result = {
-            let mut pool = LiveTieredPool {
-                cx,
-                scope: &compile_scope,
-                compile_inbox: &compile_inbox,
-                compile_done: &compile_done_ch,
-                tier_up_inbox: &tier_up_inbox,
-                tier_up_done: &tier_up_done_ch,
-                procs_asked: &procs_asked,
-                procs_answers: procs_answers.as_slice(),
-                procs,
-                compile_workers: compile_workers as usize,
-                shared,
-                worker_clock,
-                pctx: initial_pctx,
-                compile_handles: &mut compile_handles,
-                tier_up_spawned,
+            let eager_result = match initial_pctx {
+                Some(ref pctx) => {
+                    let backing = backing_slot.get_or_init(|| {
+                        build_pool_backing(pctx, builder, &dep_bzir_pool, machine)
+                    });
+                    CodePool::start_tiered_jit(
+                        cx,
+                        &scope,
+                        pool_clock,
+                        &backing.source,
+                        &backing.shared_front,
+                        procs,
+                        pool_config,
+                        tier_arena,
+                        machine,
+                        true,
+                        heap,
+                    )
+                    .map(Some)
+                    .map_err(|err| tiered_jit_error([0; 32], err, shared))
+                }
+                None => Ok(None),
             };
-            drive_tiered(
-                child,
-                needs,
-                lazy,
-                ahead,
-                &bounds,
-                &mut held,
-                &mut inbox,
-                &mut out,
-                lent,
-                isa,
-                machine,
-                jit_config,
-                &mut pool,
-                shared,
-                pgo_weights,
-                startup_spec_jobs,
-                loaded_sota_symbols,
-                promoted_sota,
-                sota_cas_keys,
-                blzlir_cas_keys,
-                alloc,
-            )
+
+            match eager_result {
+            Err(err) => Err(err),
+            Ok(eager_pool) => {
+                let (effective_compile_workers, effective_tier_up_workers) = match eager_pool.as_ref() {
+                    Some(started) => (
+                        u32::try_from(started.compile_workers()).unwrap_or(1).max(1),
+                        u32::try_from(started.tier_up_workers()).unwrap_or(0),
+                    ),
+                    None => (compile_want, tier_up_want),
+                };
+                let jit_config = JitConfig {
+                    compile_workers: effective_compile_workers,
+                    tier_up_workers: effective_tier_up_workers,
+                    reserve_demand_workers: if effective_compile_workers >= 2 {
+                        base_jit_config.reserve_demand_workers.min(effective_compile_workers - 1).max(1)
+                    } else {
+                        0
+                    },
+                    max_speculative_queued: base_jit_config.max_speculative_queued,
+                    max_tier_up_inflight: tier_up_inflight,
+                    demand_bound: base_jit_config.demand_bound,
+                };
+
+                let mut live_pool = LiveTieredPool {
+                    cx,
+                    scope: &scope,
+                    pool_clock,
+                    procs,
+                    builder,
+                    dep_bzir_pool: &dep_bzir_pool,
+                    backing_slot: &backing_slot,
+                    tier_arena,
+                    machine,
+                    pool_config,
+                    heap,
+                    pool: eager_pool,
+                    pending_typed: pending_typed_batches,
+                    pending_dep_bzir,
+                    next_row: 0,
+                };
+
+                let result = drive_tiered(
+                    child,
+                    needs,
+                    lazy,
+                    ahead,
+                    &bounds,
+                    &mut held,
+                    &mut inbox,
+                    &mut out,
+                    lent,
+                    isa,
+                    machine,
+                    jit_config,
+                    &mut live_pool,
+                    shared,
+                    pgo_weights,
+                    startup_spec_jobs,
+                    loaded_sota_symbols,
+                    promoted_sota,
+                    sota_cas_keys,
+                    blzlir_cas_keys,
+                    alloc,
+                );
+
+                // Persist any SOTA / BLZLIR02 / worker typed-batch records finished while the child
+                // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
+                if let Some(pool) = live_pool.pool.take() {
+                    while let Some(done) = pool.try_recv_tier_up() {
+                        if let Some((lir_key, lir_bytes)) = done.built_lir {
+                            lazy.image_sources().0.persist_blzlir_bytes(
+                                CodeSymbol(done.symbol),
+                                done.base_key,
+                                lir_key,
+                                lir_bytes,
+                            );
+                        }
+                        if let Some((record_id, code_bytes)) = done.compiled {
+                            let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
+                            match save_sota_cas(lent, ptr, code_bytes) {
+                                Ok((p, r)) => sota_cas_keys.push((p, r)),
+                                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
+                            }
+                            promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
+                        }
+                    }
+                    while let Some((_, outcome)) = pool.try_recv_compile() {
+                        if let Some(batch) = outcome.pending {
+                            live_pool.pending_typed.push(batch);
+                        }
+                        if let Some(dep_ir) = outcome.dep_body_ir {
+                            live_pool.pending_dep_bzir.push(dep_ir);
+                        }
+                    }
+                    let _ = pool.shutdown(WALK_END_WAIT);
+                }
+                drop(live_pool);
+                result
+            }
+        }
         };
 
-        drop(close_guard);
-        for handle in compile_handles {
-            let _ = handle.join(cx);
-        }
-        for handle in tier_up_handles {
-            let _ = handle.join(cx);
-        }
-        let _ = compile_scope.join(cx);
-        let _ = tier_up_scope.join(cx);
+        let ending = cx.until(pool_clock.deadline_after(WALK_END_WAIT));
+        let _ = scope.join(&ending);
         result
     };
-
-    // Persist any SOTA / BLZLIR02 records finished while the child was exiting so `BZBI01` embeds them.
-    while let Ok(done) = tier_up_done_ch.try_recv() {
-        if let Some((lir_key, lir_bytes)) = done.built_lir {
-            lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(done.symbol), done.base_key, lir_key, lir_bytes);
-        }
-        if let Some((record_id, code_bytes)) = done.compiled {
-            let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
-            match save_sota_cas(lent, ptr, code_bytes) {
-                Ok((p, r)) => sota_cas_keys.push((p, r)),
-                Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
-            }
-            promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
-        }
+    if let Some(backing) = backing_slot.get() {
+        backing.source.drain_hit_program_bzir(hit_program_bzir);
     }
 
     drop(held);
@@ -3729,7 +3182,8 @@ where
                             }
                             JitEffect::WakeWaiter { symbol, waiter, .. } => {
                                 if let Some(&dep) = settle_blocked.get(&symbol.0) {
-                                    let _ = sched.step(
+                                    let aff = pending_compile_jobs.get(&dep).map(|j| j.order.tabled.0 as u64);
+                                    let _ = sched.step_with_affinity(
                                         JitEvent::BlockDemandOn {
                                             run: TIERED_RUN_ID,
                                             symbol,
@@ -3737,6 +3191,7 @@ where
                                             waiter: Some(waiter),
                                             now: now_ns,
                                         },
+                                        aff,
                                         &mut follow_effects,
                                     );
                                 } else if open {
@@ -3764,19 +3219,21 @@ where
                                         {
                                             run_parent::PooledLookup::Begun(dep_job) => {
                                                 let dep = dep_job.symbol;
+                                                let aff = Some(dep_job.order.tabled.0 as u64);
                                                 pending_compile_jobs.insert(dep, dep_job);
                                                 if dep == symbol.0 {
-                                                    let _ = sched.step(
+                                                    let _ = sched.step_with_affinity(
                                                         JitEvent::DemandTrap {
                                                             run: TIERED_RUN_ID,
                                                             symbol,
                                                             waiter,
                                                         },
+                                                        aff,
                                                         &mut follow_effects,
                                                     );
                                                 } else {
                                                     settle_blocked.insert(symbol.0, dep);
-                                                    let _ = sched.step(
+                                                    let _ = sched.step_with_affinity(
                                                         JitEvent::BlockDemandOn {
                                                             run: TIERED_RUN_ID,
                                                             symbol,
@@ -3784,23 +3241,28 @@ where
                                                             waiter: Some(waiter),
                                                             now: now_ns,
                                                         },
+                                                        aff,
                                                         &mut follow_effects,
                                                     );
                                                 }
                                             }
                                             run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                                let aff = pending_compile_jobs
+                                                    .get(&waiting_on)
+                                                    .map(|j| j.order.tabled.0 as u64);
                                                 if waiting_on == symbol.0 {
-                                                    let _ = sched.step(
+                                                    let _ = sched.step_with_affinity(
                                                         JitEvent::DemandTrap {
                                                             run: TIERED_RUN_ID,
                                                             symbol,
                                                             waiter,
                                                         },
+                                                        aff,
                                                         &mut follow_effects,
                                                     );
                                                 } else {
                                                     settle_blocked.insert(symbol.0, waiting_on);
-                                                    let _ = sched.step(
+                                                    let _ = sched.step_with_affinity(
                                                         JitEvent::BlockDemandOn {
                                                             run: TIERED_RUN_ID,
                                                             symbol,
@@ -3808,6 +3270,7 @@ where
                                                             waiter: Some(waiter),
                                                             now: now_ns,
                                                         },
+                                                        aff,
                                                         &mut follow_effects,
                                                     );
                                                 }
@@ -3886,11 +3349,17 @@ where
                                     }
                                     run_parent::PooledLookup::Begun(job) => {
                                         let dep = job.symbol;
+                                        let aff = Some(job.order.tabled.0 as u64);
                                         pending_compile_jobs.insert(dep, job);
                                         if dep == symbol.0 {
-                                            sched.promote_resumed_to_compile(TIERED_RUN_ID, symbol, &mut follow_effects);
+                                            sched.promote_resumed_to_compile_with_affinity(
+                                                TIERED_RUN_ID,
+                                                symbol,
+                                                aff,
+                                                &mut follow_effects,
+                                            );
                                         } else {
-                                            let _ = sched.step(
+                                            let _ = sched.step_with_affinity(
                                                 JitEvent::BlockDemandOn {
                                                     run: TIERED_RUN_ID,
                                                     symbol,
@@ -3898,15 +3367,24 @@ where
                                                     waiter: None,
                                                     now: now_ns,
                                                 },
+                                                aff,
                                                 &mut follow_effects,
                                             );
                                         }
                                     }
                                     run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                        let aff = pending_compile_jobs
+                                            .get(&waiting_on)
+                                            .map(|j| j.order.tabled.0 as u64);
                                         if waiting_on == symbol.0 {
-                                            sched.promote_resumed_to_compile(TIERED_RUN_ID, symbol, &mut follow_effects);
+                                            sched.promote_resumed_to_compile_with_affinity(
+                                                TIERED_RUN_ID,
+                                                symbol,
+                                                aff,
+                                                &mut follow_effects,
+                                            );
                                         } else {
-                                            let _ = sched.step(
+                                            let _ = sched.step_with_affinity(
                                                 JitEvent::BlockDemandOn {
                                                     run: TIERED_RUN_ID,
                                                     symbol,
@@ -3914,6 +3392,7 @@ where
                                                     waiter: None,
                                                     now: now_ns,
                                                 },
+                                                aff,
                                                 &mut follow_effects,
                                             );
                                         }
@@ -3984,14 +3463,16 @@ where
                         let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
                         continue;
                     }
+                    let aff = Some(job.order.tabled.0 as u64);
                     pending_compile_jobs.insert(sym, job);
-                    let _ = sched.step(
+                    let _ = sched.step_with_affinity(
                         JitEvent::EnqueueSpeculative {
                             run: TIERED_RUN_ID,
                             symbol: RunSymbol(sym),
                             weight,
                             now: now_ns,
                         },
+                        aff,
                         &mut effects,
                     );
                 }
@@ -4007,14 +3488,16 @@ where
             let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
             continue;
         }
+        let aff = Some(job.order.tabled.0 as u64);
         pending_compile_jobs.insert(sym, job);
-        let _ = sched.step(
+        let _ = sched.step_with_affinity(
             JitEvent::EnqueueSpeculative {
                 run: TIERED_RUN_ID,
                 symbol: RunSymbol(sym),
                 weight,
                 now: boot_now,
             },
+            aff,
             &mut effects,
         );
     }
@@ -4387,18 +3870,20 @@ where
                                                     }
                                                     run_parent::PooledLookup::Begun(job) => {
                                                         let dep = job.symbol;
+                                                        let aff = Some(job.order.tabled.0 as u64);
                                                         pending_compile_jobs.insert(dep, job);
                                                         if dep == sym.0 {
-                                                            let _ = sched.step(
+                                                            let _ = sched.step_with_affinity(
                                                                 JitEvent::DemandTrap {
                                                                     run: TIERED_RUN_ID,
                                                                     symbol: RunSymbol(sym.0),
                                                                     waiter,
                                                                 },
+                                                                aff,
                                                                 &mut effects,
                                                             );
                                                         } else {
-                                                            let _ = sched.step(
+                                                            let _ = sched.step_with_affinity(
                                                                 JitEvent::BlockDemandOn {
                                                                     run: TIERED_RUN_ID,
                                                                     symbol: RunSymbol(sym.0),
@@ -4406,22 +3891,27 @@ where
                                                                     waiter: Some(waiter),
                                                                     now: msg_now_ns,
                                                                 },
+                                                                aff,
                                                                 &mut effects,
                                                             );
                                                         }
                                                     }
                                                     run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                                        let aff = pending_compile_jobs
+                                                            .get(&waiting_on)
+                                                            .map(|j| j.order.tabled.0 as u64);
                                                         if waiting_on == sym.0 {
-                                                            let _ = sched.step(
+                                                            let _ = sched.step_with_affinity(
                                                                 JitEvent::DemandTrap {
                                                                     run: TIERED_RUN_ID,
                                                                     symbol: RunSymbol(sym.0),
                                                                     waiter,
                                                                 },
+                                                                aff,
                                                                 &mut effects,
                                                             );
                                                         } else {
-                                                            let _ = sched.step(
+                                                            let _ = sched.step_with_affinity(
                                                                 JitEvent::BlockDemandOn {
                                                                     run: TIERED_RUN_ID,
                                                                     symbol: RunSymbol(sym.0),
@@ -4429,6 +3919,7 @@ where
                                                                     waiter: Some(waiter),
                                                                     now: msg_now_ns,
                                                                 },
+                                                                aff,
                                                                 &mut effects,
                                                             );
                                                         }
@@ -4483,6 +3974,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
+    use blaze_ladder::run::make_one::BuiltLir;
+    use blaze_mem::ArenaLocal;
+    use bstd::sync::chan::owned as owned_chan;
+
+    use crate::code_pool::{compile_blzlir_to_sota_in, decode_built_lir_in};
+
     use super::*;
 
     /// A variable the run reads that the command's env may not read is refused by name, not
@@ -4766,34 +4265,36 @@ mod tests {
         let encoded = test_leaf_blzlir(alloc);
         assert!(decode_built_lir_in(encoded.as_slice(), alloc).is_some(), "BLZLIR02 round-trip must decode");
 
-        // Stage non-CAS `BLZLIR02` bytes in `tier_arena` (lifetime `'t`), send via `TierUpJob<'t>`,
+        // Stage non-CAS `BLZLIR02` bytes in `tier_arena` (lifetime `'t`), send via `TierUpWork<'t>`,
         // compile to a verified SOTA `CodeRecord`, save to CAS, and reload cleanly.
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let producer_local = tier_arena.local();
         let arena_blzlir: &[u8] = producer_local.alloc_slice_copy(encoded.as_slice());
 
         let cap = NonZeroUsize::new(4).expect("nonzero");
-        let job_ch = owned_chan::<TierUpJob<'_, '_>, _>("test tier-up jobs", cap, tier_arena.local());
+        let job_ch = owned_chan::<TierUpWork<'_, crate::run_ids::Runnable>, _>(
+            "test tier-up jobs",
+            cap,
+            tier_arena.local(),
+        );
         let sym = [0x71u8; 32];
         let base_key = [0x82u8; 32];
         assert!(
             job_ch
-                .try_send(TierUpJob::FromCachedLir {
-                    worker: TierUpWorkerId(0),
+                .try_send(TierUpWork::FromCachedLir {
                     slot: Slot(3),
                     symbol: sym,
                     base_key,
                     blzlir_bytes: arena_blzlir,
                 })
                 .is_ok(),
-            "enqueue TierUpJob"
+            "enqueue TierUpWork"
         );
-        let TierUpJob::FromCachedLir { worker, slot, symbol, base_key: got_base, blzlir_bytes } =
-            job_ch.try_recv().expect("dequeue TierUpJob")
+        let TierUpWork::FromCachedLir { slot, symbol, base_key: got_base, blzlir_bytes } =
+            job_ch.try_recv().expect("dequeue TierUpWork")
         else {
             panic!("expected FromCachedLir variant");
         };
-        assert_eq!(worker, TierUpWorkerId(0));
         assert_eq!(slot, Slot(3));
         assert_eq!(symbol, sym);
         assert_eq!(got_base, base_key);
@@ -4907,14 +4408,14 @@ mod tests {
         struct StubMaker;
         impl Make for StubMaker {
             type Error = LadderRunError;
-            type Grant = Runnable;
-            fn make(&mut self, _: &Runnable, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 unreachable!("on-demand BLZLIR02 test does not invoke -O0 make")
             }
-            fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 unreachable!()
             }
-            fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 unreachable!()
             }
             fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
@@ -5198,14 +4699,14 @@ mod tests {
         struct NoSerialMaker;
         impl Make for NoSerialMaker {
             type Error = LadderRunError;
-            type Grant = Runnable;
-            fn make(&mut self, _: &Runnable, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("drive_tiered MUST NOT compile on main thread (Rule 3: no serial fallback)")
             }
-            fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("drive_tiered MUST NOT compile statics on main thread")
             }
-            fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("drive_tiered MUST NOT compile TLS on main thread")
             }
             fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
@@ -5346,7 +4847,7 @@ mod tests {
                 Ok(true)
             }
 
-            fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>> {
+            fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
                 for i in 0..self.in_flight_tier_ups.len() {
                     if self.in_flight_tier_ups[i].2 > 0 {
                         self.in_flight_tier_ups[i].2 -= 1;
@@ -5362,7 +4863,7 @@ mod tests {
                                     &mut wf,
                                     &self.tier_local,
                                 );
-                                TierUpDone { worker, slot, symbol, base_key, compiled, built_lir: None }
+                                TierUpOutcome { worker, slot, symbol, base_key, compiled, built_lir: None }
                             }
                             TierUpDispatch::LowerAndOptimize { slot, job } => {
                                 // Simulate an ineligible / failed lowering for `M_B` -> must emit `TierUpDown::Skip`!
@@ -5377,7 +4878,7 @@ mod tests {
                                 } else {
                                     None
                                 };
-                                TierUpDone {
+                                TierUpOutcome {
                                     worker,
                                     slot,
                                     symbol: job.symbol,
@@ -5773,7 +5274,8 @@ mod tests {
         })
         .expect("native io");
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("parent cx");
-        let clock = blaze_core::wait::Monotonic::new();
+        let clock = io.need_clock().expect("clock");
+        let pool_clock = PoolClock::Bstd(&clock);
         std::thread::scope(|s| {
             for _ in 0..WORKERS {
                 let worker_io = io.clone();
@@ -5792,8 +5294,7 @@ mod tests {
             let mut sum = 0u64;
             while received < JOBS {
                 while sent < JOBS && sent.saturating_sub(received) < (WORKERS as u64) * 2 {
-                    let now = blaze_core::wait::Clock::now(&clock);
-                    let by = cx.until(Deadline::after(now, HAND_WAIT));
+                    let by = cx.until(pool_clock.deadline_after(crate::code_pool::INTERACTIVE_HAND_WAIT));
                     let handing = by.span("test: hand rapid compile job");
                     inbox.send(&handing, sent).expect("bounded OwnedChan::send must never drop a job");
                     sent += 1;
@@ -5977,14 +5478,14 @@ mod tests {
         struct NoSerialMaker;
         impl Make for NoSerialMaker {
             type Error = LadderRunError;
-            type Grant = Runnable;
-            fn make(&mut self, _: &Runnable, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("FinishSpeculative DST must not compile on main thread")
             }
-            fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("FinishSpeculative DST must not compile statics on main thread")
             }
-            fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 panic!("FinishSpeculative DST must not compile TLS on main thread")
             }
             fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
@@ -6090,7 +5591,7 @@ mod tests {
                 self.in_flight_tier_ups.push((worker, job, 1));
                 Ok(true)
             }
-            fn try_recv_tier_up(&mut self) -> Option<TierUpDone<'t>> {
+            fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> {
                 for i in 0..self.in_flight_tier_ups.len() {
                     if self.in_flight_tier_ups[i].2 > 0 {
                         self.in_flight_tier_ups[i].2 -= 1;
@@ -6106,9 +5607,9 @@ mod tests {
                                     &mut wf,
                                     &self.tier_local,
                                 );
-                                TierUpDone { worker, slot, symbol, base_key, compiled, built_lir: None }
+                                TierUpOutcome { worker, slot, symbol, base_key, compiled, built_lir: None }
                             }
-                            TierUpDispatch::LowerAndOptimize { slot, job } => TierUpDone {
+                            TierUpDispatch::LowerAndOptimize { slot, job } => TierUpOutcome {
                                 worker,
                                 slot,
                                 symbol: job.symbol,
@@ -6123,7 +5624,7 @@ mod tests {
             }
         }
 
-        let jit_config = JitConfig::for_cores(18, crate::parallel_walk::MAX_WORKERS, DEMAND_BOUND);
+        let jit_config = JitConfig::for_cores(18, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
         assert_eq!(jit_config.compile_workers, 17);
         assert_eq!(jit_config.tier_up_workers, 3);
         assert!(jit_config.max_speculative_queued > 16, "18-core config must scale speculative queue past 16");

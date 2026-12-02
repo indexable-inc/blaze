@@ -42,6 +42,7 @@ mod syntax_error;
 mod syntax_node;
 #[cfg(test)]
 mod tests;
+mod util;
 mod validation;
 
 pub mod algo;
@@ -58,8 +59,10 @@ use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
-use stdx::format_to;
+use crate::util::format_to;
 use std::sync::Arc;
+
+pub use crate::util::Either;
 
 pub use crate::{
     ast::{AstNode, AstToken},

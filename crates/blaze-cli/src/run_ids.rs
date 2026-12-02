@@ -2227,9 +2227,9 @@ pub(crate) struct Runnable {
     basis: Basis,
 }
 
-/// The make path's proof (blaze-ladder body_ids.rs `Grant`): the run's maker is
-/// `Maker<'_, Runnable>` (run_parent.rs `RunMaker`), so no instance is made without one.
-impl blaze_ladder::body_ids::Grant for Runnable {}
+/// The make path's gate proof: sealed exclusively inside `crate::code_pool::PoolGrant<Runnable>`
+/// (Rules 30, 73, 74) so every production `Maker` in `blaze-cli` is constructed through
+/// `crate::code_pool::CodePool`.
 
 /// Which body a [`Runnable`] is of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -8,7 +8,7 @@ use parser::unescape::{
     EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
     unescape_str,
 };
-use stdx::always;
+use crate::util::always;
 
 use crate::c_string::unescaped_c_str;
 use crate::{

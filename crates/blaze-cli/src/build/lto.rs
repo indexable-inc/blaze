@@ -13,12 +13,16 @@ use blaze_ladder::run::make_one::export_lto::{
     LtoRowResult, built_lir_cache_key, decode_lto_scc_header, extract_direct_calls,
     optimize_export_all_par_with_calls,
 };
-use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker};
+use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
 
+use crate::code_pool::{
+    ActiveWorkerSlots, DepBodyIrPool, DepBodyIrRecord, MAX_WORKERS, SerialMaker,
+    format_item_short_label,
+};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::phases::Phases;
@@ -254,7 +258,7 @@ pub(super) struct CliLtoProgress<'a> {
     started: bstd::clock::Instant,
     bin: &'a str,
     row_labels: Vec<crate::engine_status::Label, SharedAlloc<'static>>,
-    slots: crate::parallel_walk::ActiveWorkerSlots,
+    slots: ActiveWorkerSlots,
     slot_busy: Vec<bstd::sync::CachePadded<core::sync::atomic::AtomicBool>, SharedAlloc<'static>>,
     slot_cursor: core::sync::atomic::AtomicUsize,
     total: core::sync::atomic::AtomicUsize,
@@ -276,7 +280,7 @@ impl<'a> CliLtoProgress<'a> {
     ) -> Self {
         let enabled = watch.paths();
         let slot_cap = if enabled {
-            workers.clamp(1, crate::parallel_walk::MAX_WORKERS)
+            workers.clamp(1, MAX_WORKERS)
         } else {
             0
         };
@@ -288,7 +292,7 @@ impl<'a> CliLtoProgress<'a> {
         if enabled {
             for row in 0..walk.len() {
                 let mut lbl = crate::engine_status::Label::EMPTY;
-                crate::parallel_walk::format_item_short_label(records, walk.tabled(row), 48, &mut lbl);
+                format_item_short_label(records, walk.tabled(row), 48, &mut lbl);
                 row_labels.push(lbl);
             }
         }
@@ -298,7 +302,7 @@ impl<'a> CliLtoProgress<'a> {
             started,
             bin,
             row_labels,
-            slots: crate::parallel_walk::ActiveWorkerSlots::new_in(slot_cap, enabled, shared),
+            slots: ActiveWorkerSlots::new_in(slot_cap, enabled, shared),
             slot_busy,
             slot_cursor: core::sync::atomic::AtomicUsize::new(0),
             total: core::sync::atomic::AtomicUsize::new(0),
@@ -681,7 +685,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
 /// silently re-lower on a cache miss.
 pub(super) struct NoFallbackLirBuilder<'w, 'm, 'n> {
     pub(super) walk: &'w Walk<'w>,
-    pub(super) maker: &'m Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    pub(super) maker: &'m SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
 }
 
 impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
@@ -708,7 +712,7 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
     fn prepare_routines(
         &self,
     ) -> Result<Option<blaze_ladder::front2::builtins_shim::BoundRef<'_>>, blaze_ladder::code_records::CodeRecordError> {
-        self.maker.prepare_routines()
+        self.maker.as_maker().prepare_routines()
     }
 }
 
@@ -764,10 +768,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
     persisted_pgo: Option<AVec<'_, u8>>,
     mut pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-    mut pending_body_ir_puts: Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    mut pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
-    maker: &mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    maker: &mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     mut unified: ExportUnifiedState<'uh, 'ut, 'n>,
     mut verified: crate::test_cache::VerifiedCache,
     mut edge_recorder: WalkEdgeRecorder<'a>,

@@ -21,7 +21,11 @@ use bstd::Cx;
 use bstd::mem::Frame;
 use bstd::out::Out;
 
-use crate::body_types::TreesSeen;
+use crate::code_pool::{
+    BatchWalkBegin, BatchWalkConfig, BatchWalkHost, CodePool, CompileError, CompileOutcome,
+    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, LirKeySpec, RunCratesSource,
+    SerialMaker, WalkProgress, format_item_short_label, snapshot_probe,
+};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::phases::Phases;
@@ -35,7 +39,6 @@ use super::walk_cache::*;
 /// Cold misses handled serially before spinning up parallel codegen workers so warm no-op builds
 /// and single-function edits pay zero worker/frame startup overhead.
 pub(super) const EXPORT_PAR_MIN_MISSES: usize = 4;
-pub(super) const EXPORT_PROCS_WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// Bounded number of newly staged `CodeRecord` / `BLZLIR02` puts accumulated during
 /// `walk_remaining_parallel` before committing `Lent` so mid-walk cancellation, deadline, or
@@ -196,325 +199,9 @@ pub(super) fn entry_of_roots(roots: &Roots<'_>) -> Entry {
     }
 }
 
-/// Hands a proc-macro runner `answer` to the worker waiting on `ch`, by `by`'s deadline: `Err`
-/// with the stop when the wait ended first (the worker's own wait then ends, so it builds nothing
-/// more and the caller fails the export). A stop by the command's cancellation is no fault: every
-/// wait of the command ends on it.
-fn hand_procs_answer(
-    ch: &bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>,
-    by: &Cx,
-    answer: ExportProcsAnswer,
-) -> Result<(), bstd::Stopped> {
-    match ch.send(by, answer) {
-        Ok(()) => Ok(()),
-        Err(bstd::sync::chan::SendError::Stopped { value, stopped: stopped @ bstd::Stopped::Cancelled { .. } }) => {
-            bstd::error::ignored(value, Ignore::CommandStopped);
-            bstd::error::ignored(stopped, Ignore::CommandStopped);
-            Ok(())
-        }
-        Err(bstd::sync::chan::SendError::Stopped { value, stopped }) => {
-            bstd::error::ignored(value, Ignore::ProcsAnswerNotTaken);
-            Err(stopped)
-        }
-        Err(bstd::sync::chan::SendError::Closed(closed)) => {
-            bstd::error::ignored(closed, Ignore::ProcsAnswerNotTaken);
-            unreachable!("INVARIANT: a proc-macro answer channel is closed only by its server after it stops serving (build/walk.rs)")
-        }
-        Err(bstd::sync::chan::SendError::Full { .. }) => unreachable!("INVARIANT: `send` waits for room; only `try_send` is refused as full (bstd chan.rs)"),
-    }
-}
-
-type ExportProcsAnswer = Result<&'static crate::proc_runner::ProcRunner<'static>, String<SharedAlloc<'static>>>;
-
-struct ExportWorkerProcs<'c, 'f> {
-    worker: usize,
-    cx: &'c Cx,
-    clock: &'c bstd::clock::Clock,
-    frame: &'f Frame,
-    procs_asked: &'c bstd::sync::chan::OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answer: &'c bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>,
-    got: core::cell::OnceCell<crate::job_texts::MadeProcs<'f>>,
-}
-
-impl<'f> crate::job_texts::ProcsByNeed<'f> for ExportWorkerProcs<'_, 'f> {
-    fn procs(&self) -> crate::job_texts::MadeProcs<'f> {
-        *self.got.get_or_init(|| {
-            let by = self.cx.until(bstd::Deadline::after(self.clock.now().since_start(), EXPORT_PROCS_WAIT));
-            let waiting = by.span("blaze build: wait for proc-macro runner");
-            if self.procs_asked.send(&waiting, self.worker).is_err() {
-                return Err("no proc-macro runner: export worker channel closed before request was taken (build/walk.rs)");
-            }
-            match self.procs_answer.recv(&waiting) {
-                Ok(Ok(runner)) => Ok(runner),
-                Ok(Err(why)) => Err(self.frame.alloc_str(why.as_str())),
-                Err(_) => Err("no proc-macro runner: export worker channel closed or timed out awaiting answer (build/walk.rs)"),
-            }
-        })
-    }
-}
-
-/// Shared [`crate::parallel_walk::WorkerMakerFactory`] for native AOT walks in `build/walk.rs`.
-struct ExportWorkerFactory<'c, 'f, 't, 'b> {
-    clock: &'c bstd::clock::Clock,
-    root: &'c bstd::fs::Dir<bstd::fs::ReadWrite>,
-    crates: run_names::RunCrates<'f>,
-    sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
-    dep_bzir_pool: Option<&'c DepBodyIrPool>,
-    impl_shelf: Option<&'c dyn blaze_ladder::front2::buckets::ShelfSource>,
-    builder: &'b blaze_ladder::code_records::Builder,
-    maker_entry: Option<ItemKey>,
-    maker_start: blaze_ladder::run::special::MakerStart,
-    lto_lir_mode: Option<(ExportLtoMachine, EmitMode)>,
-    procs_asked: bstd::sync::chan::OwnedChan<usize, SharedAlloc<'static>>,
-    procs_answers: Vec<bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    unified_hits: core::sync::atomic::AtomicU64,
-    unified_fallbacks: core::sync::atomic::AtomicU64,
-    hit_program_bzir: blaze_core::lock::Lock<Vec<blaze_cas::Key, SharedAlloc<'static>>>,
-    heap: &'static blaze_own::Heap,
-}
-
-impl<'c, 'f, 't, 'b> ExportWorkerFactory<'c, 'f, 't, 'b> {
-    #[expect(clippy::too_many_arguments, reason = "constructs export worker factory over shared read-only program handles")]
-    fn new(
-        clock: &'c bstd::clock::Clock,
-        root: &'c bstd::fs::Dir<bstd::fs::ReadWrite>,
-        crates: run_names::RunCrates<'f>,
-        sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
-        dep_bzir_pool: Option<&'c DepBodyIrPool>,
-        impl_shelf: Option<&'c dyn blaze_ladder::front2::buckets::ShelfSource>,
-        builder: &'b blaze_ladder::code_records::Builder,
-        maker_entry: Option<ItemKey>,
-        maker_start: blaze_ladder::run::special::MakerStart,
-        lto_lir_mode: Option<(ExportLtoMachine, EmitMode)>,
-        worker_budget: usize,
-        heap: &'static blaze_own::Heap,
-    ) -> Self {
-        let shared = heap.shared();
-        let cap = worker_budget.clamp(1, crate::parallel_walk::MAX_WORKERS);
-        let worker_nz = core::num::NonZeroUsize::new(cap).unwrap_or(core::num::NonZeroUsize::MIN);
-        let procs_asked = bstd::sync::chan::owned::<usize, _>("blaze build: export procs asks", worker_nz, shared);
-        let mut procs_answers = Vec::with_capacity_in(cap, shared);
-        for _ in 0..cap {
-            procs_answers.push(bstd::sync::chan::owned(
-                "blaze build: export procs answer",
-                core::num::NonZeroUsize::MIN,
-                shared,
-            ));
-        }
-        Self {
-            clock,
-            root,
-            crates,
-            sync_typed,
-            dep_bzir_pool,
-            impl_shelf,
-            builder,
-            maker_entry,
-            maker_start,
-            lto_lir_mode,
-            procs_asked,
-            procs_answers,
-            unified_hits: core::sync::atomic::AtomicU64::new(0),
-            unified_fallbacks: core::sync::atomic::AtomicU64::new(0),
-            hit_program_bzir: blaze_core::lock::Lock::new("blaze build: hit program bzir01", Vec::new_in(shared)),
-            heap,
-        }
-    }
-
-    fn unified_stats(&self) -> crate::run_parent::UnifiedFastPathStats {
-        crate::run_parent::UnifiedFastPathStats {
-            unified_hits: self.unified_hits.load(core::sync::atomic::Ordering::Relaxed),
-            legacy_fallback: self.unified_fallbacks.load(core::sync::atomic::Ordering::Relaxed),
-        }
-    }
-
-    fn drain_hit_program_bzir<'a>(&self, out: &mut AVec<'a, blaze_cas::Key>) {
-        let mut guard = self.hit_program_bzir.lock();
-        out.extend_from_slice(guard.as_slice());
-        guard.clear();
-    }
-
-    fn record_hit_program_bzir(&self, key: blaze_cas::Key) {
-        let mut guard = self.hit_program_bzir.lock();
-        if guard.len() < MAX_DEP_BZIR_ATTEMPTED {
-            guard.push(key);
-        }
-    }
-
-    fn poll_procs(&self, cx: &Cx, procs: &dyn crate::job_texts::ProcsByNeed<'_>) {
-        let shared = self.heap.shared();
-        while let Ok(worker_id) = self.procs_asked.try_recv() {
-            let answer: ExportProcsAnswer =
-                procs.procs().map_err(|why| export_err_string(format_args!("{why}"), shared));
-            if let Some(ch) = self.procs_answers.get(worker_id) {
-                let by = cx.until(bstd::Deadline::after(
-                    self.clock.now().since_start(),
-                    crate::parallel_walk::HAND_WAIT,
-                ));
-                if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
-                    bstd::error::ignored(stopped, Ignore::ProcsAnswerNotTaken);
-                }
-            }
-        }
-    }
-}
-
-impl<'c, 'f, 't, 'b> crate::parallel_walk::WorkerMakerFactory for ExportWorkerFactory<'c, 'f, 't, 'b> {
-    type Grant = crate::run_ids::Runnable;
-    type Typing<'w> = SharedTyping<crate::engine_body_record::SnapshotTyped<'w>>
-    where
-        Self: 'w;
-    type PendingBatch = crate::engine_body_record::WorkerTypedBatch;
-
-    fn make_epoch<'w>(
-        &'w self,
-        worker: usize,
-        wcx: &'w Cx,
-        frame: &'w Frame,
-        shared_front: &SharedLazyFrontHandle,
-    ) -> Result<Maker<'w, Self::Grant, Self::Typing<'w>>, crate::parallel_walk::WorkerInitError> {
-        let shared = self.heap.shared();
-        let seen: &'w TreesSeen = frame.alloc(TreesSeen::default());
-        let names = if let Some(answer_ch) = self.procs_answers.get(worker) {
-            let worker_procs: &'w ExportWorkerProcs<'w, 'w> = frame.alloc(ExportWorkerProcs {
-                worker,
-                cx: wcx,
-                clock: self.clock,
-                frame,
-                procs_asked: &self.procs_asked,
-                procs_answer: answer_ch,
-                got: core::cell::OnceCell::new(),
-            });
-            run_names::names_in(
-                wcx,
-                self.root,
-                self.crates,
-                crate::job_texts::Procs::ByNeed(worker_procs),
-                seen,
-                self.impl_shelf,
-                frame,
-            )
-        } else {
-            run_names::names_in(wcx, self.root, self.crates, crate::job_texts::Procs::None, seen, self.impl_shelf, frame)
-        }
-        .map_err(|why| {
-            crate::parallel_walk::WorkerInitError::of(export_err_string(
-                format_args!("export worker names init failed: {why}"),
-                shared,
-            ))
-        })?;
-
-        let reader = self.sync_typed.reader_persisting(wcx, self.crates.snapshot(), self.heap.alloc(), shared);
-        let mut maker: Maker<'w, Self::Grant, Self::Typing<'w>> = Maker::of_start(
-            names,
-            self.maker_entry,
-            self.maker_start,
-            SharedTyping::new(reader, shared_front, self.heap.alloc()),
-            self.builder,
-            Some(blaze_ladder::run::make_one::MakeWatch::silent()),
-            self.heap.alloc(),
-        );
-        if let Some((machine, emit_mode)) = self.lto_lir_mode {
-            match emit_mode {
-                EmitMode::LirOnly => maker.enable_lto_lir_only(machine, shared),
-                EmitMode::Full => maker.enable_lto_lir_capture(machine, shared),
-            }
-        }
-        Ok(maker)
-    }
-
-    fn take_pending<'w>(&self, maker: &mut Maker<'w, Self::Grant, Self::Typing<'w>>) -> Option<Self::PendingBatch>
-    where
-        Self: 'w,
-    {
-        maker.typing().kept.take_pending()
-    }
-
-    fn try_make_unified<'w>(
-        &'w self,
-        shared_front: &SharedLazyFrontHandle,
-        records: &'w blaze_ladder::front2::source::Records<'w>,
-        tabled: ItemKey,
-        name: &[u8],
-        entry: &mut AVec<'_, u8>,
-        fn_frame: &mut Option<Frame>,
-        scratch_frame: &mut Option<Frame>,
-    ) -> crate::parallel_walk::UnifiedMakeOutcome {
-        let Some(dep_bzir_pool) = self.dep_bzir_pool else {
-            return crate::parallel_walk::UnifiedMakeOutcome::Fallback;
-        };
-        let (lto_machine, emit_mode) = match self.lto_lir_mode {
-            Some((m, mode)) => (Some(m), mode),
-            None => (None, EmitMode::Full),
-        };
-        let mut local_stats = crate::run_parent::UnifiedFastPathStats::default();
-        let mut hit_prog: Option<blaze_cas::Key> = None;
-        let outcome = try_make_unified_impl(
-            self.sync_typed,
-            self.crates.snapshot(),
-            Some(dep_bzir_pool),
-            shared_front,
-            records,
-            self.builder,
-            lto_machine,
-            emit_mode,
-            fn_frame,
-            scratch_frame,
-            tabled,
-            name,
-            entry,
-            self.heap.shared(),
-            &mut local_stats,
-            &mut hit_prog,
-        );
-        if local_stats.unified_hits > 0 {
-            self.unified_hits.fetch_add(local_stats.unified_hits, core::sync::atomic::Ordering::Relaxed);
-        }
-        if local_stats.legacy_fallback > 0 {
-            self.unified_fallbacks.fetch_add(local_stats.legacy_fallback, core::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(cas_key) = hit_prog {
-            self.record_hit_program_bzir(cas_key);
-        }
-        outcome
-    }
-
-    fn maybe_encode_dep_body_ir<'w>(
-        &self,
-        maker: &mut Maker<'w, Self::Grant, Self::Typing<'w>>,
-        tabled: ItemKey,
-        shared: SharedAlloc<'static>,
-    ) -> Option<crate::parallel_walk::NativeDepBodyIr>
-    where
-        Self: 'w,
-    {
-        let dep_bzir_pool = self.dep_bzir_pool?;
-        let (ir_key, class) = self.sync_typed.ids.dep_body_ir_key(tabled)?;
-        if snapshot_probe(self.crates.snapshot(), blaze_drive::Key(ir_key.0)).is_some() {
-            if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
-                self.record_hit_program_bzir(ir_key);
-            }
-            return None;
-        }
-        if !dep_bzir_pool.try_claim(tabled) {
-            return None;
-        }
-        let bytes = maker.encode_bzir01_in(tabled, shared)?;
-        dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
-        Some(crate::parallel_walk::NativeDepBodyIr { key: ir_key, class, bytes })
-    }
-
-    fn close_coordinator(&self) {
-        self.procs_asked.close();
-        for ch in self.procs_answers.iter() {
-            ch.close();
-        }
-    }
-}
-
 /// Finishes walking the remaining rows of `walk` (`*next_row..`) using `worker_count` parallel
-/// codegen workers on `cx.scope()`, delegating scheduling, epoch budgets, panic isolation, and
-/// live per-item progress to [`crate::parallel_walk::run_native_walk`] (Rule 30).
+/// codegen workers on `cx.scope()`, delegating scheduling, epoch budgets, panic isolation,
+/// proc-macro runner relay, and live per-item progress to [`CodePool::run_walk`] (Rule 30).
 #[expect(clippy::too_many_arguments, reason = "parallel reachability walk borrows every phase state directly")]
 pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driver>(
     cx: &Cx,
@@ -539,10 +226,10 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     codes: &mut HomeCodeStore<'_, D>,
     row_lir_keys: &mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
     pending_typed_batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_body_ir_puts: &mut Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    pending_body_ir_puts: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
-    maker: &mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    maker: &mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     unified: &mut ExportUnifiedState<'uh, 'ut, 'n>,
     verified: &mut crate::test_cache::VerifiedCache,
     edge_recorder: &mut WalkEdgeRecorder<'a>,
@@ -564,8 +251,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     let lto_lir_mode = lto_lir_capture.map(|(m, _, mode)| (m, mode));
     let collect_sizes = top_stats.is_some();
     let start_row = *next_row;
-    let factory = ExportWorkerFactory::new(
-        clock,
+    let source = RunCratesSource::new(
         root,
         crates,
         sync_typed,
@@ -575,16 +261,15 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         maker_entry,
         maker_start,
         lto_lir_mode,
-        worker_count,
+        true,
+        true,
         heap,
     );
 
-    struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, 'p, 'fc, 'ft, 'fb, D: blaze_core::Driver> {
+    struct ExportWalkHost<'h, 'a, 'f, 'n, 'uh, 'ut, 'c, 'i, 'l, D: blaze_core::Driver> {
         start_row: usize,
         root_count: usize,
         used_parallel: bool,
-        factory: &'h ExportWorkerFactory<'fc, 'f, 'ft, 'fb>,
-        procs: &'h dyn crate::job_texts::ProcsByNeed<'p>,
         snapshot: &'h crate::store::StoreSnapshot,
         dep_bzir_pool: &'h DepBodyIrPool,
         shared_front: &'h SharedLazyFrontHandle,
@@ -596,10 +281,10 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         codes: &'h mut HomeCodeStore<'c, D>,
         row_lir_keys: &'h mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
         pending_typed_batches: &'h mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-        pending_body_ir_puts: &'h mut Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+        pending_body_ir_puts: &'h mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
         dep_typed_program: &'h mut AVec<'a, blaze_cas::Key>,
         dep_typed_toolchain: &'h mut AVec<'a, blaze_cas::Key>,
-        maker: &'h mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+        maker: &'h mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
         unified: &'h mut ExportUnifiedState<'uh, 'ut, 'n>,
         verified: &'h mut crate::test_cache::VerifiedCache,
         edge_recorder: &'h mut WalkEdgeRecorder<'a>,
@@ -626,7 +311,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         heap: &'static blaze_own::Heap,
     }
 
-    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
+    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
         fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
             match self.put_flusher.record_and_maybe_flush(added, self.lent) {
                 Ok(committed) => {
@@ -664,8 +349,8 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         }
     }
 
-    impl<D: blaze_core::Driver> crate::parallel_walk::NativeWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
-        for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D>
+    impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
+        for ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, '_, D>
     {
         type Error = CliError;
 
@@ -777,7 +462,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                             && let Some(bytes) = self.maker.encode_bzir01_in(tabled, self.heap.shared())
                         {
                             self.dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
-                            self.pending_body_ir_puts.push(crate::parallel_walk::NativeDepBodyIr {
+                            self.pending_body_ir_puts.push(DepBodyIrRecord {
                                 key: ir_key,
                                 class,
                                 bytes,
@@ -868,7 +553,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
             Ok(())
         }
 
-        fn begin_row(&mut self, row: usize) -> Result<crate::parallel_walk::NativeBegin<crate::run_ids::Runnable>, CliError> {
+        fn begin_row(&mut self, row: usize) -> Result<BatchWalkBegin<crate::run_ids::Runnable>, CliError> {
             self.used_parallel = true;
             let need_len = self.walk.len().saturating_sub(self.start_row);
             while self.par_outcomes.len() < need_len {
@@ -1014,7 +699,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                             }
                         }
                     }
-                    Ok(crate::parallel_walk::NativeBegin::Done)
+                    Ok(BatchWalkBegin::Done)
                 }
                 Ok(Err(pend)) => {
                     let verify_candidate = verify_maker.deferred.take();
@@ -1037,7 +722,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                         }
                         let mut reads = Vec::with_capacity_in(body.reads.len(), self.heap.shared());
                         reads.extend_from_slice(body.reads);
-                        Some(crate::parallel_walk::NativeLirKeySpec {
+                        Some(LirKeySpec {
                             producer_digest,
                             machine,
                             symbol: symbol.0,
@@ -1045,9 +730,9 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                             reads,
                         })
                     });
-                    let job = crate::parallel_walk::NativeJob {
+                    let job = CompileRequest {
                         row,
-                        tabled,
+                        symbol: symbol.0,
                         order: pend.order(),
                         proof,
                         name,
@@ -1058,7 +743,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                     if let Some(slot) = self.pending_rows.get_mut(rel) {
                         *slot = Some(pend);
                     }
-                    Ok(crate::parallel_walk::NativeBegin::Dispatch(job))
+                    Ok(BatchWalkBegin::Dispatch(job))
                 }
                 Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                     let stub_bytes = make_unbuilt_stub_record(
@@ -1072,7 +757,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                     if let Some(slot) = self.par_outcomes.get_mut(rel) {
                         *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
                     }
-                    Ok(crate::parallel_walk::NativeBegin::Done)
+                    Ok(BatchWalkBegin::Done)
                 }
                 Err(why) => {
                     if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
@@ -1091,7 +776,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
 
         fn finish_row(
             &mut self,
-            done: crate::parallel_walk::NativeWorkerResult<crate::engine_body_record::WorkerTypedBatch>,
+            done: CompileOutcome<crate::engine_body_record::WorkerTypedBatch>,
         ) -> Result<(), CliError> {
             // Buffer worker dep/toolchain `Typed` and `BZIR01` batches for a single deduplicated
             // post-walk flush so the walk coordinator performs zero synchronous CAS writes.
@@ -1123,7 +808,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
             let symbol = self.walk.symbol(row);
             let kind = self.walk.kind(row);
             match done.result {
-                Ok(crate::parallel_walk::NativeWorkerSuccess::VerifiedHit { key, under }) => {
+                Ok(CompileSuccess::VerifiedHit { key, under }) => {
                     let entry_bytes = match blaze_ladder::code_records::CodeStore::get(self.codes, under) {
                         Ok(Some(bytes)) => bytes,
                         Ok(None) => return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap)),
@@ -1205,7 +890,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                         });
                     }
                 }
-                Ok(crate::parallel_walk::NativeWorkerSuccess::Made(entry_bytes)) => {
+                Ok(CompileSuccess::Made(entry_bytes)) => {
                     let is_stub = entry_bytes.as_slice().starts_with(LIR_STUB_MAGIC);
                     let instance_key = pend.key();
                     let lir_only_instance =
@@ -1323,13 +1008,13 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                         *slot = Some(outcome);
                     }
                 }
-                Err(crate::parallel_walk::NativeWorkerErr::ScopeOne(why_str))
+                Err(CompileError::Refused(refusal))
                     if row >= self.root_count && kind == RowKind::Instance =>
                 {
                     let _ = self.walk.abandon::<RunError>(pend);
                     let stub_bytes = make_unbuilt_stub_record(
                         symbol,
-                        format_args!("blaze build: called unbuilt function: {}", why_str.as_str()),
+                        format_args!("blaze build: called unbuilt function: {}", refusal.walk.as_str()),
                         self.row_scratch,
                         self.heap,
                     )
@@ -1339,10 +1024,17 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                         *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
                     }
                 }
-                Err(
-                    crate::parallel_walk::NativeWorkerErr::ScopeOne(why_str)
-                    | crate::parallel_walk::NativeWorkerErr::Fatal(why_str),
-                ) => {
+                Err(CompileError::Refused(refusal)) => {
+                    let _ = self.walk.abandon::<RunError>(pend);
+                    return Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{}", refusal.walk.as_str()), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ));
+                }
+                Err(CompileError::Fatal(why_str)) => {
                     let _ = self.walk.abandon::<RunError>(pend);
                     return Err(box_err(
                         ExportCliError::Walk {
@@ -1371,7 +1063,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
 
         fn format_row_label(&self, row: usize, out: &mut crate::engine_status::Label) {
             if row < self.walk.len() {
-                crate::parallel_walk::format_item_short_label(
+                format_item_short_label(
                     self.maker.records(),
                     self.walk.tabled(row),
                     48,
@@ -1389,18 +1081,12 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 self.heap,
             )
         }
-
-        fn poll_coordinator(&mut self, cx: &Cx) {
-            self.factory.poll_procs(cx, self.procs);
-        }
     }
 
     let mut host = ExportWalkHost {
         start_row,
         root_count,
         used_parallel: false,
-        factory: &factory,
-        procs,
         snapshot: crates.snapshot(),
         dep_bzir_pool,
         shared_front,
@@ -1442,15 +1128,22 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         heap,
     };
 
-    let walk_res = crate::parallel_walk::run_native_walk(
+    struct RefProcs<'r, 'p>(&'r dyn crate::job_texts::ProcsByNeed<'p>);
+    impl<'r, 'p: 'r> crate::job_texts::ProcsByNeed<'r> for RefProcs<'r, 'p> {
+        fn procs(&self) -> crate::job_texts::MadeProcs<'r> {
+            self.0.procs()
+        }
+    }
+    let ref_procs = RefProcs(procs);
+    let walk_res = CodePool::run_walk(
         cx,
         clock,
-        &factory,
+        &source,
         shared_front,
-        worker_count,
+        crate::job_texts::Procs::ByNeed(&ref_procs),
+        BatchWalkConfig::for_workers(worker_count, collect_sizes),
         next_row,
-        collect_sizes,
-        crate::parallel_walk::WalkProgress::Screen {
+        WalkProgress::Screen {
             watch,
             verb: "compiling",
             hint: "lowering",
@@ -1481,8 +1174,8 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         }
     }
 
-    host.unified.merge_stats(factory.unified_stats());
-    factory.drain_hit_program_bzir(host.dep_typed_program);
+    host.unified.merge_stats(source.unified_stats());
+    source.drain_hit_program_bzir(host.dep_typed_program);
 
     if host.used_parallel {
         let need_len = host.walk.len().saturating_sub(start_row);
@@ -1557,10 +1250,10 @@ pub(super) struct WalkState<'a, 'm, 'n, 'uh, 'ut, D: blaze_core::Driver> {
     pub(super) codes: HomeCodeStore<'m, D>,
     pub(super) row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
     pub(super) pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
-    pub(super) pending_body_ir_puts: Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    pub(super) pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     pub(super) dep_typed_program: AVec<'a, blaze_cas::Key>,
     pub(super) dep_typed_toolchain: AVec<'a, blaze_cas::Key>,
-    pub(super) maker: Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    pub(super) maker: SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     pub(super) unified: ExportUnifiedState<'uh, 'ut, 'n>,
     pub(super) verified: crate::test_cache::VerifiedCache,
     pub(super) edge_recorder: WalkEdgeRecorder<'a>,
@@ -1746,7 +1439,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                             && let Some(bytes) = state.maker.encode_bzir01_in(tabled, inputs.heap.shared())
                         {
                             inputs.dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
-                            state.pending_body_ir_puts.push(crate::parallel_walk::NativeDepBodyIr {
+                            state.pending_body_ir_puts.push(DepBodyIrRecord {
                                 key: ir_key,
                                 class,
                                 bytes,

@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad-out"
+workspace = "../../apps"
 description = "What the CAD library hands to the world (D183): a binary glTF 2.0 (`.glb`) writer from first principles, one node per part in its hierarchy with transforms, each part's name, mass, centre, inertia, roles, joint, collider and levels of detail in its `extras`, materials from roles (metallic-roughness, KHR_materials_clearcoat, KHR_materials_emissive_strength), KHR_mesh_quantization on request, its JSON from its own emitter on blaze-text and its BIN chunk 4-byte aligned; a PNG encoder (RGBA8 or grey) on blaze-deflate; a plain-text summary, one part per line; no_std, no alloc, no core::fmt in what it writes, the same bytes on every machine"
 publish = false
 

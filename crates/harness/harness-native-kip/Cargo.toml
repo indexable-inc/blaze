@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-kip"
+workspace = "../../../apps"
 description = "den's mascot Kip, ported whole: the voxel character (model, rig), its moods, springs, walks and hops on the host's frame clock, the acts a `<Kip mood=...>` asks for, and one frame's render inputs for harness-native-render's mascot pass"
 license = "Apache-2.0"
 publish = false

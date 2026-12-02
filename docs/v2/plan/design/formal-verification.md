@@ -2,7 +2,7 @@
 status: plan
 summary: The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it).
 date: 2026-11-10
-unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
+unbuilt: [crates/blaze-diff, crates/blaze-diff-mir, crates/blaze-graph/lean/, crates/blaze-graph/lean/BlazeGraph/Ledger.lean]
 ---
 # Formal verification: blaze's MIR to Lean
 

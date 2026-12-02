@@ -149,9 +149,6 @@ pub enum OsError {
     /// Linux refused a writable reservation under the overcommit `mode` (`vm.overcommit_memory`):
     /// mode 2 charges every reservation whole, ignoring `MAP_NORESERVE`.
     Overcommit { bytes: usize, code: SysCode, mode: Overcommit },
-    /// wasm64: growing linear memory by `pages` 64 KiB pages for a `bytes`-byte reservation
-    /// (`memory.grow`) failed.
-    GrowLinear { pages: usize, bytes: usize },
     /// Without virtual memory, the global allocator could not give the `bytes` of a reservation.
     WholeRefused { bytes: usize },
     /// NUMA node `node` is past the `most` nodes a mask names (Linux's `mbind`).
@@ -229,8 +226,6 @@ pub(crate) const SYSTEM: &str = if cfg!(target_os = "macos") {
     "android"
 } else if cfg!(target_os = "linux") {
     "linux"
-} else if cfg!(target_os = "wasi") {
-    "wasi"
 } else {
     "this system"
 };
@@ -256,10 +251,6 @@ impl fmt::Display for OsError {
                  vm.overcommit_memory is {}, and blaze needs 0 or 1 (2 charges every reservation whole)",
                 Code(code),
                 mode.shown()
-            ),
-            OsError::GrowLinear { pages, bytes } => write!(
-                f,
-                "growing linear memory by {pages} pages of 64 KiB for a {bytes}-byte reservation (memory.grow) failed"
             ),
             OsError::WholeRefused { bytes } => {
                 write!(f, "the reservation of {bytes} bytes is more than memory holds")

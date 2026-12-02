@@ -1,10 +1,8 @@
 //! Various traits that are implemented by ast nodes.
 //!
 //! The implementations are usually trivial, and live in generated.rs
-use stdx::Either;
-
 use crate::{
-    SyntaxKind, SyntaxNode, SyntaxToken, T,
+    Either, SyntaxKind, SyntaxNode, SyntaxToken, T,
     ast::{self, AstChildren, AstNode, support},
     match_ast,
 };

@@ -14,7 +14,7 @@ use bstd::{
 };
 use test_utils::expect_file;
 use parser::Edition;
-use stdx::format_to_acc;
+use crate::util::format_to_acc;
 use test_utils::{bench, bench_fixture, project_root};
 
 mod uniq;

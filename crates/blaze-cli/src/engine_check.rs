@@ -960,14 +960,17 @@ pub(crate) struct Edge<'f> {
     pub(crate) signals: Option<bstd::procs::Asked>,
 }
 
-/// Folds [`crate::names::UnsafePolicy`] and CLI unsafe-script allowlist flags into tool identities
-/// (Rule 21) so certificates (`certifies_under(&tools)`) and task keys never collide across
-/// `--allow-unsafe` or `--allow-unsafe-script=...` toggles, while leaving default runs unchanged.
-fn tools_with_unsafe_policy(
+/// Folds [`crate::names::UnsafePolicy`], CLI unsafe-script allowlist flags, and any active
+/// `--manifest-path` into tool identities (Rule 21) so certificates (`certifies_under(&tools)`)
+/// and standing answers never collide across `--allow-unsafe`, `--allow-unsafe-script=...`, or
+/// dual-workspace `--manifest-path` (e.g. `.` vs `apps/Cargo.toml`), while leaving default runs
+/// unchanged.
+fn tools_with_request_policy(
     mut tools: blaze_engine::Tools,
     policy: crate::names::UnsafePolicy,
     unsafe_script_cli: &[&str],
     allow_all_unsafe_scripts: bool,
+    manifest_path: Option<&str>,
 ) -> blaze_engine::Tools {
     let fold = |slot: &mut blaze_drive::Tool, tag: u8, entries: &[&str]| {
         let mut h = blaze_ids::Hasher::new("blaze-cli unsafe policy tool tag 1");
@@ -987,6 +990,12 @@ fn tools_with_unsafe_policy(
         let tag = 0x80 | u8::from(allow_all_unsafe_scripts);
         for kind in [Kind::MacroModule, Kind::Script] {
             fold(&mut tools.0[kind.index()], tag, unsafe_script_cli);
+        }
+    }
+    if let Some(mp) = manifest_path {
+        let entries = [mp];
+        for kind in [Kind::Units, Kind::UnitGraph] {
+            fold(&mut tools.0[kind.index()], 0x40, &entries);
         }
     }
     tools
@@ -1103,11 +1112,12 @@ fn edge_at<'l, R>(
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
     let producers = crate::producers::table(host.build_id()?.as_bytes());
-    let tools = tools_with_unsafe_policy(
+    let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
         unsafe_policy,
         unsafe_script_cli,
         allow_all_unsafe_scripts,
+        crate::units::active_manifest_path(frame),
     );
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).

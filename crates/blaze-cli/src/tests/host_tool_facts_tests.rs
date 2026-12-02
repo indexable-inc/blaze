@@ -51,10 +51,10 @@ impl ScriptRunner for UsbScript {
         let mut checkout = ReadList::new_in(blaze_own::testing::heap().shared());
         // The simulated graph supplies the task. Admit its package reads under the fetched
         // tree contract, exactly as the libusb1-sys unit in tempo is admitted.
-        let unkept = admit_reads(&[observed], RanAs::Wasm, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
+        let unkept = admit_reads(&[observed], RanAs::Native, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
         let cells: std::vec::Vec<_> = checkout.iter().map(|read| (read.name(), read.answer)).collect();
         let outputs = Outputs::read(b"cargo::rustc-cfg=vendored\n", "/out", OutputLimits::DEFAULT, alloc).expect("the script's cfg");
-        let did = outputs_record(name, &cells, RanAs::Wasm, &outputs, "libusb1-sys 0.7.0");
+        let did = outputs_record(name, &cells, RanAs::Native, &outputs, "libusb1-sys 0.7.0");
         PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept }
     }
 }
@@ -95,7 +95,7 @@ fn libusb_pkg_config_reply_certifies_the_second_request() {
 
 const CC_VERSION: &str = "cc-version\ncc\n--version";
 
-/// What `cc --version` read in a wasm script (cc-rs's version check): the pinned clang's
+/// What `cc --version` read in a build script (cc-rs's version check): the pinned clang's
 /// version text, as spawn_route.rs `spawn_fact` records it.
 fn cc_version_read(pins: &FactPins, alloc: blaze_own::Alloc<'_>) -> Read {
     let fact = facts::question("cc", &["--version"]).expect("`cc --version` is a derived fact");
@@ -134,10 +134,10 @@ impl ScriptRunner for CcScript {
         let observed = cc_version_read(&pins, alloc);
         let (plant, status) = kept.expect("the engine plans script reads");
         let mut checkout = ReadList::new_in(blaze_own::testing::heap().shared());
-        let unkept = admit_reads(&[observed], RanAs::Wasm, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
+        let unkept = admit_reads(&[observed], RanAs::Native, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
         let cells: std::vec::Vec<_> = checkout.iter().map(|read| (read.name(), read.answer)).collect();
         let outputs = Outputs::read(b"cargo::rustc-cfg=vendored\n", "/out", OutputLimits::DEFAULT, alloc).expect("the script's cfg");
-        let did = outputs_record(name, &cells, RanAs::Wasm, &outputs, "zstd-sys 2.0.16");
+        let did = outputs_record(name, &cells, RanAs::Native, &outputs, "zstd-sys 2.0.16");
         PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept }
     }
 }
@@ -203,7 +203,7 @@ fn incomplete_or_mismatched_pkg_config_observations_stay_unkept() {
         let observed = Read { subject: subject.into(), digest };
         for member in [None, Some("")] {
             let mut cells = ReadList::new_in(heap.shared());
-            let why = admit_reads(core::slice::from_ref(&observed), RanAs::Wasm, &setting, member, ReadsPlant::None, None, &mut cells, heap.alloc())
+            let why = admit_reads(core::slice::from_ref(&observed), RanAs::Native, &setting, member, ReadsPlant::None, None, &mut cells, heap.alloc())
                 .expect_err("an incomplete or unsupported observation cannot keep the script");
             assert_eq!(why.first_rejected().1, subject);
         }

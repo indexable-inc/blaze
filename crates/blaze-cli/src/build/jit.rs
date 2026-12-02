@@ -8,7 +8,7 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::{Scratch, Stepped};
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::closure::SharedTyping;
-use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker};
+use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_ladder::run::special::run_roots;
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, String, Vec};
 use bstd::Cx;
@@ -18,6 +18,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
+use crate::code_pool::{CodePool, DepBodyIrPool, MAX_WORKERS};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::engine_check::{Standing, StoreMapped};
@@ -34,7 +35,7 @@ use super::walk::{
     seed_export_walk_roots,
 };
 use super::walk_cache::{
-    DepBodyIrPool, EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, JIT_BUILD_SHAPE, LazyVerifyMaker,
+    EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, JIT_BUILD_SHAPE, LazyVerifyMaker,
     RowOutcome, WALK_ROW_SCRATCH_FRAME, WalkEdgeRecorder, checkpoint_export_roots,
     record_verified_made, step_row_serial_with_edges,
 };
@@ -232,15 +233,18 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     );
     let export_workers = usize::try_from(standing.workers.get().min(cx.workers()).saturating_sub(1))
         .unwrap_or(0)
-        .min(crate::parallel_walk::MAX_WORKERS);
+        .min(MAX_WORKERS);
 
-    let maker = Maker::of_roots(
+    let maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
         names,
         maker_entry,
         &roots,
         SharedTyping::new(typed.over(ids), &shared_front, heap.alloc()),
         &builder,
         Some(blaze_ladder::run::make_one::MakeWatch::silent()),
+        Some(&shared_front),
+        None,
+        None,
         heap.alloc(),
     );
     let codes = HomeCodeStore::new(lent);
@@ -362,7 +366,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             &walk_state.walk,
             walk_state.outcomes.as_slice(),
             0,
-            &walk_state.maker,
+            walk_state.maker.as_maker(),
             names.records,
             list,
             standing.err,
@@ -485,13 +489,16 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
         heap.shared(),
     );
-    let mut maker = Maker::of_roots(
+    let mut maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
         names,
         maker_entry,
         &roots,
         SharedTyping::new(typed.over(ids), &shared_front, heap.alloc()),
         &builder,
         Some(blaze_ladder::run::make_one::MakeWatch::silent()),
+        Some(&shared_front),
+        None,
+        None,
         heap.alloc(),
     );
     let mut codes = HomeCodeStore::new(lent);

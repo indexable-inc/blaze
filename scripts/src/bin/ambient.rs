@@ -123,8 +123,8 @@ use blaze_script::{
     git,
     input::{self, Fields, Input, InputError},
     ratchet::{
-        self, BaseError, Hit, Members, Moves, Since, Tests, added_lines, comment_end, crate_of, ident_len, is_ident, item_end, module_files, quote_end,
-        string_end, test_path, word_end,
+        self, APPS_MANIFEST, BaseError, Hit, Members, Moves, Since, Tests, Workspaces, added_lines, comment_end, crate_of, ident_len, is_ident, item_end,
+        module_files, quote_end, string_end, test_path, word_end,
     },
     read_text, universal_newlines,
 };
@@ -889,7 +889,12 @@ fn path_file(parts: &[String], named: &str) -> String {
 fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeError> {
     let manifest = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).map_err(|e| TreeError::Unreadable { path: "Cargo.toml".to_owned(), why: e.to_string() })?;
-    let members = Members::of(&text);
+    let apps_text = match std::fs::read_to_string(root.join(APPS_MANIFEST)) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(TreeError::Unreadable { path: APPS_MANIFEST.to_owned(), why: e.to_string() }),
+    };
+    let members = Workspaces::of(&text, apps_text.as_deref());
     let (mut sources, mut manifests) = (Vec::new(), Vec::new());
     let mut todo = vec![vec!["crates".to_owned()]];
     // Bounded: each directory is listed once, and links to directories are not followed.
@@ -901,7 +906,7 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
             let mut parts = dir.clone();
             parts.push(name.clone());
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            // A directory right under crates/ that the root workspace does not hold (its own
+            // A directory right under crates/ that neither workspace holds (its own
             // workspace, or a parked crate) is not the repository's code: not counted.
             if is_dir && parts.len() == 2 && !members.holds(&parts.join("/")) {
                 continue;
@@ -1770,6 +1775,41 @@ fn selftest() {
             && parse_rows("\t1\t0\t0\t0\n").is_err(),
         "a bad row is refused, naming its line",
     );
+    // Dual-workspace union (`Cargo.toml` W1 + `apps/Cargo.toml` W2): a W2 crate excluded from W1
+    // stays gated through W2, while parked crates and `crates/harness` stay excluded from both.
+    let dual_tmp = TempDir::new("ambient-dual-selftest-").unwrap_or_else(|e| failed(&e));
+    let put_dual = |path: &str, text: &str| {
+        let full = dual_tmp.path().join(path);
+        let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, text));
+        made.unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("{path} is not written: {e}")));
+    };
+    let w1_toml = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/w2app\", \"crates/parked\", \"crates/harness\"]\n";
+    let w2_toml = "[workspace]\nmembers = [\"../crates/w2app\", \"../crates/harness/h-app\", \"my-app\"]\nexclude = [\"../crates/harness\"]\n";
+    put_dual("Cargo.toml", w1_toml);
+    put_dual(APPS_MANIFEST, w2_toml);
+    put_dual("crates/w1core/Cargo.toml", "[package]\nname = \"w1core\"\n");
+    put_dual("crates/w1core/src/lib.rs", "#![no_std]\n");
+    put_dual("crates/w2app/Cargo.toml", "[package]\nname = \"w2app\"\n");
+    put_dual("crates/w2app/src/lib.rs", "#![no_std]\nuse std::fs;\n");
+    put_dual("crates/parked/Cargo.toml", "[package]\nname = \"parked\"\n");
+    put_dual("crates/parked/src/lib.rs", uses_std);
+    let dual_ws = Workspaces::of(w1_toml, Some(w2_toml));
+    expect(
+        dual_ws.holds("crates/w1core")
+            && dual_ws.holds("crates/w2app")
+            && dual_ws.holds("crates/harness/h-app")
+            && dual_ws.holds("apps/my-app")
+            && !dual_ws.holds("crates/parked")
+            && !dual_ws.holds("crates/harness"),
+        &format!("dual-workspace membership union: {dual_ws:?}"),
+    );
+    let dual_counts = count(dual_tmp.path()).unwrap_or_else(|e| failed(&e));
+    expect(
+        dual_counts == BTreeMap::from([("w2app".to_owned(), sites_of("crates/w2app/src/lib.rs", &[(2, Kind::Std)]))]),
+        &format!("dual-workspace count gates W2 crates and skips parked: {}", shown(&dual_counts)),
+    );
+    drop(dual_tmp);
+
     in_tests::selftest();
     heap::selftest();
     reach::selftest();

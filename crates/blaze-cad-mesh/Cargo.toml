@@ -1,5 +1,6 @@
 [package]
 name = "blaze-cad-mesh"
+workspace = "../../apps"
 description = "Triangle meshes for the CAD library (D183): the mesh in columns with typed ids, crease marks and material borders, a BLAKE3 digest over its canonical bytes (the cache key of every later stage), the verifier whose proof later stages take (closed, manifold, oriented, no degenerate or duplicate triangle), mass properties by exact polyhedral integrals, exact-position welding and crease-angle normals, quadric-error simplification that keeps creases and borders, level-of-detail chains, vertex-cache and fetch ordering, clusters with bounds and normal cones, quantization with stated bounds, a deterministic quickhull and a simple convex decomposition; no_std, no alloc, the allocator passed in, the same bytes on every machine"
 publish = false
 

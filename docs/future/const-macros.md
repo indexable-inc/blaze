@@ -1,7 +1,8 @@
 ---
 status: plan
-summary: Const macros: proc macros written inline as const fn over flat syntax trees, run by the const evaluator. Not built beyond crates/const-ast's views.
+summary: Const macros: proc macros written inline as const fn over flat syntax trees, run by the const evaluator. Not built.
 date: 2026-11-12
+unbuilt: [crates/const-ast]
 ---
 # Const macros: proc macros written inline as `const fn`
 

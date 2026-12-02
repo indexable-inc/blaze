@@ -1,6 +1,6 @@
 //! A member build script's reads of the checkout, end to end through `engine-check` on a
 //! simulated world (engine_script_reads.rs). The script is a test double
-//! (engine_scripts.rs `ScriptRunner`) in place of the job and the wasm run: it reads
+//! (engine_scripts.rs `ScriptRunner`) in place of the job and the script run: it reads
 //! `stat:pkg`, `dir:pkg/data` and `file:pkg/data/in.txt`, each answered as the sandbox answers
 //! (`engine_script_reads::now`), and prints `cargo::rustc-cfg=pkg_flag`, always (`Fixed`) or only
 //! while `in.txt` holds `one` (`ByBytes`). Its record is made by the one maker of a script's
@@ -86,7 +86,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         }
         printed.extend_from_slice(self.declared);
         let outputs = blaze_build_script::outputs::Outputs::read(&printed, "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle()).expect("the double's output reads");
-        match crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Wasm, &outputs, "pkg") {
+        match crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Native, &outputs, "pkg") {
             made @ crate::scripts::Ran::Made(_) => pooled(made, cells),
             failed => pooled(failed, reads::ReadList::new_in(blaze_own::testing::heap().shared())),
         }
@@ -359,7 +359,7 @@ mod parallel {
             let outputs = blaze_build_script::outputs::Outputs::read(printed, "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle()).unwrap();
             let mut read_list: std::vec::Vec<_> = checkout.iter().map(|read| (read.name(), read.answer)).collect();
             read_list.extend(producers.iter().map(|(input, _)| (input.name, input.out)));
-            let did = crate::scripts::outputs_record(name, &read_list, crate::scripts::RanAs::Wasm, &outputs, "fixture");
+            let did = crate::scripts::outputs_record(name, &read_list, crate::scripts::RanAs::Native, &outputs, "fixture");
             // Two distinguishable notes make their relative printed order observable.
             let unkept = (name != self.a && name != self.b).then(|| reads::NoCell::Kind {
                 subject: reads::Subject::from_str_in(&format!("fixture-{name}"), blaze_own::testing::heap().shared()),
@@ -969,7 +969,7 @@ mod status_after {
             }
             let erased = blaze_own::Erased::new(frame);
             let outputs = blaze_build_script::outputs::Outputs::read(b"cargo::rustc-cfg=pkg_flag\n", "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle()).expect("the double's output reads");
-            let did = crate::scripts::outputs_record(name, &cells[..], crate::scripts::RanAs::Wasm, &outputs, "a member 0.1.0");
+            let did = crate::scripts::outputs_record(name, &cells[..], crate::scripts::RanAs::Native, &outputs, "a member 0.1.0");
             crate::scripts::PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept: None }
         }
     }
@@ -1106,7 +1106,7 @@ mod same_wave_given_conflict {
             let read_rows: std::vec::Vec<_> = cells.iter().map(|read| (read.name(), read.answer)).collect();
             let erased = blaze_own::Erased::new(cx.frame());
             let outputs = blaze_build_script::outputs::Outputs::read(b"cargo::rustc-cfg=pkg_flag\n", "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle()).expect("outputs");
-            let did = crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Wasm, &outputs, "pkg");
+            let did = crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Native, &outputs, "pkg");
             crate::scripts::PooledScript { did: Ok(did), used: 0, ns: 0, checkout: cells, unkept: None }
         }
     }

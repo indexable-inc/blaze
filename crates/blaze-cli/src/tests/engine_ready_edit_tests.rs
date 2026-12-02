@@ -1090,7 +1090,7 @@ impl crate::engine_scripts::ScriptRunner for StaticScriptReadRunner {
         };
         let outputs = blaze_build_script::outputs::Outputs::read(printed, "/out", blaze_build_script::instr::OutputLimits::DEFAULT, erased.handle())
             .expect("script output reads");
-        match crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Wasm, &outputs, "pkg") {
+        match crate::scripts::outputs_record(name, &read_rows[..], crate::scripts::RanAs::Native, &outputs, "pkg") {
             made @ crate::scripts::Ran::Made(_) => pooled(made, cells),
             failed => pooled(failed, reads::ReadList::new_in(blaze_own::testing::heap().shared())),
         }

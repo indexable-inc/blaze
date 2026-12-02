@@ -870,7 +870,7 @@ unsafe fn send_inproc_call<'a>(
 
 /// Fake in-process `VerifiedSafe` proc macro exercising `BlazePmHostCallbacks::comptime_frame`
 /// for `Hello`, `Cwd`, `Env`, `Look(Read)`, `Look(Stat)`, and `Look(List)`.
-unsafe extern "C" fn fake_comptime_macro_ok(
+unsafe extern "C-unwind" fn fake_comptime_macro_ok(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,
@@ -931,7 +931,7 @@ unsafe extern "C" fn fake_comptime_macro_ok(
 }
 
 /// Fake in-process proc macro that attempts an out-of-tree escape via `comptime_frame`.
-unsafe extern "C" fn fake_comptime_macro_escape(
+unsafe extern "C-unwind" fn fake_comptime_macro_escape(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
     _index: u32,

@@ -26,9 +26,8 @@ pub fn build_id_self() -> Option<BuildId> {
 }
 
 /// What a native world offers: everything its target's driver has an effect for
-/// ([`Offers::NATIVE`]). The wasi driver keeps no sockets (blaze-core's `threads` driver runs
-/// them on unix only), so there `net` is `None`.
-pub const OFFERS: Offers = Offers { net: !cfg!(target_os = "wasi"), ..Offers::NATIVE };
+/// ([`Offers::NATIVE`]).
+pub const OFFERS: Offers = Offers::NATIVE;
 
 /// What a world says about the machine it runs on.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a test's description of a world

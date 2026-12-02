@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-spring-api"
+workspace = "../../../apps"
 description = "Shared interruptible springs for UI components and dynamically loaded systems (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-flecs"
+workspace = "../../../apps"
 description = "den-native's world API over hyperion-ecs: components found by world name and layout hash, entity views, queries, systems, scripts; no flecs C linked here, so host and module images share the host's one flecs (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

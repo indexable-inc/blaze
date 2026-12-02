@@ -86,9 +86,7 @@ pub(crate) const RULE: &str = "scripts.rs (D115)";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum RanAs {
-    /// In blaze, as wasm (`script::ScriptRuntime`).
-    Wasm = 1,
-    /// Through the D112 native runner: the machine's tools ran it.
+    /// Through the D112/D175 native runner: the host binary ran confined.
     Native = 2,
 }
 
@@ -97,17 +95,17 @@ impl RanAs {
     pub(crate) fn of(runner: &Runner) -> RanAs {
         match runner {
             Runner::Native { .. } => RanAs::Native,
-            Runner::Wasm => RanAs::Wasm,
         }
     }
 }
 
-/// Whether the run of a crate's build script may be shared (ruling D115 sharing (i)): its crate
-/// is public (the toolchain's, a checksummed registry archive's) AND it is placed on the wasm
-/// path. A native run never is: its record, and by the store's public-reads rule every record
-/// reading it, stays this machine's (D112's "local records only").
-pub(crate) fn run_is_public(crate_public: bool, ran_as: RanAs) -> bool {
-    crate_public && ran_as == RanAs::Wasm
+/// Whether the run of a crate's build script may be shared (ruling D115 sharing (i)): a native
+/// run is never shared on the public namespace, so its record — and by the store's public-reads
+/// rule every record reading it — stays this machine's (D112's "local records only").
+pub(crate) fn run_is_public(_crate_public: bool, ran_as: RanAs) -> bool {
+    match ran_as {
+        RanAs::Native => false,
+    }
 }
 
 /// How the run of build-script unit `script` is placed: D112 / D175 zero-Wasm choice point,
@@ -123,12 +121,11 @@ pub(crate) fn placement(home: Option<&str>, graph: &UnitGraph<'_>, script: UnitI
 }
 
 /// A `Script` record's payload split into how it ran and its outputs record (`bzbsout`, read
-/// in place with `OutputsRef::open`). `None`: not a `Script` payload (empty, or another first
-/// byte).
+/// in place with `OutputsRef::open`). `None`: not a `Script` payload (empty, legacy wasm tag
+/// byte `1`, or another first byte), so stale wasm script records cleanly recompute.
 pub(crate) fn payload_parts(payload: &[u8]) -> Option<(RanAs, &[u8])> {
     let (&first, record) = payload.split_first()?;
     let ran_as = match first {
-        1 => RanAs::Wasm,
         2 => RanAs::Native,
         _ => return None,
     };
@@ -200,12 +197,10 @@ pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<blaze_apple_sdk::SdkId>
 }
 
 /// What a run's key holds of the macOS SDK (rule 21): a native run's compiles and links are
-/// made against it, so its identity ([`sdk_identity`]; a marker for none); a wasm run reads no
-/// SDK, so nothing, and its key moves with no SDK change.
+/// made against it, so its identity ([`sdk_identity`]; a marker for none).
 fn sdk_bytes(ran_as: RanAs, sdk: Option<blaze_apple_sdk::SdkId>) -> ([u8; 1 + blaze_apple_sdk::SdkId::KEY_LEN], usize) {
     let mut out = [0; 1 + blaze_apple_sdk::SdkId::KEY_LEN];
     match (ran_as, sdk) {
-        (RanAs::Wasm, _) => (out, 0),
         (RanAs::Native, None) => (out, 1),
         (RanAs::Native, Some(id)) => {
             out[0] = 1;
@@ -269,9 +264,8 @@ pub(crate) struct Shared<'f> {
     /// The checkout's root, resolved once at the command's edge (engine_script_reads.rs
     /// `Served::at_edge`); a simulated world's member script run is refused naming it.
     checkout: crate::engine_script_reads::Served<'f>,
-    /// The probe rows of each side, keyed for its triple (blaze-world `script_setting::probe_table`).
+    /// The probe rows for the host triple (blaze-world `script_setting::probe_table`).
     table: Arc<std::vec::Vec<Row>>,
-    macro_table: Arc<std::vec::Vec<Row>>,
     spawn: Arc<SpawnSetting>,
     /// Hermetic pinned `clang-23` probe runner and CAS store, or retained refusal when the host
     /// has no clang pin or unpacked shelf (fails only scripts that actually ask a C probe).
@@ -628,7 +622,7 @@ impl<'f> Scripts<'f> {
                 SetupError::Setting(words)
             })?
         };
-        let blaze_world::script_setting::ScriptSetup { table, macro_table, spawn, native } = setup;
+        let blaze_world::script_setting::ScriptSetup { table, macro_table: _, spawn, native } = setup;
         // Held to the command's end; its jobserver is ended, its fifo removed, when `Scripts`
         // drops.
         let native: Result<NativeSetting<'f>, &'f str> = match native {
@@ -648,7 +642,7 @@ impl<'f> Scripts<'f> {
             Ok(None) => return Err(SetupError::NoHome),
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
         };
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, macro_table, spawn, c_probes, native, no_sdk, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, native, no_sdk, graph_record }, frame));
         Ok(shared)
     }
 
@@ -1708,8 +1702,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
         // machine no key holds yet, so a hole, asked again next command.
         (Runner::Native { .. }, Err(why)) => return failed("a native build script with no native setting", format_args!("the build script of {package} runs native (D112): {why}"), !shared.no_sdk),
-        (_, Ok(native)) => Some(*native),
-        (Runner::Wasm, Err(_)) => None,
+        (Runner::Native { .. }, Ok(native)) => Some(*native),
     };
     let files_digest = match (&job.files, shared.checkout) {
         (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
@@ -1720,16 +1713,10 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     };
     let setting = Setting {
         store: &shared.store,
-        // Its crates' side's target (ruling D115 (2)); native zero-Wasm macro scripts run for host.
-        target: match (job.side, ran_as) {
-            (Side::Target, _) | (Side::Macro, RanAs::Native) => crate::graph::TRIPLE,
-            (Side::Macro, RanAs::Wasm) => MACRO_TARGET,
-        },
+        // Native zero-Wasm build scripts run for the host triple on both target and macro sides.
+        target: crate::graph::TRIPLE,
         host: crate::graph::TRIPLE,
-        table: Arc::clone(match (job.side, ran_as) {
-            (Side::Target, _) | (Side::Macro, RanAs::Native) => &shared.table,
-            (Side::Macro, RanAs::Wasm) => &shared.macro_table,
-        }),
+        table: Arc::clone(&shared.table),
         // The probe checker (blaze-proc-macro script_probes.rs) is off: the pinned table
         // answers until the engine's checker has answered the real probes' ladder
         // (handoff p1-probe-checker.txt).
@@ -1742,8 +1729,8 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         files_digest: files_digest.as_deref(),
         deps_digest: job.deps_digest,
     };
-    // A macro-side run is made with its row's cfg (wasm32-wasip1's atoms); a target-side run
-    // with the graph's, which its row copies (and a native target-side script may run).
+    // A macro-side run is made with its row's cfg; a target-side run with the graph's, which its
+    // row copies.
     let side_cfg = match job.side {
         Side::Target => None,
         Side::Macro => Some(side_atoms(job.cfg, alloc.clone())),
@@ -1755,12 +1742,8 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     let is_checkout = checkout_prefix.is_some();
     // A kept checkout-backed run's failure is a hole: the reads it made are not handed back with
     // its error (`ScriptError`), so no read list makes it stand, and standing on its drive inputs
-    // alone would keep it failed past the edit that fixes it (rule 21). On Linux, wasm runs do
-    // not hash the C-probe table/answerer into `key::base` (probes are tracked per-probe in
-    // `ran.reads`), so a failed Linux wasm script that may have consumed a C probe must likewise
-    // stay a hole rather than filing a failure without `cc-probe` read dependencies.
-    let failed_hole = (is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. }))
-        || (cfg!(target_os = "linux") && ran_as == RanAs::Wasm);
+    // alone would keep it failed past the edit that fixes it (rule 21).
+    let failed_hole = is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. });
     let ran = match script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc) {
         Ok(ran) => ran,
         Err(error) => return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), failed_hole),
@@ -1899,24 +1882,21 @@ pub(crate) fn admit_reads_with_probes<'a>(
         let subject = extra.subject.strip_prefix("read-limit:").unwrap_or(&extra.subject);
         return Err(AdmitError::Unkept(NoCell::TooMany { reads: READS_CAP + 1, subject: Subject::from_str_in(subject, result_alloc) }));
     }
+    let RanAs::Native = ran_as;
     let image_subject = blaze_proc_macro::native_facts::IMAGE_SUBJECT;
     let image = observed.iter().find(|read| read.subject == image_subject).and_then(|read| read.digest);
-    if ran_as == RanAs::Native && image.is_none() {
-        let missing = observed.iter().find(|read| read.subject.starts_with("pkg-config\n")).map_or(image_subject, |read| read.subject.as_str());
-        return Err(AdmitError::Unkept(NoCell::Unobserved { subject: Subject::from_str_in(missing, result_alloc) }));
-    }
     let mut receipts = blaze_own::BTreeMap::new_in(alloc);
     let mut file = |path: Subject, answer| cells.push(reads::CheckoutRead { kind: reads::ReadKind::File, path, answer });
     for read in observed {
         let subject = read.subject.as_str();
         let rejected = || AdmitError::Unkept(NoCell::Unobserved { subject: Subject::from_str_in(subject, result_alloc) });
-        if ran_as == RanAs::Wasm && let Some((grant, key)) = blaze_build_script::host_tools::spawn_receipt(subject) {
+        if let Some((grant, key)) = blaze_build_script::host_tools::spawn_receipt(subject) {
             let pair = receipts.entry(key).or_insert([None; 2]);
             let digest = read.digest.ok_or_else(rejected)?;
             if pair[usize::from(grant)].replace(digest).is_some_and(|was| was != digest) {
                 return Err(AdmitError::Unkept(NoCell::Conflicting { subject: Subject::from_str_in(subject, result_alloc) }));
             }
-        } else if subject == image_subject && ran_as == RanAs::Native {
+        } else if subject == image_subject {
             let digest = read.digest.ok_or_else(rejected)?;
             if image != Some(digest) {
                 return Err(AdmitError::Unkept(NoCell::Conflicting { subject: Subject::from_str_in(subject, result_alloc) }));
@@ -1960,8 +1940,8 @@ pub(crate) fn admit_reads_with_probes<'a>(
     }
     let tree_reads = observed.iter().filter_map(|read| {
         let subject = read.subject.as_str();
-        let executor = ran_as == RanAs::Wasm && blaze_build_script::host_tools::spawn_receipt(subject).is_some();
-        (!executor && !blaze_proc_macro::spawn_route::is_fact_reply(subject, alloc) && !(subject == image_subject && ran_as == RanAs::Native)).then_some((subject, read.digest))
+        let executor = blaze_build_script::host_tools::spawn_receipt(subject).is_some();
+        (!executor && !blaze_proc_macro::spawn_route::is_fact_reply(subject, alloc) && subject != image_subject).then_some((subject, read.digest))
     });
     match checkout_prefix {
         Some("") => reads::collect_reads(tree_reads, plant, status, cells).map_err(AdmitError::Unkept),

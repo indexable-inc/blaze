@@ -62,7 +62,7 @@ use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ladder::body_ids::{self, BodyIds, DeclaredList, Form, How, Make, RowKind, Scratch, Unkeyed, Walk, WalkError};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, EntryError, NotEmitting, Settings, StoreError, TierName, content_key};
 use blaze_launch::wire::data::Datum;
-use blaze_ladder::run::make_one::{ByKind, LoweringCounts, MOST_WALKED, MakeSizes, MakeWatch, Maker, NamesRecords};
+use blaze_ladder::run::make_one::{ByKind, LoweringCounts, MOST_WALKED, MakeSizes, MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{self, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
 use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Declared, Down, Failure, Needed, Symbol, Up};
@@ -102,6 +102,26 @@ pub(crate) const MOST_SLOTS: u32 = 1 << 20;
 
 /// Maximum BFS frontier steps during PGO-guided startup JIT warm-up (Rule 18).
 pub(crate) const MAX_WARMUP_FRONTIER_STEPS: usize = 4096;
+
+/// Maximum direct callees speculatively prefetched per Demand completion/serve when no positive
+/// `BPG1` PGO weight guides selection (cold run).
+pub(crate) const COLD_PREFETCH_FANOUT: usize = 4;
+
+/// Maximum item source-text size (in bytes) eligible for cold unweighted speculative prefetch.
+/// Giant functions (e.g. `HiArgs::from_low_args`, `search`) are deferred until actually demanded
+/// unless ranked by positive `BPG1` PGO weight (`weight > 0`).
+pub(crate) const COLD_SPEC_MAX_TEXT_BYTES: usize = 4096;
+
+/// Derives the bounded cold in-flight speculative cap from `spec_limit`
+/// (`JitConfig::max_speculative_queued`, which scales at `8 * compile_workers` in `[64, 512]`):
+/// yields `compile_workers` headroom (e.g. 17 instead of 136 on an 18-core Mac), bounded to
+/// `[min(COLD_PREFETCH_FANOUT, spec_limit), spec_limit]`.
+#[inline]
+pub(crate) const fn cold_spec_limit(spec_limit: usize) -> usize {
+    let scaled = spec_limit / 8;
+    let floor = if scaled > COLD_PREFETCH_FANOUT { scaled } else { COLD_PREFETCH_FANOUT };
+    if floor < spec_limit { floor } else { spec_limit }
+}
 
 /// The records folder beneath the home: content-named, so two runs of one program share it.
 pub(crate) const RECORDS: &str = blaze_paths::home::RUN_RECORDS;
@@ -741,7 +761,7 @@ pub(crate) trait Front: Publication {
     type Ids: Gate;
     /// The maker takes the run gate's proof and nothing else (D163: `Runnable` is the only
     /// thing the make path accepts).
-    type Maker: Make<Error = RunError, Grant = Runnable>;
+    type Maker: Make<Error = RunError, Grant = crate::code_pool::PoolGrant<Runnable>>;
     fn start(&mut self) -> Result<Self::Start, ParentError>;
     fn ids(&mut self) -> Result<Self::Ids, ParentError>;
     /// The maker over the roots `start`, made after the body ids `ids` (whose view a typing
@@ -845,6 +865,12 @@ pub(crate) trait Front: Publication {
     fn read_sota_record(&self, _record: &RecordId, _into: &mut bstd::mem::Bytes<'_>) -> bool {
         false
     }
+    /// O(1) / O(log N) source-text byte length of `item` (read from `ItemsRecord::TextSpan::len`
+    /// without opening source files), used by the cold speculative prefetch size gate
+    /// ([`COLD_SPEC_MAX_TEXT_BYTES`]) to defer giant functions until actually demanded.
+    fn item_text_bytes(&mut self, _item: ItemKey) -> Option<usize> {
+        None
+    }
     /// Explicit command monotonic clock (rule 75) for timing `make`, `verify`, and `Needs::serve`.
     fn clock(&self) -> Option<blaze_core::wait::Monotonic> {
         None
@@ -891,6 +917,45 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PrefetchContext<'static>>();
 };
+
+impl<'h> PrefetchContext<'h> {
+    /// `Sync` helper for parallel Tier-0 workers (`own_process.rs` / `CodePool`) to invoke Pillar #1
+    /// `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path lowering directly from the lock-free
+    /// post-check [`StoreSnapshot`](crate::store::StoreSnapshot) before falling back to the worker's
+    /// `Maker`.
+    ///
+    /// Takes a per-worker reusable `fn_frame` (lazily reserved at [`UNIFIED_MONO_FRAME_RESERVE`]
+    /// and reset in O(1) per function) and updates `stats`. Returns `true` when `entry` holds a
+    /// verified `bzcent01` form-10 code entry.
+    #[allow(dead_code, reason = "wired into Tier-0 workers / CodePool in Wave 3b")]
+    pub(crate) fn try_make_unified(
+        &self,
+        fn_frame: &mut Option<bstd::mem::Frame>,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &mut AVec<'_, u8>,
+        stats: &mut UnifiedFastPathStats,
+    ) -> bool {
+        let snapshot = self.crates.snapshot();
+        try_make_unified_with(
+            self.typed.ids,
+            self.typed.records,
+            &self.builder,
+            fn_frame,
+            tabled,
+            name,
+            entry,
+            stats,
+            |key| match snapshot.get(key) {
+                Ok(found) => found,
+                Err(why) => {
+                    bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
+                    None
+                }
+            },
+        )
+    }
+}
 
 /// A code record that lands, refused when the run names no personality routine
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
@@ -1007,7 +1072,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
 /// 1): a body `check` kept a typed record of is read from it, with no checker round; a body
 /// of a kind `check` keeps none for yet is the run's own check, counted by kind in the closing
 /// line (engine_body_record.rs `StoreTyped`).
-pub(crate) type RunMaker<'h> = Maker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
+pub(crate) type RunMaker<'h> = crate::code_pool::SerialMaker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
 
 // ---- Pillar #1: UnifiedCatalog / MonoWorker (`BZIR01`) Fast Path -------------------------
 
@@ -1479,6 +1544,57 @@ pub(crate) fn encode_built_lir_in<A: core::alloc::Allocator>(
     Some(())
 }
 
+/// Shared lock-free `UnifiedCatalog` / `MonoWorker` (`BZIR01`) lowering core (Rule 30) used by
+/// both main-thread [`VerifiedRunMaker::try_make_unified`] (via `Lent::get`) and parallel Tier-0
+/// workers via [`PrefetchContext::try_make_unified`] (via `StoreSnapshot::get`).
+#[expect(clippy::too_many_arguments, reason = "shared BZIR01 unified lowering core over any CAS reader")]
+fn try_make_unified_with<'m>(
+    ids_lookup: crate::run_ids::IdsLookup<'_>,
+    records: &dyn crate::engine_run_answer::Records,
+    builder: &Builder,
+    fn_frame: &mut Option<bstd::mem::Frame>,
+    tabled: ItemKey,
+    name: &[u8],
+    entry: &mut AVec<'_, u8>,
+    stats: &mut UnifiedFastPathStats,
+    mut get_cas: impl FnMut(blaze_drive::Key) -> Option<&'m [u8]>,
+) -> bool {
+    let Some(ir) = lookup_verified_unified(ids_lookup, records, tabled, &mut get_cas) else {
+        stats.record_fallback();
+        return false;
+    };
+    let Ok(cat_frame) = bstd::mem::Frame::with_reserve(UNIFIED_CATALOG_FRAME_RESERVE, bstd::mem::Tag::Other) else {
+        stats.record_fallback();
+        return false;
+    };
+    let cat_erased = blaze_own::Erased::new(&cat_frame);
+    let cat_alloc = cat_erased.handle();
+    let mut head_keys: AVec<'_, ItemKey> = Vec::new_in(cat_alloc);
+    collect_unified_head_keys(ir, &mut head_keys);
+    let mut cat_builder = blaze_ladder::unified::UnifiedCatalogBuilder::new_in(cat_alloc);
+    cat_builder.add_verified_body(ir);
+    for &hk in head_keys.iter() {
+        if let Some(head) = probe_cas_extended_head(ids_lookup, records, hk, &mut get_cas) {
+            cat_builder.add_head_view(hk, head);
+        }
+    }
+    let Ok(catalog) = cat_builder.build() else {
+        stats.record_fallback();
+        return false;
+    };
+    let frame = match fn_frame.as_mut() {
+        Some(frame) => frame,
+        None => {
+            let Ok(frame) = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other) else {
+                stats.record_fallback();
+                return false;
+            };
+            fn_frame.insert(frame)
+        }
+    };
+    try_lower_unified_code_entry(&catalog, builder, frame, tabled, name, entry, stats)
+}
+
 /// Wraps [`RunMaker`] with persisted `BZTV` [`crate::test_cache::VerifiedCache`] O(1) verification
 /// and recording (shared with `blaze test` and `blaze build`, rule 30), Pillar #1 `UnifiedCatalog`
 /// / `MonoWorker` (`BZIR01`) zero-copy fast-path lowering when `BodyFacts::body_ir` and all
@@ -1535,60 +1651,24 @@ impl<'h> VerifiedRunMaker<'h> {
     /// `UnifiedCatalog` + `MonoWorker::build_mono_code_record` before touching legacy `Maker`.
     fn try_make_unified(&mut self, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> bool {
         let lent = self.typed.lent;
-        let records = self.typed.records;
-        let ids_lookup = self.ids.lookup();
-        let Some(ir) = lookup_verified_unified(ids_lookup, records, tabled, |key| {
-            match lent.get(&blaze_cas::Key(key.0)) {
+        try_make_unified_with(
+            self.ids.lookup(),
+            self.typed.records,
+            &self.builder,
+            &mut self.unified_frame,
+            tabled,
+            name,
+            entry,
+            &mut self.unified_stats,
+            |key| match lent.get(&blaze_cas::Key(key.0)) {
                 Ok(Some(lend)) => Some(lend.bytes),
                 Ok(None) => None,
                 Err(why) => {
                     bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
                     None
                 }
-            }
-        }) else {
-            self.unified_stats.record_fallback();
-            return false;
-        };
-        let Ok(cat_frame) = bstd::mem::Frame::with_reserve(UNIFIED_CATALOG_FRAME_RESERVE, bstd::mem::Tag::Other) else {
-            self.unified_stats.record_fallback();
-            return false;
-        };
-        let cat_erased = blaze_own::Erased::new(&cat_frame);
-        let cat_alloc = cat_erased.handle();
-        let mut head_keys: AVec<'_, ItemKey> = Vec::new_in(cat_alloc);
-        collect_unified_head_keys(ir, &mut head_keys);
-        let mut cat_builder = blaze_ladder::unified::UnifiedCatalogBuilder::new_in(cat_alloc);
-        cat_builder.add_verified_body(ir);
-        for &hk in head_keys.iter() {
-            if let Some(head) = probe_cas_extended_head(ids_lookup, records, hk, |key| {
-                match lent.get(&blaze_cas::Key(key.0)) {
-                    Ok(Some(lend)) => Some(lend.bytes),
-                    Ok(None) => None,
-                    Err(why) => {
-                        bstd::error::ignored(why, Ignore::UnifiedFastPathFallback);
-                        None
-                    }
-                }
-            }) {
-                cat_builder.add_head_view(hk, head);
-            }
-        }
-        let Ok(catalog) = cat_builder.build() else {
-            self.unified_stats.record_fallback();
-            return false;
-        };
-        let fn_frame = match self.unified_frame.as_mut() {
-            Some(frame) => frame,
-            None => {
-                let Ok(frame) = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other) else {
-                    self.unified_stats.record_fallback();
-                    return false;
-                };
-                self.unified_frame.insert(frame)
-            }
-        };
-        try_lower_unified_code_entry(&catalog, &self.builder, fn_frame, tabled, name, entry, &mut self.unified_stats)
+            },
+        )
     }
 
     fn instance_shown(&self, tabled: ItemKey, name: &[u8]) -> Option<blaze_ladder::run::make_one::InstanceShown> {
@@ -1665,7 +1745,7 @@ impl<'h> VerifiedRunMaker<'h> {
 
 impl Make for VerifiedRunMaker<'_> {
     type Error = RunError;
-    type Grant = Runnable;
+    type Grant = crate::code_pool::PoolGrant<Runnable>;
 
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         let began = self.clock.map(|c| blaze_core::wait::Clock::now(&c));
@@ -1766,8 +1846,6 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         let (names, crates) = self.names_and_crates()?;
         let tables = self.heap.alloc();
         let shared = self.heap.shared();
-        // `run_roots` start by the rule (`MakerStart::ByRule`): what `Maker::new` did.
-        let mut inner = Maker::of_roots(names, start.maker_entry(), start, ByKind::new(self.typed.over(*ids)), &self.builder, Some(self.make_watch), tables);
         let shared_front = self
             .shared_front
             .get_or_insert_with(|| {
@@ -1778,13 +1856,26 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
                 )
             })
             .clone();
-        inner.share_front(shared_front.clone());
         let machine = if crate::store::TRUSTED_BUILDER {
             crate::own_process::portable_sota_machine(self.builder.isa)
         } else {
             blaze_ladder::code_records::export_machine(self.builder.isa)
         };
-        inner.enable_lto_lir_capture(machine, shared);
+        let builder_ref: &'h Builder = &*names.frame.alloc(self.builder);
+        // `run_roots` start by the rule (`MakerStart::ByRule`): what `Maker::new` did, sealed
+        // through `CodePool::serial_maker_of_roots` (Rules 30, 73, 74).
+        let inner = crate::code_pool::CodePool::serial_maker_of_roots(
+            names,
+            start.maker_entry(),
+            start,
+            ByKind::new(self.typed.over(*ids)),
+            builder_ref,
+            Some(self.make_watch),
+            Some(&shared_front),
+            Some((machine, blaze_ladder::run::make_one::EmitMode::Full, shared)),
+            None,
+            tables,
+        );
         let prefetch = PrefetchContext {
             root: self.root,
             crates,
@@ -1903,6 +1994,37 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
 
     fn take_captured_lir(&self, maker: &mut VerifiedRunMaker<'h>) -> Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>> {
         maker.take_captured_lir()
+    }
+
+    fn item_text_bytes(&mut self, item: ItemKey) -> Option<usize> {
+        use blaze_ladder::front2::source::NamesSource;
+        use blaze_scope::items_record::ItemPrefix;
+        let records = self.kept.map(|(names, _)| names.records)?;
+        let prefix = item.0.to_be_bytes();
+        let mut probe = [0u8; 32];
+        probe[..16].copy_from_slice(&prefix);
+        let krate = records.crate_of(blaze_id::ItemKey(blaze_ids::ContentId(probe)))?;
+        let items_rec = records.items_record(krate)?;
+        if let ItemPrefix::One(idx) = items_rec.find_item_prefix(&prefix)
+            && let Ok(Some(row)) = items_rec.item_at(idx)
+            && let Some(span) = row.text
+        {
+            return usize::try_from(span.len).ok();
+        }
+        if let Ok(Some(member_key)) = records.member_beginning(krate, item)
+            && let Ok(Some((owner, _))) = items_rec.member_owner(member_key)
+            && let Ok(Some(members)) = items_rec.members(owner)
+        {
+            for member in members.iter() {
+                if let Ok(m) = member
+                    && m.key == member_key
+                    && let Some(span) = m.text
+                {
+                    return usize::try_from(span.len).ok();
+                }
+            }
+        }
+        None
     }
 }
 
@@ -2769,7 +2891,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
     ) {
         if let Some(row) = self.last_served_row.take() {
-            self.prefetch_direct_callees(row, pgo_weights, spec_limit, shared, out_callees);
+            self.prefetch_direct_callees(row, pgo_weights, spec_limit, false, shared, out_callees);
         }
     }
 
@@ -2863,38 +2985,73 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
     }
 
-    /// Speculatively begins up to `spec_limit` uncached runnable direct callees of `row`,
-    /// ranked descending by `pgo_weights` (preserving declaration order on ties), appending each
-    /// begun `(PooledJob, weight)` onto `out_callees`.
+    /// Speculatively begins uncached runnable direct callees of `row`, ranked descending by
+    /// `pgo_weights` (preserving declaration order on ties), appending each begun
+    /// `(PooledJob, weight)` onto `out_callees`.
+    ///
+    /// - When `only_weighted` is `true` (a `Speculative` completion), ONLY callees with positive
+    ///   `BPG1` weight (`weight > 0`) are considered — zero unweighted recursive BFS snowball.
+    /// - Callees with positive `BPG1` weight (`weight > 0`) prefetch up to `spec_limit` with no
+    ///   cold source-size gate.
+    /// - Unweighted cold callees (`weight == 0`, when `!only_weighted`) are capped per demand at
+    ///   [`COLD_PREFETCH_FANOUT`], capped in total in-flight speculative jobs at
+    ///   [`cold_spec_limit`]`(spec_limit)`, and gated by [`COLD_SPEC_MAX_TEXT_BYTES`] via
+    ///   [`Front::item_text_bytes`] so giant functions wait until actually demanded.
     fn prefetch_direct_callees(
         &mut self,
         row: usize,
         pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'_>>>,
         spec_limit: usize,
+        only_weighted: bool,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut AVec<'_, (PooledJob, u64)>,
     ) {
         if self.codes != Codes::Pooled || spec_limit == 0 || self.in_flight_speculative_count() >= spec_limit {
             return;
         }
-        let mut callees: AVec<'_, (usize, u64)> = Vec::new_in(self.alloc);
+        let mut callees: AVec<'_, (usize, ItemKey, u64)> = Vec::new_in(self.alloc);
         if let Some(started) = self.started.as_ref() {
             for &callee in started.walk.declared(row) {
                 let Ok(idx) = usize::try_from(callee) else { continue };
                 if started.walk.kind(idx) == RowKind::Instance && started.walk.how(idx) == How::Waiting {
                     let sym = started.walk.symbol(idx).0;
                     let weight = pgo_weights.and_then(|m| m.get(&sym).copied()).unwrap_or(0);
-                    callees.push((idx, weight));
+                    if only_weighted && weight == 0 {
+                        continue;
+                    }
+                    let tabled = started.walk.tabled(idx);
+                    callees.push((idx, tabled, weight));
                 }
             }
         }
-        callees.sort_by(|a, b| b.1.cmp(&a.1));
-        for (callee, weight) in callees {
-            if self.in_flight_speculative_count() >= spec_limit || out_callees.len() >= spec_limit {
+        if callees.is_empty() {
+            return;
+        }
+        callees.sort_by(|a, b| b.2.cmp(&a.2));
+        let cold_limit = cold_spec_limit(spec_limit);
+        let mut cold_begun = 0usize;
+        for (callee, tabled, weight) in callees {
+            if out_callees.len() >= spec_limit {
                 break;
             }
-            if let SpeculativeBegin::Begun(job) = self.try_begin_speculative(callee, spec_limit, shared) {
-                out_callees.push((job, weight));
+            if weight > 0 {
+                if self.in_flight_speculative_count() >= spec_limit {
+                    break;
+                }
+                if let SpeculativeBegin::Begun(job) = self.try_begin_speculative(callee, spec_limit, shared) {
+                    out_callees.push((job, weight));
+                }
+            } else {
+                if cold_begun >= COLD_PREFETCH_FANOUT || self.in_flight_speculative_count() >= cold_limit {
+                    break;
+                }
+                if self.front.item_text_bytes(tabled).is_some_and(|len| len > COLD_SPEC_MAX_TEXT_BYTES) {
+                    continue;
+                }
+                if let SpeculativeBegin::Begun(job) = self.try_begin_speculative(callee, cold_limit, shared) {
+                    cold_begun += 1;
+                    out_callees.push((job, weight));
+                }
             }
         }
     }
@@ -3202,7 +3359,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.ahead.push(kept);
-        self.prefetch_direct_callees(row, pgo_weights, spec_limit, shared, out_callees);
+        // Stop cold recursive speculative BFS snowball: only expand unweighted callees from
+        // `FlightKind::Demand` completions; `FlightKind::Speculative` completions only prefetch
+        // direct callees with positive `BPG1` PGO weight (`weight > 0`).
+        let only_weighted = kind == FlightKind::Speculative;
+        if !only_weighted || pgo_weights.is_some_and(|m| !m.is_empty()) {
+            self.prefetch_direct_callees(row, pgo_weights, spec_limit, only_weighted, shared, out_callees);
+        }
         Ok(true)
     }
 
@@ -4299,11 +4462,21 @@ fn step<'a, F: Front>(
     let cx = cx.span(FIRST_CALL_SPAN);
     let one = match codes {
         Codes::Serial => {
-            started
-                .walk
-                .one(row, &heavy.ids, store, builder, &builder.producer, &mut heavy.maker, &proof, front.form(), MOST_WALKED, &mut started.scratch)
-                .map_err(|why| ParentError::Walk { symbol, why })?
-                .stepped
+            crate::code_pool::CodePool::walk_one(
+                &mut started.walk,
+                row,
+                &heavy.ids,
+                store,
+                builder,
+                &builder.producer,
+                &mut heavy.maker,
+                &proof,
+                front.form(),
+                MOST_WALKED,
+                &mut started.scratch,
+            )
+            .map_err(|why| ParentError::Walk { symbol, why })?
+            .stepped
         }
         Codes::Pooled => {
             let (in_flight, last_asked) = pooled.ok_or_else(|| ParentError::NotReady { symbol })?;
@@ -4961,6 +5134,12 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     // The statics the groups kept so far send.
     let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
+    // Optional SOTA `RecordId` overrides aligned 1:1 with `kept` for position-free groups whose
+    // SOTA `CodeRecord` hits CAS (`Front::sota_record_for`), matching `Lazy::publication`.
+    let mut record_overrides: AVec<'_, Option<RecordId>> = Vec::new_in(lazy.alloc);
+    for _ in 0..kept.len() {
+        record_overrides.push(None);
+    }
     for group in groups {
         let view = group.view();
         // Its names first: a group that does not stand is left out before any of its bytes
@@ -4972,15 +5151,29 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         // A positioned group's values are invariant (either today's certificate or closed
         // toolchain/dep items under today's `closed_crates_digest`). Each record's bytes are
         // looked for through the folder (its file; or the store, queued to be sent inline),
-        // the code row by its key.
-        let Lazy { folder, front, store, .. } = &mut *lazy;
+        // the code row by its key (substituting a cached position-free SOTA record when present).
+        let is_position_free = view.values().next().is_none();
+        let Lazy { folder, front, store, sota_buf, .. } = &mut *lazy;
         folder.begin();
         let mut whole = true;
         for datum in view.data() {
             whole = whole && folder.ahead(datum.symbol, &datum.record, None, &*front, &**store)?;
         }
-        let code = group.code();
-        whole = whole && folder.ahead(code.symbol, &code.record, Some(code.key), &*front, &**store)?;
+        let mut sota_record: Option<RecordId> = None;
+        if whole {
+            let code = group.code();
+            if is_position_free {
+                sota_buf.clear();
+                if front.sota_record_for(code.symbol, code.key, sota_buf) && !sota_buf.is_empty() {
+                    let id = folder.file(sota_buf.as_slice())?;
+                    folder.kept(id, Kept::Unkept, &mut **store)?;
+                    sota_record = Some(id);
+                }
+            }
+            if sota_record.is_none() {
+                whole = folder.ahead(code.symbol, &code.record, Some(code.key), &*front, &**store)?;
+            }
+        }
         if !whole {
             // What this group queued is dropped as not sent.
             folder.begin();
@@ -4992,8 +5185,9 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             on.insert(datum.symbol.0);
         }
         kept.push(group);
+        record_overrides.push(sota_record);
     }
-    needs.place_ahead(kept.as_slice(), out)?;
+    needs.place_ahead_with_records(kept.as_slice(), record_overrides.as_slice(), out)?;
     lazy.placed(kept.as_slice());
     Ok(())
 }
@@ -5488,18 +5682,31 @@ impl<'a> Needs<'a> {
     /// need of it later resolves nothing. `groups` are the groups kept whole ([`ahead_of`]),
     /// each whole by its type (a group always ends in its code row).
     pub(crate) fn place_ahead<A: Allocator>(&mut self, groups: &[TodayGroup<'_>], out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
+        self.place_ahead_with_records(groups, &[], out)
+    }
+
+    /// Like [`Self::place_ahead`], publishing `record_overrides[i]` (e.g. a CAS-loaded position-free
+    /// SOTA `CodeRecord`) on the wire and in `self.met` when `Some`, while recording the canonical
+    /// `-O0` `Row` into `self.first` so the persisted `start_list` stays canonical.
+    fn place_ahead_with_records<A: Allocator>(
+        &mut self,
+        groups: &[TodayGroup<'_>],
+        record_overrides: &[Option<RecordId>],
+        out: &mut std::vec::Vec<u8, A>,
+    ) -> Result<(), ParentError> {
         self.group_slots.clear();
-        for group in groups {
+        for (i, group) in groups.iter().enumerate() {
             let row = group.code();
+            let publish_record = record_overrides.get(i).copied().flatten().unwrap_or(row.record);
             let slot = self.slot_of(row.symbol)?;
-            self.enter(row.symbol, Met::Published { slot, record: row.record, key: Some(row.key) })?;
+            self.enter(row.symbol, Met::Published { slot, record: publish_record, key: Some(row.key) })?;
             self.group_slots.push(slot);
         }
         self.declare(out)?;
         let slots = core::mem::replace(&mut self.group_slots, Vec::new_in(self.alloc));
-        for (group, slot) in groups.iter().zip(slots.iter().copied()) {
+        for (i, (group, slot)) in groups.iter().zip(slots.iter().copied()).enumerate() {
             let (view, row) = (group.view(), group.code());
-            let record = row.record;
+            let record = record_overrides.get(i).copied().flatten().unwrap_or(row.record);
             self.group_data.clear();
             self.group_data.extend(view.data());
             self.group_named.clear();

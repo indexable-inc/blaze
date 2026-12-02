@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-api"
+workspace = "../../../apps"
 description = "What den-native's host and its hot-swappable modules share: the components module systems use, their layout table, and the module ABI (manifest, entry points) (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

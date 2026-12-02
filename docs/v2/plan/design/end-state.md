@@ -578,7 +578,7 @@ is blaze's. Code requiring `unsafe` (gated by an explicit allowlist) or native t
 build scripts (`cc`, `clang`, `cmake`) runs under OS confinement (Seatbelt on macOS, Landlock and
 seccomp on Linux) or blaze's hypervisor micro-VM sandbox (D177's `Level::Execution`), which is not
 run without the owner's word. blaze's own code needs no macro: `#[comptime]` reflection (Tier 0).
-- Deletes: the interim module builder (`scripts/src/bin/proc_macro_modules.rs`), the superseded
+- Deletes: the interim `proc_macro_modules` builder (deleted), the superseded
   `wasm64`/Wasmtime runtime, and `blaze-wasi`.
 - Oracle: each of tempo's macro expansions and build-script outputs matches deterministically across
   runs; a macro or script that reads what it was not granted is refused by name.

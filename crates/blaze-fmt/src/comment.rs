@@ -6,7 +6,7 @@ use core::iter;
 use std::borrow::Cow;
 
 use crate::span::Span;
-use stdx::iter::{IterExt as _, MultiPeek, multipeek};
+use crate::iter::{IterExt as _, MultiPeek, multipeek};
 use blaze_trace::{debug, trace};
 
 use crate::config::Config;

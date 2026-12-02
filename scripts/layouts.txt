@@ -236,7 +236,6 @@ crates/blaze-spawn/src/request.rs	LAYOUT	none
 crates/blaze-sqlite/src/lib.rs	LIST_SCHEMA	none
 crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA	none
 crates/blaze-sqlite/src/lib.rs	XINFO_SCHEMA	none
-crates/blaze-squeeze/src/lib.rs	MAGIC	none
 crates/blaze-ssh/src/proto.rs	MAGIC	not persisted: SSH session framing wire magic
 crates/blaze-ssh/src/proto.rs	PROTOCOL_VERSION	not persisted: SSH session framing wire protocol version
 crates/blaze-std/src/comptime.rs	BLAZE_COMPTIME_MIN_VERSION	none
@@ -290,19 +289,11 @@ crates/blaze-unicode/src/lib.rs	UNICODE_VERSION	none
 crates/blaze-unicode/src/tables.rs	UNICODE_VERSION	none
 crates/blaze-unit-graph/src/record.rs	MAGIC	test previous_magic_bug4_is_refused
 crates/blaze-unit-graph/src/sources.rs	LAYOUT_PASSES	none
-crates/blaze-watch/src/frame.rs	VERSION	none
-crates/blaze-watch/src/pack.rs	MAGIC	none
-crates/blaze-watch/src/pack.rs	VERSION	none
-crates/blaze-watch/src/run_wire.rs	ENTRY_VERSION	none
-crates/blaze-watch/src/run_wire.rs	REQUEST_VERSION	none
-crates/blaze-watch/src/viewer.rs	PAGE_VERSION	none
 crates/blaze-world/examples/names.rs	KEPT_MAGIC	none
 crates/blaze-world/src/crate_list.rs	MAGIC	none
 crates/blaze-world/src/crate_list.rs	VERSION	none
 crates/blaze-world/src/lib_features_record.rs	MAGIC	none
 crates/blaze-world/src/lib_features_record.rs	VERSION	none
-crates/const-ast/src/kinds.rs	FORMAT_ARGS_ARG	not persisted: a syntax kind's number
-crates/const-ast/src/kinds.rs	FORMAT_ARGS_EXPR	not persisted: a syntax kind's number
 crates/harness/harness-chat-library/src/index.rs	SCHEMA	none
 crates/harness/harness-chat-library/src/source.rs	MAGIC	none
 crates/harness/harness-chat-library/src/source/parser.rs	MAGIC	none

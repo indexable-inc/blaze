@@ -1,5 +1,6 @@
 [package]
 name = "blaze-pg"
+workspace = "../../apps"
 description = "blaze's Postgres client core: the frontend/backend protocol 3.0 as a sans-IO state machine (bytes and time in; bytes to send, events and the next deadline out), with SCRAM-SHA-256, the extended query protocol in binary format, and the server's parameter and row descriptions compared with the caller's"
 publish = false
 
@@ -16,8 +17,8 @@ doctest = false
 [dependencies]
 # SCRAM's attributes: the salt, the proof and the verifier, standard padded base64 read canonically.
 blaze-base64.workspace = true
-# Named casts (`usize_from_u32`, `u64_from_usize`), the fix `blaze::as_cast` asks for.
-blaze-cast.workspace = true
+# Integer conversions (`Int::widen_to`, `idx`) in place of `as`.
+blaze-int.workspace = true
 blaze-sha256.workspace = true
 blaze-sql.workspace = true
 

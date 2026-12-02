@@ -1,5 +1,5 @@
 //! The command's side of the checkout's journal helper (end-state.md D168 mechanism 4; the
-//! helper is journal_helper.rs, its session and wire blaze-watch helper.rs): the two
+//! helper is journal_helper.rs, its session and wire journal_wire/helper.rs): the two
 //! instantiations of journal_sweep.rs's [`ChangedSince`] seam that ask it, beside `Replay`.
 //!
 //! **Why a helper.** A replay makes, replays, flushes and stops a stream per command, and the
@@ -29,7 +29,7 @@
 //! reads is read after it: then a write after it is named by the next replay from it (or by the
 //! helper's names since the paired place). The ask and the replay both come before any file of
 //! the checkout is read, so either's place is sound to save; the helper's place is saved only
-//! with ITS journal place (blaze-watch helper.rs `AskAnswer`), never with the replay's end, so a
+//! with ITS journal place (journal_wire/helper.rs `AskAnswer`), never with the replay's end, so a
 //! later replay from the journal place and the helper's names from its place answer the same
 //! question. Under `Both` the ask comes first, so the replay ends after the helper's journal
 //! place, and the union covers every write from the stored place to the place saved.
@@ -45,9 +45,6 @@
 use core::time::Duration;
 
 use blaze_own::Vec;
-use blaze_watch::Nanos;
-use blaze_watch::helper::{self, AskAnswer, AskNext, AskStep, Asking, CheckoutKey, Hello, JournalAt, NotAsked, Version, WireError};
-use blaze_watch::since::{self, Place};
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
 use bstd::fs::{Cursor, Dir, FsError, PrivateError, ReadWrite};
@@ -58,6 +55,9 @@ use bstd::path::Path;
 
 use crate::CliError;
 use crate::journal_sweep::{ChangedSince, HELPER_PLACE, HelperRow, JOURNAL_WAIT, Said, Stored, Taken};
+use crate::journal_wire::Nanos;
+use crate::journal_wire::helper::{self, AskAnswer, AskNext, AskStep, Asking, CheckoutKey, Hello, JournalAt, NotAsked, Version, WireError};
+use crate::journal_wire::since::{self, Place};
 
 // The stored form keeps a helper's place in journal_sweep.rs's bytes: one size.
 const _: () = assert!(HELPER_PLACE == Place::BYTES);
@@ -163,7 +163,7 @@ enum StartedHelper {
 pub(crate) struct Me {
     pub(crate) version: Version,
     pub(crate) checkout: CheckoutKey,
-    /// The checkout's socket, relative to blaze's folder in the home (blaze-watch helper.rs
+    /// The checkout's socket, relative to blaze's folder in the home (journal_wire/helper.rs
     /// `socket_path`: `v2/journal/<16 hex of the key>.sock`).
     pub(crate) socket_path: [u8; helper::SOCKET_PATH_BYTES],
     /// Whether that socket's absolute path fits a socket's address: a command does not
@@ -183,12 +183,12 @@ impl Me {
 
     /// [`Me::socket_path`] as a path beneath blaze's folder in the home.
     pub(crate) fn socket_beneath_home(&self) -> Result<Path, CliError> {
-        let text = core::str::from_utf8(&self.socket_path).map_err(|_| CliError::Text { what: "the helper's socket's name is not UTF-8 (blaze-watch helper.rs `socket_path`)" })?;
+        let text = core::str::from_utf8(&self.socket_path).map_err(|_| CliError::Text { what: "the helper's socket's name is not UTF-8 (journal_wire/helper.rs `socket_path`)" })?;
         Ok(Path::new(text)?)
     }
 }
 
-/// Whether `<HOME>/.blaze/v2/journal/<16 hex>.sock` (blaze-watch helper.rs `socket_path`,
+/// Whether `<HOME>/.blaze/v2/journal/<16 hex>.sock` (journal_wire/helper.rs `socket_path`,
 /// under store.rs `HOME_FOLDER`), its NUL counted, fits a local socket's path
 /// (`bstd::local::SOCKET_PATH_MOST`: `sun_path`, 104 bytes on macOS). Its length is the home's
 /// plus a constant ([`PAST_HOME`]: 40 bytes and the NUL), whatever the checkout's depth: a home
@@ -497,7 +497,7 @@ struct AskedOnce<'f> {
     ns: u64,
 }
 
-/// The ask's driver (blaze-watch helper.rs `Asking`, sans-IO, decides each step): the socket's
+/// The ask's driver (journal_wire/helper.rs `Asking`, sans-IO, decides each step): the socket's
 /// folder under blaze's folder in the home (`home`) made the user's alone, connect, hello,
 /// ask, answer, all under `helper::ASK_DEADLINE`. Never an error: every way it ends is an
 /// [`Outcome`] the line prints, and the caller replays. `Err` only for the socket's path, made
@@ -671,7 +671,7 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
 }
 
 /// Where the helper's names and the replay's differ (`Both`), each side's names that no name of
-/// the other covers (blaze-watch since.rs `covers`: a name, or a folder above it). Left out of
+/// the other covers (journal_wire/since.rs `covers`: a name, or a folder above it). Left out of
 /// both: the checkout's own entry (`""`) and blaze's cookie and socket folders, which each
 /// side writes for itself.
 pub(crate) struct Differ<'a, 'f> {
@@ -681,7 +681,7 @@ pub(crate) struct Differ<'a, 'f> {
 
 /// Names of blaze's own traffic, compared by neither side: the replay's and the helper's cookies
 /// (blaze-core fsevents.rs `COOKIE_AREA`). The helper's socket is under the home since
-/// 2026-11-21 (blaze-watch helper.rs `SOCKET_FOLDER`), no name of the checkout's.
+/// 2026-11-21 (journal_wire/helper.rs `SOCKET_FOLDER`), no name of the checkout's.
 #[cfg_attr(not(test), allow(dead_code))]
 const OWN_TRAFFIC: [&str; 1] = [blaze_paths::checkout::FSEVENTS];
 

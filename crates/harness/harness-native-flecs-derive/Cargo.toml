@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-flecs-derive"
+workspace = "../../../apps"
 description = "#[derive(Layout)] and #[derive(Component)] for harness-native-flecs: layout recipes from offset_of!, world names for components (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

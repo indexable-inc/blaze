@@ -159,6 +159,7 @@ blaze-paths.workspace = true
 # the body, what the one ask made and both results. `cargo test -p blaze-ladder --features
 # asks-oracle` is the ONE entry: no fixture is skipped, none is listed.
 asks-oracle = []
+testing = []
 
 [lints]
 workspace = true

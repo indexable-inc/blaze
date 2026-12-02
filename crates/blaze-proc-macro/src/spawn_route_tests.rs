@@ -1,6 +1,5 @@
 //! The spawn router (spawn_route.rs) and spawn answers as records (spawn_records.rs), driven
-//! through `ScriptSandbox::spawn`, the one host call a wasm build script's spawn makes (the
-//! request bytes are the shim's encoding, guest/script_process.rs), with no hypervisor and no
+//! through `ScriptSandbox::spawn` with no hypervisor and no
 //! process: the executors here are models written in this file.
 //!
 //! What is right, from the plan (READINESS.md 1a, 1i) and std's `Command` (library/std/src/

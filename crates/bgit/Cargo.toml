@@ -1,5 +1,6 @@
 [package]
 name = "bgit"
+workspace = "../../apps"
 description = "Fast, Git-wire-compatible CLI and native macOS driver over blaze-git: infect/disinfect, native .bgit slabs (BGOB/BGIX/BGRF/CGPH), ORT 3-way merge, Smart HTTP & stdio server + client"
 publish = false
 

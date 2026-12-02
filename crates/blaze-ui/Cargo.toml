@@ -1,5 +1,6 @@
 [package]
 name = "blaze-ui"
+workspace = "../../apps"
 description = "Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` relational ECS UI library (`ChildOf` ordered trees, `IsA` cascading style prefabs, binary-tree docking, layout, input, widgets, hybrid dense `CanvasBatch`, and Rust-authored `gpu::emit` WGSL & MSL 2.4 SDF/glyph WebGPU shaders)"
 publish = false
 

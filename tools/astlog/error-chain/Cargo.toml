@@ -1,5 +1,6 @@
 [package]
 name = "error-chain"
+workspace = "../../../apps"
 description = "Render a Rust error and its sources as one message for the person running a command"
 publish = false
 

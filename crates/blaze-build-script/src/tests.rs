@@ -511,7 +511,19 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     assert_eq!(names, ["CARGO_MAKEFLAGS", "NUM_JOBS"]);
 
     // One key for two job counts: the key is made of `keyed`, which no count touches.
-    let key = |e: &Env<'_>| base(&KeyInputs { module: [1; 32], env: e, answers: Table::EMPTY.id(), c_mode: CMode::Deferred, limits: LIMITS, runner: RunnerKey::Wasm }, &mut Vec::new_in(alloc));
+    let key = |e: &Env<'_>| {
+        base(
+            &KeyInputs {
+                module: [1; 32],
+                env: e,
+                answers: Table::EMPTY.id(),
+                c_mode: CMode::Deferred,
+                limits: LIMITS,
+                runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] },
+            },
+            &mut Vec::new_in(alloc),
+        )
+    };
     let (two, many) = (keyed.for_run(shared(2), alloc), keyed.for_run(shared(64), alloc));
     assert_ne!(two, many, "the runs are told different counts");
     assert_eq!(key(&keyed), key(&keyed.clone()));
@@ -532,16 +544,16 @@ fn missed(key: impl Fn(&KeyInputs<'_>) -> ContentId) -> Option<&'static str> {
     let cfg = [CfgAtom::flag("unix", alloc)];
     let env_a = env(&given_env(&features, &cfg, &[]), alloc);
     let env_b = env(&given_env(&[], &cfg, &[]), alloc);
-    let at = KeyInputs {
+    const SDK: &str = "macos-sdk 27.2";
+    let native = KeyInputs {
         module: [1; 32],
         env: &env_a,
         answers: Table::EMPTY.id(),
         c_mode: CMode::Deferred,
         limits: LIMITS,
-        runner: RunnerKey::Wasm,
+        runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: SDK, host_tools: &[] },
     };
-    const SDK: &str = "macos-sdk 27.2";
-    let native = KeyInputs { runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: SDK, host_tools: &[] }, ..at };
+    let at = native;
     // D71: a granted perl, and the same perl with another binary.
     let perl = [crate::key::HostToolKey { name: "perl", digest: [8; 32], runs_out_dir: false }];
     let other_perl = [crate::key::HostToolKey { name: "perl", digest: [9; 32], runs_out_dir: false }];
@@ -549,13 +561,12 @@ fn missed(key: impl Fn(&KeyInputs<'_>) -> ContentId) -> Option<&'static str> {
     let perl_out_dir = [crate::key::HostToolKey { name: "perl", digest: [8; 32], runs_out_dir: true }];
     let with_perl = KeyInputs { runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: SDK, host_tools: &perl }, ..at };
     let row = [probe::Row { key: ContentId([7; 32]), accepted: true }];
-    let changed: [(&str, KeyInputs<'_>, KeyInputs<'_>); 12] = [
+    let changed: [(&str, KeyInputs<'_>, KeyInputs<'_>); 11] = [
         ("module", at, KeyInputs { module: [2; 32], ..at }),
         ("env", at, KeyInputs { env: &env_b, ..at }),
         ("answers", at, KeyInputs { answers: Table { rows: &row }.id(), ..at }),
         ("c_mode", at, KeyInputs { c_mode: CMode::Built, ..at }),
         ("limits", at, KeyInputs { limits: RunLimits { fuel: 1, ..LIMITS }, ..at }),
-        ("runner", at, native),
         ("compiler", native, KeyInputs { runner: RunnerKey::Native { compiler: [5; 32], target: "aarch64-apple-darwin", sysroot: SDK, host_tools: &[] }, ..at }),
         ("target", native, KeyInputs { runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-unknown-linux-gnu", sysroot: SDK, host_tools: &[] }, ..at }),
         ("sysroot", native, KeyInputs { runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.3", host_tools: &[] }, ..at }),
@@ -625,7 +636,7 @@ fn the_key_covers_every_input() {
         answers: Table::EMPTY.id(),
         c_mode: CMode::Deferred,
         limits: LIMITS,
-        runner: RunnerKey::Wasm,
+        runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] },
     };
     assert_eq!(base(&inputs, &mut scratch), base(&inputs, &mut Vec::new_in(alloc)));
 }

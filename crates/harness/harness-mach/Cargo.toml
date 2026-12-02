@@ -1,5 +1,6 @@
 [package]
 name = "harness-mach"
+workspace = "../../../apps"
 description = "Mach messages between the harness browser host and the app: a bootstrap service, messages of bytes plus port rights, IOSurfaces as ports, a receive port drained on the main dispatch queue"
 license = "Apache-2.0"
 publish = false

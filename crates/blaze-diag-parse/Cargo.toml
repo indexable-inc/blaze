@@ -1,5 +1,6 @@
 [package]
 name = "blaze-diag-parse"
+workspace = "../../apps"
 description = "Pure no_std, zero-unsafe, sans-IO inline Markdown parser and universal compiler/CLI diagnostic line classifier on blaze-own explicit allocators"
 version = "0.0.0"
 edition = "2024"

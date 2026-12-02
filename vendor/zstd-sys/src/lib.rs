@@ -6,11 +6,6 @@
 //!
 //! [zstd]: https://facebook.github.io/zstd/
 
-// blaze: on wasm the declarations below resolve to libzstd-rs-sys's exported symbols, in place
-// of upstream's C library and its `wasm_shim` allocator (SOURCE.md).
-#[cfg(target_family = "wasm")]
-extern crate libzstd_rs_sys as _;
-
 // If running bindgen, we'll end up with the correct bindings anyway.
 #[cfg(feature = "bindgen")]
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));

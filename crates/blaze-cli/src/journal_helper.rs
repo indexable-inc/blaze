@@ -1,4 +1,4 @@
-//! `blaze journal-helper [folder]`: the checkout's journal helper, the driver of blaze-watch
+//! `blaze journal-helper [folder]`: the checkout's journal helper, the driver of journal_wire
 //! helper.rs's [`Helper`] (end-state.md D168 mechanism 4). It holds ONE journal stream of the
 //! checkout open for its life (bstd `Dir::hold_changes`), so a command's ask (journal_ask.rs)
 //! costs one socket round trip and one flush of a stream already in place: never a stream's
@@ -8,7 +8,7 @@
 //! **Its life** (rule 70: a helper has an expiry and holds only what the journal rebuilds):
 //! the stream started and caught up, the core made with its first place issued behind a flush,
 //! then the socket (`<HOME>/.blaze/v2/journal/<16 hex of the checkout's key>.sock`, in a
-//! folder made the user's alone: blaze-watch helper.rs `SOCKET_FOLDER`, `socket_path`) bound:
+//! folder made the user's alone: journal_wire/helper.rs `SOCKET_FOLDER`, `socket_path`) bound:
 //! a command that connects finds a helper that can answer. Then, one connection at a time
 //! (an ask is one flush; commands of one checkout seldom overlap, and one waiting is bounded
 //! by its own `ASK_DEADLINE`): hello, the ask, the core's step (a flush when it says), the
@@ -38,9 +38,6 @@ use std::sync::Arc;
 
 use blaze_own::Vec;
 use blaze_proc_macro::script_sandbox::RootUnresolved;
-use blaze_watch::Nanos;
-use blaze_watch::helper::{self, Ask, Helper, JournalAt};
-use blaze_watch::since::{self, Answer, AskId, Death, Fault, SinceError, Step};
 use bstd::args::Args;
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
@@ -56,6 +53,9 @@ use bstd::path::{Path, PathError};
 
 use crate::CliError;
 use crate::journal_ask::{Me, ReadFail, SocketFits, read_frame};
+use crate::journal_wire::Nanos;
+use crate::journal_wire::helper::{self, Ask, Helper, JournalAt};
+use crate::journal_wire::since::{self, Answer, AskId, Death, Fault, SinceError, Step};
 
 // A cursor's bytes fit a journal place, so `journal_at` never refuses one.
 const _: () = assert!(Cursor::BYTES <= JournalAt::MOST);
@@ -120,7 +120,7 @@ impl fmt::Display for HelperError {
             HelperError::OwnExe { exe, why } => write!(f, "the journal helper: its own executable {exe}, watched for a replacement: {why} ({at} `OwnExe::open`)"),
             HelperError::Listen(error) => write!(f, "the journal helper: its socket in the home's {}/{} not bound (another helper answers there): {error} ({at})", crate::store::HOME_FOLDER, helper::SOCKET_FOLDER),
             HelperError::Accept(error) => write!(f, "the journal helper: accepting an ask: {error} ({at})"),
-            HelperError::Core(error) => write!(f, "the journal helper: its core refused a call, the driver's bug: {error} ({at}; blaze-watch helper.rs)"),
+            HelperError::Core(error) => write!(f, "the journal helper: its core refused a call, the driver's bug: {error} ({at}; journal_wire/helper.rs)"),
             HelperError::Loop { asks } => write!(f, "the journal helper: after {asks} ask(s), its core asked flushes past {FLUSHES_MOST} in a row or kept an answer: the driver's bug ({at})"),
         }
     }
@@ -463,7 +463,7 @@ fn heard(core: &mut Helper<&Frame>, changes: &Changes) -> Result<Step, CliError>
 }
 
 /// The helper's own executable, looked at on each tick (rule 70: a helper outlives no install
-/// of its build; blaze-watch helper.rs `binary_replaced`, its plant `SurvivesReplace`). Each
+/// of its build; journal_wire/helper.rs `binary_replaced`, its plant `SurvivesReplace`). Each
 /// tick takes the file's stamp (inode, device, times, length: one `stat` of one name, about a
 /// microsecond); only a moved stamp reads the file's head for its linker id (bstd
 /// `build_id_in`, the first [`crate::roster::EXE_HEAD`] bytes, as the roster reads them). The

@@ -62,7 +62,7 @@ and `crates/blaze-lir`. The front end's crates depend on none of blaze's machine
 
 ## rust-analyzer
 
-`crates/syntax`, `crates/parser`, `crates/stdx` and `crates/syntax-tree` started as
+`crates/syntax`, `crates/parser` and `crates/syntax-tree` started as
 rust-analyzer's (DioxusLabs' rustd branch merged with upstream master at `0b21bd6596`); until
 2026-10-28 they were a subtree under vendor/. They are not synced with upstream or with a fork
 repository, and keep rust-analyzer's crate names. Edit them, build and test from the root, and
@@ -72,9 +72,7 @@ commit like any other file. A plain clone builds:
     sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
     blaze build --release -p blaze-cli
 
-`crates/rustc_abi` is rustc's `rustc_abi` at the pinned nightly's commit, patched in for
-crates.io's `ra-ap-rustc_abi`, the same way. The fork repositories
-(indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
+The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
 
 ### Where new code goes
 
@@ -176,7 +174,7 @@ one file; everything else reads it or is written from it:
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
-- What mirrors rustc, all from that commit: `crates/rustc_abi` (rustc's `compiler/rustc_abi`),
+- What mirrors rustc, all from that commit: `crates/rustc_lexer`,
   `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
   `library/proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
   questions (`pins/answers/rustc.json`), and the code written by hand to agree with rustc:
@@ -199,7 +197,7 @@ a nightly breaks, on the bump's branch `toolchain/bump`, or for trying a nightly
 
 picks the nightly (the newest of the last two weeks whose manifest has every component blaze
 needs on every host it ships for, or the date given), writes `pins/toolchain` and
-`pins.txt`, re-vendors `crates/rustc_abi` from rust-lang/rust at the new commit, merges that
+`pins.txt`, re-vendors `crates/rustc_lexer` from rust-lang/rust at the new commit, merges that
 nightly's standard library into `library/` (`harness/library.py merge`: upstream's changes applied three-way, so blaze's own changes to it
 are kept; a conflict stops it and names the files), moves the pin where else it is written (`site/install.sh`, the
 server's version string, `Cargo.toml`, the flake's rust-overlay input) and

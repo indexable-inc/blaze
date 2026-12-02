@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-ui-input-api"
+workspace = "../../../apps"
 description = "Pointer affordances and input relationships shared by native UI modules (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false

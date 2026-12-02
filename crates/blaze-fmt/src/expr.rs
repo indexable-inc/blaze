@@ -6,7 +6,7 @@ use core::cmp::min;
 use crate::ast::token::{Delimiter, Lit, LitKind};
 use crate::ast::{self, ForLoopKind, MatchKind, token};
 use crate::span::{BytePos, Span};
-use stdx::iter::IterExt;
+use crate::iter::IterExt;
 use blaze_trace::debug;
 
 use crate::chains::rewrite_chain;

@@ -15,6 +15,8 @@
 use core::fmt;
 use std::path::PathBuf;
 
+mod myers;
+
 /// A source file the applier reads: its path and current contents. A named
 /// alias (not a bare `(PathBuf, String)`) so signatures returning these stay
 /// clear and the anonymous-tuple lint is satisfied.
@@ -140,7 +142,7 @@ pub fn unified_diff(files: &[Source], rewrites: &[FileRewrite]) -> String {
             .map_or("", |(_, text)| text.as_str());
         let label = rewrite.path.display();
         let (old_label, new_label) = (format!("a/{label}"), format!("b/{label}"));
-        stdx::myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3);
+        myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3);
     }
     out
 }

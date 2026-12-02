@@ -516,7 +516,7 @@ impl<'a> Iterator for Elements<'a> {
     /// At most the elements the header counts; at least one while any is left, as an error
     /// ends the array after itself.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (usize::from(self.left > 0), Some(blaze_cast::usize_from_u32(self.left)))
+        (usize::from(self.left > 0), Some(blaze_int::idx(self.left)))
     }
 
     #[blaze::pure]
