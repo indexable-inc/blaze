@@ -524,6 +524,12 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 self.primary(row);
                 self.b.assign(k, fl::Operand::Const, sp);
             }
+            StmtKind::Assume(cond) => {
+                let op = self.op(cond);
+                let k = self.scratch();
+                self.primary(row);
+                self.b.assign(k, op, sp);
+            }
             StmtKind::Goto(t) => {
                 let t = self.block(row, t)?;
                 self.primary(row);

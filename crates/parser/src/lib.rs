@@ -57,7 +57,7 @@ pub use crate::{
     lexed_str::LexedStr,
     outline::lazy_block_len,
     output::{OutlineStep, Output, Step},
-    shortcuts::{Joiner, Joins, OutlineStrStep, StrStep},
+    shortcuts::{Joiner, Joins, OutlineStrStep, StrStep, TreeSink},
     sink::{Done, Message, Sink},
     syntax_kind::SyntaxKind,
 };
@@ -114,10 +114,32 @@ impl TopEntryPoint {
         self.parse_with(input.into(), true)
     }
 
-    fn parse_with(&self, input: Tokens<'_>, outline: bool) -> Output {
-        let _p =
-            blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
-        let entry_point: fn(&'_ mut parser::Parser<'_>) = match self {
+    /// Parses `input` and streams resolved CST steps with trivia from `lexed` directly into
+    /// `sink` without encoding or decoding an intermediate [`Output`] `u32` stream. Returns
+    /// whether every token of `lexed` was consumed.
+    pub fn parse_into_tree<'t, S: TreeSink>(
+        &self,
+        input: impl Into<Tokens<'t>>,
+        lexed: &LexedStr<'_>,
+        outline: bool,
+        sink: &mut S,
+    ) -> bool {
+        let _p = blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse_into_tree", ?self, outline).entered();
+        let entry_point = self.entry_fn();
+        let input = input.into();
+        let mut p = match outline {
+            true => parser::Parser::new_outline(input),
+            false => parser::Parser::new(input),
+        };
+        entry_point(&mut p);
+        let (events, errors) = p.finish();
+        let mut drive = shortcuts::TriviaDrive::new(lexed, sink);
+        event::process_into(events, errors, &mut drive);
+        drive.finish()
+    }
+
+    fn entry_fn(&self) -> fn(&'_ mut parser::Parser<'_>) {
+        match self {
             TopEntryPoint::SourceFile => grammar::entry::top::source_file,
             TopEntryPoint::MacroStmts => grammar::entry::top::macro_stmts,
             TopEntryPoint::MacroItems => grammar::entry::top::macro_items,
@@ -125,7 +147,13 @@ impl TopEntryPoint {
             TopEntryPoint::Type => grammar::entry::top::type_,
             TopEntryPoint::Expr => grammar::entry::top::expr,
             TopEntryPoint::MetaItem => grammar::entry::top::meta_item,
-        };
+        }
+    }
+
+    fn parse_with(&self, input: Tokens<'_>, outline: bool) -> Output {
+        let _p =
+            blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
+        let entry_point = self.entry_fn();
         let mut p = match outline {
             true => parser::Parser::new_outline(input),
             false => parser::Parser::new(input),
@@ -262,6 +290,28 @@ impl Reparser {
     /// As [`Reparser::parse`], as an outline ([`TopEntryPoint::parse_outline`]).
     pub fn parse_outline<'t>(self, tokens: impl Into<Tokens<'t>>) -> Output {
         self.parse_with(parser::Parser::new_outline(tokens))
+    }
+
+    /// Re-parses `tokens` and streams resolved CST steps with trivia from `lexed` directly into
+    /// `sink` without an intermediate [`Output`] buffer. Returns whether every token of `lexed`
+    /// was consumed.
+    pub fn parse_into_tree<'t, S: TreeSink>(
+        self,
+        tokens: impl Into<Tokens<'t>>,
+        lexed: &LexedStr<'_>,
+        outline: bool,
+        sink: &mut S,
+    ) -> bool {
+        let Reparser(r) = self;
+        let mut p = match outline {
+            true => parser::Parser::new_outline(tokens),
+            false => parser::Parser::new(tokens),
+        };
+        r(&mut p);
+        let (events, errors) = p.finish();
+        let mut drive = shortcuts::TriviaDrive::new(lexed, sink);
+        event::process_into(events, errors, &mut drive);
+        drive.finish()
     }
 
     fn parse_with(self, mut p: parser::Parser<'_>) -> Output {

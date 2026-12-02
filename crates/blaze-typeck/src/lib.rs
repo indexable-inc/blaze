@@ -98,7 +98,7 @@ pub use stalled::{Stalled, StalledDecision, StalledError, check_deferring, decid
 pub use asks::{Ask, AskLog, Clock, Order, QUESTION_KINDS, R_THRESHOLD, Restarts, Solve, Tally, entries_histogram, question_kind, restarts};
 pub use body::{
     Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureParamRegion, CoroutineKind, Expr, FieldInit, FieldPat,
-    FmtTrait, FmtUse, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
+    FmtTrait, FmtUse, ForIndicesLoop, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
 };
 pub use columns::{AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures, ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, UnionPat, UnionPats};
 pub use columns::CoroutineWitness;

@@ -195,6 +195,46 @@ pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
     }
 }
 
+/// Compile-time metadata descriptor for one field yielded by
+/// `for const f in fields_of::<T>() { ... }`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FieldInfo {
+    /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs and tuples).
+    pub name: &'static str,
+    /// Zero-based declaration index of the field.
+    pub index: usize,
+    /// Byte offset of the field from the start of `T`.
+    pub offset: usize,
+    /// Human-readable concrete type spelling of the field.
+    pub ty_name: &'static str,
+}
+
+/// Zero-sized compile-time field iterable marker returned by [`fields_of`].
+///
+/// Consumed at compile time by `for const f in fields_of::<T>() { ... }` (and
+/// `inline for f in fields_of::<T>() { ... }`), where Blaze unrolls the loop body once per
+/// declared field of `T`, binding `f` to `{ name, index, offset, ty_name }` and rewriting
+/// `x.[f]` to direct field access `x.<field>`.
+pub struct FieldsOf<T: ?Sized>(core::marker::PhantomData<fn(T) -> T>);
+
+impl<T: ?Sized> Clone for FieldsOf<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized> Copy for FieldsOf<T> {}
+
+/// Returns the compile-time field iterable marker for `T`.
+///
+/// Recognized directly by Blaze's `for const f in bstd::reflect::fields_of::<T>() { ... }`
+/// (or `use bstd::reflect::fields_of; for const f in fields_of::<T>() { ... }`) to unroll
+/// over every declared field of a named struct, tuple struct, tuple, or structural record.
+#[inline(always)]
+pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+    FieldsOf(core::marker::PhantomData)
+}
+
 /// Returns the declared name of field `field` of variant `variant` of type `T` (with any `r#`
 /// prefix stripped; decimal index for tuple fields), or `""` if out of range or `T` has no
 /// fields.
@@ -405,7 +445,19 @@ pub const fn has_unique_screaming_variants<E: ?Sized>() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_lower_eq, kebab_eq, screaming_eq, snake_eq};
+    use super::{FieldInfo, FieldsOf, ascii_lower_eq, fields_of, kebab_eq, screaming_eq, snake_eq};
+
+    #[test]
+    fn fields_of_marker_is_zst_and_copy() {
+        struct NonCopy(u32);
+        let f: FieldsOf<NonCopy> = fields_of::<NonCopy>();
+        let f2 = f;
+        let _ = (f, f2);
+        assert_eq!(core::mem::size_of::<FieldsOf<NonCopy>>(), 0);
+        let info = FieldInfo { name: "x", index: 0, offset: 0, ty_name: "u32" };
+        assert_eq!(info.name, "x");
+        assert_eq!(info.ty_name, "u32");
+    }
 
     #[test]
     fn ascii_lower_eq_detects_case_collisions() {

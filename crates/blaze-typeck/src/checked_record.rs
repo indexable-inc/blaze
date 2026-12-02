@@ -60,7 +60,9 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// coercion adjustments (`AdjustKind::UnionInject`, `AdjustKind::UnionWiden`).
 /// 08: closure `SigFrom::Supertrait` (with `SupertraitOrigin`) and `SigFrom::Clause::output_trait`
 /// provenance (`Col::Closures`, row width 65).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd08";
+/// 09: `Col::BoundsElided` (`Checked::bounds_elided`: statically proven in-bounds index expressions
+/// lowered via `StmtKind::Assume` → `Op::Assume`).
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd09";
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,10 +98,11 @@ pub enum Col {
     TyRecordSchemas,
     TyRecordNames,
     UnionPats,
+    BoundsElided,
 }
 
 /// Every column, in layout order.
-pub const COLS: [Col; 31] = [
+pub const COLS: [Col; 32] = [
     Col::TyNodes,
     Col::TyLists,
     Col::TyListRows,
@@ -131,6 +134,7 @@ pub const COLS: [Col; 31] = [
     Col::TyRecordSchemas,
     Col::TyRecordNames,
     Col::UnionPats,
+    Col::BoundsElided,
 ];
 
 /// A type node: a tag and at most 36 payload bytes (`ExProj`).
@@ -151,7 +155,7 @@ impl Col {
             Col::TyNodes => NODE,
             Col::TyLists => 4,
             Col::TyListRows => 8,
-            Col::ExprTy | Col::PatTy | Col::LocalTy | Col::Promoted | Col::IndexMut => 4,
+            Col::ExprTy | Col::PatTy | Col::LocalTy | Col::Promoted | Col::IndexMut | Col::BoundsElided => 4,
             Col::Adjusts => 4 + 2 + 4 + 4,
             Col::Callees => 4 + 16 + 8,
             Col::ExprDefs | Col::PatDefs => 4 + DEF,
@@ -208,6 +212,7 @@ impl Col {
             Col::TyRecordSchemas => "types.record_schemas",
             Col::TyRecordNames => "types.record_names",
             Col::UnionPats => "union_pats",
+            Col::BoundsElided => "bounds_elided",
         }
     }
 
@@ -1160,7 +1165,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         Some(q) => core::slice::from_ref(q),
         None => &[],
     };
-    let rows: [usize; 31] = [
+    let rows: [usize; COLS.len()] = [
         view.len(),
         view.lists_len(),
         list_rows.len(),
@@ -1192,6 +1197,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         view.record_schemas_len(),
         view.record_names_len(),
         c.union_pats.len(),
+        c.bounds_elided.len(),
     ];
     let mut size = CHECKED_RECORD_MAGIC.len() + 4 + 4 * COLS.len();
     for col in COLS {
@@ -1397,6 +1403,7 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
             }
         }
     })?;
+    w.column(Col::BoundsElided, c.bounds_elided.iter(), |p, &e| p.u32(e.0))?;
     Ok(out)
 }
 
@@ -1407,8 +1414,8 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedRecord<'r> {
     bytes: &'r [u8],
-    rows: [u32; 31],
-    at: [usize; 31],
+    rows: [u32; COLS.len()],
+    at: [usize; COLS.len()],
 }
 
 impl<'r> CheckedRecord<'r> {
@@ -1427,8 +1434,8 @@ impl<'r> CheckedRecord<'r> {
         if have as usize != COLS.len() {
             return Err(E::Columns { have });
         }
-        let mut rows = [0u32; 31];
-        let mut at = [0usize; 31];
+        let mut rows = [0u32; COLS.len()];
+        let mut at = [0usize; COLS.len()];
         let mut next = (magic + 4 + 4 * COLS.len()) as u64;
         for col in COLS {
             let n = word(magic + 4 + 4 * col.at())?;
@@ -1812,6 +1819,7 @@ impl<'r> CheckedRecord<'r> {
             Ok(())
         })?;
         let index_mut = exprs(Col::IndexMut)?;
+        let bounds_elided = exprs(Col::BoundsElided)?;
         let needs_questions = questions(Col::NeedQuestions)?;
         let needs_missing = questions(Col::NeedMissing)?;
         let first = questions(Col::NeedFirst)?;
@@ -1849,6 +1857,7 @@ impl<'r> CheckedRecord<'r> {
             fru_fields,
             default_fields,
             index_mut,
+            bounds_elided,
             findings: Vec::new_in(alloc),
             undecided: Vec::new_in(alloc),
             inferred_output: None,

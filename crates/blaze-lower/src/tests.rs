@@ -773,7 +773,7 @@ fn for_leaves_on_none(v: &View<'_>) -> Result<(), String> {
         let Ok(Expr::Break { value: None, target: Some(t) }) = v.expr(none.body) else {
             return Err(format!("e{m}: the None arm does not leave its loop"));
         };
-        let Ok(Expr::Loop { body, source: LoopSource::ForLoop, .. }) = v.expr(t) else {
+        let Ok(Expr::Loop { body, source: LoopSource::ForLoop | LoopSource::ForIndices { .. }, .. }) = v.expr(t) else {
             return Err(format!("e{m}: the None arm's break leaves e{}, no `for` loop", t.0));
         };
         let holds = match v.expr(body) {
@@ -1194,6 +1194,87 @@ fn inline_for_lowers_without_into_iter_desugaring() {
         .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::InlineFor { .. })))
         .count();
     assert_eq!(inline_count, 2, "expected 2 Expr::InlineFor nodes:\n{}", dump_of(&lowered));
+}
+
+#[test]
+fn for_const_fields_of_and_reflected_field_lower_distinct_from_index() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
+    let src = "fn demo<T>(x: &mut T, y: &(T, u32), arr: &[u32; 2]) {
+    for const f in fields_of::<T>() {
+        let _ = x.[f];
+        let _ = &mut x.[f];
+        let _ = y.0.[f];
+        let _ = arr[0];
+    }
+    for const f in bstd::reflect::fields_of::<T>() { let _ = f; }
+    for const f in ::core::reflect::fields_of::<T>() { let _ = f; }
+    for const f in fields::<T>() { let _ = f; }
+}";
+    let lowered = crate::lower_body(src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("for const + x.[f] lowers");
+    let v = lowered.view();
+    assert!(v.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(v.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    assert_eq!(v.langs().count(), 0, "for const must not desugar to IntoIterator");
+    let inline_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::InlineFor { .. })))
+        .count();
+    let reflected_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::ReflectedField { .. })))
+        .count();
+    let index_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::Index { .. })))
+        .count();
+    assert_eq!(inline_count, 4, "expected 4 Expr::InlineFor nodes:\n{}", dump_of(&lowered));
+    assert_eq!(reflected_count, 3, "expected 3 Expr::ReflectedField nodes (including y.0.[f]):\n{}", dump_of(&lowered));
+    assert_eq!(index_count, 1, "expected 1 plain Expr::Index node (`arr[0]`):\n{}", dump_of(&lowered));
+
+    struct DummyTypes;
+    impl crate::typeck::Types for DummyTypes {
+        fn ty(
+            &mut self,
+            _view: &View<'_>,
+            _t: TypeId,
+            tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            tys.intern(blaze_typeck::PNode::Param(0)).map_err(crate::typeck::Refused::Check)
+        }
+        fn repeat_len(&mut self, _view: &View<'_>, _len: ExprId) -> Result<u64, crate::typeck::Refused> {
+            Ok(0)
+        }
+        fn const_arg(
+            &mut self,
+            view: &View<'_>,
+            c: crate::ConstIdx,
+            _tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            Err(crate::typeck::no_const_arg(view, c))
+        }
+    }
+
+    let mut tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut dt = DummyTypes;
+    let tb = crate::typeck::to_typeck(&v, blaze_typeck::ItemKey(1), &mut tys, &mut dt, alloc)
+        .expect("to_typeck accepts for const + fields_of + x.[f]");
+    assert_eq!(tb.inline_fors.len(), 4);
+    for site in tb.inline_fors.iter() {
+        assert!(
+            matches!(site.kind, crate::typeck::InlineForKind::Fields { .. }),
+            "expected InlineForKind::Fields, got {:?}",
+            site.kind
+        );
+    }
+
+    // Stray `x.[f]` outside any `for const` / `inline for` loop is explicitly refused.
+    let bad_src = "fn stray(x: u32, f: u32) { let _ = x.[f]; }";
+    let bad_lowered = crate::lower_body(bad_src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("stray x.[f] lowers to ReflectedField");
+    let bad_v = bad_lowered.view();
+    let mut bad_tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut bad_dt = DummyTypes;
+    let err = crate::typeck::to_typeck(&bad_v, blaze_typeck::ItemKey(2), &mut bad_tys, &mut bad_dt, alloc);
+    assert!(err.is_err(), "stray x.[f] outside for const must be refused");
 }
 
 #[test]
@@ -1632,4 +1713,31 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
         let has_syntax = bad.view().diags().any(|d| d.is_ok_and(|d| d.kind == DiagKind::Syntax));
         assert!(has_syntax, "{label}: expected DiagKind::Syntax, got:\n{}", dump_of(&bad));
     }
+}
+
+#[test]
+fn for_indices_preserves_pat_and_col_root_in_loop_source() {
+    let lowered = body("fn f(nodes: &Nodes) { for i in nodes.indices() { let _ = i; } }");
+    let v = lowered.view();
+    assert!(v.diags.is_empty(), "for i in nodes.indices() must lower cleanly");
+    let mut found = None;
+    for idx in 0..v.exprs.len() as u32 {
+        if let Ok(Expr::Loop { source: LoopSource::ForIndices { pat, col_root }, .. }) = v.expr(ExprId(idx)) {
+            found = Some((ExprId(idx), pat, col_root));
+        }
+    }
+    let Some((loop_e, pat, col_root)) = found else {
+        panic!("expected LoopSource::ForIndices in lowered body:\n{}", dump_of(&lowered));
+    };
+    assert_ne!(pat, col_root, "loop variable `i` and container root `nodes` must be distinct patterns");
+    assert!(dump_of(&lowered).contains("loop/for-indices"), "dump should label loop/for-indices");
+
+    // Control: regular `for i in 0..10` stays `LoopSource::ForLoop` (not `ForIndices`).
+    let regular = body("fn g() { for i in 0..10 { let _ = i; } }");
+    let rv = regular.view();
+    let has_for_indices = (0..rv.exprs.len() as u32).any(|idx| {
+        matches!(rv.expr(ExprId(idx)), Ok(Expr::Loop { source: LoopSource::ForIndices { .. }, .. }))
+    });
+    assert!(!has_for_indices, "regular for-range loop must remain LoopSource::ForLoop");
+    let _ = loop_e;
 }

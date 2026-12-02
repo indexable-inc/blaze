@@ -6,7 +6,7 @@ import BlazeGraph.Ledger
 
 /-!
 `blaze_graph::ledger::fnv1a_from`: the functional model the proofs are about agrees with the
-semantics of the function's MIR (docs/v2/plan/design/formal-verification.md, "The chain for
+semantics of the function's MIR (docs/plan/design/formal-verification.md, "The chain for
 `fnv1a_from`").
 
 The MIR is `blaze_graph.ledger.fnv1a_from.mir`, the body the encoder writes

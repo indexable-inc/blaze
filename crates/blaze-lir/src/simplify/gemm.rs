@@ -29,13 +29,14 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
+    alias::provably_noalias_bases,
     dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
-    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
+    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigId, SigRec},
     verify,
 };
 
@@ -345,56 +346,6 @@ fn is_pure_op(op: Op) -> bool {
             | Op::PtrAdd
             | Op::SlotAddr
     )
-}
-
-/// Returns `true` when `a` and `b` trace through `Op::PtrAdd` chains to provably non-aliasing
-/// root objects: either distinct local `Op::SlotAddr`s, or distinct entry-block `Op::Param`s
-/// where at least one carries `ParamFactsRec::NOALIAS`.
-fn provably_noalias_bases(view: &View<'_>, mut a: u32, mut b: u32) -> bool {
-    for _ in 0..8 {
-        let ai = to_idx(a);
-        if view.op(ai) == Op::PtrAdd {
-            a = at(view.extra, to_idx(at(view.data, ai)));
-        } else {
-            break;
-        }
-    }
-    for _ in 0..8 {
-        let bi = to_idx(b);
-        if view.op(bi) == Op::PtrAdd {
-            b = at(view.extra, to_idx(at(view.data, bi)));
-        } else {
-            break;
-        }
-    }
-    if a == b {
-        return false;
-    }
-    let ai = to_idx(a);
-    let bi = to_idx(b);
-    if view.op(ai) == Op::SlotAddr && view.op(bi) == Op::SlotAddr {
-        return at(view.data, ai) != at(view.data, bi);
-    }
-    let entry_params = view.params(Block(0));
-    if view.op(ai) == Op::Param
-        && view.op(bi) == Op::Param
-        && ai >= entry_params.start
-        && ai < entry_params.end
-        && bi >= entry_params.start
-        && bi < entry_params.end
-    {
-        let sig = view.sig(SigId(view.head.sig));
-        let pa = ai - entry_params.start;
-        let pb = bi - entry_params.start;
-        let has_noalias = |p_idx: usize| -> bool {
-            sig.params
-                .get(p_idx)
-                .and_then(|p| view.facts(p))
-                .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0)
-        };
-        return has_noalias(pa) || has_noalias(pb);
-    }
-    false
 }
 
 fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
@@ -3717,7 +3668,7 @@ mod tests {
     use crate::{
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
-        func::SlotKind,
+        func::{ParamFactsRec, SlotKind},
     };
 
     /// Builds `fn matmul_ikj(c: *mut T, a: *const T, b: *const T, n: u64)` computing

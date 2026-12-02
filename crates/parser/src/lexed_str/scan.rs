@@ -207,7 +207,7 @@ enum Closed {
 /// the brace opens a `fn` body ([`super::members`]).
 pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
     res: &mut LexedStr<'_>,
-    classes: &Classes<'_>,
+    classes: &mut Classes<'_>,
     edition: Edition,
     mut p: usize,
 ) -> usize {
@@ -215,12 +215,18 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
     let bytes = text.as_bytes();
     let mut starts = [0u32; 64];
     let mut block = p / 64;
+    let blk = *classes.block(block);
+    let mut cur_start = blk[START];
+    let mut cur_special = blk[SPECIAL];
     // Two shifts, as `p % 64 + 1` may be 64.
-    let mut bits = classes.blocks[block][START] & ((!0u64 << (p % 64)) << 1);
+    let mut bits = cur_start & ((!0u64 << (p % 64)) << 1);
     loop {
         if bits == 0 {
             block += 1;
-            bits = classes.blocks[block][START];
+            let blk = *classes.block(block);
+            cur_start = blk[START];
+            cur_special = blk[SPECIAL];
+            bits = cur_start;
             continue;
         }
         let LexedStr { checkpoints, tokens, long, names, .. } = &mut *res;
@@ -232,7 +238,7 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
         let window: &mut [u32; 64] = (&mut tokens[base..base + 64]).try_into().expect("64 tokens");
         let mut n = 0;
         let closed = 'window: loop {
-            let hard = bits & classes.blocks[block][SPECIAL];
+            let hard = bits & cur_special;
             let first_hard = hard & hard.wrapping_neg();
             // The starts before the first special one (all of them without one).
             let mut run = bits & first_hard.wrapping_sub(1);
@@ -302,7 +308,7 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                 n += 1;
                 p += len;
             }
-            bits = classes.blocks[block][START] & ((!0u64 << (p % 64)) << 1);
+            bits = cur_start & ((!0u64 << (p % 64)) << 1);
         };
         tokens.truncate(base + n);
         let mut i = base.next_multiple_of(CHECKPOINT);
@@ -313,7 +319,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
         match closed {
             Closed::Block => {
                 block += 1;
-                bits = classes.blocks[block][START];
+                let blk = *classes.block(block);
+                cur_start = blk[START];
+                cur_special = blk[SPECIAL];
+                bits = cur_start;
             }
             Closed::Stop => return p,
             Closed::Past(kind, len) => {
@@ -323,7 +332,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                     return p;
                 }
                 block = p / 64;
-                bits = classes.blocks[block][START] & ((!0u64 << (p % 64)) << 1);
+                let blk = *classes.block(block);
+                cur_start = blk[START];
+                cur_special = blk[SPECIAL];
+                bits = cur_start & ((!0u64 << (p % 64)) << 1);
             }
         }
     }
@@ -333,7 +345,11 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
 /// token start below its length), as the converter converts it, when the bytes decide it and it
 /// has no lexer error; `None` when `rustc_lexer` must lex it. The kind is final: a raw
 /// identifier is `IDENT` whatever its name.
-pub(super) fn special(text: &str, at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind, usize)> {
+pub(super) fn special(
+    text: &str,
+    at: usize,
+    classes: &mut Classes<'_>,
+) -> Option<(SyntaxKind, usize)> {
     let bytes = text.as_bytes();
     let byte = |i: usize| bytes.get(i).copied();
     match bytes[at] {
@@ -390,7 +406,7 @@ pub(super) fn special(text: &str, at: usize, classes: &Classes<'_>) -> Option<(S
 /// The refusals are `lazy_block_len`'s, in the order it meets them: an outer attribute or doc
 /// comment right before a `}`, a `#` or `<` right before a brace, and an attribute opened 64
 /// brackets deep; "right before" is of the next token that is not whitespace or a comment.
-pub(super) fn body_len(text: &str, at: usize, classes: &Classes<'_>) -> Option<usize> {
+pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<usize> {
     let bytes = text.as_bytes();
     debug_assert_eq!(bytes[at], b'{');
     let ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -481,7 +497,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &Classes<'_>) -> Option<u
 /// parser's input has it; `None` at the text's end or at a comment [`special`] leaves to
 /// `rustc_lexer`. A byte of 0x80 or more is given as it is: [`body_len`] refuses it when it gets
 /// there, which it does before the body ends.
-fn next_token_byte(text: &str, mut at: usize, classes: &Classes<'_>) -> Option<u8> {
+fn next_token_byte(text: &str, mut at: usize, classes: &mut Classes<'_>) -> Option<u8> {
     let bytes = text.as_bytes();
     loop {
         let b = *bytes.get(at)?;
@@ -502,7 +518,7 @@ fn next_token_byte(text: &str, mut at: usize, classes: &Classes<'_>) -> Option<u
 /// `rustc_lexer`'s `number` and literal suffix at the digit at `at`: an integer or a float, or
 /// `None` for an empty integer or exponent (errors) or a byte of 0x80 or more where an
 /// identifier character could continue it.
-fn number(bytes: &[u8], at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind, usize)> {
+fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     // `rustc_lexer` reads the end of the text as `\0`, which no test below matches either.
     let byte = |i: usize| bytes.get(i).copied().unwrap_or(0);
     let digits = |mut i: usize, hex: bool| -> (usize, bool) {
@@ -570,7 +586,7 @@ fn number(bytes: &[u8], at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind,
 /// The end of the literal suffix at `i` (`rustc_lexer`'s `eat_identifier`): `i` itself when
 /// none starts there, or `None` when a byte of 0x80 or more could start or continue it.
 #[inline]
-fn suffix_end(bytes: &[u8], i: usize, classes: &Classes<'_>) -> Option<usize> {
+fn suffix_end(bytes: &[u8], i: usize, classes: &mut Classes<'_>) -> Option<usize> {
     match bytes.get(i).copied() {
         Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
             let end = classes.next_start(i);
@@ -583,7 +599,7 @@ fn suffix_end(bytes: &[u8], i: usize, classes: &Classes<'_>) -> Option<usize> {
 
 /// `rustc_lexer`'s `block_comment` at the `/*` at `at`, its nesting counted from `/` and `*`
 /// bit to bit; `None` when unterminated (an error).
-fn block_comment(bytes: &[u8], at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind, usize)> {
+fn block_comment(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     let byte = |i: usize| bytes.get(i).copied();
     let kind = match byte(at + 2) {
         Some(b'!') => SyntaxKind::INNER_DOC_COMMENT,
@@ -617,7 +633,7 @@ fn block_comment(bytes: &[u8], at: usize, classes: &Classes<'_>) -> Option<(Synt
 /// `double_quoted_string`), from quote bit to quote bit, a `\` taking the byte after it, and
 /// whether there was a `\`; `None` when unterminated (an error).
 #[inline]
-fn close_quote(bytes: &[u8], mut from: usize, classes: &Classes<'_>) -> Option<(usize, bool)> {
+fn close_quote(bytes: &[u8], mut from: usize, classes: &mut Classes<'_>) -> Option<(usize, bool)> {
     let mut escaped = false;
     loop {
         let found = classes.next_bit(QUOTE, from);
@@ -674,7 +690,11 @@ fn clean_str(text: &str, mode: Mode) -> bool {
 }
 
 /// `rustc_lexer`'s `lifetime_or_char` at the `'` at `at`.
-fn lifetime_or_char(text: &str, at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind, usize)> {
+fn lifetime_or_char(
+    text: &str,
+    at: usize,
+    classes: &mut Classes<'_>,
+) -> Option<(SyntaxKind, usize)> {
     let bytes = text.as_bytes();
     // A lone `'` at the end is an unterminated char.
     let first = *bytes.get(at + 1)?;
@@ -713,7 +733,7 @@ fn lifetime_or_char(text: &str, at: usize, classes: &Classes<'_>) -> Option<(Syn
 /// `rustc_lexer`'s `r` and `b` prefixes at the identifier run at `at`: a raw identifier, a raw
 /// string, a raw byte string, a byte string or a byte. Every other prefix (`c`, `cr` and the
 /// unknown ones) is the editions' to split, and not a prefix at all is not a token here.
-fn prefixed(text: &str, at: usize, classes: &Classes<'_>) -> Option<(SyntaxKind, usize)> {
+fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     let bytes = text.as_bytes();
     let run = classes.next_start(at);
     match (&bytes[at..run], bytes.get(run).copied()) {
@@ -756,7 +776,7 @@ fn raw_string(
     at: usize,
     hashes: usize,
     kind: SyntaxKind,
-    classes: &Classes<'_>,
+    classes: &mut Classes<'_>,
 ) -> Option<(SyntaxKind, usize)> {
     let n = bytes[hashes..].iter().take_while(|&&b| b == b'#').count();
     let open = hashes + n;
@@ -836,10 +856,9 @@ mod tests {
         let mut texts = differential::parser_files();
         texts.extend((0..3000).map(|_| differential::random_text(&mut rng)));
         for text in &texts {
-            let mut words = Vec::new();
-            let classes = Classes::new(text.as_bytes(), &mut words);
+            let mut classes = Classes::new(text.as_bytes(), true);
             for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
-                let Some((kind, len)) = special(text, at, &classes) else { continue };
+                let Some((kind, len)) = special(text, at, &mut classes) else { continue };
                 let rest = &text[at..];
                 let reference = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
                     .next()
@@ -866,15 +885,14 @@ mod tests {
         let (mut asked, mut decided) = (0usize, 0usize);
         for text in differential::parser_sources() {
             let lexed = LexedStr::lex::<false>(Edition::CURRENT, &text);
-            let mut words = Vec::new();
-            let classes = Classes::new(text.as_bytes(), &mut words);
+            let mut classes = Classes::new(text.as_bytes(), true);
             for i in 0..lexed.len() {
                 let at = lexed.text_start(i);
                 if is_simple_first(text.as_bytes()[at]) {
                     continue;
                 }
                 asked += 1;
-                decided += usize::from(special(&text, at, &classes).is_some());
+                decided += usize::from(special(&text, at, &mut classes).is_some());
             }
         }
         assert!(asked > 5_000, "{asked} special tokens in the parser's sources");

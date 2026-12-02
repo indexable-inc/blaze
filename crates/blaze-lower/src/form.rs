@@ -799,6 +799,9 @@ pub enum LoopSource {
     Loop,
     While,
     ForLoop,
+    /// `for pat in col_root.indices() { body }`: preserves `(pat, col_root)` directly for
+    /// `blaze-typeck`'s `SoaLenEnv` without rank-2 closures.
+    ForIndices { pat: PatId, col_root: PatId },
 }
 
 /// A struct expression's base.
@@ -858,6 +861,9 @@ pub enum Expr {
     /// `fields` rows of [`FieldInit`].
     Struct { path: PathIdx, fields: List, base: StructBase },
     Index { base: ExprId, index: ExprId },
+    /// Comptime reflected field projection (`x.[f]`): rewritten to direct field access
+    /// `x.<field>` during `for const` / `inline for` expansion.
+    ReflectedField { base: ExprId, field: ExprId },
     /// A closure or a coroutine (an `async` block, an `async` closure), a row of [`Closure`].
     Closure { row: RowIdx },
     /// `format_args!`'s builtin form, one node, its template parsed: a row of [`FormatArgs`].
@@ -936,6 +942,7 @@ const fn loop_code(s: LoopSource) -> u16 {
         LoopSource::Loop => 0,
         LoopSource::While => 1,
         LoopSource::ForLoop => 2,
+        LoopSource::ForIndices { .. } => 3,
     }
 }
 
@@ -965,7 +972,11 @@ impl Expr {
                 Node { a: scrutinee.0, b: arms.start, c: arms.len, ..n(8).with(match_code(source)) }
             }
             E::Loop { body, source, cost } => {
-                Node { a: body.0, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
+                let (b, c) = match source {
+                    LoopSource::ForIndices { pat, col_root } => (pat.0, col_root.0),
+                    _ => (0, 0),
+                };
+                Node { a: body.0, b, c, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
             }
             E::Break { value, target } => {
                 Node { a: opt(value.map(|e| e.0)), b: opt(target.map(|e| e.0)), ..n(10) }
@@ -1019,6 +1030,7 @@ impl Expr {
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
             E::Do(e) => Node { a: e.0, ..n(39) },
             E::Defer(e) => Node { a: e.0, ..n(40) },
+            E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
         }
     }
 
@@ -1065,6 +1077,7 @@ impl Expr {
                         0 => LoopSource::Loop,
                         1 => LoopSource::While,
                         2 => LoopSource::ForLoop,
+                        3 => LoopSource::ForIndices { pat: PatId(n.b), col_root: PatId(n.c) },
                         _ => return Err(err),
                     },
                     cost: match (n.flags >> 2) & 7 {
@@ -1125,6 +1138,7 @@ impl Expr {
             38 => E::InlineFor { pat: PatId(n.a), iter: ExprId(n.b), body: ExprId(n.c) },
             39 => E::Do(ExprId(n.a)),
             40 => E::Defer(ExprId(n.a)),
+            41 => E::ReflectedField { base: ExprId(n.a), field: ExprId(n.b) },
             _ => return Err(err),
         })
     }

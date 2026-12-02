@@ -36,6 +36,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
+    alias::provably_noalias_bases,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each,
         filled, for_each_use, push_bin_emit, push_br_emit, push_emit_val, push_icmp_emit,
@@ -47,7 +48,7 @@ use crate::{
     arith::{iconst_value, wide_value},
     builder::{Builder, Full, Param, Sink, Variadic},
     cfg::CfgAnalysis,
-    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
+    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigId, SigRec},
     verify,
 };
 
@@ -479,69 +480,6 @@ fn is_ready_invariant(
 ) -> bool {
     let def_blk = at(inst_block, to_idx(val));
     cfg.dominates(def_blk, target_blk)
-}
-
-/// Strips up to 8 nested `Op::PtrAdd` / `Op::Freeze` operations to recover a pointer's root object.
-fn ptr_root(view: &View<'_>, mut ptr: u32) -> u32 {
-    for _ in 0..8 {
-        let pi = to_idx(ptr);
-        match view.op(pi) {
-            Op::PtrAdd => ptr = at(view.extra, to_idx(at(view.data, pi))),
-            Op::Freeze => ptr = at(view.data, pi),
-            _ => break,
-        }
-    }
-    ptr
-}
-
-/// True iff pointer roots `a` and `b` are provably non-aliasing:
-/// - distinct local stack slots (`Op::SlotAddr`),
-/// - a local stack slot (`Op::SlotAddr`) and an entry-block parameter (`Op::Param`) or static/const
-///   data (`Op::DataAddr`),
-/// - distinct entry-block parameters where at least one carries `ParamFactsRec::NOALIAS`, or
-/// - an entry-block parameter carrying `ParamFactsRec::NOALIAS` and a static/const `Op::DataAddr`.
-fn provably_noalias_bases(view: &View<'_>, a: u32, b: u32) -> bool {
-    let ra = ptr_root(view, a);
-    let rb = ptr_root(view, b);
-    if ra == rb {
-        return false;
-    }
-    let ai = to_idx(ra);
-    let bi = to_idx(rb);
-    let a_slot = view.op(ai) == Op::SlotAddr;
-    let b_slot = view.op(bi) == Op::SlotAddr;
-    if a_slot && b_slot {
-        return at(view.data, ai) != at(view.data, bi);
-    }
-    let a_data = view.op(ai) == Op::DataAddr;
-    let b_data = view.op(bi) == Op::DataAddr;
-    let entry_params = view.params(Block(0));
-    let a_param = view.op(ai) == Op::Param && ai >= entry_params.start && ai < entry_params.end;
-    let b_param = view.op(bi) == Op::Param && bi >= entry_params.start && bi < entry_params.end;
-    if (a_slot && (b_param || b_data)) || (b_slot && (a_param || a_data)) {
-        return true;
-    }
-    if a_param || b_param {
-        let sig = view.sig(SigId(view.head.sig));
-        let has_noalias = |p_idx: usize| -> bool {
-            sig.params
-                .get(p_idx)
-                .and_then(|p| view.facts(p))
-                .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0)
-        };
-        if a_param && b_param {
-            let pa = ai - entry_params.start;
-            let pb = bi - entry_params.start;
-            return has_noalias(pa) || has_noalias(pb);
-        }
-        if a_param && b_data {
-            return has_noalias(ai - entry_params.start);
-        }
-        if b_param && a_data {
-            return has_noalias(bi - entry_params.start);
-        }
-    }
-    false
 }
 
 // ============================================================================
@@ -4414,6 +4352,7 @@ mod tests {
     use crate::{
         builder::{Facts, MemAttrs},
         eval::{self, Outcome, Val},
+        func::ParamFactsRec,
     };
 
     fn has_intrinsic(view: &View<'_>, name: &str) -> bool {

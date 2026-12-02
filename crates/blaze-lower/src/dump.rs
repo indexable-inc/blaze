@@ -385,6 +385,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
                 LoopSource::Loop => "loop",
                 LoopSource::While => "loop/while",
                 LoopSource::ForLoop => "loop/for",
+                LoopSource::ForIndices { .. } => "loop/for-indices",
             };
             p.open(head)?;
             p.atom_fmt(format_args!("e{}", e.0))?;
@@ -462,6 +463,9 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             StructBase::Defaults => node(p, work, "record", &[W::Rows(fields), W::S("..")]),
         },
         Expr::Index { base, index } => node(p, work, "index", &[W::Expr(base), W::Expr(index)]),
+        Expr::ReflectedField { base, field } => {
+            node(p, work, "reflected-field", &[W::Expr(base), W::Expr(field)])
+        }
         Expr::Closure { row } | Expr::FormatArgs { row } | Expr::MacroCall { row } => {
             work.push(W::Row(row));
             Ok(())

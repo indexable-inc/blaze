@@ -5,14 +5,112 @@ mod reparsing;
 
 use std::sync::Arc;
 
-use parser::{Edition, Extensions, OutlineStrStep, StrStep};
-use syntax_tree::{FlatTree, Text, TextRange, TextSize};
+use parser::{Edition, Extensions, Message, TreeSink};
+use syntax_tree::{FlatTree, FlatTreeSink, Language, Text, TextRange, TextSize};
 
-use crate::{SyntaxError, SyntaxKind, SyntaxTreeBuilder, Tree, syntax_node::RustLanguage};
+use crate::{SyntaxError, SyntaxKind, Tree, syntax_node::RustLanguage};
 
 pub(crate) use crate::parsing::reparsing::{
     edit_between, incremental_reparse, incremental_reparse_onto, reparse_all,
 };
+
+/// Direct [`parser::TreeSink`] writing straight into [`FlatTreeSink`]'s SoA columns with zero
+/// intermediate `parser::Output` buffer.
+struct DirectSink {
+    sink: FlatTreeSink,
+    errors: Vec<SyntaxError>,
+    start: TextSize,
+    /// Optional single-root validation state for incremental reparsing (`expected_root.is_some()`).
+    expected_root: Option<SyntaxKind>,
+    depth: usize,
+    roots: usize,
+    stray: bool,
+}
+
+impl DirectSink {
+    #[inline]
+    fn new(source: Text, range: TextRange, expected_root: Option<SyntaxKind>) -> DirectSink {
+        DirectSink {
+            sink: FlatTreeSink::new(source, range),
+            errors: Vec::new(), // alloc: empty until the first syntax error
+            start: range.start(),
+            expected_root,
+            depth: 0,
+            roots: 0,
+            stray: false,
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, edition: Edition, extensions: Extensions) -> (FlatTree, Vec<SyntaxError>) {
+        if self.sink.has_lazy() {
+            let data = lazy_data(edition, extensions);
+            self.sink.expand_with(expand_lazy, data);
+        }
+        (self.sink.finish(), self.errors)
+    }
+
+    #[inline]
+    fn abort(self) {
+        self.sink.abort();
+    }
+}
+
+impl TreeSink for DirectSink {
+    #[inline(always)]
+    fn start_node(&mut self, kind: SyntaxKind) {
+        if let Some(expected) = self.expected_root {
+            if self.depth == 0 {
+                self.roots += 1;
+                self.stray |= kind != expected;
+            }
+            self.depth += 1;
+            if self.stray || self.roots > 1 {
+                return;
+            }
+        }
+        self.sink.start_node(RustLanguage::kind_to_raw(kind));
+    }
+
+    #[inline(always)]
+    fn finish_node(&mut self) {
+        if self.expected_root.is_some() {
+            self.depth = self.depth.saturating_sub(1);
+            if self.stray || self.roots > 1 {
+                return;
+            }
+        }
+        self.sink.finish_node();
+    }
+
+    #[inline(always)]
+    fn token(&mut self, kind: SyntaxKind, _offset: usize, len: usize) {
+        if self.expected_root.is_some() {
+            self.stray |= self.depth == 0;
+            if self.stray || self.roots > 1 {
+                return;
+            }
+        }
+        self.sink.token(RustLanguage::kind_to_raw(kind), len as u32);
+    }
+
+    #[inline(always)]
+    fn lazy(&mut self, kind: SyntaxKind, _offset: usize, len: usize) {
+        if self.expected_root.is_some() {
+            self.stray |= self.depth == 0;
+            if self.stray || self.roots > 1 {
+                return;
+            }
+        }
+        self.sink.lazy(RustLanguage::kind_to_raw(kind), len as u32);
+    }
+
+    #[inline]
+    fn error(&mut self, msg: Message, pos: usize) {
+        self.errors
+            .push(SyntaxError::new_at_offset(msg.into_owned(), TextSize::try_from(pos).unwrap() + self.start));
+    }
+}
 
 /// A source file's tree under `extensions` (its crate's syntax extensions): in full, or as an
 /// outline whose `fn` bodies are lazy nodes.
@@ -26,12 +124,11 @@ pub(crate) fn parse_text(
     let lexed = parser::LexedStr::new(edition, text);
     let parser_input = lexed.to_input(edition);
     let tokens = parser_input.tokens().with_extensions(extensions);
-    let parser_output = match outline {
-        true => parser::TopEntryPoint::SourceFile.parse_outline(tokens),
-        false => parser::TopEntryPoint::SourceFile.parse(tokens),
-    };
-    let (tree, errors, _eof) =
-        build_tree(text.clone(), &lexed, &parser_output, edition, extensions);
+    let range = TextRange::up_to(TextSize::of(&**text));
+    let mut sink = DirectSink::new(text.clone(), range, None);
+    let _is_eof = parser::TopEntryPoint::SourceFile.parse_into_tree(tokens, &lexed, outline, &mut sink);
+    let (tree, mut errors) = sink.finish(edition, extensions);
+    errors.extend(lexer_errors(&lexed, TextSize::new(0)));
     (Tree::new(Arc::new(tree)), errors)
 }
 
@@ -45,61 +142,51 @@ pub(crate) fn parse_text_at(
     let _p = blaze_trace::info_span!(target: "blaze", "parse_text_at").entered();
     let lexed = parser::LexedStr::new(edition, text);
     let parser_input = lexed.to_input(edition);
-    let parser_output = entry.parse(parser_input.tokens().with_extensions(extensions));
-    let (tree, errors, _eof) =
-        build_tree(text.clone(), &lexed, &parser_output, edition, extensions);
+    let tokens = parser_input.tokens().with_extensions(extensions);
+    let range = TextRange::up_to(TextSize::of(&**text));
+    let mut sink = DirectSink::new(text.clone(), range, None);
+    let _is_eof = entry.parse_into_tree(tokens, &lexed, false, &mut sink);
+    let (tree, mut errors) = sink.finish(edition, extensions);
+    errors.extend(lexer_errors(&lexed, TextSize::new(0)));
     (Tree::new(Arc::new(tree)), errors)
 }
 
-/// The tree of `lexed`, the lexing of `source`, from the parser's output (full or outline,
-/// under `extensions`, in which its lazy nodes are parsed too), its parser errors then its
-/// lexer errors, and whether every token was taken.
-pub(crate) fn build_tree(
-    source: Text,
-    lexed: &parser::LexedStr<'_>,
-    parser_output: &parser::Output,
-    edition: Edition,
-    extensions: Extensions,
-) -> (FlatTree, Vec<SyntaxError>, bool) {
-    let range = TextRange::up_to(TextSize::of(&*source));
-    let (tree, mut errors, is_eof) =
-        build_parsed(source, range, lexed, parser_output, edition, extensions);
-    errors.extend(lexer_errors(lexed, TextSize::new(0)));
-    (tree, errors, is_eof)
-}
-
-/// [`build_tree`] with the parser's errors only, of `lexed`, the lexing of `range` of
-/// `source`: the tree is over that range of `source`, and its errors' ranges are in `source`.
-fn build_parsed(
+/// Re-parses a single node of `kind` over `range` of `source` directly into [`FlatTreeSink`]
+/// without an intermediate `parser::Output` buffer: `None` unless the parse took every token into
+/// one node of `kind`, its root.
+pub(crate) fn reparse_node(
     source: Text,
     range: TextRange,
     lexed: &parser::LexedStr<'_>,
-    parser_output: &parser::Output,
+    reparser: parser::Reparser,
+    tokens: parser::Tokens<'_>,
+    outline: bool,
     edition: Edition,
     extensions: Extensions,
-) -> (FlatTree, Vec<SyntaxError>, bool) {
-    let _p = blaze_trace::info_span!(target: "blaze", "build_tree").entered();
-    debug_assert_eq!(lexed.as_str(), &source[range]);
+    kind: SyntaxKind,
+) -> Option<(FlatTree, Vec<SyntaxError>)> {
+    let mut sink = DirectSink::new(source, range, Some(kind));
+    let is_eof = reparser.parse_into_tree(tokens, lexed, outline, &mut sink);
+    if !is_eof || sink.stray || sink.roots != 1 {
+        sink.abort();
+        return None;
+    }
+    let (tree, errors) = sink.finish(edition, extensions);
     let start = range.start();
-    let mut builder = SyntaxTreeBuilder::sourced_range(source, range);
-
-    let is_eof = lexed.intersperse_trivia_outline(parser_output, &mut |step| match step {
-        OutlineStrStep::Step(StrStep::Token { kind, text }) => builder.token(kind, text),
-        OutlineStrStep::Step(StrStep::Enter { kind }) => builder.start_node(kind),
-        OutlineStrStep::Step(StrStep::Exit) => builder.finish_node(),
-        OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
-            builder.error(msg.to_owned(), TextSize::try_from(pos).unwrap() + start)
-        }
-        OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text)),
-    });
-
-    let (tree, errors) = builder.finish_raw(edition, extensions);
-    (tree, errors, is_eof)
+    let mut errors: Vec<SyntaxError> = errors
+        .into_iter()
+        .map(|it| {
+            let range = it.range() - start;
+            it.with_range(range)
+        })
+        .collect(); // alloc: none, collected in place (and none without errors)
+    errors.extend(lexer_errors(lexed, TextSize::new(0)));
+    Some((tree, errors))
 }
 
-/// [`build_tree`] for a node of `kind` parsed again alone, over `range` of `source` (`lexed`
-/// is its lexing), its errors' ranges from the node's start: `None` unless the parse took
-/// every token into one node of `kind`, its root.
+/// Builds a node of `kind` from a pre-sliced [`parser::Output`] (such as after
+/// [`parser::Output::into_first_node`]) directly into [`FlatTreeSink`] in one pass: `None` unless
+/// the output took every token into one node of `kind`, its root.
 pub(crate) fn build_node(
     source: Text,
     range: TextRange,
@@ -109,26 +196,13 @@ pub(crate) fn build_node(
     extensions: Extensions,
     kind: SyntaxKind,
 ) -> Option<(FlatTree, Vec<SyntaxError>)> {
-    let (mut depth, mut roots, mut stray) = (0usize, 0usize, false);
-    let is_eof = lexed.intersperse_trivia_outline(parser_output, &mut |step| match step {
-        OutlineStrStep::Step(StrStep::Enter { kind: entered }) => {
-            if depth == 0 {
-                roots += 1;
-                stray |= entered != kind;
-            }
-            depth += 1;
-        }
-        OutlineStrStep::Step(StrStep::Exit) => depth = depth.saturating_sub(1),
-        OutlineStrStep::Step(StrStep::Token { .. }) | OutlineStrStep::Lazy { .. } => {
-            stray |= depth == 0
-        }
-        OutlineStrStep::Step(StrStep::Error { .. }) => (),
-    });
-    if !is_eof || stray || roots != 1 {
+    let mut sink = DirectSink::new(source, range, Some(kind));
+    let is_eof = lexed.intersperse_output_into(parser_output, &mut sink);
+    if !is_eof || sink.stray || sink.roots != 1 {
+        sink.abort();
         return None;
     }
-    let (tree, errors, _eof) =
-        build_parsed(source, range, lexed, parser_output, edition, extensions);
+    let (tree, errors) = sink.finish(edition, extensions);
     let start = range.start();
     // A parser error is at its offset in `source`; the node's are given from its start.
     let mut errors: Vec<SyntaxError> = errors
@@ -184,11 +258,12 @@ pub(crate) fn expand_lazy(
         .unwrap_or_else(|| panic!("a lazy {kind:?}: only blocks are left unparsed"));
     let lexed = parser::LexedStr::new(edition, &source[range]);
     let input = lexed.to_input(edition);
-    let output = reparser.parse(input.tokens().with_extensions(extensions));
+    let tokens = input.tokens().with_extensions(extensions);
     // clone: one count of the file's text, which the part shares
-    let (tree, errors, is_eof) =
-        build_parsed(source.clone(), range, &lexed, &output, edition, extensions);
+    let mut sink = DirectSink::new(source.clone(), range, None);
+    let is_eof = reparser.parse_into_tree(tokens, &lexed, false, &mut sink);
     assert!(is_eof, "a lazy {kind:?} of {} bytes parsed short of its end", u32::from(range.len()));
+    let (tree, errors) = sink.finish(edition, extensions);
     let errors = errors
         .into_iter()
         .map(|it| {

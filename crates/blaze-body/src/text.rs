@@ -558,6 +558,10 @@ fn stmt<W: Write>(b: &BodyRef<'_>, kind: StmtKind, w: &mut W) -> Result<(), Prin
             place(b, p, w)?;
         }
         StmtKind::Defer(target) => write!(w, "defer {target}")?,
+        StmtKind::Assume(cond) => {
+            w.write_str("assume ")?;
+            operand(b, cond, w)?;
+        }
         StmtKind::Goto(t) => write!(w, "goto {t}")?,
         StmtKind::Switch { on, cases, otherwise } => {
             w.write_str("switch ")?;
@@ -1360,6 +1364,7 @@ impl<A: Allocator + Copy> Parser<A> {
             }
             "deinit" => StmtKind::Deinit(self.place(c)?),
             "defer" => StmtKind::Defer(Self::block(c)?),
+            "assume" => StmtKind::Assume(self.operand(c)?),
             "goto" => StmtKind::Goto(Self::block(c)?),
             "switch" => {
                 let on = self.operand(c)?;

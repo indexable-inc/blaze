@@ -480,6 +480,8 @@ struct Packer {
     far: Vec<(u32, u32)>,
     kinds: Vec<(u32, u16)>,
     big: Vec<(u32, u32)>,
+    /// True only if `set_size` appended a huge (`>= HUGE`) node out of element order into `big`.
+    big_unsorted: bool,
 }
 
 impl Packer {
@@ -490,6 +492,7 @@ impl Packer {
             far: Vec::new(),          // alloc: none, an empty vector
             kinds: Vec::new(),        // alloc: none, an empty vector
             big: Vec::new(),          // alloc: none, an empty vector
+            big_unsorted: false,
         }
     }
 
@@ -505,9 +508,11 @@ impl Packer {
         self.far.clear();
         self.kinds.clear();
         self.big.clear();
+        self.big_unsorted = false;
     }
 
     /// The next element's number and its kind's bits.
+    #[inline(always)]
     fn start(&mut self, kind: SyntaxKind) -> (u32, u32) {
         assert!(self.words.len() < NO_PARENT as usize, "a tree of 2^32 - 1 elements or more");
         let at = self.words.len() as u32;
@@ -522,19 +527,24 @@ impl Packer {
     }
 
     /// A node of `size` elements (0 while not known), under `parent` ([`NO_PARENT`] for none).
+    #[inline(always)]
     fn node(&mut self, kind: SyntaxKind, size: u32, parent: u32) -> u32 {
         let (at, kind) = self.start(kind);
         self.words.push(kind | NODE);
         self.node_parents.push(parent);
-        self.set_size(at, size);
+        if size != 0 {
+            self.set_size(at, size);
+        }
         at
     }
 
+    #[inline(always)]
     fn set_size(&mut self, at: u32, size: u32) {
         let size = match size < HUGE {
             true => size,
             false => {
                 self.big.push((at, size));
+                self.big_unsorted = true;
                 HUGE
             }
         };
@@ -543,6 +553,7 @@ impl Packer {
     }
 
     /// A token or a lazy node of `len` bytes, under `parent` ([`NO_PARENT`] for none).
+    #[inline(always)]
     fn leaf(&mut self, kind: SyntaxKind, tag: u32, len: u32, parent: u32) -> u32 {
         let (at, kind) = self.start(kind);
         let len = match len < LONG {
@@ -564,6 +575,14 @@ impl Packer {
         at
     }
 
+    #[inline]
+    fn sort_big(&mut self, pairs: &mut Vec<(u32, u32)>) {
+        if self.big_unsorted && self.big.len() > 1 {
+            radix::sort_copy_by_key_in(&mut self.big, |it| it.0, pairs);
+            self.big_unsorted = false;
+        }
+    }
+
     /// The tree, its first element starting at `base` in `source`, its kept nodes `kept`
     /// ascending ([`FlatTree::pack`]), its marks made in `marks` and its node bits in `spare`.
     fn finish(
@@ -575,12 +594,13 @@ impl Packer {
         lazy: Option<Box<Lazy>>,
         kept: &[(u32, u128)],
     ) -> FlatTree {
-        radix::sort_copy_by_key_in(&mut self.big, |it| it.0, &mut spare.pairs);
+        self.sort_big(&mut spare.pairs);
         marks_of(&self.words, &self.big, base, marks);
         self.tree(source, marks, spare, lazy, kept)
     }
 
-    /// The tree, with the [`FlatTree::marks`] made while its elements were pushed.
+    /// The tree, with the [`FlatTree::marks`] made while its elements were pushed, computing
+    /// `spare.nodes` from `self.words`.
     fn tree(
         &mut self,
         source: Text,
@@ -589,8 +609,21 @@ impl Packer {
         lazy: Option<Box<Lazy>>,
         kept: &[(u32, u128)],
     ) -> FlatTree {
-        radix::sort_copy_by_key_in(&mut self.big, |it| it.0, &mut spare.pairs);
         node_bits(&self.words, &mut spare.nodes);
+        self.tree_with_nodes(source, marks, spare, lazy, kept)
+    }
+
+    /// The tree, with both [`FlatTree::marks`] and `spare.nodes` already built inline as elements
+    /// were pushed (zero extra pass over `words`).
+    fn tree_with_nodes(
+        &mut self,
+        source: Text,
+        marks: &[u32],
+        spare: &mut Spare,
+        lazy: Option<Box<Lazy>>,
+        kept: &[(u32, u128)],
+    ) -> FlatTree {
+        self.sort_big(&mut spare.pairs);
         let columns: Columns<'_> = Columns {
             words: &self.words,
             nodes: &spare.nodes,
@@ -2017,6 +2050,9 @@ pub struct FlatTreeBuilder {
     end: usize,
     packer: Packer,
     marks: Vec<u32>,
+    /// In-flight 64-element node bitset word, flushed into `spare.nodes` every 64 elements so
+    /// `finish` needs no extra scan over `packer.words`.
+    cur_node_bits: u64,
     open: Vec<u32>,
     /// Where each node of `open` starts.
     starts: Vec<u32>,
@@ -2047,6 +2083,7 @@ impl FlatTreeBuilder {
             end: 0,
             packer,
             marks,
+            cur_node_bits: 0,
             open,
             starts,
             lazies,
@@ -2066,6 +2103,7 @@ impl FlatTreeBuilder {
         builder.text.reserve(len);
         builder.packer.reserve(elements);
         builder.marks.reserve(elements / MARK as usize + 1);
+        builder.spare.nodes.reserve(elements.div_ceil(64));
         builder
     }
 
@@ -2091,13 +2129,14 @@ impl FlatTreeBuilder {
         let mut builder = FlatTreeBuilder::new();
         builder.packer.reserve(elements);
         builder.marks.reserve(elements / MARK as usize + 1);
+        builder.spare.nodes.reserve(elements.div_ceil(64));
         builder.source = Some(source);
         (builder.next, builder.end) = (start, end);
         builder
     }
 
     /// Where the next element starts.
-    #[inline]
+    #[inline(always)]
     fn offset(&self) -> usize {
         match self.source {
             Some(_) => self.next,
@@ -2106,18 +2145,29 @@ impl FlatTreeBuilder {
     }
 
     /// Pushes a node (`NODE`, its size set when it is finished) or a token or lazy node of
-    /// `len` bytes.
+    /// `len` bytes, maintaining both `marks` and `spare.nodes` inline.
+    #[inline(always)]
     fn push(&mut self, kind: SyntaxKind, tag: u32, len: u32) -> u32 {
-        if self.packer.words.len() % MARK as usize == 0 {
+        let at = self.packer.words.len();
+        if at & (MARK as usize - 1) == 0 {
             self.marks.push(self.offset() as u32);
         }
         let parent = self.open.last().copied().unwrap_or(NO_PARENT);
-        match tag {
-            NODE => self.packer.node(kind, 0, parent),
+        let idx = match tag {
+            NODE => {
+                self.cur_node_bits |= 1u64 << (at & 63);
+                self.packer.node(kind, 0, parent)
+            }
             _ => self.packer.leaf(kind, tag, len, parent),
+        };
+        if at & 63 == 63 {
+            self.spare.nodes.push(self.cur_node_bits);
+            self.cur_node_bits = 0;
         }
+        idx
     }
 
+    #[inline]
     pub fn start_node(&mut self, kind: SyntaxKind) {
         assert!(!self.open.is_empty() || self.packer.words.is_empty(), "a tree has one root");
         let at = self.push(kind, NODE, 0);
@@ -2147,9 +2197,22 @@ impl FlatTreeBuilder {
         }
     }
 
+    /// Fast direct SoA token push for a sourced builder (`sourced` / `sourced_range`): consumes
+    /// the next `len` bytes of `source` directly without `&str` slicing or byte comparisons.
+    #[inline(always)]
+    pub fn token_sourced(&mut self, kind: SyntaxKind, len: u32) {
+        assert!(!self.open.is_empty(), "a token outside every node");
+        debug_assert!(self.source.is_some(), "token_sourced requires a sourced builder");
+        let end = self.next + len as usize;
+        assert!(end <= self.end, "token of {len} bytes at {} runs past {}", self.next, self.end);
+        self.push(kind, TOKEN, len);
+        self.next = end;
+    }
+
     /// The source's next `len` bytes as one lazy node of `kind` (a body not parsed), with no
     /// children in the arrays: inside a node, or as the whole tree. Only for a builder with a
     /// source, and the tree must be given its expander before `finish`.
+    #[inline]
     pub fn lazy(&mut self, kind: SyntaxKind, len: u32) {
         assert!(!self.open.is_empty() || self.packer.words.is_empty(), "a tree has one root");
         let end = self.next + len as usize;
@@ -2171,6 +2234,7 @@ impl FlatTreeBuilder {
         self.expand = Some((expand, data));
     }
 
+    #[inline]
     pub fn finish_node(&mut self) {
         let at = self.open.pop().expect("a node finished that was not started");
         let start = self.starts.pop().expect("a start for every node started");
@@ -2181,11 +2245,32 @@ impl FlatTreeBuilder {
         }
     }
 
+    /// Discards an unfinished build and returns its thread-local scratch buffers to the shelf.
+    pub fn abort(self) {
+        let FlatTreeBuilder {
+            text,
+            packer,
+            marks,
+            open,
+            starts,
+            lazies,
+            kept,
+            opened,
+            spare,
+            splicing,
+            ..
+        } = self;
+        Buffers { packer, marks, open, starts, lazies, kept, text, opened, spare, splicing }.give();
+    }
+
     pub fn finish(mut self) -> FlatTree {
         let len = self.packer.words.len();
         assert!(self.open.is_empty() && len > 0, "the tree is not finished");
         if len % MARK as usize == 0 {
             self.marks.push(self.offset() as u32);
+        }
+        if len & 63 != 0 {
+            self.spare.nodes.push(self.cur_node_bits);
         }
         let source = match self.source.take() {
             Some(source) => {
@@ -2214,8 +2299,11 @@ impl FlatTreeBuilder {
                 }))
             }
         };
-        radix::sort_copy_by_key_in(&mut self.kept, |it| it.0, &mut self.spare.hashes);
-        let tree = self.packer.tree(source, &self.marks, &mut self.spare, lazy, &self.kept);
+        if self.kept.len() > 1 {
+            radix::sort_copy_by_key_in(&mut self.kept, |it| it.0, &mut self.spare.hashes);
+        }
+        let tree =
+            self.packer.tree_with_nodes(source, &self.marks, &mut self.spare, lazy, &self.kept);
         let FlatTreeBuilder {
             text,
             packer,
@@ -2231,6 +2319,63 @@ impl FlatTreeBuilder {
         } = self;
         Buffers { packer, marks, open, starts, lazies, kept, text, opened, spare, splicing }.give();
         tree
+    }
+}
+
+/// Direct SoA CST sink over a shared [`Text`] range: writes [`FlatTree`] columns (`words`,
+/// `nodes`, `node_parents`, `marks`, `far`, `kinds`, `big`, `kept`) straight from parser steps
+/// with zero intermediate `Output` buffer and zero per-token `&str` slicing.
+#[derive(Debug)]
+pub struct FlatTreeSink {
+    builder: FlatTreeBuilder,
+    has_lazy: bool,
+}
+
+impl FlatTreeSink {
+    #[inline]
+    pub fn new(source: Text, range: TextRange) -> FlatTreeSink {
+        FlatTreeSink { builder: FlatTreeBuilder::sourced_range(source, range), has_lazy: false }
+    }
+
+    #[inline(always)]
+    pub fn start_node(&mut self, kind: SyntaxKind) {
+        self.builder.start_node(kind);
+    }
+
+    #[inline(always)]
+    pub fn finish_node(&mut self) {
+        self.builder.finish_node();
+    }
+
+    #[inline(always)]
+    pub fn token(&mut self, kind: SyntaxKind, len: u32) {
+        self.builder.token_sourced(kind, len);
+    }
+
+    #[inline(always)]
+    pub fn lazy(&mut self, kind: SyntaxKind, len: u32) {
+        self.has_lazy = true;
+        self.builder.lazy(kind, len);
+    }
+
+    #[inline]
+    pub fn has_lazy(&self) -> bool {
+        self.has_lazy
+    }
+
+    #[inline]
+    pub fn expand_with(&mut self, expand: Expand, data: u32) {
+        self.builder.expand_with(expand, data);
+    }
+
+    #[inline]
+    pub fn abort(self) {
+        self.builder.abort();
+    }
+
+    #[inline]
+    pub fn finish(self) -> FlatTree {
+        self.builder.finish()
     }
 }
 

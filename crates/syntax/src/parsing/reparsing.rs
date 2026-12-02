@@ -25,7 +25,7 @@ use crate::{
     AstNode, SyntaxError,
     SyntaxKind::{self, *},
     SyntaxTreeBuilder, T, TextRange, TextSize, ast,
-    parsing::{build_node, lexer_errors},
+    parsing::{build_node, lexer_errors, reparse_node},
     raw::joined,
     syntax_node::RustLanguage,
 };
@@ -512,14 +512,19 @@ impl Edit<'_> {
         }
         let input = lexed.to_input(self.edition);
         let tokens = input.tokens().with_extensions(self.extensions);
-        let output = match in_full {
-            true => reparser.parse(tokens),
-            false => reparser.parse_outline(tokens),
-        };
         // clone: a count of the new text, which the node's tree shares
         let source = self.new_source.clone();
-        let (with, errors) =
-            build_node(source, range, &lexed, &output, self.edition, self.extensions, kind)?;
+        let (with, errors) = reparse_node(
+            source,
+            range,
+            &lexed,
+            reparser,
+            tokens,
+            !in_full,
+            self.edition,
+            self.extensions,
+            kind,
+        )?;
         self.parsed(at, Some(with), errors)
     }
 

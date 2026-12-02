@@ -176,13 +176,10 @@ impl<'a> LexedStr<'a> {
         }
 
         if FAST {
-            // The classes go in the worker's scratch, so a warm lex allocates nothing for them.
-            blaze_mem::scratch::with_u64s(|words| {
-                let mut classes = classify::Classes::new(text.as_bytes(), words);
-                // The text's one CR scan, the converter's ([`Converter::cr`]).
-                classes.cr = conv.cr;
-                conv.lex_rest::<HASH, OUTLINE>(Some(&classes));
-            });
+            // Stack-allocated L1-resident 4-block (256 B) streaming ring: zero heap allocation
+            // and zero L2/DRAM whole-file classification round-trip.
+            let mut classes = classify::Classes::new(text.as_bytes(), conv.cr);
+            conv.lex_rest::<HASH, OUTLINE>(Some(&mut classes));
         } else {
             conv.lex_rest::<HASH, false>(None);
         }
@@ -369,12 +366,12 @@ impl<'a> Converter<'a> {
     /// is one [`SyntaxKind::LAZY_BODY`] token.
     fn lex_rest<const HASH: bool, const OUTLINE: bool>(
         &mut self,
-        classes: Option<&classify::Classes<'_>>,
+        mut classes: Option<&mut classify::Classes<'_>>,
     ) {
         let text = self.res.text;
         let mut members = members::Members::new(self.edition);
         while self.offset < text.len() {
-            if let Some(classes) = classes {
+            if let Some(classes) = classes.as_deref_mut() {
                 if OUTLINE && text.as_bytes()[self.offset] == b'{' {
                     members.read(&self.res);
                     #[cfg(test)]

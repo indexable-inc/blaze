@@ -65,7 +65,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let past = |_| malformed("a type past the record's table");
         let base_node = self.types.node(self.adjusted_ty(base)?).map_err(past)?;
         let index_node = self.types.node(self.adjusted_ty(index)?).map_err(past)?;
-        Ok(matches!(base_node, PNode::Array(..) | PNode::Slice(_)) && matches!(index_node, PNode::Uint(UintTy::Usize)))
+        let index_is_usize = match index_node {
+            PNode::Uint(UintTy::Usize) => true,
+            PNode::Pat(inner, _) => matches!(self.types.node(inner).map_err(past)?, PNode::Uint(UintTy::Usize)),
+            _ => false,
+        };
+        Ok(matches!(base_node, PNode::Array(..) | PNode::Slice(_)) && index_is_usize)
     }
 
     /// Pushes the tasks of index expression `e` as a place (`load`: then its value read out of

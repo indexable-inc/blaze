@@ -671,7 +671,7 @@ fn lift_region<'b, A: Allocator + Copy, R: MathResolver, H: CalleeBodyResolver>(
             for s_idx in brow.stmts.start..brow.stmts.end {
                 let stmt = Stmt(s_idx);
                 match body.stmt(stmt).kind {
-                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) => {
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Assume(_) => {
                     }
                     StmtKind::Assign { dest, value } => {
                         let target = resolve_place(body, cur, stmt, dest, &active.state.int_env)?;

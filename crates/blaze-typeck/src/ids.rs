@@ -409,6 +409,10 @@ pub enum LangItem {
     GpuSubgroupUniform,
     /// `gpu::Varying<T>` (`#[lang = "blaze_gpu_varying"]`): per-invocation varying value wrapper.
     GpuVarying,
+    /// `blaze_own::Soa<C, A>` (`#[lang = "blaze_soa"]`): compiler-planned struct-of-arrays container.
+    Soa,
+    /// `blaze_own::UnmanagedSoa<'id, C>` (`#[lang = "blaze_unmanaged_soa"]`): zero-stored-allocator SoA container.
+    UnmanagedSoa,
 }
 
 impl LangItem {
@@ -444,7 +448,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 107] = {
+    pub const ALL: [LangItem; 109] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -457,6 +461,7 @@ impl LangItem {
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
             GpuUniform, GpuSubgroupUniform, GpuVarying,
+            Soa, UnmanagedSoa,
         ]
     };
 

@@ -467,6 +467,8 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         record_expr_schemas: &[],
         closure_param_regions: &[],
         loop_marks: &[],
+        for_indices_loops: &[],
+        mut_method_bases: &[],
     }
 }
 
@@ -1683,6 +1685,102 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
         let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
         let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
         assert_eq!(opened.fmt_templates().len(), 1);
+    }
+}
+
+/// End-to-end bounds-check elision lowering oracle:
+/// - `for i in col.indices()` emits `StmtKind::Assume` and **0 `AssertKind::Bounds`** terminators!
+/// - Control: indexing an unguarded `other[i]` emits `AssertKind::Bounds` and 0 `StmtKind::Assume`!
+#[test]
+fn for_indices_elides_assert_bounds_and_emits_stmt_assume_with_unguarded_control() {
+    use blaze_body::{AssertKind, Stmt, StmtKind};
+    use blaze_typeck::{Expr, Mutbl, PNode, UintTy};
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(blaze_typeck::LangItem::Sized, sized);
+    let u32_t = fx.u32();
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let slice_u32 = fx.ty(PNode::Slice(u32_t));
+    let ref_slice = fx.r(Mutbl::Not, slice_u32);
+    let unit = fx.unit();
+    let owner_elided = fx.func("elided_loop", 0, &[ref_slice, usize_t], unit, Default::default());
+    let owner_control = fx.func("unguarded_ctrl", 0, &[ref_slice, ref_slice, usize_t], unit, Default::default());
+    fx.finish();
+
+    // 1. Elided: `for i in col.indices() { let _x = col[i]; }` -> 0 `AssertKind::Bounds`, >= 1 `StmtKind::Assume`.
+    {
+        let mut b = Bb::new();
+        let col = b.param("col");
+        let i_pat = b.param("i");
+        let col_e = b.local(col);
+        let i_e = b.local(i_pat);
+        let idx_e = b.index(col_e, i_e);
+        let x_pat = b.bind("x");
+        let s_let = b.let_(x_pat, None, idx_e);
+        let loop_body = b.block(&[s_let], None);
+        let lp = b.loop_(loop_body);
+        b.mark_for_indices(lp, i_pat, col);
+        let s_lp = b.semi(lp);
+        let root = b.block(&[s_lp], None);
+
+        let view = b.view(owner_elided, root);
+        let c = checked(&fx, &b, owner_elided, root);
+        assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+        assert!(c.is_bounds_elided(idx_e), "col[i] inside for-indices must be bounds-elided");
+
+        let body = lower(&view, &c, &Plain, heap()).expect("body lowers");
+        blaze_body::verify(&body).expect("lowered body with StmtKind::Assume must verify");
+        let bv = body.view();
+        let mut bounds_asserts = 0usize;
+        let mut assumes = 0usize;
+        for s in 0..bv.stmts() {
+            match bv.stmt(Stmt(s)).expect("stmt").kind {
+                StmtKind::Assert { kind: AssertKind::Bounds, .. } => bounds_asserts += 1,
+                StmtKind::Assume(_) => assumes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(bounds_asserts, 0, "for-indices elided indexing must emit 0 AssertKind::Bounds");
+        assert_eq!(assumes, 1, "for-indices elided indexing must emit 1 StmtKind::Assume");
+    }
+
+    // 2. Control (Rule 23): `for i in col.indices() { let _x = other[i]; }` -> 1 `AssertKind::Bounds`, 0 `StmtKind::Assume`.
+    {
+        let mut b = Bb::new();
+        let col = b.param("col");
+        let other = b.param("other");
+        let i_pat = b.param("i");
+        let other_e = b.local(other);
+        let i_e = b.local(i_pat);
+        let idx_e = b.index(other_e, i_e);
+        let x_pat = b.bind("x");
+        let s_let = b.let_(x_pat, None, idx_e);
+        let loop_body = b.block(&[s_let], None);
+        let lp = b.loop_(loop_body);
+        b.mark_for_indices(lp, i_pat, col);
+        let s_lp = b.semi(lp);
+        let root = b.block(&[s_lp], None);
+
+        let view = b.view(owner_control, root);
+        let c = checked(&fx, &b, owner_control, root);
+        assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+        assert!(!c.is_bounds_elided(idx_e), "other[i] must NOT be bounds-elided");
+
+        let body = lower(&view, &c, &Plain, heap()).expect("body lowers");
+        blaze_body::verify(&body).expect("control body must verify");
+        let bv = body.view();
+        let mut bounds_asserts = 0usize;
+        let mut assumes = 0usize;
+        for s in 0..bv.stmts() {
+            match bv.stmt(Stmt(s)).expect("stmt").kind {
+                StmtKind::Assert { kind: AssertKind::Bounds, .. } => bounds_asserts += 1,
+                StmtKind::Assume(_) => assumes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(bounds_asserts, 1, "control: unguarded other[i] must emit 1 AssertKind::Bounds");
+        assert_eq!(assumes, 0, "control: unguarded other[i] must emit 0 StmtKind::Assume");
     }
 }
 

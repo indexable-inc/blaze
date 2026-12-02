@@ -401,10 +401,12 @@ pub fn copy_ty_into(
     usize::try_from(root.0).ok().and_then(|at| mapped.get(at).copied().flatten())
 }
 
-/// One field's display name and accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`).
+/// One field's display name, accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`), and
+/// formatted concrete type name (e.g. `"u32"`, `"&str"`, `"Point"`).
 struct FieldSpec<'a> {
     name: AString<'a>,
     access: AString<'a>,
+    ty_name: AString<'a>,
 }
 
 /// Structural or nominal aggregate identity (after peeling one `&` / `&mut`).
@@ -953,12 +955,213 @@ enum IterKind<'a> {
     NotIterable(&'static str),
 }
 
+/// Escapes `s` for inclusion inside a Rust double-quoted string literal (without outer quotes).
+fn write_str_lit_escaped(out: &mut AString<'_>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Writes a field accessor token (`0`, `1` for tuples/tuple-structs; identifier or `r#kw` for
+/// named fields).
+fn write_field_accessor(out: &mut AString<'_>, access: &str) {
+    if access.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        out.push_str(access);
+    } else {
+        write_rust_ident(out, access);
+    }
+}
+
+/// Iteratively formats a [`PTy`] into a human-readable type name string (e.g. `"u32"`, `"&str"`,
+/// `"Point"`, `"(u32, i64)"`, `"{ a: u32, b: bool }"`), substituting `PNode::Param(i)` from
+/// `param_names` when formatting fields of an instantiated generic struct.
+fn format_pty_name<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    root: PTy,
+    param_names: &[AString<'_>],
+    body_spell: Option<&Spelling<'_>>,
+    out: &mut AString<'_>,
+    alloc: Alloc<'_>,
+) {
+    enum FmtOp<'s> {
+        Ty(PTy),
+        Text(&'s str),
+    }
+    let mut stack: AVec<'_, FmtOp<'_>> = OwnVec::with_capacity_in(16, alloc);
+    stack.push(FmtOp::Ty(root));
+    let mut steps = 0usize;
+    while let Some(op) = stack.pop() {
+        steps += 1;
+        if steps > MAX_TY_WALK {
+            out.push_str("...");
+            break;
+        }
+        match op {
+            FmtOp::Text(s) => out.push_str(s),
+            FmtOp::Ty(ty) => match tys.get(ty) {
+                Some(PNode::Bool) => out.push_str("bool"),
+                Some(PNode::Char) => out.push_str("char"),
+                Some(PNode::Str) => out.push_str("str"),
+                Some(PNode::Never) => out.push('!'),
+                Some(PNode::Int(i)) => out.push_str(match i {
+                    tc::IntTy::Isize => "isize",
+                    tc::IntTy::I8 => "i8",
+                    tc::IntTy::I16 => "i16",
+                    tc::IntTy::I32 => "i32",
+                    tc::IntTy::I64 => "i64",
+                    tc::IntTy::I128 => "i128",
+                }),
+                Some(PNode::Uint(u)) => out.push_str(match u {
+                    tc::UintTy::Usize => "usize",
+                    tc::UintTy::U8 => "u8",
+                    tc::UintTy::U16 => "u16",
+                    tc::UintTy::U32 => "u32",
+                    tc::UintTy::U64 => "u64",
+                    tc::UintTy::U128 => "u128",
+                }),
+                Some(PNode::Float(f)) => out.push_str(match f {
+                    tc::FloatTy::F16 => "f16",
+                    tc::FloatTy::F32 => "f32",
+                    tc::FloatTy::F64 => "f64",
+                    tc::FloatTy::F128 => "f128",
+                }),
+                Some(PNode::Ref(Mutbl::Not, inner)) => {
+                    out.push('&');
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ref(Mutbl::Mut, inner)) => {
+                    out.push_str("&mut ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ptr(Mutbl::Not, inner)) => {
+                    out.push_str("*const ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ptr(Mutbl::Mut, inner)) => {
+                    out.push_str("*mut ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Slice(inner)) => {
+                    out.push('[');
+                    stack.push(FmtOp::Text("]"));
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Array(elem, len)) => {
+                    out.push('[');
+                    stack.push(FmtOp::Text("]"));
+                    stack.push(FmtOp::Ty(*len));
+                    stack.push(FmtOp::Text("; "));
+                    stack.push(FmtOp::Ty(*elem));
+                }
+                Some(PNode::ConstValue { bits, .. }) => {
+                    let _ = write!(out, "{bits}");
+                }
+                Some(PNode::Tuple(l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    if elems.is_empty() {
+                        out.push_str("()");
+                    } else {
+                        out.push('(');
+                        stack.push(FmtOp::Text(")"));
+                        if elems.len() == 1 {
+                            stack.push(FmtOp::Text(","));
+                        }
+                        for (i, &e) in elems.iter().enumerate().rev() {
+                            stack.push(FmtOp::Ty(e));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Record(schema, l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    let names = tys
+                        .record_names(*schema)
+                        .or_else(|| r.store.tys.view().record_names(*schema))
+                        .unwrap_or(&[]);
+                    if elems.is_empty() {
+                        out.push_str("{}");
+                    } else {
+                        out.push_str("{ ");
+                        stack.push(FmtOp::Text(" }"));
+                        for (i, (&nm, &e)) in names.iter().zip(elems.iter()).enumerate().rev() {
+                            stack.push(FmtOp::Ty(e));
+                            stack.push(FmtOp::Text(": "));
+                            let nm_str = r
+                                .store
+                                .maps
+                                .record_field_name(nm)
+                                .or_else(|| body_spell.and_then(|s| s.get(nm).ok()))
+                                .unwrap_or("_");
+                            stack.push(FmtOp::Text(nm_str));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Union(l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    for (i, &e) in elems.iter().enumerate().rev() {
+                        stack.push(FmtOp::Ty(e));
+                        if i > 0 {
+                            stack.push(FmtOp::Text(" | "));
+                        }
+                    }
+                }
+                Some(PNode::Adt(k, l)) => {
+                    let name = r
+                        .keys
+                        .library_in(r.names, *k)
+                        .and_then(|lib| r.names.name_of(lib))
+                        .unwrap_or("_");
+                    out.push_str(name);
+                    let args = tys.list(*l).unwrap_or(&[]);
+                    if !args.is_empty() {
+                        out.push('<');
+                        stack.push(FmtOp::Text(">"));
+                        for (i, &a) in args.iter().enumerate().rev() {
+                            stack.push(FmtOp::Ty(a));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Param(i)) => {
+                    if let Some(p) = usize::try_from(*i).ok().and_then(|ix| param_names.get(ix)) {
+                        out.push_str(p.as_str());
+                    } else {
+                        let _ = write!(out, "T{i}");
+                    }
+                }
+                _ => out.push('_'),
+            },
+        }
+    }
+}
+
 /// Intermediate step of [`extract_fields`]: either resolved without mutating `Records`, or an ADT
 /// whose definition must be ensured/inspected via `&mut Records` after dropping any `PTys` view
 /// borrowing `&r.store.tys`.
 enum FieldStep<'a> {
     Done(IterKind<'a>),
-    Adt { ref_mutbl: Option<tc::Mutbl>, inner: PTy, adt_key: tc::ItemKey },
+    Adt {
+        ref_mutbl: Option<tc::Mutbl>,
+        inner: PTy,
+        adt_key: tc::ItemKey,
+        adt_arg_names: AVec<'a, AString<'a>>,
+    },
 }
 
 /// Resolves non-ADT field metadata using only a shared `&Records` borrow so callers holding a
@@ -980,7 +1183,7 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
     };
     match *node {
         PNode::Param(_) => FieldStep::Done(IterKind::Generic),
-        PNode::Record(schema, _) => {
+        PNode::Record(schema, elem_list) => {
             let names = match tys.record_names(schema) {
                 Some(n) => n,
                 None => match r.store.tys.view().record_names(schema) {
@@ -992,8 +1195,9 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                     }
                 },
             };
+            let elem_tys = tys.list(elem_list).unwrap_or(&[]);
             let mut fields: AVec<'a, FieldSpec<'a>> = OwnVec::with_capacity_in(names.len(), alloc);
-            for &nm in names {
+            for (idx, &nm) in names.iter().enumerate() {
                 let text = match r.store.maps.record_field_name(nm) {
                     Some(t) => t,
                     None => match body_spell.get(nm) {
@@ -1009,23 +1213,45 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                 name.push_str(text);
                 let mut access = OwnString::with_capacity_in(text.len(), alloc);
                 access.push_str(text);
-                fields.push(FieldSpec { name, access });
+                let mut ty_name = OwnString::new_in(alloc);
+                if let Some(&elem_ty) = elem_tys.get(idx) {
+                    format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name, alloc);
+                } else {
+                    ty_name.push('_');
+                }
+                fields.push(FieldSpec { name, access, ty_name });
             }
             FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
         }
         PNode::Tuple(elems) => {
             let count = usize::try_from(elems.len).unwrap_or(0);
+            let elem_tys = tys.list(elems).unwrap_or(&[]);
             let mut fields: AVec<'a, FieldSpec<'a>> = OwnVec::with_capacity_in(count, alloc);
             for idx in 0..count {
                 let mut name = OwnString::new_in(alloc);
                 let _ = write!(name, "{idx}");
                 let mut access = OwnString::new_in(alloc);
                 let _ = write!(access, "{idx}");
-                fields.push(FieldSpec { name, access });
+                let mut ty_name = OwnString::new_in(alloc);
+                if let Some(&elem_ty) = elem_tys.get(idx) {
+                    format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name, alloc);
+                } else {
+                    ty_name.push('_');
+                }
+                fields.push(FieldSpec { name, access, ty_name });
             }
             FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
         }
-        PNode::Adt(adt_key, _) => FieldStep::Adt { ref_mutbl, inner, adt_key },
+        PNode::Adt(adt_key, adt_args) => {
+            let args = tys.list(adt_args).unwrap_or(&[]);
+            let mut adt_arg_names: AVec<'a, AString<'a>> = OwnVec::with_capacity_in(args.len(), alloc);
+            for &arg_ty in args {
+                let mut s = OwnString::new_in(alloc);
+                format_pty_name(r, tys, arg_ty, &[], Some(body_spell), &mut s, alloc);
+                adt_arg_names.push(s);
+            }
+            FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names }
+        }
         _ => FieldStep::Done(IterKind::NotIterable(
             "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
         )),
@@ -1038,6 +1264,7 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     ref_mutbl: Option<tc::Mutbl>,
     inner: PTy,
     adt_key: tc::ItemKey,
+    adt_arg_names: &[AString<'a>],
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
     if !r.store.adts.contains_key(&adt_key) {
@@ -1069,6 +1296,7 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
         return IterKind::NotIterable("struct field range is out of bounds");
     };
+    let store_tys = r.store.tys.view();
     match variant.ctor {
         tc::CtorKind::Unit => IterKind::Concrete {
             shape: AggShape::Struct(adt_key),
@@ -1078,12 +1306,14 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
         tc::CtorKind::Tuple => {
             let mut fields: AVec<'a, FieldSpec<'a>> =
                 OwnVec::with_capacity_in(adt_fields.len(), alloc);
-            for idx in 0..adt_fields.len() {
+            for (idx, f) in adt_fields.iter().enumerate() {
                 let mut name = OwnString::new_in(alloc);
                 let _ = write!(name, "{idx}");
                 let mut access = OwnString::new_in(alloc);
                 let _ = write!(access, "{idx}");
-                fields.push(FieldSpec { name, access });
+                let mut ty_name = OwnString::new_in(alloc);
+                format_pty_name(r, store_tys, f.ty, adt_arg_names, None, &mut ty_name, alloc);
+                fields.push(FieldSpec { name, access, ty_name });
             }
             IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
         }
@@ -1111,7 +1341,9 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                 name.push_str(text);
                 let mut access = OwnString::with_capacity_in(text.len(), alloc);
                 access.push_str(text);
-                fields.push(FieldSpec { name, access });
+                let mut ty_name = OwnString::new_in(alloc);
+                format_pty_name(r, store_tys, f.ty, adt_arg_names, Some(&head_spell), &mut ty_name, alloc);
+                fields.push(FieldSpec { name, access, ty_name });
             }
             IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
         }
@@ -1128,8 +1360,8 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
 ) -> IterKind<'a> {
     match extract_fields_step(r, tys, ty, body_spell, alloc) {
         FieldStep::Done(res) => res,
-        FieldStep::Adt { ref_mutbl, inner, adt_key } => {
-            extract_adt_fields(r, ref_mutbl, inner, adt_key, alloc)
+        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names } => {
+            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, alloc)
         }
     }
 }
@@ -1809,78 +2041,91 @@ fn render_variants_unrolled<'a>(
     Ok(out)
 }
 
-/// Which field metadata slot a `fields::<T>()` pattern binds.
+/// Which field metadata slot a `fields::<T>()` / `fields_of::<T>()` pattern binds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TypeFieldKind {
     Name,
     Index,
     Offset,
+    TyName,
 }
 
-/// One parsed binding from a `fields::<T>()` pattern.
+/// One parsed binding from a `fields::<T>()` / `fields_of::<T>()` pattern.
 struct TypeFieldBind<'v> {
     kind: TypeFieldKind,
     pat_src: &'v str,
 }
 
-/// Parsed loop pattern of `inline for pat in fields::<T>() { body }`.
+/// Parsed loop pattern of `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }`.
 enum FieldsMetaPat<'v, 'a> {
     Wild,
-    Descriptor(&'v str),
+    Descriptor { pat_src: &'v str, bound_pat: Option<tc::PatId> },
     Fields(AVec<'a, TypeFieldBind<'v>>),
 }
 
-/// Parses the loop pattern of `inline for pat in fields::<T>() { body }`.
+/// Parses the loop pattern of `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }`.
 fn parse_fields_meta_pat<'v, 'a>(
     view: &blaze_lower::View<'v>,
     pat: tc::PatId,
     alloc: Alloc<'a>,
 ) -> Result<FieldsMetaPat<'v, 'a>, &'static str> {
-    match view.pat(pat).map_err(|_| "could not read `fields::<T>()` pattern")? {
+    match view.pat(pat).map_err(|_| "could not read `fields_of::<T>()` pattern")? {
         blaze_lower::Pat::Wild => Ok(FieldsMetaPat::Wild),
+        blaze_lower::Pat::Bind { .. } => {
+            let pat_src = view
+                .pat_range(pat)
+                .ok()
+                .and_then(|r| view.text_at(r).ok())
+                .ok_or("could not slice `fields_of::<T>()` pattern")?;
+            Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: Some(pat) })
+        }
         blaze_lower::Pat::Record { fields, .. } => {
-            let rows = view.rows(fields).map_err(|_| "could not read record pattern in `fields::<T>()`")?;
+            let rows = view.rows(fields).map_err(|_| "could not read record pattern in `fields_of::<T>()`")?;
             let mut binds: AVec<'a, TypeFieldBind<'v>> = OwnVec::with_capacity_in(rows.len(), alloc);
             for &row in rows {
                 let fp = blaze_lower::FieldPat::decode(row)
-                    .map_err(|_| "could not decode field pattern in `fields::<T>()`")?;
+                    .map_err(|_| "could not decode field pattern in `fields_of::<T>()`")?;
                 let field_name = view
                     .name_text(fp.name)
-                    .map_err(|_| "could not read field pattern name in `fields::<T>()`")?;
+                    .map_err(|_| "could not read field pattern name in `fields_of::<T>()`")?;
                 let pat_range = view
                     .pat_range(fp.pat)
-                    .map_err(|_| "could not read field binding range in `fields::<T>()`")?;
+                    .map_err(|_| "could not read field binding range in `fields_of::<T>()`")?;
                 let pat_src = view
                     .text_at(pat_range)
-                    .map_err(|_| "could not slice field binding in `fields::<T>()`")?;
+                    .map_err(|_| "could not slice field binding in `fields_of::<T>()`")?;
                 let kind = match field_name {
                     "name" => TypeFieldKind::Name,
                     "index" => TypeFieldKind::Index,
                     "offset" => TypeFieldKind::Offset,
-                    _ => return Err("`fields::<T>()` record patterns only support `name`, `index`, and `offset`"),
+                    "ty_name" => TypeFieldKind::TyName,
+                    _ => return Err("`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, and `ty_name`"),
                 };
                 binds.push(TypeFieldBind { kind, pat_src });
             }
             Ok(FieldsMetaPat::Fields(binds))
         }
         blaze_lower::Pat::Tuple { elems, rest: None } => {
-            let ids = view.ids(elems).map_err(|_| "could not read tuple pattern in `fields::<T>()`")?;
+            let ids = view.ids(elems).map_err(|_| "could not read tuple pattern in `fields_of::<T>()`")?;
             let spec: &[TypeFieldKind] = match ids.len() {
                 2 => &[TypeFieldKind::Name, TypeFieldKind::Offset],
                 3 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset],
+                4 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset, TypeFieldKind::TyName],
                 _ => {
                     let pat_src = view
                         .pat_range(pat)
                         .ok()
                         .and_then(|r| view.text_at(r).ok())
-                        .ok_or("could not slice `fields::<T>()` pattern")?;
-                    return Ok(FieldsMetaPat::Descriptor(pat_src));
+                        .ok_or("could not slice `fields_of::<T>()` pattern")?;
+                    return Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None });
                 }
             };
             let mut binds: AVec<'a, TypeFieldBind<'v>> = OwnVec::with_capacity_in(ids.len(), alloc);
             for (&id, &kind) in ids.iter().zip(spec.iter()) {
                 let (_, pat_src) = slice_pat_elem(view, id)
-                    .map_err(|_| "could not slice tuple element in `fields::<T>()` pattern")?;
+                    .map_err(|_| "could not slice tuple element in `fields_of::<T>()` pattern")?;
                 binds.push(TypeFieldBind { kind, pat_src });
             }
             Ok(FieldsMetaPat::Fields(binds))
@@ -1890,14 +2135,106 @@ fn parse_fields_meta_pat<'v, 'a>(
                 .pat_range(pat)
                 .ok()
                 .and_then(|r| view.text_at(r).ok())
-                .ok_or("could not slice `fields::<T>()` pattern")?;
-            Ok(FieldsMetaPat::Descriptor(pat_src))
+                .ok_or("could not slice `fields_of::<T>()` pattern")?;
+            Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None })
         }
     }
 }
 
-/// Formats one type-level `inline for pat in fields::<T>() { body }` into straight-line blocks
-/// binding `{ name, index, offset }` (using `builtin # offset_of(T, field)`).
+/// Collects relative `(start, end)` byte spans inside `body_sr` for every `.[f]` suffix of an
+/// `Expr::ReflectedField { base, field }` inside `body` whose `field` resolves to `bound_pat`.
+fn collect_reflected_field_spans<'a>(
+    view: &blaze_lower::View<'_>,
+    body_sr: blaze_lower::Range,
+    bound_pat: tc::PatId,
+    alloc: Alloc<'a>,
+) -> AVec<'a, (usize, usize)> {
+    let mut spans: AVec<'a, (usize, usize)> = OwnVec::new_in(alloc);
+    for raw_id in 0..view.exprs.len() {
+        let Ok(id_u32) = u32::try_from(raw_id) else { break };
+        let expr_id = tc::ExprId(id_u32);
+        let Ok(blaze_lower::Expr::ReflectedField { base, field }) = view.expr(expr_id) else {
+            continue;
+        };
+        let mut cur = field;
+        let mut local_pat = None;
+        for _ in 0..16 {
+            match view.expr(cur) {
+                Ok(blaze_lower::Expr::Paren(inner)) => cur = inner,
+                Ok(blaze_lower::Expr::Local { pat, .. }) => {
+                    local_pat = Some(pat);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if local_pat != Some(bound_pat) {
+            continue;
+        }
+        let Ok(expr_sr) = view.expr_range(expr_id).ok().and_then(|r| view.site(r).ok()).ok_or(()) else {
+            continue;
+        };
+        let Ok(base_sr) = view.expr_range(base).ok().and_then(|r| view.site(r).ok()).ok_or(()) else {
+            continue;
+        };
+        if expr_sr.start >= body_sr.start
+            && expr_sr.end <= body_sr.end
+            && base_sr.end >= body_sr.start
+            && base_sr.end <= expr_sr.end
+        {
+            let rel_start = usize::try_from(base_sr.end - body_sr.start).unwrap_or(0);
+            let rel_end = usize::try_from(expr_sr.end - body_sr.start).unwrap_or(0);
+            spans.push((rel_start, rel_end));
+        }
+    }
+    spans.sort_unstable_by_key(|&(s, _)| s);
+    spans
+}
+
+/// Appends `body_src` to `out`, rewriting every recorded `.[f]` suffix span to direct field access
+/// `.access` (inserting a space before `.` if a tuple index immediately follows a digit so
+/// `x.0.[f]` -> `x.0 .1` never fuses into a float literal).
+fn write_body_with_reflected_fields(
+    out: &mut AString<'_>,
+    body_src: &str,
+    reflected_spans: &[(usize, usize)],
+    access: &str,
+) {
+    if reflected_spans.is_empty() {
+        out.push_str(body_src);
+        return;
+    }
+    let is_tuple_index = access.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let mut cursor = 0usize;
+    for &(rel_start, rel_end) in reflected_spans {
+        if rel_start < cursor || rel_start > rel_end || rel_end > body_src.len() {
+            continue;
+        }
+        if let Some(prefix) = body_src.get(cursor..rel_start) {
+            out.push_str(prefix);
+        }
+        if is_tuple_index
+            && body_src
+                .get(..rel_start)
+                .and_then(|s| s.as_bytes().last())
+                .is_some_and(u8::is_ascii_digit)
+        {
+            out.push(' ');
+        }
+        out.push('.');
+        write_field_accessor(out, access);
+        cursor = rel_end;
+    }
+    if let Some(tail) = body_src.get(cursor..) {
+        out.push_str(tail);
+    }
+}
+
+/// Formats one type-level `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }` into straight-line blocks binding
+/// `{ name, index, offset, ty_name }` (using `builtin # offset_of(T, field)`) and rewriting
+/// `x.[f]` (including `&x.[f]`, `&mut x.[f]`, `x.[f] = ...`, `x.0.[f]`) to direct field access
+/// `x.<field>`.
 fn render_fields_unrolled<'a>(
     view: &blaze_lower::View<'_>,
     site: InlineForSite,
@@ -1910,12 +2247,22 @@ fn render_fields_unrolled<'a>(
         .type_range(ty_arg)
         .ok()
         .and_then(|r| view.text_at(r).ok())
-        .ok_or("could not slice type argument of `fields::<T>()`")?;
-    let body_src = view
+        .ok_or("could not slice type argument of `fields_of::<T>()`")?;
+    let body_br = view
         .expr_range(site.body)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or("could not slice body of `inline for .. in fields::<T>()`")?;
+        .map_err(|_| "could not read body range of `for const .. in fields_of::<T>()`")?;
+    let body_sr = view
+        .site(body_br)
+        .map_err(|_| "could not resolve body site of `for const .. in fields_of::<T>()`")?;
+    let body_src = view
+        .text_at(body_br)
+        .map_err(|_| "could not slice body of `for const .. in fields_of::<T>()`")?;
+    let reflected_spans = match &pat {
+        FieldsMetaPat::Descriptor { bound_pat: Some(bound_pat), .. } => {
+            collect_reflected_field_spans(view, body_sr, *bound_pat, alloc)
+        }
+        _ => OwnVec::new_in(alloc),
+    };
     let mut out = OwnString::new_in(alloc);
     if fields.is_empty() {
         out.push_str("{}");
@@ -1926,36 +2273,42 @@ fn render_fields_unrolled<'a>(
         out.push_str(" { ");
         match &pat {
             FieldsMetaPat::Wild => {}
-            FieldsMetaPat::Descriptor(pat_src) => {
-                let _ = write!(
-                    out,
-                    "let {pat_src} = {{ name: \"{}\", index: {idx}usize, offset: builtin # offset_of({ty_src}, {}) }}; ",
-                    field.name.as_str(),
-                    field.access.as_str()
-                );
+            FieldsMetaPat::Descriptor { pat_src, .. } => {
+                let _ = write!(out, "let {pat_src} = {{ name: \"");
+                write_str_lit_escaped(&mut out, field.name.as_str());
+                let _ = write!(out, "\", index: {idx}usize, offset: builtin # offset_of({ty_src}, ");
+                write_field_accessor(&mut out, field.access.as_str());
+                out.push_str("), ty_name: \"");
+                write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                out.push_str("\" }; ");
             }
             FieldsMetaPat::Fields(binds) => {
                 for b in binds.iter() {
                     match b.kind {
                         TypeFieldKind::Name => {
-                            let _ = write!(out, "let {}: &'static str = \"{}\"; ", b.pat_src, field.name.as_str());
+                            let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
+                            write_str_lit_escaped(&mut out, field.name.as_str());
+                            out.push_str("\"; ");
                         }
                         TypeFieldKind::Index => {
                             let _ = write!(out, "let {}: usize = {idx}usize; ", b.pat_src);
                         }
                         TypeFieldKind::Offset => {
-                            let _ = write!(
-                                out,
-                                "let {}: usize = builtin # offset_of({ty_src}, {}); ",
-                                b.pat_src,
-                                field.access.as_str()
-                            );
+                            let _ = write!(out, "let {}: usize = builtin # offset_of({ty_src}, ", b.pat_src);
+                            write_field_accessor(&mut out, field.access.as_str());
+                            out.push_str("); ");
+                        }
+                        TypeFieldKind::TyName => {
+                            let _ = write!(out, "let {}: &'static str = \"", b.pat_src);
+                            write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                            out.push_str("\"; ");
                         }
                     }
                 }
             }
         }
-        let _ = write!(out, "{body_src} }}");
+        write_body_with_reflected_fields(&mut out, body_src, &reflected_spans, field.access.as_str());
+        out.push_str(" }");
     }
     out.push_str(" }");
     Ok(out)
@@ -2332,8 +2685,8 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                     };
                     let field_res = match field_step {
                         FieldStep::Done(res) => res,
-                        FieldStep::Adt { ref_mutbl, inner, adt_key } => {
-                            extract_adt_fields(r, ref_mutbl, inner, adt_key, alloc)
+                        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names } => {
+                            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, alloc)
                         }
                     };
                     match field_res {
@@ -3703,7 +4056,9 @@ mod tests {
         n.push_str(name);
         let mut a = OwnString::with_capacity_in(name.len(), alloc);
         a.push_str(name);
-        FieldSpec { name: n, access: a }
+        let mut t = OwnString::with_capacity_in(3, alloc);
+        t.push_str("u32");
+        FieldSpec { name: n, access: a, ty_name: t }
     }
 
     const NEW_FRONT: NewFront<'static> = NewFront {
@@ -4634,5 +4989,361 @@ pub extern \"C\" fn main() -> i32 {
         for src in cases {
             assert!(run_zip(src).is_err(), "expected enum reflection error for:\n{src}");
         }
+    }
+
+    #[test]
+    fn fields_of_lowers_and_renders_with_reflected_field_rewrites() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let src = "fn demo<T>(x: &mut T, p: &(T, u32), arr: &[u32; 2]) {
+    for const f in fields_of::<T>() {
+        let _ = (f.name, f.index, f.offset, f.ty_name);
+        let _ = &x.[f];
+        let _ = &mut x.[f];
+        x.[f] = arr[0];
+        let _ = p.0.[f];
+    }
+    for const { name, index, offset, ty_name } in bstd::reflect::fields_of::<T>() {
+        let _ = (name, index, offset, ty_name);
+    }
+}";
+        let mut cfg = NoCfg;
+        let mut values = NoModule;
+        let Ok(lowered) = blaze_lower::lower_body_with_extensions(
+            src,
+            Edition::E2024,
+            parser::Extensions::RECORDS,
+            &mut cfg,
+            &mut values,
+            alloc,
+        ) else {
+            assert!(false, "lower_body_with_extensions failed");
+            return;
+        };
+        let view = lowered.view();
+        let mut tys = PortableTys::new_in(alloc);
+        let mut dt = DummyTypes;
+        let Ok(tb) = to_typeck(&view, ItemKey(1), &mut tys, &mut dt, alloc) else {
+            assert!(false, "to_typeck failed");
+            return;
+        };
+        assert_eq!(tb.inline_fors.len(), 2);
+
+        let mk = |name: &str, access: &str, ty_name: &str| {
+            let mut n = OwnString::with_capacity_in(name.len(), alloc);
+            n.push_str(name);
+            let mut a = OwnString::with_capacity_in(access.len(), alloc);
+            a.push_str(access);
+            let mut t = OwnString::with_capacity_in(ty_name.len(), alloc);
+            t.push_str(ty_name);
+            FieldSpec { name: n, access: a, ty_name: t }
+        };
+
+        // 1. Named struct fields: `x.[f]` -> `x.hp`, `p.0.[f]` -> `p.0.hp`, `arr[0]` untouched.
+        let mut named_fields = OwnVec::with_capacity_in(2, alloc);
+        named_fields.push(mk("hp", "hp", "u32"));
+        named_fields.push(mk("mp", "mp", "i64"));
+        let site0 = tb.inline_fors[0];
+        let InlineForKind::Fields { ty_arg: ty0, .. } = site0.kind else {
+            assert!(false, "expected InlineForKind::Fields for site 0");
+            return;
+        };
+        let rendered_named = render_fields_unrolled(&view, site0, ty0, &named_fields, alloc)
+            .expect("render named fields_of");
+        assert!(rendered_named.as_str().contains("ty_name: \"u32\""), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("ty_name: \"i64\""), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("&x.hp;"), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("&mut x.hp;"), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("x.hp = arr[0];"), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("p.0.hp;"), "{rendered_named}");
+        assert!(rendered_named.as_str().contains("&mut x.mp;"), "{rendered_named}");
+        assert!(!rendered_named.as_str().contains(".["), "no leftover `.[`: {rendered_named}");
+
+        // 2. Tuple struct fields: `p.0.[f]` -> `p.0 .1` (space prevents float-token merge!).
+        let mut tuple_fields = OwnVec::with_capacity_in(2, alloc);
+        tuple_fields.push(mk("0", "0", "u32"));
+        tuple_fields.push(mk("1", "1", "bool"));
+        let rendered_tuple = render_fields_unrolled(&view, site0, ty0, &tuple_fields, alloc)
+            .expect("render tuple fields_of");
+        assert!(rendered_tuple.as_str().contains("offset_of(T, 0)"), "{rendered_tuple}");
+        assert!(rendered_tuple.as_str().contains("offset_of(T, 1)"), "{rendered_tuple}");
+        assert!(rendered_tuple.as_str().contains("x.0 = arr[0];"), "{rendered_tuple}");
+        assert!(rendered_tuple.as_str().contains("p.0 .1;"), "{rendered_tuple}");
+
+        // 3. Record pattern destructuring `{ name, index, offset, ty_name }` on `bstd::reflect::fields_of::<T>()`
+        let site1 = tb.inline_fors[1];
+        let InlineForKind::Fields { ty_arg: ty1, .. } = site1.kind else {
+            assert!(false, "expected InlineForKind::Fields for site 1");
+            return;
+        };
+        let rendered_pat = render_fields_unrolled(&view, site1, ty1, &named_fields, alloc)
+            .expect("render destructured fields_of");
+        assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"u32\";"), "{rendered_pat}");
+        assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"i64\";"), "{rendered_pat}");
+    }
+
+    #[test]
+    fn for_const_fields_of_concrete_structs_tuples_and_records_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+mod bstd {
+    pub mod reflect {
+        pub struct FieldsOf<T: ?Sized>(*const T);
+        pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+            FieldsOf(0 as *const T)
+        }
+    }
+}
+
+#[repr(C)]
+struct Point {
+    x: u32,
+    y: u32,
+}
+
+#[repr(C)]
+struct Pair(u32, u32);
+
+struct Unit;
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. Concrete named struct: read `f.name`, `f.index`, `f.offset`, `f.ty_name`, read `s.[f]`, mutate `&mut s.[f]` & `s.[f] = ...`
+    let mut p = Point { x: 10, y: 20 };
+    let mut idx_sum: usize = 0;
+    let mut off_sum: usize = 0;
+    for const f in fields_of::<Point>() {
+        idx_sum = idx_sum + f.index;
+        off_sum = off_sum + f.offset;
+        if f.index == 0 && str_eq(f.name, \"x\") && str_eq(f.ty_name, \"u32\") {
+            score = score + 1;
+        }
+        if f.index == 1 && str_eq(f.name, \"y\") && str_eq(f.ty_name, \"u32\") {
+            score = score + 2;
+        }
+        let r: &mut u32 = &mut p.[f];
+        *r = *r + 5;
+    }
+    // idx_sum = 0+1 = 1, off_sum = 0+4 = 4, p = {15, 25}
+    if idx_sum == 1 { score = score + 4; }
+    if off_sum == 4 { score = score + 8; }
+    // Read via `p.[f]`: 15 + 25 = 40
+    let mut p_sum: u32 = 0;
+    for const f in bstd::reflect::fields_of::<Point>() {
+        p_sum = p_sum + p.[f];
+    }
+    if p_sum == 40 { score = score + 16; }
+
+    // 2. Concrete tuple struct: direct assignment `pair.[f] = ...` and reading `f.name` (\"0\", \"1\")
+    let mut pair = Pair(3, 7);
+    for const f in fields_of::<Pair>() {
+        if f.index == 0 && str_eq(f.name, \"0\") {
+            score = score + 1;
+        }
+        if f.index == 1 && str_eq(f.name, \"1\") {
+            score = score + 2;
+        }
+        pair.[f] = pair.[f] * 2;
+    }
+    // pair = (6, 14) -> sum = 20
+    if pair.0 + pair.1 == 20 { score = score + 4; }
+
+    // 3. Concrete structural record `{ a: u32, b: u32 }`
+    let mut rec = { a: 4u32, b: 9u32 };
+    let mut rec_sum: u32 = 0;
+    for const f in fields_of::<{ a: u32, b: u32 }>() {
+        rec.[f] = rec.[f] + 1;
+        rec_sum = rec_sum + rec.[f];
+    }
+    // (5 + 10) = 15
+    if rec_sum == 15 { score = score + 8; }
+
+    // 4. Zero-field unit struct loops 0 times cleanly
+    let mut unit_iters: u32 = 0;
+    for const _f in fields_of::<Unit>() {
+        unit_iters = unit_iters + 1;
+    }
+    if unit_iters == 0 { score = score + 16; }
+
+    // Total: (1+2+4+8+16) + (1+2+4) + 8 + 16 = 31 + 7 + 8 + 16 = 62
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(62)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn for_const_fields_of_generic_codec_and_drop_with_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_len(s: &'static str) -> u32 {
+    unsafe { StrWide { s }.parts.len as u32 }
+}
+
+trait Encode {
+    fn encode(&self, acc: &mut u32);
+}
+
+impl Encode for u32 {
+    fn encode(&self, acc: &mut u32) {
+        *acc = *acc + *self;
+    }
+}
+
+struct Tag(u32);
+
+impl Encode for Tag {
+    fn encode(&self, acc: &mut u32) {
+        *acc = *acc + self.0 * 10;
+    }
+}
+
+trait DropWith {
+    fn drop_with(&mut self, freed: &mut u32);
+}
+
+// Non-Copy owned handle proving `for const f in fields_of::<T>()` works for generic `DropWith`!
+struct Handle(u32);
+
+impl DropWith for Handle {
+    fn drop_with(&mut self, freed: &mut u32) {
+        *freed = *freed + self.0;
+        self.0 = 0;
+    }
+}
+
+struct Header {
+    magic: u32,
+    tag: Tag,
+}
+
+struct Packet(u32, Tag, u32);
+
+struct Wrap<U> {
+    inner: U,
+    extra: u32,
+}
+
+struct Session {
+    rx: Handle,
+    tx: Handle,
+}
+
+struct PairHandles(Handle, Handle);
+
+struct Inner {
+    a: u32,
+    b: u32,
+}
+
+struct Outer {
+    left: Inner,
+    right: Inner,
+}
+
+// Generic struct encoder using `for const f in fields_of::<T>()` + `f.name` + `f.index` + `&x.[f]`!
+fn generic_encode<T>(x: &T) -> u32 {
+    let mut acc: u32 = 0;
+    for const f in fields_of::<T>() {
+        acc = acc + str_len(f.name) + (f.index as u32);
+        (&x.[f]).encode(&mut acc);
+    }
+    acc
+}
+
+// Generic `DropWith` over arbitrary structs via `for const f in fields_of::<T>()` + `x.[f]`!
+fn generic_drop_with<T>(x: &mut T, freed: &mut u32) {
+    for const f in fields_of::<T>() {
+        x.[f].drop_with(freed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. Generic encode over named struct `Header`:
+    //    field 0 \"magic\" (len 5, idx 0, val 3) -> 8
+    //    field 1 \"tag\"   (len 3, idx 1, val 2*10=20) -> 24
+    //    total = 32
+    let h = Header { magic: 3, tag: Tag(2) };
+    if generic_encode(&h) == 32 { score = score + 10; }
+
+    // 2. Generic encode over tuple struct `Packet`:
+    //    field 0 \"0\" (len 1, idx 0, val 4) -> 5
+    //    field 1 \"1\" (len 1, idx 1, val 1*10=10) -> 12
+    //    field 2 \"2\" (len 1, idx 2, val 6) -> 9
+    //    total = 26
+    let pkt = Packet(4, Tag(1), 6);
+    if generic_encode(&pkt) == 26 { score = score + 20; }
+
+    // 3. Generic encode over instantiated generic struct `Wrap<u32>`:
+    //    field 0 \"inner\" (len 5, idx 0, val 7) -> 12
+    //    field 1 \"extra\" (len 5, idx 1, val 8) -> 14
+    //    total = 26
+    let w = Wrap { inner: 7u32, extra: 8u32 };
+    if generic_encode(&w) == 26 { score = score + 30; }
+
+    // 4. Generic encode over structural record `{ hp: u32, mp: u32 }`:
+    //    field 0 \"hp\" (len 2, idx 0, val 5) -> 7
+    //    field 1 \"mp\" (len 2, idx 1, val 9) -> 12
+    //    total = 19
+    let rec = { hp: 5u32, mp: 9u32 };
+    if generic_encode(&rec) == 19 { score = score + 15; }
+
+    // 5. Generic `DropWith` over two distinct non-Copy struct types (named & tuple):
+    let mut freed: u32 = 0;
+    let mut sess = Session { rx: Handle(11), tx: Handle(13) };
+    let mut ph = PairHandles(Handle(5), Handle(7));
+    generic_drop_with(&mut sess, &mut freed);
+    generic_drop_with(&mut ph, &mut freed);
+    // freed = 11+13+5+7 = 36, all handles zeroed
+    if freed == 36 && sess.rx.0 == 0 && sess.tx.0 == 0 && ph.0.0 == 0 && ph.1.0 == 0 {
+        score = score + 25;
+    }
+
+    // 6. Nested `for const` loops with chained `outer.[f].[g]`:
+    let outer = Outer { left: Inner { a: 1, b: 2 }, right: Inner { a: 3, b: 4 } };
+    let mut nested_sum: u32 = 0;
+    for const f in fields_of::<Outer>() {
+        for const g in fields_of::<Inner>() {
+            nested_sum = nested_sum + outer.[f].[g];
+        }
+    }
+    if nested_sum == 10 { score = score + 12; }
+
+    // Total: 10 + 20 + 30 + 15 + 25 + 12 = 112
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(112)), "unexpected result: {got:?}");
     }
 }

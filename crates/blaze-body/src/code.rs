@@ -282,6 +282,7 @@ pub mod tag {
     pub const SET_DISCRIMINANT: u16 = 24;
     pub const DEINIT: u16 = 25;
     pub const DEFER: u16 = 26;
+    pub const ASSUME: u16 = 27;
     pub const GOTO: u16 = 40;
     pub const SWITCH: u16 = 41;
     pub const CALL: u16 = 42;
@@ -579,6 +580,10 @@ pub fn encode_stmt(k: StmtKind) -> StmtWords {
         StmtKind::SetDiscriminant { place, variant } => (w.tag, w.a, w.b) = (tag::SET_DISCRIMINANT, place.0, variant),
         StmtKind::Deinit(p) => (w.tag, w.a) = (tag::DEINIT, p.0),
         StmtKind::Defer(b) => (w.tag, w.a) = (tag::DEFER, b.0),
+        StmtKind::Assume(cond) => {
+            w.tag = tag::ASSUME;
+            (w.flags, w.a) = operand_bits(cond);
+        }
         StmtKind::Goto(b) => (w.tag, w.a) = (tag::GOTO, b.0),
         StmtKind::Switch { on, cases, otherwise } => {
             w.tag = tag::SWITCH;
@@ -668,6 +673,7 @@ pub fn decode_stmt(w: StmtWords) -> Option<StmtKind> {
         tag::SET_DISCRIMINANT => StmtKind::SetDiscriminant { place: Place(w.a), variant: w.b },
         tag::DEINIT => StmtKind::Deinit(Place(w.a)),
         tag::DEFER => StmtKind::Defer(Block(w.a)),
+        tag::ASSUME => StmtKind::Assume(first(w, w.a)?),
         tag::GOTO => StmtKind::Goto(Block(w.a)),
         tag::SWITCH => StmtKind::Switch {
             on: first(w, w.a)?,

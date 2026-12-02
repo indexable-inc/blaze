@@ -77,7 +77,8 @@ pub use parser::{BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, T, Unk
 pub use parser::unescape;
 pub use crate::small_str::SmolStr;
 pub use syntax_tree::{
-    Direction, Expand, FlatTree, FlatTreeBuilder, IMAGE_LAYOUT, NodeOrToken, SyntaxText, Text,
+    Direction, Expand, FlatTree, FlatTreeBuilder, FlatTreeSink, IMAGE_LAYOUT, NodeOrToken,
+    SyntaxText, Text,
     TextRange, TextSize, TokenAtOffset, WalkEvent, api::Preorder,
 };
 

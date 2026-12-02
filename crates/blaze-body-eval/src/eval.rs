@@ -722,6 +722,12 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                 return Err(unsupported("a suspension (a coroutine's or effect's) in a constant").into());
             }
             StmtKind::Defer(_) => return Err(unsupported("`defer` in a constant").into()),
+            StmtKind::Assume(cond) => {
+                if self.int(cond)? == 0 {
+                    return Err(Refusal::Unreachable.into());
+                }
+                self.next()?;
+            }
             StmtKind::InlineAsm { .. } => return Err(unsupported("inline assembly in a constant").into()),
         }
         Ok(None)

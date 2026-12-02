@@ -126,37 +126,7 @@ pub struct MemSsaOutput<A: Allocator> {
     pub stats: MemSsaStats,
 }
 
-/// Canonical root memory object of a pointer SSA value (Rule 74 & 76).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum BaseObj {
-    /// Local stack allocation (`Op::SlotAddr`).
-    Slot(SlotId),
-    /// Immutable static / rodata / vtable (`Op::DataAddr` of `RefKind::Data` or `RefKind::Vtable`).
-    /// Never written by any valid store, bulk memory op, or call.
-    DataAddr(RefId),
-    /// Function entry parameter pointer (`Op::Param` in entry block `0`).
-    /// `is_noalias` is `true` when the entry parameter carries `ParamFactsRec::NOALIAS`.
-    Param { index: u32, is_noalias: bool },
-    /// Unknown, opaque, or potentially writable static pointer base.
-    Unknown,
-}
-
-impl BaseObj {
-    /// Returns `true` when this base object is immutable read-only data (`BaseObj::DataAddr`).
-    #[inline]
-    pub const fn is_immutable_data(self) -> bool {
-        matches!(self, BaseObj::DataAddr(_))
-    }
-
-    /// Returns the local stack slot index (`u32`) if `self` is `BaseObj::Slot`, else `NONE`.
-    #[inline]
-    pub const fn slot_id(self) -> u32 {
-        match self {
-            BaseObj::Slot(id) => id.0,
-            BaseObj::DataAddr(_) | BaseObj::Param { .. } | BaseObj::Unknown => NONE,
-        }
-    }
-}
+pub use super::alias::BaseObj;
 
 /// Decomposed memory access `(base, off, size)` with canonical root [`BaseObj`] and optional
 /// local stack-slot provenance.
@@ -714,32 +684,10 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
     }
 
     /// Returns `true` if memory accesses rooted at `a` and `b` may alias, or `false` when they
-    /// are **provably disjoint** (Rule 74 & 76).
-    ///
-    /// Disjointness proofs:
-    /// - Immutable `BaseObj::DataAddr(_)` (`RefKind::Data | RefKind::Vtable`) vs ANY store/base
-    ///   -> `false` (read-only data is never written by any valid store or call).
-    /// - `BaseObj::Slot(s1)` vs `BaseObj::Slot(s2)` with `s1 != s2` -> `false`.
-    /// - Non-escaping `BaseObj::Slot(s)` vs `Param` / `DataAddr` / `Unknown` -> `false`.
-    /// - Distinct `BaseObj::Param`s (`p1 != p2`) when at least one carries `ParamFactsRec::NOALIAS`
-    ///   -> `false`.
+    /// are **provably disjoint** (delegates to [`super::alias::may_alias_base_objs`], Rule 30).
     #[inline]
     pub fn may_alias_bases(&self, a: BaseObj, b: BaseObj) -> bool {
-        match (a, b) {
-            (BaseObj::DataAddr(_), _) | (_, BaseObj::DataAddr(_)) => false,
-            (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 == s2,
-            (BaseObj::Slot(s), BaseObj::Param { .. } | BaseObj::Unknown)
-            | (BaseObj::Param { .. } | BaseObj::Unknown, BaseObj::Slot(s)) => {
-                !self.is_non_escaping(s.0)
-            }
-            (
-                BaseObj::Param { index: p1, is_noalias: n1 },
-                BaseObj::Param { index: p2, is_noalias: n2 },
-            ) => p1 == p2 || (!n1 && !n2),
-            (BaseObj::Param { .. }, BaseObj::Unknown)
-            | (BaseObj::Unknown, BaseObj::Param { .. })
-            | (BaseObj::Unknown, BaseObj::Unknown) => true,
-        }
+        super::alias::may_alias_base_objs(a, b, |s| self.is_non_escaping(s))
     }
 
     /// Resolves `(ptr, inline_off)` to `(slot_id, exact_slot_off)` when rooted at `Op::SlotAddr`

@@ -1577,6 +1577,9 @@ pub fn analyze_body<'a>(
             | StmtKind::Terminate
             | StmtKind::Cancelled
             | StmtKind::Suspend { .. } => {}
+            StmtKind::Assume(cond) => {
+                cx.visit_operand(cond)?;
+            }
             StmtKind::Do { operand, dest, .. } => {
                 let eff_ty = cx.visit_operand(operand)?;
                 cx.walk_ty(eff_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;

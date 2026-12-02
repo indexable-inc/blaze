@@ -32,6 +32,26 @@ pub struct FieldDesc<'s> {
     pub ty: DescId,
 }
 
+/// One reflected field yielded by [`TypeDescArena::eval_fields_of`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReflectedFieldMeta<'s> {
+    /// Declared identifier of the field (`"0"`, `"1"`, ... for tuples / tuple structs).
+    pub name: &'s str,
+    /// Zero-based declaration index of the field.
+    pub index: u32,
+    /// Resolved interned type of the field.
+    pub ty: Ty,
+}
+
+const TUPLE_FIELD_NAMES: [&str; 32] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+];
+
+fn tuple_field_name(index: u32) -> Option<&'static str> {
+    usize::try_from(index).ok().and_then(|i| TUPLE_FIELD_NAMES.get(i).copied())
+}
+
 /// One node in an arena-allocated compile-time type description graph.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeDescNode<'s> {
@@ -40,6 +60,8 @@ pub enum TypeDescNode<'s> {
     /// Named field lookup on a struct or record (`FieldByName(&desc, "age")`), replacing brittle
     /// declaration-order indices.
     FieldByName { base: DescId, name: &'s str },
+    /// Positional field lookup on a tuple, tuple struct, or canonical record (`FieldByIndex(&desc, 0)`).
+    FieldByIndex { base: DescId, index: u32 },
     /// Reference `&'r T` or `&'r uniq T`.
     Ref { mutbl: Mutability, inner: DescId },
     /// Slice `[T]` (valid directly under `Ref`).
@@ -80,6 +102,8 @@ pub enum TypeDescError<'s> {
     NodeLimitExceeded,
     /// `FieldByName` target did not resolve to a struct or record containing `name`.
     FieldNotFound { field: &'s str },
+    /// `FieldByIndex` target did not have a field at `index`.
+    FieldIndexOutOfBounds { index: u32 },
     /// Bare unsized `str` or `[T]` appeared outside a `&` / `&uniq` reference.
     BareUnsized(DescId),
     /// Record construction failed (duplicate/invalid field name).
@@ -97,6 +121,9 @@ impl fmt::Display for TypeDescError<'_> {
             TypeDescError::NodeLimitExceeded => write!(f, "TypeDesc evaluation exceeded node limit"),
             TypeDescError::FieldNotFound { field } => {
                 write!(f, "TypeDesc `FieldByName`: field '{field}' not found on base type")
+            }
+            TypeDescError::FieldIndexOutOfBounds { index } => {
+                write!(f, "TypeDesc `FieldByIndex`: field index {index} out of bounds on base type")
             }
             TypeDescError::BareUnsized(id) => {
                 write!(f, "unsized `str` or `[T]` at TypeDesc node {} must appear under `&` or `&uniq`", id.0)
@@ -142,6 +169,11 @@ impl<'a, 's> TypeDescArena<'a, 's> {
     /// Named field lookup on a struct or record (`FieldByName(base, "age")`).
     pub fn field_by_name(&mut self, base: DescId, name: &'s str) -> DescId {
         self.push_node(TypeDescNode::FieldByName { base, name })
+    }
+
+    /// Positional field lookup on a tuple, tuple struct, or canonical record (`FieldByIndex(base, 0)`).
+    pub fn field_by_index(&mut self, base: DescId, index: u32) -> DescId {
+        self.push_node(TypeDescNode::FieldByIndex { base, index })
     }
 
     /// Reference `&T` or `&uniq T`.
@@ -259,6 +291,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 match node {
                     TypeDescNode::Of(_) => {}
                     TypeDescNode::FieldByName { base, .. }
+                    | TypeDescNode::FieldByIndex { base, .. }
                     | TypeDescNode::Ref { inner: base, .. }
                     | TypeDescNode::Slice(base)
                     | TypeDescNode::IntPat { base, .. }
@@ -294,6 +327,44 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                         let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
                         let base_ty = results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
                         lookup_struct_field(base_ty, name).ok_or(TypeDescError::FieldNotFound { field: name })?
+                    }
+                }
+                TypeDescNode::FieldByIndex { base, index } => {
+                    match self.node(base)? {
+                        TypeDescNode::Tuple { start, len } => {
+                            let cs = self.child_slice(start, len, base)?;
+                            let ix = usize::try_from(index)
+                                .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let &child = cs.get(ix).ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let cidx = usize::try_from(child.0).map_err(|_| TypeDescError::InvalidNode(child))?;
+                            results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(child))?
+                        }
+                        TypeDescNode::Record { start, len } => {
+                            let fs = self.field_slice(start, len, base)?;
+                            let ix = usize::try_from(index)
+                                .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let found = fs.get(ix).ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let fidx =
+                                usize::try_from(found.ty.0).map_err(|_| TypeDescError::InvalidNode(found.ty))?;
+                            results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(found.ty))?
+                        }
+                        _ => {
+                            let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
+                            let base_ty =
+                                results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                            if let crate::tys::TyKind::Tuple(list) = cx.tys.ty_kind(base_ty) {
+                                let args = cx.tys.list(list);
+                                let ix = usize::try_from(index)
+                                    .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                                let arg = args.get(ix).copied().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                                arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?
+                            } else {
+                                let key = tuple_field_name(index)
+                                    .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                                lookup_struct_field(base_ty, key)
+                                    .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?
+                            }
+                        }
                     }
                 }
                 TypeDescNode::Ref { mutbl, inner } => {
@@ -437,6 +508,58 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 Ok(EvaluatedDesc::Ty(ty))
             }
         }
+    }
+
+    /// Evaluates `root` and reflects its fields in declaration order (canonical field order for
+    /// structural records, positional `"0"`, `"1"`, ... for tuples, and `lookup_struct_fields`
+    /// for named/tuple ADTs), matching `for const f in fields_of::<T>()`.
+    pub fn eval_fields_of<'b>(
+        &self,
+        cx: &mut TyCx<'_>,
+        root: DescId,
+        ref_region: Region,
+        lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
+        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        alloc: Alloc<'b>,
+    ) -> Result<Vec<ReflectedFieldMeta<'s>, Alloc<'b>>, TypeDescError<'s>>
+    where
+        's: 'b,
+    {
+        let evaluated = self.eval(cx, root, ref_region, lookup_struct_field, alloc)?;
+        let mut out: Vec<ReflectedFieldMeta<'s>, Alloc<'b>> = Vec::new_in(alloc);
+        match evaluated {
+            EvaluatedDesc::Record(rec) => {
+                out.reserve(rec.len());
+                for (idx, field) in rec.fields().iter().enumerate() {
+                    let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                    out.push(ReflectedFieldMeta { name: field.name, index, ty: field.ty });
+                }
+            }
+            EvaluatedDesc::Ty(ty) => match cx.tys.ty_kind(ty) {
+                crate::tys::TyKind::Tuple(list) => {
+                    let args = cx.tys.list(list);
+                    out.reserve(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                        let name = tuple_field_name(index)
+                            .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                        let fty = arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                        out.push(ReflectedFieldMeta { name, index, ty: fty });
+                    }
+                }
+                _ => {
+                    let mut raw: Vec<(&'s str, Ty), Alloc<'b>> = Vec::new_in(alloc);
+                    lookup_struct_fields(ty, &mut raw);
+                    out.reserve(raw.len());
+                    for (idx, &(name, fty)) in raw.iter().enumerate() {
+                        let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                        out.push(ReflectedFieldMeta { name, index, ty: fty });
+                    }
+                }
+            },
+            EvaluatedDesc::Union(_) | EvaluatedDesc::IntPat { .. } | EvaluatedDesc::ConstSetPat { .. } => {}
+        }
+        Ok(out)
     }
 }
 
@@ -594,6 +717,126 @@ mod tests {
         assert_eq!(
             arena.eval(&mut cx, d_bad, Region::STATIC, |_, _| None, a).unwrap_err(),
             TypeDescError::Pat(PatTyError::NotStructuralEq)
+        );
+    }
+
+    #[test]
+    fn type_desc_field_by_index_and_eval_fields_of_cover_structs_tuples_and_records() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+
+        let point = cx.tys.adt(Def(20), List::EMPTY);
+        let pair_struct = cx.tys.adt(Def(21), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let i64_ty = Ty::int(IntTy::I64);
+        let bool_ty = Ty::BOOL;
+
+        let lookup_field = |ty: Ty, field: &str| -> Option<Ty> {
+            if ty == point {
+                match field {
+                    "x" => Some(u32_ty),
+                    "y" => Some(i64_ty),
+                    _ => None,
+                }
+            } else if ty == pair_struct {
+                match field {
+                    "0" => Some(u32_ty),
+                    "1" => Some(bool_ty),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        let lookup_fields = |ty: Ty, out: &mut Vec<(&'static str, Ty), Alloc<'_>>| {
+            if ty == point {
+                out.push(("x", u32_ty));
+                out.push(("y", i64_ty));
+            } else if ty == pair_struct {
+                out.push(("0", u32_ty));
+                out.push(("1", bool_ty));
+            }
+        };
+
+        let mut arena = TypeDescArena::new(a);
+        let d_point = arena.of_ty(point);
+        let d_pair = arena.of_ty(pair_struct);
+        let d_u32 = arena.of_ty(u32_ty);
+        let d_i64 = arena.of_ty(i64_ty);
+        let d_bool = arena.of_ty(bool_ty);
+        let d_tup = arena.tuple(&[d_u32, d_bool, d_i64]);
+        let d_rec = arena.record(&[
+            FieldDesc { name: "z", ty: d_i64 },
+            FieldDesc { name: "a", ty: d_u32 },
+        ]);
+
+        // 1. Named struct `eval_fields_of`
+        let point_fields = arena
+            .eval_fields_of(&mut cx, d_point, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            point_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "x", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "y", index: 1, ty: i64_ty },
+            ]
+        );
+
+        // 2. Tuple struct `eval_fields_of` + `field_by_index`
+        let pair_fields = arena
+            .eval_fields_of(&mut cx, d_pair, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            pair_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "0", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "1", index: 1, ty: bool_ty },
+            ]
+        );
+        let d_pair_1 = arena.field_by_index(d_pair, 1);
+        let EvaluatedDesc::Ty(pair_1_ty) =
+            arena.eval(&mut cx, d_pair_1, Region::STATIC, lookup_field, a).unwrap()
+        else {
+            panic!("expected Ty");
+        };
+        assert_eq!(pair_1_ty, bool_ty);
+
+        // 3. Tuple `eval_fields_of` + `field_by_index` + out-of-bounds error
+        let tup_fields = arena
+            .eval_fields_of(&mut cx, d_tup, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            tup_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "0", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "1", index: 1, ty: bool_ty },
+                ReflectedFieldMeta { name: "2", index: 2, ty: i64_ty },
+            ]
+        );
+        let d_tup_2 = arena.field_by_index(d_tup, 2);
+        let EvaluatedDesc::Ty(tup_2_ty) =
+            arena.eval(&mut cx, d_tup_2, Region::STATIC, lookup_field, a).unwrap()
+        else {
+            panic!("expected Ty");
+        };
+        assert_eq!(tup_2_ty, i64_ty);
+        let d_tup_oob = arena.field_by_index(d_tup, 9);
+        assert_eq!(
+            arena.eval(&mut cx, d_tup_oob, Region::STATIC, lookup_field, a).unwrap_err(),
+            TypeDescError::FieldIndexOutOfBounds { index: 9 }
+        );
+
+        // 4. Structural record `eval_fields_of` (canonical lexicographical field order)
+        let rec_fields = arena
+            .eval_fields_of(&mut cx, d_rec, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            rec_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "a", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "z", index: 1, ty: i64_ty },
+            ]
         );
     }
 }

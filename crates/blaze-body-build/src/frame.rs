@@ -12,7 +12,7 @@ use blaze_build::layout::{LayoutCx, LayoutError, LayoutId, Prim, Variants};
 use blaze_build::{Abi, Instance, Panic, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, SlotKind};
-use blaze_lir::{Flags, Op, Ty, Value};
+use blaze_lir::{Flags, IntCond, Op, Ty, Value};
 use blaze_typeck::{AdtKind, LangItem, PNode, PTy};
 
 use crate::{BuildError, Cx, Held, Pass, Track, V};
@@ -146,6 +146,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     }
                 }
                 StmtKind::Switch { on, .. } => self.mark_operand(on, &mut taken)?,
+                StmtKind::Assume(cond) => self.mark_operand(cond, &mut taken)?,
                 StmtKind::Assert { cond, msg, .. } => {
                     self.mark_operand(cond, &mut taken)?;
                     for o in self.v.ops(msg) {
@@ -770,6 +771,19 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             StmtKind::Deinit(_) => Ok(()),
             // The borrow checker's rows and lexical defer markers: nothing emitted at runtime.
             StmtKind::Activate(_) | StmtKind::FakeRead(_) | StmtKind::Defer(_) => Ok(()),
+            // Static proof hint (`cond == true`): emit LIR `Op::Assume` (zero runtime check).
+            StmtKind::Assume(cond) => {
+                let (c, _) = self.operand(cond)?;
+                let c = self.scalar(c)?;
+                let holds = if self.b.ty(c) == Ty::I1 {
+                    c
+                } else {
+                    let zero = self.b.iconst(self.b.ty(c), 0);
+                    self.b.icmp(IntCond::Ne, c, zero)
+                };
+                self.b.assume(holds);
+                Ok(())
+            }
             terminator => self.terminator(terminator),
         }
     }

@@ -69,6 +69,7 @@ struct TailMetadata<'a> {
     findings: Vec<crate::rules::args_inline::TypedFinding, Alloc<'a>>,
     undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
     index_mut: Vec<ExprId, Alloc<'a>>,
+    bounds_elided: Vec<ExprId, Alloc<'a>>,
     coroutine_witnesses: Vec<(ExprId, crate::columns::CoroutineWitness), Alloc<'a>>,
     inferred_output: Option<PTy>,
 }
@@ -1179,6 +1180,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut index_mut: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(self.index_mut.len(), alloc);
         index_mut.extend_from_slice(&self.index_mut);
         index_mut.sort_unstable();
+        // Statically proven in-bounds index expressions (`SoaLenEnv`), sorted and deduplicated.
+        let witnesses = self.soa_len_env.witnesses();
+        let mut bounds_elided: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(witnesses.len(), alloc);
+        for w in witnesses {
+            bounds_elided.push(w.expr);
+        }
+        bounds_elided.sort_unstable();
+        bounds_elided.dedup();
         let mut coroutine_witnesses = Vec::with_capacity_in(self.futures.len(), alloc);
         coroutine_witnesses.extend(self.futures.iter().map(|f| (f.expr, f.witness)));
         coroutine_witnesses.sort_unstable_by_key(|r| r.0);
@@ -1189,7 +1198,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             None => None,
         };
-        Ok(TailMetadata { findings, undecided, index_mut, coroutine_witnesses, inferred_output })
+        Ok(TailMetadata { findings, undecided, index_mut, bounds_elided, coroutine_witnesses, inferred_output })
     }
 
     /// `resolve_type_vars_in_body`: the record, or the needs when writeback's own reads met a
@@ -1233,6 +1242,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             inferred_output: tail.inferred_output,
             suspends: self.suspends,
             index_mut: tail.index_mut,
+            bounds_elided: tail.bounds_elided,
             suggests,
             hidden,
             promoted,

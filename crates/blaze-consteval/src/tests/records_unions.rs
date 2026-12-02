@@ -61,6 +61,8 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         record_expr_schemas: &[],
         closure_param_regions: &[],
         loop_marks: &[],
+        for_indices_loops: &[],
+        mut_method_bases: &[],
     }
 }
 

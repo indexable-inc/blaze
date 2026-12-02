@@ -812,6 +812,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     }
                 }
             }
+            StmtKind::Assume(cond) => self.moved(cond, span),
             _ => {}
         }
         Ok(())

@@ -570,6 +570,7 @@ pub fn check_refs(body: &BodyRef<'_>, at: Stmt, kind: &StmtKind) -> Result<(), V
         StmtKind::Activate(l) => r.loan(l),
         StmtKind::FakeRead(p) | StmtKind::Deinit(p) | StmtKind::SetDiscriminant { place: p, .. } => r.place(p),
         StmtKind::Defer(b) => r.block(b),
+        StmtKind::Assume(cond) => r.operand(cond),
         StmtKind::Goto(t) => r.block(t),
         StmtKind::Switch { on, cases, otherwise } => {
             r.operand(on)?;

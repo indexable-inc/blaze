@@ -9,6 +9,9 @@
 //! rustc_lexer has it: numeric bases and exponents, lifetimes against characters, prefixes, and
 //! every non-ASCII character, which calls the same `blaze_unicode` tables rustc_lexer does.
 
+use core::simd::Simd;
+use core::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+
 use blaze_int::Int;
 use blaze_memchr::{memchr, memchr2, memmem, memrchr};
 
@@ -688,6 +691,64 @@ impl<'a> Cursor<'a> {
     /// rustc_lexer's `raw_double_quoted_string`, its error kept only as `None`, which is all
     /// a token says of it.
     fn raw_double_quoted_string(&mut self) -> Option<u8> {
+        if self.cpu.path == crate::cpu::Path::Scalar {
+            return self.raw_double_quoted_string_scalar();
+        }
+        let n_start_hashes = match self.bytes.get(self.pos) {
+            Some(&b'#') => match self.bytes.get(self.pos + 1) {
+                Some(&b'#') => {
+                    let n = count_hashes_simd(&self.bytes[self.pos..], usize::MAX);
+                    self.pos += n;
+                    n
+                }
+                _ => {
+                    self.pos += 1;
+                    1
+                }
+            },
+            _ => 0,
+        };
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            self.bump();
+            return None;
+        }
+        self.pos += 1;
+        if n_start_hashes == 0 {
+            self.eat_until(b'"');
+            if self.is_eof() {
+                return None;
+            }
+            self.pos += 1;
+            return Some(0);
+        }
+        if n_start_hashes == 1 {
+            loop {
+                self.eat_until(b'"');
+                if self.is_eof() {
+                    return None;
+                }
+                self.pos += 1;
+                if self.bytes.get(self.pos) == Some(&b'#') {
+                    self.pos += 1;
+                    return Some(1);
+                }
+            }
+        }
+        loop {
+            self.eat_until(b'"');
+            if self.is_eof() {
+                return None;
+            }
+            self.pos += 1;
+            let matched = count_hashes_simd(&self.bytes[self.pos..], n_start_hashes);
+            self.pos += matched;
+            if matched == n_start_hashes {
+                return u8::try_from(n_start_hashes).ok();
+            }
+        }
+    }
+
+    fn raw_double_quoted_string_scalar(&mut self) -> Option<u8> {
         let mut n_start_hashes = 0u32;
         while self.first() == '#' {
             n_start_hashes += 1;
@@ -721,6 +782,48 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_hexadecimal_digits(&mut self) -> bool {
+        if self.cpu.path == crate::cpu::Path::Scalar {
+            return self.eat_hexadecimal_digits_scalar();
+        }
+        let mut has_digits = false;
+        let zero = Simd::<u8, 16>::splat(b'0');
+        let nine = Simd::<u8, 16>::splat(9);
+        let lower = Simd::<u8, 16>::splat(0x20);
+        let a_byte = Simd::<u8, 16>::splat(b'a');
+        let five = Simd::<u8, 16>::splat(5);
+        let under = Simd::<u8, 16>::splat(b'_');
+        while let Some(chunk) = self.bytes.get(self.pos..).and_then(<[u8]>::first_chunk::<16>) {
+            let v = Simd::<u8, 16>::from_array(*chunk);
+            let is_digit = (v - zero).simd_le(nine);
+            let is_af = ((v | lower) - a_byte).simd_le(five);
+            let is_hex = is_digit | is_af;
+            let is_valid = is_hex | v.simd_eq(under);
+            if is_valid.all() {
+                has_digits |= is_hex.any();
+                self.pos += 16;
+            } else {
+                let n = is_valid.to_bitmask().trailing_ones().widen_to::<usize>();
+                if n > 0 {
+                    let prefix = (1u64 << n) - 1;
+                    has_digits |= (is_hex.to_bitmask() & prefix) != 0;
+                    self.pos += n;
+                }
+                return has_digits;
+            }
+        }
+        let mut flags = 0u8;
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            let class = HEX_BYTE[usize::from(byte)];
+            if class == 0 {
+                break;
+            }
+            flags |= class;
+            self.pos += 1;
+        }
+        has_digits || (flags & 2) != 0
+    }
+
+    fn eat_hexadecimal_digits_scalar(&mut self) -> bool {
         let mut has_digits = false;
         loop {
             match self.first() {
@@ -752,6 +855,59 @@ impl<'a> Cursor<'a> {
         self.bump();
         self.eat_id_continue();
     }
+}
+
+/// Class of a byte inside a hexadecimal literal: `0` = stop, `1` = `_`, `2` = hex digit.
+const HEX_BYTE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'_' as usize] = 1;
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = 2;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        table[b as usize] = 2;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        table[b as usize] = 2;
+        b += 1;
+    }
+    table
+};
+
+/// Counts consecutive `#` bytes at the start of `bytes`, up to `limit`, using 16-byte SIMD and
+/// 8-byte SWAR chunk skipping.
+#[inline]
+fn count_hashes_simd(bytes: &[u8], limit: usize) -> usize {
+    let max = bytes.len().min(limit);
+    let mut i = 0;
+    let hashes = Simd::<u8, 16>::splat(b'#');
+    while i + 16 <= max {
+        let v = Simd::<u8, 16>::from_slice(&bytes[i..i + 16]);
+        let eq = v.simd_eq(hashes);
+        if eq.all() {
+            i += 16;
+        } else {
+            return i + eq.to_bitmask().trailing_ones().widen_to::<usize>();
+        }
+    }
+    if i + 8 <= max {
+        let chunk: [u8; 8] = bytes[i..i + 8].try_into().expect("8 bytes");
+        let diff = u64::from_le_bytes(chunk) ^ u64::from_ne_bytes([b'#'; 8]);
+        if diff == 0 {
+            i += 8;
+        } else {
+            return i + (diff.trailing_zeros() >> 3).widen_to::<usize>();
+        }
+    }
+    while i < max && bytes[i] == b'#' {
+        i += 1;
+    }
+    i
 }
 
 #[derive(Clone, Copy)]

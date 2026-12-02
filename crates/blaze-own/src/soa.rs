@@ -585,6 +585,7 @@ tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T1
 /// 0, else dangling aligned to `C::ALIGN`; column `field` starts at
 /// `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`;
 /// `cap` is `usize::MAX` when rows are sized 0.
+#[cfg_attr(blaze, lang = "blaze_soa")]
 pub struct Soa<C: Columns, A: Allocator> {
     base: NonNull<u8>,
     len: usize,

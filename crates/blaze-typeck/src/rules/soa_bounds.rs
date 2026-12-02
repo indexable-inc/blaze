@@ -19,9 +19,16 @@ use core::fmt;
 
 use blaze_own::{Alloc, Vec, blaze_int::Cast};
 use blaze_ty::pat_ty::{IdxIntTy, LenRefinedIdx, SoaColumnLayout, SymLen, proves_in_bounds};
-use blaze_ty::soa_ty::{SoaColStorage, SoaLayoutPlan};
+use blaze_ty::soa_ty::{SoaColStorage, SoaFieldDesc, SoaLayoutPlan};
 
-use crate::ids::{ExprId, Name, PatId};
+use crate::body::{BinOp, Expr, Lit, Pat, UnOp};
+use crate::columns::AdjustKind;
+use crate::diag::{About, At, DiagCode};
+use crate::error::Stop;
+use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, PatId, UintTy};
+use crate::machine::{Lower, Machine};
+use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
+use crate::world::{AdtKind, World};
 
 /// A container or `Soa<T>` column whose symbolic length is tracked by [`SoaLenEnv`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -701,6 +708,893 @@ impl SoaSplitBorrowCheck {
     }
 }
 
+/// Converts a `blaze_typeck` integer type into `blaze_ty::pat_ty::IdxIntTy`.
+fn idx_int_from_uint(u: UintTy) -> IdxIntTy {
+    match u {
+        UintTy::Usize => IdxIntTy::USIZE,
+        UintTy::U8 => IdxIntTy::U8,
+        UintTy::U16 => IdxIntTy::U16,
+        UintTy::U32 => IdxIntTy::U32,
+        UintTy::U64 => IdxIntTy::U64,
+        UintTy::U128 => IdxIntTy::U128,
+    }
+}
+
+fn idx_int_from_int(i: IntTy) -> IdxIntTy {
+    match i {
+        IntTy::Isize => IdxIntTy::ISIZE,
+        IntTy::I8 => IdxIntTy::I8,
+        IntTy::I16 => IdxIntTy::I16,
+        IntTy::I32 => IdxIntTy::I32,
+        IntTy::I64 => IdxIntTy::I64,
+        IntTy::I128 => IdxIntTy::I128,
+    }
+}
+
+fn idx_int_to_ty_view(idx: IdxIntTy) -> TyView {
+    match idx {
+        IdxIntTy::Uint(u) => TyView::Uint(match u {
+            blaze_ty::UintTy::Usize => UintTy::Usize,
+            blaze_ty::UintTy::U8 => UintTy::U8,
+            blaze_ty::UintTy::U16 => UintTy::U16,
+            blaze_ty::UintTy::U32 => UintTy::U32,
+            blaze_ty::UintTy::U64 => UintTy::U64,
+            blaze_ty::UintTy::U128 => UintTy::U128,
+        }),
+        IdxIntTy::Int(i) => TyView::Int(match i {
+            blaze_ty::IntTy::Isize => IntTy::Isize,
+            blaze_ty::IntTy::I8 => IntTy::I8,
+            blaze_ty::IntTy::I16 => IntTy::I16,
+            blaze_ty::IntTy::I32 => IntTy::I32,
+            blaze_ty::IntTy::I64 => IntTy::I64,
+            blaze_ty::IntTy::I128 => IntTy::I128,
+        }),
+    }
+}
+
+/// Returns `true` if `name` is a length-mutating container method whose invocation invalidates
+/// previously established symbolic length proofs for its receiver.
+fn is_length_mutating_method(name: Name) -> bool {
+    name == Name::of("push")
+        || name == Name::of("try_push")
+        || name == Name::of("pop")
+        || name == Name::of("clear")
+        || name == Name::of("clear_with")
+        || name == Name::of("truncate")
+        || name == Name::of("retain")
+        || name == Name::of("insert")
+        || name == Name::of("insert_shift")
+        || name == Name::of("try_insert_shift")
+        || name == Name::of("remove")
+        || name == Name::of("remove_swap")
+        || name == Name::of("remove_shift")
+        || name == Name::of("swap_remove")
+        || name == Name::of("resize")
+        || name == Name::of("try_resize")
+        || name == Name::of("append")
+        || name == Name::of("extend")
+        || name == Name::of("drain")
+        || name == Name::of("dedup")
+}
+
+impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Interns a [`LenRefinedIdx`] (`base is 0..bound`) into this type context as
+    /// `TyView::Pat(base, [ConstValue { ty: u32, bits: bound }])`, matching
+    /// [`LenRefinedIdx::intern_into`].
+    pub(crate) fn intern_len_refined_idx(&mut self, idx: LenRefinedIdx) -> Result<Ty, Stop> {
+        let base = self.mk(idx_int_to_ty_view(idx.base))?;
+        let u32_ty = self.mk(TyView::Uint(crate::ids::UintTy::U32))?;
+        let sym_const = self.mk(TyView::ConstValue { ty: u32_ty, bits: u128::from(idx.bound.0) })?;
+        let list = self.mk_list(&[sym_const])?;
+        Ok(self.mk(TyView::Pat(base, list))?)
+    }
+
+    /// Decodes a [`LenRefinedIdx`] interned as `TyView::Pat(base, [ConstValue { ty: u32, bits }])`.
+    pub(crate) fn decode_len_refined_idx(&mut self, ty: Ty) -> Option<LenRefinedIdx> {
+        let ty = self.ty.shallow_resolve(ty);
+        let TyView::Pat(base, list) = self.view(ty) else {
+            return None;
+        };
+        if self.ty.list_len(list) != 1 {
+            return None;
+        }
+        let elem = self.ty.list_get(list, 0);
+        let TyView::ConstValue { ty: ct_ty, bits } = self.view(elem) else {
+            return None;
+        };
+        if !matches!(self.view(ct_ty), TyView::Uint(crate::ids::UintTy::U32)) {
+            return None;
+        }
+        let resolved_base = self.ty.shallow_resolve(base);
+        let base_int = match self.view(resolved_base) {
+            TyView::Uint(u) => idx_int_from_uint(u),
+            TyView::Int(i) => idx_int_from_int(i),
+            _ => return None,
+        };
+        let sym = u32::try_from(bits).ok()?;
+        Some(LenRefinedIdx::new(base_int, SymLen(sym)))
+    }
+
+    /// Extracts the [`IdxIntTy`] of an integer or length-refined index type.
+    pub(crate) fn idx_int_ty_of(&mut self, ty: Ty) -> Option<IdxIntTy> {
+        let ty = self.ty.shallow_resolve(ty);
+        match self.view(ty) {
+            TyView::Uint(u) => Some(idx_int_from_uint(u)),
+            TyView::Int(i) => Some(idx_int_from_int(i)),
+            TyView::Pat(base, _) => {
+                let resolved_base = self.ty.shallow_resolve(base);
+                match self.view(resolved_base) {
+                    TyView::Uint(u) => Some(idx_int_from_uint(u)),
+                    TyView::Int(i) => Some(idx_int_from_int(i)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If `ty` (peeling outer `&` / `&mut` references) is `Soa<Row, A>` or `UnmanagedSoa<'id, Row>`,
+    /// returns the row ADT `(row_key, row_args)`.
+    pub(crate) fn soa_row_adt(&mut self, ty: Ty) -> Result<Option<(ItemKey, TyList)>, Stop> {
+        let mut cur = self.ty.shallow_resolve(ty);
+        for _ in 0..8 {
+            match self.view(cur) {
+                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
+                _ => break,
+            }
+        }
+        let TyView::Adt(k, args) = self.view(cur) else {
+            return Ok(None);
+        };
+        let is_soa = self.lang(LangItem::Soa)? == Some(k)
+            || self.lang(LangItem::UnmanagedSoa)? == Some(k);
+        if !is_soa || self.ty.list_len(args) == 0 {
+            return Ok(None);
+        }
+        let row_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+        match self.view(row_ty) {
+            TyView::Adt(row_k, row_args) => Ok(Some((row_k, row_args))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Computes `(size, align, is_bool, needs_drop)` for a field type when building a
+    /// [`SoaLayoutPlan`] inside `blaze-typeck` (bounded depth, zero unbounded recursion).
+    fn soa_field_layout(&mut self, ty: Ty, depth: u32) -> Result<(u32, u32, bool, bool), Stop> {
+        if depth >= 16 {
+            return Ok((8, 8, false, true));
+        }
+        let ty = self.ty.shallow_resolve(ty);
+        Ok(match self.view(ty) {
+            TyView::Bool => (1, 1, true, false),
+            TyView::Char => (4, 4, false, false),
+            TyView::Int(IntTy::I8) | TyView::Uint(UintTy::U8) => (1, 1, false, false),
+            TyView::Int(IntTy::I16) | TyView::Uint(UintTy::U16) | TyView::Float(FloatTy::F16) => (2, 2, false, false),
+            TyView::Int(IntTy::I32) | TyView::Uint(UintTy::U32) | TyView::Float(FloatTy::F32) => (4, 4, false, false),
+            TyView::Int(IntTy::I64 | IntTy::Isize)
+            | TyView::Uint(UintTy::U64 | UintTy::Usize)
+            | TyView::Float(FloatTy::F64) => (8, 8, false, false),
+            TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) | TyView::Float(FloatTy::F128) => (16, 16, false, false),
+            TyView::Never => (0, 1, false, false),
+            TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
+                if self.is_unsized_tail(inner)? {
+                    (16, 8, false, false)
+                } else {
+                    (8, 8, false, false)
+                }
+            }
+            TyView::FnPtr(..) => (8, 8, false, false),
+            TyView::Pat(base, _) => self.soa_field_layout(base, depth + 1)?,
+            TyView::Tuple(l) => {
+                let n = self.ty.list_len(l);
+                if n == 0 {
+                    return Ok((0, 1, false, false));
+                }
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                let mut any_drop = false;
+                for i in 0..n {
+                    let elem = self.ty.list_get(l, i);
+                    let (sz, al, _, dr) = self.soa_field_layout(elem, depth + 1)?;
+                    if al > max_align {
+                        max_align = al;
+                    }
+                    if dr {
+                        any_drop = true;
+                    }
+                    if sz > 0 {
+                        let rem = offset % al;
+                        if rem != 0 {
+                            offset = offset.saturating_add(al - rem);
+                        }
+                        offset = offset.saturating_add(sz);
+                    }
+                }
+                if offset > 0 {
+                    let rem = offset % max_align;
+                    if rem != 0 {
+                        offset = offset.saturating_add(max_align - rem);
+                    }
+                }
+                (offset, max_align, false, any_drop)
+            }
+            TyView::Array(elem, len_ty) => {
+                let (es, ea, _, ed) = self.soa_field_layout(elem, depth + 1)?;
+                let resolved_len = self.ty.shallow_resolve(len_ty);
+                let count = match self.view(resolved_len) {
+                    TyView::ConstValue { bits, .. } => u32::try_from(bits).unwrap_or(1),
+                    _ => 1,
+                };
+                if es == 0 || count == 0 {
+                    (0, ea, false, ed)
+                } else {
+                    (es.saturating_mul(count), ea, false, ed)
+                }
+            }
+            TyView::Adt(k, args) => {
+                if self.lang(LangItem::PhantomData)? == Some(k) {
+                    return Ok((0, 1, false, false));
+                }
+                let Some(adt) = self.reads.adt(k)? else {
+                    return Ok((8, 8, false, true));
+                };
+                if adt.kind != AdtKind::Struct {
+                    return Ok((8, 8, false, true));
+                }
+                let Some(v) = adt.variants.first() else {
+                    return Ok((0, 1, false, false));
+                };
+                let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+                if fields.is_empty() {
+                    return Ok((0, 1, false, false));
+                }
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                let mut any_drop = false;
+                for &field in fields {
+                    let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
+                    let (sz, al, _, dr) = self.soa_field_layout(fty, depth + 1)?;
+                    if al > max_align {
+                        max_align = al;
+                    }
+                    if dr {
+                        any_drop = true;
+                    }
+                    if sz > 0 {
+                        let rem = offset % al;
+                        if rem != 0 {
+                            offset = offset.saturating_add(al - rem);
+                        }
+                        offset = offset.saturating_add(sz);
+                    }
+                }
+                if offset > 0 {
+                    let rem = offset % max_align;
+                    if rem != 0 {
+                        offset = offset.saturating_add(max_align - rem);
+                    }
+                }
+                (offset, max_align, false, any_drop)
+            }
+            _ => (8, 8, false, false),
+        })
+    }
+
+    /// Reads `reads.adt(k)` fields (arbitrary arity, including `> 12`) and computes a
+    /// single-slab [`SoaLayoutPlan`] with automatic `bool` bit-packing, ZST elision, and
+    /// descending-alignment ordering, returning the plan alongside each field's `(Name, Ty)`.
+    pub(crate) fn soa_layout_for_adt(
+        &mut self,
+        k: ItemKey,
+        args: TyList,
+    ) -> Result<Option<(SoaLayoutPlan<Alloc<'a>>, Vec<(Name, Ty), Alloc<'a>>)>, Stop> {
+        let Some(adt) = self.reads.adt(k)? else {
+            return Ok(None);
+        };
+        if adt.kind != AdtKind::Struct {
+            return Ok(None);
+        }
+        let Some(v) = adt.variants.first() else {
+            return Ok(None);
+        };
+        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let mut descs: Vec<SoaFieldDesc, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+        let mut info: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+        for (idx, &field) in fields.iter().enumerate() {
+            let Ok(field_id) = u16::try_from(idx) else {
+                return Ok(None);
+            };
+            let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
+            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty, 0)?;
+            descs.push(SoaFieldDesc::new(field_id, size, align, is_bool, needs_drop));
+            info.push((field.name, fty));
+        }
+        let Ok(plan) = SoaLayoutPlan::compute_in(descs.as_slice(), self.alloc) else {
+            return Ok(None);
+        };
+        Ok(Some((plan, info)))
+    }
+
+    /// Extracts the underlying local `PatId` of a place/container expression, peeling parens/refs/derefs.
+    fn local_of_expr(&self, mut e: ExprId, peel_cast: bool) -> Result<Option<PatId>, Stop> {
+        for _ in 0..8 {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
+                    e = inner;
+                }
+                Expr::Cast { operand: inner, .. } if peel_cast => {
+                    e = inner;
+                }
+                Expr::Local(p) => return Ok(Some(p)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves `e` to a tracked [`ContainerRef`] (either a `Soa` column expression, a local slice,
+    /// or a local `Soa`/`Vec`/slice).
+    fn container_ref_of_expr(&self, mut e: ExprId) -> Result<Option<ContainerRef>, Stop> {
+        for _ in 0..8 {
+            if let Some(&(_, soa, field, _, _)) = self.soa_col_exprs.iter().rev().find(|&&(id, ..)| id == e) {
+                return Ok(Some(ContainerRef::SoaField { soa, field }));
+            }
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
+                    e = inner;
+                }
+                Expr::Local(p) => return Ok(Some(ContainerRef::Local(p))),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves `e` to `(soa_pat, field_name, field_id, is_mut, owner_local)` if `e` denotes a
+    /// `Soa<T>` / `UnmanagedSoa<'id, T>` column slice (either directly via `nodes.col()`/`col_mut()`
+    /// or through a `let`-bound slice local).
+    fn soa_column_of_expr(&self, mut e: ExprId) -> Result<Option<(PatId, Name, u16, bool, Option<PatId>, Option<ExprId>)>, Stop> {
+        for _ in 0..8 {
+            if let Some(&(call_e, soa, field, field_id, is_mut)) =
+                self.soa_col_exprs.iter().rev().find(|&&(id, ..)| id == e)
+            {
+                return Ok(Some((soa, field, field_id, is_mut, None, Some(call_e))));
+            }
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
+                    e = inner;
+                }
+                Expr::Local(p) => {
+                    if let Some(&(_, soa, field, field_id, is_mut)) =
+                        self.soa_slice_locals.iter().rev().find(|&&(lp, ..)| lp == p)
+                    {
+                        return Ok(Some((soa, field, field_id, is_mut, Some(p), None)));
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` if `ty` (peeling `&`/`&mut`) is a slice, array, or ADT container eligible
+    /// for independent symbolic length tracking in [`SoaLenEnv`].
+    fn is_trackable_container_ty(&mut self, ty: Ty) -> Result<bool, Stop> {
+        let mut cur = self.ty.shallow_resolve(ty);
+        for _ in 0..8 {
+            match self.view(cur) {
+                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
+                _ => break,
+            }
+        }
+        Ok(matches!(self.view(cur), TyView::Slice(_) | TyView::Array(..) | TyView::Adt(..)))
+    }
+
+    /// Ensures `soa_pat` is registered in `soa_len_env` and `soa_locals`, returning its row ADT.
+    fn ensure_soa_registered(
+        &mut self,
+        soa_pat: PatId,
+        row_k: ItemKey,
+        row_args: TyList,
+    ) -> Result<(), Stop> {
+        if !self.soa_locals.iter().any(|&(p, _, _)| p == soa_pat) {
+            self.soa_locals.push((soa_pat, row_k, row_args));
+        }
+        if self.soa_len_env.len_of(ContainerRef::Local(soa_pat)).is_none()
+            && let Some((plan, fields)) = self.soa_layout_for_adt(row_k, row_args)?
+        {
+            let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+            for &(n, _) in fields.as_slice() {
+                names.push(n);
+            }
+            self.soa_len_env.register_soa_plan(soa_pat, &plan, names.as_slice());
+        }
+        Ok(())
+    }
+
+    /// Checks a new column borrow `acc` on `soa_pat` against all currently active simultaneous
+    /// borrows on the same `soa_pat` (`soa_let_borrows` and `soa_stmt_borrows`), verifying
+    /// physical disjointness against [`SoaLayoutPlan`] via [`SoaSplitBorrowCheck`].
+    ///
+    /// Returns `Ok(true)` if disjoint (safe), or emits [`DiagCode::SoaSplitBorrowConflict`] and
+    /// returns `Ok(false)` on a conflict (including `SharedBitPackWordConflict`!).
+    fn check_soa_split_borrow(
+        &mut self,
+        soa_pat: PatId,
+        acc: SoaColumnAccess,
+        skip_owner: Option<PatId>,
+        skip_expr: Option<ExprId>,
+    ) -> Result<bool, Stop> {
+        let Some(&(_, row_k, row_args)) = self.soa_locals.iter().rev().find(|&&(p, ..)| p == soa_pat) else {
+            return Ok(true);
+        };
+        let Some((plan, _)) = self.soa_layout_for_adt(row_k, row_args)? else {
+            return Ok(true);
+        };
+        let mut active: Vec<SoaColumnAccess, Alloc<'a>> = Vec::new_in(self.alloc);
+        for &(sp, owner, existing) in self.soa_let_borrows.as_slice() {
+            if sp == soa_pat && (skip_owner.is_none() || owner != skip_owner) {
+                active.push(existing);
+            }
+        }
+        for &(sp, existing) in self.soa_stmt_borrows.as_slice() {
+            if sp == soa_pat && skip_expr != Some(existing.expr) && existing.expr != acc.expr {
+                active.push(existing);
+            }
+        }
+        for existing in active.as_slice().iter().copied() {
+            if let Err(err) = SoaSplitBorrowCheck::verify_pair_disjoint(&plan, existing, acc) {
+                if matches!(
+                    err,
+                    SoaSplitBorrowError::SameFieldConflict { .. }
+                        | SoaSplitBorrowError::SharedBitPackWordConflict { .. }
+                ) {
+                    let ty = self.local_ty.get(soa_pat.ix()).copied().unwrap_or(self.common.err);
+                    self.diag(
+                        DiagCode::SoaSplitBorrowConflict,
+                        At::Expr(acc.expr),
+                        About::found_named(ty, acc.field_name),
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Registers a `let` or function-parameter binding in `soa_len_env` (`block.rs` `step_let`
+    /// and `control.rs` `start_body`).
+    pub(crate) fn register_soa_binding(
+        &mut self,
+        pat: PatId,
+        ty: Ty,
+        init: Option<ExprId>,
+    ) -> Result<(), Stop> {
+        if !matches!(self.body.pat(pat)?, Pat::Bind { .. }) {
+            return Ok(());
+        }
+        let ty = self.ty.shallow_resolve(ty);
+
+        if let Some(init_e) = init {
+            // 1. `let col_a = nodes.col_a();` / `let col_b = nodes.col_b_mut();`
+            if let Some((soa_pat, field_name, field_id, is_mut, _, src_call)) =
+                self.soa_column_of_expr(init_e)?
+            {
+                let _ = self.soa_len_env.bind_column_slice(
+                    pat,
+                    ContainerRef::SoaField { soa: soa_pat, field: field_name },
+                );
+                self.soa_slice_locals.push((pat, soa_pat, field_name, field_id, is_mut));
+                let acc = SoaColumnAccess {
+                    expr: init_e,
+                    field_id,
+                    field_name,
+                    index_local: pat,
+                    is_mut,
+                };
+                if self.check_soa_split_borrow(soa_pat, acc, Some(pat), src_call)? {
+                    self.soa_let_borrows.push((soa_pat, Some(pat), acc));
+                }
+                return Ok(());
+            }
+
+            // 2. `let r = &mut nodes.col_b_mut()[i];` / `let r = &nodes.col_a()[i];`
+            let mut inner_init = init_e;
+            for _ in 0..8 {
+                if let Expr::Paren(p) = self.body.expr(inner_init)? {
+                    inner_init = p;
+                } else {
+                    break;
+                }
+            }
+            if let Expr::Ref { mutbl, operand } = self.body.expr(inner_init)? {
+                if let Expr::Index { base, index } = self.body.expr(operand)? {
+                    if let Some((soa_pat, field_name, field_id, col_is_mut, owner, src_call)) =
+                        self.soa_column_of_expr(base)?
+                    {
+                        let idx_local = self.local_of_expr(index, true)?.unwrap_or(pat);
+                        let acc = SoaColumnAccess {
+                            expr: operand,
+                            field_id,
+                            field_name,
+                            index_local: idx_local,
+                            is_mut: col_is_mut || mutbl == Mutbl::Mut,
+                        };
+                        if self.check_soa_split_borrow(soa_pat, acc, owner.or(Some(pat)), src_call)? {
+                            self.soa_let_borrows.push((soa_pat, Some(pat), acc));
+                        }
+                    }
+                }
+            }
+
+            // 3. `let alias = tracked_container;`
+            if let Some(src_pat) = self.local_of_expr(init_e, false)? {
+                if self.soa_len_env.len_of(ContainerRef::Local(src_pat)).is_some() {
+                    let _ = self.soa_len_env.bind_column_slice(pat, ContainerRef::Local(src_pat));
+                    if let Some(&(_, rk, ra)) = self.soa_locals.iter().rev().find(|&&(p, ..)| p == src_pat) {
+                        self.soa_locals.push((pat, rk, ra));
+                    }
+                    if let Some(&(_, soa, f, fid, m)) = self.soa_slice_locals.iter().rev().find(|&&(p, ..)| p == src_pat) {
+                        self.soa_slice_locals.push((pat, soa, f, fid, m));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // 4. `Soa<Row, A>` / `UnmanagedSoa<'id, Row>` binding.
+        if let Some((row_k, row_args)) = self.soa_row_adt(ty)? {
+            self.ensure_soa_registered(pat, row_k, row_args)?;
+            return Ok(());
+        }
+
+        // 5. Explicit `LenRefinedIdx` (`u32 is 0..soa.len` / `usize is 0..soa.len`).
+        if let Some(refined) = self.decode_len_refined_idx(ty) {
+            self.soa_len_env.bind_refined_idx(pat, refined);
+            return Ok(());
+        }
+
+        // 6. Independent slice / array / `Vec`-like container.
+        if self.is_trackable_container_ty(ty)? {
+            self.soa_len_env.register_container(ContainerRef::Local(pat));
+        }
+        Ok(())
+    }
+
+    /// Synthesizes virtual `.col_name(&self) -> &[ColTy]`, `.col_name_mut(&mut self) -> &mut [ColTy]`,
+    /// and `.indices(&self)` methods on compiler-planned `Soa<T>` / `UnmanagedSoa<'id, T>` receivers
+    /// (`rules/method.rs`).
+    pub(crate) fn try_soa_virtual_method(
+        &mut self,
+        e: ExprId,
+        receiver: ExprId,
+        recv_ty: Ty,
+        name: Name,
+        arg_count: usize,
+    ) -> Result<Option<Ty>, Stop> {
+        if arg_count != 0 {
+            return Ok(None);
+        }
+        let Some((row_k, row_args)) = self.soa_row_adt(recv_ty)? else {
+            return Ok(None);
+        };
+        let soa_local = self.local_of_expr(receiver, false)?;
+        if let Some(soa_pat) = soa_local {
+            self.ensure_soa_registered(soa_pat, row_k, row_args)?;
+        }
+
+        // Virtual `.indices(&self)` -> `Range<usize>` (or `LenRefinedIdx` if no `Range` lang item).
+        if name == Name::of("indices") {
+            let ret_ty = if let Some(range_k) = self.lang(LangItem::Range)? {
+                let args = self.mk_list(&[self.common.usize_])?;
+                self.mk(TyView::Adt(range_k, args))?
+            } else if let Some(soa_pat) = soa_local
+                && let Some(sym) = self.soa_len_env.len_of(ContainerRef::Local(soa_pat))
+            {
+                self.intern_len_refined_idx(LenRefinedIdx::uint(blaze_ty::UintTy::Usize, sym))?
+            } else {
+                self.common.usize_
+            };
+            if !matches!(self.view(recv_ty), TyView::Ref(..)) {
+                let ref_ty = self.mk(TyView::Ref(Mutbl::Not, recv_ty))?;
+                self.adjust.push((receiver, AdjustKind::Borrow { mutbl: Mutbl::Not, two_phase: false, raw: false }, ref_ty));
+            }
+            return Ok(Some(ret_ty));
+        }
+
+        // Virtual `.col_name(&self) -> &[ColTy]` / `.col_name_mut(&mut self) -> &mut [ColTy]`.
+        let Some((_plan, fields)) = self.soa_layout_for_adt(row_k, row_args)? else {
+            return Ok(None);
+        };
+        let mut matched: Option<(u16, Name, Ty, bool)> = None;
+        for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
+            if fname == name {
+                matched = Some((idx as u16, fname, fty, false));
+                break;
+            }
+        }
+        if matched.is_none()
+            && let Some(base_name) = self.body.mut_method_base(e)
+        {
+            for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
+                if fname == base_name {
+                    matched = Some((idx as u16, fname, fty, true));
+                    break;
+                }
+            }
+        }
+        let Some((field_id, field_name, elem_ty, is_mut)) = matched else {
+            return Ok(None);
+        };
+        let mutbl = if is_mut { Mutbl::Mut } else { Mutbl::Not };
+        if !matches!(self.view(recv_ty), TyView::Ref(..)) {
+            let ref_ty = self.mk(TyView::Ref(mutbl, recv_ty))?;
+            self.adjust.push((receiver, AdjustKind::Borrow { mutbl, two_phase: false, raw: false }, ref_ty));
+        }
+        let slice_ty = self.mk(TyView::Slice(elem_ty))?;
+        let ret_ty = self.mk(TyView::Ref(mutbl, slice_ty))?;
+
+        if let Some(soa_pat) = soa_local {
+            self.soa_col_exprs.push((e, soa_pat, field_name, field_id, is_mut));
+            let acc = SoaColumnAccess {
+                expr: e,
+                field_id,
+                field_name,
+                index_local: soa_pat,
+                is_mut,
+            };
+            if self.check_soa_split_borrow(soa_pat, acc, None, None)? {
+                self.soa_stmt_borrows.push((soa_pat, acc));
+            }
+        }
+        Ok(Some(ret_ty))
+    }
+
+    /// Hook run after a method call resolves (`rules/method.rs`): invalidates `SoaLenEnv`
+    /// length proofs when calling a length-mutating method (`push`/`pop`/`clear`/`truncate`/`retain`).
+    pub(crate) fn on_soa_method_call(&mut self, receiver: ExprId, name: Name) -> Result<(), Stop> {
+        if !is_length_mutating_method(name) {
+            return Ok(());
+        }
+        if let Some(root_pat) = self.local_of_expr(receiver, false)? {
+            if self.soa_len_env.len_of(ContainerRef::Local(root_pat)).is_some() {
+                self.soa_len_env.invalidate_container(ContainerRef::Local(root_pat));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses `expr` as `container.len()`, returning its tracked [`ContainerRef`].
+    fn parse_len_call(&self, mut e: ExprId) -> Result<Option<ContainerRef>, Stop> {
+        for _ in 0..8 {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) => e = inner,
+                Expr::MethodCall { receiver, name, args, .. }
+                    if name == Name::of("len") && args.len == 0 =>
+                {
+                    return self.container_ref_of_expr(receiver);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Parses `expr` as `idx < container.len()` or `container.len() > idx`, returning
+    /// `(idx_local, container)`.
+    fn parse_lt_len_cmp(&self, mut e: ExprId) -> Result<Option<(PatId, ContainerRef)>, Stop> {
+        for _ in 0..8 {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) => e = inner,
+                Expr::Binary { op: BinOp::Lt, lhs, rhs } => {
+                    if let (Some(idx), Some(cont)) = (self.local_of_expr(lhs, false)?, self.parse_len_call(rhs)?) {
+                        return Ok(Some((idx, cont)));
+                    }
+                    return Ok(None);
+                }
+                Expr::Binary { op: BinOp::Gt, lhs, rhs } => {
+                    if let (Some(cont), Some(idx)) = (self.parse_len_call(lhs)?, self.local_of_expr(rhs, false)?) {
+                        return Ok(Some((idx, cont)));
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Parses `expr` as `0 <= idx` or `idx >= 0`, returning `idx_local`.
+    fn parse_ge_zero_cmp(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
+        let is_zero_lit = |this: &Self, mut x: ExprId| -> Result<bool, Stop> {
+            for _ in 0..8 {
+                match this.body.expr(x)? {
+                    Expr::Paren(inner) => x = inner,
+                    Expr::Lit(Lit::Int(_)) => {
+                        // In `if 0 <= idx`, any non-negative int literal establishes `idx >= 0`;
+                        // negative literals are wrapped in `Expr::Unary { op: UnOp::Neg, .. }`.
+                        return Ok(true);
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Ok(false)
+        };
+        for _ in 0..8 {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) => e = inner,
+                Expr::Binary { op: BinOp::Le, lhs, rhs } => {
+                    if is_zero_lit(self, lhs)? {
+                        return self.local_of_expr(rhs, false);
+                    }
+                    return Ok(None);
+                }
+                Expr::Binary { op: BinOp::Ge, lhs, rhs } => {
+                    if is_zero_lit(self, rhs)? {
+                        return self.local_of_expr(lhs, false);
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Narrows index locals in `soa_len_env` from an `if cond` condition (`if idx < c.len()` or
+    /// `if 0 <= idx && idx < c.len()`), bounded in depth (`rules/control.rs` `expr_if`).
+    pub(crate) fn narrow_if_cond_for_soa(&mut self, cond: ExprId) -> Result<(), Stop> {
+        self.narrow_if_cond_inner(cond, 0)
+    }
+
+    fn narrow_if_cond_inner(&mut self, mut cond: ExprId, depth: u32) -> Result<(), Stop> {
+        if depth >= 8 {
+            return Ok(());
+        }
+        for _ in 0..8 {
+            if let Expr::Paren(inner) = self.body.expr(cond)? {
+                cond = inner;
+            } else {
+                break;
+            }
+        }
+        if let Some((idx_pat, cont)) = self.parse_lt_len_cmp(cond)? {
+            let idx_ty = self.local_ty.get(idx_pat.ix()).copied().unwrap_or(self.common.err);
+            if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                let _ = self.soa_len_env.narrow_lt_len(idx_pat, base, cont);
+            }
+            return Ok(());
+        }
+        if let Expr::Binary { op: BinOp::And, lhs, rhs } = self.body.expr(cond)? {
+            // `0 <= idx && idx < c.len()` or `idx < c.len() && 0 <= idx`
+            if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?)
+                && ge_pat == lt_pat
+            {
+                let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                    let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                }
+                return Ok(());
+            }
+            if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?)
+                && ge_pat == lt_pat
+            {
+                let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                    let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                }
+                return Ok(());
+            }
+            self.narrow_if_cond_inner(lhs, depth + 1)?;
+            self.narrow_if_cond_inner(rhs, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Enters a `for pat in col_root.indices()` loop scope if `loop_expr` carries a
+    /// [`crate::body::ForIndicesLoop`] descriptor (`rules/control.rs` `expr_loop`).
+    pub(crate) fn enter_for_indices_loop(&mut self, loop_expr: ExprId) -> Result<(), Stop> {
+        let Some(fi) = self.body.for_indices_of(loop_expr) else {
+            return Ok(());
+        };
+        if self.soa_len_env.len_of(ContainerRef::Local(fi.col_root)).is_none() {
+            let col_ty = self.local_ty.get(fi.col_root.ix()).copied().unwrap_or(self.common.err);
+            self.register_soa_binding(fi.col_root, col_ty, None)?;
+        }
+        let pat_ty = self.local_ty.get(fi.pat.ix()).copied().unwrap_or(self.common.usize_);
+        let base = self.idx_int_ty_of(pat_ty).unwrap_or(IdxIntTy::USIZE);
+        if let Ok(binding) = self.soa_len_env.enter_for_indices(fi.pat, base, fi.col_root) {
+            self.soa_loop_scopes.push(binding.scope);
+        }
+        Ok(())
+    }
+
+    /// Exits a `for pat in col_root.indices()` loop scope (`rules/control.rs` `expr_loop`).
+    pub(crate) fn exit_for_indices_loop(&mut self, loop_expr: ExprId) {
+        if self.body.for_indices_of(loop_expr).is_some()
+            && let Some(scope) = self.soa_loop_scopes.pop()
+        {
+            self.soa_len_env.pop_scope(scope);
+        }
+    }
+
+    /// Invalidates an index local's refinement on reassignment (`rules/op.rs`).
+    pub(crate) fn invalidate_assigned_idx(&mut self, lhs: ExprId) -> Result<(), Stop> {
+        if let Some(pat) = self.local_of_expr(lhs, false)? {
+            self.soa_len_env.invalidate_idx(pat);
+        }
+        Ok(())
+    }
+
+    /// Verifies an indexing expression `base[index]` against `soa_len_env` and `SoaSplitBorrowCheck`
+    /// (`rules/field.rs` `expr_index`), recording a [`BoundsCheckElided`] witness when statically
+    /// proven in bounds and emitting [`DiagCode::SoaSplitBorrowConflict`] on conflicting
+    /// simultaneous column borrows (such as two bit-packed `bool`s in the same `word_col`).
+    pub(crate) fn check_index_for_soa_bounds(
+        &mut self,
+        e: ExprId,
+        base: ExprId,
+        index: ExprId,
+        idx_ty: Ty,
+    ) -> Result<(), Stop> {
+        let Some(target) = self.container_ref_of_expr(base)? else {
+            return Ok(());
+        };
+        let idx_local = self.local_of_expr(index, true)?;
+
+        // If `base` is a `Soa` column slice, run `SoaSplitBorrowCheck` against active borrows.
+        if let Some((soa_pat, field_name, field_id, is_mut, owner, src_call)) =
+            self.soa_column_of_expr(base)?
+        {
+            let acc = SoaColumnAccess {
+                expr: e,
+                field_id,
+                field_name,
+                index_local: idx_local.unwrap_or(soa_pat),
+                is_mut,
+            };
+            if !self.check_soa_split_borrow(soa_pat, acc, owner, src_call)? {
+                return Ok(());
+            }
+            // Upgrade the receiver's `soa_stmt_borrows` entry (or push this indexed access).
+            if let Some(call_e) = src_call
+                && let Some(slot) = self.soa_stmt_borrows.iter_mut().find(|&&mut (sp, a)| sp == soa_pat && a.expr == call_e)
+            {
+                slot.1 = acc;
+            } else {
+                self.soa_stmt_borrows.push((soa_pat, acc));
+            }
+        }
+
+        // Try local refinement proof (`SoaLenEnv::lookup_idx` via `check_soa_column_index`).
+        if let Some(idx_pat) = idx_local {
+            if check_soa_column_index(&mut self.soa_len_env, e, target, idx_pat).is_ok() {
+                return Ok(());
+            }
+        }
+
+        // Also accept an expression directly typed as `LenRefinedIdx` (`TyView::Pat`).
+        if let Some(refined) = self.decode_len_refined_idx(idx_ty)
+            && let Some(target_len) = self.soa_len_env.len_of(target)
+            && proves_in_bounds(&refined, target_len)
+        {
+            self.soa_len_env.record_witness(BoundsCheckElided {
+                expr: e,
+                index_local: idx_local.unwrap_or(PatId(0)),
+                target,
+                proven_len: target_len,
+                refined_idx: refined,
+                origin: RefinementOrigin::ExplicitAnnotation,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::heap;
@@ -1137,5 +2031,456 @@ mod tests {
                 target_len: nodes_len,
             }))
         );
+    }
+
+    /// Helper defining `UnmanagedSoa<'id, Row20>` with 20 fields (>12 old macro cap),
+    /// 9 `bool`s (`b0..=b8` -> 2 bit-pack byte columns), and 2 ZSTs (`z0: ()`, `z1: MarkerZst`),
+    /// plus `Index`/`len`/`push` stubs for full `blaze_typeck::check` integration tests.
+    fn setup_row20_unmanaged_soa_world() -> (
+        crate::fixture::Fx,
+        crate::ids::ItemKey,
+        crate::portable::PTy,
+        crate::portable::PTy,
+        crate::portable::PTy,
+    ) {
+        use crate::fixture::Fx;
+        use crate::ids::{LangItem, Mutbl, UintTy as TcUintTy};
+        use crate::portable::PNode;
+
+        let mut world = Fx::new();
+        // Built through `&mut Fx`: on `Fx` itself, `fx.adt(..)` would pick `World::adt` (`&self`).
+        let fx = &mut world;
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let u8_ = fx.ty(PNode::Uint(TcUintTy::U8));
+        let u16_ = fx.ty(PNode::Uint(TcUintTy::U16));
+        let u32_ = fx.u32();
+        let u64_ = fx.ty(PNode::Uint(TcUintTy::U64));
+        let u128_ = fx.ty(PNode::Uint(TcUintTy::U128));
+        let usize_ = fx.ty(PNode::Uint(TcUintTy::Usize));
+        let bool_ = fx.ty(PNode::Bool);
+        let unit = fx.unit();
+
+        let zst_k = fx.strukt("MarkerZst", 0, &[]);
+        let zst_ty = fx.adt(zst_k, &[]);
+
+        // 20-field row struct (> 12 old macro cap): 2 u128, 3 u64, 2 u32, 1 u16, 1 u8, 9 bools, 2 ZSTs.
+        let row20_k = fx.strukt(
+            "Row20",
+            0,
+            &[
+                ("col_a", u32_),
+                ("col_b", u64_),
+                ("big_0", u128_),
+                ("big_1", u128_),
+                ("val_64_0", u64_),
+                ("val_64_1", u64_),
+                ("val_32", u32_),
+                ("val_16", u16_),
+                ("val_8", u8_),
+                ("b0", bool_),
+                ("b1", bool_),
+                ("b2", bool_),
+                ("b3", bool_),
+                ("b4", bool_),
+                ("b5", bool_),
+                ("b6", bool_),
+                ("b7", bool_),
+                ("b8", bool_),
+                ("z0", unit),
+                ("z1", zst_ty),
+            ],
+        );
+        let row20_ty = fx.adt(row20_k, &[]);
+
+        let unm_soa_k = fx.strukt("UnmanagedSoa", 1, &[]);
+        fx.lang(LangItem::UnmanagedSoa, unm_soa_k);
+        let unm_soa_row20 = fx.adt(unm_soa_k, &[row20_ty]);
+        let ref_mut_soa = fx.r(Mutbl::Mut, unm_soa_row20);
+
+        // Inherent `len(&self) -> usize` and `push(&mut self)` on `UnmanagedSoa<T>`.
+        let p0 = fx.param(0);
+        let self_soa = fx.adt(unm_soa_k, &[p0]);
+        let self_ref = fx.r(Mutbl::Not, self_soa);
+        let self_mut = fx.r(Mutbl::Mut, self_soa);
+        let imp = fx.imp("impl<T> UnmanagedSoa<T>", 1, self_soa, None, &[], Default::default());
+        fx.impl_fn(imp, "len", true, &[self_ref], usize_);
+        fx.impl_fn(imp, "push", true, &[self_mut], unit);
+
+        // `slice::len(&self) -> usize` for `[u32]`.
+        let slice_u32 = fx.ty(PNode::Slice(u32_));
+        let ref_slice_u32 = fx.r(Mutbl::Not, slice_u32);
+        let slice_imp = fx.imp("impl [u32]", 0, slice_u32, None, &[], Default::default());
+        fx.impl_fn(slice_imp, "len", true, &[ref_slice_u32], usize_);
+
+        // `Range<T>` lang item for `.indices()`.
+        let range_k = fx.strukt("Range", 1, &[("start", p0), ("end", p0)]);
+        fx.lang(LangItem::Range, range_k);
+
+        (world, row20_k, ref_mut_soa, ref_slice_u32, usize_)
+    }
+
+    #[test]
+    fn typeck_unmanaged_soa_row20_for_indices_elides_cross_column_and_round_trips_checked_record() {
+        use crate::body::Expr;
+        use crate::checked_record::{decode, encode};
+        use crate::fixture::Bb;
+        use crate::ids::Mutbl;
+        use crate::infer::InferCtx;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let unit = fx.unit();
+        let owner = fx.func("update_row20", 0, &[ref_mut_soa, usize_], unit, Default::default());
+        fx.finish();
+
+        let mut b = Bb::new();
+        let nodes = b.param("nodes");
+        let loop_i = b.param("i");
+
+        // Inside `for i in nodes.indices()`:
+        //   let _ = nodes.indices();
+        //   let a_val = nodes.col_a()[i];
+        //   let b_ref = &mut nodes.col_b_mut()[i];
+        //   let col_slice = nodes.col_a();
+        //   let s_val = col_slice[i];
+        let n1 = b.local(nodes);
+        let indices_call = b.method(n1, "indices", &[]);
+        let s0 = b.semi(indices_call);
+
+        let n2 = b.local(nodes);
+        let col_a_call = b.method(n2, "col_a", &[]);
+        let i1 = b.local(loop_i);
+        let idx_a = b.index(col_a_call, i1);
+        let a_val = b.bind("a_val");
+        let s1 = b.let_(a_val, None, idx_a);
+
+        let n3 = b.local(nodes);
+        let col_b_call = b.method(n3, "col_b_mut", &[]);
+        let i2 = b.local(loop_i);
+        let idx_b = b.index(col_b_call, i2);
+        let b_mut_ref = b.borrow(Mutbl::Mut, idx_b);
+        let b_ref = b.bind("b_ref");
+        let s2 = b.let_(b_ref, None, b_mut_ref);
+
+        let n4 = b.local(nodes);
+        let col_a_slice_call = b.method(n4, "col_a", &[]);
+        let col_slice = b.bind("col_slice");
+        let s3 = b.let_(col_slice, None, col_a_slice_call);
+        let cs = b.local(col_slice);
+        let i3 = b.local(loop_i);
+        let idx_slice = b.index(cs, i3);
+        let s4 = b.semi(idx_slice);
+
+        let loop_body = b.block(&[s0, s1, s2, s3, s4], None);
+        let lp = b.e(Expr::Loop { body: loop_body });
+        b.mark_for_indices(lp, loop_i, nodes);
+        let s_lp = b.semi(lp);
+        let root = b.block(&[s_lp], None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check failed: {e:?}"),
+        };
+
+        assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+        assert!(checked.is_bounds_elided(idx_a), "nodes.col_a()[i] must elide bounds check");
+        assert!(checked.is_bounds_elided(idx_b), "&mut nodes.col_b_mut()[i] must elide bounds check");
+        assert!(checked.is_bounds_elided(idx_slice), "derived slice col_slice[i] must elide bounds check");
+        assert_eq!(checked.bounds_elided.len(), 3);
+
+        // Round-trip `Checked::bounds_elided` through `checked_record` (`bzchkd09`)!
+        let bytes = encode(&checked, alloc).expect("encode clean Checked");
+        let decoded = decode(&bytes, alloc).expect("decode bzchkd09 record");
+        assert_eq!(decoded.bounds_elided, checked.bounds_elided);
+        assert!(decoded.is_bounds_elided(idx_a));
+        assert!(decoded.is_bounds_elided(idx_b));
+        assert!(decoded.is_bounds_elided(idx_slice));
+    }
+
+    #[test]
+    fn typeck_soa_split_borrow_rejects_same_bitpack_word_and_accepts_distinct_word() {
+        use crate::diag::DiagCode;
+        use crate::fixture::Bb;
+        use crate::infer::InferCtx;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, _usize_) = setup_row20_unmanaged_soa_world();
+        let unit = fx.unit();
+        let owner_conflict = fx.func("same_word_conflict", 0, &[ref_mut_soa], unit, Default::default());
+        let owner_distinct = fx.func("distinct_word_ok", 0, &[ref_mut_soa], unit, Default::default());
+        let owner_shared = fx.func("same_word_shared_ok", 0, &[ref_mut_soa], unit, Default::default());
+        fx.finish();
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+
+        // 1. REJECTED: `let a = nodes.b0_mut(); let b = nodes.b7_mut();` (both in byte word_col 0!)
+        {
+            let mut b = Bb::new();
+            let nodes = b.param("nodes");
+            let n1 = b.local(nodes);
+            let b0 = b.method(n1, "b0_mut", &[]);
+            let p0 = b.bind("p0");
+            let s0 = b.let_(p0, None, b0);
+            let n2 = b.local(nodes);
+            let b7 = b.method(n2, "b7_mut", &[]);
+            let p7 = b.bind("p7");
+            let s1 = b.let_(p7, None, b7);
+            let root = b.block(&[s0, s1], None);
+            let mut cx = InferCtx::new_in(alloc);
+            let checked = match check(&b.view(owner_conflict, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+                Ok(Outcome::Done(c)) => c,
+                Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+                Err(e) => panic!("check failed: {e:?}"),
+            };
+            assert!(
+                checked.diags.iter().any(|d| d.code == DiagCode::SoaSplitBorrowConflict),
+                "expected DiagCode::SoaSplitBorrowConflict for b0_mut + b7_mut in same bit-pack word, got {:?}",
+                checked.diags
+            );
+        }
+
+        // 2. ACCEPTED: `let a = nodes.b0_mut(); let b = nodes.b8_mut();` (word_col 0 vs word_col 1!)
+        {
+            let mut b = Bb::new();
+            let nodes = b.param("nodes");
+            let n1 = b.local(nodes);
+            let b0 = b.method(n1, "b0_mut", &[]);
+            let p0 = b.bind("p0");
+            let s0 = b.let_(p0, None, b0);
+            let n2 = b.local(nodes);
+            let b8 = b.method(n2, "b8_mut", &[]);
+            let p8 = b.bind("p8");
+            let s1 = b.let_(p8, None, b8);
+            let root = b.block(&[s0, s1], None);
+            let mut cx = InferCtx::new_in(alloc);
+            let checked = match check(&b.view(owner_distinct, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+                Ok(Outcome::Done(c)) => c,
+                Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+                Err(e) => panic!("check failed: {e:?}"),
+            };
+            assert!(
+                checked.diags.is_empty(),
+                "distinct bit-pack words b0_mut + b8_mut must be accepted, got {:?}",
+                checked.diags
+            );
+        }
+
+        // 3. ACCEPTED: `let a = nodes.b0(); let b = nodes.b7();` (concurrent immutable reads in same word!)
+        {
+            let mut b = Bb::new();
+            let nodes = b.param("nodes");
+            let n1 = b.local(nodes);
+            let b0 = b.method(n1, "b0", &[]);
+            let p0 = b.bind("p0");
+            let s0 = b.let_(p0, None, b0);
+            let n2 = b.local(nodes);
+            let b7 = b.method(n2, "b7", &[]);
+            let p7 = b.bind("p7");
+            let s1 = b.let_(p7, None, b7);
+            let root = b.block(&[s0, s1], None);
+            let mut cx = InferCtx::new_in(alloc);
+            let checked = match check(&b.view(owner_shared, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+                Ok(Outcome::Done(c)) => c,
+                Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+                Err(e) => panic!("check failed: {e:?}"),
+            };
+            assert!(
+                checked.diags.is_empty(),
+                "concurrent immutable reads b0 + b7 must be accepted, got {:?}",
+                checked.diags
+            );
+        }
+    }
+
+    #[test]
+    fn typeck_soa_rejects_other_vec_post_push_and_reassigned_idx_and_narrows_if_guards() {
+        use crate::body::{BinOp, Expr, IntSuffix};
+        use crate::fixture::Bb;
+        use crate::ids::UintTy as TcUintTy;
+        use crate::infer::InferCtx;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, ref_mut_soa, ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let unit = fx.unit();
+        let owner = fx.func(
+            "reject_stale_and_other",
+            0,
+            &[ref_mut_soa, ref_slice_u32, usize_, usize_],
+            unit,
+            Default::default(),
+        );
+        fx.finish();
+
+        let mut b = Bb::new();
+        let nodes = b.param("nodes");
+        let other_vec = b.param("other_vec");
+        let loop_i = b.param("i");
+        let guarded_j = b.param_mut("j");
+
+        // Inside `for i in nodes.indices()`:
+        //   nodes.col_a()[i];        -> ELIDED
+        //   other_vec[i];            -> NOT elided (different container!)
+        //   nodes.push();            -> invalidates `nodes`'s SymLen
+        //   nodes.col_a()[i];        -> NOT elided (stale after push!)
+        let n1 = b.local(nodes);
+        let c1 = b.method(n1, "col_a", &[]);
+        let i1 = b.local(loop_i);
+        let idx_ok = b.index(c1, i1);
+
+        let o1 = b.local(other_vec);
+        let i2 = b.local(loop_i);
+        let idx_other = b.index(o1, i2);
+
+        let n_push = b.local(nodes);
+        let push_call = b.method(n_push, "push", &[]);
+
+        let n2 = b.local(nodes);
+        let c2 = b.method(n2, "col_a", &[]);
+        let i3 = b.local(loop_i);
+        let idx_after_push = b.index(c2, i3);
+
+        let s_ok = b.semi(idx_ok);
+        let s_other = b.semi(idx_other);
+        let s_push = b.semi(push_call);
+        let s_after = b.semi(idx_after_push);
+        let loop_body = b.block(&[s_ok, s_other, s_push, s_after], None);
+        let lp = b.e(Expr::Loop { body: loop_body });
+        b.mark_for_indices(lp, loop_i, nodes);
+
+        // `if j < other_vec.len() { other_vec[j]; j = 0usize; other_vec[j]; } else { other_vec[j]; }`
+        let j_lhs = b.local(guarded_j);
+        let ov_len_recv = b.local(other_vec);
+        let ov_len = b.method(ov_len_recv, "len", &[]);
+        let cond = b.bin(BinOp::Lt, j_lhs, ov_len);
+
+        let ov_then_1 = b.local(other_vec);
+        let j_then_1 = b.local(guarded_j);
+        let idx_if_ok = b.index(ov_then_1, j_then_1);
+
+        let j_assign_lhs = b.local(guarded_j);
+        let zero = b.int(Some(IntSuffix::Uint(TcUintTy::Usize)));
+        let reassign = b.e(Expr::Assign { lhs: j_assign_lhs, rhs: zero });
+
+        let ov_then_2 = b.local(other_vec);
+        let j_then_2 = b.local(guarded_j);
+        let idx_after_reassign = b.index(ov_then_2, j_then_2);
+        let s_if_ok = b.semi(idx_if_ok);
+        let s_reassign = b.semi(reassign);
+        let s_after_reassign = b.semi(idx_after_reassign);
+        let then_blk = b.block(&[s_if_ok, s_reassign, s_after_reassign], None);
+
+        let ov_else = b.local(other_vec);
+        let j_else = b.local(guarded_j);
+        let idx_in_else = b.index(ov_else, j_else);
+        let s_in_else = b.semi(idx_in_else);
+        let else_blk = b.block(&[s_in_else], None);
+
+        let if_expr = b.if_(cond, then_blk, Some(else_blk));
+        let s_lp = b.semi(lp);
+        let s_if = b.semi(if_expr);
+        let root = b.block(&[s_lp, s_if], None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check failed: {e:?}"),
+        };
+
+        assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+        assert!(checked.is_bounds_elided(idx_ok), "nodes.col_a()[i] before push must elide");
+        assert!(!checked.is_bounds_elided(idx_other), "other_vec[i] must NOT elide bounds check");
+        assert!(!checked.is_bounds_elided(idx_after_push), "nodes.col_a()[i] after push must NOT elide");
+        assert!(checked.is_bounds_elided(idx_if_ok), "other_vec[j] inside `if j < other_vec.len()` must elide");
+        assert!(!checked.is_bounds_elided(idx_after_reassign), "other_vec[j] after `j = 0` must NOT elide");
+        assert!(!checked.is_bounds_elided(idx_in_else), "other_vec[j] inside `else` must NOT elide");
+    }
+
+    #[test]
+    fn typeck_len_refined_idx_pat_ty_accepted_in_builtin_index_and_signed_if_range_narrows() {
+        use crate::body::{BinOp, IntSuffix};
+        use crate::fixture::Bb;
+        use crate::ids::UintTy as TcUintTy;
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, _ref_mut_soa, ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let unit = fx.unit();
+        let u32_ = fx.u32();
+        // Build `usize is 0..len#0` (`PNode::Pat(usize, [ConstValue { ty: u32, bits: 0 }])`) in fx's table.
+        let sym0 = fx.ty(PNode::ConstValue { ty: u32_, bits: 0 });
+        let sym0_list = fx.t.intern_list(&[sym0]).expect("sym0 list");
+        let refined_usize = fx.ty(PNode::Pat(usize_, sym0_list));
+
+        let owner = fx.func(
+            "refined_and_signed",
+            0,
+            &[ref_slice_u32, refined_usize, usize_],
+            unit,
+            Default::default(),
+        );
+        fx.finish();
+
+        let mut b = Bb::new();
+        let slice_p = b.param("s"); // registered first -> SymLen(0)!
+        let ridx_p = b.param("ridx"); // typed `usize is 0..len#0`!
+        let sidx_p = b.param("sidx");
+
+        // 1. Direct indexing with `ridx: usize is 0..len#0` (`TyView::Pat` in `builtin_index`!)
+        let s1 = b.local(slice_p);
+        let r1 = b.local(ridx_p);
+        let idx_pat = b.index(s1, r1);
+
+        // 2. `if 0usize <= sidx && sidx < s.len() { s[sidx]; }` -> narrows via `narrow_range_from_zero`!
+        let zero = b.int(Some(IntSuffix::Uint(TcUintTy::Usize)));
+        let sidx_ge = b.local(sidx_p);
+        let c_ge = b.bin(BinOp::Le, zero, sidx_ge);
+        let sidx_lt = b.local(sidx_p);
+        let s_len_r = b.local(slice_p);
+        let s_len = b.method(s_len_r, "len", &[]);
+        let c_lt = b.bin(BinOp::Lt, sidx_lt, s_len);
+        let cond_both = b.bin(BinOp::And, c_ge, c_lt);
+        let s_then = b.local(slice_p);
+        let idx_then = b.local(sidx_p);
+        let idx_range_guarded = b.index(s_then, idx_then);
+        let s_range_guarded = b.semi(idx_range_guarded);
+        let then_blk = b.block(&[s_range_guarded], None);
+        let if_range = b.if_(cond_both, then_blk, None);
+
+        let s2 = b.local(slice_p);
+        let i_ung = b.local(sidx_p);
+        let idx_unguarded = b.index(s2, i_ung);
+
+        let s_pat = b.semi(idx_pat);
+        let s_if_range = b.semi(if_range);
+        let s_unguarded = b.semi(idx_unguarded);
+        let root = b.block(&[s_pat, s_if_range, s_unguarded], None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check failed: {e:?}"),
+        };
+
+        assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+        assert!(checked.is_bounds_elided(idx_pat), "LenRefinedIdx (`TyView::Pat`) must be accepted in builtin_index and elide bounds check");
+        assert!(checked.is_bounds_elided(idx_range_guarded), "`if 0 <= idx && idx < s.len()` must narrow via narrow_range_from_zero and elide bounds check");
+        assert!(!checked.is_bounds_elided(idx_unguarded), "unguarded index after `if` must NOT elide bounds check");
     }
 }

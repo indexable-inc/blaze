@@ -198,8 +198,8 @@ const F_POPPED: u32 = 1 << 18;
 /// among them removes the item, as it removes a statement; at its first other child or token
 /// the rest of it is skipped wholesale (`Machine::attrs_read`).
 const F_ATTRS: u32 = 1 << 19;
-/// Comptime field-unrolling `inline for pat in iter { body }`: preserved as `Expr::InlineFor`
-/// instead of desugared to `IntoIterator`.
+/// Comptime field-unrolling `inline for pat in iter { body }` / `for const pat in iter { body }`:
+/// preserved as `Expr::InlineFor` instead of desugared to `IntoIterator`.
 const F_INLINE: u32 = 1 << 20;
 
 const NO_RANGE: Range = Range::new(NONE, NONE);
@@ -1266,7 +1266,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (FN, ASYNC_KW) if depth == root => top.flags |= F_ASYNC,
             (FN, GEN_KW) if depth == root => top.flags |= F_GEN,
             (ARRAY_EXPR, SEMICOLON) => top.flags |= F_SEMI,
-            (FOR_EXPR, INLINE_KW) => top.flags |= F_INLINE,
+            (FOR_EXPR, INLINE_KW | CONST_KW) => top.flags |= F_INLINE,
             _ => {}
         }
     }
@@ -2314,10 +2314,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             INDEX_EXPR => {
+                let reflected = self.has_tok(f, DOT);
                 let a = self.kid(f, 0, |v| v == V::Expr);
                 let b = self.kid(f, 1, |v| v == V::Expr);
                 self.done(f);
                 match (a, b) {
+                    (Some(a), Some(b)) if reflected => {
+                        Expr::ReflectedField { base: ExprId(a.id), field: ExprId(b.id) }
+                    }
                     (Some(a), Some(b)) => Expr::Index { base: ExprId(a.id), index: ExprId(b.id) },
                     _ => Expr::Missing,
                 }

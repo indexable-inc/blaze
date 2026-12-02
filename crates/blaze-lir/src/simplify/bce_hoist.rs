@@ -1599,10 +1599,10 @@ fn is_const_empty_bound(tv: TermVal, ty: Ty, is_signed: bool) -> bool {
 
 /// One relational fact `(cond, a, b)` extracted from a dominating `Op::Assume` instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct AssumeRel {
-    cond: IntCond,
-    a: u32,
-    b: u32,
+pub(crate) struct AssumeRel {
+    pub(crate) cond: IntCond,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
 }
 
 #[inline]
@@ -1621,11 +1621,78 @@ const fn invert_cond(c: IntCond) -> IntCond {
     }
 }
 
+/// Unpacks relational [`AssumeRel`] facts from a boolean SSA condition `cond_val` known to be
+/// `expect_true` (unpacking up to 8 `Op::And` conjuncts when `expect_true`, or `Op::Or`
+/// disjuncts when `!expect_true`).
+pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
+    view: &View<'_>,
+    cond_val: u32,
+    expect_true: bool,
+    out: &mut Vec<AssumeRel, A>,
+) {
+    let mut work = [(NONE, true); 8];
+    let mut sp = 1usize;
+    set_at(&mut work, 0, (cond_val, expect_true));
+    let mut steps = 0usize;
+    while sp > 0 && steps < 16 {
+        steps += 1;
+        sp -= 1;
+        let (cv, is_true) = work.get(sp).copied().unwrap_or((NONE, true));
+        if cv == NONE {
+            continue;
+        }
+        let (raw, flipped) = unwrap_bool_cond(view, cv);
+        let eff_true = is_true ^ flipped;
+        let ri = to_idx(raw);
+        if ri >= view.len() {
+            continue;
+        }
+        match view.op(ri) {
+            Op::And if eff_true => {
+                let pos = to_idx(at(view.data, ri));
+                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+                if sp < work.len() {
+                    set_at(&mut work, sp, (l, true));
+                    sp += 1;
+                }
+                if sp < work.len() {
+                    set_at(&mut work, sp, (r, true));
+                    sp += 1;
+                }
+            }
+            Op::Or if !eff_true => {
+                let pos = to_idx(at(view.data, ri));
+                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+                if sp < work.len() {
+                    set_at(&mut work, sp, (l, false));
+                    sp += 1;
+                }
+                if sp < work.len() {
+                    set_at(&mut work, sp, (r, false));
+                    sp += 1;
+                }
+            }
+            Op::Icmp => {
+                let cat = to_idx(at(view.data, ri));
+                if let Some(ic) = IntCond::from_word(at(view.extra, cat)) {
+                    let (a, b) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
+                    let cond = if eff_true { ic } else { invert_cond(ic) };
+                    let rel = AssumeRel { cond, a, b };
+                    if !out.iter().any(|&x| x == rel) {
+                        out.push(rel);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collects relational facts from `Op::Assume` instructions along the dominator chain ending at
 /// `preheader` (bounded walk, unpacking up to 8 `Op::And` conjuncts per assume).
-fn collect_dominating_assumes<A: Allocator + Copy>(
+pub(crate) fn collect_dominating_assumes<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgAnalysis<A>,
     preheader: u32,
     alloc: A,
 ) -> Vec<AssumeRel, A> {
@@ -1640,55 +1707,12 @@ fn collect_dominating_assumes<A: Allocator + Copy>(
                 continue;
             }
             let cond_val = at(view.data, inst);
-            let mut work = [(NONE, true); 8];
-            let mut sp = 1usize;
-            set_at(&mut work, 0, (cond_val, true));
-            let mut steps = 0usize;
-            while sp > 0 && steps < 16 {
-                steps += 1;
-                sp -= 1;
-                let (cv, is_true) = work.get(sp).copied().unwrap_or((NONE, true));
-                if cv == NONE {
-                    continue;
-                }
-                let (raw, flipped) = unwrap_bool_cond(view, cv);
-                let eff_true = is_true ^ flipped;
-                let ri = to_idx(raw);
-                if ri >= view.len() {
-                    continue;
-                }
-                match view.op(ri) {
-                    Op::And if eff_true => {
-                        let pos = to_idx(at(view.data, ri));
-                        let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                        if sp < work.len() {
-                            set_at(&mut work, sp, (l, true));
-                            sp += 1;
-                        }
-                        if sp < work.len() {
-                            set_at(&mut work, sp, (r, true));
-                            sp += 1;
-                        }
-                    }
-                    Op::Icmp => {
-                        let cat = to_idx(at(view.data, ri));
-                        if let Some(ic) = IntCond::from_word(at(view.extra, cat)) {
-                            let (a, b) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
-                            let cond = if eff_true { ic } else { invert_cond(ic) };
-                            let rel = AssumeRel { cond, a, b };
-                            if !out.iter().any(|&x| x == rel) {
-                                out.push(rel);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            extract_assume_rels(view, cond_val, true, &mut out);
         }
         if cur == 0 {
             break;
         }
-        let next = cfg.cfg.idom(cur);
+        let next = cfg.idom(cur);
         if next == NONE || next == cur {
             break;
         }
@@ -1698,7 +1722,7 @@ fn collect_dominating_assumes<A: Allocator + Copy>(
 }
 
 /// Returns `true` if any dominating `Op::Assume` proves `lhs <=u rhs` (or `lhs <u rhs`).
-fn assumes_prove_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
+pub(crate) fn assumes_prove_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
     for &f in assumes {
         let ok = if same_val_or_const(view, f.a, lhs) && same_val_or_const(view, f.b, rhs) {
             matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq)
@@ -1715,7 +1739,7 @@ fn assumes_prove_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32)
 }
 
 /// Returns `true` if any dominating `Op::Assume` proves `lhs <u rhs`.
-fn assumes_prove_ult(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
+pub(crate) fn assumes_prove_ult(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> bool {
     for &f in assumes {
         let ok = if same_val_or_const(view, f.a, lhs) && same_val_or_const(view, f.b, rhs) {
             f.cond == IntCond::Ult
@@ -2100,7 +2124,7 @@ fn find_version_plan<A: Allocator + Copy>(
 
         // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
         let preheader_blk = Block(outer.preheader);
-        let preheader_assumes = collect_dominating_assumes(view, &cfg, outer.preheader, alloc);
+        let preheader_assumes = collect_dominating_assumes(view, &cfg.cfg, outer.preheader, alloc);
 
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);

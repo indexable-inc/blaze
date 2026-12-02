@@ -5953,24 +5953,28 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             _ => return Err(unsupported(e, "an overloaded index (`Index::index`)")),
         };
-        let bounds = self.adts.lang_fn(BOUNDS_FN).ok_or(BuildError::NoLangFn { expr: Some(e), name: BOUNDS_FN })?;
-        let ok = self.create();
-        let fail = self.create();
         let inside = self.b.icmp(IntCond::Ult, i, n);
-        self.br(inside, (ok, &[]), (fail, &[]));
-        self.begin(fail);
-        let callee = Instance { item: bounds, args: List::EMPTY };
-        let usize_ = Param::of(Ty::I64);
-        // core's `panic_bounds_check` is `#[track_caller]`: the location is passed last.
-        let (sig, values) = self.lang_call_sig(Some(e), callee, &[usize_, usize_], &[i, n])?;
-        let place = self.ref_place(callee);
-        let reference = self.b.reference(RefKind::Func, place);
-        // In this block `i` and `n` are the values the branch compared. The panic may unwind:
-        // called as every unwinding call is, so the live values are dropped on the way out
-        // (walk/unwind.rs; the Reference, "Panic": unwinding runs destructors).
-        self.call_unwinding(Callee::Direct(reference), sig, &values)?;
-        self.unreachable_of(TrapKind::AfterPanic, Some(e));
-        self.begin(ok);
+        if self.checked.is_bounds_elided(e) {
+            self.b.assume(inside);
+        } else {
+            let bounds = self.adts.lang_fn(BOUNDS_FN).ok_or(BuildError::NoLangFn { expr: Some(e), name: BOUNDS_FN })?;
+            let ok = self.create();
+            let fail = self.create();
+            self.br(inside, (ok, &[]), (fail, &[]));
+            self.begin(fail);
+            let callee = Instance { item: bounds, args: List::EMPTY };
+            let usize_ = Param::of(Ty::I64);
+            // core's `panic_bounds_check` is `#[track_caller]`: the location is passed last.
+            let (sig, values) = self.lang_call_sig(Some(e), callee, &[usize_, usize_], &[i, n])?;
+            let place = self.ref_place(callee);
+            let reference = self.b.reference(RefKind::Func, place);
+            // In this block `i` and `n` are the values the branch compared. The panic may unwind:
+            // called as every unwinding call is, so the live values are dropped on the way out
+            // (walk/unwind.rs; the Reference, "Panic": unwinding runs destructors).
+            self.call_unwinding(Callee::Direct(reference), sig, &values)?;
+            self.unreachable_of(TrapKind::AfterPanic, Some(e));
+            self.begin(ok);
+        }
         let (stride, _) = self.size_align(elem);
         let v = if stride == 0 {
             V::Place(at.0, at.1)

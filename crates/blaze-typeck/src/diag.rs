@@ -237,6 +237,10 @@ pub enum DiagCode {
     /// Narrowing a GPU uniformity wrapper (`Varying<T> -> Uniform<T>`, etc.;
     /// `rules/uniformity.rs`); `expected` and `found` name the target and source wrapper types.
     UniformityNarrowing,
+    /// Conflicting simultaneous split-column borrows on `Soa<T>`/`UnmanagedSoa<T>` (e.g.
+    /// mutating two bit-packed `bool` fields packed into the same physical word column, or
+    /// borrowing the same column mutably twice; `rules/soa_bounds.rs`).
+    SoaSplitBorrowConflict,
 }
 
 impl DiagCode {
@@ -333,6 +337,7 @@ impl DiagCode {
             | DiagCode::BecomeAbi
             | DiagCode::DivergentConvergentCall => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
+            DiagCode::SoaSplitBorrowConflict => "E0499",
         }
     }
 }
