@@ -44,15 +44,23 @@ from pathlib import Path
 BUCKET = "blaze-releases"
 IMMUTABLE = "public,max-age=31536000,immutable"
 FRESH = "public,max-age=60"
-TAG = re.compile(r"v\d+\.\d+\.\d+")
+TAG = re.compile(r"v\d+\.\d+(?:\.\d+)?")
 # What a release publishes (release.yaml's `publish`), by name: nothing else in its directory is put.
-RELEASE_ASSET = re.compile(r"blaze-v\d+\.\d+\.\d+-[a-z0-9_]+-[a-z0-9_-]+\.tar\.(gz|xz)(\.sha256)?|SHA256SUMS|B3SUMS|library-[0-9a-f]{64}\.tar\.xz")
+RELEASE_ASSET = re.compile(r"blaze-v\d+\.\d+(?:\.\d+)?-[a-z0-9_]+-[a-z0-9_-]+\.tar\.(gz|xz)(\.sha256)?|SHA256SUMS|B3SUMS|library-[0-9a-f]{64}\.tar\.xz")
 # A native archive's name ends in its sha256's first 16 hex digits (llvm.py archive_stem).
 NATIVE = re.compile(r"[A-Za-z0-9._-]+-[0-9a-f]{16}\.tar\.xz")
 CHANNELS = ("stable", "canary")
-# versions.rs's B3SUMS_SINCE: the first date of releases that all publish B3SUMS.
+# versions.rs's B3SUMS_SINCE: the first date of legacy 0.YYYYMMDD.N releases that publish B3SUMS.
 B3SUMS_SINCE = 20261031
 R2_ENV_VARS = ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
+
+
+def _requires_b3sums(tag: str) -> bool:
+    """Every semantic release (v0.1, v0.2, v0.2.1, v1.0) and every dated release >= B3SUMS_SINCE publishes B3SUMS."""
+    parts = tag.lstrip("v").split(".")
+    if len(parts) == 3 and parts[0] == "0" and len(parts[1]) == 8:
+        return int(parts[1]) >= B3SUMS_SINCE
+    return True
 
 
 class Failed(Exception):
@@ -152,12 +160,11 @@ def planned(it: Input) -> list[Put]:
         sys.exit(f"r2.py: {root} is no directory")
     if it.kind == "release":
         if not TAG.fullmatch(it.tag):
-            sys.exit(f"r2.py: a release's tag is v0.YYYYMMDD.N, not {it.tag!r}")
+            sys.exit(f"r2.py: a release's tag is vMAJOR.MINOR[.PATCH] (e.g. v0.2, v1.0, v0.YYYYMMDD.N), not {it.tag!r}")
         files = sorted(p for p in root.iterdir() if p.is_file() and RELEASE_ASSET.fullmatch(p.name))
         names = {p.name for p in files}
-        # Every release publishes SHA256SUMS, and those dated B3SUMS_SINCE or later B3SUMS too
-        # (versions.rs refuses one of them without it).
-        sums = ("SHA256SUMS", "B3SUMS") if int(it.tag.split(".")[1]) >= B3SUMS_SINCE else ("SHA256SUMS",)
+        # Every semantic release and every dated release >= B3SUMS_SINCE publishes both SHA256SUMS and B3SUMS.
+        sums = ("SHA256SUMS", "B3SUMS") if _requires_b3sums(it.tag) else ("SHA256SUMS",)
         if missing := [n for n in sums if n not in names]:
             sys.exit(f"r2.py: {root} has no {' or '.join(missing)} of {it.tag}")
         if wrong := [n for n in names if n.startswith("blaze-") and not n.startswith(f"blaze-{it.tag}-")]:
@@ -174,7 +181,7 @@ def planned(it: Input) -> list[Put]:
         puts = []
         for channel in CHANNELS:
             p = root / channel
-            if not p.is_file() or not re.fullmatch(r"\d+\.\d+\.\d+\n", p.read_text()):
+            if not p.is_file() or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?\n", p.read_text()):
                 sys.exit(f"r2.py: {p} is not the version the {channel} channel names and a newline")
             puts.append(Put(f"channels/{channel}", p, FRESH, content_type(channel)))
     keys = [p.key for p in puts]

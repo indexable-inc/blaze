@@ -55,11 +55,12 @@ The installer downloads the build for your machine from blaze's releases
 the [GitHub releases](https://github.com/indexable-inc/blaze/releases) list the same ones with
 their notes), checks it against the checksums
 published with it, puts `blaze` in `~/.cargo/bin`, and runs `blaze toolchain`, which on v2
-prints the pinned nightly and downloads nothing. It asks nothing. Run it again to upgrade. Releases are dated, `0.YYYYMMDD.N`, and come in two channels
-([release.md](release.md)): **stable**, the default, and **canary**, the newest release; a
-tagged release moves both. End the line with
+prints the pinned nightly and downloads nothing. It asks nothing. Run it again to upgrade. Public
+releases use `MAJOR.MINOR[.PATCH]` milestones (`0.1`, `0.2`, `1.0`), while daily `canary` builds
+stay dated (`0.YYYYMMDD.N`); releases come in two channels ([release.md](release.md)): **stable**,
+the default, and **canary**, the newest release. End the line with
 `| sh -s -- --channel canary` (or set `BLAZE_CHANNEL=canary`) for canary, or with
-`| sh -s -- --version 0.YYYYMMDD.N` for a given release;
+`| sh -s -- --version 0.2` (or a dated canary `0.YYYYMMDD.N`) for a given release;
 `--help` says what else it takes.
 Over a blaze from before 2026-10-28 it removes the programs with their old names and says so.
 

@@ -20,17 +20,17 @@ and execution at the hardware's floor.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
   unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
   + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** When profiling/metrics/analysis shows an uncontested objective win (perf, memory,
-  types, dedup, correctness), implement, verify + smoke, and admin-merge PR unprompted. Rank options
-  with `Effort`/`Impact` bars.
+- **Autonomy:** On an uncontested objective win (perf, memory, types, dedup, correctness),
+  implement, verify + smoke, and admin-merge PR unprompted. Rank options with `Effort`/`Impact`
+  bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
 - **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct
-  read/edit/search/shell. **Subagents:** read `.agents/skills/must_read_blaze/SKILL.md` &
-  `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs:
+  read/edit/search/shell. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps
+  in `agents/feature-requests.md`; ask if sandbox-blocked. Docs:
   [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`
-  (`authoring-prompts`).
+  (`authoring-prompts`, `releasing`).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests
   core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0:
   `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively
@@ -40,31 +40,24 @@ and execution at the hardware's floor.
 
 ## Core Rules
 
-The 44 rules below apply to every task. All 83 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 96, and each of the 13
-merged numbers points at the rule that absorbed it. To change a rule, edit
-`scripts/src/bin/rules.rs` and run `write`.
+The 28 rules below apply to every task. All 84 rules, in full, are in the skill each heading names
+(`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
+versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merged numbers points at
+the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; `BrandedAlloc`/`DropWith`; no `std`/`core::fmt`/`.leak()`.
-- **50. one-memory-measure**: Footprint is the measure, the kernel's limit the ceiling; nothing admits work by memory.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
-- **95. soa-for-parallel-vecs**: Replace equal-length parallel Vec/AVec bundles and Vec<bool>s with one Soa + BrandedIdx/bitflags.
 
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **9. sandbox-everything**: Safe build.rs/proc macros run natively on instrumented std; unsafe/C needs allowlist + VM/sandbox.
-- **21. keys-cover-every-input**: Item-grained, item-relative, deterministic keys cover every input; `TwoValues` is a key bug.
 - **55. own-the-language**: Own the stack (language/std/bstd): build primitives to kill boilerplate, zero compat baggage.
-- **74. verify-once**: A check happens once and returns a proof type that later code takes; nothing is verified twice.
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
 ### Runtime code (skill `runtime-code`)
 - **3. no-fallback**: No fallback, legacy module, retry, or stub: always refuse unbuilt stubs; error naming what/where.
 - **14. sans-io-cores**: Put all logic in `#![blaze::sans_io]` cores over standard structures under thin drivers.
-- **18. bounded-progress**: Bound every wait (deadline via `blaze_core::wait` + named span), retry, table, and frame.
-- **20. panics-fail-one-job**: A panic fails its own job with a typed error; the rest of the build goes on.
 - **75. nothing-ambient**: Pass in and name the allocator, clock, environment, randomness, hash seed and IO; no hidden default.
 
 ### Testing and proof (skill `testing`)
@@ -73,7 +66,6 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace & fix at root; quote cold vs warm vs incremental + core count.
-- **60. incremental-first**: Incremental+lints > remote/P2P > mem > cold > GC > disk; never design at crate granularity.
 - **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
 
 ### Evidence and debugging (skill `debugging`)
@@ -83,15 +75,9 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
 - **30. one-concept-one-home**: DRY: one canonical name & home per concept/flag/API/path (`tools/homes.txt`); zero aliases.
-- **54. guard-the-cause**: 5-Whys before refactoring: never bend code around a tool/symptom; fix the root cause class.
 - **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
-- **73. type-then-lint-then-rule**: Prevent mistakes by newtype/proof types first, then lints with fixes; a prompt rule comes last.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
-- **91. narrow-collection-views**: Wrap `&mut Vec<T>` in narrow drain-only/push-only views at API boundaries; never leak raw storage.
-- **92. rename-surprising-methods**: If a method's name led you to mispredict its behavior, rename it at once to say what it does.
-- **93. no-manual-enum-from**: Use `bstd::define_union!`/`bstd::enum_from!` (or comptime) for enum variants; no manual `From`.
-- **96. refactor-friction-by-construction**: After any research or change, refactor reading friction & fragile invariants by construction.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
@@ -104,8 +90,6 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **68. proof-before-merge**: The PR quotes a blaze (JIT-first) built from the exact tree running/checking/testing hello-world.
 
 ### Docs and scripts (skill `docs-and-scripts`)
-- **41. docs-say-what-they-are**: Names and front matter state the exact role/action (current|plan|record|superseded); no vague nouns.
-- **42. scripts-take-typed-input**: Schema/SDK-first, NOT CLI-flag-first: 1 strict ADT + Rust/TS/Py SDKs + blaze-tab/Parquet; thin CLI.
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.
 - **94. fraction-for-progress**: Write progress/phase/step numbers as plain fractions (`2/5`, never bare codes like `W6`/`P2-A`).
 

@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://ix.dev/blaze | sh
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
+#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
 #
 # It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
 # ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
@@ -182,7 +182,8 @@ else
 $releases/channels/$CHANNEL"
         named=$(tr -d ' \r\n' < "$tmp/channel")
         case "$named" in
-            [0-9]*.[0-9]*.[0-9]*) tag="v$named" ;;
+            *[!0-9.]* | .* | *. | *..* | *.*.*.*) fail "blaze's $CHANNEL channel names $named, which is not a version." "$releases/channels/$CHANNEL" ;;
+            [0-9]*.[0-9]*) tag="v$named" ;;
             *) fail "blaze's $CHANNEL channel names $named, which is not a version." "$releases/channels/$CHANNEL" ;;
         esac
     fi
