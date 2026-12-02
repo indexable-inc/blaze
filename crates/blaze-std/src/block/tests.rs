@@ -105,16 +105,18 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 /// A device the suite runs on, and how its power is lost.
-trait Rig {
+trait Rig: Sized {
     type D: Device;
-    fn block(&mut self) -> &mut Block<Self::D, BlockPlant>;
-    /// The power lost, and the device opened again.
-    fn crash(&mut self, cx: &Cx) -> Result<(), Broken<Conform>>;
+    fn block(#[blaze::consumes] &mut self) -> &mut Block<Self::D, BlockPlant>;
+    /// The power lost, and the device opened again (consumes self on error).
+    #[blaze::consumes]
+    fn crash(self, cx: &Cx) -> Result<Self, Broken<Conform>>;
     /// Whether discard is built on it.
     fn discards(&self) -> bool;
     /// The block with a latent error at the start.
     fn bad(&self) -> Option<u64>;
     /// The device finished.
+    #[blaze::consumes]
     fn finish(self, cx: &Cx);
 }
 
@@ -144,7 +146,7 @@ impl Room {
 }
 
 /// The whole device read unit by unit, and the unit a latent error kept unread.
-fn image<R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: Option<u64>) -> Result<(Vec<u8>, Option<u64>), Broken<Conform>> {
+fn image<#[blaze::linear] R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: Option<u64>) -> Result<(Vec<u8>, Option<u64>), Broken<Conform>> {
     let facts = rig.block().facts();
     let unit = (unit_blocks * facts.logical.bytes()) as usize;
     let units = facts.size.0 / unit_blocks;
@@ -168,13 +170,7 @@ fn image<R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: Option<u64>) -> Re
 }
 
 /// The programme on `rig`, judged; `plant` is the grant's (the model's is the rig's own).
-fn run<R: Rig>(plan: &Plan, mut rig: R, cx: &Cx, plant: BlockPlant) -> Result<(), Broken<Conform>> {
-    let judged = programme(plan, &mut rig, cx, plant);
-    rig.finish(cx);
-    judged
-}
-
-fn programme<R: Rig>(plan: &Plan, rig: &mut R, cx: &Cx, plant: BlockPlant) -> Result<(), Broken<Conform>> {
+fn run<#[blaze::linear] R: Rig>(plan: &Plan, mut rig: R, cx: &Cx, plant: BlockPlant) -> Result<(), Broken<Conform>> {
     let facts = rig.block().facts();
     let logical = facts.logical;
     let unit_blocks = facts.atomic_write.0;
@@ -183,79 +179,123 @@ fn programme<R: Rig>(plan: &Plan, rig: &mut R, cx: &Cx, plant: BlockPlant) -> Re
     let mut history = History::new(facts.bytes(), unit, System);
     let mut bad = rig.bad();
     let mut stamp: u8 = 0;
+    for op in plan.ops.iter().copied() {
+        match op {
+            Op::Crash => {
+                rig = rig.crash(cx)?;
+                let check_res = image(&mut rig, cx, unit_blocks, bad).and_then(|(img, unread)| {
+                    history.seen_but(&img, true, unread).map_err(|seen| Broken::Oracle(Conform::Seen(seen)))
+                });
+                if let Err(err) = check_res {
+                    rig.finish(cx);
+                    return Err(err);
+                }
+            }
+            other => {
+                if let Err(err) = step_non_crash(
+                    other,
+                    &mut rig,
+                    cx,
+                    plant,
+                    logical,
+                    unit,
+                    unit_blocks,
+                    units,
+                    &mut history,
+                    &mut bad,
+                    &mut stamp,
+                ) {
+                    rig.finish(cx);
+                    return Err(err);
+                }
+            }
+        }
+    }
+    rig.finish(cx);
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "test conformance step helper")]
+fn step_non_crash<#[blaze::linear] R: Rig>(
+    op: Op,
+    rig: &mut R,
+    cx: &Cx,
+    plant: BlockPlant,
+    logical: BlockSize,
+    unit: u64,
+    unit_blocks: u64,
+    units: u64,
+    history: &mut History<System>,
+    bad: &mut Option<u64>,
+    stamp: &mut u8,
+) -> Result<(), Broken<Conform>> {
     let clears = |bad: &mut Option<u64>, first: u64, count: u64| {
         if bad.is_some_and(|lba| (first * unit_blocks..(first + count) * unit_blocks).contains(&lba)) {
             *bad = None;
         }
     };
-    for op in plan.ops.iter().copied() {
-        match op {
-            Op::Write { first, count, durable, atomic } => {
-                let first = first % units;
-                let count = match atomic {
-                    true => 1,
-                    false => 1 + count % (units - first).min(4),
-                };
-                let mut room = Room::new((count * unit) as usize, logical);
-                // Each byte its own stamp, so a tear is told from a version.
-                for byte in room.bytes() {
-                    stamp = stamp.wrapping_add(1) | 1;
-                    *byte = stamp;
+    match op {
+        Op::Write { first, count, durable, atomic } => {
+            let first = first % units;
+            let count = match atomic {
+                true => 1,
+                false => 1 + count % (units - first).min(4),
+            };
+            let mut room = Room::new((count * unit) as usize, logical);
+            // Each byte its own stamp, so a tear is told from a version.
+            for byte in room.bytes() {
+                *stamp = stamp.wrapping_add(1) | 1;
+                *byte = *stamp;
+            }
+            let from = Aligned::new(room.bytes(), logical).map_err(|e| harness("a write's room", e))?;
+            let at = Lba(first * unit_blocks);
+            let wrote = match atomic {
+                true => rig.block().write_atomic(cx, at, from, durable),
+                false => rig.block().write(cx, at, from, durable),
+            };
+            wrote.map_err(|e| harness("a write", e))?;
+            history
+                .write(first * unit, room.bytes(), durable == Durable::Yes)
+                .map_err(|e| harness("the oracle's write", format!("{e:?}")))?;
+            clears(bad, first, count);
+        }
+        Op::Flush => {
+            rig.block().flush(cx).map_err(|e| harness("a flush", e))?;
+            history.flush();
+        }
+        Op::Read => {
+            let (image, unread) = image(rig, cx, unit_blocks, *bad)?;
+            history.seen_but(&image, false, unread).map_err(|seen| Broken::Oracle(Conform::Seen(seen)))?;
+        }
+        Op::Discard { first, count } => {
+            let first = first % units;
+            let count = 1 + count % (units - first).min(4);
+            let discarded = rig.block().discard(cx, Lba(first * unit_blocks), Blocks(count * unit_blocks));
+            match (discarded, rig.discards()) {
+                (Ok(()), true) => {
+                    let zeros = vec![0u8; (count * unit) as usize];
+                    history.write(first * unit, &zeros, false).map_err(|e| harness("the oracle's discard", format!("{e:?}")))?;
+                    clears(bad, first, count);
                 }
-                let from = Aligned::new(room.bytes(), logical).map_err(|e| harness("a write's room", e))?;
-                let at = Lba(first * unit_blocks);
-                let wrote = match atomic {
-                    true => rig.block().write_atomic(cx, at, from, durable),
-                    false => rig.block().write(cx, at, from, durable),
-                };
-                wrote.map_err(|e| harness("a write", e))?;
-                history
-                    .write(first * unit, room.bytes(), durable == Durable::Yes)
-                    .map_err(|e| harness("the oracle's write", format!("{e:?}")))?;
-                clears(&mut bad, first, count);
-            }
-            Op::Flush => {
-                rig.block().flush(cx).map_err(|e| harness("a flush", e))?;
-                history.flush();
-            }
-            Op::Read => {
-                let (image, unread) = image(rig, cx, unit_blocks, bad)?;
-                history.seen_but(&image, false, unread).map_err(|seen| Broken::Oracle(Conform::Seen(seen)))?;
-            }
-            Op::Discard { first, count } => {
-                let first = first % units;
-                let count = 1 + count % (units - first).min(4);
-                let discarded = rig.block().discard(cx, Lba(first * unit_blocks), Blocks(count * unit_blocks));
-                match (discarded, rig.discards()) {
-                    (Ok(()), true) => {
-                        let zeros = vec![0u8; (count * unit) as usize];
-                        history.write(first * unit, &zeros, false).map_err(|e| harness("the oracle's discard", format!("{e:?}")))?;
-                        clears(&mut bad, first, count);
-                    }
-                    (Err(error), false) if matches!(error.kind, BlockKind::Unbuilt { .. }) => {}
-                    (Ok(()), false) => return Err(Broken::Harness("a discard not built succeeded".to_owned())),
-                    (Err(error), _) => return Err(harness("a discard", error)),
-                }
-            }
-            Op::Probe { off, short } => {
-                let n = logical.get() as u64;
-                let (off, short) = match (off % n, short % n) {
-                    (0, 0) => (1, 0),
-                    pair => pair,
-                };
-                let mut room = Room::new(2 * n as usize, logical);
-                let bytes = room.bytes();
-                let probe = &bytes[off as usize..off as usize + n as usize - short as usize];
-                if Aligned::planted(probe, logical, plant).is_ok() {
-                    return Err(Broken::Oracle(Conform::AlignmentAccepted { off: off as usize, short: short as usize }));
-                }
-            }
-            Op::Crash => {
-                rig.crash(cx)?;
-                let (image, unread) = image(rig, cx, unit_blocks, bad)?;
-                history.seen_but(&image, true, unread).map_err(|seen| Broken::Oracle(Conform::Seen(seen)))?;
+                (Err(error), false) if matches!(error.kind, BlockKind::Unbuilt { .. }) => {}
+                (Ok(()), false) => return Err(Broken::Harness("a discard not built succeeded".to_owned())),
+                (Err(error), _) => return Err(harness("a discard", error)),
             }
         }
+        Op::Probe { off, short } => {
+            let n = logical.get() as u64;
+            let (off, short) = match (off % n, short % n) {
+                (0, 0) => (1, 0),
+                pair => pair,
+            };
+            let mut room = Room::new(2 * n as usize, logical);
+            let bytes = room.bytes();
+            let probe = &bytes[off as usize..off as usize + n as usize - short as usize];
+            if Aligned::planted(probe, logical, plant).is_ok() {
+                return Err(Broken::Oracle(Conform::AlignmentAccepted { off: off as usize, short: short as usize }));
+            }
+        }
+        Op::Crash => {}
     }
     Ok(())
 }
@@ -282,9 +322,10 @@ impl Rig for SimRig {
         &mut self.block
     }
 
-    fn crash(&mut self, _cx: &Cx) -> Result<(), Broken<Conform>> {
+    #[blaze::consumes]
+    fn crash(mut self, _cx: &Cx) -> Result<Self, Broken<Conform>> {
         self.block.device_mut().device().crash();
-        Ok(())
+        Ok(self)
     }
 
     fn discards(&self) -> bool {
@@ -295,6 +336,7 @@ impl Rig for SimRig {
         self.bad
     }
 
+    #[blaze::consumes]
     fn finish(self, _cx: &Cx) {}
 }
 
@@ -302,7 +344,7 @@ impl Rig for SimRig {
 struct FileRig {
     io: Io,
     dir: Dir<ReadWrite>,
-    block: Option<Block<OverFile, BlockPlant>>,
+    block: Block<OverFile, BlockPlant>,
     plant: BlockPlant,
     /// Whether the world is simulated: a crash loses the power; on a real one it only closes.
     simulated: bool,
@@ -319,7 +361,7 @@ impl FileRig {
         let dir = fs.open_dir(cx, &at).map_err(|e| harness("the folder", e))?;
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
         let device = OverFile::create(cx, &dir, &name, FILE_BLOCKS).map_err(|e| harness("the device's making", e))?;
-        Ok(FileRig { io, dir, block: Some(Block::new(device, plant)), plant, simulated })
+        Ok(FileRig { io, dir, block: Block::new(device, plant), plant, simulated })
     }
 }
 
@@ -327,27 +369,19 @@ impl Rig for FileRig {
     type D = OverFile;
 
     fn block(&mut self) -> &mut Block<OverFile, BlockPlant> {
-        // Some between calls: `crash` puts the device back before it returns.
-        self.block.as_mut().expect("the rig holds its device between calls")
+        &mut self.block
     }
 
-    fn crash(&mut self, cx: &Cx) -> Result<(), Broken<Conform>> {
-        if self.simulated && !self.io.crash() {
+    #[blaze::consumes]
+    fn crash(self, cx: &Cx) -> Result<Self, Broken<Conform>> {
+        let FileRig { io, dir, block, plant, simulated } = self;
+        block.into_device().close_unsynced();
+        if simulated && !io.crash() {
             return Err(Broken::Harness("the world is not simulated".to_owned()));
         }
-        if let Some(block) = self.block.take() {
-            block.into_device().close_unsynced();
-        }
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
-        let device = OverFile::open(cx, &self.dir, &name).map_err(|e| harness("the device's reopening", e))?;
-        // `replace`, not `self.block = ..`: an assignment behind `&mut self` drops the old value
-        // where the linearity check cannot follow it. The old value is the `None` `take` left; a
-        // device found there is closed and the rig's own error.
-        if let Some(stale) = self.block.replace(Block::new(device, self.plant)) {
-            stale.into_device().close_unsynced();
-            return Err(Broken::Harness("the rig held a second device at its reopening".to_owned()));
-        }
-        Ok(())
+        let device = OverFile::open(cx, &dir, &name).map_err(|e| harness("the device's reopening", e))?;
+        Ok(FileRig { io, dir, block: Block::new(device, plant), plant, simulated })
     }
 
     fn discards(&self) -> bool {
@@ -358,17 +392,11 @@ impl Rig for FileRig {
         None
     }
 
+    #[blaze::consumes]
     fn finish(self, cx: &Cx) {
-        // Destructured, so the device is seen moved out of the rig and closed (a `take()` through
-        // `&mut self` leaves the linear field's end unseen).
         let FileRig { block, .. } = self;
-        match block {
-            Some(block) => {
-                if let Err(why) = block.into_device().close(cx) {
-                    crate::error::ignored(why, RigIgnore::ScratchClose);
-                }
-            }
-            None => {}
+        if let Err(why) = block.into_device().close(cx) {
+            crate::error::ignored(why, RigIgnore::ScratchClose);
         }
     }
 }

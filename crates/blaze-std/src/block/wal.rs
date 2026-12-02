@@ -122,14 +122,14 @@ impl WalWatermark {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn tail_lba(self, config: WalConfig) -> Lba {
+        const _: () = assert!(PAGE_BYTES == 1 << 12);
         let Some(ring_bytes) = config.ring_bytes() else {
             return config.base_lba;
         };
-        if ring_bytes == 0 {
+        let Some(tail_phys) = self.head_offset.wrapping_add(self.valid_bytes).checked_rem(ring_bytes) else {
             return config.base_lba;
-        }
-        let tail_phys = self.head_offset.wrapping_add(self.valid_bytes) % ring_bytes;
-        Lba(config.base_lba.0 + tail_phys / (PAGE_BYTES as u64))
+        };
+        Lba(config.base_lba.0.wrapping_add(tail_phys >> 12))
     }
 
     /// Encode watermark into 24 little-endian bytes.
@@ -137,12 +137,15 @@ impl WalWatermark {
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
-    pub fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
-        let mut out = [0u8; Self::WIRE_LEN];
-        out[0..8].copy_from_slice(&self.head_seq.to_le_bytes());
-        out[8..16].copy_from_slice(&self.head_offset.to_le_bytes());
-        out[16..24].copy_from_slice(&self.valid_bytes.to_le_bytes());
-        out
+    pub const fn to_le_bytes(self) -> [u8; Self::WIRE_LEN] {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = self.head_seq.to_le_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = self.head_offset.to_le_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.valid_bytes.to_le_bytes();
+        [
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+        ]
     }
 
     /// Decode watermark from 24 little-endian bytes.
@@ -150,16 +153,15 @@ impl WalWatermark {
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
-    pub fn from_le_bytes(bytes: &[u8; Self::WIRE_LEN]) -> Self {
-        let head_seq = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let head_offset = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        let valid_bytes = u64::from_le_bytes([
-            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        ]);
+    pub const fn from_le_bytes(bytes: &[u8; Self::WIRE_LEN]) -> Self {
+        let &[
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+        ] = bytes;
+        let head_seq = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+        let head_offset = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let valid_bytes = u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]);
         Self { head_seq, head_offset, valid_bytes }
     }
 }

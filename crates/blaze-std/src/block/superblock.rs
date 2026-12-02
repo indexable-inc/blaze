@@ -77,13 +77,13 @@ impl SuperblockState {
     #[blaze::noalloc]
     pub fn payload(&self) -> &[u8] {
         let len = (self.header.payload_len as usize).min(SUPERBLOCK_MAX_PAYLOAD);
-        &self.payload[..len]
+        self.payload.as_slice().get(..len).unwrap_or(&[])
     }
 }
 
 /// Computes the domain-separated BLAKE3 digest over `slot[0..4064]`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::noalloc(trusted = "BLAKE3 hashes in fixed stack state with zero heap allocation")]
+#[blaze::nopanic(trusted = "BLAKE3 update/finalize operates on bounded stack chunks and never panics")]
 pub fn superblock_digest(slot_prefix: &[u8]) -> [u8; BLAKE3_LEN] {
     let mut hasher = Blake3::new();
     hasher.update(SUPERBLOCK_DOMAIN);

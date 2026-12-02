@@ -189,7 +189,7 @@ impl MarksReader {
     pub fn read(&mut self, path: &str, args: Args<'_>) -> bool {
         let Some(name) = blaze_name(path) else { return false };
         let (flag, forbids) = match name {
-            "pure" => (&mut self.pure, EffectSet::ALL.difference(EffectSet::PURE_BOUND)),
+            "pure" => (&mut self.pure, EffectSet::HOST_ALL.difference(EffectSet::PURE_BOUND)),
             "noalloc" => (&mut self.noalloc, EffectSet::ALLOC),
             "nopanic" => (&mut self.nopanic, EffectSet::PANIC),
             "nonblocking" => (&mut self.nonblocking, EffectSet::BLOCK),
@@ -440,7 +440,7 @@ mod tests {
             trusted_pure,
             ItemRow::Trusted {
                 bound: EffectSet::PURE_BOUND,
-                trusted: EffectSet::ALL.difference(EffectSet::PURE_BOUND),
+                trusted: EffectSet::HOST_ALL.difference(EffectSet::PURE_BOUND),
             }
         );
         assert_eq!(ItemRow::from_bytes(trusted_pure.to_bytes()), Some(trusted_pure));
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(
             mixed,
             ItemRow::Trusted {
-                bound: EffectSet::ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC),
+                bound: EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC),
                 trusted: EffectSet::PANIC,
             }
         );

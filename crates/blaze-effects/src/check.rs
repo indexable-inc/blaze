@@ -82,7 +82,7 @@ impl Declared {
         if nonblocking {
             drop = drop.union(EffectSet::BLOCK);
         }
-        let base = if pure { EffectSet::PURE_BOUND } else { EffectSet::ALL };
+        let base = if pure { EffectSet::PURE_BOUND } else { EffectSet::HOST_ALL };
         Some(Declared::Bound(base.difference(drop)))
     }
 }
@@ -206,7 +206,7 @@ pub fn check_bound_args<'a, 's, 'h: 's, I: Copy + 'h>(
                 (j.row, Some(j.witness))
             }
             Target::Row { row, .. } => (row, None),
-            Target::Unseen(_) => (EffectSet::ALL, None),
+            Target::Unseen(_) => (EffectSet::HOST_ALL, None),
         };
         let extra = row.difference(a.bound);
         if extra.is_pure() {

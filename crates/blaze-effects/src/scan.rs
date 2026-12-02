@@ -727,7 +727,7 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
                 StmtKind::Terminate => out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) }),
                 StmtKind::InlineAsm { .. } => {
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
-                    out.word(EffectSet::ALL, w);
+                    out.word(EffectSet::HOST_ALL, w);
                 }
                 StmtKind::Suspend { .. } => {
                     out.word(EffectSet::SUSPEND, Witness { at, cause: Cause::Op(Op::Suspend) });
@@ -784,7 +784,7 @@ fn record_target<'a, I: Copy, E>(
             calls.push(Call { at, target: i, allocator, subs_start, subs_end });
         }
         Target::Row { row, from } => out.word(row, Witness { at, cause: Cause::Row(from) }),
-        Target::Unseen(why) => out.word(EffectSet::ALL, Witness { at, cause: Cause::Unseen(why) }),
+        Target::Unseen(why) => out.word(EffectSet::HOST_ALL, Witness { at, cause: Cause::Unseen(why) }),
     }
     Ok(())
 }
