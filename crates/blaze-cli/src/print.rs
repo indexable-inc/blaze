@@ -1024,8 +1024,9 @@ fn drawing<'a>(
 }
 
 /// One `error[unsafe-blocked]` refusal, drawn natively via `blaze_report::frame::unsafe_blocked`
-/// (with grouped crate rollup, top 3 inline highlighted Rust source frames, 2-line `how to fix:`
-/// box, and optional 1-line `blocked:` impact footer) across `Person`, `Agent`, and `Json` views.
+/// (with sleek headline + semantic risk badge, grouped crate rollup, aligned stacked inline Rust
+/// snippet frames, prominent `fix` callout box, and optional subtle `blocked` impact footer) across
+/// `Person`, `Agent`, and `Json` views.
 pub(crate) fn unsafe_blocked(
     cx: &Cx,
     refusal: &blaze_build_script::safety::SafetyRefusal<'_>,
@@ -1045,7 +1046,7 @@ pub(crate) fn unsafe_blocked(
     out.block(
         cx,
         || {
-            let mut h = blaze_ids::Hasher::new("blaze-cli rendered unsafe-blocked 1");
+            let mut h = blaze_ids::Hasher::new("blaze-cli rendered unsafe-blocked 2");
             h.part(encoded_key.as_bytes());
             h.update(&[u8::from(lead_gap)]);
             match impact {

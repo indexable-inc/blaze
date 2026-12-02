@@ -379,6 +379,48 @@ impl<'o, 'a> Pen<'o, 'a> {
         }
     }
 
+    /// Inline code identifier or keyword: styled directly without literal backticks when colour
+    /// is enabled, and wrapped in `` `...` `` when colour is off so plain text stays delimited.
+    pub(crate) fn code(&mut self, style: Style, text: &str) {
+        if self.colour() {
+            self.safe(style, text);
+        } else {
+            self.put(Style::PLAIN, "`", 1);
+            self.safe(Style::PLAIN, text);
+            self.put(Style::PLAIN, "`", 1);
+        }
+    }
+
+    /// Prose with paired `` `code` `` spans: in colour mode the backticks are omitted and each
+    /// code span is drawn in `code` style; without colour, backticks are preserved verbatim.
+    /// An unpaired trailing backtick is always drawn literally in `plain` style.
+    pub(crate) fn inline_rich(&mut self, text: &str, plain: Style, code: Style) {
+        if !self.colour() || !text.contains('`') {
+            self.safe(plain, text);
+            return;
+        }
+        let paired_spans = text.bytes().filter(|&b| b == b'`').count() / 2;
+        if paired_spans == 0 {
+            self.safe(plain, text);
+            return;
+        }
+        let mut seen_ticks = 0usize;
+        for (at, part) in text.split('`').enumerate() {
+            if at > 0 {
+                let tick_idx = seen_ticks;
+                seen_ticks += 1;
+                if tick_idx >= paired_spans * 2 {
+                    self.put(plain, "`", 1);
+                }
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let in_paired_code = at % 2 == 1 && (at / 2) < paired_spans;
+            self.safe(if in_paired_code { code } else { plain }, part);
+        }
+    }
+
     /// `n` blank columns: in the style in force when it draws a space as nothing (only weight
     /// and colour of the glyph), else plain: no escape is written for nothing to see.
     pub(crate) fn spaces(&mut self, n: u32) {
