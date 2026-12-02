@@ -6293,6 +6293,10 @@ fn checking<'f, 's: 'f>(
             }
             let mut names = names;
             names.set_unsafe_policy(unsafe_policy);
+            if let Some(home) = place.home {
+                let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                names.configure_host_sysroot_disk_dir(&store_path, crate::graph::TRIPLE, toolchain, &producers);
+            }
             let names = Some(NamesStage::new(names, frame));
             let graph = Some(graph);
             let plan_list = names.as_ref().and_then(|stage| stage.names.as_ref()).map(|world| world.list());
@@ -6639,6 +6643,10 @@ fn checking<'f, 's: 'f>(
             phases.mark_cx(cx, "plan (files found and outlined)", frame);
             let names = discovered.names.take().map(|mut world| {
                 world.set_unsafe_policy(unsafe_policy);
+                if let Some(home) = place.home {
+                    let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                    world.configure_host_sysroot_disk_dir(&store_path, crate::graph::TRIPLE, toolchain, &producers);
+                }
                 NamesStage::new(world, frame)
             });
             for one in discovered.published.iter() {

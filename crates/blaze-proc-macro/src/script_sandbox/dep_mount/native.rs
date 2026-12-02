@@ -156,6 +156,9 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
     }
     places.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     places.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
+    if places.is_empty() {
+        return Ok(Laid { values: resolved.values, folders: AVec::new_in(alloc), shown: AVec::new_in(alloc) });
+    }
 
     empty(&root)?;
     let (io, world) = native_world(Path::new(work)).map_err(|e| LayError::Files { folder: work.to_owned(), why: e.to_string() })?;

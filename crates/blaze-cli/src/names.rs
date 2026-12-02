@@ -1716,7 +1716,7 @@ pub struct Names<'f> {
     unsafe_policy: UnsafePolicy,
     /// Command-scoped lease keeping the unified host-sysroot bridge alive across overlapping
     /// `Stage::Scripts` and `Stage::Names` tasks (reclaimed on drop at command end, Rules 51 & 70).
-    _host_sysroot_lease: crate::native_sysroot::HostSysrootLease,
+    host_sysroot_lease: crate::native_sysroot::HostSysrootLease,
 }
 
 /// A crate's build-script module lookup as the list holds it: its subject (script_modules.rs
@@ -1936,8 +1936,27 @@ impl<'f> Names<'f> {
             resolved: 0,
             unresolved: 0,
             unsafe_policy: UnsafePolicy::Allow,
-            _host_sysroot_lease: host_sysroot_lease,
+            host_sysroot_lease,
         })
+    }
+
+    /// Configures `<store>/native-sysroot-v1/<dir>/` on the command's unified host-sysroot bridge
+    /// right at command start so `Stage::Names` (`core` included) hits disk-cached sysroot records
+    /// from `t = 0.0 s` without waiting for `native_module_compile`.
+    pub(crate) fn configure_host_sysroot_disk_dir(
+        &self,
+        store: &std::path::Path,
+        host_triple: &str,
+        tc_id: blaze_toolchain::ToolchainId,
+        producers: &blaze_ids::producer::Producers,
+    ) {
+        crate::native_sysroot::configure_command_bridge_disk_dir(
+            &self.host_sysroot_lease,
+            store,
+            host_triple,
+            tc_id,
+            producers,
+        );
     }
 
     /// The active unsafe policy for this command.
@@ -3205,7 +3224,7 @@ pub(crate) fn resolve_with_prepares(
     prepares: Option<&SharedPrepares>,
     frame: &Frame,
 ) -> (Resolution, metered::ScopeBytes) {
-    if let Some(reused) = crate::native_sysroot::try_reuse_in_stage_names(
+    let lead = match crate::native_sysroot::acquire_for_stage_names(
         cx,
         job,
         OUT_DOMAIN,
@@ -3213,11 +3232,20 @@ pub(crate) fn resolve_with_prepares(
         ITEMS_OUT_DOMAIN,
         EXPANSIONS_OUT_DOMAIN,
     ) {
-        return (reused, metered::ScopeBytes::default());
-    }
+        crate::native_sysroot::StageNamesAcquire::Reused(reused) => {
+            return (reused, metered::ScopeBytes::default());
+        }
+        crate::native_sysroot::StageNamesAcquire::Resolve(lead) => lead,
+    };
     let (resolution, scope_bytes) = scope::resolve_with_prepares(cx, root, job, prepares, frame);
     if let Resolution::Made { ref resolved, ok: true, unresolved, .. } = resolution {
-        crate::native_sysroot::publish_from_stage_names(job, resolved, unresolved);
+        crate::native_sysroot::publish_from_stage_names(
+            job,
+            resolved,
+            unresolved,
+            EXPANSIONS_OUT_DOMAIN,
+            lead,
+        );
     }
     (resolution, scope_bytes)
 }
