@@ -368,10 +368,13 @@ pub fn built_lir_cache_key(
     let arch_byte: u8 = match machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,
+        Arch::Nvptx64 => 3,
+        Arch::Amdgpu => 4,
     };
     let os_byte: u8 = match machine.os {
         blaze_tier::Os::MacOs => 1,
         blaze_tier::Os::Linux => 2,
+        blaze_tier::Os::Device => 3,
     };
     h.update(&[arch_byte, os_byte]);
     h.update(&machine.features.to_le_bytes());
@@ -907,6 +910,7 @@ fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
     let supported = match machine.arch {
         Arch::Arm64 => true,
         Arch::X86_64 => candidate.op == Op::Fma && (machine.features & Machine::FMA) != 0,
+        Arch::Nvptx64 | Arch::Amdgpu => false,
     };
     if supported { Some(candidate) } else { None }
 }
