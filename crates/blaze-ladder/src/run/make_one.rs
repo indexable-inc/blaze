@@ -2637,11 +2637,13 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
             self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
             return Ok(hit);
         }
-        let shared = self.front.front.0.shared_front();
+        let shared = self.front.front.0.can_share_resolve(called.item, None).then(|| self.front.front.0.shared_front()).flatten();
         let mut key_bytes: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
         let key_encoded = if let Some(ref shared) = shared {
             let (ok, hit) = shared_resolve_lookup(shared, called.item, called.args, ground, scratch, &mut key_bytes);
-            if let Some(hit) = hit {
+            if let Some(hit) = hit
+                && self.front.front.0.can_share_resolve(called.item, Some(hit.0))
+            {
                 self.front.cache.borrow_mut().resolve.insert(key, hit);
                 self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
                 return Ok(hit);
@@ -2654,6 +2656,7 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
         if let Ok(hit) = answer {
             self.front.cache.borrow_mut().resolve.insert(key, hit);
             if key_encoded
+                && self.front.front.0.can_share_resolve(called.item, Some(hit.0))
                 && let Some(ref shared) = shared
             {
                 shared_resolve_publish(shared, key_bytes.as_slice(), hit, ground.view(), scratch);
@@ -2699,12 +2702,14 @@ struct Today<'p, P> {
 
 impl<P: FrontEnd> reads::Beyond for Today<'_, P> {
     fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), blaze_typeck::ResolveError> {
-        let shared = self.program.shared_front();
+        let shared = self.program.can_share_resolve(item, None).then(|| self.program.shared_front()).flatten();
         let scratch = ground.alloc();
         let mut key_bytes: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
         let key_encoded = if let Some(ref shared) = shared {
             let (ok, hit) = shared_resolve_lookup(shared, item, args, ground, scratch, &mut key_bytes);
-            if let Some(hit) = hit {
+            if let Some(hit) = hit
+                && self.program.can_share_resolve(item, Some(hit.0))
+            {
                 return Ok(hit);
             }
             ok
@@ -2714,6 +2719,7 @@ impl<P: FrontEnd> reads::Beyond for Today<'_, P> {
         let answer = self.program.resolve(self.i, item, args, ground);
         if let Ok(hit) = answer
             && key_encoded
+            && self.program.can_share_resolve(item, Some(hit.0))
             && let Some(ref shared) = shared
         {
             shared_resolve_publish(shared, key_bytes.as_slice(), hit, ground.view(), scratch);

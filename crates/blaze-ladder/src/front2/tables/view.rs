@@ -579,7 +579,7 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         if let Some(def) = found.whole(written.segments.len()) {
             self.item(def.key);
             self.reads.read(TableRead::Text { key: def.key });
-            self.cell(NameCell::Root { krate: def.key.crate_prefix() });
+            self.reads.root(def.key.crate_prefix());
         }
         self.records.macro_at(module, written)
     }

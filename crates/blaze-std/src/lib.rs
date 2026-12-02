@@ -73,6 +73,7 @@
 //! | module | what | from |
 //! |---|---|---|
 //! | [`mem`] | allocators by lifetime, and the handle a function takes ([`mem::Alloc`]) | blaze-mem, blaze-own |
+//! | [`arena`], [`brand`] | zero-stored-allocator branded collections: `Frame*` + `&Arena<'a>` (bump) and `Unmanaged*` + `&BrandedAlloc<'id, A>` + `DropWith` (heap) | blaze-own, blaze-hash, blaze-text |
 //! | [`vec`], [`boxed`], [`rows`], [`soa`] | the vectors (growable, inline, segmented, packed), one value in a block, rows in two arrays, a struct of arrays | blaze-own, blaze-kit |
 //! | [`bytes`], [`text`] | held bytes and UTF-8 text, lent and never copied; many strings in one buffer | blaze-bytes, blaze-own |
 //! | [`map`], [`set`], [`hash`] | one map and set per need (hashed, by hash, by content, insertion-ordered, flat sorted, B-tree, keyed, shared), and their hashers | blaze-hash, blaze-hashcons, blaze-own |
@@ -660,6 +661,22 @@ pub mod arena {
     };
     /// One chain of writers to arena text (blaze-text put.rs).
     pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
+}
+
+/// Branded zero-stored-allocator heap collections and contextual teardown (`blaze-own`,
+/// `docs/v2/plan/design/drop-with.md`, rule 11).
+///
+/// Pair an allocator with a unique invariant [`brand::Brand<'id>`] via [`brand::with_brand`] and
+/// [`brand::BrandedAlloc<'id, A>`], store [`brand::UnmanagedVec<'id, T>`] /
+/// [`brand::UnmanagedString<'id>`] in `#![blaze::sans_io]` ADTs with zero stored allocator, and
+/// pass `&BrandedAlloc<'id, A>` to mutating methods and [`brand::DropWith::drop_with`] on teardown.
+/// For bump/frame lifetimes with O(1) bulk reclaim, use [`arena`].
+pub mod brand {
+    pub use blaze_own::{
+        Brand, BrandedAlloc, BrandedBump, DropWith, LargeUnmanagedString, LargeUnmanagedVec,
+        LenIdx, LinearGuard, SmallUnmanagedString, SmallUnmanagedVec, UnmanagedString,
+        UnmanagedVec, UnmanagedVecIdx, replace_linear, swap_linear, take_option, with_brand,
+    };
 }
 
 /// The hashers behind [`map`] and [`set`]: the fixed seed, the identity hasher for keys that are

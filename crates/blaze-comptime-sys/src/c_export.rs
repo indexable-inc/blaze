@@ -759,12 +759,14 @@ struct InprocHook {
     cb: AtomicPtr<c_void>,
     ctx: AtomicPtr<u8>,
     installed: AtomicBool,
+    ended: AtomicBool,
 }
 
 static INPROC_HOOK: InprocHook = InprocHook {
     cb: AtomicPtr::new(core::ptr::null_mut()),
     ctx: AtomicPtr::new(core::ptr::null_mut()),
     installed: AtomicBool::new(false),
+    ended: AtomicBool::new(false),
 };
 
 struct InprocTransport {
@@ -826,12 +828,14 @@ impl Transport for InprocTransport {
     }
 
     fn end(&mut self, code: i32) -> ! {
-        // In-process proc macro: panic so the host's `catch_unwind` turns exit into a job result
-        // (Rule 20) instead of killing the host `blaze` process.
+        INPROC_HOOK.ended.store(true, Ordering::Release);
+        // In-process proc macro or build script: panic so the host's `catch_unwind` turns exit
+        // into a job result (Rule 20) instead of killing the host `blaze` process.
         panic!("blaze-comptime-sys: in-process compile-time child exited with status {code}")
     }
 
     fn fault(&mut self, fault: ChildFault) -> ! {
+        INPROC_HOOK.ended.store(true, Ordering::Release);
         panic!("blaze-comptime-sys: in-process compile-time child faulted: {fault:?}")
     }
 }
@@ -877,13 +881,14 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
 }
 
 /// Installs (or retargets) the in-process frame callback hook for `VerifiedSafe` proc-macro
-/// dylibs loaded directly into Blaze.
+/// and build-script shared libraries loaded directly into Blaze.
 ///
 /// On the first call, installs [`crate::child`] backed by [`InprocTransport`] and performs the
 /// initial `Hello`/`Cwd`/`Args` handshake through `cb`. On subsequent calls in the same loaded
-/// dylib, atomically updates the active `(cb, ctx)` pair so consecutive macro expansions can route
-/// to distinct host contexts without leaking transport state. Returns `Err(InstallError::Twice)`
-/// if the layer was already installed in out-of-process [`Pipe`] mode.
+/// dylib (while the child layer has not ended or faulted), atomically updates the active
+/// `(cb, ctx)` pair so consecutive invocations can route to distinct host contexts without
+/// leaking transport state. Returns `Err(InstallError::Twice)` if the layer was already
+/// installed in out-of-process [`Pipe`] mode or if a prior in-process run ended/faulted.
 ///
 /// # Safety
 ///
@@ -891,6 +896,9 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
 /// active, and calls must be serialized on one thread per [`crate::child`]'s single-thread
 /// contract.
 pub unsafe fn install_inproc_callback(cb: InprocFrameFn, ctx: *mut u8) -> Result<(), InstallError> {
+    if INPROC_HOOK.ended.load(Ordering::Acquire) {
+        return Err(InstallError::Twice);
+    }
     INPROC_HOOK.ctx.store(ctx, Ordering::Release);
     INPROC_HOOK.cb.store(cb as *const () as *mut c_void, Ordering::Release);
     if INPROC_HOOK.installed.load(Ordering::Acquire) {
@@ -933,6 +941,29 @@ pub unsafe extern "C" fn __blaze_comptime_install_inproc(cb: InprocFrameFn, ctx:
         Ok(()) => 0,
         Err(_) => -1,
     }
+}
+
+/// Clears the active in-process `(cb, ctx)` host callback pair after an invocation returns or
+/// unwinds so no dangling host context pointer can outlive one in-process run.
+///
+/// # Safety
+///
+/// Must be called on the same serialized thread after the in-process invocation has returned or
+/// been caught by `catch_unwind`.
+pub unsafe fn clear_inproc_callback() {
+    INPROC_HOOK.cb.store(core::ptr::null_mut(), Ordering::Release);
+    INPROC_HOOK.ctx.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+/// C-ABI entry point for [`clear_inproc_callback`].
+///
+/// # Safety
+///
+/// Same safety contract as [`clear_inproc_callback`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __blaze_comptime_clear_inproc() {
+    // SAFETY: caller upholds `clear_inproc_callback`'s safety contract.
+    unsafe { clear_inproc_callback() };
 }
 
 // ---- shim dispatch helpers -----------------------------------------------------------------

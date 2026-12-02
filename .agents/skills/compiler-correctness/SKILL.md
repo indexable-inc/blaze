@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, safe proc macros and `build.rs` (zero `unsafe` in their crate closure, verified by Blaze) compiled natively (`blaze-lir` -> native, zero Wasmtime/wasm64) against Blaze's own instrumented `std` (`blaze-comptime-sys`) for hermetic capability sandboxing and exact file/env read-tracing at native speed with zero syscall-interposition overhead, and any `build.rs` or proc macro containing `unsafe` or spawning native C tools requiring an explicit allowlist entry (refused loudly by default) plus OS confinement / micro-VM. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, and Blaze's unified compiler-level capability & safety model across ALL execution (`build.rs`, proc macros, `blaze run`, `blaze test`, `blaze repl`, user programs): safe Rust (0 `unsafe` in its crate closure, verified by Blaze) runs natively (`blaze-lir` -> native, zero Wasmtime/wasm64) with compiler-enforced `RunCapabilities` even on plain `std` programs via instrumented `blaze-comptime-sys` interposition + OS kernel confinement for hermetic capability sandboxing and exact file/env read-tracing at native speed, while any `unsafe` / C / FFI code is refused loudly by default unless explicitly opted in (`--allow-unsafe=<crate>` / `[workspace.metadata.blaze.unsafe]`) and still confined at the kernel boundary (Seatbelt / Landlock + seccomp), never silently falling back to unconfined execution. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
 ---
 
 # Compiler correctness
@@ -66,20 +66,22 @@ See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 
 ## sandbox-everything (rule 9)
 
-Safe-Rust Capability Sandbox + Explicit `unsafe` Allowlist (zero `wasm64`, zero Wasmtime). (1) Tier
-0: `#[comptime]` reflection for blaze/bstd code needs no proc macros. (2) Tier 1 (safe `build.rs` &
-proc macros, zero `unsafe` in their crate closure as verified by Blaze): safe Rust cannot make raw
-syscalls or bypass `std`, so compiling them natively to host machine code (`blaze-lir` -> native)
-against Blaze's own instrumented `std` (`blaze-comptime-sys`) gives BOTH hermetic capability
-sandboxing AND exact file/env read-tracing at native speed — with zero `wasm64`, zero Wasmtime, and
-zero syscall-interposition overhead. (3) Tier 2 (any `build.rs` or proc macro containing `unsafe` in
-its crate closure, or spawning native C tools like `cc`/`clang`/`cmake`): requires an explicit
-allowlist entry (refused loudly by default if not allowlisted) AND runs under hermetic OS
-confinement / micro-VM with deterministic prefix maps and read tracing (fail if no sandbox can be
-made). Sandboxed tests are an opt-in experiment. There is no way out for external tools or
-libraries: a library or tool from outside the package is a pinned native input
-(`[workspace.metadata.blaze.native.<name>]`, docs/v2/plan/design/native-inputs.md) mounted read-only
-at `/native/<name>`, and a spawn is answered from the pinned tool's facts or refused by name.
+Unified Compiler-Level Capability & Safety Model across ALL Blaze execution (`build.rs`, proc
+macros, `blaze run`, `blaze test`, `blaze repl`, and user programs — zero `wasm64`, zero Wasmtime):
+(1) **Tier 0 (`#[comptime]`)**: comptime reflection for blaze/bstd code needs no proc macros. (2)
+**Safe Rust (0 `unsafe` in crate closure, proven by Blaze's compiler safety check)**: works out of
+the box at native speed (`blaze-lir` -> native) — safe Rust cannot issue raw syscalls or bypass
+`std`, so the compiler enforces explicit `RunCapabilities` even on plain `std` (non-`bstd`) programs
+via instrumented `blaze-comptime-sys` interposition + OS kernel confinement, giving BOTH hermetic
+capability sandboxing AND exact file/env read-tracing with zero Wasmtime overhead. (3) **`unsafe` /
+C / FFI**: refused loudly by default everywhere unless explicitly opted in (`--allow-unsafe=<crate>`
+or `[workspace.metadata.blaze.unsafe]`), AND still confined at the kernel boundary (macOS Seatbelt /
+Linux Landlock + seccomp / micro-VM) with deterministic prefix maps and read tracing. Fail loudly if
+no sandbox can be made; **never** silently fall back to unconfined execution (`no-fallback`). There
+is no way out for external tools or libraries: a library or tool from outside the package is a
+pinned native input (`[workspace.metadata.blaze.native.<name>]`,
+docs/v2/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
+from the pinned tool's facts or refused by name.
 
 See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 
@@ -154,19 +156,24 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 
 ## own-the-language (rule 55)
 
-blaze owns its front end, its pinned nightly (`std`/`core`/`alloc`), and `bstd`, so the limits of
-stable Rust, upstream `std`, and rustc's unfinished features are NEVER blaze's limits. Never default
-to heavy external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs
+blaze vertically owns and may freely modify **ANY layer of the stack**: language, type system,
+pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/SOTA optimizer, runtime, builder,
+and CLI/REPL/MCP — so the limits of stable Rust, upstream `std`, and rustc's unfinished features are
+NEVER blaze's limits. Never ship band-aid or incremental workarounds when the end-design is cleaner,
+and never default to heavy external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs
 (Wasmtime/Cranelift), child-process IPC, fragile `libc` interposition, or stored allocator fields in
 `#![blaze::sans_io]` ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates
 (`Boot`, `#[blaze::linear]`), contextual teardown (`DropWith<C>` + `Brand<'id>` + `UnmanagedVec`),
 or capability/effect types (`#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we own
-can solve it directly in-process at compile time. Whenever code gets ugly, janky, slow, or
-duplicated because Rust, `std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`,
-const-generic arithmetic, zero-copy layout/codec generation, SIMD intrinsics,
-`#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals), DO NOT write a clunky
-workaround: extend the language, modify pinned `std`/`core`/`alloc` or `bstd`, and delete the
-jank/boilerplate completely (`one-concept-one-home`, `whole-ports`). Use opt-in extensions that
+can solve it directly in-process at compile time. **Dogfood in apps/PoCs and graduate every proven
+primitive straight into `bstd`** (`one-concept-one-home`): never bury general storage, concurrency,
+alloc-brand, telemetry, codec, or protocol primitives inside a single app or PoC — extract and
+promote them straight into `bstd` so the whole workspace shares one home. Whenever code gets ugly,
+janky, slow, or duplicated because Rust, `std`, or `bstd` lacks a primitive (compile-time
+reflection, `inline for`, const-generic arithmetic, zero-copy layout/codec generation, SIMD
+intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals), DO NOT write
+a clunky workaround: extend the language, modify pinned `std`/`core`/`alloc` or `bstd`, and delete
+the jank/boilerplate completely (`one-concept-one-home`, `whole-ports`). Use opt-in extensions that
 change no plain Rust program that does not use them (`superset-of-rust`), and dogfood them across
 blaze's own crates (`blaze-uses-its-extensions`). Any abstraction paying runtime cost (`dyn`, clone,
 heap box, lock, duplicate solver/IR) or manual boilerplate solely because the language or stdlib

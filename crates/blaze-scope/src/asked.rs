@@ -380,9 +380,15 @@ fn crate_digest(dep: Dep<'_>, alloc: Alloc<'_>) -> ContentId {
     facts_digest(facts, alloc)
 }
 
+/// Encodes a read-list record containing only `handed` dependency exports digests (no granular
+/// questions), used when a crate's validity depends strictly on its exact dependency exports.
+pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], alloc: Alloc<'b>) -> AVec<'b, u8> {
+    encode(here, handed, &[], alloc)
+}
+
 /// The read list record of a solve of `here`: `handed`, each crate whose exports record it was
 /// given with that record's digest, and the questions it asked.
-pub fn encode<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, u8> {
+pub(crate) fn encode<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, u8> {
     let mut handed = AVec::from_slice_in(handed, alloc);
     handed.sort_unstable();
     handed.dedup();

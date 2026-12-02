@@ -9,7 +9,7 @@
 # It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
 # ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
 # against the checksums published with it, puts `blaze` and the programs
-# it runs in ${CARGO_HOME:-~/.cargo}/bin, and has blaze download the Rust it builds
+# it runs in ${BLAZE_HOME:-~/.blaze}/bin, and has blaze download the Rust it builds
 # with, once (125 to 160 MB; none when rustup already has it). It never asks anything. Running it
 # again installs the newest release of the channel over the one there.
 #
@@ -252,15 +252,17 @@ fi
 # ---------------------------------------------------------------------------------------------
 # Installing
 
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-bin="$cargo_home/bin"
+blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+bin="$blaze_home/bin"
 mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
 
-# A blaze from before its rename (#270) left its programs here under their old names. When it was
-# enabled, cargo's configuration names its wrapper: it is disabled with its own program. Plain
-# cargo builds through no blaze since; `blaze` takes back what a later `blaze enable` wrote.
+# A blaze from before its rename (#270) left its programs in CARGO_HOME/bin under their old names.
+# When it was enabled, cargo's configuration names its wrapper: it is disabled with its own program.
+# Plain cargo builds through no blaze since; `blaze` takes back what a later `blaze enable` wrote.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+old_bin="$cargo_home/bin"
 old_enabled="$cargo_home/ra-jit-enabled.json" # rename: old name
-old_engine="$bin/ra-jit" # rename: old name
+old_engine="$old_bin/ra-jit" # rename: old name
 if [ -f "$old_enabled" ] && [ -x "$old_engine" ]; then
     step "disabling the blaze from before its rename: plain cargo no longer builds through blaze"
     "$old_engine" disable >/dev/null 2>&1 || true
@@ -268,7 +270,7 @@ fi
 # `cargo blaze` (before it `cargo ra-jit`) is now `blaze`: the program cargo ran for it goes. # rename: old name
 old_launcher=""
 for old in cargo-ra-jit cargo-blaze; do # rename: old name
-    if [ -e "$bin/$old" ]; then old_launcher="$old"; fi
+    if [ -e "$old_bin/$old" ] || [ -e "$bin/$old" ]; then old_launcher="$old"; fi
 done
 # What `cargo install` put there before, which cargo should no longer think its own.
 for old in ra-jit cargo-blaze; do # rename: old name
@@ -277,14 +279,22 @@ for old in ra-jit cargo-blaze; do # rename: old name
     fi
 done
 for old in ra-jit cargo-ra-jit ra-jit-rustc ra-jit-rustc-first; do # rename: old name
-    if [ -z "$old_release" ] && [ -e "$bin/$old" ]; then
-        step "removing $old, a program of the blaze from before its rename"
-        rm -f "$bin/$old"
+    if [ -z "$old_release" ]; then
+        for dir in "$old_bin" "$bin"; do
+            if [ -e "$dir/$old" ]; then
+                step "removing $dir/$old, a program of the blaze from before its rename"
+                rm -f "$dir/$old"
+            fi
+        done
     fi
 done
-rm -f "$bin/cargo-blaze" # rename: old name
+rm -f "$old_bin/cargo-blaze" "$bin/cargo-blaze" # rename: old name
 if [ -n "$old_launcher" ]; then
     say "removed $old_launcher: \`cargo blaze\` is now \`blaze\`, with the same commands" # rename: old name
+fi
+old_cargo_blaze_note=""
+if [ "$old_bin" != "$bin" ] && [ -e "$old_bin/blaze" ]; then
+    old_cargo_blaze_note="Note: an earlier blaze binary still exists at $old_bin/blaze. Remove it (or put $bin ahead of it in PATH) so the newly installed $bin/blaze is used."
 fi
 
 # Each program is copied beside its place and renamed into it, so that a daemon running the
@@ -343,7 +353,6 @@ fi
 # blaze's updates (docs/install.md, "Updates"): the blaze installed last runs, so a default an
 # earlier `blaze update` installed goes; and a canary install has `blaze update` follow canary,
 # unless its settings name a channel already.
-blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
 
 # The pinned toolchain shelf (content-addressed BLAKE3 manifest + std/bstd source packs),
 # bundled in release archives so `blaze warm-toolchain` and builds work on a bare HOME.
@@ -435,13 +444,30 @@ run="blaze run"
 case ":${PATH}:" in
     *":$bin:"*) path_note="" ;;
     *)
-        # Under $HOME it reads as ~, which every shell expands.
-        case "$bin" in "$HOME"/*) shown_bin="\$HOME/${bin#"$HOME"/}" ;; *) shown_bin="$bin" ;; esac
-        path_note="Your shell finds blaze once your PATH has $shown_bin, which it does not yet. Add it with:
+        # Under $HOME show $HOME/... for POSIX/fish and `$env.HOME | path join` for nushell.
+        case "$bin" in
+            "$HOME"/*)
+                rel_bin="${bin#"$HOME"/}"
+                shown_bin="\$HOME/$rel_bin"
+                fish_bin="\$HOME/$rel_bin"
+                nu_bin="(\$env.HOME | path join '$rel_bin')"
+                ;;
+            *)
+                shown_bin="$bin"
+                fish_bin="$bin"
+                nu_bin="'$bin'"
+                ;;
+        esac
+        path_note="Your shell finds blaze once your PATH has $shown_bin, which it does not yet. Add it to your shell:
 
-    export PATH=\"$shown_bin:\$PATH\"
+    zsh / bash (~/.zshrc, ~/.bashrc):
+        export PATH=\"$shown_bin:\$PATH\"
 
-and put that line in your shell's profile (~/.zshrc, ~/.bashrc) to keep it."
+    fish (~/.config/fish/config.fish):
+        fish_add_path $fish_bin
+
+    nushell (~/.config/nushell/env.nu):
+        \$env.PATH = (\$env.PATH | prepend $nu_bin)"
         ;;
 esac
 
@@ -450,6 +476,7 @@ case "$tag" in
     "") say "blaze is installed." ;;
     *) say "$shown is installed." ;;
 esac
+if [ -n "$old_cargo_blaze_note" ]; then say ""; say "$old_cargo_blaze_note"; fi
 if [ -n "$linker_note" ]; then say ""; say "$linker_note"; fi
 if [ -n "$path_note" ]; then say ""; say "$path_note"; fi
 say ""

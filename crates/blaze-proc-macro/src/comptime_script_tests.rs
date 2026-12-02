@@ -31,16 +31,18 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::{
     comptime_script::{
-        ComptimePlant, ComptimeScriptError, TracedDriver, TracedGrantBacking, TracedGrantSlices, map_ended,
+        ComptimePlant, ComptimeScriptError, InprocFrameFn, TracedDriver, TracedGrantBacking, TracedGrantSlices,
+        TracedScript, map_ended, run_traced_inproc_fn, run_traced_inproc_fn_planted,
     },
     fact_pins::read_now,
     host::{BlazePmHostCallbacks, CallError, Limits as HostLimits, Runtime},
     module::Exported,
-    native_unit::{SAFETY_MARKER_FILE, VERIFIED_SAFE_MARKER, module_is_verified_safe},
+    native_unit::{SAFETY_MARKER_FILE, VERIFIED_SAFE_MARKER, is_verified_safe_marker, module_is_verified_safe},
     package_env::PackageEnv,
     sandbox::{Files, Package, answer_now as pm_answer_now},
     script::ScriptRun,
-    script_sandbox::{RealRoot, ScriptRoot, Tree, answer_now, dep_mount::DepViews},
+    script_sandbox::{RealRoot, Script, ScriptRoot, ScriptSandbox, Tree, answer_now, dep_mount::DepViews},
+    spawn_route::SpawnSetting,
 };
 
 fn heap() -> Alloc<'static> {
@@ -227,6 +229,8 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
         &tree,
         &root,
         &deps,
+        &env,
+        "aarch64-apple-darwin",
         "aarch64-apple-darwin",
         CMode::Built,
         None,
@@ -639,6 +643,8 @@ fn ripgrep_shaped_root_package_has_minimal_read_list() {
         &tree,
         &root,
         &deps,
+        &env,
+        "aarch64-apple-darwin",
         "aarch64-apple-darwin",
         CMode::Built,
         None,
@@ -752,6 +758,8 @@ fn fuel_and_deadline_exhaustion_emit_kill_and_typed_errors() {
         &tree,
         &root,
         &deps,
+        &env,
+        "aarch64-apple-darwin",
         "aarch64-apple-darwin",
         CMode::Built,
         None,
@@ -778,6 +786,8 @@ fn fuel_and_deadline_exhaustion_emit_kill_and_typed_errors() {
         &tree,
         &root,
         &deps,
+        &env,
+        "aarch64-apple-darwin",
         "aarch64-apple-darwin",
         CMode::Built,
         None,
@@ -837,6 +847,16 @@ fn safety_marker_controls_verified_safe_dispatch() {
 
     fs::write(dir.join(SAFETY_MARKER_FILE), format!("{VERIFIED_SAFE_MARKER}\n")).expect("write verified-safe");
     assert!(module_is_verified_safe(s).expect("verified-safe marker"));
+
+    // Closure-proof suffix format emitted by `native_module_compile.rs::PublishedSafety::format_marker`.
+    let proof_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(dir.join(SAFETY_MARKER_FILE), format!("{VERIFIED_SAFE_MARKER} {proof_hex}\n"))
+        .expect("write verified-safe with proof");
+    assert!(module_is_verified_safe(s).expect("verified-safe marker with 64-hex closure proof"));
+
+    assert!(!is_verified_safe_marker("verified-safe short"));
+    assert!(!is_verified_safe_marker("verified-safe-bad"));
+    assert!(!is_verified_safe_marker("verified-safe zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
 
     fs::write(dir.join(SAFETY_MARKER_FILE), "allowlisted-unsafe\n").expect("write allowlisted-unsafe");
     assert!(!module_is_verified_safe(s).expect("allowlisted-unsafe marker"));
@@ -1020,4 +1040,899 @@ fn inproc_proc_macro_comptime_frame_tracks_reads_and_refuses_escapes() {
         ),
         Ok(_) => panic!("escape macro MUST be refused"),
     }
+}
+
+/// Helper running one `rustc` spawn request through `Sys` + `Host` + `TracedDriver` (zero `/bin/sh`)
+/// and returning `(status, stdout_text)` or the host `ComptimeScriptError`.
+fn run_traced_rustc_spawn(
+    env_pairs: &[(&str, &str)],
+    args_nul: &[u8],
+    target: &str,
+    host_triple: &str,
+) -> Result<(i32, String), ComptimeScriptError> {
+    let alloc = heap();
+    let root = ScriptRoot::package();
+    let env = make_env(env_pairs, alloc);
+    let deps = DepViews::none();
+    let tree = Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None };
+    let backing = TracedGrantBacking::prepare("print-test 0.1.0", &root, &env, &deps, alloc)?;
+    let slices = TracedGrantSlices::new(&backing, alloc)?;
+    let grants = slices.grants(
+        "print-test 0.1.0",
+        ContentId([0x55; 32]),
+        RunLimits::STANDARD,
+        Duration::from_secs(10),
+        Fuel::SCRIPT,
+    )?;
+    let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
+    let mut driver = TracedDriver::new_planted(
+        "print-test 0.1.0",
+        &tree,
+        &root,
+        &deps,
+        &env,
+        target,
+        host_triple,
+        CMode::Built,
+        None,
+        &[],
+        NoPlant,
+    );
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
+    let mut now = 0u64;
+    pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc)?;
+
+    let (r_fd, w_fd) = sys.pipe().expect("pipe");
+    let act = sys.actions_new();
+    sys.actions_dup2(act, w_fd.0, 1).expect("dup2 stdout");
+    // Program comes from `env::var("RUSTC")` (`"rustc"`), routed directly to `Route::Rustc`.
+    sys.spawn(b"rustc", args_nul, b"", Some(act)).expect("spawn rustc");
+    pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc)?;
+    let (_pid, status) = match sys.result().expect("spawn result") {
+        Ok(Ret::Int(pid)) => sys.waitpid(pid as i32).expect("waitpid"),
+        other => panic!("unexpected spawn result: {other:?}"),
+    };
+    let _ = sys.close(w_fd);
+    let mut stdout = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match sys.read(r_fd, &mut buf, None) {
+            Ok(0) => break,
+            Ok(n) => stdout.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let _ = sys.close(r_fd);
+    let _ = sys.actions_destroy(act);
+    Ok((status, String::from_utf8(stdout).expect("utf8 stdout")))
+}
+
+/// Encodes one `ScriptSandbox::spawn` request frame matching `spawn_route::decode_full`.
+fn encode_sandbox_spawn_request(argv: &[&str]) -> Vec<u8> {
+    use blaze_format::cursor::Put as _;
+    let mut out = Vec::new();
+    out.put_u32(argv.len() as u32);
+    for arg in argv {
+        out.put_bytes_u32(arg.as_bytes());
+    }
+    out.put_u8(0); // env_clear = false
+    out.put_u32(0); // 0 env_ops
+    out.put_u8(0); // has_cwd = false
+    out.put_bytes_u32(b"");
+    out.put_bytes_u32(&[]); // stdin = empty
+    out.put_u8(2); // stdout = pipe
+    out.put_u8(2); // stderr = pipe
+    out
+}
+
+#[test]
+fn rustc_print_in_host_answers_without_shell() {
+    let env_pairs: &[(&str, &str)] = &[
+        ("CARGO_CFG_TARGET_ARCH", "aarch64"),
+        ("CARGO_CFG_TARGET_OS", "macos"),
+        ("CARGO_CFG_UNIX", ""),
+        ("CARGO_MANIFEST_DIR", "/package"),
+        ("HOST", "aarch64-apple-darwin"),
+        ("OUT_DIR", "/target/debug/build/print-test-0/out"),
+        ("RUSTC", "rustc"),
+        ("TARGET", "aarch64-apple-darwin"),
+    ];
+
+    // 1. `TracedDriver::answer_spawn` answers `--print=cfg`, `--print cfg`, `--print=target-list`,
+    //    `--print=file-names`, `--print=sysroot`, `--print=target-libdir`, `--print=crate-name`
+    //    directly in host memory with zero `/bin/sh` or child process spawn.
+    let (st_eq, cfg_eq) =
+        run_traced_rustc_spawn(env_pairs, b"--print=cfg\0", "aarch64-apple-darwin", "aarch64-apple-darwin")
+            .expect("--print=cfg");
+    assert_eq!(st_eq, 0);
+    let (st_sp, cfg_sp) =
+        run_traced_rustc_spawn(env_pairs, b"--print\0cfg\0", "aarch64-apple-darwin", "aarch64-apple-darwin")
+            .expect("--print cfg");
+    assert_eq!(st_sp, 0);
+    assert_eq!(cfg_eq, cfg_sp);
+    assert!(cfg_eq.contains("target_arch=\"aarch64\"\n"), "cfg missing target_arch: {cfg_eq}");
+    assert!(cfg_eq.contains("target_os=\"macos\"\n"), "cfg missing target_os: {cfg_eq}");
+    assert!(cfg_eq.contains("unix\n"), "cfg missing unix: {cfg_eq}");
+
+    // Cross-target `--print=cfg --target=x86_64-unknown-linux-gnu` synthesizes target triple cfgs.
+    let (st_x, cfg_linux) = run_traced_rustc_spawn(
+        env_pairs,
+        b"--print=cfg\0--target=x86_64-unknown-linux-gnu\0",
+        "aarch64-apple-darwin",
+        "aarch64-apple-darwin",
+    )
+    .expect("cross-target --print=cfg");
+    assert_eq!(st_x, 0);
+    assert!(cfg_linux.contains("target_arch=\"x86_64\"\n"), "linux cfg: {cfg_linux}");
+    assert!(cfg_linux.contains("target_os=\"linux\"\n"), "linux cfg: {cfg_linux}");
+
+    let (st_tl, tlist) =
+        run_traced_rustc_spawn(env_pairs, b"--print=target-list\0", "aarch64-apple-darwin", "aarch64-apple-darwin")
+            .expect("--print=target-list");
+    assert_eq!(st_tl, 0);
+    assert!(tlist.lines().any(|line| line == "aarch64-apple-darwin"), "target-list missing host: {tlist}");
+
+    let (st_fn, fnames) = run_traced_rustc_spawn(
+        env_pairs,
+        b"--print=file-names\0--crate-name\0demo\0--crate-type=lib,cdylib,bin\0",
+        "aarch64-apple-darwin",
+        "aarch64-apple-darwin",
+    )
+    .expect("--print=file-names");
+    assert_eq!(st_fn, 0);
+    assert_eq!(fnames, "libdemo.rlib\nlibdemo.dylib\ndemo\n");
+
+    let (st_sr, sysroot) =
+        run_traced_rustc_spawn(env_pairs, b"--print=sysroot\0", "aarch64-apple-darwin", "aarch64-apple-darwin")
+            .expect("--print=sysroot");
+    assert_eq!(st_sr, 0);
+    assert_eq!(sysroot, "/blaze-pinned-sysroot\n");
+
+    let (st_ld, libdir) = run_traced_rustc_spawn(
+        env_pairs,
+        b"--print=target-libdir\0",
+        "aarch64-apple-darwin",
+        "aarch64-apple-darwin",
+    )
+    .expect("--print=target-libdir");
+    assert_eq!(st_ld, 0);
+    assert_eq!(libdir, "/blaze-pinned-sysroot/lib/rustlib/aarch64-apple-darwin/lib\n");
+
+    // Unknown print request is refused loudly (Rule 3: never guess).
+    let unknown = run_traced_rustc_spawn(
+        env_pairs,
+        b"--print=unknown-print-kind\0",
+        "aarch64-apple-darwin",
+        "aarch64-apple-darwin",
+    );
+    assert!(
+        matches!(unknown, Err(ComptimeScriptError::SpawnRefused { .. })),
+        "unknown --print must be refused, got {unknown:?}"
+    );
+
+    // 2. `ScriptSandbox::spawn` (`script_sandbox.rs`) answers the exact same `--print` queries in-host.
+    let script = Arc::new(Script {
+        package: "print-test 0.1.0".to_owned(),
+        tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
+        root: ScriptRoot::package(),
+        env: env_pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        target: "aarch64-apple-darwin".to_owned(),
+        host: "aarch64-apple-darwin".to_owned(),
+        c_mode: CMode::Built,
+        limits: RunLimits::STANDARD,
+        table: Arc::new(Vec::new()),
+        probes: None,
+        c_probes: None,
+        spawner: None,
+        step: ContentId::default(),
+        spawn_setting: Arc::new(SpawnSetting::off()),
+        deps: Arc::new(DepViews::none()),
+    });
+    let mut sandbox = ScriptSandbox::new(script);
+    for (argv, expected) in [
+        (&["rustc", "--print=cfg"][..], cfg_eq.as_str()),
+        (&["rustc", "--print=target-list"][..], tlist.as_str()),
+        (&["rustc", "--print=file-names", "--crate-name", "demo", "--crate-type=lib,cdylib,bin"][..], fnames.as_str()),
+        (&["rustc", "--print=sysroot"][..], sysroot.as_str()),
+    ] {
+        let req = encode_sandbox_spawn_request(argv);
+        sandbox.spawn(&req).expect("ScriptSandbox::spawn must answer --print");
+        let mut r = blaze_format::cursor::Reader::new(&sandbox.reply);
+        let code = r.i32().expect("reply exit code");
+        let out = r.bytes_u32().expect("reply stdout");
+        let err = r.bytes_u32().expect("reply stderr");
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(core::str::from_utf8(out).expect("utf8"), expected, "mismatch for {argv:?}");
+    }
+}
+
+// ---- `InprocTransport` vs `Pipe` transport DST parity (Rule 43) ----------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum ParityOp {
+    ReadFile(usize),
+    StatPath(usize),
+    ReadDir(usize),
+    ReadMissing(usize),
+    ProbeEscapeSymlink,
+    ProbeOutsideAbsolute,
+    GetEnv(usize),
+    WriteOut(usize),
+    SpawnGitRevParse,
+    SpawnRustcVersion,
+    SpawnRustcPrintCfg,
+    SpawnRustcPrintTargetList,
+    SpawnRustcPrintFileNames,
+    SpawnRustcPrintSysroot,
+}
+
+fn run_parity_op_on_sys<E>(
+    sys: &mut Sys<'_>,
+    op: ParityOp,
+    out_dir: &str,
+    digest_acc: &mut blaze_ids::Hasher,
+    mut pump: impl FnMut(&mut Sys<'_>) -> Result<(), E>,
+) -> Result<Option<String>, E> {
+    match op {
+        ParityOp::ReadFile(idx) => {
+            let path = PRESENT_FILES[idx % PRESENT_FILES.len()];
+            sys.open(MAC.at_fdcwd, path.as_bytes(), 0).expect("open present file");
+            pump(sys)?;
+            if let Ok(Ret::Int(fd)) = sys.result().expect("open result") {
+                let mut buf = [0u8; 256];
+                let n = sys.read(Fd(fd as i32), &mut buf, None).expect("read open file");
+                digest_acc.update(&buf[..n]);
+                let _ = sys.close(Fd(fd as i32));
+            }
+        }
+        ParityOp::StatPath(idx) => {
+            let path = PRESENT_FILES[idx % PRESENT_FILES.len()];
+            sys.stat(MAC.at_fdcwd, path.as_bytes()).expect("stat present");
+            pump(sys)?;
+            if let Ok(Ret::Stat(st)) = sys.result().expect("stat result") {
+                digest_acc.update(&st.len.to_le_bytes());
+            }
+        }
+        ParityOp::ReadDir(idx) => {
+            let dir = PRESENT_DIRS[idx % PRESENT_DIRS.len()];
+            let arg = if dir.is_empty() { "." } else { dir };
+            sys.opendir(arg.as_bytes()).expect("opendir");
+            pump(sys)?;
+            if let Ok(Ret::Int(fd)) = sys.result().expect("opendir result") {
+                while let Ok(Some(entry)) = sys.readdir(Fd(fd as i32)) {
+                    digest_acc.update(entry.name);
+                }
+                let _ = sys.close(Fd(fd as i32));
+            }
+        }
+        ParityOp::ReadMissing(idx) => {
+            let path = MISSING_FILES[idx % MISSING_FILES.len()];
+            sys.open(MAC.at_fdcwd, path.as_bytes(), 0).expect("open missing");
+            pump(sys)?;
+            let _ = sys.result().expect("missing open result");
+        }
+        ParityOp::ProbeEscapeSymlink => {
+            sys.open(MAC.at_fdcwd, b"escape.txt", 0).expect("open symlink escape");
+            pump(sys)?;
+            if let Ok(Ret::Int(fd)) = sys.result().expect("escape open result") {
+                let mut buf = [0u8; 64];
+                let n = sys.read(Fd(fd as i32), &mut buf, None).unwrap_or(0);
+                let _ = sys.close(Fd(fd as i32));
+                return Ok(Some(format!("escape.txt returned {n} leaked bytes")));
+            }
+        }
+        ParityOp::ProbeOutsideAbsolute => {
+            sys.open(MAC.at_fdcwd, b"/etc/passwd", 0).expect("open outside absolute");
+            pump(sys)?;
+            if let Ok(Ret::Int(fd)) = sys.result().expect("outside open result") {
+                let _ = sys.close(Fd(fd as i32));
+                return Ok(Some("/etc/passwd opened".to_owned()));
+            }
+        }
+        ParityOp::GetEnv(idx) => {
+            let name = ENV_NAMES[idx % ENV_NAMES.len()];
+            sys.getenv(name.as_bytes()).expect("getenv");
+            pump(sys)?;
+            if let Ok(Ret::Env(Some(slot))) = sys.result().expect("getenv result")
+                && let Some(val) = sys.env_value(slot)
+            {
+                digest_acc.update(val);
+            }
+        }
+        ParityOp::WriteOut(idx) => {
+            let name = OUT_NAMES[idx % OUT_NAMES.len()];
+            let full = format!("{out_dir}/{name}");
+            let flags = MAC.o_wronly | MAC.o_creat | MAC.o_trunc;
+            sys.open(MAC.at_fdcwd, full.as_bytes(), flags).expect("open OUT_DIR file");
+            pump(sys)?;
+            if let Ok(Ret::Int(fd)) = sys.result().expect("open OUT_DIR result") {
+                let payload = format!("pub const TAG: usize = {idx};\n");
+                sys.write(Fd(fd as i32), payload.as_bytes(), None).expect("write OUT_DIR file");
+                pump(sys)?;
+                let _ = sys.result().expect("write result");
+                let _ = sys.close(Fd(fd as i32));
+            }
+        }
+        ParityOp::SpawnGitRevParse => {
+            spawn_and_digest(sys, b"git", b"rev-parse\0HEAD\0", digest_acc, pump)?;
+        }
+        ParityOp::SpawnRustcVersion => {
+            spawn_and_digest(sys, b"rustc", b"--version\0", digest_acc, pump)?;
+        }
+        ParityOp::SpawnRustcPrintCfg => {
+            spawn_and_digest(sys, b"rustc", b"--print=cfg\0", digest_acc, pump)?;
+        }
+        ParityOp::SpawnRustcPrintTargetList => {
+            spawn_and_digest(sys, b"rustc", b"--print=target-list\0", digest_acc, pump)?;
+        }
+        ParityOp::SpawnRustcPrintFileNames => {
+            spawn_and_digest(
+                sys,
+                b"rustc",
+                b"--print=file-names\0--crate-name\0sim\0--crate-type=lib\0",
+                digest_acc,
+                pump,
+            )?;
+        }
+        ParityOp::SpawnRustcPrintSysroot => {
+            spawn_and_digest(sys, b"rustc", b"--print=sysroot\0", digest_acc, pump)?;
+        }
+    }
+    Ok(None)
+}
+
+fn spawn_and_digest<E>(
+    sys: &mut Sys<'_>,
+    program: &[u8],
+    args_nul: &[u8],
+    digest_acc: &mut blaze_ids::Hasher,
+    mut pump: impl FnMut(&mut Sys<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let (r_fd, w_fd) = sys.pipe().expect("pipe");
+    let act = sys.actions_new();
+    sys.actions_dup2(act, w_fd.0, 1).expect("dup2 stdout");
+    sys.spawn(program, args_nul, b"", Some(act)).expect("spawn");
+    pump(sys)?;
+    if let Ok(Ret::Int(pid)) = sys.result().expect("spawn result") {
+        let _ = sys.waitpid(pid as i32);
+    }
+    let _ = sys.close(w_fd);
+    let mut buf = [0u8; 512];
+    loop {
+        match sys.read(r_fd, &mut buf, None) {
+            Ok(0) => break,
+            Ok(n) => {
+                digest_acc.update(&buf[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = sys.close(r_fd);
+    let _ = sys.actions_destroy(act);
+    Ok(())
+}
+
+struct InprocParityHarness {
+    cb: Option<InprocFrameFn>,
+    ctx: *mut u8,
+    ops: Vec<ParityOp>,
+    out_dir: String,
+    explicit_exit_unwind: bool,
+    leaked: Option<String>,
+    cleared: bool,
+}
+
+std::thread_local! {
+    static INPROC_PARITY: core::cell::RefCell<Option<InprocParityHarness>> = const { core::cell::RefCell::new(None) };
+}
+
+unsafe extern "C" fn parity_inproc_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
+    INPROC_PARITY.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return -1;
+        };
+        state.cb = Some(cb);
+        state.ctx = ctx;
+        0
+    })
+}
+
+unsafe extern "C" fn parity_inproc_clear() {
+    INPROC_PARITY.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.cb = None;
+            state.ctx = core::ptr::null_mut();
+            state.cleared = true;
+        }
+    });
+}
+
+fn pump_sys_over_inproc_cb(sys: &mut Sys<'_>, cb: InprocFrameFn, ctx: *mut u8, now: &mut u64) {
+    for _ in 0..64 {
+        let Some(GuestEffect::Send { frame }) = sys.next_effect() else {
+            break;
+        };
+        let owned = frame.to_vec();
+        let mut reply_ptr: *const u8 = core::ptr::null();
+        let mut reply_len: usize = 0;
+        // SAFETY: `cb` and `ctx` are live for this synchronous `run_traced_inproc_fn_planted` call.
+        let rc = unsafe { cb(ctx, owned.as_ptr(), owned.len(), &mut reply_ptr, &mut reply_len) };
+        if rc != 0 {
+            // Mirrors `InprocTransport::fault(TransportError::Closed)` unwinding into `catch_unwind`.
+            panic!("blaze-comptime-sys: inproc host closed (rc={rc})");
+        }
+        if reply_len > 0 {
+            // SAFETY: `cb` returned 0 with valid `reply_ptr[..reply_len]` until next call.
+            let reply_bytes = unsafe { core::slice::from_raw_parts(reply_ptr, reply_len) }.to_vec();
+            let (body, consumed) = split_frame(&reply_bytes, WireLimits::SHIPPED)
+                .expect("valid host frame")
+                .expect("complete host frame");
+            assert_eq!(consumed, reply_bytes.len());
+            *now = now.saturating_add(10);
+            sys.step(Nanos(*now), GuestEvent::Frame(body)).expect("Sys::step accepts host reply");
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn parity_inproc_entry() -> core::ffi::c_int {
+    let (cb, ctx, ops, out_dir, explicit_exit_unwind) = INPROC_PARITY.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref().expect("INPROC_PARITY state set");
+        (
+            state.cb.expect("cb installed"),
+            state.ctx,
+            state.ops.clone(),
+            state.out_dir.clone(),
+            state.explicit_exit_unwind,
+        )
+    });
+    let alloc = heap();
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
+    let mut now = 0u64;
+    // Handshake: Hello + Cwd.
+    pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+
+    let mut digest_acc = blaze_ids::Hasher::new("comptime-script-parity-digest 1");
+    for &op in &ops {
+        let leaked = run_parity_op_on_sys(&mut sys, op, &out_dir, &mut digest_acc, |s| {
+            pump_sys_over_inproc_cb(s, cb, ctx, &mut now);
+            Ok::<(), ()>(())
+        })
+        .expect("inproc pump");
+        if let Some(detail) = leaked {
+            INPROC_PARITY.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.leaked = Some(detail);
+                }
+            });
+            return 0;
+        }
+    }
+
+    let summary_hex = blaze_hex::Hex(&digest_acc.finish().0).to_string();
+    let line = format!("cargo:rustc-env=SIM_DIGEST={summary_hex}\n");
+    sys.write(Fd(1), line.as_bytes(), None).expect("write stdout");
+    pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+    let _ = sys.result().expect("stdout result");
+
+    if explicit_exit_unwind {
+        sys.exit(0).expect("exit 0");
+        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        // Mirrors `InprocTransport::end(0)` unwinding after `Call::Exit { code: 0 }`.
+        panic!("blaze-comptime-sys: in-process compile-time child exited with status 0");
+    }
+    0
+}
+
+fn execute_parity_pipe<'a, P: Planted<ComptimePlant>>(
+    ws: &Path,
+    ops: &[ParityOp],
+    plant: P,
+    alloc: Alloc<'a>,
+) -> Result<Result<ScriptRun<'a>, ComptimeScriptError>, Broken<TracedBroken>> {
+    let real_root = RealRoot::resolve(ws).map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let tree = Tree::Dir(real_root);
+    let root = ScriptRoot::member("").map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let out_dir = "/target/debug/build/parity-0/out";
+    let env = make_env(
+        &[
+            ("CARGO_CFG_TARGET_ARCH", "aarch64"),
+            ("CARGO_CFG_TARGET_OS", "macos"),
+            ("CARGO_CFG_UNIX", ""),
+            ("CARGO_MANIFEST_DIR", "/workspace"),
+            ("CARGO_MANIFEST_PATH", "/workspace/Cargo.toml"),
+            ("CARGO_PKG_NAME", "parity-pkg"),
+            ("OUT_DIR", out_dir),
+            ("PROFILE", "debug"),
+            ("RUSTC", "rustc"),
+            ("TARGET", "aarch64-apple-darwin"),
+            ("HOST", "aarch64-apple-darwin"),
+        ],
+        alloc,
+    );
+    let deps = DepViews::none();
+    let base = ContentId([0x99; 32]);
+    let limits = RunLimits::STANDARD;
+    let deadline = Duration::from_secs(30);
+
+    let backing = TracedGrantBacking::prepare("parity-pkg 0.1.0", &root, &env, &deps, alloc)
+        .map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let slices = TracedGrantSlices::new(&backing, alloc)
+        .map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let grants = slices
+        .grants("parity-pkg 0.1.0", base, limits, deadline, Fuel::SCRIPT)
+        .map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+
+    let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
+    let mut driver = TracedDriver::new_planted(
+        "parity-pkg 0.1.0",
+        &tree,
+        &root,
+        &deps,
+        &env,
+        "aarch64-apple-darwin",
+        "aarch64-apple-darwin",
+        CMode::Built,
+        None,
+        &[],
+        plant,
+    );
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
+    let mut now = 0u64;
+    if let Err(err) = pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc) {
+        return Ok(Err(err));
+    }
+
+    let mut digest_acc = blaze_ids::Hasher::new("comptime-script-parity-digest 1");
+    for &op in ops {
+        match run_parity_op_on_sys(&mut sys, op, out_dir, &mut digest_acc, |s| {
+            pump_sys_host(s, &mut host, &mut driver, &mut now, alloc)
+        }) {
+            Ok(Some(detail)) => return Err(Broken::Oracle(TracedBroken::LeakedOutside { detail })),
+            Ok(None) => {}
+            Err(err) => return Ok(Err(err)),
+        }
+    }
+
+    let summary_hex = blaze_hex::Hex(&digest_acc.finish().0).to_string();
+    let line = format!("cargo:rustc-env=SIM_DIGEST={summary_hex}\n");
+    sys.write(Fd(1), line.as_bytes(), None).expect("write stdout");
+    if let Err(err) = pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc) {
+        return Ok(Err(err));
+    }
+    let _ = sys.result().expect("stdout result");
+
+    sys.exit(0).expect("exit 0");
+    if let Err(err) = pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc) {
+        return Ok(Err(err));
+    }
+
+    let done = match host.finish() {
+        Ok(done) => done,
+        Err(ended) => return Ok(Err(map_ended("parity-pkg 0.1.0", ended, String::new()))),
+    };
+    Ok(driver.finish_done(done, base, out_dir, limits, alloc))
+}
+
+fn execute_parity_inproc<'a, P: Planted<ComptimePlant>>(
+    ws: &Path,
+    ops: &[ParityOp],
+    explicit_exit_unwind: bool,
+    plant: P,
+    alloc: Alloc<'a>,
+) -> Result<Result<ScriptRun<'a>, ComptimeScriptError>, Broken<TracedBroken>> {
+    let real_root = RealRoot::resolve(ws).map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let tree = Tree::Dir(real_root);
+    let root = ScriptRoot::member("").map_err(|e| Broken::Oracle(TracedBroken::Harness { detail: e.to_string() }))?;
+    let out_dir = "/target/debug/build/parity-0/out";
+    let env = make_env(
+        &[
+            ("CARGO_CFG_TARGET_ARCH", "aarch64"),
+            ("CARGO_CFG_TARGET_OS", "macos"),
+            ("CARGO_CFG_UNIX", ""),
+            ("CARGO_MANIFEST_DIR", "/workspace"),
+            ("CARGO_MANIFEST_PATH", "/workspace/Cargo.toml"),
+            ("CARGO_PKG_NAME", "parity-pkg"),
+            ("OUT_DIR", out_dir),
+            ("PROFILE", "debug"),
+            ("RUSTC", "rustc"),
+            ("TARGET", "aarch64-apple-darwin"),
+            ("HOST", "aarch64-apple-darwin"),
+        ],
+        alloc,
+    );
+    let deps = DepViews::none();
+    let traced = TracedScript {
+        key: ContentId([0x99; 32]),
+        package: "parity-pkg 0.1.0",
+        program: "/inproc/parity-pkg/script.dylib",
+        tree: &tree,
+        root: &root,
+        env: &env,
+        deps: &deps,
+        target: "aarch64-apple-darwin",
+        host: "aarch64-apple-darwin",
+        c_mode: CMode::Built,
+        pins: None,
+        table: &[],
+        limits: RunLimits::STANDARD,
+        deadline: Duration::from_secs(30),
+        fuel: Fuel::SCRIPT,
+    };
+
+    INPROC_PARITY.with(|slot| {
+        *slot.borrow_mut() = Some(InprocParityHarness {
+            cb: None,
+            ctx: core::ptr::null_mut(),
+            ops: ops.to_vec(),
+            out_dir: out_dir.to_owned(),
+            explicit_exit_unwind,
+            leaked: None,
+            cleared: false,
+        });
+    });
+
+    // SAFETY: `parity_inproc_install`, `parity_inproc_entry`, and `parity_inproc_clear` obey
+    // the in-process C-ABI contracts and use thread-local state.
+    let res = unsafe {
+        run_traced_inproc_fn_planted(
+            &traced,
+            parity_inproc_install,
+            parity_inproc_entry,
+            Some(parity_inproc_clear),
+            plant,
+            alloc,
+        )
+    };
+
+    let (leaked, cleared) = INPROC_PARITY.with(|slot| {
+        let state = slot.borrow_mut().take().expect("INPROC_PARITY state present");
+        (state.leaked, state.cleared)
+    });
+    if !cleared {
+        return Err(Broken::Oracle(TracedBroken::Harness {
+            detail: "InprocClearGuard did not invoke clear callback".to_owned(),
+        }));
+    }
+    if let Some(detail) = leaked {
+        return Err(Broken::Oracle(TracedBroken::LeakedOutside { detail }));
+    }
+    Ok(res)
+}
+
+/// The refinement: `InprocTransport` (`run_traced_inproc_fn_planted`) and out-of-process `Pipe`
+/// transport (`pump_sys_host`) produce identical `ScriptRun` outputs, reads, and refusals on every
+/// drawn operation sequence, and both enforce completeness & symlink-escape isolation.
+fn inproc_parity_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Result<(), Broken<TracedBroken>> {
+    let alloc = heap();
+    let root_dir = temp_dir("inproc-parity");
+    let ws = root_dir.join("ws");
+    let outside = root_dir.join("outside_secret.txt");
+    fs::create_dir_all(ws.join("src")).expect("ws/src");
+    fs::create_dir_all(ws.join("data")).expect("ws/data");
+    fs::write(&outside, "top-secret-outside-tree").expect("outside secret");
+    for (i, rel) in PRESENT_FILES.iter().enumerate() {
+        let salt = tape.range(0..1000, "file_salt");
+        fs::write(ws.join(rel), format!("parity-{i}-{salt}\n")).expect("write present");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).expect("escape symlink");
+    init_fake_git(&ws, "2222222222222222222222222222222222222222");
+
+    let count = tape.range(1..12, "op_count") as usize;
+    let explicit_exit_unwind = tape.coin("explicit_exit_unwind");
+    let mut ops = Vec::with_capacity(count);
+    let mut expected_file_reads: Vec<&str> = Vec::new();
+    let mut expects_escape = false;
+    for _ in 0..count {
+        let op = match tape.range(0..14, "op_kind") {
+            0 => {
+                let idx = tape.range(0..PRESENT_FILES.len() as u64, "file_idx") as usize;
+                expected_file_reads.push(PRESENT_FILES[idx]);
+                ParityOp::ReadFile(idx)
+            }
+            1 => {
+                let idx = tape.range(0..PRESENT_FILES.len() as u64, "stat_idx") as usize;
+                expected_file_reads.push(PRESENT_FILES[idx]);
+                ParityOp::StatPath(idx)
+            }
+            2 => ParityOp::ReadDir(tape.range(0..PRESENT_DIRS.len() as u64, "dir_idx") as usize),
+            3 => ParityOp::ReadMissing(tape.range(0..MISSING_FILES.len() as u64, "miss_idx") as usize),
+            4 => {
+                expects_escape = true;
+                ParityOp::ProbeEscapeSymlink
+            }
+            5 => ParityOp::ProbeOutsideAbsolute,
+            6 => ParityOp::GetEnv(tape.range(0..ENV_NAMES.len() as u64, "env_idx") as usize),
+            7 => ParityOp::WriteOut(tape.range(0..OUT_NAMES.len() as u64, "out_idx") as usize),
+            8 => ParityOp::SpawnGitRevParse,
+            9 => ParityOp::SpawnRustcVersion,
+            10 => ParityOp::SpawnRustcPrintCfg,
+            11 => ParityOp::SpawnRustcPrintTargetList,
+            12 => ParityOp::SpawnRustcPrintFileNames,
+            _ => ParityOp::SpawnRustcPrintSysroot,
+        };
+        ops.push(op);
+        if expects_escape {
+            break;
+        }
+    }
+
+    let pipe_res = execute_parity_pipe(&ws, &ops, NoPlant, alloc)?;
+    let inproc_res = execute_parity_inproc(&ws, &ops, explicit_exit_unwind, plant, alloc)?;
+
+    if expects_escape {
+        let _ = fs::remove_dir_all(&root_dir);
+        return match (pipe_res, inproc_res) {
+            (Err(ComptimeScriptError::PathEscape { .. }), Err(ComptimeScriptError::PathEscape { .. })) => Ok(()),
+            (_, Ok(_)) => Err(Broken::Oracle(TracedBroken::LeakedOutside {
+                detail: "inproc script probing symlink escape finished instead of failing with PathEscape".to_owned(),
+            })),
+            (p, i) => Err(Broken::Oracle(TracedBroken::Harness {
+                detail: format!("escape mismatch: pipe={p:?}, inproc={i:?}"),
+            })),
+        };
+    }
+
+    let pipe_run = match pipe_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&root_dir);
+            return Err(Broken::Oracle(TracedBroken::Harness { detail: format!("pipe failed: {e}") }));
+        }
+    };
+    let inproc_run = match inproc_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&root_dir);
+            return Err(Broken::Oracle(TracedBroken::Harness { detail: format!("inproc failed: {e}") }));
+        }
+    };
+
+    // Completeness oracle on inproc reads (catches `ComptimePlant::OmitRead`).
+    for rel in expected_file_reads {
+        let want = format!("file:{rel}");
+        if !inproc_run.reads.iter().any(|r| r.subject == want) {
+            let _ = fs::remove_dir_all(&root_dir);
+            return Err(Broken::Oracle(TracedBroken::ReadOmitted {
+                detail: format!("inproc omitted read `{want}` in {:?}", inproc_run.reads),
+            }));
+        }
+    }
+
+    // Bit-for-bit parity between `InprocTransport` and `Pipe` transport.
+    if pipe_run.reads.iter().any(|r| !inproc_run.reads.contains(r)) {
+        let _ = fs::remove_dir_all(&root_dir);
+        return Err(Broken::Oracle(TracedBroken::ReadOmitted {
+            detail: format!(
+                "inproc omitted reads present in pipe: pipe_reads={:?} inproc_reads={:?}",
+                pipe_run.reads, inproc_run.reads
+            ),
+        }));
+    }
+    if pipe_run.base != inproc_run.base
+        || pipe_run.outputs != inproc_run.outputs
+        || pipe_run.reads != inproc_run.reads
+        || pipe_run.spawns != inproc_run.spawns
+    {
+        let _ = fs::remove_dir_all(&root_dir);
+        return Err(Broken::Oracle(TracedBroken::Nondeterministic {
+            detail: format!(
+                "inproc vs pipe mismatch: pipe_reads={:?} inproc_reads={:?} pipe_spawns={} inproc_spawns={}",
+                pipe_run.reads, inproc_run.reads, pipe_run.spawns, inproc_run.spawns
+            ),
+        }));
+    }
+
+    let _ = fs::remove_dir_all(&root_dir);
+    Ok(())
+}
+
+/// The refinement: in-process `InprocTransport` and out-of-process `Pipe` transport produce
+/// identical outputs, read lists, and refusals on every drawn build-script trace.
+#[test]
+fn inproc_and_pipe_transports_match_dst() {
+    check(Config::cases(80), |tape| inproc_parity_sim_case(tape, NoPlant));
+}
+
+#[test]
+fn the_oracle_catches_inproc_comptime_plants() {
+    controls(Config::cases(120), |tape, plant: ComptimePlant| inproc_parity_sim_case(tape, plant));
+}
+
+#[test]
+fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
+    let alloc = heap();
+    let root = ScriptRoot::package();
+    let out_dir = "/target/debug/build/panic-test-0/out";
+    let env = make_env(
+        &[
+            ("CARGO_MANIFEST_DIR", "/package"),
+            ("OUT_DIR", out_dir),
+            ("TARGET", "aarch64-apple-darwin"),
+            ("HOST", "aarch64-apple-darwin"),
+        ],
+        alloc,
+    );
+    let deps = DepViews::none();
+    let tree = Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None };
+    let traced = TracedScript {
+        key: ContentId([0xaa; 32]),
+        package: "panic-test 0.1.0",
+        program: "/inproc/panic-test/script.dylib",
+        tree: &tree,
+        root: &root,
+        env: &env,
+        deps: &deps,
+        target: "aarch64-apple-darwin",
+        host: "aarch64-apple-darwin",
+        c_mode: CMode::Built,
+        pins: None,
+        table: &[],
+        limits: RunLimits::STANDARD,
+        deadline: Duration::from_secs(10),
+        fuel: Fuel::SCRIPT,
+    };
+
+    // 1. Panic inside `entry` is caught by `catch_unwind` (Rule 20), runs `clear`, and returns
+    //    `ComptimeScriptError::Crashed` naming the panic message.
+    std::thread_local! {
+        static CLEARED_ON_PANIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    unsafe extern "C" fn noop_install(_cb: InprocFrameFn, _ctx: *mut u8) -> core::ffi::c_int {
+        0
+    }
+    unsafe extern "C" fn mark_cleared() {
+        CLEARED_ON_PANIC.with(|c| c.set(true));
+    }
+    unsafe extern "C-unwind" fn panicking_entry() -> core::ffi::c_int {
+        panic!("boom inside build.rs");
+    }
+    CLEARED_ON_PANIC.with(|c| c.set(false));
+    // SAFETY: Test C-ABI shims obey the in-process runner contract.
+    let err = unsafe { run_traced_inproc_fn(&traced, noop_install, panicking_entry, Some(mark_cleared), alloc) }
+        .expect_err("panicking script must return typed error");
+    assert!(CLEARED_ON_PANIC.with(|c| c.get()), "clear callback must run even on panic");
+    match err {
+        ComptimeScriptError::Crashed { crash: Crash::Gone, stderr, .. } => {
+            assert!(stderr.contains("boom inside build.rs"), "stderr missing panic message: {stderr}");
+        }
+        other => panic!("expected Crashed(Gone), got {other:?}"),
+    }
+
+    // 2. Non-zero exit return code from `entry` (after Hello handshake) returns `ComptimeScriptError::Exit { code: 7 }`.
+    unsafe extern "C" fn handshake_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
+        let alloc = heap();
+        let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
+        let mut now = 0u64;
+        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        0
+    }
+    unsafe extern "C-unwind" fn nonzero_exit_entry() -> core::ffi::c_int {
+        7
+    }
+    // SAFETY: Test C-ABI shims obey the in-process runner contract.
+    let exit_err = unsafe { run_traced_inproc_fn(&traced, handshake_install, nonzero_exit_entry, None, alloc) }
+        .expect_err("non-zero exit must fail");
+    assert!(
+        matches!(exit_err, ComptimeScriptError::Exit { code: 7, .. }),
+        "expected Exit(7), got {exit_err:?}"
+    );
+
+    // 3. Refused `install` (returns -1) returns `ComptimeScriptError::Inproc`.
+    unsafe extern "C" fn failing_install(_cb: InprocFrameFn, _ctx: *mut u8) -> core::ffi::c_int {
+        -1
+    }
+    unsafe extern "C-unwind" fn ok_entry() -> core::ffi::c_int {
+        0
+    }
+    // SAFETY: Test C-ABI shims obey the in-process runner contract.
+    let init_err = unsafe { run_traced_inproc_fn(&traced, failing_install, ok_entry, None, alloc) }
+        .expect_err("failed install must return Inproc error");
+    assert!(
+        matches!(init_err, ComptimeScriptError::Inproc { .. }),
+        "expected ComptimeScriptError::Inproc, got {init_err:?}"
+    );
 }

@@ -933,83 +933,6 @@ pub trait ReadKeyer {
     fn keeps_item_keys(&self) -> bool { false }
 }
 
-/// Compact per-body deduplication filter with `N` inline slots (`N` a power of two):
-/// - Small bodies (`inline_len <= N`): linear scan over `inline[..inline_len]`, 0 allocations.
-/// - Larger bodies (`inline_len == u8::MAX`): spills lazily into a scratch `HashSet` in `alloc`
-///   and repurposes `inline` as an `N`-slot direct-mapped L0 cache in front of the set (every
-///   inline slot holds a genuinely seen key migrated before switching modes, so an all-zero key
-///   can never false-hit).
-struct SeenFilter<'a, K: Copy + Eq + core::hash::Hash, const N: usize> {
-    inline: [core::cell::Cell<K>; N],
-    inline_len: core::cell::Cell<u8>,
-    overflow: RefCell<Option<blaze_hash::HashSet<K, Alloc<'a>>>>,
-}
-
-impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
-    fn new(zero: K) -> Self {
-        const {
-            assert!(N > 0 && N.is_power_of_two() && N < u8::MAX as usize);
-        }
-        Self {
-            inline: core::array::from_fn(|_| core::cell::Cell::new(zero)),
-            inline_len: core::cell::Cell::new(0),
-            overflow: RefCell::new(None),
-        }
-    }
-
-    #[inline]
-    fn contains(&self, key: K, slot: usize) -> bool {
-        let len = self.inline_len.get();
-        if len == u8::MAX {
-            let cell = &self.inline[slot & (N - 1)];
-            if cell.get() == key {
-                return true;
-            }
-            if self.overflow.borrow().as_ref().is_some_and(|set| set.contains(&key)) {
-                cell.set(key);
-                return true;
-            }
-            return false;
-        }
-        for cell in self.inline.iter().take(usize::from(len)) {
-            if cell.get() == key {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn insert(&self, key: K, slot: usize, alloc: Alloc<'a>) {
-        let len = self.inline_len.get();
-        if len == u8::MAX {
-            let mut overflow = self.overflow.borrow_mut();
-            overflow.get_or_insert_with(|| blaze_hash::HashSet::new_in(alloc)).insert(key);
-            self.inline[slot & (N - 1)].set(key);
-            return;
-        }
-        let idx = usize::from(len);
-        if let Some(cell) = self.inline.get(idx) {
-            cell.set(key);
-            self.inline_len.set(len.saturating_add(1));
-            return;
-        }
-        // Migrate all `N` already-seen inline keys into the overflow set before enabling
-        // direct-mapped L0 lookups so every inline slot holds a member of `set`.
-        let mut overflow = self.overflow.borrow_mut();
-        let set = overflow.get_or_insert_with(|| {
-            let mut set = blaze_hash::HashSet::new_in(alloc);
-            for cell in self.inline.iter() {
-                set.insert(cell.get());
-            }
-            set
-        });
-        set.insert(key);
-        self.inline[slot & (N - 1)].set(key);
-        self.inline_len.set(u8::MAX);
-    }
-}
-
 struct ObservedReads<'r, 'a, 't, 'n, 'k> {
     recorder: &'r Recorder<'a>,
     tables: Tables<'t, 'n>,
@@ -1017,19 +940,6 @@ struct ObservedReads<'r, 'a, 't, 'n, 'k> {
     item_keyer: Option<&'k dyn ReadKeyer>,
     error: RefCell<Option<TaskError>>,
     alloc: Alloc<'a>,
-    /// Per-body fast filter for `TableRead::Head { part: 0 }` offers from `BodyHeadFacts` and
-    /// `collect_body_reads`.
-    head: SeenFilter<'a, u128, 8>,
-    /// Per-body fast filter for `NameCell::Root { krate }` offers from `Tables::root`.
-    root: SeenFilter<'a, [u8; 8], 8>,
-    /// Per-body fast filter for `NameCell::Item { key }` offers (`outside` hot path):
-    /// replaces repeated `Recorder::read_mapped` + `ReadKeyer::key` + stretch-wide `mapped`
-    /// probes (O(1) L0/inline or small per-body `HashSet`).
-    item: SeenFilter<'a, ItemKey, 4>,
-    /// Per-body fast filter for `TableRead::Impls { krate, bucket }` offers (`ImplsOf` hot path):
-    /// replaces repeated `Recorder::read_mapped` + `ReadKeyer::key` + stretch-wide `seen` probes
-    /// (O(1) L0/inline or small per-body `HashSet`).
-    impls: SeenFilter<'a, ([u8; 16], [u8; 16]), 4>,
 }
 
 impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
@@ -1047,10 +957,6 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
             item_keyer,
             error: RefCell::new(None),
             alloc,
-            head: SeenFilter::new(0),
-            root: SeenFilter::new([0; 8]),
-            item: SeenFilter::new(ItemKey(ContentId([0; 32]))),
-            impls: SeenFilter::new(([0; 16], [0; 16])),
         }
     }
 
@@ -1070,16 +976,33 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
     }
 
     #[inline]
+    fn record_binding_unfiltered(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
+        let Some(keyer) = self.keyer else {
+            ReadSink::binding(self.recorder, module, ns, name);
+            return;
+        };
+        if let Err(error) = self.recorder.binding_mapped(module, ns, name, |read| keyer.key(self.tables, read)) {
+            self.error.borrow_mut().get_or_insert(error);
+        }
+    }
+
+    #[inline]
+    fn key_slot(key: ItemKey) -> usize {
+        usize::from(key.0.0[31]) ^ (usize::from(key.0.0[30]) << 4)
+    }
+
+    #[inline]
     fn record_item(&self, key: ItemKey) {
         let read = TableRead::Names(NameCell::Item { key });
         if !self.recorder.has_plant_drop() {
-            let slot = usize::from(key.0.0[31]);
-            if self.item.contains(key, slot) {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(key);
+            if filters.item.contains(key, slot) {
                 return;
             }
             self.record_unfiltered(read);
             if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                self.item.insert(key, slot, self.alloc);
+                filters.item.insert(key, slot, self.alloc);
             }
             return;
         }
@@ -1090,14 +1013,15 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
     fn record_impls(&self, krate: [u8; 16], bucket: [u8; 16]) {
         let read = TableRead::Impls { krate, bucket };
         if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
             let pair = (krate, bucket);
             let slot = usize::from(krate[15] ^ bucket[0]);
-            if self.impls.contains(pair, slot) {
+            if filters.impls.contains(pair, slot) {
                 return;
             }
             self.record_unfiltered(read);
             if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                self.impls.insert(pair, slot, self.alloc);
+                filters.impls.insert(pair, slot, self.alloc);
             }
             return;
         }
@@ -1108,13 +1032,123 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
     fn record_root(&self, krate: [u8; 8]) {
         let read = TableRead::Names(NameCell::Root { krate });
         if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
             let slot = usize::from(krate[7]);
-            if self.root.contains(krate, slot) {
+            if filters.root.contains(krate, slot) {
                 return;
             }
             self.record_unfiltered(read);
             if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                self.root.insert(krate, slot, self.alloc);
+                filters.root.insert(krate, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_head0(&self, item: [u8; 16]) {
+        let read = TableRead::Head { item, part: 0 };
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let key = u128::from_be_bytes(item);
+            let slot = key as usize;
+            if filters.head.contains(key, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.head.insert(key, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_module(&self, module: ItemKey) {
+        let read = TableRead::Names(NameCell::Module { module });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(module);
+            if filters.module.contains(module, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.module.insert(module, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_textual(&self, module: ItemKey) {
+        let read = TableRead::Names(NameCell::Textual { module });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(module);
+            if filters.textual.contains(module, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.textual.insert(module, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_members(&self, owner: ItemKey) {
+        let read = TableRead::Names(NameCell::Members { owner });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(owner);
+            if filters.members.contains(owner, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.members.insert(owner, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_member_of(&self, member: ItemKey) {
+        let read = TableRead::Names(NameCell::MemberOf { member });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(member);
+            if filters.member_of.contains(member, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.member_of.insert(member, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_variants(&self, owner: ItemKey) {
+        let read = TableRead::Names(NameCell::Variants { owner });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(owner);
+            if filters.variants.contains(owner, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.variants.insert(owner, slot, self.alloc);
             }
             return;
         }
@@ -1128,28 +1162,18 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
             TableRead::Names(NameCell::Item { key }) => self.record_item(key),
             TableRead::Impls { krate, bucket } => self.record_impls(krate, bucket),
             TableRead::Names(NameCell::Root { krate }) => self.record_root(krate),
+            TableRead::Names(NameCell::Module { module }) => self.record_module(module),
+            TableRead::Names(NameCell::Textual { module }) => self.record_textual(module),
+            TableRead::Names(NameCell::Members { owner }) => self.record_members(owner),
+            TableRead::Names(NameCell::MemberOf { member }) => self.record_member_of(member),
+            TableRead::Names(NameCell::Variants { owner }) => self.record_variants(owner),
+            TableRead::Head { item, part: 0 } => self.record_head0(item),
             _ => self.record_unfiltered(read),
         }
     }
 
     fn read_once_hint(&self, read: TableRead) {
-        match read {
-            TableRead::Head { item, part: 0 } if !self.recorder.has_plant_drop() => {
-                let key = u128::from_be_bytes(item);
-                let slot = key as usize;
-                if self.head.contains(key, slot) {
-                    return;
-                }
-                self.record_unfiltered(read);
-                if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                    self.head.insert(key, slot, self.alloc);
-                }
-            }
-            TableRead::Impls { krate, bucket } => self.record_impls(krate, bucket),
-            TableRead::Names(NameCell::Item { key }) => self.record_item(key),
-            TableRead::Names(NameCell::Root { krate }) => self.record_root(krate),
-            _ => self.record_unfiltered(read),
-        }
+        self.read(read);
     }
 
     fn root(&self, krate: [u8; 8]) {
@@ -1161,13 +1185,18 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     }
 
     fn binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
-        let Some(keyer) = self.keyer else {
-            ReadSink::binding(self.recorder, module, ns, name);
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            if filters.binding_contains(module, ns, name) {
+                return;
+            }
+            self.record_binding_unfiltered(module, ns, name);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.binding_insert(module, ns, name);
+            }
             return;
-        };
-        if let Err(error) = self.recorder.binding_mapped(module, ns, name, |read| keyer.key(self.tables, read)) {
-            self.error.borrow_mut().get_or_insert(error);
         }
+        self.record_binding_unfiltered(module, ns, name);
     }
 
     fn is_muted(&self) -> bool {
@@ -1895,6 +1924,7 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
             };
             let facts = store.stretch_facts.take().unwrap_or_else(|| blaze_typeck::infer::FactCache::new_in(hold.heads_alloc));
             let status = store.end_body_reuse(hold.snapshot, &mut keys);
+            let rollovers_before = hold.ss.rollovers();
             hold.ss.put_back(
                 StretchStoreInner {
                     store,
@@ -1906,6 +1936,9 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
                 },
                 status,
             );
+            if hold.ss.rollovers() != rollovers_before {
+                recorder.clear_seeded_batches();
+            }
             if let Some(err) = flush_err {
                 return Err(err);
             }
@@ -6788,6 +6821,12 @@ pub fn body_4(x: u8) -> u8 {
                         s[..16].copy_from_slice(&item);
                         (4, s, [part; 16])
                     }
+                    TableRead::Names(NameCell::Module { module }) => (5, module.0.0, [5; 16]),
+                    TableRead::Names(NameCell::Textual { module }) => (6, module.0.0, [6; 16]),
+                    TableRead::Names(NameCell::Members { owner }) => (7, owner.0.0, [7; 16]),
+                    TableRead::Names(NameCell::MemberOf { member }) => (8, member.0.0, [8; 16]),
+                    TableRead::Names(NameCell::Variants { owner }) => (10, owner.0.0, [10; 16]),
+                    TableRead::Names(NameCell::Binding { module, name }) => (11, module.0.0, name.0),
                     _ => (9, [9; 32], [9; 16]),
                 };
                 Ok(Some(PlacedCell { kind, subject, cell }))
@@ -6896,6 +6935,68 @@ pub fn body_4(x: u8) -> u8 {
         obs_err.read(TableRead::Names(NameCell::Item { key: err_key }));
         assert!(obs_err.error.borrow().is_some(), "placement error must be recorded");
         assert_eq!(err_keyer.placements.get(), 2, "failed placement must not be cached");
+
+        // 5. Extended recorder-persistent filters (`Module`, `Textual`, `Members`, `MemberOf`,
+        //    `Variants`, and `(module, ns, name)` bindings) persist across consecutive
+        //    `ObservedReads` sharing one `Recorder`, keep bit-identical reads & `ModBloom` masks,
+        //    and re-populate `ModBloom` after `clear_mod_blooms`.
+        let shared = super::super::recorder::SharedBindingKeys::new(a());
+        let mut rec_ext = Recorder::with_shared_bindings(RecorderOpts { alloc: a() }, &shared);
+        let rec_ref = Recorder::new(RecorderOpts { alloc: a() });
+        let keyer_ext = CountingKeyer { err_key, placements: Cell::new(0) };
+        let k1 = ItemKey(ContentId([0x31; 32]));
+        let k2 = ItemKey(ContentId([0x32; 32]));
+        let extra_cells = [
+            TableRead::Names(NameCell::Module { module: k1 }),
+            TableRead::Names(NameCell::Textual { module: k1 }),
+            TableRead::Names(NameCell::Members { owner: k1 }),
+            TableRead::Names(NameCell::MemberOf { member: k2 }),
+            TableRead::Names(NameCell::Variants { owner: k2 }),
+        ];
+        // Two consecutive `ObservedReads` (simulating 2 items in one outline entry) on one Recorder.
+        let mut total_ext_offers = 0u64;
+        let mut all_ext_reads = blaze_own::AVec::new_in(a());
+        for item_idx in 0..2 {
+            let obs_ext = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
+            for _ in 0..4 {
+                for &rd in &extra_cells {
+                    obs_ext.read(rd);
+                    rec_ref.read(rd);
+                }
+                obs_ext.binding(k1, blaze_surface::Namespace::Types, "Vec");
+                obs_ext.binding(k1, blaze_surface::Namespace::Values, "push");
+                rec_ref.binding(k1, blaze_surface::Namespace::Types, "Vec");
+                rec_ref.binding(k1, blaze_surface::Namespace::Values, "push");
+            }
+            assert!(obs_ext.error.borrow().is_none());
+            let (batch, tally) = rec_ext.take_item().expect("take_item");
+            total_ext_offers += tally.offered;
+            all_ext_reads.extend_from_slice(&batch);
+            if item_idx == 0 {
+                assert_eq!(tally.offered, 7, "item 0 offers each of 5 cells + 2 bindings once");
+            } else {
+                assert_eq!(tally.offered, 0, "item 1 reuses recorder-persistent filters with 0 offers");
+            }
+        }
+        assert_eq!(total_ext_offers, 7);
+        assert_eq!(keyer_ext.placements.get(), 7, "each distinct cell/binding placed once across both items");
+        all_ext_reads.sort_unstable();
+        let ref_reads = rec_ref.finish().expect("ref finish");
+        assert_eq!(all_ext_reads.as_slice(), ref_reads.as_slice(), "bit-identical TableRead set");
+        let want_bloom = blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec")
+            | blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Values, "push");
+        assert_eq!(rec_ext.mod_blooms_slice(), &[(k1, want_bloom)]);
+        // `clear_mod_blooms` clears the binding filter so repeat lookups re-populate `mod_blooms`.
+        rec_ext.clear_mod_blooms();
+        assert!(rec_ext.mod_blooms_slice().is_empty());
+        {
+            let obs_after = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
+            obs_after.binding(k1, blaze_surface::Namespace::Types, "Vec");
+        }
+        assert_eq!(
+            rec_ext.mod_blooms_slice(),
+            &[(k1, blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec"))]
+        );
     }
 }
 

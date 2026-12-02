@@ -210,13 +210,46 @@ pub const SAFETY_MARKER_FILE: &str = "safety";
 /// `blaze-comptime-sys` for traced FD 4 execution.
 pub const VERIFIED_SAFE_MARKER: &str = "verified-safe";
 
-/// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"`.
+/// Returns `true` when `text` is a valid `verified-safe` safety marker line: accepts either
+/// `"verified-safe"` (legacy/test marker) or `"verified-safe <64-hex-closure-proof>"` written
+/// by `native_module_compile.rs`.
+pub fn is_verified_safe_marker(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed == VERIFIED_SAFE_MARKER {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix(VERIFIED_SAFE_MARKER) else {
+        return false;
+    };
+    let Some(proof_hex) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    proof_hex.len() == 64 && proof_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Marker file written alongside `script.bin` ONLY when `native_module_compile.rs` linked
+/// `blaze-comptime-sys` (`COMPTIME_EARLY_INIT_SYMBOL`) into the binary for FD 4 IPC.
+pub const COMPTIME_TRACED_MARKER_FILE: &str = "comptime-traced";
+
+/// Returns `true` iff `<module_dir>` carries a `blaze-comptime-sys` transport artifact
+/// (`script.dylib` / `script.so` for in-process `InprocTransport`, or `comptime-traced` for
+/// FD 4 `run_traced`). A `VerifiedSafe` module compiled without `blaze-comptime-sys` linked
+/// still uses the kernel-confined `native_script` runner so its build-script environment is
+/// delivered properly instead of failing with an empty environment.
+pub fn module_has_comptime_transport(module_dir: &str) -> bool {
+    let dir = Path::new(module_dir);
+    dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file()
+        || dir.join(COMPTIME_TRACED_MARKER_FILE).is_file()
+}
+
+/// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"` (with or
+/// without its 64-hex closure proof digest).
 /// Returns `false` when the marker is absent (legacy/test modules) or holds another value
 /// (such as `"allowlisted-unsafe"`). Any other I/O error is returned explicitly (Rule 3).
 pub fn module_is_verified_safe(module_dir: &str) -> Result<bool, NativeUnitError> {
     let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(text.trim() == VERIFIED_SAFE_MARKER),
+        Ok(text) => Ok(is_verified_safe_marker(&text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
     }
@@ -464,11 +497,16 @@ pub fn native_outputs<'a>(
     // What the producers serve is in the key, as for a wasm reader (rule 21).
     let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
 
-    // When the module was compiled as `VerifiedSafe` (`<module>/safety == "verified-safe"`),
-    // dispatch directly to the `blaze-comptime` traced runner over FD 4 with zero ambient FS
-    // roots: produces an exact minimal read list with no temp staging, no `certify_member_reads`
-    // double-run, and no whole-workspace `listed_under(ws_real)` fallback.
-    if module_is_verified_safe(&module)? {
+    // When the module was compiled as `VerifiedSafe` (`<module>/safety == "verified-safe ..."`)
+    // AND linked with `blaze-comptime-sys` (`<module>/script.dylib` or `<module>/comptime-traced`),
+    // dispatch directly to the `blaze-comptime` traced runner:
+    // - If `<module>/script.dylib` (`.so` on Linux) is published alongside `script.bin`, execute
+    //   directly in-process over `InprocTransport` (0 `fork`/`exec`, 0 Seatbelt compile, 0 temp
+    //   staging, 0 socketpair syscalls; inside `panic::catch_unwind`, Rule 20).
+    // - Otherwise (`comptime-traced` present), run the binary-only path `run_traced` over FD 4
+    //   with zero ambient FS roots.
+    // Choice is made once upfront from the published artifact (Rule 3: never falls back on error).
+    if module_is_verified_safe(&module)? && module_has_comptime_transport(&module) {
         let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
         let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
         let pkg_label = pkg();
@@ -489,6 +527,11 @@ pub fn native_outputs<'a>(
             deadline: native.deadline,
             fuel: blaze_comptime::Fuel::SCRIPT,
         };
+        let inproc_lib = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
+        if Path::new(&inproc_lib).is_file() {
+            return crate::comptime_script::run_traced_inproc(&traced, &inproc_lib, alloc)
+                .map_err(NativeUnitError::Traced);
+        }
         return crate::comptime_script::run_traced(&traced, alloc).map_err(NativeUnitError::Traced);
     }
 

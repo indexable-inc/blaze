@@ -67,19 +67,21 @@ the one source for `blaze` and `blaze-shell` completions.
 
 ## scripts-take-typed-input (rule 42)
 
-**Schema/SDK-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being
-CLI-flag-first is an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it
-breeds flag soup, shell quoting and escaping bugs, untyped stringly-typed arguments, hidden
-environment variables, and brittle stderr/stdout text scraping. Design every tool, compiler command,
-script, and subsystem around **one strict typed Algebraic Data Type (ADT) schema** as its single
-canonical interface (`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed
-value strictly via `bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline;
-refusing unknown fields and ambient env vars; existing scripts using `blaze_script::Input` move onto
-this strict ADT decoding when next touched); (2) **Structured outputs** — emit structured
-`blaze-tab` / Parquet (and typed `Report`) data directly rather than prose meant to be scraped, with
-human terminal rendering purely as a presentation layer over the same structured data
-(`useful-not-parity`); (3) **Thin typed SDK frontends** — expose the same typed ADT directly through
-thin typed frontends in **Rust** (REPL/SDK), **TypeScript** (`sdk/ts/`), and **Python** (`sdk/py/`);
+**Schema-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being CLI-flag-first is
+an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it breeds flag soup,
+shell quoting and escaping bugs, untyped stringly-typed arguments, hidden environment variables, and
+brittle stderr/stdout text scraping. Design every tool, compiler command, script, and subsystem
+around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical interface
+(`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed value strictly via
+`bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline; refusing unknown fields
+and ambient env vars; existing scripts using `blaze_script::Input` move onto this strict ADT
+decoding when next touched); (2) **Structured outputs** — emit structured `blaze-tab` / Parquet (and
+typed `Report`) data directly rather than prose meant to be scraped, with human terminal rendering
+purely as a presentation layer over the same structured data (`useful-not-parity`); (3) **JIT Rust
+REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly to humans and LLMs
+via the JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin
+zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero
+multi-language TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`);
 (4) **Thin CLI adapter only** — any CLI surface is strictly a thin adapter over that exact typed
 ADT, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and no separate
 CLI-only logic or flags that bypass the schema.
@@ -136,23 +138,30 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 
 ## sota-first (rule 62)
 
-Pursue the longest-term best design by default, not the least work (assume infinite time, even if
-out of distribution): own the layer or port the language's rule properly, and whenever comparing or
-ranking options or work items, ALWAYS show two unitless proportional bars for each item — **Effort**
-and **Impact** (e.g. `Effort [███░░░░░░░] · Impact [█████████░]`), never Effort alone. Go straight
-to the ideal end-state in one parallel sweep (`agents-are-a-cost`, `fan-out-write-only`) and test
-everything all at once at the end — never step through piecemeal intermediate versions or per-wave
-check/profile loops. Build only what you are proud of, on the first iteration too: the first version
-of a design is already the one you would defend, never a placeholder. When something is behind the
-state of the art, do not improve it a notch at a time. (1) Aim at the floor from the start; missing
-it is allowed, aiming lower is not. The floor is what an oracle that already knows exactly which
-results changed would do: redo those and the direct readers of each changed value (a reader must
-rerun to learn whether its own value changed), plus unavoidable I/O (a process start, a socket round
-trip, the bytes of the result). The bar is bookkeeping of at most max(10% of that work, a few
-milliseconds). Before building, write the floor for each operation the design serves (no-op, comment
-edit, body edit, interface edit under many dependents, restart, idle memory, peak memory, bytes on
-disk) and the design's cost beside it as a formula in the things that grow (entries, reads, files,
-dependents); reject a cost that grows with what is reachable where the floor grows with what
+**LLM era = infinite engineering time — ALWAYS build the true SOTA end-state, even if
+unconventional** — never reject rewriting dependencies, frontends, or whole layers cleanly in
+`#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental workarounds when
+the end-design is cleaner. You own and may modify **ANY layer we vertically control** (language,
+type system, `bstd`, MIR/LIR, ABI, JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`),
+and you **dogfood in apps/PoCs and graduate every proven general primitive straight into `bstd`**
+(`one-concept-one-home`). Whenever measurement, profiling, or architectural analysis shows an
+objective improvement with no contested tradeoff, **immediately implement the full SOTA design,
+verify with proof/DST/oracles/smoke, and admin-merge via PR without waiting to ask.** Whenever
+comparing or ranking options or work items, ALWAYS show two unitless proportional bars for each item
+— **Effort** and **Impact** (e.g. `Effort [███░░░░░░░] · Impact [█████████░]`), never Effort alone.
+Go straight to the ideal end-state in one parallel sweep (`agents-are-a-cost`, `fan-out-write-only`)
+and test everything all at once at the end — never step through piecemeal intermediate versions or
+per-wave check/profile loops. Build only what you are proud of, on the first iteration too: the
+first version of a design is already the one you would defend, never a placeholder. When something
+is behind the state of the art, do not improve it a notch at a time. (1) Aim at the floor from the
+start; missing it is allowed, aiming lower is not. The floor is what an oracle that already knows
+exactly which results changed would do: redo those and the direct readers of each changed value (a
+reader must rerun to learn whether its own value changed), plus unavoidable I/O (a process start, a
+socket round trip, the bytes of the result). The bar is bookkeeping of at most max(10% of that work,
+a few milliseconds). Before building, write the floor for each operation the design serves (no-op,
+comment edit, body edit, interface edit under many dependents, restart, idle memory, peak memory,
+bytes on disk) and the design's cost beside it as a formula in the things that grow (entries, reads,
+files, dependents); reject a cost that grows with what is reachable where the floor grows with what
 changed; count constants too (a check that costs microseconds where a mark costs nanoseconds is off
 by a hundred); where two measures trade, pick the point and say which pays; say plainly what no
 design reaches (direct readers rerun; every instantiation of an edited generic is recompiled; a

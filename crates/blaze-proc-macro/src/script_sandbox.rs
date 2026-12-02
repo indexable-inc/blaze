@@ -1425,9 +1425,21 @@ impl ScriptSandbox {
             crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, alloc) {
                 Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
                 Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
-                // `--print cfg` and the rest: the target's cfg rows are the toolchain record's,
-                // not handed to the script host yet; refused by name, never guessed.
-                Ok(Ask::Print { .. }) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
+                Ok(Ask::Print { what, target }) => {
+                    let env_refs: Vec<(&str, &str)> =
+                        self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    match crate::script::answer_rustc_print(
+                        what,
+                        target,
+                        &self.script.host,
+                        &self.script.target,
+                        &env_refs,
+                        &args_text,
+                    ) {
+                        Ok(text) => (0, text.into_bytes(), Vec::new()),
+                        Err(_) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
+                    }
+                }
                 Ok(Ask::Compile(compile)) => {
                     let script_cwd;
                     let cwd = match spawned.cwd.as_deref() {

@@ -938,6 +938,35 @@ impl Resolved {
     pub(crate) fn checkout_reads(&self) -> (&[String], &[String], &[(String, String)]) {
         (&self.files, &self.absent, &self.data)
     }
+
+    /// The crate's expansion records named by Section 5 (`expansions` directory).
+    pub(crate) fn expansions(&self) -> &crate::work::Extras {
+        &self.expansions
+    }
+}
+
+/// Constructs a clean [`Resolved`] for a host toolchain crate reused from
+/// `crate::native_sysroot` (zero checkout reads, zero workspace-member findings).
+pub(crate) fn resolved_from_host_sysroot(
+    payload: blaze_own::Vec<u8, Global>,
+    out: ContentId,
+    expansions: crate::work::Extras,
+    kept: blaze_own::SharedAlloc<'static>,
+) -> Resolved {
+    Resolved {
+        payload,
+        out,
+        files: std::vec::Vec::new(),
+        absent: std::vec::Vec::new(),
+        data: std::vec::Vec::new(),
+        findings: PathFindings::new_in(kept),
+        left_package: blaze_own::Vec::new_in(Global),
+        failed: None,
+        failed_calls: blaze_own::Vec::new_in(Global),
+        module_missing: blaze_own::Vec::new_in(kept),
+        test_marks: blaze_own::Vec::new_in(Global),
+        expansions,
+    }
 }
 
 /// A resolved crate's payload ([`sections::write`]) with its unresolved paths as findings.
@@ -1685,6 +1714,9 @@ pub struct Names<'f> {
     /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Rule 21:
     /// folded into non-blessed `CrateScope` source keys by [`parts`]).
     unsafe_policy: UnsafePolicy,
+    /// Command-scoped lease keeping the unified host-sysroot bridge alive across overlapping
+    /// `Stage::Scripts` and `Stage::Names` tasks (reclaimed on drop at command end, Rules 51 & 70).
+    _host_sysroot_lease: crate::native_sysroot::HostSysrootLease,
 }
 
 /// A crate's build-script module lookup as the list holds it: its subject (script_modules.rs
@@ -1883,6 +1915,11 @@ impl<'f> Names<'f> {
                 public.push(name.subject);
             }
         }
+        let host_sysroot_lease = crate::native_sysroot::acquire_command_lease();
+        crate::native_sysroot::register_host_toolchain_keys(
+            &host_sysroot_lease,
+            (0..n).filter(|&r| CrateGraph::toolchain(&list, r)).map(|r| list.key(r)),
+        );
         Ok(Names {
             list,
             list_bytes,
@@ -1899,6 +1936,7 @@ impl<'f> Names<'f> {
             resolved: 0,
             unresolved: 0,
             unsafe_policy: UnsafePolicy::Allow,
+            _host_sysroot_lease: host_sysroot_lease,
         })
     }
 
@@ -3157,4 +3195,31 @@ mod unresolved_tests {
     }
 }
 
-pub(crate) use scope::{DepExports, FindingText, Resolution, SCOPE_FRAME, SCOPE_JOBS, ScopeJob, SharedPrepares, hand_payload, resolve, resolve_with_prepares, sysroot_given};
+/// Resolves one crate's names with a stage-wide [`SharedPrepares`], reusing any host toolchain
+/// crate already resolved by `native_module_compile` (zero double-resolve) and publishing newly
+/// resolved host toolchain crates back into the command-scoped host-sysroot bridge (Rule 30).
+pub(crate) fn resolve_with_prepares(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    job: &ScopeJob<'_>,
+    prepares: Option<&SharedPrepares>,
+    frame: &Frame,
+) -> (Resolution, metered::ScopeBytes) {
+    if let Some(reused) = crate::native_sysroot::try_reuse_in_stage_names(
+        cx,
+        job,
+        OUT_DOMAIN,
+        NAMES_OUT_DOMAIN,
+        ITEMS_OUT_DOMAIN,
+        EXPANSIONS_OUT_DOMAIN,
+    ) {
+        return (reused, metered::ScopeBytes::default());
+    }
+    let (resolution, scope_bytes) = scope::resolve_with_prepares(cx, root, job, prepares, frame);
+    if let Resolution::Made { ref resolved, ok: true, unresolved, .. } = resolution {
+        crate::native_sysroot::publish_from_stage_names(job, resolved, unresolved);
+    }
+    (resolution, scope_bytes)
+}
+
+pub(crate) use scope::{DepExports, FindingText, Resolution, SCOPE_FRAME, SCOPE_JOBS, ScopeJob, SharedPrepares, hand_payload, resolve, sysroot_given};

@@ -23,7 +23,7 @@ site {
     }
 
     Section installer(title: "What the installer does") {
-      P what("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.cargo/bin`, and has blaze download its Rust. It asks nothing. Run it again to upgrade.")
+      P what("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.blaze/bin` (or `$BLAZE_HOME/bin`, printing `PATH` setup for zsh, bash, fish, and nushell if needed), and has blaze download its Rust. It asks nothing. Run it again to upgrade.")
       P versions("Public `stable` releases use `MAJOR.MINOR[.PATCH]` milestones (`0.1`, `0.2`, `1.0`), while daily `canary` builds stay dated (`0.YYYYMMDD.N`). End the line with `| sh -s -- --channel canary` for the newest canary, or `| sh -s -- --version 0.2` for a given release; `--help` says what else it takes.")
     }
 

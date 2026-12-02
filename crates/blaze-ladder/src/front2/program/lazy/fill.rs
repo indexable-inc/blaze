@@ -614,6 +614,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if cacheable_row
             && let Some(ref shared) = shared
             && let Some(facts) = shared.get_fn_row_facts(key, of_trait)
+            && facts.kind != FnKind::Foreign
         {
             if facts.kind == FnKind::Ctor {
                 if self.store.ctors.contains_key(&key) {
@@ -810,6 +811,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // `#[rustc_nounwind]` makes any fn nounwind (core/src/panicking.rs:88-92), as tabled.rs.
         let build = BuildAbi { abi: own.abi, nounwind: own.nounwind || symbols.nounwind };
         if cacheable_row
+            && foreign.is_none()
+            && !panic_entry
             && alloc_shim.is_none()
             && export_def.is_none()
             && let Some(ref shared) = shared

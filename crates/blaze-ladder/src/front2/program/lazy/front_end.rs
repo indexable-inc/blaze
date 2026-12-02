@@ -1151,6 +1151,45 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         self.shared.borrow().clone()
     }
 
+    fn can_share_resolve(&self, item: ItemKey, resolved: Option<ItemKey>) -> bool {
+        if !self.export_override_crates.is_empty() {
+            return false;
+        }
+        let is_program_bound = |key: ItemKey| -> bool {
+            if let Some(c) = self.fn_index(key) {
+                let f = self.function(c);
+                if f.kind == FnKind::Foreign || f.export.is_some() || !f.symbol.is_empty() {
+                    return true;
+                }
+            }
+            if let Some(head) = self.store.fns.get(&key)
+                && head.container.is_none()
+                && !head.has_body
+            {
+                return true;
+            }
+            false
+        };
+        if is_program_bound(item) {
+            return false;
+        }
+        if let Some(hit) = resolved {
+            if is_program_bound(hit) {
+                return false;
+            }
+            if hit != item {
+                let is_trait_assoc = matches!(
+                    self.front.keys.origin(item),
+                    Some(crate::front2::keys::Origin::Member { container, .. }) if self.store.trait_defs.contains_key(container)
+                );
+                if !is_trait_assoc {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn set_clock(&mut self, clock: blaze_core::wait::Monotonic) {
         LazyProgram::set_clock(self, clock);
     }

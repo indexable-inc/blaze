@@ -14,7 +14,7 @@
 //! - [`live`]: every entry, each with its [`State`]. An entry lives while it ran within
 //!   [`WINDOW_DAYS`] AND the file at its path still carries its build id (Mach-O `LC_UUID`, ELF
 //!   `NT_GNU_BUILD_ID`, read by bstd's `build_id_in` from the file's first [`EXE_HEAD`] bytes).
-//!   `blaze` and `blaze-old` both installed: both live. A rebuild replacing `~/.cargo/bin/blaze`:
+//!   `blaze` and `blaze-old` both installed: both live. A rebuild replacing `~/.blaze/bin/blaze`:
 //!   the old entry is dead at once ([`State::Replaced`]). A dead entry is LISTED, never deleted
 //!   here: the collector (piece 10) decides what goes.
 //!

@@ -1,12 +1,21 @@
 //! blaze's own owning types, in place of Rust's `alloc` crate (docs/v2/plan/design/bottom.md,
 //! "Also decided on 2026-11-15": "no alloc! we should have our own").
 //!
-//! Every owning type takes its allocator as a type parameter with no default, and every
-//! constructor takes an allocator value: `Vec::new_in(a)`, `Box::new_in(x, a)`,
-//! `Arc::new_in(x, a)`. There is no `Vec::new`, no `Default`, no `FromIterator`, nothing that
-//! names the global heap: a caller that wants it passes its own `Global`. So rule 11
-//! (bump-allocate: name the allocator in code) is held by the types; an implied allocator
-//! cannot be written.
+//! **Preferred default for all `#![blaze::sans_io]` ADTs (rule 11, `docs/v2/plan/design/drop-with.md`):**
+//! use **zero-stored-allocator branded collections** — never store `<A: Allocator>`, `Vec<T, A>`,
+//! `String<A>`, `AVec`, `AString`, `ABox`, or `Alloc<'a>` inside structs/enums:
+//!
+//! - **Bump/frame lifetimes (`bstd::arena`):** [`FrameVec`], [`FrameString`], [`FrameBox`],
+//!   [`FrameDeque`], [`FrameSortedMap`], [`FrameSortedSet`], [`FrameTexts`], [`FrameLists`], and
+//!   `blaze_hash::{FrameMap, FrameSet}` — pass `&Arena<'a>` to mutating calls (O(1) bulk reclaim).
+//! - **Heap/linear lifetimes (`bstd::brand`):** [`UnmanagedVec`] (`Small*`/`Large*`) and
+//!   [`UnmanagedString`] (`Small*`/`Large*`) paired with [`Brand`]/[`with_brand`] and
+//!   `&BrandedAlloc<'id, A>` + [`DropWith`] (canonical pattern: `crates/blaze-item-merkle`).
+//!
+//! The lower-level stored-allocator containers below ([`Vec<T, A>`], [`Box<T, A>`], [`String<A>`],
+//! [`AVec`], [`AString`]) take their allocator with no default (`Vec::new_in(a)`, `Box::new_in(x, a)`)
+//! and have no `Vec::new`/`Default`/`FromIterator`, so an implied allocator cannot be written; keep
+//! them out of new `#![blaze::sans_io]` ADTs (`stored_alloc_adts` ratchet).
 //!
 //! | type | what |
 //! |---|---|
