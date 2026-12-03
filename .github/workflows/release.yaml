@@ -23,6 +23,11 @@ on:
         required: false
         default: true
         type: boolean
+      bootstrap_linux_stage0:
+        description: "Temporary one-time Stage-0 -> Stage-1 Linux ARM64 bootstrap hop (removed after v0.20261202.1)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -38,11 +43,12 @@ jobs:
   prepare:
     name: prepare release
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       promote_stable: ${{ steps.meta.outputs.promote_stable }}
+      bootstrap_linux_stage0: ${{ steps.meta.outputs.bootstrap_linux_stage0 }}
     steps:
       - uses: actions/checkout@v7
       - id: meta
@@ -51,6 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
+          INPUT_BOOTSTRAP_LINUX_STAGE0: ${{ inputs.bootstrap_linux_stage0 }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -77,13 +84,36 @@ jobs:
             TAG="$INPUT_TAG"
             PROMOTE="${INPUT_STABLE:-true}"
           fi
+          BOOTSTRAP_LINUX_STAGE0="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_BOOTSTRAP_LINUX_STAGE0:-false}" = "true" ]; then
+            BOOTSTRAP_LINUX_STAGE0="true"
+          fi
           VER="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
+          echo "bootstrap_linux_stage0=$BOOTSTRAP_LINUX_STAGE0" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/script
+        if: steps.meta.outputs.bootstrap_linux_stage0 != 'true'
         with:
           job: release
+      - name: Build release scripts via pinned nightly (one-time Linux bootstrap)
+        if: steps.meta.outputs.bootstrap_linux_stage0 == 'true'
+        run: |
+          set -euo pipefail
+          tc="$(tr -d '[:space:]' < pins/toolchain)"
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          timeout -k 30 900 cargo +"$tc" build --locked --release -p scripts --bin library_archive --bin toolchain_cut
+          mkdir -p "$RUNNER_TEMP/blaze-scripts"
+          cp target/release/library_archive target/release/toolchain_cut "$RUNNER_TEMP/blaze-scripts/"
+          chmod 755 "$RUNNER_TEMP/blaze-scripts/library_archive" "$RUNNER_TEMP/blaze-scripts/toolchain_cut"
+          echo "BLAZE_SCRIPTS=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        if: steps.meta.outputs.bootstrap_linux_stage0 == 'true'
+        with:
+          name: release-scripts
+          path: ${{ runner.temp }}/blaze-scripts/library_archive
+          if-no-files-found: error
       - name: Archive standard library tree
         run: |
           set -euo pipefail
@@ -120,7 +150,7 @@ jobs:
     name: ${{ matrix.target }}
     needs: prepare
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -152,6 +182,30 @@ jobs:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
       - uses: ./.github/actions/blaze
+        with:
+          warm-toolchain: ${{ (needs.prepare.outputs.bootstrap_linux_stage0 == 'true' && runner.os == 'Linux') && 'false' || 'true' }}
+          cache-store: ${{ needs.prepare.outputs.bootstrap_linux_stage0 != 'true' && 'true' || 'false' }}
+          save-store: "false"
+      - name: Build Stage-0 Linux blaze via pinned nightly (one-time bootstrap hop)
+        if: needs.prepare.outputs.bootstrap_linux_stage0 == 'true' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tc="$(tr -d '[:space:]' < pins/toolchain)"
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          timeout -k 30 3600 cargo +"$tc" build --locked --release --target-dir target/stage0 \
+            -p blaze-cli --bin blaze --bin blaze-fact-shim \
+            -p blaze-launcher --bin blaze-launcher
+          bin="$HOME/.blaze/bin"
+          mkdir -p "$bin" "$HOME/.blaze/toolchain"
+          for name in blaze blaze-fact-shim blaze-launcher; do
+            cp "target/stage0/release/$name" "$bin/$name.stage0"
+            chmod 755 "$bin/$name.stage0"
+            mv -f "$bin/$name.stage0" "$bin/$name"
+          done
+          cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
+          rm -rf target/stage0 "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
+          blaze --version
+          timeout -k 30 600 blaze warm-toolchain
       - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -173,9 +227,16 @@ jobs:
           else
             aot_flag="--release"
           fi
-          run_bounded 9000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 1800 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
-          run_bounded 1800 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          opt_args=()
+          if [ "$aot_flag" = "--aot-experimental" ] && blaze build --help 2>&1 | grep -q -- '--opt-all'; then
+            opt_args=(--opt-all)
+          fi
+          run_bounded 12000 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze -o target/release/blaze
+          # Reset incremental store between distinct binary roots to avoid cross-target read-list staleness.
+          rm -rf "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
+          run_bounded 600 blaze warm-toolchain --offline
+          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 blaze build "$aot_flag" "${opt_args[@]}" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
       - name: Archive and checksum
         run: |
           set -euo pipefail
@@ -231,8 +292,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/script
+        if: needs.prepare.outputs.bootstrap_linux_stage0 != 'true'
         with:
           job: release
+      - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.bootstrap_linux_stage0 == 'true'
+        with:
+          name: release-scripts
+          path: ${{ runner.temp }}/blaze-scripts
+      - name: Expose bootstrap release scripts
+        if: needs.prepare.outputs.bootstrap_linux_stage0 == 'true'
+        run: |
+          chmod 755 "$RUNNER_TEMP/blaze-scripts/library_archive"
+          echo "BLAZE_SCRIPTS=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           pattern: blaze-*
