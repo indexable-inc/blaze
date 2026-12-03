@@ -165,14 +165,17 @@ and never default to heavy external-world runtime indirections — second ISAs (
 `#![blaze::sans_io]` ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates
 (`Boot`, `#[blaze::linear]`), contextual teardown (`DropWith<Alloc<'_>>` + `region` + unified `using
 alloc` containers), or capability/effect types (`#[blaze::capability]`, `SyscallSet`,
-`blaze::process_static`) we own can solve it directly in-process at compile time. **Dogfood in
-apps/PoCs and graduate every proven primitive straight into `bstd`** (`one-concept-one-home`): never
-bury general storage, concurrency, alloc-brand, telemetry, codec, or protocol primitives inside a
-single app or PoC — extract and promote them straight into `bstd` so the whole workspace shares one
-home. Whenever code gets ugly, janky, slow, or duplicated because Rust, `std`, or `bstd` lacks a
-primitive (compile-time reflection, `inline for`, const-generic arithmetic, zero-copy layout/codec
-generation, SIMD intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core`
-internals), DO NOT write a clunky workaround: extend the language, modify pinned
+`blaze::process_static`) we own can solve it directly in-process at compile time. **Dogfood & grow
+`bstd` as a mega standard library (`one-concept-one-home`):** whatever you build — tools, apps,
+demos, compiler passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build
+ANY reusable primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs,
+parsers, protocols, crypto, UI/GPU, math, testing) that could help other programs, ALWAYS
+add/graduate it directly into `bstd` rather than siloing it inside one app or crate, and port
+callers in one `whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a
+cleaner 2040 abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust,
+`std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`, const-generic arithmetic,
+zero-copy layout/codec generation, SIMD intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks,
+or `std`/`core` internals), DO NOT write a clunky workaround: extend the language, modify pinned
 `std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely (`one-concept-one-home`,
 `whole-ports`). Use opt-in extensions that change no plain Rust program that does not use them
 (`superset-of-rust`), and dogfood them across blaze's own crates (`blaze-uses-its-extensions`). Any

@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (LLMs run ~95% of work — give them maximal high-bandwidth structured primitives even when alien to human tools; make human-run/viewed surfaces genuinely great for humans while always pairing them with a full-power LLM-native interface that is never weakened for human ergonomics), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (LLMs run ~95% of work — give them maximal high-bandwidth structured primitives even when alien to human tools; make human-run/viewed surfaces genuinely great for humans while always pairing them with a full-power LLM-native interface that is never weakened for human ergonomics), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -61,18 +61,21 @@ ban the removed name.
 
 ## whole-ports (rule 24)
 
-We can be breaking everywhere: **zero aliases** — never keep or add aliases, synonyms,
-backwards-compat flag/API names, legacy modules, compatibility shims, `#[deprecated]` wrappers, or
-opt-in slow siblings across CLI flags, commands, config keys, env vars, types, or methods
-(`one-concept-one-home`). Strictly one canonical name per concept. Because LLMs execute large-scale
-refactors rapidly across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel
-subagents), always perform the whole-tree breaking refactor in one atomic batch so strictly one
-canonical name and one best path exist everywhere and the tree compiles at every save point. When
-renaming, replacing, or retiring a flag, command, config key, API, container, or slow path (e.g.
-unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder,
-memo, pooled worker, stored selection), delete the old name/API/module completely (zero aliases) and
-port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc, and caller in the same
-batch.
+**Zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire protocols)
+can break at any time.** Never keep or add compat shims, aliases, synonyms, backwards-compat
+flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or legacy paths
+across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars, on-disk formats,
+wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical name and one
+cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite callers trivially
+across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always
+delete the old shape completely and ship the cleanest 2040 abstraction in one atomic whole-tree port
+so strictly one canonical name and one best path exist everywhere and the tree compiles at every
+save point. When renaming, replacing, or retiring a language construct, `bstd` primitive, flag,
+command, config key, format, wire tag, API, container, or slow path (e.g. unified `using alloc`
+containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder, memo, pooled worker,
+stored selection), delete the old shape/API/module completely (zero shims, zero aliases, zero
+deprecated wrappers) and port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc,
+and caller in the same batch.
 
 ## best-long-term-design (rule 28)
 
@@ -197,9 +200,12 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 **Make everything 2040 (North Star for every decision):** Anchor EVERY architectural, language,
 primitive, and product/UX decision to **how things should be in 2040** — build the architecture,
 primitives, and ergonomics that people and agents will expect in 2040, never incremental 2026
-patches or legacy workflows carried forward out of habit. Before designing or editing anything, ask:
-*"If we were building this clean-slate for 2040 with no legacy baggage, what would the architecture,
-primitives, and UX look like?"* and build that directly. **Everything is LLM-first
+patches or legacy workflows carried forward out of habit. **Zero backward compatibility
+(`whole-ports`):** everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time —
+never keep compat shims, aliases, deprecated wrappers, or legacy paths because LLMs own and rewrite
+callers trivially. Before designing or editing anything, ask: *"If we were building this clean-slate
+for 2040 with no legacy baggage, what would the architecture, primitives, and UX look like?"* and
+build that directly, deleting the old shape in one whole port. **Everything is LLM-first
 (`scripts-take-typed-input`):** LLMs run ~95% of work and can express far richer operations than
 humans — always give LLMs the most powerful, high-bandwidth structured interfaces possible (typed
 schemas, multi-hypothesis/relational queries, batch ops, raw structured data), even when alien or
