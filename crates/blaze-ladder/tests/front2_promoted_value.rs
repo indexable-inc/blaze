@@ -541,3 +541,117 @@ pub extern "C" fn main() -> i32 {
         .unwrap_or_else(|e| panic!("mut empty array + const deref JIT run failed: {e}"));
     assert_eq!(got, 42, "promoted `&mut []` and `&*TEST_DATA` must outlive stack frame and stay aligned");
 }
+
+/// Regression for issue #2986 (`memchr_n::vector::scan_ops` / `comrak 0.59.0`):
+/// `&const { ScanOps::new(f::<T>, g::<T>) }` inside a generic fn must promote to a `'static`
+/// read-only data row with function-pointer relocations rather than returning a dangling pointer
+/// into the callee's stack frame. Calling `clobber_stack` between returning `&'static ScanOps`
+/// and invoking both fn pointers proves the table outlives the stack frame.
+#[test]
+fn promoted_inline_const_block_generic_fn_ptrs_run() {
+    use blaze_ladder::run::run;
+
+    const PROGRAM: &str = r#"#![feature(no_core, lang_items, rustc_attrs, auto_traits)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "freeze"]
+unsafe auto trait Freeze {}
+
+#[lang = "add"]
+trait Add<Rhs = Self> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+
+impl Add for i32 {
+    type Output = i32;
+    fn add(self, rhs: i32) -> i32 {
+        self + rhs
+    }
+}
+
+trait Kernel {
+    fn bias() -> i32;
+}
+
+struct K1;
+impl Kernel for K1 {
+    fn bias() -> i32 { 17 }
+}
+
+struct K2;
+impl Kernel for K2 {
+    fn bias() -> i32 { 25 }
+}
+
+#[derive(Copy)]
+struct ScanOps {
+    f1: fn(i32) -> i32,
+    f2: fn(i32) -> i32,
+}
+
+impl ScanOps {
+    const fn new(f1: fn(i32) -> i32, f2: fn(i32) -> i32) -> Self {
+        Self { f1, f2 }
+    }
+}
+
+#[inline(never)]
+fn scan_ops<K: Kernel>() -> &'static ScanOps {
+    fn apply_one<K: Kernel>(x: i32) -> i32 {
+        x + K::bias()
+    }
+    fn apply_two<K: Kernel>(x: i32) -> i32 {
+        x + K::bias() + K::bias()
+    }
+    &const { ScanOps::new(apply_one::<K>, apply_two::<K>) }
+}
+
+#[inline(never)]
+fn clobber_stack(seed: u64) -> u64 {
+    let a = [seed, seed ^ 1, seed ^ 2, seed ^ 3, seed ^ 4, seed ^ 5, seed ^ 6, seed ^ 7];
+    let b = [seed ^ 8, seed ^ 9, seed ^ 10, seed ^ 11, seed ^ 12, seed ^ 13, seed ^ 14, seed ^ 15];
+    let c = [seed ^ 16, seed ^ 17, seed ^ 18, seed ^ 19, seed ^ 20, seed ^ 21, seed ^ 22, seed ^ 23];
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b;
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = c;
+    a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7 ^ b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5 ^ b6 ^ b7 ^ c0 ^ c1 ^ c2 ^ c3 ^ c4 ^ c5 ^ c6 ^ c7
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let ops1 = scan_ops::<K1>();
+    let ops2 = scan_ops::<K2>();
+    let _ = clobber_stack(0xDEAD_BEEF_CAFE_BABE);
+    let r1 = (ops1.f1)(10); // 27
+    let r2 = (ops1.f2)(10); // 44
+    let r3 = (ops2.f1)(10); // 35
+    let r4 = (ops2.f2)(10); // 60
+    if r1 != 27 { return 1; }
+    if r2 != 44 { return 2; }
+    if r3 != 35 { return 3; }
+    if r4 != 60 { return 4; }
+    42
+}
+"#;
+
+    let heap = blaze_own::testing::heap();
+    let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
+    let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
+    let got = run(&files, "src/main.rs", None, new, heap.shared())
+        .unwrap_or_else(|e| panic!("inline const block generic fn ptrs JIT run failed: {e}"));
+    assert_eq!(got, 42, "promoted `&const {{ ScanOps::new(f::<K>, g::<K>) }}` must outlive stack frame");
+}

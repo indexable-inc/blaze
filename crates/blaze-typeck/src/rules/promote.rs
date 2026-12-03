@@ -19,7 +19,8 @@
 //! shared overloaded `Deref` adjustment on an expression, e.g. `Fork::B.boxed()` or `&*CONST`)
 //! is listed in `Checked::promoted` when
 //! - its operand is promotable: a literal; a path to a `const`, a fn item or a unit or tuple
-//!   ctor; a tuple, array or struct literal (no `..base`) of promotable operands; a call of a
+//!   ctor; an inline `const { .. }` block or `offset_of!(..)` expression; a tuple, array,
+//!   structural record or struct literal (no `..base`) of promotable operands; a call of a
 //!   fn item whose attributes carry `#[rustc_promotable]` ([`TypeAttrs::PROMOTABLE`]), or of a
 //!   tuple ctor, with promotable arguments; a direct field or tuple-field projection of a
 //!   promotable non-union `Freeze`-and-no-drop base (no `Deref` adjustment, e.g. hashbrown's
@@ -402,6 +403,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(false);
                     }
                     work.push(base);
+                }
+                Expr::ConstBlock { .. } => {
+                    // RFC 2920 / Reference "Constant promotion": an inline `const { .. }` block
+                    // desugars to an anonymous `const` item with the enclosing generics in scope,
+                    // so its borrow promotes whenever its type is `Freeze` with no drop glue
+                    // (e.g. `memchr_n`'s `&const { ScanOps::new(f::<S, K>, ..) }`).
+                    let Some(&ty) = self.expr_ty.get(x.ix()) else {
+                        return Ok(false);
+                    };
+                    if !self.freeze_without_drop(ty, ctx)? {
+                        return Ok(false);
+                    }
+                }
+                Expr::OffsetOf { .. } => {}
+                Expr::Record { fields, base: crate::body::StructBase::None } => {
+                    for f in self.body.field_init_list(fields)? {
+                        work.push(f.expr);
+                    }
                 }
                 Expr::Tuple { elems } | Expr::Array { elems } => work.extend_from_slice(self.body.expr_list(elems)?),
                 Expr::Repeat { elem, .. } => work.push(elem),
