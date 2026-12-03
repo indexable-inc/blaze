@@ -53,6 +53,7 @@ pub struct TimerId(pub i32);
 /// replaces libc::SYS_gettid
 #[blaze::noalloc]
 #[blaze::nopanic]
+#[blaze::nonblocking(trusted = "gettid reads current->pid in the kernel and never sleeps or blocks")]
 pub fn gettid() -> i32 {
     // SAFETY: `gettid` takes nothing and cannot fail.
     unsafe { raw::syscall0(numbers::GETTID) as i32 }

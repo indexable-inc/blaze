@@ -693,7 +693,8 @@ fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<
             if let Some(nul) = buf.get_mut(i) {
                 *nul = 0;
             }
-            if let Some(slice) = buf.get(..=i)
+            if let Some(end) = i.checked_add(1)
+                && let Some(slice) = buf.get(..end)
                 && let Ok(sub) = CStr::from_bytes_with_nul(slice)
             {
                 match mkdirat(CWD, Path::new(sub), 0o700) {
@@ -773,7 +774,7 @@ fn make_prefixed_cstr<'a>(buf: &'a mut [u8; 512], prefix: &[u8], name: &[u8]) ->
     copy_bytes(buf.get_mut(..prefix.len())?, prefix);
     copy_bytes(buf.get_mut(prefix.len()..total)?, name);
     *buf.get_mut(total)? = 0;
-    CStr::from_bytes_with_nul(buf.get(..=total)?).ok()
+    CStr::from_bytes_with_nul(buf.get(..total.checked_add(1)?)?).ok()
 }
 
 /// Mirrors every child entry of `src_dir` into `dst_dir` (which must be an existing directory on
@@ -994,11 +995,13 @@ pub fn enter_test_sandbox(
 
     // Snapshot any `keep_ro` paths (at most 6) that live under a masked directory before overmounting.
     let mut saved_ro: [Option<(LocalFd, usize)>; 6] = [None, None, None, None, None, None];
-    for (&path, slot) in keep_ro.iter().zip(saved_ro.iter_mut()) {
+    let mut i = 0usize;
+    while let (Some(&path), Some(slot)) = (keep_ro.get(i), saved_ro.get_mut(i)) {
         if let Some(prefix_len) = masked_prefix_len(path) {
             let tree = open_tree_clone("open_tree keep_ro", path)?;
             *slot = Some((tree, prefix_len));
         }
+        i = i.saturating_add(1);
     }
 
     // When `CARGO_BIN_EXE_*` stubs are exposed, pivot to a private root tmpfs so
@@ -1014,32 +1017,38 @@ pub fn enter_test_sandbox(
     // Mount fresh empty tmpfs over host runtime/temp directories.
     let mut masked_mounted = [false; 4];
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
-    for (&(dir, _), mounted) in MASKED_DIRS.iter().zip(masked_mounted.iter_mut()) {
+    let mut i = 0usize;
+    while let (Some(&(dir, _)), Some(mounted)) = (MASKED_DIRS.get(i), masked_mounted.get_mut(i)) {
         match mount(Some(Path::new(c"tmpfs")), Path::new(dir), Some(Path::new(c"tmpfs")), tmpfs_flags, Some(c"size=16m,mode=0755")) {
             Ok(()) => *mounted = true,
             Err(Errno::NoEnt) | Err(Errno::NotDir) => {}
             Err(errno) => return Err(TestConfineError::Mount { which: "mount tmpfs mask", errno }),
         }
+        i = i.saturating_add(1);
     }
 
     // Re-attach any saved `keep_ro` subtrees inside the fresh tmpfs and lock them read-only.
-    for (&path, slot) in keep_ro.iter().zip(saved_ro.iter_mut()) {
+    let mut i = 0usize;
+    while let (Some(&path), Some(slot)) = (keep_ro.get(i), saved_ro.get_mut(i)) {
         if let Some((tree, prefix_len)) = slot.take() {
             mkdir_under_masked("mkdir keep_ro", path, prefix_len)?;
             move_mount_empty("move_mount keep_ro", &tree, path)?;
             drop(tree);
             mount_setattr_ro("mount_setattr keep_ro ro", path, true)?;
         }
+        i = i.saturating_add(1);
     }
 
     // Create the short, non-colliding `$TMPDIR` mountpoint inside the fresh empty `/tmp` tmpfs.
     mkdir_under_masked("mkdir temp_mount", temp_mount, b"/tmp/".len())?;
 
     // Lock the fresh empty tmpfs masks themselves read-only (non-recursive so `keep_ro` stays).
-    for (&(dir, _), &mounted) in MASKED_DIRS.iter().zip(masked_mounted.iter()) {
+    let mut i = 0usize;
+    while let (Some(&(dir, _)), Some(&mounted)) = (MASKED_DIRS.get(i), masked_mounted.get(i)) {
         if mounted {
             mount_setattr_ro("mount_setattr mask ro", dir, false)?;
         }
+        i = i.saturating_add(1);
     }
 
     // Mount the cloned read-write `$TMPDIR` at `temp_mount`.

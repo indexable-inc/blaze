@@ -140,15 +140,26 @@ impl<'a> Iterator for InotifyEvents<'a> {
     /// The next event. An event that does not fit what is left ends the walk: the kernel
     /// writes whole events.
     fn next(&mut self) -> Option<InotifyEvent<'a>> {
-        let header = self.left.first_chunk::<INOTIFY_EVENT_HEADER>()?;
-        let word = |at: usize| header.get(at..at + 4).and_then(|it| it.first_chunk::<4>()).copied();
-        let watch = i32::from_ne_bytes(word(0)?);
-        let mask = u32::from_ne_bytes(word(4)?);
-        let cookie = u32::from_ne_bytes(word(8)?);
-        let len = u32::from_ne_bytes(word(12)?) as usize;
+        let [
+            w0, w1, w2, w3,
+            m0, m1, m2, m3,
+            c0, c1, c2, c3,
+            l0, l1, l2, l3,
+        ] = *self.left.first_chunk::<INOTIFY_EVENT_HEADER>()?;
+        let watch = i32::from_ne_bytes([w0, w1, w2, w3]);
+        let mask = u32::from_ne_bytes([m0, m1, m2, m3]);
+        let cookie = u32::from_ne_bytes([c0, c1, c2, c3]);
+        let len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
         let end = INOTIFY_EVENT_HEADER.checked_add(len)?;
         let padded = self.left.get(INOTIFY_EVENT_HEADER..end)?;
-        let name = padded.get(..padded.iter().position(|&byte| byte == 0).unwrap_or(padded.len()))?;
+        let mut name_len = 0usize;
+        while let Some(&byte) = padded.get(name_len) {
+            if byte == 0 {
+                break;
+            }
+            name_len = name_len.saturating_add(1);
+        }
+        let name = padded.get(..name_len)?;
         self.left = self.left.get(end..)?;
         Some(InotifyEvent { watch: Watch(watch), mask: InotifyMask::from_bits(mask), cookie, name })
     }

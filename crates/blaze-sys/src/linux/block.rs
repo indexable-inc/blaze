@@ -192,7 +192,10 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     put(b"/queue/", &mut path);
     put(fact.name(), &mut path);
     // `path` ends in its NUL: the buffer was zeros and `put` never writes its last byte.
-    let Ok(text) = core::ffi::CStr::from_bytes_until_nul(&path) else {
+    let Some(slice) = at.checked_add(1).and_then(|end| path.get(..end)) else {
+        return Err(Errno::NameTooLong);
+    };
+    let Ok(text) = core::ffi::CStr::from_bytes_with_nul(slice) else {
         return Err(Errno::NameTooLong);
     };
     let fd: OwnedFd = owned(open_read(text))?;
