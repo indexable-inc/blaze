@@ -2283,3 +2283,393 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
         Err(CadError::Argument { kind: NodeKind::SweepFrames, arg: "frames", .. })
     ));
 }
+
+#[test]
+fn involute_gear_tooth_count_pitch_radius_and_bore() {
+    let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
+    let mut sc = Scratch::new(alloc());
+
+    let teeth = 16u32;
+    let module = Length::mm(2.0);
+    let height = Length::mm(10.0);
+    let bore = Length::mm(4.0);
+
+    let r_pitch = crate::gear_pitch_radius(teeth, module);
+    let r_outer = crate::gear_outer_radius(teeth, module);
+    let r_root = crate::gear_root_radius(teeth, module);
+    assert!((r_pitch.as_mm() - 16.0).abs() < 1e-9);
+    assert!((r_outer.as_mm() - 18.0).abs() < 1e-9);
+    assert!((r_root.as_mm() - 13.5).abs() < 1e-9);
+
+    let gear = g
+        .involute_gear(crate::GearOpts {
+            teeth,
+            module,
+            height,
+            bore: Some(bore),
+            root_fillet: Length::mm(0.4),
+            name: Some("spur16"),
+            ..
+        })
+        .unwrap();
+    let t = compile(&g, gear.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+
+    // Center bore is empty, hub is solid, outside tip radius is empty.
+    assert!(eval_point(&t, Vec3::new(0.0, 0.0, 0.0), &mut sc) > 0.0);
+    assert!(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc) > 0.0);
+    assert!(eval_point(&t, Vec3::new(0.009, 0.0, 0.0), &mut sc) < 0.0);
+    assert!(eval_point(&t, Vec3::new(0.019, 0.0, 0.0), &mut sc) > 0.0);
+    assert!(eval_point(&t, Vec3::new(0.009, 0.0, 0.006), &mut sc) > 0.0);
+
+    // Count exact outside->inside transitions around the pitch circle: must equal `teeth`.
+    let n_ang = 720usize;
+    let rp_m = r_pitch.as_m();
+    let mut prev_in = eval_point(&t, Vec3::new(rp_m, 0.0, 0.0), &mut sc) <= 0.0;
+    let mut transitions = 0u32;
+    for k in 1..=n_ang {
+        let th = 2.0 * core::f64::consts::PI * (k as f64) / (n_ang as f64);
+        let (s, c) = blaze_math::sin_cos(th);
+        let now_in = eval_point(&t, Vec3::new(rp_m * c, rp_m * s, 0.0), &mut sc) <= 0.0;
+        if !prev_in && now_in {
+            transitions += 1;
+        }
+        prev_in = now_in;
+    }
+    assert_eq!(transitions, teeth, "pitch circle must cross exactly {teeth} teeth");
+
+    // Property sweep across several tooth counts (no bore, with and without fillet).
+    for z in [8u32, 12, 20] {
+        let s = g
+            .involute_gear(crate::GearOpts {
+                teeth: z,
+                module: Length::mm(1.5),
+                height: Length::mm(6.0),
+                ..
+            })
+            .unwrap();
+        let tp = compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        assert!(eval_point(&tp, Vec3::ZERO, &mut sc) < 0.0);
+        let rp = crate::gear_pitch_radius(z, Length::mm(1.5)).as_m();
+        let mut p_in = eval_point(&tp, Vec3::new(rp, 0.0, 0.0), &mut sc) <= 0.0;
+        let mut cnt = 0u32;
+        for k in 1..=720 {
+            let th = 2.0 * core::f64::consts::PI * (k as f64) / 720.0;
+            let (sn, cs) = blaze_math::sin_cos(th);
+            let cur_in = eval_point(&tp, Vec3::new(rp * cs, rp * sn, 0.0), &mut sc) <= 0.0;
+            if !p_in && cur_in {
+                cnt += 1;
+            }
+            p_in = cur_in;
+        }
+        assert_eq!(cnt, z);
+    }
+
+    // Invalid parameters rejected with typed errors.
+    assert!(matches!(
+        g.involute_gear(crate::GearOpts { teeth: 3, module, height, .. }),
+        Err(CadError::Argument { kind: NodeKind::Gear, arg: "teeth", .. })
+    ));
+    assert!(matches!(
+        g.involute_gear(crate::GearOpts { teeth, module, height, bore: Some(r_root), .. }),
+        Err(CadError::Argument { kind: NodeKind::Gear, arg: "bore", .. })
+    ));
+}
+
+#[test]
+fn helical_thread_pitch_periodicity_and_lead_chamfer() {
+    let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
+    let mut sc = Scratch::new(alloc());
+
+    let minor_r = Length::mm(4.0);
+    let major_r = Length::mm(5.0);
+    let pitch = Length::mm(2.0);
+    let turns = 5.0;
+
+    let thread = g
+        .helical_thread(crate::ThreadOpts {
+            minor_r,
+            major_r,
+            pitch,
+            turns,
+            profile: crate::ThreadProfile::IsoMetric60,
+            name: Some("m10x2"),
+            ..
+        })
+        .unwrap();
+    let t = compile(&g, thread.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+
+    // Core inside, outside major radius outside.
+    assert!(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc) < 0.0);
+    assert!(eval_point(&t, Vec3::new(0.006, 0.0, 0.0), &mut sc) > 0.0);
+
+    // Exact axial pitch periodicity away from end caps.
+    let pitch_m = pitch.as_m();
+    for ang_deg in [0.0f64, 45.0, 120.0, 235.0] {
+        let (s, c) = blaze_math::sin_cos(ang_deg.to_radians());
+        let r = 0.0046;
+        let v0 = eval_point(&t, Vec3::new(r * c, r * s, -pitch_m), &mut sc);
+        let v1 = eval_point(&t, Vec3::new(r * c, r * s, 0.0), &mut sc);
+        let v2 = eval_point(&t, Vec3::new(r * c, r * s, pitch_m), &mut sc);
+        assert!((v0 - v1).abs() < 1e-6, "pitch periodicity mismatch: {v0} vs {v1}");
+        assert!((v1 - v2).abs() < 1e-6, "pitch periodicity mismatch: {v1} vs {v2}");
+    }
+
+    // Half-pitch rotation symmetry: (theta, z) == (theta + pi, z + pitch/2).
+    let va = eval_point(&t, Vec3::new(0.0047, 0.0, 0.0), &mut sc);
+    let vb = eval_point(&t, Vec3::new(-0.0047, 0.0, 0.5 * pitch_m), &mut sc);
+    assert!((va - vb).abs() < 1e-6, "helical half-turn phase mismatch: {va} vs {vb}");
+
+    // Trapezoidal profile with lead chamfer removes outer crest corner at ends.
+    let trap = g
+        .helical_thread(crate::ThreadOpts {
+            minor_r,
+            major_r,
+            pitch,
+            turns,
+            lead_chamfer: Length::mm(0.8),
+            profile: crate::ThreadProfile::Trapezoidal,
+            ..
+        })
+        .unwrap();
+    let t_trap = compile(&g, trap.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    // At z = +half_h - 0.05 mm, the chamfered outer radius is ~4.25 mm, so r = 4.9 mm is outside.
+    assert!(eval_point(&t_trap, Vec3::new(0.0049, 0.0, 0.00495), &mut sc) > 0.0);
+    assert!(eval_point(&t_trap, Vec3::new(0.002, 0.0, 0.0), &mut sc) < 0.0);
+
+    // Validation.
+    assert!(matches!(
+        g.helical_thread(crate::ThreadOpts { minor_r: major_r, major_r: minor_r, pitch, turns, .. }),
+        Err(CadError::Argument { kind: NodeKind::Thread, arg: "major_r", .. })
+    ));
+}
+
+#[test]
+fn extrude_profile_with_holes_multi_hole() {
+    let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
+    let mut sc = Scratch::new(alloc());
+
+    let hole_left = [
+        [Length::mm(-18.0), Length::mm(-6.0)],
+        [Length::mm(-10.0), Length::mm(-6.0)],
+        [Length::mm(-10.0), Length::mm(6.0)],
+        [Length::mm(-18.0), Length::mm(6.0)],
+    ];
+    let hole_right = [
+        [Length::mm(10.0), Length::mm(-6.0)],
+        [Length::mm(18.0), Length::mm(-6.0)],
+        [Length::mm(18.0), Length::mm(6.0)],
+        [Length::mm(10.0), Length::mm(6.0)],
+    ];
+    let holes = [
+        Profile::Circle { radius: Length::mm(5.0) },
+        Profile::Polygon { points: &hole_left },
+        Profile::Polygon { points: &hole_right },
+    ];
+    let plate = g
+        .extrude_profile_with_holes(
+            crate::ProfileWithHoles {
+                outer: Profile::RoundedRect {
+                    width: Length::mm(60.0),
+                    height: Length::mm(30.0),
+                    radius: Length::mm(4.0),
+                },
+                holes: &holes,
+            },
+            crate::ExtrudeOpts { height: Length::mm(8.0), name: Some("bracket"), .. },
+        )
+        .unwrap();
+    let t = compile(&g, plate.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+
+    // Solid web points inside; all 3 holes strictly outside throughout z including near caps.
+    for z in [-0.0039, 0.0, 0.0039] {
+        assert!(eval_point(&t, Vec3::new(0.0, 0.010, z), &mut sc) < 0.0);
+        assert!(eval_point(&t, Vec3::new(-0.024, 0.0, z), &mut sc) < 0.0);
+        assert!(eval_point(&t, Vec3::new(0.0, 0.0, z), &mut sc) > 0.0);
+        assert!(eval_point(&t, Vec3::new(-0.014, 0.0, z), &mut sc) > 0.0);
+        assert!(eval_point(&t, Vec3::new(0.014, 0.0, z), &mut sc) > 0.0);
+    }
+}
+
+#[test]
+fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
+    let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
+    let mut sc = Scratch::new(alloc());
+
+    // Exact rational quadratic NURBS quarter circle of radius 25 mm.
+    let r = 25.0;
+    let ctrl_arc = [
+        [Length::mm(r), Length::ZERO, Length::ZERO],
+        [Length::mm(r), Length::mm(r), Length::ZERO],
+        [Length::ZERO, Length::mm(r), Length::ZERO],
+    ];
+    let w_arc = [1.0, core::f64::consts::FRAC_1_SQRT_2, 1.0];
+    let k_arc = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let arc = crate::NurbsCurve3 {
+        degree: 2,
+        control_points: &ctrl_arc,
+        weights: &w_arc,
+        knots: &k_arc,
+    };
+
+    // Endpoint interpolation.
+    let p0 = arc.eval(0.0).unwrap();
+    let p1 = arc.eval(1.0).unwrap();
+    assert!((p0 - Vec3::new(0.025, 0.0, 0.0)).length() < 1e-12);
+    assert!((p1 - Vec3::new(0.0, 0.025, 0.0)).length() < 1e-12);
+
+    // Partition of unity, non-negativity, exact radius, and analytical derivative check.
+    for i in 0..=20 {
+        let u = (i as f64) / 20.0;
+        let (_, basis) = arc.eval_basis(u).unwrap();
+        let sum: f64 = basis[..=2].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-12, "partition of unity failed: {sum}");
+        for &b in &basis[..=2] {
+            assert!(b >= -1e-15);
+        }
+        let (pt, dp) = arc.eval_and_derivative(u).unwrap();
+        assert!((pt.length() - 0.025).abs() < 1e-12, "rational NURBS circle drift: {}", pt.length());
+        if i > 0 && i < 20 {
+            let h = 1e-6;
+            let fd = (arc.eval(u + h).unwrap() - arc.eval(u - h).unwrap()) * (0.5 / h);
+            assert!((dp - fd).length() < 1e-6, "derivative mismatch at u={u}");
+        }
+    }
+
+    // 3D cubic NURBS feeding `sweep_frames` via Bishop frames.
+    let ctrl3 = [
+        [Length::mm(0.0), Length::mm(0.0), Length::mm(0.0)],
+        [Length::mm(10.0), Length::mm(12.0), Length::mm(15.0)],
+        [Length::mm(22.0), Length::mm(-8.0), Length::mm(30.0)],
+        [Length::mm(30.0), Length::mm(4.0), Length::mm(45.0)],
+        [Length::mm(40.0), Length::mm(10.0), Length::mm(60.0)],
+    ];
+    let w3 = [1.0, 1.5, 0.8, 1.2, 1.0];
+    let k3 = crate::clamped_uniform_knots(ctrl3.len(), 3, alloc()).unwrap();
+    let curve = crate::NurbsCurve3 {
+        degree: 3,
+        control_points: &ctrl3,
+        weights: &w3,
+        knots: &k3,
+    };
+    let frames = curve
+        .sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())
+        .unwrap();
+    assert_eq!(frames.len(), 10);
+    for fr in &frames {
+        let t_v = Vec3::from_array(fr.tangent);
+        let n_v = Vec3::from_array(fr.normal);
+        assert!((t_v.length() - 1.0).abs() < 1e-9);
+        assert!((n_v.length() - 1.0).abs() < 1e-9);
+        assert!(t_v.dot(n_v).abs() < 1e-9);
+    }
+    let swept = g
+        .sweep_frames(SweepFramesOpts {
+            frames: &frames,
+            section: SweepCrossSection::Circular,
+            ..
+        })
+        .unwrap();
+    let ts = compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&ts, curve.eval(0.5).unwrap(), &mut sc) < 0.0);
+
+    // Feed `sample_guide_rail` into `guided_loft`.
+    let rail_pts = curve.sample_guide_rail(6, 0, alloc()).unwrap();
+    let prof_c = g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(8.0) }, .. }).unwrap();
+    let stations = [
+        GuidedStation { z: Length::mm(0.0), profile: prof_c, .. },
+        GuidedStation { z: Length::mm(60.0), profile: prof_c, .. },
+    ];
+    let loft = g
+        .guided_loft(GuidedLoftOpts {
+            stations: &stations,
+            center_x_rail: Some(GuideRail { points: &rail_pts }),
+            ..
+        })
+        .unwrap();
+    let tl = compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let mid_p = curve.eval(0.5).unwrap();
+    assert!(eval_point(&tl, Vec3::new(mid_p.x, 0.0, mid_p.z), &mut sc) < 0.0);
+
+    // Cubic Bezier3 endpoints + Bishop sweep.
+    let bez = crate::BezierCurve3 {
+        p0: [Length::mm(0.0), Length::mm(0.0), Length::mm(0.0)],
+        p1: [Length::mm(10.0), Length::mm(15.0), Length::mm(5.0)],
+        p2: [Length::mm(20.0), Length::mm(-10.0), Length::mm(15.0)],
+        p3: [Length::mm(30.0), Length::mm(0.0), Length::mm(20.0)],
+    };
+    assert!((bez.eval(0.0) - Vec3::ZERO).length() < 1e-12);
+    assert!((bez.eval(1.0) - Vec3::new(0.030, 0.0, 0.020)).length() < 1e-12);
+    let bframes = bez
+        .sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())
+        .unwrap();
+    let bswept = g.sweep_frames(SweepFramesOpts { frames: &bframes, .. }).unwrap();
+    let tb = compile(&g, bswept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&tb, bez.eval(0.5), &mut sc) < 0.0);
+}
+
+#[test]
+fn text3d_watertight_emboss_and_engrave() {
+    let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
+    let mut sc = Scratch::new(alloc());
+
+    let label = g
+        .text3d(crate::Text3dOpts {
+            text: "BLAZE-09!",
+            height: Length::mm(10.0),
+            depth: Length::mm(2.0),
+            name: Some("serial"),
+            ..
+        })
+        .unwrap();
+    let t = compile(&g, label.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let b = t.aabb();
+    assert!(b.hi.z <= 0.001 + 1e-6 && b.lo.z >= -0.001 - 1e-6);
+    assert!(b.hi.x > 0.02 && b.lo.x < -0.02);
+
+    // Points well outside z caps are strictly outside.
+    assert!(eval_point(&t, Vec3::new(0.0, 0.0, 0.003), &mut sc) > 0.0);
+    assert!(eval_point(&t, Vec3::new(0.0, 0.0, -0.003), &mut sc) > 0.0);
+
+    // Single glyph "I" centered at origin has vertical centerline stroke at x = 0, y = 0, z = 0.
+    let glyph_i = g
+        .text3d(crate::Text3dOpts {
+            text: "I",
+            height: Length::mm(10.0),
+            depth: Length::mm(2.0),
+            ..
+        })
+        .unwrap();
+    let ti = compile(&g, glyph_i.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0), &mut sc) < 0.0);
+    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0009), &mut sc) < 0.0);
+    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0011), &mut sc) > 0.0);
+    check_box_contains_samples(&ti, &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)), &mut sc);
+
+    // Emboss and engrave onto a plate cleanly.
+    let plate = g
+        .cuboid(BoxOpts {
+            size: [Length::mm(30.0), Length::mm(16.0), Length::mm(4.0)],
+            ..
+        })
+        .unwrap();
+    let raised = g
+        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(2.5)))
+        .unwrap();
+    let embossed = g.union(plate, raised).unwrap();
+    let te = compile(&g, embossed.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&te, Vec3::new(0.0, 0.0, 0.003), &mut sc) < 0.0);
+
+    let recessed = g
+        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(1.5)))
+        .unwrap();
+    let engraved = g.difference(plate, recessed).unwrap();
+    let tg = compile(&g, engraved.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&tg, Vec3::new(0.0, 0.0, 0.0018), &mut sc) > 0.0);
+    assert!(eval_point(&tg, Vec3::new(0.0, 0.0, -0.001), &mut sc) < 0.0);
+
+    // Reject empty / whitespace-only strings.
+    assert!(matches!(
+        g.text3d(crate::Text3dOpts { text: "   ", height: Length::mm(10.0), depth: Length::mm(2.0), .. }),
+        Err(CadError::Argument { kind: NodeKind::Text3d, arg: "text", .. })
+    ));
+}
