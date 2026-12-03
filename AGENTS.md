@@ -77,7 +77,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
 
 ### Speed and tracing (skill `perf-and-tracing`)
-- **16. slow-is-p0-traced**: Slow/large is P0: trace & fix at root; quote cold vs warm vs incremental + core count.
+- **16. slow-is-p0-traced**: Slow/large is P0: trace, challenge wrong arch/primitives first; quote cold vs warm vs inc + cores.
 - **88. sharpen-your-tools**: Shrink the feedback loop first (ms > seconds > minutes) — even via rearchitecture — before grinding.
 
 ### Evidence and debugging (skill `debugging`)
@@ -87,7 +87,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
 - **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
-- **62. sota-first**: LLM era = infinite time: build true SOTA on latest specs/APIs in one sweep; no lag; 2-fix stop.
+- **62. sota-first**: Before optimizing, question & replace flawed arch/primitives; SOTA in 1 sweep (latest); 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
