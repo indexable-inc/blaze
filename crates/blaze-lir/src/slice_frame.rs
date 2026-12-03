@@ -36,6 +36,7 @@ use blaze_ids::{
     ContentId, Domain,
     key::{Field as KeyField, KeyWriter},
 };
+use blaze_own::FixedVec;
 
 use crate::{
     Ty,
@@ -80,10 +81,39 @@ pub const CAP_KV: u32 = 1 << 5;
 pub const CAP_BLOCK_VOLUME: u32 = 1 << 6;
 pub const CAP_GPU: u32 = 1 << 7;
 pub const CAP_GPU_RAY_TRACING: u32 = 1 << 8;
+/// Typed actor inbox capability (`using inbox: Inbox<M>`).
+pub const CAP_INBOX: u32 = 1 << 9;
+/// Deterministic virtual/coarse host timer capability (`using timer: Timer`).
+pub const CAP_TIMER: u32 = 1 << 10;
+/// Passive non-cancelling multi-input wait-set capability (`using wait: WaitSet`).
+pub const CAP_WAIT_SET: u32 = 1 << 11;
+
+/// Tool attribute name marking a structured zero-disconnect hot-reload loop safepoint.
+pub const HOT_LOOP_ATTR_NAME: &str = "blaze::hot_loop";
+/// Maximum UTF-8 byte length of a persistent state field name in [`StateFieldDesc`].
+pub const MAX_FIELD_NAME_LEN: usize = 64;
+/// Bounded maximum number of persistent fields in one [`HotSafepointRecord`] (rule 18).
+pub const MAX_SAFEPOINT_FIELDS: usize = 64;
+/// Bounded maximum number of hot-reload safepoints in one [`HotSafepointTable`] (rule 18).
+pub const MAX_HOT_SAFEPOINTS: usize = 32;
+/// Schema version of [`HotSafepointTable`].
+pub const SAFEPOINT_TABLE_VERSION: u32 = 1;
+/// Schema version of [`HotSafepointRecord`]'s persistent state hash.
+pub const SAFEPOINT_SCHEMA_VERSION: u32 = 1;
 
 static SLICE_FRAME_LAYOUT_DOMAIN: Domain = Domain::new("blaze serverless slice frame layout v1");
 static ENTRY_SYMBOL_DOMAIN: Domain = Domain::new("blaze serverless entry symbol v1");
 static CAPABILITY_MANIFEST_DOMAIN: Domain = Domain::new("blaze serverless capability manifest v1");
+static INBOX_MSG_TYPE_DOMAIN: Domain = Domain::new("blaze serverless inbox msg type v1");
+static HOT_SAFEPOINT_SCHEMA_DOMAIN: Domain = Domain::new("blaze serverless hot safepoint schema v1");
+static HOT_SAFEPOINT_ID_DOMAIN: Domain = Domain::new("blaze serverless hot safepoint id v1");
+static HOT_SAFEPOINT_TABLE_DOMAIN: Domain = Domain::new("blaze serverless hot safepoint table v1");
+
+/// Returns `true` iff `attr_name` names the `#[blaze::hot_loop]` safepoint attribute.
+#[inline]
+pub fn is_hot_loop_attr(attr_name: &str) -> bool {
+    attr_name == HOT_LOOP_ATTR_NAME || attr_name == "hot_loop"
+}
 
 /// Rounds `value` up to the next multiple of `align` (which must be a non-zero power of two),
 /// returning `None` on `u32` overflow or non-power-of-two `align`.
@@ -413,12 +443,42 @@ pub enum UsingCapDecl {
     Gpu,
     /// Managed GPU hardware ray-tracing capability (`using rt: GpuRayTracing`).
     GpuRayTracing,
+    /// Typed actor message inbox (`using inbox: Inbox<M>`), keyed by `M`'s canonical type digest.
+    Inbox { msg_type_digest: ContentId },
+    /// Deterministic virtual/coarse host timer (`using timer: Timer`; never a raw cycle counter).
+    Timer,
+    /// Passive non-cancelling multi-input wait-set (`using wait: WaitSet`; replaces destructive `select!`).
+    WaitSet,
     /// Forbidden ambient host filesystem capability (`using fs: Fs`) — always refused loudly.
     Fs,
     /// Forbidden ambient OS threads / shared-memory concurrency (`using threads: RawThreads`) — always refused loudly.
     RawThreads,
     /// Forbidden ambient high-resolution wall/cycle clock (`using clock: RawClock`) — always refused loudly.
     RawClock,
+}
+
+impl UsingCapDecl {
+    /// Builds [`UsingCapDecl::Inbox`] from a canonical message type path (e.g. `"WorldMsg"`).
+    ///
+    /// Passing an empty string produces a zero digest, which [`extract_manifest_from_using`]
+    /// loudly rejects with [`ManifestError::EmptyInboxMessageType`].
+    pub fn inbox(msg_type_name: &str) -> Self {
+        if msg_type_name.is_empty() {
+            return Self::Inbox {
+                msg_type_digest: ContentId([0u8; 32]),
+            };
+        }
+        Self::Inbox {
+            msg_type_digest: inbox_msg_type_digest(msg_type_name),
+        }
+    }
+}
+
+/// Computes the deterministic BLAKE3 type digest for an `Inbox<M>` message type name.
+pub fn inbox_msg_type_digest(msg_type_name: &str) -> ContentId {
+    let mut w = KeyWriter::new(&INBOX_MSG_TYPE_DOMAIN);
+    w.field(KeyField::new(0), msg_type_name);
+    w.finish()
 }
 
 /// Canonical kind of an allowed serverless capability, reported on duplicate declarations.
@@ -433,6 +493,9 @@ pub enum CapabilityKind {
     BlockVolume,
     Gpu,
     GpuRayTracing,
+    Inbox,
+    Timer,
+    WaitSet,
 }
 
 /// Ambient capability forbidden in multi-tenant serverless `fn main() using ...` declarations.
@@ -456,6 +519,8 @@ pub enum ManifestError {
     InvalidTcpListenPort { port: u16 },
     /// `BlockVolume { max_blocks: 0 }` is forbidden — block storage requires a positive block ceiling.
     ZeroBlockVolumeCapacity,
+    /// `Inbox { msg_type_digest }` has an all-zero (missing) message type identity.
+    EmptyInboxMessageType,
     /// A forbidden ambient host capability (`Fs`, `RawThreads`, or `RawClock`) was requested.
     ForbiddenAmbientCapability { cap: ForbiddenAmbientCap },
 }
@@ -474,6 +539,8 @@ pub struct TenantCapabilityManifest {
     pub tcp_listen_port: Option<u16>,
     /// Non-zero maximum block count when [`CAP_BLOCK_VOLUME`] is set.
     pub block_volume_max_blocks: Option<u64>,
+    /// Canonical BLAKE3 message type digest when [`CAP_INBOX`] (`Inbox<M>`) is set.
+    pub inbox_msg_type_digest: Option<ContentId>,
     /// Opt-in 3-tier Spectre hardening policy bound into the manifest.
     pub spectre_policy: SpectrePolicy,
     /// Deterministic BLAKE3 digest covering version, entry symbol, capability bitmask,
@@ -533,6 +600,21 @@ impl TenantCapabilityManifest {
         self.has_caps(CAP_GPU_RAY_TRACING)
     }
 
+    #[inline]
+    pub const fn has_inbox(&self) -> bool {
+        self.has_caps(CAP_INBOX)
+    }
+
+    #[inline]
+    pub const fn has_timer(&self) -> bool {
+        self.has_caps(CAP_TIMER)
+    }
+
+    #[inline]
+    pub const fn has_wait_set(&self) -> bool {
+        self.has_caps(CAP_WAIT_SET)
+    }
+
     /// Number of distinct declared capabilities in this manifest.
     #[inline]
     pub const fn capability_count(&self) -> u32 {
@@ -556,8 +638,8 @@ impl TenantCapabilityManifest {
 ///
 /// The resulting manifest and [`TenantCapabilityManifest::manifest_digest`] are independent of
 /// declaration order in `decls`, while loudly refusing duplicate capabilities, `TcpListen { port: 0 }`,
-/// `BlockVolume { max_blocks: 0 }`, invalid entry symbols, or forbidden ambient capabilities
-/// (`Fs`, `RawThreads`, `RawClock`).
+/// `BlockVolume { max_blocks: 0 }`, empty `Inbox` message types, invalid entry symbols, or forbidden
+/// ambient capabilities (`Fs`, `RawThreads`, `RawClock`).
 pub fn extract_manifest_from_using(
     entry_symbol: &str,
     decls: &[UsingCapDecl],
@@ -573,6 +655,7 @@ pub fn extract_manifest_from_using(
     let mut capability_mask: u32 = 0;
     let mut tcp_listen_port: Option<u16> = None;
     let mut block_volume_max_blocks: Option<u64> = None;
+    let mut inbox_msg_type_digest: Option<ContentId> = None;
 
     for &decl in decls {
         let (bit, kind) = match decl {
@@ -607,6 +690,20 @@ pub fn extract_manifest_from_using(
             }
             UsingCapDecl::Gpu => (CAP_GPU, CapabilityKind::Gpu),
             UsingCapDecl::GpuRayTracing => (CAP_GPU_RAY_TRACING, CapabilityKind::GpuRayTracing),
+            UsingCapDecl::Inbox { msg_type_digest } => {
+                if msg_type_digest == ContentId([0u8; 32]) {
+                    return Err(ManifestError::EmptyInboxMessageType);
+                }
+                if (capability_mask & CAP_INBOX) != 0 {
+                    return Err(ManifestError::DuplicateCapability {
+                        kind: CapabilityKind::Inbox,
+                    });
+                }
+                inbox_msg_type_digest = Some(msg_type_digest);
+                (CAP_INBOX, CapabilityKind::Inbox)
+            }
+            UsingCapDecl::Timer => (CAP_TIMER, CapabilityKind::Timer),
+            UsingCapDecl::WaitSet => (CAP_WAIT_SET, CapabilityKind::WaitSet),
             UsingCapDecl::Fs => {
                 return Err(ManifestError::ForbiddenAmbientCapability {
                     cap: ForbiddenAmbientCap::Fs,
@@ -637,6 +734,7 @@ pub fn extract_manifest_from_using(
         capability_mask,
         tcp_listen_port,
         block_volume_max_blocks,
+        inbox_msg_type_digest,
         spectre,
     );
 
@@ -646,6 +744,7 @@ pub fn extract_manifest_from_using(
         capability_mask,
         tcp_listen_port,
         block_volume_max_blocks,
+        inbox_msg_type_digest,
         spectre_policy: spectre,
         manifest_digest,
     })
@@ -663,6 +762,7 @@ fn compute_manifest_digest(
     capability_mask: u32,
     tcp_listen_port: Option<u16>,
     block_volume_max_blocks: Option<u64>,
+    inbox_msg_type_digest: Option<ContentId>,
     spectre_policy: SpectrePolicy,
 ) -> ContentId {
     let spectre_byte: u8 = match spectre_policy {
@@ -677,7 +777,615 @@ fn compute_manifest_digest(
         .field(KeyField::new(3), &capability_mask)
         .field(KeyField::new(4), &tcp_listen_port)
         .field(KeyField::new(5), &block_volume_max_blocks)
-        .field(KeyField::new(6), &spectre_byte);
+        .field(KeyField::new(6), &spectre_byte)
+        .field(KeyField::new(7), &inbox_msg_type_digest);
+    w.finish()
+}
+
+// ============================================================================
+// Structured `#[blaze::hot_loop]` Safepoints & Compile-Time Soundness Proof
+// ============================================================================
+
+/// Distinguishes a structured loop-top hot-reload safepoint (`#[blaze::hot_loop]`) from an
+/// arbitrary mid-function `.do` suspension step.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SuspendKind {
+    /// Loop-top hot-reload safepoint (`#[blaze::hot_loop]`): state is strictly relocatable
+    /// persistent schema fields with zero host stack borrows, zero in-flight linear resources,
+    /// and zero nested cancelling `select!` sub-futures.
+    HotLoopTop,
+    /// Ordinary mid-function `.do` suspension point (not a valid live hot-reload boundary).
+    LinearStep,
+}
+
+/// Canonical schema type tag for a persistent field in a [`HotSafepointRecord`].
+///
+/// Tags `1..=5` match `blaze-server/crates/host-core/src/schema.rs::FieldType` bit-for-bit
+/// so live V1 -> V2 `TenantMemorySlice` migrations map directly with zero glue.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateFieldTypeTag {
+    U64,
+    I64,
+    U32,
+    Bool,
+    Bytes32,
+    I32,
+    U16,
+    U8,
+    F32,
+    F64,
+    /// Relocatable 32-bit slice-relative pointer (`RelPtr(u32)`) into persistent tenant heap.
+    RelPtr,
+    /// Fixed-size inline persistent byte array (`len > 0`).
+    FixedBytes { len: u32 },
+}
+
+impl StateFieldTypeTag {
+    /// Stable wire discriminant matching `blaze-server`'s `FieldType::tag` for `1..=5`.
+    #[inline]
+    pub const fn tag_id(self) -> u8 {
+        match self {
+            Self::U64 => 1,
+            Self::I64 => 2,
+            Self::U32 => 3,
+            Self::Bool => 4,
+            Self::Bytes32 => 5,
+            Self::I32 => 6,
+            Self::U16 => 7,
+            Self::U8 => 8,
+            Self::F32 => 9,
+            Self::F64 => 10,
+            Self::RelPtr => 11,
+            Self::FixedBytes { .. } => 12,
+        }
+    }
+
+    /// Exact byte size required for a field of this type.
+    #[inline]
+    pub const fn expected_size(self) -> u32 {
+        match self {
+            Self::U64 | Self::I64 | Self::F64 => 8,
+            Self::U32 | Self::I32 | Self::F32 | Self::RelPtr => 4,
+            Self::U16 => 2,
+            Self::Bool | Self::U8 => 1,
+            Self::Bytes32 => 32,
+            Self::FixedBytes { len } => len,
+        }
+    }
+
+    /// Minimum alignment in bytes required for a field of this type.
+    #[inline]
+    pub const fn min_align(self) -> u32 {
+        match self {
+            Self::U64 | Self::I64 | Self::F64 => 8,
+            Self::U32 | Self::I32 | Self::F32 | Self::RelPtr => 4,
+            Self::U16 => 2,
+            Self::Bool | Self::U8 | Self::Bytes32 | Self::FixedBytes { .. } => 1,
+        }
+    }
+
+    #[inline]
+    const fn fixed_len_meta(self) -> u32 {
+        match self {
+            Self::FixedBytes { len } => len,
+            _ => 0,
+        }
+    }
+}
+
+/// Inline bounded UTF-8 identifier for a persistent safepoint field name (0 heap allocations).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FieldName {
+    bytes: [u8; MAX_FIELD_NAME_LEN],
+    len: u8,
+}
+
+impl FieldName {
+    /// Constructs a validated persistent field name (non-empty ASCII identifier `<= 64` bytes).
+    pub fn new(name: &str) -> Result<Self, HotSafepointError> {
+        let raw = name.as_bytes();
+        if raw.is_empty() {
+            return Err(HotSafepointError::EmptyFieldName);
+        }
+        if raw.len() > MAX_FIELD_NAME_LEN {
+            return Err(HotSafepointError::FieldNameTooLong {
+                actual: raw.len(),
+                max: MAX_FIELD_NAME_LEN,
+            });
+        }
+        if !raw
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return Err(HotSafepointError::InvalidFieldName);
+        }
+        let mut bytes = [0u8; MAX_FIELD_NAME_LEN];
+        bytes[..raw.len()].copy_from_slice(raw);
+        let len = u8::try_from(raw.len()).unwrap_or(0);
+        Ok(Self { bytes, len })
+    }
+
+    /// Returns this field name as a borrowed `&str`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let n = usize::from(self.len);
+        core::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+    }
+}
+
+/// Persistent state field descriptor emitted inside [`HotSafepointRecord::fields`] so
+/// `blaze-server`'s `StateSchema` V1 -> V2 migrator can relocate live `TenantMemorySlice` state
+/// automatically across zero-disconnect hot-reloads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StateFieldDesc {
+    pub name: FieldName,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub type_tag: StateFieldTypeTag,
+}
+
+/// Classification of one value live across a `#[blaze::hot_loop]` iteration boundary.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SafepointLiveKind {
+    /// Clean persistent relocatable state field (scalar, `RelPtr`, or fixed persistent bytes).
+    PersistentField(StateFieldDesc),
+    /// Forbidden raw pointer or borrowed reference into ephemeral host stack/frame memory.
+    HostStackRef { local_id: u32 },
+    /// Forbidden unconsumed linear kernel/IO resource (e.g. an in-flight `io_uring` leased buffer).
+    InFlightLinearResource { resource_id: u32 },
+    /// Forbidden nested destructive `select!` sub-future (multi-input waiting must use `Inbox<M>`
+    /// or passive non-cancelling `WaitSet`).
+    NestedCancellingSelect { branch_count: u16 },
+}
+
+/// Candidate loop-top safepoint lowered from `#[blaze::hot_loop]` prior to soundness verification.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HotLoopSafepoint<'a> {
+    /// Item-relative function symbol (e.g. `"world_shard::run"` — never a machine path).
+    pub fn_symbol: &'a str,
+    /// Zero-based loop ordinal inside `fn_symbol`.
+    pub loop_ordinal: u32,
+    /// Kind of suspension point; [`verify_hot_safepoint_sound`] requires [`SuspendKind::HotLoopTop`].
+    pub suspend_kind: SuspendKind,
+    /// Total persistent state byte size across iterations.
+    pub state_bytes: u32,
+    /// Alignment in bytes of the persistent state (power of two).
+    pub state_align: u32,
+    /// Every value live across the loop iteration boundary.
+    pub live_across: &'a [SafepointLiveKind],
+}
+
+/// Typed refusal returned by [`verify_hot_safepoint_sound`] and [`build_hot_safepoint_table`]
+/// (rule 3 `no-fallback`, rule 73 type/compiler check before prose).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotSafepointError {
+    /// Function symbol is empty.
+    EmptyFunctionSymbol,
+    /// Function symbol contains whitespace or non-graphic ASCII / non-ASCII bytes.
+    InvalidFunctionSymbol,
+    /// Safepoint is a mid-function [`SuspendKind::LinearStep`] instead of [`SuspendKind::HotLoopTop`].
+    NotHotLoopTop { loop_ordinal: u32 },
+    /// `state_align` is zero or not a power of two.
+    InvalidStateAlignment { state_align: u32 },
+    /// `state_bytes` is not a multiple of `state_align`.
+    UnalignedStateSize { state_bytes: u32, state_align: u32 },
+    /// Persistent field name is empty.
+    EmptyFieldName,
+    /// Persistent field name exceeds [`MAX_FIELD_NAME_LEN`].
+    FieldNameTooLong { actual: usize, max: usize },
+    /// Persistent field name contains non-identifier characters.
+    InvalidFieldName,
+    /// Duplicate persistent field name inside the same safepoint.
+    DuplicateFieldName { name: FieldName },
+    /// Field size/alignment disagrees with its [`StateFieldTypeTag`] or is unaligned.
+    InvalidFieldLayout { name: FieldName, offset: u32, size: u32, align: u32 },
+    /// Field `[offset .. offset + size)` extends past `state_bytes`.
+    FieldOutOfBounds { name: FieldName, offset: u32, size: u32, state_bytes: u32 },
+    /// Two persistent fields overlap in byte range inside the safepoint state.
+    OverlappingFields { first: FieldName, second: FieldName },
+    /// Safepoint exceeds the bounded field cap [`MAX_SAFEPOINT_FIELDS`].
+    TooManyFields { max: usize },
+    /// Live-across-iteration frame carries a raw pointer or host stack borrow.
+    HostStackRefAcrossSafepoint { local_id: u32 },
+    /// Live-across-iteration frame carries an unconsumed linear kernel/IO resource (e.g. `io_uring` buffer).
+    InFlightLinearResourceAcrossSafepoint { resource_id: u32 },
+    /// Live-across-iteration frame carries a nested destructive `select!` sub-future.
+    NestedCancellingSelectAcrossSafepoint { branch_count: u16 },
+    /// Compiled artifact exceeds the bounded safepoint table cap [`MAX_HOT_SAFEPOINTS`].
+    TooManySafepoints { max: usize },
+    /// Two verified safepoints in the same table collided on the same `safepoint_id`.
+    DuplicateSafepointId { safepoint_id: u32 },
+}
+
+/// Deterministic compiled metadata record for one verified `#[blaze::hot_loop]` safepoint
+/// (0 stored allocators).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HotSafepointRecord {
+    /// Stable content-derived 32-bit safepoint identifier.
+    pub safepoint_id: u32,
+    /// BLAKE3 schema digest over ordered persistent field names, types, offsets, sizes, and alignments.
+    pub state_schema_hash: [u8; 32],
+    /// Total persistent state size in bytes.
+    pub state_bytes: u32,
+    /// Persistent state alignment in bytes.
+    pub state_align: u32,
+    /// Ordered persistent state field descriptors for automatic V1 -> V2 `TenantMemorySlice` migration.
+    pub fields: FixedVec<StateFieldDesc, MAX_SAFEPOINT_FIELDS>,
+}
+
+impl HotSafepointRecord {
+    /// Looks up a persistent field descriptor by exact name.
+    pub fn field_by_name(&self, name: &str) -> Option<&StateFieldDesc> {
+        self.fields.iter().find(|f| f.name.as_str() == name)
+    }
+}
+
+/// Rule-74 proof token certifying that a `#[blaze::hot_loop]` safepoint is sound for
+/// zero-disconnect live hot-reload.
+///
+/// Only constructible via [`verify_hot_safepoint_sound`] and consumed by
+/// [`build_hot_safepoint_table`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedHotSafepoint {
+    record: HotSafepointRecord,
+}
+
+impl VerifiedHotSafepoint {
+    /// Borrows the verified safepoint record.
+    #[inline]
+    pub fn record(&self) -> &HotSafepointRecord {
+        &self.record
+    }
+
+    /// Consumes the proof token, returning its deterministic [`HotSafepointRecord`].
+    #[inline]
+    pub fn into_record(self) -> HotSafepointRecord {
+        self.record
+    }
+
+    #[inline]
+    pub const fn safepoint_id(&self) -> u32 {
+        self.record.safepoint_id
+    }
+
+    #[inline]
+    pub const fn state_schema_hash(&self) -> [u8; 32] {
+        self.record.state_schema_hash
+    }
+
+    #[inline]
+    pub const fn state_bytes(&self) -> u32 {
+        self.record.state_bytes
+    }
+
+    #[inline]
+    pub const fn state_align(&self) -> u32 {
+        self.record.state_align
+    }
+
+    #[inline]
+    pub fn fields(&self) -> &[StateFieldDesc] {
+        self.record.fields.as_slice()
+    }
+}
+
+/// Deterministic artifact table of verified `#[blaze::hot_loop]` safepoints emitted alongside
+/// [`TenantCapabilityManifest`] (0 stored allocators).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HotSafepointTable {
+    /// Wire/schema version (`SAFEPOINT_TABLE_VERSION = 1`).
+    pub version: u32,
+    /// Safepoint records sorted deterministically by `safepoint_id`.
+    pub records: FixedVec<HotSafepointRecord, MAX_HOT_SAFEPOINTS>,
+    /// Deterministic BLAKE3 digest over the full sorted safepoint table (rule 21).
+    pub table_digest: ContentId,
+}
+
+impl HotSafepointTable {
+    /// Looks up a safepoint record by `safepoint_id` in O(log N).
+    pub fn find(&self, safepoint_id: u32) -> Option<&HotSafepointRecord> {
+        let idx = self
+            .records
+            .as_slice()
+            .binary_search_by_key(&safepoint_id, |r| r.safepoint_id)
+            .ok()?;
+        self.records.as_slice().get(idx)
+    }
+}
+
+/// Structural diff summary comparing a V1 and V2 [`HotSafepointRecord`] for live migration checks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SchemaMigrationSummary {
+    /// Matching `(name, type_tag)` fields kept at the exact same offset.
+    pub preserved_in_place: u32,
+    /// Matching `(name, type_tag)` fields moved to a different offset in V2.
+    pub reordered_fields: u32,
+    /// New fields present only in V2 (initialized from explicit defaults).
+    pub added_fields: u32,
+    /// Old fields removed in V2.
+    pub removed_fields: u32,
+    /// Fields sharing a name whose `type_tag` or `size` changed incompatibly (must refuse hot-reload!).
+    pub incompatible_fields: u32,
+}
+
+impl SchemaMigrationSummary {
+    /// Returns `true` iff every overlapping field is type-compatible and V1 -> V2 can migrate cleanly.
+    #[inline]
+    pub const fn is_compatible(&self) -> bool {
+        self.incompatible_fields == 0
+    }
+}
+
+/// Compares a V1 and V2 [`HotSafepointRecord`] to classify preserved, reordered, added, removed,
+/// and type-incompatible fields for `blaze-server`'s zero-UB `StateSchema` migrator.
+pub fn diff_safepoint_schemas(
+    v1: &HotSafepointRecord,
+    v2: &HotSafepointRecord,
+) -> SchemaMigrationSummary {
+    let mut preserved_in_place: u32 = 0;
+    let mut reordered_fields: u32 = 0;
+    let mut added_fields: u32 = 0;
+    let mut incompatible_fields: u32 = 0;
+
+    for f2 in v2.fields.iter() {
+        match v1.field_by_name(f2.name.as_str()) {
+            Some(f1) => {
+                if f1.type_tag == f2.type_tag && f1.size == f2.size {
+                    if f1.offset == f2.offset {
+                        preserved_in_place = preserved_in_place.saturating_add(1);
+                    } else {
+                        reordered_fields = reordered_fields.saturating_add(1);
+                    }
+                } else {
+                    incompatible_fields = incompatible_fields.saturating_add(1);
+                }
+            }
+            None => {
+                added_fields = added_fields.saturating_add(1);
+            }
+        }
+    }
+
+    let mut removed_fields: u32 = 0;
+    for f1 in v1.fields.iter() {
+        if v2.field_by_name(f1.name.as_str()).is_none() {
+            removed_fields = removed_fields.saturating_add(1);
+        }
+    }
+
+    SchemaMigrationSummary {
+        preserved_in_place,
+        reordered_fields,
+        added_fields,
+        removed_fields,
+        incompatible_fields,
+    }
+}
+
+/// Compile-time soundness proof for a `#[blaze::hot_loop]` hot-reload safepoint (rule 73 & rule 74).
+///
+/// Loudly refuses any safepoint that:
+/// - is not a [`SuspendKind::HotLoopTop`],
+/// - carries a raw pointer or host stack borrow (`SafepointLiveKind::HostStackRef`),
+/// - carries an unconsumed linear kernel/IO resource (`SafepointLiveKind::InFlightLinearResource`),
+/// - carries a nested destructive `select!` sub-future (`SafepointLiveKind::NestedCancellingSelect`),
+/// - or has invalid, duplicate, out-of-bounds, or overlapping persistent state fields.
+pub fn verify_hot_safepoint_sound(
+    safepoint: &HotLoopSafepoint<'_>,
+) -> Result<VerifiedHotSafepoint, HotSafepointError> {
+    if safepoint.fn_symbol.is_empty() {
+        return Err(HotSafepointError::EmptyFunctionSymbol);
+    }
+    if !safepoint.fn_symbol.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(HotSafepointError::InvalidFunctionSymbol);
+    }
+    if safepoint.suspend_kind != SuspendKind::HotLoopTop {
+        return Err(HotSafepointError::NotHotLoopTop {
+            loop_ordinal: safepoint.loop_ordinal,
+        });
+    }
+    if !safepoint.state_align.is_power_of_two() {
+        return Err(HotSafepointError::InvalidStateAlignment {
+            state_align: safepoint.state_align,
+        });
+    }
+    if safepoint.state_bytes % safepoint.state_align != 0 {
+        return Err(HotSafepointError::UnalignedStateSize {
+            state_bytes: safepoint.state_bytes,
+            state_align: safepoint.state_align,
+        });
+    }
+
+    let mut fields: FixedVec<StateFieldDesc, MAX_SAFEPOINT_FIELDS> = FixedVec::new();
+    for &live in safepoint.live_across {
+        match live {
+            SafepointLiveKind::HostStackRef { local_id } => {
+                return Err(HotSafepointError::HostStackRefAcrossSafepoint { local_id });
+            }
+            SafepointLiveKind::InFlightLinearResource { resource_id } => {
+                return Err(HotSafepointError::InFlightLinearResourceAcrossSafepoint {
+                    resource_id,
+                });
+            }
+            SafepointLiveKind::NestedCancellingSelect { branch_count } => {
+                return Err(HotSafepointError::NestedCancellingSelectAcrossSafepoint {
+                    branch_count,
+                });
+            }
+            SafepointLiveKind::PersistentField(field) => {
+                if field.name.len == 0 {
+                    return Err(HotSafepointError::EmptyFieldName);
+                }
+                let expected_size = field.type_tag.expected_size();
+                let min_align = field.type_tag.min_align();
+                if expected_size == 0
+                    || field.size != expected_size
+                    || !field.align.is_power_of_two()
+                    || field.align < min_align
+                    || field.align > safepoint.state_align
+                    || field.offset % field.align != 0
+                {
+                    return Err(HotSafepointError::InvalidFieldLayout {
+                        name: field.name,
+                        offset: field.offset,
+                        size: field.size,
+                        align: field.align,
+                    });
+                }
+                let Some(end) = field.offset.checked_add(field.size) else {
+                    return Err(HotSafepointError::FieldOutOfBounds {
+                        name: field.name,
+                        offset: field.offset,
+                        size: field.size,
+                        state_bytes: safepoint.state_bytes,
+                    });
+                };
+                if end > safepoint.state_bytes {
+                    return Err(HotSafepointError::FieldOutOfBounds {
+                        name: field.name,
+                        offset: field.offset,
+                        size: field.size,
+                        state_bytes: safepoint.state_bytes,
+                    });
+                }
+                if fields.iter().any(|existing| existing.name == field.name) {
+                    return Err(HotSafepointError::DuplicateFieldName { name: field.name });
+                }
+                if fields.push(field).is_err() {
+                    return Err(HotSafepointError::TooManyFields {
+                        max: MAX_SAFEPOINT_FIELDS,
+                    });
+                }
+            }
+        }
+    }
+
+    fields.sort_unstable_by(|a, b| {
+        a.offset
+            .cmp(&b.offset)
+            .then_with(|| a.name.as_str().cmp(b.name.as_str()))
+    });
+
+    for pair in fields.as_slice().windows(2) {
+        let first = pair[0];
+        let second = pair[1];
+        if first.offset.saturating_add(first.size) > second.offset {
+            return Err(HotSafepointError::OverlappingFields {
+                first: first.name,
+                second: second.name,
+            });
+        }
+    }
+
+    let state_schema_hash = compute_hot_safepoint_schema_hash(
+        safepoint.state_bytes,
+        safepoint.state_align,
+        fields.as_slice(),
+    );
+    let safepoint_id = compute_hot_safepoint_id(
+        safepoint.fn_symbol,
+        safepoint.loop_ordinal,
+        &state_schema_hash,
+    );
+
+    Ok(VerifiedHotSafepoint {
+        record: HotSafepointRecord {
+            safepoint_id,
+            state_schema_hash,
+            state_bytes: safepoint.state_bytes,
+            state_align: safepoint.state_align,
+            fields,
+        },
+    })
+}
+
+/// Consumes verified [`VerifiedHotSafepoint`] proof tokens (rule 74) and builds a canonical,
+/// deterministically ordered [`HotSafepointTable`] for artifact metadata emission.
+pub fn build_hot_safepoint_table(
+    verified: impl IntoIterator<Item = VerifiedHotSafepoint>,
+) -> Result<HotSafepointTable, HotSafepointError> {
+    let mut records: FixedVec<HotSafepointRecord, MAX_HOT_SAFEPOINTS> = FixedVec::new();
+    for sp in verified {
+        let rec = sp.into_record();
+        if records.push(rec).is_err() {
+            return Err(HotSafepointError::TooManySafepoints {
+                max: MAX_HOT_SAFEPOINTS,
+            });
+        }
+    }
+
+    records.sort_unstable_by_key(|r| r.safepoint_id);
+    for pair in records.as_slice().windows(2) {
+        if pair[0].safepoint_id == pair[1].safepoint_id {
+            return Err(HotSafepointError::DuplicateSafepointId {
+                safepoint_id: pair[0].safepoint_id,
+            });
+        }
+    }
+
+    let table_digest = compute_hot_safepoint_table_digest(records.as_slice());
+    Ok(HotSafepointTable {
+        version: SAFEPOINT_TABLE_VERSION,
+        records,
+        table_digest,
+    })
+}
+
+fn compute_hot_safepoint_schema_hash(
+    state_bytes: u32,
+    state_align: u32,
+    fields: &[StateFieldDesc],
+) -> [u8; 32] {
+    let mut w = KeyWriter::new(&HOT_SAFEPOINT_SCHEMA_DOMAIN);
+    w.field(KeyField::new(0), &SAFEPOINT_SCHEMA_VERSION)
+        .field(KeyField::new(1), &state_bytes)
+        .field(KeyField::new(2), &state_align);
+    let Ok(_) = w.field_with(KeyField::new(3), |pw| -> Result<(), Infallible> {
+        pw.seq_with(fields, |pw, field| {
+            pw.part(&(
+                field.name.as_str(),
+                field.offset,
+                field.size,
+                field.align,
+                field.type_tag.tag_id(),
+                field.type_tag.fixed_len_meta(),
+            ));
+            Ok(())
+        })?;
+        Ok(())
+    });
+    w.finish().0
+}
+
+fn compute_hot_safepoint_id(
+    fn_symbol: &str,
+    loop_ordinal: u32,
+    state_schema_hash: &[u8; 32],
+) -> u32 {
+    let mut w = KeyWriter::new(&HOT_SAFEPOINT_ID_DOMAIN);
+    w.field(KeyField::new(0), fn_symbol)
+        .field(KeyField::new(1), &loop_ordinal)
+        .field(KeyField::new(2), state_schema_hash.as_slice());
+    let digest = w.finish();
+    u32::from_le_bytes([digest.0[0], digest.0[1], digest.0[2], digest.0[3]])
+}
+
+fn compute_hot_safepoint_table_digest(records: &[HotSafepointRecord]) -> ContentId {
+    let mut w = KeyWriter::new(&HOT_SAFEPOINT_TABLE_DOMAIN);
+    w.field(KeyField::new(0), &SAFEPOINT_TABLE_VERSION);
+    let Ok(_) = w.field_with(KeyField::new(1), |pw| -> Result<(), Infallible> {
+        pw.seq_with(records, |pw, rec| {
+            pw.part(&(
+                rec.safepoint_id,
+                rec.state_schema_hash.as_slice(),
+                rec.state_bytes,
+                rec.state_align,
+            ));
+            Ok(())
+        })?;
+        Ok(())
+    });
     w.finish()
 }
 
@@ -764,6 +1472,9 @@ mod tests {
                 Self::BlockVolume => "BlockVolume",
                 Self::Gpu => "Gpu",
                 Self::GpuRayTracing => "GpuRayTracing",
+                Self::Inbox => "Inbox",
+                Self::Timer => "Timer",
+                Self::WaitSet => "WaitSet",
             };
             f.write_str(name)
         }
@@ -792,6 +1503,7 @@ mod tests {
                     write!(f, "InvalidTcpListenPort {{ port: {port} }}")
                 }
                 Self::ZeroBlockVolumeCapacity => f.write_str("ZeroBlockVolumeCapacity"),
+                Self::EmptyInboxMessageType => f.write_str("EmptyInboxMessageType"),
                 Self::ForbiddenAmbientCapability { cap } => {
                     write!(f, "ForbiddenAmbientCapability {{ cap: {cap:?} }}")
                 }
@@ -807,8 +1519,142 @@ mod tests {
                 .field("capability_mask", &self.capability_mask)
                 .field("tcp_listen_port", &self.tcp_listen_port)
                 .field("block_volume_max_blocks", &self.block_volume_max_blocks)
+                .field("inbox_msg_type_digest", &self.inbox_msg_type_digest)
                 .field("spectre_policy", &self.spectre_policy)
                 .field("manifest_digest", &self.manifest_digest)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for FieldName {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{:?}", self.as_str())
+        }
+    }
+
+    impl fmt::Debug for StateFieldTypeTag {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                Self::U64 => f.write_str("U64"),
+                Self::I64 => f.write_str("I64"),
+                Self::U32 => f.write_str("U32"),
+                Self::Bool => f.write_str("Bool"),
+                Self::Bytes32 => f.write_str("Bytes32"),
+                Self::I32 => f.write_str("I32"),
+                Self::U16 => f.write_str("U16"),
+                Self::U8 => f.write_str("U8"),
+                Self::F32 => f.write_str("F32"),
+                Self::F64 => f.write_str("F64"),
+                Self::RelPtr => f.write_str("RelPtr"),
+                Self::FixedBytes { len } => write!(f, "FixedBytes {{ len: {len} }}"),
+            }
+        }
+    }
+
+    impl fmt::Debug for StateFieldDesc {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("StateFieldDesc")
+                .field("name", &self.name)
+                .field("offset", &self.offset)
+                .field("size", &self.size)
+                .field("align", &self.align)
+                .field("type_tag", &self.type_tag)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for HotSafepointError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                Self::EmptyFunctionSymbol => f.write_str("EmptyFunctionSymbol"),
+                Self::InvalidFunctionSymbol => f.write_str("InvalidFunctionSymbol"),
+                Self::NotHotLoopTop { loop_ordinal } => {
+                    write!(f, "NotHotLoopTop {{ loop_ordinal: {loop_ordinal} }}")
+                }
+                Self::InvalidStateAlignment { state_align } => {
+                    write!(f, "InvalidStateAlignment {{ state_align: {state_align} }}")
+                }
+                Self::UnalignedStateSize { state_bytes, state_align } => write!(
+                    f,
+                    "UnalignedStateSize {{ state_bytes: {state_bytes}, state_align: {state_align} }}"
+                ),
+                Self::EmptyFieldName => f.write_str("EmptyFieldName"),
+                Self::FieldNameTooLong { actual, max } => {
+                    write!(f, "FieldNameTooLong {{ actual: {actual}, max: {max} }}")
+                }
+                Self::InvalidFieldName => f.write_str("InvalidFieldName"),
+                Self::DuplicateFieldName { name } => {
+                    write!(f, "DuplicateFieldName {{ name: {name:?} }}")
+                }
+                Self::InvalidFieldLayout { name, offset, size, align } => write!(
+                    f,
+                    "InvalidFieldLayout {{ name: {name:?}, offset: {offset}, size: {size}, align: {align} }}"
+                ),
+                Self::FieldOutOfBounds { name, offset, size, state_bytes } => write!(
+                    f,
+                    "FieldOutOfBounds {{ name: {name:?}, offset: {offset}, size: {size}, state_bytes: {state_bytes} }}"
+                ),
+                Self::OverlappingFields { first, second } => {
+                    write!(f, "OverlappingFields {{ first: {first:?}, second: {second:?} }}")
+                }
+                Self::TooManyFields { max } => write!(f, "TooManyFields {{ max: {max} }}"),
+                Self::HostStackRefAcrossSafepoint { local_id } => {
+                    write!(f, "HostStackRefAcrossSafepoint {{ local_id: {local_id} }}")
+                }
+                Self::InFlightLinearResourceAcrossSafepoint { resource_id } => write!(
+                    f,
+                    "InFlightLinearResourceAcrossSafepoint {{ resource_id: {resource_id} }}"
+                ),
+                Self::NestedCancellingSelectAcrossSafepoint { branch_count } => write!(
+                    f,
+                    "NestedCancellingSelectAcrossSafepoint {{ branch_count: {branch_count} }}"
+                ),
+                Self::TooManySafepoints { max } => write!(f, "TooManySafepoints {{ max: {max} }}"),
+                Self::DuplicateSafepointId { safepoint_id } => {
+                    write!(f, "DuplicateSafepointId {{ safepoint_id: {safepoint_id} }}")
+                }
+            }
+        }
+    }
+
+    impl fmt::Debug for HotSafepointRecord {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("HotSafepointRecord")
+                .field("safepoint_id", &self.safepoint_id)
+                .field("state_schema_hash", &self.state_schema_hash)
+                .field("state_bytes", &self.state_bytes)
+                .field("state_align", &self.state_align)
+                .field("fields", &self.fields.as_slice())
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for VerifiedHotSafepoint {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("VerifiedHotSafepoint")
+                .field(&self.record)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for HotSafepointTable {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("HotSafepointTable")
+                .field("version", &self.version)
+                .field("records", &self.records.as_slice())
+                .field("table_digest", &self.table_digest)
+                .finish()
+        }
+    }
+
+    impl fmt::Debug for SchemaMigrationSummary {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SchemaMigrationSummary")
+                .field("preserved_in_place", &self.preserved_in_place)
+                .field("reordered_fields", &self.reordered_fields)
+                .field("added_fields", &self.added_fields)
+                .field("removed_fields", &self.removed_fields)
+                .field("incompatible_fields", &self.incompatible_fields)
                 .finish()
         }
     }
@@ -1169,7 +2015,7 @@ mod tests {
             Err(ManifestError::InvalidEntrySymbol)
         );
 
-        // Full capability set covers all 9 allowed serverless capabilities cleanly.
+        // Full capability set covers all 12 allowed serverless capabilities cleanly.
         let all_decls = [
             UsingCapDecl::Alloc,
             UsingCapDecl::Actors,
@@ -1180,11 +2026,14 @@ mod tests {
             UsingCapDecl::BlockVolume { max_blocks: 4096 },
             UsingCapDecl::Gpu,
             UsingCapDecl::GpuRayTracing,
+            UsingCapDecl::inbox("WorldMsg"),
+            UsingCapDecl::Timer,
+            UsingCapDecl::WaitSet,
         ];
         let full =
             extract_manifest_from_using("full_app::main", &all_decls, SpectrePolicy::Strict)
-                .expect("all 9 serverless capabilities extract cleanly");
-        assert_eq!(full.capability_count(), 9);
+                .expect("all 12 serverless capabilities extract cleanly");
+        assert_eq!(full.capability_count(), 12);
         assert!(full.has_alloc());
         assert!(full.has_actors());
         assert!(full.has_tcp_listen());
@@ -1194,7 +2043,377 @@ mod tests {
         assert!(full.has_block_volume());
         assert!(full.has_gpu());
         assert!(full.has_gpu_ray_tracing());
+        assert!(full.has_inbox());
+        assert!(full.has_timer());
+        assert!(full.has_wait_set());
         assert_eq!(full.tcp_listen_port, Some(25565));
         assert_eq!(full.block_volume_max_blocks, Some(4096));
+        assert_eq!(full.inbox_msg_type_digest, Some(inbox_msg_type_digest("WorldMsg")));
+    }
+
+    #[test]
+    fn extract_manifest_for_three_primitive_actor_model() {
+        // `fn main() using (tcp: TcpListen<25565>, actors: Actors, inbox: Inbox<WorldMsg>, timer: Timer)`
+        let decls = [
+            UsingCapDecl::TcpListen { port: 25565 },
+            UsingCapDecl::Actors,
+            UsingCapDecl::inbox("WorldMsg"),
+            UsingCapDecl::Timer,
+        ];
+        let manifest =
+            extract_manifest_from_using("world_shard::main", &decls, SpectrePolicy::Slh)
+                .expect("3-primitive actor manifest extracts cleanly");
+
+        assert_eq!(
+            manifest.capability_mask,
+            CAP_TCP_LISTEN | CAP_ACTORS | CAP_INBOX | CAP_TIMER
+        );
+        assert_eq!(manifest.tcp_listen_port, Some(25565));
+        assert_eq!(
+            manifest.inbox_msg_type_digest,
+            Some(inbox_msg_type_digest("WorldMsg"))
+        );
+        assert!(manifest.has_tcp_listen());
+        assert!(manifest.has_actors());
+        assert!(manifest.has_inbox());
+        assert!(manifest.has_timer());
+        assert!(!manifest.has_wait_set());
+        assert_eq!(manifest.capability_count(), 4);
+
+        // Permuting declaration order yields the exact same manifest and digest.
+        let permuted = [
+            UsingCapDecl::Timer,
+            UsingCapDecl::inbox("WorldMsg"),
+            UsingCapDecl::Actors,
+            UsingCapDecl::TcpListen { port: 25565 },
+        ];
+        let manifest_perm =
+            extract_manifest_from_using("world_shard::main", &permuted, SpectrePolicy::Slh)
+                .expect("permuted manifest extracts cleanly");
+        assert_eq!(manifest, manifest_perm);
+        assert_eq!(manifest.manifest_digest, manifest_perm.manifest_digest);
+
+        // Changing Inbox<M> message type changes manifest_digest deterministically.
+        let other_msg = extract_manifest_from_using(
+            "world_shard::main",
+            &[
+                UsingCapDecl::TcpListen { port: 25565 },
+                UsingCapDecl::Actors,
+                UsingCapDecl::inbox("ChunkMsg"),
+                UsingCapDecl::Timer,
+            ],
+            SpectrePolicy::Slh,
+        )
+        .expect("different inbox message type extracts cleanly");
+        assert_ne!(manifest.manifest_digest, other_msg.manifest_digest);
+
+        // WaitSet + BlockVolume + Gpu also combine cleanly.
+        let waitset_manifest = extract_manifest_from_using(
+            "world_shard::worker",
+            &[
+                UsingCapDecl::WaitSet,
+                UsingCapDecl::Tcp,
+                UsingCapDecl::BlockVolume { max_blocks: 8192 },
+                UsingCapDecl::Gpu,
+            ],
+            SpectrePolicy::Strict,
+        )
+        .expect("WaitSet + Tcp + BlockVolume + Gpu manifest succeeds");
+        assert!(waitset_manifest.has_wait_set());
+        assert!(waitset_manifest.has_tcp());
+        assert!(waitset_manifest.has_block_volume());
+        assert!(waitset_manifest.has_gpu());
+        assert_eq!(waitset_manifest.block_volume_max_blocks, Some(8192));
+
+        // Reject empty Inbox message type, duplicate Timer/WaitSet/Inbox, and forbidden RawClock.
+        assert_eq!(
+            extract_manifest_from_using("main", &[UsingCapDecl::inbox("")], SpectrePolicy::Slh),
+            Err(ManifestError::EmptyInboxMessageType)
+        );
+        assert_eq!(
+            extract_manifest_from_using(
+                "main",
+                &[UsingCapDecl::Timer, UsingCapDecl::Timer],
+                SpectrePolicy::Slh,
+            ),
+            Err(ManifestError::DuplicateCapability {
+                kind: CapabilityKind::Timer,
+            })
+        );
+        assert_eq!(
+            extract_manifest_from_using(
+                "main",
+                &[UsingCapDecl::WaitSet, UsingCapDecl::WaitSet],
+                SpectrePolicy::Slh,
+            ),
+            Err(ManifestError::DuplicateCapability {
+                kind: CapabilityKind::WaitSet,
+            })
+        );
+        assert_eq!(
+            extract_manifest_from_using(
+                "main",
+                &[UsingCapDecl::inbox("A"), UsingCapDecl::inbox("B")],
+                SpectrePolicy::Slh,
+            ),
+            Err(ManifestError::DuplicateCapability {
+                kind: CapabilityKind::Inbox,
+            })
+        );
+        assert_eq!(
+            extract_manifest_from_using(
+                "main",
+                &[UsingCapDecl::Timer, UsingCapDecl::RawClock],
+                SpectrePolicy::Slh,
+            ),
+            Err(ManifestError::ForbiddenAmbientCapability {
+                cap: ForbiddenAmbientCap::RawClock,
+            })
+        );
+    }
+
+    fn field_desc(name: &str, offset: u32, type_tag: StateFieldTypeTag) -> StateFieldDesc {
+        StateFieldDesc {
+            name: FieldName::new(name).expect("valid test field name"),
+            offset,
+            size: type_tag.expected_size(),
+            align: type_tag.min_align(),
+            type_tag,
+        }
+    }
+
+    #[test]
+    fn verified_hot_safepoint_for_world_shard_and_v1_to_v2_schema_diff() {
+        assert!(is_hot_loop_attr(HOT_LOOP_ATTR_NAME));
+        assert!(is_hot_loop_attr("hot_loop"));
+        assert!(!is_hot_loop_attr("blaze::pure"));
+
+        // V1 persistent `WorldShard` state across `#[blaze::hot_loop]`:
+        //   0..8:   tick_counter: u64
+        //   8..12:  schema_version: u32
+        //   12..16: chunks_root: RelPtr (32-bit offset into persistent TenantMemorySlice heap!)
+        //   16..48: world_seed: [u8; 32]
+        //   48..52: active_players: u32
+        //   total aligned to 8: 56 bytes
+        let v1_live = [
+            SafepointLiveKind::PersistentField(field_desc("world_seed", 16, StateFieldTypeTag::Bytes32)),
+            SafepointLiveKind::PersistentField(field_desc("tick_counter", 0, StateFieldTypeTag::U64)),
+            SafepointLiveKind::PersistentField(field_desc("chunks_root", 12, StateFieldTypeTag::RelPtr)),
+            SafepointLiveKind::PersistentField(field_desc("schema_version", 8, StateFieldTypeTag::U32)),
+            SafepointLiveKind::PersistentField(field_desc("active_players", 48, StateFieldTypeTag::U32)),
+        ];
+        let v1_sp = HotLoopSafepoint {
+            fn_symbol: "world_shard::run_actor",
+            loop_ordinal: 0,
+            suspend_kind: SuspendKind::HotLoopTop,
+            state_bytes: 56,
+            state_align: 8,
+            live_across: &v1_live,
+        };
+
+        let verified_v1 = verify_hot_safepoint_sound(&v1_sp)
+            .expect("clean persistent WorldShard safepoint passes soundness proof");
+        let verified_v1_again = verify_hot_safepoint_sound(&v1_sp)
+            .expect("second verification is byte-for-byte deterministic");
+
+        assert_eq!(verified_v1.safepoint_id(), verified_v1_again.safepoint_id());
+        assert_eq!(verified_v1.state_schema_hash(), verified_v1_again.state_schema_hash());
+        assert_eq!(verified_v1.state_bytes(), 56);
+        assert_eq!(verified_v1.state_align(), 8);
+        assert_eq!(verified_v1.fields().len(), 5);
+
+        // Fields must be sorted canonically by offset regardless of input order.
+        assert_eq!(verified_v1.fields()[0].name.as_str(), "tick_counter");
+        assert_eq!(verified_v1.fields()[0].offset, 0);
+        assert_eq!(verified_v1.fields()[1].name.as_str(), "schema_version");
+        assert_eq!(verified_v1.fields()[1].offset, 8);
+        assert_eq!(verified_v1.fields()[2].name.as_str(), "chunks_root");
+        assert_eq!(verified_v1.fields()[2].offset, 12);
+        assert_eq!(verified_v1.fields()[3].name.as_str(), "world_seed");
+        assert_eq!(verified_v1.fields()[3].offset, 16);
+        assert_eq!(verified_v1.fields()[4].name.as_str(), "active_players");
+        assert_eq!(verified_v1.fields()[4].offset, 48);
+
+        // Tags 1..=5 match blaze-server/crates/host-core/src/schema.rs bit-for-bit.
+        assert_eq!(StateFieldTypeTag::U64.tag_id(), 1);
+        assert_eq!(StateFieldTypeTag::I64.tag_id(), 2);
+        assert_eq!(StateFieldTypeTag::U32.tag_id(), 3);
+        assert_eq!(StateFieldTypeTag::Bool.tag_id(), 4);
+        assert_eq!(StateFieldTypeTag::Bytes32.tag_id(), 5);
+
+        // V2 schema evolution: keeps `tick_counter` in place (offset 0), reorders `chunks_root`
+        // (12 -> 8) & `world_seed` (16 -> 24), drops `active_players`, adds `weather_ticks: u64` (offset 16).
+        let v2_live = [
+            SafepointLiveKind::PersistentField(field_desc("tick_counter", 0, StateFieldTypeTag::U64)),
+            SafepointLiveKind::PersistentField(field_desc("chunks_root", 8, StateFieldTypeTag::RelPtr)),
+            SafepointLiveKind::PersistentField(field_desc("schema_version", 12, StateFieldTypeTag::U32)),
+            SafepointLiveKind::PersistentField(field_desc("weather_ticks", 16, StateFieldTypeTag::U64)),
+            SafepointLiveKind::PersistentField(field_desc("world_seed", 24, StateFieldTypeTag::Bytes32)),
+        ];
+        let v2_sp = HotLoopSafepoint {
+            fn_symbol: "world_shard::run_actor",
+            loop_ordinal: 0,
+            suspend_kind: SuspendKind::HotLoopTop,
+            state_bytes: 56,
+            state_align: 8,
+            live_across: &v2_live,
+        };
+        let verified_v2 = verify_hot_safepoint_sound(&v2_sp)
+            .expect("V2 WorldShard safepoint passes soundness proof");
+        assert_ne!(verified_v1.state_schema_hash(), verified_v2.state_schema_hash());
+
+        let diff = diff_safepoint_schemas(verified_v1.record(), verified_v2.record());
+        assert!(diff.is_compatible());
+        assert_eq!(diff.preserved_in_place, 1); // tick_counter @ 0
+        assert_eq!(diff.reordered_fields, 3); // chunks_root, schema_version, world_seed
+        assert_eq!(diff.added_fields, 1); // weather_ticks
+        assert_eq!(diff.removed_fields, 1); // active_players
+        assert_eq!(diff.incompatible_fields, 0);
+
+        // Incompatible V3 where `tick_counter` changes from u64 to Bytes32 is flagged loudly!
+        let v3_bad_live = [
+            SafepointLiveKind::PersistentField(field_desc("tick_counter", 0, StateFieldTypeTag::Bytes32)),
+        ];
+        let v3_bad = verify_hot_safepoint_sound(&HotLoopSafepoint {
+            fn_symbol: "world_shard::run_actor",
+            loop_ordinal: 0,
+            suspend_kind: SuspendKind::HotLoopTop,
+            state_bytes: 32,
+            state_align: 8,
+            live_across: &v3_bad_live,
+        })
+        .expect("standalone V3 layout is valid");
+        let bad_diff = diff_safepoint_schemas(verified_v2.record(), v3_bad.record());
+        assert!(!bad_diff.is_compatible());
+        assert_eq!(bad_diff.incompatible_fields, 1);
+
+        // Rule-74 proof consumption: build_hot_safepoint_table consumes VerifiedHotSafepoints and
+        // produces a canonical order-independent table + digest.
+        let v1_id = verified_v1.safepoint_id();
+        let v2_id = verified_v2.safepoint_id();
+        let table_ab = build_hot_safepoint_table([verified_v1.clone(), verified_v2.clone()])
+            .expect("table builds from verified safepoints");
+        let table_ba = build_hot_safepoint_table([verified_v2, verified_v1])
+            .expect("reversed order builds identical canonical table");
+        assert_eq!(table_ab, table_ba);
+        assert_eq!(table_ab.table_digest, table_ba.table_digest);
+        assert_eq!(table_ab.records.len(), 2);
+        assert!(table_ab.find(v1_id).is_some());
+        assert!(table_ab.find(v2_id).is_some());
+
+        // Duplicate safepoint_id in one table is refused loudly.
+        assert_eq!(
+            build_hot_safepoint_table([verified_v1_again.clone(), verified_v1_again]),
+            Err(HotSafepointError::DuplicateSafepointId { safepoint_id: v1_id })
+        );
+    }
+
+    #[test]
+    fn verify_hot_safepoint_sound_rejects_unsafe_live_kinds_and_invalid_layouts() {
+        let ok_field = SafepointLiveKind::PersistentField(field_desc(
+            "tick_counter",
+            0,
+            StateFieldTypeTag::U64,
+        ));
+
+        // 1. Rejects HostStackRef across `#[blaze::hot_loop]` safepoint.
+        let live_host_ref = [ok_field, SafepointLiveKind::HostStackRef { local_id: 7 }];
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 0,
+                suspend_kind: SuspendKind::HotLoopTop,
+                state_bytes: 8,
+                state_align: 8,
+                live_across: &live_host_ref,
+            }),
+            Err(HotSafepointError::HostStackRefAcrossSafepoint { local_id: 7 })
+        );
+
+        // 2. Rejects unconsumed InFlightLinearResource (e.g., leased io_uring buffer).
+        let live_linear = [
+            ok_field,
+            SafepointLiveKind::InFlightLinearResource { resource_id: 42 },
+        ];
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 0,
+                suspend_kind: SuspendKind::HotLoopTop,
+                state_bytes: 8,
+                state_align: 8,
+                live_across: &live_linear,
+            }),
+            Err(HotSafepointError::InFlightLinearResourceAcrossSafepoint { resource_id: 42 })
+        );
+
+        // 3. Rejects NestedCancellingSelect (must use Inbox<M> or passive WaitSet!).
+        let live_select = [
+            ok_field,
+            SafepointLiveKind::NestedCancellingSelect { branch_count: 3 },
+        ];
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 0,
+                suspend_kind: SuspendKind::HotLoopTop,
+                state_bytes: 8,
+                state_align: 8,
+                live_across: &live_select,
+            }),
+            Err(HotSafepointError::NestedCancellingSelectAcrossSafepoint { branch_count: 3 })
+        );
+
+        // 4. Rejects arbitrary mid-function SuspendKind::LinearStep as a hot-reload safepoint.
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 2,
+                suspend_kind: SuspendKind::LinearStep,
+                state_bytes: 8,
+                state_align: 8,
+                live_across: &[ok_field],
+            }),
+            Err(HotSafepointError::NotHotLoopTop { loop_ordinal: 2 })
+        );
+
+        // 5. Rejects overlapping persistent fields loudly.
+        let overlapping = [
+            SafepointLiveKind::PersistentField(field_desc("a", 0, StateFieldTypeTag::U64)),
+            SafepointLiveKind::PersistentField(field_desc("b", 4, StateFieldTypeTag::U32)),
+        ];
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 0,
+                suspend_kind: SuspendKind::HotLoopTop,
+                state_bytes: 8,
+                state_align: 8,
+                live_across: &overlapping,
+            }),
+            Err(HotSafepointError::OverlappingFields {
+                first: FieldName::new("a").unwrap(),
+                second: FieldName::new("b").unwrap(),
+            })
+        );
+
+        // 6. Rejects duplicate persistent field names loudly.
+        let duplicate_names = [
+            SafepointLiveKind::PersistentField(field_desc("tick", 0, StateFieldTypeTag::U64)),
+            SafepointLiveKind::PersistentField(field_desc("tick", 8, StateFieldTypeTag::U64)),
+        ];
+        assert_eq!(
+            verify_hot_safepoint_sound(&HotLoopSafepoint {
+                fn_symbol: "world_shard::run",
+                loop_ordinal: 0,
+                suspend_kind: SuspendKind::HotLoopTop,
+                state_bytes: 16,
+                state_align: 8,
+                live_across: &duplicate_names,
+            }),
+            Err(HotSafepointError::DuplicateFieldName {
+                name: FieldName::new("tick").unwrap(),
+            })
+        );
     }
 }
