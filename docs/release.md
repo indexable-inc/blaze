@@ -58,9 +58,8 @@ is put there the same way.
 ## The smoke corpus
 
 `harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`).
-`harness/smoke.py` runs them against a blaze (its input's `blaze`, or `blaze` on PATH for an
-installed release), in dev and with `--release`, which v2's `run` and `test` do not take.
+`blaze test`, each with the output it must print, and the projects (`smoke.json`); the release
+smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
@@ -83,7 +82,7 @@ installed release), in dev and with `--release`, which v2's `run` and `test` do 
   in its entry): cargo 0.92.0 (which says `cargo 1.91.0`), zed v1.24.4 (a window it does not open: `--help`; its tests are
   those of the crates below gpui, since the whole suite with both builds is longer than a
   hosted runner's six hours), servo v0.7.0 (`--version`; the tests of crates without a window
-  or a GPU), bun's Rust port (bun-v1.4.3, after `harness/bunprep.py` built its C and C++ with
+  or a GPU), bun's Rust port (bun-v1.4.3, after building its C and C++ with
   the tools bun's own build lists on PATH), NVIDIA Dynamo v1.6.1 (the workspace, on macOS `dynamo-llm`
   without its Linux-only default feature; its Python bindings built and imported; the CPU-only
   vLLM mocker server's `--help`; its tests that need no GPU), Dmitriy Kovalenko's fff v0.11.0
@@ -91,12 +90,11 @@ installed release), in dev and with `--release`, which v2's `run` and `test` do 
   of fff-search and the crates below it), fframes v1.3.0 (a video rendering framework, with
   the prebuilt static FFmpeg and Skia its build scripts download: its hello-world example's
   timeline and one frame rendered to PNG on the CPU; the tests of the crates that need no GPU),
-  flox v1.19.2 (in the environment of flox's own package build, which
-  `harness/floxprep.py` takes from its flake: the CLI's `--version`; the tests of flox-core and
+  flox v1.19.2 (in the environment of flox's own package build: the CLI's `--version`; the tests of flox-core and
   flox-config) and OpenAI's Codex CLI rust-v0.165.0 (its workspace `codex-rs`, the entry's
   `dir`; `codex --version`; the tests of codex-apply-patch, codex-protocol, codex-execpolicy
   and codex-features, which need no model, network or credentials). What a runner without a
-  GPU cannot build or test is listed with why in the entry's `excluded`, which smoke.py prints.
+  GPU cannot build or test is listed with why in the entry's `excluded`.
 
 ## Installing a channel
 

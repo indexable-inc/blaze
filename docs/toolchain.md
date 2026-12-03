@@ -44,16 +44,13 @@ the standard library is part of a compiler.
   downloads nor reads: it is blaze's own `library/` ([below](#the-standard-library-library)).
   `RUST_SRC_PATH` is not read; the front end reads `library/` from the toolchain shelf
   (`crates/blaze-toolchain`). Where
-  `rust-src` is still installed it is for something that is not blaze: CI's `cargo` job
-  (`.github/actions/toolchain`, [harness.md](harness.md#ci)), rust-analyzer
-  in an editor of this repository, and `harness/library.py`,
-  which imports `library/` from the nightly's `rust-src` tarball.
+  `rust-src` is still installed it is for something that is not blaze: rust-analyzer
+  in an editor of this repository.
 - **Who uses it:** a build script's `RUSTC` and `RUSTDOC` are answered by blaze itself
   (`crates/blaze-build-script`), from the recorded answers `pins/answers/rustc.json`
   (`crates/blaze-pins`). The user's `cargo`, `rustc` and pins are untouched, and blaze reads none
   of them. No rustc is run to find any of it ([no-rustc.md](no-rustc.md), step B).
-- **Bumps:** by hand, to a newer nightly, with `harness/toolchain_bump.py`
-  ([Moving the pin](#moving-the-pin)).
+- **Bumps:** by hand, to a newer nightly ([Moving the pin](#moving-the-pin)).
 
 ## The LLVM blaze is built with
 
@@ -71,17 +68,11 @@ toolchain built from this LLVM: [c.md](plan/design/c.md).
 
 ## Moving the pin
 
-The daily bump workflow was deleted on 2026-11-15; the pin moves by hand.
-`uv run --frozen python harness/toolchain_bump.py '{}'` (or `'{"date": "YYYY-MM-DD"}'`) picks
-the newest nightly whose manifest has every component blaze needs on every host it ships for,
-writes `pins/toolchain` and `pins/rust.txt`
-(`harness/toolchain_pins.py`), re-vendors the crates blaze takes from rust-lang/rust at the new
-commit, merges the new nightly's standard library into `library/` ([The standard
-library](#the-standard-library-library)) and writes blaze's registry of rustc's lints again
-(`crates/blaze-lint-defs/src/rustc.rs`, `scripts/src/bin/lint_table.rs`); each step names
-itself when it fails, and stops there (the script's docstring lists them). After it,
-`harness/answers.py --write` on each host writes `pins/answers/rustc.json`,
-and `harness/nightly_features.py '{}'` moves the tree of nightly features (#967) to the new pin.
+The daily bump workflow was deleted on 2026-11-15 and the legacy Python bump wrappers were
+removed; the pin moves by hand. Update `pins/toolchain` and `pins/rust.txt`
+(`harness/toolchain_pins.py`), re-vendor upstream crates, update `library/` and `library/DIGEST`
+(`scripts/src/bin/library_archive.rs`), and regenerate blaze's registry of rustc's lints
+(`crates/blaze-lint-defs/src/rustc.rs`, `scripts/src/bin/lint_table.rs`).
 The gate's `lint_table check` fails a tree whose registry was written from another commit than
 `library/UPSTREAM`'s, or was edited.
 
@@ -102,25 +93,18 @@ it `/rustc/<commit>/library/...` as rustc does, wherever it is on disk.
 Where blaze reads it (`crates/blaze-toolchain`): as source packs on the toolchain shelf, listed
 by one manifest record whose digest, `crates/blaze-toolchain/PINNED`, is compiled into blaze
 ([v2/plan/design/toolchain.md](plan/design/toolchain.md)). `library/DIGEST`
-(`harness/library.py digest` writes it) names the release's `library-<digest>.tar.xz`.
+(`scripts/src/bin/library_archive.rs` writes and checks it) names the release's `library-<digest>.tar.xz`.
 
 - `library/UPSTREAM` says which: the commit, the nightly and the sha256 of its `rust-src`,
-  read from the nightly's channel manifest (`harness/library.py import` wrote it).
-- It is not a member of blaze's workspace: no fmt, clippy or test of blaze's reads it, and
+  read from the nightly's channel manifest.
+- It is not a member of blaze's workspace: no fmt or test of blaze's reads it, and
   `.gitattributes` keeps upstream's bytes.
-- The branch `upstream/library` is upstream's standard library alone: one commit (a
-  snapshot) a nightly, each the child of the one before, holding nothing but `library/` as the
-  nightly's `rust-src` has it. `harness/library.py` makes a snapshot the same way wherever it
-  runs (same bytes, parent, author and date: the same commit). `git diff upstream/library --
-  library/` is blaze's changes (`python3 harness/library.py snapshot '{}'` points the local
-  branch at `UPSTREAM`'s snapshot first).
-- A bump moves it with the pin as a merge (`harness/library.py merge`): it makes the
-  new nightly's snapshot on `upstream/library` and applies upstream's changes from the old
-  snapshot to the new one three-way, so blaze's own changes are kept, then pushes the snapshot
-  with its branch. A conflict stops the bump and names the files.
+- The branch `upstream/library` holds upstream's standard library snapshots so `git diff
+  upstream/library -- library/` shows blaze's changes to `library/`.
 
 To change the standard library, edit it under `library/`, run
-`python3 harness/library.py digest '{}'`, cut the shelf again (`toolchain_cut`) and commit.
+`blaze run -q -p scripts --bin library_archive -- '{"command": "digest"}'`, cut the shelf again
+(`scripts/src/bin/toolchain_cut.rs`) and commit.
 Nothing checks it against upstream file by file: the smoke corpus and real crates' own tests
 are what hold blaze's behaviour to the nightly's.
 

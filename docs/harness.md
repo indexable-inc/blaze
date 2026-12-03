@@ -96,9 +96,9 @@ job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
 The `blaze` job runs only for a change that touches a file it reads; any other change runs the
-rest alone. The `changes` job's filter in `blaze.yaml` names those files: `crates/`, `vendor/`,
+rest alone. The `changes` job's filter in `blaze.yaml` names those files: `crates/`, `apps/`, `vendor/`,
 `library/`, `pins/`, `scripts/`, `tools/astlog/`, `.cargo/`, `.github/`, `Cargo.toml`,
-`Cargo.lock`, `.rustfmt.toml` and `.clippy.toml`. It names what is code rather than what is not,
+`Cargo.lock` and `.rustfmt.toml`. It names what is code rather than what is not,
 so a new directory of documents, benches or harnesses runs no build; a change with no base (a run
 by hand) or whose file list GitHub refuses counts as code. When the `blaze` job starts reading a
 new file, add it there.
@@ -119,8 +119,7 @@ No check refuses a pull request for its formatting: `fmt.yaml` formats main afte
 commits the result as `fmt`. Run `blaze fmt --all` before pushing all the same, so that the
 diff of a pull request is its change.
 
-`harness/imports.py` imports every script of the harness: a script does nothing when imported
-(its work is under `if __name__ == "__main__":`). `scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
+`scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
 starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
 
 actionlint (the release binary, pinned by its sha256 in `blaze.yaml`'s `workflows` job) checks
@@ -128,9 +127,9 @@ every workflow, and each local action where a workflow uses it, on every pull re
 whose YAML does not parse fails on push with no jobs and no error anywhere (#1691). Its shellcheck
 and pyflakes passes are off; `.github/actionlint.yaml` lists what it ignores, each with why.
 
-The repository's Python is one uv workspace (`pyproject.toml`, `uv.lock`, Python 3.13 from
-`.python-version`; shared helpers such as `tools/typed-input` are its members). Its scripts run
-with `uv run --frozen`; the gate runs no Python.
+The gate runs no Python (`tools/gate.txt` runs pure Rust binaries from `scripts/src/bin/`). The
+few remaining helper scripts (listed in `tools/python-allowed.txt`, such as `.github/scripts/`
+and `site/renderer/build.py`) run standalone with Python 3 stdlib or PEP 723 script metadata.
 
 ### ix runners
 
@@ -199,28 +198,8 @@ shows the rules, and Insights, Rule insights what they refused.
 What is known to be wrong is written down, says why, and does not fail the run. Once it comes
 out right, it fails the run until it is taken off the list:
 
-- `harness/known-failures.toml`: Rust unit tests that fail, by crate and full name, each with
-  a one-line cause, held by `harness/failures.py`: the only exemption the unit tests have.
-
-`failures.py` reads a run's log (`blaze test`, libtest's text or JSON format) and fails on a
-failing test that is not listed, a listed test that passes, is ignored or no longer exists, a
-test binary that did not finish (a crash leaves the rest of its tests unchecked) unless it is
-listed as `<binary>::*`, and a package asked for none of whose test binaries ran (its test
-build failed) unless it is listed as `*`; each failure names the crate, the test and the tail
-of its output. Listed tests the run could not check (their crate did not run, filtered out,
-cached by `blaze test`, or `only` for another profile or OS) are counted, so a
-partial run never reads as clean. `harness/unittests.py` calls it on its log, with every package of
-the workspace asked for; the coordinator runs it on the crates a change touched before saying a
-failure was there before:
-
-    uv run --frozen harness/failures.py '{"run": {"packages": ["blaze-cas", "blaze-remote"]}}'
-    uv run --frozen harness/failures.py '{"results": ["test.log"], "profile": "dev", "os": "macos"}'
-
-The list is written from a run, never by hand: `python3 harness/unittests.py '{"record": true}'`
-runs every test and writes the list again, sorted, each new entry with the first line of its
-failure as its cause and `only` the OS it ran on; the entries of other OSes are kept, and an
-entry that was there keeps its cause. Run it on the Mac, on the tree to land; its Linux run is
-CI's. `harness/failures.py selftest` holds the
-checked-in list to the form the recorder writes.
+- `harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
+  each with a one-line cause (legacy Python runners `failures.py` and `unittests.py` were removed;
+  tests run directly with `blaze test`).
 
 A failure joins the list only with an owner and a cause, in the change that explains it.

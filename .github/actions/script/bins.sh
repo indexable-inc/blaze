@@ -12,7 +12,7 @@ case "$job" in
     bins="lean_gate"
     ;;
   release)
-    bins="toolchain_cut"
+    bins=$(printf '%s\n' library_archive toolchain_cut)
     ;;
   scripts)
     [ -f tools/gate.txt ] || die "no tools/gate.txt in $(pwd -P): run from the checkout's top"
