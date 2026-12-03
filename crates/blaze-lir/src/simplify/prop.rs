@@ -34,7 +34,10 @@ use super::{
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
-    arith::{binary, compare, convert, iconst_value, overflow, unary, wide_value},
+    arith::{
+        binary, compare, convert, fold_float_binary, fold_float_cmp, fold_float_convert,
+        fold_float_unary, iconst_value, mask, overflow, unary, wide_value,
+    },
     verify,
 };
 
@@ -53,6 +56,8 @@ enum Known {
     No,
     /// A scalar integer, its bits above its width zero.
     Int(u128),
+    /// A scalar IEEE-754 float (`f32`/`f64`), held as its bit pattern in the low bits of `u128`.
+    Float(u128),
     /// An overflow operation's `{T, i1}`.
     Pair(u128, bool),
     /// A function pointer produced by `Op::FuncAddr(r)` (or merged from identical `FuncAddr`s).
@@ -253,8 +258,10 @@ fn propagate_inner<A: Allocator + Copy>(
     let mut constant = filled(len, None, &alloc);
     for value in 0..len {
         stands.push(facts.resolve(value as u32));
-        if let (Known::Int(it), true) = (facts.known[value], view.op(value) != Op::Param) {
-            constant[value] = Some(it);
+        if view.op(value) != Op::Param
+            && let Known::Int(it) | Known::Float(it) = at(&facts.known, value, Known::No)
+        {
+            set_at(&mut constant, value, Some(it));
         }
     }
     let edit = Edit {
@@ -339,6 +346,43 @@ fn foldable_deps(view: &View<'_>, inst: usize) -> Option<(u8, [u32; 3], bool)> {
     let op = view.op(inst);
     let ty = Ty(view.tys[inst]);
     if !(ty.is_scalar() && ty.is_int()) {
+        if ty.is_scalar() && ty.is_float() {
+            return match op {
+                Op::Fconst | Op::FconstWide => Some((0, [0, 0, 0], true)),
+                Op::Fneg
+                | Op::Fabs
+                | Op::UitoFp
+                | Op::SitoFp
+                | Op::Fpext
+                | Op::Fptrunc
+                | Op::Bitcast
+                | Op::Freeze => {
+                    let mut o = view.operands(inst);
+                    Some((1, [o.value().0, 0, 0], false))
+                }
+                Op::Fadd
+                | Op::Fsub
+                | Op::Fmul
+                | Op::Fdiv
+                | Op::FminNum
+                | Op::FmaxNum
+                | Op::Fminimum
+                | Op::Fmaximum
+                | Op::Fcopysign => {
+                    let mut o = view.operands(inst);
+                    let (a, b) = (o.value().0, o.value().0);
+                    let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
+                    Some((n, deps, false))
+                }
+                Op::Select => {
+                    let mut o = view.operands(inst);
+                    let (c, a, b) = (o.value().0, o.value().0, o.value().0);
+                    let (n, deps) = dedup3(c, a, b);
+                    Some((n, deps, a == b))
+                }
+                _ => None,
+            };
+        }
         return match op {
             Op::FuncAddr => Some((0, [0, 0, 0], true)),
             Op::Freeze if ty == Ty::PTR => {
@@ -389,6 +433,13 @@ fn foldable_deps(view: &View<'_>, inst: usize) -> Option<(u8, [u32; 3], bool)> {
             let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
             Some((n, deps, false))
         }
+        Op::Fcmp => {
+            let mut o = view.operands(inst);
+            o.float_cond();
+            let (a, b) = (o.value().0, o.value().0);
+            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
+            Some((n, deps, false))
+        }
         Op::Neg
         | Op::Not
         | Op::Clz
@@ -400,6 +451,9 @@ fn foldable_deps(view: &View<'_>, inst: usize) -> Option<(u8, [u32; 3], bool)> {
         | Op::Zext
         | Op::Sext
         | Op::Trunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::Bitcast
         | Op::Freeze => {
             let mut o = view.operands(inst);
             Some((1, [o.value().0, 0, 0], false))
@@ -445,26 +499,38 @@ impl<A: Allocator> Facts<'_, A> {
 
     /// The known integer `value` reads, when its type is a scalar integer.
     fn int(&self, value: u32) -> Option<(u128, u32)> {
-        let ty = Ty(self.view.tys[value as usize]);
+        let ty = Ty(at(self.view.tys, to_idx(value), 0));
         if !ty.is_scalar() || !ty.is_int() {
             return None;
         }
-        match self.known[self.resolve(value) as usize] {
+        match at(&self.known, to_idx(self.resolve(value)), Known::No) {
             Known::Int(it) => Some((it, ty.bits(self.view.head.ptr_bits))),
-            Known::No | Known::Pair(..) | Known::FuncRef(..) => None,
+            Known::No | Known::Float(..) | Known::Pair(..) | Known::FuncRef(..) => None,
+        }
+    }
+
+    /// The known IEEE-754 float bits `value` reads, when its type is a scalar float.
+    fn float(&self, value: u32) -> Option<(u128, Ty)> {
+        let ty = Ty(at(self.view.tys, to_idx(value), 0));
+        if !ty.is_scalar() || !ty.is_float() {
+            return None;
+        }
+        match at(&self.known, to_idx(self.resolve(value)), Known::No) {
+            Known::Float(bits) => Some((bits, ty)),
+            Known::No | Known::Int(..) | Known::Pair(..) | Known::FuncRef(..) => None,
         }
     }
 
     /// The known `RefId` (of `RefKind::Func`) `value` resolves to, when `value` is a pointer
     /// originating from `Op::FuncAddr`.
     fn func_ref(&self, value: u32) -> Option<u32> {
-        let ty = Ty(self.view.tys[value as usize]);
+        let ty = Ty(at(self.view.tys, to_idx(value), 0));
         if ty != Ty::PTR {
             return None;
         }
-        match self.known[self.resolve(value) as usize] {
+        match at(&self.known, to_idx(self.resolve(value)), Known::No) {
             Known::FuncRef(r) => Some(r),
-            Known::No | Known::Int(..) | Known::Pair(..) => None,
+            Known::No | Known::Int(..) | Known::Float(..) | Known::Pair(..) => None,
         }
     }
 
@@ -494,6 +560,8 @@ impl<A: Allocator> Facts<'_, A> {
         let mut all_same = true;
         let mut constant = None;
         let mut all_constant = true;
+        let mut fconst = None;
+        let mut all_fconst = true;
         let mut func_ref = None;
         let mut all_func_ref = true;
         for &args in edges {
@@ -512,6 +580,12 @@ impl<A: Allocator> Facts<'_, A> {
                 (Some(_), Some(_)) => {}
                 (None, _) => all_constant = false,
             }
+            match (self.float(arg), fconst) {
+                (Some((bits, _)), None) => fconst = Some(bits),
+                (Some((bits, _)), Some(was)) if bits != was => all_fconst = false,
+                (Some(_), Some(_)) => {}
+                (None, _) => all_fconst = false,
+            }
             match (self.func_ref(arg), func_ref) {
                 (Some(r), None) => func_ref = Some(r),
                 (Some(r), Some(was)) if r != was => all_func_ref = false,
@@ -519,13 +593,16 @@ impl<A: Allocator> Facts<'_, A> {
                 (None, _) => all_func_ref = false,
             }
         }
-        let ty = Ty(self.view.tys[param]);
-        match (same, all_same, constant, all_constant, func_ref, all_func_ref) {
-            (Some(value), true, _, _, _, _) => Fact::Stands(value),
-            (Some(_), false, Some(it), true, _, _) if ty.is_scalar() && ty.is_int() => {
+        let ty = Ty(at(self.view.tys, param, 0));
+        match (same, all_same, constant, all_constant, fconst, all_fconst, func_ref, all_func_ref) {
+            (Some(value), true, _, _, _, _, _, _) => Fact::Stands(value),
+            (Some(_), false, Some(it), true, _, _, _, _) if ty.is_scalar() && ty.is_int() => {
                 Fact::Known(Known::Int(it))
             }
-            (Some(_), false, _, _, Some(r), true) if ty == Ty::PTR => {
+            (Some(_), false, _, _, Some(bits), true, _, _) if ty.is_scalar() && ty.is_float() => {
+                Fact::Known(Known::Float(bits))
+            }
+            (Some(_), false, _, _, _, _, Some(r), true) if ty == Ty::PTR => {
                 Fact::Known(Known::FuncRef(r))
             }
             _ => Fact::None,
@@ -541,6 +618,65 @@ impl<A: Allocator> Facts<'_, A> {
         let op = view.op(inst);
         let ty = Ty(view.tys[inst]);
         let Some(width) = (ty.is_scalar() && ty.is_int()).then(|| ty.bits(view.head.ptr_bits)) else {
+            if ty.is_scalar() && ty.is_float() {
+                let mut o = view.operands(inst);
+                let ptr_bits = view.head.ptr_bits;
+                return match op {
+                    Op::Fconst => {
+                        Fact::Known(Known::Float(u128::from(o.imm()) & mask(ty.bits(ptr_bits))))
+                    }
+                    Op::FconstWide => {
+                        Fact::Known(Known::Float(wide_value(o.constant(), ty.bits(ptr_bits))))
+                    }
+                    Op::Fneg | Op::Fabs => self
+                        .float(o.value().0)
+                        .and_then(|(a, _)| fold_float_unary(op, ty, a))
+                        .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
+                    Op::Fadd
+                    | Op::Fsub
+                    | Op::Fmul
+                    | Op::Fdiv
+                    | Op::FminNum
+                    | Op::FmaxNum
+                    | Op::Fminimum
+                    | Op::Fmaximum
+                    | Op::Fcopysign => match (self.float(o.value().0), self.float(o.value().0)) {
+                        (Some((a, _)), Some((b, _))) => fold_float_binary(op, ty, a, b)
+                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
+                        _ => Fact::None,
+                    },
+                    Op::UitoFp | Op::SitoFp => {
+                        let src = o.value().0;
+                        let from_ty = Ty(at(view.tys, to_idx(src), 0));
+                        self.int(src)
+                            .and_then(|(a, _)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
+                    }
+                    Op::Fpext | Op::Fptrunc => {
+                        let src = o.value().0;
+                        self.float(src)
+                            .and_then(|(a, from_ty)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
+                    }
+                    Op::Bitcast => {
+                        let src = o.value().0;
+                        let from_ty = Ty(at(view.tys, to_idx(src), 0));
+                        let src_bits = self
+                            .int(src)
+                            .map(|(v, _)| v)
+                            .or_else(|| self.float(src).map(|(v, _)| v));
+                        src_bits
+                            .and_then(|a| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
+                    }
+                    Op::Freeze => match self.float(o.value().0) {
+                        Some((a, _)) => Fact::Known(Known::Float(a)),
+                        None => Fact::None,
+                    },
+                    Op::Select => self.select(inst),
+                    _ => Fact::None,
+                };
+            }
             return match op {
                 Op::FuncAddr => Fact::Known(Known::FuncRef(view.data[inst])),
                 Op::Freeze if ty == Ty::PTR => match self.func_ref(view.operands(inst).value().0) {
@@ -646,11 +782,36 @@ impl<A: Allocator> Facts<'_, A> {
                     _ => Fact::None,
                 }
             }
+            Op::Fcmp => {
+                let cond = o.float_cond();
+                match (self.float(o.value().0), self.float(o.value().0)) {
+                    (Some((a, fty)), Some((b, _))) => fold_float_cmp(cond, fty, a, b)
+                        .map_or(Fact::None, |holds| Fact::Known(Known::Int(u128::from(holds)))),
+                    _ => Fact::None,
+                }
+            }
             Op::Select => self.select(inst),
             Op::Zext | Op::Sext | Op::Trunc => match self.int(o.value().0) {
                 Some((a, from)) => Fact::Known(Known::Int(convert(op, a, from, width))),
                 None => Fact::None,
             },
+            Op::FptoUi | Op::FptoSi => {
+                let src = o.value().0;
+                self.float(src)
+                    .and_then(|(a, from_ty)| fold_float_convert(op, from_ty, ty, view.head.ptr_bits, a))
+                    .map_or(Fact::None, |r| Fact::Known(Known::Int(r)))
+            }
+            Op::Bitcast => {
+                let src = o.value().0;
+                let from_ty = Ty(at(view.tys, to_idx(src), 0));
+                let src_bits = self
+                    .int(src)
+                    .map(|(v, _)| v)
+                    .or_else(|| self.float(src).map(|(v, _)| v));
+                src_bits
+                    .and_then(|a| fold_float_convert(op, from_ty, ty, view.head.ptr_bits, a))
+                    .map_or(Fact::None, |r| Fact::Known(Known::Int(r)))
+            }
             Op::Freeze => match self.int(o.value().0) {
                 Some((a, _)) => Fact::Known(Known::Int(a)),
                 None => Fact::None,
@@ -660,7 +821,7 @@ impl<A: Allocator> Facts<'_, A> {
     }
 
     /// A `select`: the arm a known condition picks, the one value of both arms, or the one
-    /// known integer or function reference of both.
+    /// known integer, float or function reference of both.
     fn select(&self, inst: usize) -> Fact {
         let mut o = self.view.operands(inst);
         let cond = o.value().0;
@@ -671,11 +832,17 @@ impl<A: Allocator> Facts<'_, A> {
         if a == b {
             return Fact::Stands(a);
         }
-        let ty = Ty(self.view.tys[inst]);
+        let ty = Ty(at(self.view.tys, inst, 0));
         if ty.is_scalar() && ty.is_int() {
             if let (Some((x, _)), Some((y, _))) = (self.int(a), self.int(b)) {
                 if x == y {
                     return Fact::Known(Known::Int(x));
+                }
+            }
+        } else if ty.is_scalar() && ty.is_float() {
+            if let (Some((x, _)), Some((y, _))) = (self.float(a), self.float(b)) {
+                if x == y {
+                    return Fact::Known(Known::Float(x));
                 }
             }
         } else if ty == Ty::PTR {
@@ -782,8 +949,11 @@ fn drain_worklist<A: Allocator + Copy>(
             let root = to_idx(stands_v);
             set_at(stand_next, v, at(stand_head, root, NONE));
             set_at(stand_head, root, v_u32);
-        } else if matches!(at(&facts.known, v, Known::No), Known::Int(_))
-            && !matches!(view.op(v), Op::Param | Op::Iconst | Op::IconstWide)
+        } else if matches!(at(&facts.known, v, Known::No), Known::Int(_) | Known::Float(_))
+            && !matches!(
+                view.op(v),
+                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide
+            )
         {
             *any_folded = true;
         }
@@ -821,6 +991,7 @@ fn is_pure_scalar_int_foldable(op: Op) -> bool {
             | Op::Popcnt
             | Op::Bswap
             | Op::Bitrev
+            | Op::Project
     )
 }
 

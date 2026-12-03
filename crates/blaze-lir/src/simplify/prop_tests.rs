@@ -706,3 +706,72 @@ fn prop_does_not_fold_unknown_packed_enum_tag() {
         assert_eq!(returned_int(&after), want);
     }
 }
+
+#[test]
+fn prop_folds_float_int_conversions_and_fdiv_bit_exact_against_eval() {
+    // 1. `1.0 / ((1u64 << 53) as f64)` folds to exact `FconstWide(0x3ca0_0000_0000_0000)`
+    //    with zero `UitoFp` and zero `Fdiv`.
+    let func = one_block(Ty::F64, |b| {
+        let one = b.fconst(Ty::F64, u128::from(1.0f64.to_bits()));
+        let denom_i = b.iconst(Ty::I64, 1u128 << 53);
+        let denom_f = b.convert(Op::UitoFp, Flags::NONE, Ty::F64, denom_i);
+        b.binary(Op::Fdiv, Flags::NONE, one, denom_f)
+    });
+    let prop = propagate(func.view(), TestHeap).expect("propagates");
+    verify(prop.view()).expect("verified after propagate");
+    let cleaned = dead(prop.view(), TestHeap).expect("cleans");
+    verify(cleaned.view()).expect("verified after dead");
+
+    let cleaned_ops = ops(cleaned.view());
+    assert!(!cleaned_ops.contains(&Op::UitoFp), "UitoFp must fold away:\n{}", print(cleaned.view()));
+    assert!(!cleaned_ops.contains(&Op::Fdiv), "Fdiv must fold away:\n{}", print(cleaned.view()));
+    assert!(cleaned_ops.contains(&Op::FconstWide), "expected FconstWide:\n{}", print(cleaned.view()));
+
+    let before = run_in(func.view(), &[], FUEL, TestHeap).expect("before runs");
+    let after = run_in(cleaned.view(), &[], FUEL, TestHeap).expect("after runs");
+    assert_eq!(before, after);
+    assert_eq!(returned_int(&after), 0x3ca0_0000_0000_0000u128);
+
+    // 2. Differential check across SitoFp, UitoFp, Fpext, Fptrunc, FptoUi, FptoSi, Bitcast
+    //    including negative, NaN, and out-of-range saturation cases.
+    let cases: &[(Op, Ty, Ty, u128)] = &[
+        (Op::SitoFp, Ty::I32, Ty::F64, u128::from((-42i32).cast_unsigned())),
+        (Op::SitoFp, Ty::I64, Ty::F32, u128::from(i64::MIN.cast_unsigned())),
+        (Op::UitoFp, Ty::I64, Ty::F64, u128::from(u64::MAX)),
+        (Op::Fpext, Ty::F32, Ty::F64, u128::from((-3.25f32).to_bits())),
+        (Op::Fptrunc, Ty::F64, Ty::F32, u128::from(core::f64::consts::PI.to_bits())),
+        (Op::FptoUi, Ty::F64, Ty::I32, u128::from(42.9f64.to_bits())),
+        (Op::FptoUi, Ty::F64, Ty::I32, u128::from((-5.0f64).to_bits())),
+        (Op::FptoUi, Ty::F64, Ty::I32, u128::from(f64::NAN.to_bits())),
+        (Op::FptoUi, Ty::F64, Ty::I32, u128::from(1e30f64.to_bits())),
+        (Op::FptoSi, Ty::F64, Ty::I32, u128::from((-42.9f64).to_bits())),
+        (Op::FptoSi, Ty::F64, Ty::I32, u128::from(f64::NAN.to_bits())),
+        (Op::FptoSi, Ty::F64, Ty::I32, u128::from(1e30f64.to_bits())),
+        (Op::FptoSi, Ty::F64, Ty::I32, u128::from((-1e30f64).to_bits())),
+        (Op::Bitcast, Ty::I64, Ty::F64, u128::from(0x3ff0_0000_0000_0000u64)),
+        (Op::Bitcast, Ty::F32, Ty::I32, u128::from((-0.0f32).to_bits())),
+    ];
+
+    for &(op, src_ty, dst_ty, bits) in cases {
+        let cfunc = one_block(dst_ty, |b| {
+            let src = if src_ty.is_float() {
+                b.fconst(src_ty, bits)
+            } else {
+                b.iconst(src_ty, bits)
+            };
+            b.convert(op, Flags::NONE, dst_ty, src)
+        });
+        let cprop = propagate(cfunc.view(), TestHeap).expect("propagates");
+        let cclean = dead(cprop.view(), TestHeap).expect("cleans");
+        verify(cclean.view()).expect("verified");
+
+        assert!(
+            !ops(cclean.view()).contains(&op),
+            "op {op:?} ({src_ty:?} -> {dst_ty:?}, {bits:#x}) failed to fold:\n{}",
+            print(cclean.view())
+        );
+        let expect = run_in(cfunc.view(), &[], FUEL, TestHeap).expect("before eval");
+        let got = run_in(cclean.view(), &[], FUEL, TestHeap).expect("after eval");
+        assert_eq!(expect, got, "bit-exact mismatch for {op:?} ({src_ty:?} -> {dst_ty:?}, {bits:#x})");
+    }
+}

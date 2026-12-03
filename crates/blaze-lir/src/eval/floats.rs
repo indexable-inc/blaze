@@ -52,7 +52,7 @@ trait Float:
 }
 
 macro_rules! float {
-    ($t:ty, $bits:ty) => {
+    ($t:ty, $bits:ty, $of_u128:path, $of_i128:path) => {
         impl Float for $t {
             const BITS: u32 = <$bits>::BITS;
             fn of(bits: u128) -> $t {
@@ -86,23 +86,23 @@ macro_rules! float {
                 <$t>::mul_add(self, b, c)
             }
             fn of_u128(value: u128) -> $t {
-                value as $t
+                $of_u128(value)
             }
             fn of_i128(value: i128) -> $t {
-                value as $t
+                $of_i128(value)
             }
             fn to_u128(self) -> u128 {
-                self as u128
+                crate::arith::f64_to_u128_sat(self as f64)
             }
             fn to_i128(self) -> i128 {
-                self as i128
+                crate::arith::f64_to_i128_sat(self as f64)
             }
         }
     };
 }
 
-float!(f32, u32);
-float!(f64, u64);
+float!(f32, u32, crate::arith::u128_to_f32, crate::arith::i128_to_f32);
+float!(f64, u64, crate::arith::u128_to_f64, crate::arith::i128_to_f64);
 
 const NARROW: &str = "an f16 or f128 operation other than two-operand arithmetic, `fcmp` or a float conversion";
 

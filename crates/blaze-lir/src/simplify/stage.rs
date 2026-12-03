@@ -6,12 +6,22 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use super::{SimplifyError, dead, propagate, scalar_replace};
+use super::{SimplifyError, coalesce_cfg, dead, propagate, scalar_replace};
 use crate::{
     Func, View,
     body::{Bodies, BodyId},
     inline::{Bound, InlineError, inline_trivial},
 };
+
+/// Linear intra-procedural simplification (`scalar_replace -> propagate -> dead -> coalesce_cfg`),
+/// without inlining or quadratic CFG transforms. Shrinks straight-line `ColdFast` helpers and
+/// `InlineBody`s before emission and persistence.
+pub fn simplify_linear<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    let replaced = scalar_replace(view, alloc)?;
+    let propagated = propagate(replaced.view(), alloc)?;
+    let dced = dead(propagated.view(), alloc)?;
+    coalesce_cfg(dced.view(), alloc)
+}
 
 /// The body `view` (whose identity is `root`; its callees from `bodies`) through the whole
 /// stage, in `alloc`, verified; with the bodies the inliner spliced into it, sorted, unique:
