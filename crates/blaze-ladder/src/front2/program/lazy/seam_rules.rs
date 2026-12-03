@@ -457,9 +457,23 @@ pub(in crate::front2::program) fn caller_site<'n, S: PositionSource<'n>>(
     owner: ItemKey,
     body: &Body<'_>,
     expr: ExprId,
-    mut cache: Option<&mut SiteCache<'n>>,
+    cache: Option<&mut SiteCache<'n>>,
 ) -> Result<blaze_build::CallerSite<'n>, SiteGap> {
     let offset = expr_offset(body, expr).ok_or(SiteGap::NoRange { owner, expr })?;
+    caller_site_at(names, keys, store, owner, offset, cache)
+}
+
+/// Same rule as [`caller_site`], taking a pre-computed body-relative byte `offset` directly
+/// (as `blaze-body` statements store in `Span::lo`) so `blaze-body-build` shares the exact same
+/// source-anchor and local-declaration adjustment rule (rule 30, rule 71).
+pub(in crate::front2::program) fn caller_site_at<'n, S: PositionSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    owner: ItemKey,
+    offset: u32,
+    mut cache: Option<&mut SiteCache<'n>>,
+) -> Result<blaze_build::CallerSite<'n>, SiteGap> {
     if let Some(&base) = cache.as_ref().and_then(|c| c.caller_bases.get(&owner)) {
         return base.resolve(owner, offset);
     }

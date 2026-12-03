@@ -1321,6 +1321,10 @@ impl Adts for Recorded<'_, '_> {
         self.world.caller_site(owner, expr)
     }
 
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+        self.world.caller_site_at(owner, offset)
+    }
+
     /// Not logged, as `caller_site`: the builder asks it only of the body's own owner (a
     /// `Fn*` shim's `Fn*` method, blaze-build walk/track_caller.rs `shim_caller_arg`), so the
     /// site is of the item the record is named by and item-relative (rule 71).

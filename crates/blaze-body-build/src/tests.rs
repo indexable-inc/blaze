@@ -1115,6 +1115,141 @@ bb1:
     );
 }
 
+/// Regression: `row_caller_site` in `term.rs` must emit the persistent source-anchor item and
+/// adjusted offset returned by `Adts::caller_site_at` (or `Adts::def_site` for spanless rows),
+/// NEVER the raw checker key `self.item` (which for impl/trait members, written locals, or
+/// specialized items does not exist in cold `Records::source_position` during `--aot-experimental`
+/// export).
+#[test]
+fn row_caller_site_preserves_source_anchor_item_and_offset() {
+    const TRACKED_INNER: ItemKey = ItemKey(0x211);
+    const MEMBER_CHECKER_KEY: ItemKey = ItemKey(0x212);
+    const MEMBER_SOURCE_KEY: ItemKey = ItemKey(0x9912);
+    const LOCAL_SOURCE_KEY: ItemKey = ItemKey(0x8812);
+    const LOC_ADT: ItemKey = ItemKey(0x213);
+
+    struct AnchorWorld {
+        loc_tys: PortableTys<'static>,
+        loc_fields: [blaze_typeck::Field; 3],
+        loc_variants: [blaze_typeck::Variant; 1],
+        override_caller_site_at: bool,
+    }
+    impl LayoutFacts for AnchorWorld {
+        fn adt(&self, k: ItemKey) -> Option<Adt<'_>> {
+            if k == LOC_ADT {
+                Some(Adt {
+                    kind: blaze_typeck::AdtKind::Struct,
+                    generics: 0,
+                    types: self.loc_tys.view(),
+                    variants: &self.loc_variants,
+                    fields: &self.loc_fields,
+                })
+            } else {
+                None
+            }
+        }
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> { Ok(ReprAttrs::RUST) }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+    impl Adts for AnchorWorld {
+        fn adt(&self, k: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, k) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> blaze_build::UbChecks { blaze_build::UbChecks::Off }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
+        fn location_adt(&self) -> Option<ItemKey> { Some(LOC_ADT) }
+        fn track_caller(&self, inst: blaze_build::Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, blaze_build::BuildError> {
+            Ok(Some(inst.item == TRACKED_INNER))
+        }
+        fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+            assert_eq!(item, MEMBER_CHECKER_KEY);
+            Ok(blaze_build::CallerSite { file: "src/lib.rs", item: MEMBER_SOURCE_KEY, offset: 14 })
+        }
+        fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+            if self.override_caller_site_at {
+                assert_eq!(owner, MEMBER_CHECKER_KEY);
+                Ok(blaze_build::CallerSite { file: "src/lib.rs", item: LOCAL_SOURCE_KEY, offset: offset - 5 })
+            } else {
+                let def = self.def_site(owner)?;
+                Ok(blaze_build::CallerSite { file: def.file, item: def.item, offset })
+            }
+        }
+    }
+
+    let mut lt = PortableTys::new_in(heap());
+    let str_t = lt.intern(PNode::Str).unwrap();
+    let ref_str = lt.intern(PNode::Ref(Mutbl::Not, str_t)).unwrap();
+    let u32_t = lt.intern(PNode::Uint(blaze_typeck::UintTy::U32)).unwrap();
+    let loc_fields = [
+        blaze_typeck::Field { name: blaze_typeck::Name::of("file"), ty: ref_str },
+        blaze_typeck::Field { name: blaze_typeck::Name::of("line"), ty: u32_t },
+        blaze_typeck::Field { name: blaze_typeck::Name::of("col"), ty: u32_t },
+    ];
+    let loc_variants = [blaze_typeck::Variant {
+        key: LOC_ADT,
+        name: blaze_typeck::Name::of("Location"),
+        fields: blaze_typeck::List { start: 0, len: 3 },
+        ctor: blaze_typeck::CtorKind::Braces,
+    }];
+    let mut t = PortableTys::new_in(heap());
+    let _i64_ = t.intern(PNode::Int(IntTy::I64)).unwrap(); // t0
+
+    let check_positions = |body_text: &str, override_caller_site_at: bool, expect_item: ItemKey, expect_site: u32| {
+        let mut lt2 = PortableTys::new_in(heap());
+        let st = lt2.intern(PNode::Str).unwrap();
+        let rs = lt2.intern(PNode::Ref(Mutbl::Not, st)).unwrap();
+        let u32t = lt2.intern(PNode::Uint(blaze_typeck::UintTy::U32)).unwrap();
+        let lf = [
+            blaze_typeck::Field { name: blaze_typeck::Name::of("file"), ty: rs },
+            blaze_typeck::Field { name: blaze_typeck::Name::of("line"), ty: u32t },
+            blaze_typeck::Field { name: blaze_typeck::Name::of("col"), ty: u32t },
+        ];
+        let w = AnchorWorld { loc_tys: lt2, loc_fields: lf, loc_variants, override_caller_site_at };
+        let parsed = blaze_body::text::parse(body_text, heap()).unwrap();
+        let verified = blaze_body::verify(&parsed).unwrap();
+        let mut g = PortableTys::new_in(heap());
+        let mut s = Subst { args: &[], ground: &mut g, scratch: heap() };
+        let built = build(verified, t.view(), MEMBER_CHECKER_KEY, &mut s, &w, heap()).unwrap();
+        let view = built.func.view();
+        let mut count = 0usize;
+        for d in (0..view.datas.len() as u32).map(blaze_lir::func::DataId) {
+            for pos in view.data_positions_of(d) {
+                assert_ne!(pos.item_key(), MEMBER_CHECKER_KEY.0, "must never emit raw checker key in DataPosition");
+                assert_eq!(pos.item_key(), expect_item.0);
+                assert_eq!(pos.site, expect_site);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2, "expected line and col DataPositions");
+    };
+
+    let spanned = "\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  call fn k211<0,0>(copy _1) -> _0 then bb1 unwind continue @189..200
+bb1:
+  return
+";
+    let spanless = "\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  call fn k211<0,0>(copy _1) -> _0 then bb1 unwind continue
+bb1:
+  return
+";
+    // 1. Spanned row through default `caller_site_at` (impl/trait member): keeps `def.item`.
+    check_positions(spanned, false, MEMBER_SOURCE_KEY, 189);
+    // 2. Spanned row through custom `caller_site_at` (written local with doc comments): keeps adjusted anchor + offset.
+    check_positions(spanned, true, LOCAL_SOURCE_KEY, 184);
+    // 3. Spanless row: uses `def_site` anchor + offset.
+    check_positions(spanless, true, MEMBER_SOURCE_KEY, 14);
+    let _ = (lt, loc_fields);
+}
+
 #[test]
 fn synthetic_drop_glue_and_shims_build_and_verify() {
     use blaze_typeck::{Adt, AdtKind, CtorKind, Field, FnPtrHeader, FnSig, List, Name, Variant};

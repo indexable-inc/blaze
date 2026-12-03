@@ -1172,6 +1172,11 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         self.0.caller_site(owner, expr)
     }
 
+    /// From the front end (`FrontEnd::caller_site_at`): item-relative, never a line (rule 71).
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+        self.0.caller_site_at(owner, offset)
+    }
+
     /// From the front end (`FrontEnd::def_site`): item-relative, as `caller_site`.
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         self.0.def_site(item)
@@ -4133,6 +4138,7 @@ mod missing_record_retry_tests {
         fn soft_float_routines(&self, alloc: Alloc<'_>) -> crate::front2::builtins_shim::Builtins { FrontEnd::soft_float_routines(&self.inner, alloc) }
         fn termination_report(&self) -> Option<ItemKey> { FrontEnd::termination_report(&self.inner) }
         fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::caller_site(&self.inner, owner, expr) }
+        fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::caller_site_at(&self.inner, owner, offset) }
         fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::def_site(&self.inner, item) }
         fn expr_site(&self, owner: ItemKey, expr: ExprId) -> Option<u32> { FrontEnd::expr_site(&self.inner, owner, expr) }
         fn source_position(&self, item: ItemKey, site: u32) -> Result<(u32, u32), crate::seam::PositionGap> { FrontEnd::source_position(&self.inner, item, site) }
