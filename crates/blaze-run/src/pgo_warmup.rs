@@ -2,7 +2,7 @@
 //!
 //! Given decayed cross-run PGO weights and a predicate identifying symbols already placed in the
 //! child's slots, [`plan_pgo_warmup`] deterministically selects the bounded highest-weight batch
-//! of symbols to pre-warm on Tier-0 workers and flags the hottest subset for Tier-1 SOTA
+//! of symbols to pre-warm on Tier-0 workers and flags the hottest subset for Tier-1 opt
 //! promotion. Zero ambient state, zero `unsafe`, explicit allocation (`Alloc<'a>`).
 
 #![blaze::sans_io]
@@ -19,8 +19,8 @@ pub struct WarmupBudget {
     pub max_frontier_steps: usize,
     /// Minimum PGO weight required for a symbol to qualify for warm-up.
     pub min_weight: u64,
-    /// Minimum PGO weight at which a candidate is flagged for Tier-1 SOTA optimization.
-    pub sota_threshold: u64,
+    /// Minimum PGO weight at which a candidate is flagged for Tier-1 opt optimization.
+    pub opt_threshold: u64,
 }
 
 /// One symbol selected for speculative PGO warm-up.
@@ -28,7 +28,7 @@ pub struct WarmupBudget {
 pub struct WarmupCandidate {
     pub symbol: [u8; 32],
     pub weight: u64,
-    pub want_sota: bool,
+    pub want_opt: bool,
 }
 
 /// Planted-bug controls for deterministic simulation verification (Rule 43).
@@ -50,7 +50,7 @@ impl blaze_own::planted::Plants for WarmupPlant {}
 /// - Filters out symbols where `already_placed(&symbol)` is `true` or `weight < budget.min_weight`.
 /// - Sorts remaining candidates deterministically by `(weight DESC, symbol ASC)` (Rule 25).
 /// - Truncates to `budget.max_jobs` (Rule 18).
-/// - Sets `want_sota = weight >= budget.sota_threshold`.
+/// - Sets `want_opt = weight >= budget.opt_threshold`.
 pub fn plan_pgo_warmup<'a>(
     weights: &[([u8; 32], u64)],
     already_placed: &dyn Fn(&[u8; 32]) -> bool,
@@ -108,7 +108,7 @@ fn plan_pgo_warmup_impl<'a>(
         out.push(WarmupCandidate {
             symbol,
             weight,
-            want_sota: weight >= budget.sota_threshold,
+            want_opt: weight >= budget.opt_threshold,
         });
     }
 
@@ -138,7 +138,7 @@ mod tests {
         ExceedsCap { got: usize, max_jobs: usize },
         AlreadyPlacedIncluded,
         BelowMinWeight { weight: u64, min_weight: u64 },
-        WrongSotaTag { weight: u64, threshold: u64, want_sota: bool },
+        WrongOptTag { weight: u64, threshold: u64, want_opt: bool },
         WrongOrder { why: &'static str },
     }
 
@@ -154,10 +154,10 @@ mod tests {
                 WarmupBroken::BelowMinWeight { weight, min_weight } => {
                     write!(f, "candidate weight {weight} is below min_weight={min_weight}")
                 }
-                WarmupBroken::WrongSotaTag { weight, threshold, want_sota } => {
+                WarmupBroken::WrongOptTag { weight, threshold, want_opt } => {
                     write!(
                         f,
-                        "candidate weight {weight} with sota_threshold={threshold} had want_sota={want_sota}"
+                        "candidate weight {weight} with opt_threshold={threshold} had want_opt={want_opt}"
                     )
                 }
                 WarmupBroken::WrongOrder { why } => write!(f, "warmup ordering violated: {why}"),
@@ -189,7 +189,7 @@ mod tests {
             .map(|(symbol, weight)| WarmupCandidate {
                 symbol,
                 weight,
-                want_sota: weight >= budget.sota_threshold,
+                want_opt: weight >= budget.opt_threshold,
             })
             .collect();
         expected.sort_by_key(|c| (Reverse(c.weight), c.symbol));
@@ -201,9 +201,9 @@ mod tests {
         let count = usize::try_from(tape.range(2..24, "count")).expect("small");
         let max_jobs = usize::try_from(tape.range(1..10, "max_jobs")).expect("small");
         let min_weight = tape.range(0..40, "min_weight");
-        let sota_threshold = tape.range(min_weight..120, "sota_threshold");
+        let opt_threshold = tape.range(min_weight..120, "opt_threshold");
         let max_frontier_steps = usize::try_from(tape.range(1..64, "max_frontier_steps")).expect("small");
-        let budget = WarmupBudget { max_jobs, max_frontier_steps, min_weight, sota_threshold };
+        let budget = WarmupBudget { max_jobs, max_frontier_steps, min_weight, opt_threshold };
 
         let mut weights: std::vec::Vec<([u8; 32], u64)> = std::vec::Vec::with_capacity(count);
         let mut placed: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -231,7 +231,7 @@ mod tests {
             }));
         }
 
-        // 2. Filtering & SOTA tagging invariants.
+        // 2. Filtering & opt tagging invariants.
         for cand in got.iter() {
             if placed.contains(&cand.symbol) {
                 return Err(Broken::Oracle(WarmupBroken::AlreadyPlacedIncluded));
@@ -242,12 +242,12 @@ mod tests {
                     min_weight: budget.min_weight,
                 }));
             }
-            let expected_sota = cand.weight >= budget.sota_threshold;
-            if cand.want_sota != expected_sota {
-                return Err(Broken::Oracle(WarmupBroken::WrongSotaTag {
+            let expected_opt = cand.weight >= budget.opt_threshold;
+            if cand.want_opt != expected_opt {
+                return Err(Broken::Oracle(WarmupBroken::WrongOptTag {
                     weight: cand.weight,
-                    threshold: budget.sota_threshold,
-                    want_sota: cand.want_sota,
+                    threshold: budget.opt_threshold,
+                    want_opt: cand.want_opt,
                 }));
             }
         }
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_pgo_warmup_determinism_filtering_sota_and_cap() {
+    fn plan_pgo_warmup_determinism_filtering_opt_and_cap() {
         let alloc = blaze_own::testing::heap().alloc();
         let placed_sym = sym(0x09);
         let weights = [
@@ -301,18 +301,18 @@ mod tests {
             max_jobs: 5,
             max_frontier_steps: 16,
             min_weight: 100,
-            sota_threshold: 500,
+            opt_threshold: 500,
         };
 
         let got = plan_pgo_warmup(&weights, &|s| *s == placed_sym, budget, alloc);
         assert_eq!(
             got.as_slice(),
             &[
-                WarmupCandidate { symbol: sym(0x02), weight: 900, want_sota: true },
-                WarmupCandidate { symbol: sym(0x01), weight: 500, want_sota: true },
-                WarmupCandidate { symbol: sym(0x03), weight: 500, want_sota: true },
-                WarmupCandidate { symbol: sym(0x05), weight: 500, want_sota: true },
-                WarmupCandidate { symbol: sym(0x04), weight: 499, want_sota: false },
+                WarmupCandidate { symbol: sym(0x02), weight: 900, want_opt: true },
+                WarmupCandidate { symbol: sym(0x01), weight: 500, want_opt: true },
+                WarmupCandidate { symbol: sym(0x03), weight: 500, want_opt: true },
+                WarmupCandidate { symbol: sym(0x05), weight: 500, want_opt: true },
+                WarmupCandidate { symbol: sym(0x04), weight: 499, want_opt: false },
             ]
         );
 
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(got_all.len(), 6);
         assert_eq!(
             got_all[5],
-            WarmupCandidate { symbol: sym(0x08), weight: 100, want_sota: false }
+            WarmupCandidate { symbol: sym(0x08), weight: 100, want_opt: false }
         );
 
         // Zero cap yields empty plan.

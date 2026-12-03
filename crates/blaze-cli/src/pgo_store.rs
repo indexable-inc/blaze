@@ -28,27 +28,27 @@ const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 3";
 
 /// Maximum per-run body weight awarded to a cold function whose observed call count stayed below
 /// `TIER_UP_CALL_THRESHOLD`: its `7/8` exponential-decay steady-state fixed point
-/// (`48 / (1/8) = 384`, integer floor `377`) stays strictly below `PGO_SOTA_PROMOTE_THRESHOLD = 400`
-/// so cold functions never creep into proactive SOTA promotion across repeated runs, while hotter
+/// (`48 / (1/8) = 384`, integer floor `377`) stays strictly below `PGO_OPT_PROMOTE_THRESHOLD = 400`
+/// so cold functions never creep into proactive opt promotion across repeated runs, while hotter
 /// cold functions still rank strictly above colder ones.
 pub(crate) const MAX_COLD_CALL_WEIGHT: u64 = 48;
 
-/// Weight awarded to each function promoted to SOTA (or crossing `TIER_UP_CALL_THRESHOLD`) during
+/// Weight awarded to each function promoted to opt (or crossing `TIER_UP_CALL_THRESHOLD`) during
 /// one JIT run so cross-run PGO prioritizes hot functions for speculative compile and proactive
-/// SOTA promotion.
+/// opt promotion.
 pub(crate) const JIT_HOT_BODY_WEIGHT: u64 = 1000;
 
 /// Minimum decayed `BPG1` body weight eligible for PGO-guided startup JIT warm-up.
 pub(crate) const PGO_WARMUP_MIN_WEIGHT: u64 = 1;
 
-/// Minimum decayed `BPG1` body weight for proactive startup Tier-1 SOTA promotion without
+/// Minimum decayed `BPG1` body weight for proactive startup Tier-1 opt promotion without
 /// waiting for `TIER_UP_CALL_THRESHOLD` runtime calls.
-pub(crate) const PGO_SOTA_PROMOTE_THRESHOLD: u64 = 400;
+pub(crate) const PGO_OPT_PROMOTE_THRESHOLD: u64 = 400;
 
 /// Converts an observed per-run call count (`calls > 0`) into a bounded `BPG1` body weight:
 /// - `0` -> `0` (not executed; not recorded)
 /// - `1..TIER_UP_CALL_THRESHOLD` -> `min(calls, MAX_COLD_CALL_WEIGHT)` (monotonic real heat,
-///   steady-state `< PGO_SOTA_PROMOTE_THRESHOLD`)
+///   steady-state `< PGO_OPT_PROMOTE_THRESHOLD`)
 /// - `>= TIER_UP_CALL_THRESHOLD` -> `JIT_HOT_BODY_WEIGHT` (`1000`)
 pub(crate) fn weight_for_calls(calls: u32) -> u64 {
     if calls == 0 {
@@ -108,7 +108,7 @@ pub(crate) fn load_pgo<'m, D: Driver>(
 }
 
 /// Sans-IO merge of real observed per-run call counts (`call_counts`: `(symbol, calls)` where
-/// `calls > 0`) and hot/SOTA-promoted symbols (`JIT_HOT_BODY_WEIGHT`) onto an optional prior
+/// `calls > 0`) and hot/opt-promoted symbols (`JIT_HOT_BODY_WEIGHT`) onto an optional prior
 /// `BPG1` record using `7/8` exponential decay, returning canonical sealed `BPG1` bytes.
 pub(crate) fn merge_jit_call_counts<'a>(
     existing_bpg1: Option<&[u8]>,
@@ -164,7 +164,7 @@ pub(crate) fn pgo_body_entries_in<'a>(
 }
 
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
-/// speculative scheduling and proactive SOTA promotion (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
+/// speculative scheduling and proactive opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(
     bpg1_bytes: &[u8],
     alloc: Alloc<'a>,
@@ -177,7 +177,7 @@ pub(crate) fn hot_symbols_in<'a>(
     Ok(map)
 }
 
-/// Records real observed per-slot call counts (`call_counts`) and hot/SOTA-promoted symbols
+/// Records real observed per-slot call counts (`call_counts`) and hot/opt-promoted symbols
 /// (`JIT_HOT_BODY_WEIGHT`) from a finished JIT run into the program's persisted `BPG1` CAS
 /// profile, returning `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
 pub(crate) fn record_jit_pgo_call_counts<D: Driver>(
@@ -307,8 +307,8 @@ mod tests {
         assert_eq!(weights.get(&cold_high).copied(), Some(40));
         assert_eq!(weights.get(&hot_sym).copied(), Some(JIT_HOT_BODY_WEIGHT));
         assert!(weights.get(&cold_high).copied().unwrap_or(0) > weights.get(&cold_low).copied().unwrap_or(0));
-        assert!(weights.get(&hot_sym).copied().unwrap_or(0) >= PGO_SOTA_PROMOTE_THRESHOLD);
-        assert!(weights.get(&cold_high).copied().unwrap_or(0) < PGO_SOTA_PROMOTE_THRESHOLD);
+        assert!(weights.get(&hot_sym).copied().unwrap_or(0) >= PGO_OPT_PROMOTE_THRESHOLD);
+        assert!(weights.get(&cold_high).copied().unwrap_or(0) < PGO_OPT_PROMOTE_THRESHOLD);
 
         // Second run executes cold_high (40 calls) only: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400),
         // cold_high decays 40 * 7 / 8 + 40 = 75.
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_executed_weight_never_reaches_sota_promote_threshold_after_50_runs() {
+    fn cold_executed_weight_never_reaches_opt_promote_threshold_after_50_runs() {
         let alloc = blaze_own::testing::heap().alloc();
         let cold_sym = [0x33; 32];
         let hot_sym = [0x44; 32];
@@ -346,8 +346,8 @@ mod tests {
             let cold_w = weights.get(&cold_sym).copied().unwrap_or(0);
             let hot_w = weights.get(&hot_sym).copied().unwrap_or(0);
             assert!(
-                cold_w < PGO_SOTA_PROMOTE_THRESHOLD,
-                "run {run}: cold executed weight {cold_w} must stay strictly below PGO_SOTA_PROMOTE_THRESHOLD ({PGO_SOTA_PROMOTE_THRESHOLD})"
+                cold_w < PGO_OPT_PROMOTE_THRESHOLD,
+                "run {run}: cold executed weight {cold_w} must stay strictly below PGO_OPT_PROMOTE_THRESHOLD ({PGO_OPT_PROMOTE_THRESHOLD})"
             );
             assert!(
                 cold_w <= 384,
@@ -355,8 +355,8 @@ mod tests {
             );
             if run <= 7 {
                 assert!(
-                    hot_w >= PGO_SOTA_PROMOTE_THRESHOLD,
-                    "run {run}: hot weight {hot_w} must stay >= PGO_SOTA_PROMOTE_THRESHOLD across 7 runs"
+                    hot_w >= PGO_OPT_PROMOTE_THRESHOLD,
+                    "run {run}: hot weight {hot_w} must stay >= PGO_OPT_PROMOTE_THRESHOLD across 7 runs"
                 );
             }
         }

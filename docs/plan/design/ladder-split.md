@@ -89,7 +89,7 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 **LTO: four places, three roles.**
 - `blaze-lir/src/lto.rs` is the home of the algorithm (SCC order, inlining, summaries; its header says sans-IO). Nothing moves out.
 - Ladder's two files are the export driver. `export_lto_all.rs` calls `lto_optimize_module_par` and `tarjan_sccs` directly (`:31`, `:2071`). Their home is `blaze-export`; the LIR-only passes go to `blaze-lir`.
-- `blaze-emit/src/sota/module.rs` `compile_module_a64` is a second whole-module driver over the same `lto_optimize_module`. Only its own tests and re-exports call it (V). D2: `blaze-emit/src/sota/module.rs` (1,522 lines) is deleted with its re-exports at `sota/mod.rs:50` and `lib.rs:221`; the `MidendPass::LtoOptimizeModule` name at `sota/mod.rs:273` and the mention in `sota/fallback_tests.rs:153` are checked by that lane (Wave 1, lane M).
+- `blaze-emit/src/opt/module.rs` `compile_module_a64` is a second whole-module driver over the same `lto_optimize_module`. Only its own tests and re-exports call it (V). D2: `blaze-emit/src/opt/module.rs` (1,522 lines) is deleted with its re-exports at `opt/mod.rs:50` and `lib.rs:221`; the `MidendPass::LtoOptimizeModule` name at `opt/mod.rs:273` and the mention in `opt/fallback_tests.rs:153` are checked by that lane (Wave 1, lane M).
 - Moving the driver into `blaze-export` conflicts with the manifest's `producer-exclude` note and its `code_builder_never_calls_blaze_export` guard; both must be rewritten in the same change.
 
 ## 3. Seams after the move
@@ -119,7 +119,7 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 | E builder-side files out of `front2` | `git mv` `front2/coroutine_needs.rs` and `builtins_shim.rs` under `run/`; edits `run/lay_states.rs`, `export_lto_all.rs:51`, `tls_index.rs`, `front2/mod.rs` | cli's one `builtins_shim` use |
 | F LTO pre-cut | new `run/export_lir_builder.rs` taking `MakerLirBuilder` and `prepare_and_encode_built_lir`; edits `export_lto.rs`, `export_lto_all.rs` | none |
 | G dead code | removes `direct_comptime.rs` (nothing names it; it is ladder's only `blaze_inproc` user, V), with the owner's consent | drop the `blaze-inproc` dependency |
-| M second LTO driver (D2) | none | deletes `crates/blaze-emit/src/sota/module.rs` (`compile_module_a64` and its types), its re-exports in `sota/mod.rs` and `lib.rs`, and the tests that call it; owns only those blaze-emit files |
+| M second LTO driver (D2) | none | deletes `crates/blaze-emit/src/opt/module.rs` (`compile_module_a64` and its types), its re-exports in `opt/mod.rs` and `lib.rs`, and the tests that call it; owns only those blaze-emit files |
 
 C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequence C, E, F, or hand those two files' import edits to one of them. A's `task.rs` edit and D's `borrows.rs` edit wait for the lanes holding those files.
 

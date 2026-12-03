@@ -14,14 +14,14 @@
 //! # Soundness invariants
 //!
 //! 1. **Landing vs. entry separation (`BlockKind::Cleanup` vs. `BlockKind::Cold`).**
-//!    `blaze-emit`'s `pass/unwind.rs` and `sota/isel.rs` emit `restore_sp() + st(X0, param)` at
+//!    `blaze-emit`'s `pass/unwind.rs` and `opt/isel.rs` emit `restore_sp() + st(X0, param)` at
 //!    the head of every `BlockKind::Cleanup` block, and `blaze-lir`'s verifier refuses any plain
 //!    `jump` targeting a landing block. Therefore:
 //!    - **Entry blocks** are `BlockKind::Cold` (taking one `Ty::PTR` parameter) and are ONLY
 //!      entered via `jump(entry, &[exception])` from landing pads or upstream cleanup steps.
 //!    - **Landing pads** are `BlockKind::Cleanup` (taking one `Ty::PTR` parameter) and are ONLY
 //!      targeted by `invoke` unwind edges.
-//!    Both `pass/unwind.rs` and `sota/isel.rs` propagate `is_cleanup_block` transitively across
+//!    Both `pass/unwind.rs` and `opt/isel.rs` propagate `is_cleanup_block` transitively across
 //!    ordinary successors of `BlockKind::Cleanup`, so calls inside shared `BlockKind::Cold` entry
 //!    blocks receive no unwind row (a panic in a destructor during unwinding aborts as required).
 //! 2. **Exact key coverage.** [`HeldKey`] captures every static fact that changes the instructions

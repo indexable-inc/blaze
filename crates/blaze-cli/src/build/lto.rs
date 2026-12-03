@@ -1,4 +1,4 @@
-//! Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission phase
+//! Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA opt emission phase
 //! (`blaze build --aot-experimental`), including parallel LTO work-stealing runner, live progress
 //! reporting, local content-addressed LTO cache, and post-LTO extra walk.
 
@@ -251,7 +251,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
     }
 }
 
-/// Lock-free live progress sink for whole-program all-crate ThinLTO + SOTA host-ISA emission:
+/// Lock-free live progress sink for whole-program all-crate ThinLTO + opt host-ISA emission:
 /// tracks active functions across all parallel LTO workers via `ActiveWorkerSlots` and emits
 /// 50ms-throttled `Step::Activity` frames (`lto`, `(done, total)`, top-3 slowest active functions)
 /// so `--release` builds never freeze at `0/N` during LTO/emit (Rule 16).
@@ -732,7 +732,7 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
-/// Phase 2 of `export_program`: runs whole-program all-crate ThinLTO + host-ISA SOTA emission,
+/// Phase 2 of `export_program`: runs whole-program all-crate ThinLTO + host-ISA opt emission,
 /// persists walk-built `BLZLIR02` payloads, walks any post-LTO newly discovered symbols, flushes
 /// pending dep/toolchain records, and releases walk-only buffers before assembly/linking.
 #[inline(never)]
@@ -789,7 +789,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<ExportLtoPhaseOut, CliError> {
-    // Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission across
+    // Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA opt emission across
     // `Workspace`, `Locked` third-party dependencies, and `Toolchain` (`core`/`alloc`/`std`)
     // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
     // `HomeCodeStore`).
@@ -949,13 +949,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     && let Some(base_key) = walk.key(row)
                 {
                     let held = lent.get(&cas_key).map_err(|why| {
-                        box_err(ExportCliError::KeepStore { class: "public toolchain SOTA code read", why }, heap)
+                        box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
                     })?;
                     if let Some(held) = held
                         && let Some(hdr) = decode_lto_scc_header(held.bytes)
                         && CodeView::read(hdr.record).is_ok_and(|v| v.positions() == 0)
                     {
-                        let sota_key = crate::own_process::sota_ptr_key(
+                        let opt_key = crate::own_process::opt_ptr_key(
                             walk.symbol(row).0,
                             base_key.0.0,
                             isa,
@@ -963,11 +963,11 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                         );
                         if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
                             lent.commit().map_err(|why| {
-                                box_err(ExportCliError::KeepStore { class: "public toolchain SOTA commit", why }, heap)
+                                box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
                             })?;
                         }
-                        let (saved, _) = crate::own_process::save_sota_cas_public(lent, sota_key, hdr.record).map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA code", why }, heap)
+                        let (saved, _) = crate::own_process::save_opt_cas_public(lent, opt_key, hdr.record).map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
                         })?;
                         dep_typed_toolchain.push(saved);
                     }
@@ -982,7 +982,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     && let Some(base_key) = walk.key(body.row)
                     && CodeView::read(body.record.as_slice()).is_ok_and(|v| v.positions() == 0)
                 {
-                    let sota_key = crate::own_process::sota_ptr_key(
+                    let opt_key = crate::own_process::opt_ptr_key(
                         walk.symbol(body.row).0,
                         base_key.0.0,
                         isa,
@@ -990,12 +990,12 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     );
                     if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
                         lent.commit().map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA commit", why }, heap)
+                            box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
                         })?;
                     }
                     let (saved, _) =
-                        crate::own_process::save_sota_cas_public(lent, sota_key, body.record.as_slice()).map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA code", why }, heap)
+                        crate::own_process::save_opt_cas_public(lent, opt_key, body.record.as_slice()).map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
                         })?;
                     dep_typed_toolchain.push(saved);
                 }

@@ -120,7 +120,7 @@ pub(crate) const fn area_of(slots: u32) -> u32 {
 
 /// The offset of the first stacked variable argument's slot, past the named stacked arguments
 /// that end at `named_end` (pass/stack.rs `Nsaa::end`): rounded up to 8. A [`VarLoc::Slot`]'s
-/// offset is from here. Both AArch64 emitters place by it (this module's `place_varargs`, sota
+/// offset is from here. Both AArch64 emitters place by it (this module's `place_varargs`, opt
 /// isel.rs `Op::Call`).
 pub(crate) const fn slots_base(named_end: u32) -> u32 {
     named_end.next_multiple_of(8)

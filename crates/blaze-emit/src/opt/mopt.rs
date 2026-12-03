@@ -1,5 +1,5 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
-//! Typed SSA & Post-RA AArch64 Machine IR Optimizer (`mopt`) for `TierName::Sota` (V3 Wave 2).
+//! Typed SSA & Post-RA AArch64 Machine IR Optimizer (`mopt`) for `TierName::Optimizer` (V3 Wave 2).
 //!
 //! Replaces the legacy `u32`-disassembling passes of `mach_a64.rs` with provably sound, typed
 //! passes operating directly over [`super::mfunc::MFunc`] (zero `u32` disassembly):
@@ -7566,7 +7566,7 @@ mod tests {
     use blaze_tier::Os;
 
     use super::{MOptStats, mov_imm_inst_cost, optimize_mfunc};
-    use crate::sota::mfunc::{
+    use crate::opt::mfunc::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, LogicalKind, MCond, MFunc, MFuncOpts, MInstFlags,
         MNoteKind, MOp, MReg, MShift, MemSize, NO_VFLAG, PReg, ShiftKind, VRegClass, mencode,
         mverify,

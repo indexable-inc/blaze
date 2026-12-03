@@ -5,7 +5,7 @@ import BlazeAarch64.Encode
 # End-to-End `LIR → Bare 32-Bit AArch64` Compiler Refinement (Sota Backend)
 
 CompCert-style forward simulation proving that executing the raw 32-bit AArch64 machine words
-(`List (BitVec 32)`) emitted by Blaze's non-LLVM Sota backend (`crates/blaze-emit/src/sota/`)
+(`List (BitVec 32)`) emitted by Blaze's non-LLVM Sota backend (`crates/blaze-emit/src/opt/`)
 via `decode` + `stepArch` produces the bit-for-bit identical architectural register and memory
 state as LIR semantics:
 
@@ -704,7 +704,7 @@ def LiveAt (iv : VReg → Interval) (pos : Nat) (v : VReg) : Prop :=
 def Overlaps (a b : Interval) : Prop :=
   ∃ pos, a.start ≤ pos ∧ pos ≤ a.end_ ∧ b.start ≤ pos ∧ pos ≤ b.end_
 
-/-- Disjoint-interval register coloring invariant enforced by `crates/blaze-emit/src/sota/mra.rs`. -/
+/-- Disjoint-interval register coloring invariant enforced by `crates/blaze-emit/src/opt/mra.rs`. -/
 def DisjointIntervalAlloc (iv : VReg → Interval) (ra : VReg → Reg) : Prop :=
   (∀ v, ra v ≠ XZR) ∧ (∀ v1 v2, v1 ≠ v2 → Overlaps (iv v1) (iv v2) → ra v1 ≠ ra v2)
 

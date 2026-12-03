@@ -71,7 +71,7 @@ diagnostic wording, 15 other. The bugs: `blaze-lower/src/machine.rs:3540` (`form
 `blaze-scope/src/resolve.rs:3381` and `:4289`, ladder `body_host.rs:305` (`"std"`);
 `blaze-scope/src/task/lower.rs:1082`, `blaze-expand/src/attr_value.rs:225` (`"core" | "std"`);
 `blaze-expand/src/derive.rs:112`. Most host_target_fact sites are tests or host glue; the
-program facts are emit `sota/mod.rs:193` (the tail-call rule), lir `simplify/memssa.rs:2465`
+program facts are emit `opt/mod.rs:193` (the tail-call rule), lir `simplify/memssa.rs:2465`
 (endian) and cli `engine_export.rs:3378` (Mach-O re-signing).
 
 ## Host facts: threading the `Machine`
@@ -89,7 +89,7 @@ The pieces that read the host instead:
      where they take the layouts, and the three `PTR_BITS` read `layouts.ptr_bits()`.
 2. **The OS.** blaze-emit `x86_64.rs:868` passes `Os::Linux` to `detect_tail_calls`.
    - Fix: pass `machine.os`, since `Tier::emit` already holds the `Machine`.
-   - `emit_a64_with_ipra` (`sota/mod.rs:185`) takes `features: u64`. Fix: hand it the
+   - `emit_a64_with_ipra` (`opt/mod.rs:185`) takes `features: u64`. Fix: hand it the
      `Machine`, so that `:193` becomes `machine.os == Os::MacOs`.
 3. **Endian.** memssa's `cfg!(target_endian)` becomes `machine.endian`.
 4. **Mach-O re-signing.** `resign_macho_after_patch` follows the output's object format. It

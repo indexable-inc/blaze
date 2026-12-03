@@ -1,4 +1,4 @@
-//! The SOTA tier has no fallback (rule 3, rule 78): each failure is planted through [`Plant`]
+//! The opt tier has no fallback (rule 3, rule 78): each failure is planted through [`Plant`]
 //! (the one test seam) and the emit must answer it as an error naming the pass or selector. It
 //! must never succeed some other way: by skipping the pass, by taking the function as it was
 //! before the pass, by running the other selector, or by dropping to the Reference tier. Each
@@ -16,8 +16,8 @@ use blaze_own::Alloc;
 use blaze_tier::{Arch, Machine, Names, Os, Outside, RoutinePlaces, TierError, TierName};
 
 use super::{
-    MidendPass, NotCovered, Plant, RecordTier, ReferenceRoute, Selector, SelectorChoice, SotaRecordAbiOpts,
-    choose_a64_route, emit_sota_record_planted, optimize_sota_midend,
+    MidendPass, NotCovered, Plant, RecordTier, ReferenceRoute, Selector, SelectorChoice, OptRecordAbiOpts,
+    choose_a64_route, emit_opt_record_planted, optimize_opt_midend,
 };
 use crate::{EmitError, RecordEmitError};
 
@@ -96,22 +96,22 @@ fn with_asm(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
 
 fn emit(
     func: &VerifiedFunc<Alloc<'_>>,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<(), RecordEmitError> {
-    emit_sota_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|_| ())
+    emit_opt_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|_| ())
 }
 
 /// Which tier made `func`'s record and why ([`RecordTier`]), with `names` naming its references.
 fn made(
     func: &VerifiedFunc<Alloc<'_>>,
     names: &dyn Names,
-    opts: SotaRecordAbiOpts<'_>,
+    opts: OptRecordAbiOpts<'_>,
     plant: Plant,
     alloc: Alloc<'_>,
 ) -> Result<RecordTier, RecordEmitError> {
-    emit_sota_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|m| m.tier)
+    emit_opt_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|m| m.tier)
 }
 
 /// A mid-end pass that fails stops the emit with `EmitError::Pass` naming that pass. It does
@@ -121,7 +121,7 @@ fn made(
 fn planted_pass_failure_is_the_emit_error() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
-    let opts = SotaRecordAbiOpts::for_machine(MAC_ARM64);
+    let opts = OptRecordAbiOpts::for_machine(MAC_ARM64);
     emit(&func, opts, Plant::None, heap.alloc()).expect("control: nothing planted, the add emits");
     let err = emit(&func, opts, Plant::PassFails(MidendPass::ScalarReplace), heap.alloc())
         .expect_err("a failing scalar_replace must fail the emit");
@@ -137,8 +137,8 @@ fn planted_pass_failure_is_the_emit_error() {
 fn planted_verify_break_is_pass_broke_verify() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
-    let opts = SotaRecordAbiOpts::for_machine(MAC_ARM64);
-    for pass in [MidendPass::ScalarReplace, MidendPass::SotaOptimizeFixpoint] {
+    let opts = OptRecordAbiOpts::for_machine(MAC_ARM64);
+    for pass in [MidendPass::ScalarReplace, MidendPass::OptOptimizeFixpoint] {
         let err = emit(&func, opts, Plant::PassBreaksVerify(pass), heap.alloc())
             .expect_err("an output that does not verify must fail the emit");
         assert!(
@@ -157,7 +157,7 @@ fn planted_verify_break_is_pass_broke_verify() {
 fn planted_selector_failure_is_the_error_and_the_other_selector_never_runs() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
-    for opts in [SotaRecordAbiOpts::for_machine(MAC_ARM64), SotaRecordAbiOpts::for_machine_fast(MAC_ARM64)] {
+    for opts in [OptRecordAbiOpts::for_machine(MAC_ARM64), OptRecordAbiOpts::for_machine_fast(MAC_ARM64)] {
         let err = emit(&func, opts, Plant::SelectorFails(Selector::Misel), heap.alloc())
             .expect_err("a failing misel must fail the emit, not hand the function to isel");
         assert!(
@@ -171,7 +171,7 @@ fn planted_selector_failure_is_the_error_and_the_other_selector_never_runs() {
 
 /// A function holding inline `asm` goes to the Reference record form. That choice is made from
 /// the function as it is handed in, before the mid-end, and is never a reaction to a selector
-/// failing. Under `InternalFast` only `misel` can speak the convention, so the route is the SOTA
+/// failing. Under `InternalFast` only `misel` can speak the convention, so the route is the opt
 /// pipeline, and `misel`'s refusal of the `asm` is the error. The function is not handed to
 /// `isel` or to Reference instead.
 #[test]
@@ -183,11 +183,11 @@ fn asm_routes_up_front_and_internal_fast_refusal_is_an_error() {
         matches!(choose_a64_route(view, false), Some(ReferenceRoute::Asm { .. })),
         "asm with the C ABI routes to Reference up front"
     );
-    assert_eq!(choose_a64_route(view, true), None, "asm under InternalFast stays on the SOTA route");
-    emit(&func, SotaRecordAbiOpts::for_machine(MAC_ARM64), Plant::None, heap.alloc())
+    assert_eq!(choose_a64_route(view, true), None, "asm under InternalFast stays on the opt route");
+    emit(&func, OptRecordAbiOpts::for_machine(MAC_ARM64), Plant::None, heap.alloc())
         .expect("C ABI: the Reference record form assembles the asm");
 
-    let internal_fast = SotaRecordAbiOpts { internal_fast: true, ..SotaRecordAbiOpts::for_machine_fast(MAC_ARM64) };
+    let internal_fast = OptRecordAbiOpts { internal_fast: true, ..OptRecordAbiOpts::for_machine_fast(MAC_ARM64) };
     let err = emit(&func, internal_fast, Plant::None, heap.alloc())
         .expect_err("InternalFast asm must fail: misel cannot select it and nothing else may");
     assert!(
@@ -196,20 +196,20 @@ fn asm_routes_up_front_and_internal_fast_refusal_is_an_error() {
     );
 }
 
-/// The `Tier` path (`Sota::emit`, `compile_module_a64`) carries a pass failure out as
+/// The `Tier` path (`Optimizer::emit`, `compile_module_a64`) carries a pass failure out as
 /// `TierError::Pass`, giving the pass by its blaze-lir name.
 #[test]
 fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
-    let run = |plant| optimize_sota_midend(func.verified(), MAC_ARM64, 3, true, None, plant, heap.alloc()).map(|_| ());
+    let run = |plant| optimize_opt_midend(func.verified(), MAC_ARM64, 3, true, None, plant, heap.alloc()).map(|_| ());
     run(Plant::None).expect("control: nothing planted, the mid-end runs");
-    let err = run(Plant::PassFails(MidendPass::SotaOptimizeFixpoint))
+    let err = run(Plant::PassFails(MidendPass::OptOptimizeFixpoint))
         .map_err(super::MidendError::into_tier)
-        .expect_err("a failing sota_optimize_fixpoint must fail the tier");
+        .expect_err("a failing opt_optimize_fixpoint must fail the tier");
     assert!(
-        matches!(err, TierError::Pass { tier: TierName::Sota, pass: "sota_optimize_fixpoint", .. }),
-        "expected TierError::Pass naming sota_optimize_fixpoint, got {err:?}"
+        matches!(err, TierError::Pass { tier: TierName::Optimizer, pass: "opt_optimize_fixpoint", .. }),
+        "expected TierError::Pass naming opt_optimize_fixpoint, got {err:?}"
     );
 }
 
@@ -218,14 +218,14 @@ fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
 /// `ReferenceRoute::NotCovered` naming `isel`'s refusal (`fcopysign`, instruction 2): a decision,
 /// not a failure caught. A failure planted on the `isel` run is never reached (no selector ran),
 /// so the route is not a reaction to a selector failing. Control: the plain add, with the same
-/// options, is made by the SOTA pipeline through `misel`. Removing the `Covers::No` arm from
-/// `try_emit_sota_a64_core` (or the `isel::check_subset` call from `a64_covers`) makes this fail.
+/// options, is made by the opt pipeline through `misel`. Removing the `Covers::No` arm from
+/// `try_emit_opt_a64_core` (or the `isel::check_subset` call from `a64_covers`) makes this fail.
 #[test]
 fn neither_selector_covers_routes_to_reference_naming_the_reason() {
     let heap = blaze_own::testing::heap();
-    let opts = SotaRecordAbiOpts::for_machine_fast(MAC_ARM64);
+    let opts = OptRecordAbiOpts::for_machine_fast(MAC_ARM64);
     let control = made(&add(heap.alloc()), &NoNames, opts, Plant::None, heap.alloc()).expect("control: the add emits");
-    assert_eq!(control, RecordTier::Sota(SelectorChoice::Misel), "control: misel covers the add");
+    assert_eq!(control, RecordTier::Opt(SelectorChoice::Misel), "control: misel covers the add");
     let func = copysign(heap.alloc());
     for plant in [Plant::None, Plant::SelectorFails(Selector::Isel)] {
         let tier = made(&func, &NoNames, opts, plant, heap.alloc()).expect("fcopysign goes to the Reference record form");
@@ -233,7 +233,7 @@ fn neither_selector_covers_routes_to_reference_naming_the_reason() {
             panic!("expected the NotCovered route ({plant:?}), got {tier:?}");
         };
         assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "isel's refusal, op named ({plant:?})");
-        assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Sota, .. }), "misel refused first: {misel_refused:?}");
+        assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Optimizer, .. }), "misel refused first: {misel_refused:?}");
         assert_eq!(route.reason(), "fcopysign", "the reason a build counts per function");
     }
 }
@@ -272,17 +272,17 @@ impl Names for ByC {
 }
 
 /// A C-variadic call is covered (`Covers::Yes`): `misel` refuses its signature, `isel` places
-/// its `...` values (pass/variadic.rs `place_of`), and the SOTA pipeline makes it through
+/// its `...` values (pass/variadic.rs `place_of`), and the opt pipeline makes it through
 /// `isel`. Planted control: once covered, a failure of the chosen selector is the error
 /// (`EmitError::Selector` naming `isel`), never the Reference record form.
 #[test]
 fn variadic_call_is_covered_by_isel_and_its_refusal_after_yes_is_an_error() {
     let heap = blaze_own::testing::heap();
     let func = calls_variadic(heap.alloc());
-    for opts in [SotaRecordAbiOpts::for_machine_fast(MAC_ARM64), SotaRecordAbiOpts::for_machine(MAC_ARM64)] {
+    for opts in [OptRecordAbiOpts::for_machine_fast(MAC_ARM64), OptRecordAbiOpts::for_machine(MAC_ARM64)] {
         let tier = made(&func, &ByC, opts, Plant::None, heap.alloc()).expect("isel covers a C-variadic call");
         assert!(
-            matches!(tier, RecordTier::Sota(SelectorChoice::Isel { misel_refused: TierError::Refused { what: "variadic signature", .. } })),
+            matches!(tier, RecordTier::Opt(SelectorChoice::Isel { misel_refused: TierError::Refused { what: "variadic signature", .. } })),
             "expected isel chosen after misel refused the variadic signature, got {tier:?}"
         );
         let err = made(&func, &ByC, opts, Plant::SelectorFails(Selector::Isel), heap.alloc())

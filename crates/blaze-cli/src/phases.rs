@@ -424,7 +424,7 @@ impl Phases {
             err.line(
                 cx,
                 format_args!(
-                    "run jit: need_rpcs={} placed={} found={} made={} unkeyed={} make={}ms verify={}ms serve={}ms sota_hits={} sota_promoted={} boot_image_hit={}",
+                    "run jit: need_rpcs={} placed={} found={} made={} unkeyed={} make={}ms verify={}ms serve={}ms opt_hits={} opt_promoted={} boot_image_hit={}",
                     tally.codes.need_rpcs,
                     tally.start.placed,
                     tally.codes.found,
@@ -433,8 +433,8 @@ impl Phases {
                     tally.codes.make_ns / 1_000_000,
                     tally.codes.verify_ns / 1_000_000,
                     tally.codes.need_serve_ns / 1_000_000,
-                    tally.sota_hits,
-                    tally.sota_promoted,
+                    tally.opt_hits,
+                    tally.opt_promoted,
                     tally.boot_image_hit,
                 ),
             )?;
@@ -528,7 +528,7 @@ impl fmt::Display for Phases {
             writeln!(f, "run          {}", tally.start)?;
             writeln!(
                 f,
-                "run jit      need_rpcs={} placed={} found={} made={} make_ms={} verify_ms={} serve_ms={} sota_hits={} sota_promoted={} boot_image_hit={}",
+                "run jit      need_rpcs={} placed={} found={} made={} make_ms={} verify_ms={} serve_ms={} opt_hits={} opt_promoted={} boot_image_hit={}",
                 tally.codes.need_rpcs,
                 tally.start.placed,
                 tally.codes.found,
@@ -536,8 +536,8 @@ impl fmt::Display for Phases {
                 tally.codes.make_ns / 1_000_000,
                 tally.codes.verify_ns / 1_000_000,
                 tally.codes.need_serve_ns / 1_000_000,
-                tally.sota_hits,
-                tally.sota_promoted,
+                tally.opt_hits,
+                tally.opt_promoted,
                 tally.boot_image_hit,
             )?;
             writeln!(
@@ -786,8 +786,8 @@ mod tests {
             walk: None,
             telemetry: None,
             boot_image_hit: true,
-            sota_hits: 3,
-            sota_promoted: 1,
+            opt_hits: 3,
+            opt_promoted: 1,
             pre_front_ms: 4,
             jit_loop_ms: 15,
             post_boot_image_ms: 2,
@@ -826,7 +826,7 @@ mod tests {
         let profile = std::format!("{phases}");
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
         assert!(
-            profile.contains("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 sota_hits=3 sota_promoted=1 boot_image_hit=true"),
+            profile.contains("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 opt_hits=3 opt_promoted=1 boot_image_hit=true"),
             "{profile}"
         );
         assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
@@ -840,7 +840,7 @@ mod tests {
         err.flush(&cx).unwrap();
         let stderr = io.script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned()).expect("the simulated host");
         assert!(
-            stderr.contains("run jit: need_rpcs=4 placed=5 found=5 made=2 unkeyed=0 make=12ms verify=3ms serve=15ms sota_hits=3 sota_promoted=1 boot_image_hit=true\n"),
+            stderr.contains("run jit: need_rpcs=4 placed=5 found=5 made=2 unkeyed=0 make=12ms verify=3ms serve=15ms opt_hits=3 opt_promoted=1 boot_image_hit=true\n"),
             "{stderr}"
         );
         assert!(stderr.contains("blaze: bodies lowered 7, lower_again calls 2, forks 1\n"), "{stderr}");

@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 //! Typed SoA SSA AArch64 Machine IR (`MFunc`), Structural Verifier (`mverify`), and
-//! 1-Pass Binary Encoder (`mencode`) for `TierName::Sota` (V3 Phase 2).
+//! 1-Pass Binary Encoder (`mencode`) for `TierName::Optimizer` (V3 Phase 2).
 //!
 //! Replaces `u32`-word disassembly (`mach_a64.rs`) with a strongly typed, safety-by-construction
 //! Structure-of-Arrays (SoA) machine IR backed by the caller's explicit [`Alloc`]:

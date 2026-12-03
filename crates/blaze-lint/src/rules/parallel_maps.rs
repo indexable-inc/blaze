@@ -657,10 +657,10 @@ mod tests {
         let own_process_struct = r#"
 pub struct OwnTierState<'a, 'l> {
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
-    loaded_sota_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
-    loaded_sota_symbols: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
+    loaded_opt_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
+    loaded_opt_symbols: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
     loaded_no_tierup: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
-    pre_sota: ByHash<[u8; 32], SotaOverride<'a>, Alloc<'a>>,
+    pre_opt: ByHash<[u8; 32], OptOverride<'a>, Alloc<'a>>,
     observed_heat: ByHash<[u8 ; 32], u32, Alloc<'a>>,
 }
 "#;
@@ -687,7 +687,7 @@ struct Triple(HashMap<SymbolId, u32>, BTreeMap<SymbolId, u64>, HashSet<SymbolId>
     fn flags_fn_params_sharing_key_type() {
         let bad_fn = r#"
 fn apply_tierup<'a>(
-    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'a>>,
+    loaded_opt: &mut ByHash<[u8; 32], (), Alloc<'a>>,
     loaded_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
     observed_heat: &uniq ByHash<[u8; 32], u32, Alloc<'a>>,
 ) {}

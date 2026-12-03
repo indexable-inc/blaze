@@ -282,7 +282,7 @@ mod tests {
         // Editing a codegen crate (`blaze-emit`) MUST change `ProducerId<CodeBuilder>`.
         let with_emit_edit = walk_workspace_code_builder(
             &workspace_root,
-            Some(("crates/blaze-emit/src/sota/mod.rs", b"// simulated codegen edit\n")),
+            Some(("crates/blaze-emit/src/opt/mod.rs", b"// simulated codegen edit\n")),
         );
         assert_ne!(
             with_emit_edit, CODE_BUILDER_SOURCE,
@@ -302,7 +302,7 @@ mod tests {
         // Editing backend crates (`blaze-emit`, `blaze-lir`, `blaze-export`, `blaze-tier`,
         // `blaze-code`, `blaze-native`) MUST NOT invalidate `ProducerId<BodyChecker>` (Rule 52).
         for rel in [
-            "crates/blaze-emit/src/sota/mod.rs",
+            "crates/blaze-emit/src/opt/mod.rs",
             "crates/blaze-lir/src/lib.rs",
             "crates/blaze-export/src/lib.rs",
             "crates/blaze-tier/src/lib.rs",
@@ -385,7 +385,7 @@ mod tests {
         }
 
         for rel in [
-            "crates/blaze-emit/src/sota/mod.rs",
+            "crates/blaze-emit/src/opt/mod.rs",
             "crates/blaze-lir/src/lib.rs",
             "crates/blaze-ladder/src/lib.rs",
             "crates/blaze-export/src/lib.rs",

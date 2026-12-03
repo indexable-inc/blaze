@@ -1,4 +1,4 @@
-//! Live Apple Silicon hardware verification & head-to-head benchmarks for `TierName::Sota`
+//! Live Apple Silicon hardware verification & head-to-head benchmarks for `TierName::Optimizer`
 //! against `blaze_lir::eval`, `Reference`, and `Fast`.
 
 use std::alloc::Global;
@@ -21,7 +21,7 @@ use blaze_tier::{
     record::{encode, place, read, seal},
 };
 
-use super::Sota;
+use super::Optimizer;
 use crate::compose::emit::POLL_PAGE;
 use crate::table_gen::EncodedTable;
 use crate::{Fast, Reference};
@@ -71,7 +71,7 @@ fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let code_bytes = view.code().len();
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
-    let sym = Symbol::of_name("blaze-emit sota test");
+    let sym = Symbol::of_name("blaze-emit opt test");
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(code_bytes, 8192 + relro_len + align, |code, data| {
         let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
@@ -90,7 +90,7 @@ fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
 }
 
 #[test]
-fn aarch64_routes_optimizing_tier_to_sota_by_default() {
+fn aarch64_routes_optimizing_tier_to_opt_by_default() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
@@ -100,14 +100,14 @@ fn aarch64_routes_optimizing_tier_to_sota_by_default() {
     b.ret(&[x]);
     let f = b.finish_checked().unwrap();
 
-    assert_eq!(optimizing_tier(f.view(), MAC_ARM64), TierName::Sota);
+    assert_eq!(optimizing_tier(f.view(), MAC_ARM64), TierName::Optimizer);
     let x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
-    assert_eq!(optimizing_tier(f.view(), x64), TierName::Sota);
+    assert_eq!(optimizing_tier(f.view(), x64), TierName::Optimizer);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
+fn opt_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(
         Conv::C,
@@ -138,7 +138,7 @@ fn sota_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     let (exec, code_len) = load_exec(emitted);
 
     // Frameless fused sequence should be tiny (<= 40 bytes = <= 10 AArch64 instructions)!
@@ -161,13 +161,13 @@ fn sota_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
             },
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(got, expected, "Sota hardware output diverged on ({av}, {bval}, {cv})");
+        assert_eq!(got, expected, "Optimizer hardware output diverged on ({av}, {bval}, {cv})");
     }
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
+fn opt_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
     // Fibonacci loop: `(a, b) = (b, a + b)` — exercises cyclic parallel-copy resolution (`X16`)!
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -198,7 +198,7 @@ fn sota_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     let (exec, _len) = load_exec(emitted);
     let fib: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -217,7 +217,7 @@ fn sota_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
+fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     // Realistic hot loop with loop-invariant math, power-of-2 udiv/urem/mul, fused madd,
     // and induction variable:
     //   acc += (a * 8) + (i / 8) + (i % 16) + (i * b)
@@ -269,7 +269,7 @@ fn sota_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let table = EncodedTable::read(TABLE, alloc).unwrap();
     let machine = table.head().machine;
 
-    // Compile with all 3 tiers: Reference, Fast (stencils), and Sota (non-LLVM optimizing)!
+    // Compile with all 3 tiers: Reference, Fast (stencils), and Optimizer (non-LLVM optimizing)!
     let t0 = Instant::now();
     let ref_em = Reference.emit(v, &NoNames, machine, alloc).unwrap();
     let ref_compile_us = t0.elapsed().as_micros();
@@ -280,16 +280,16 @@ fn sota_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let fast_compile_us = t1.elapsed().as_micros();
 
     let t2 = Instant::now();
-    let sota_em = Sota::standalone().emit(v, &NoNames, machine, alloc).unwrap();
-    let sota_compile_us = t2.elapsed().as_micros();
+    let opt_em = Optimizer::standalone().emit(v, &NoNames, machine, alloc).unwrap();
+    let opt_compile_us = t2.elapsed().as_micros();
 
     let (ref_exec, ref_bytes) = load_exec(ref_em);
     let (fast_exec, fast_bytes) = load_exec(fast_em);
-    let (sota_exec, sota_bytes) = load_exec(sota_em);
+    let (opt_exec, opt_bytes) = load_exec(opt_em);
 
     let f_ref: extern "C" fn(u64, u64, u64) -> u64 = unsafe { ref_exec.as_fn() };
     let f_fast: extern "C" fn(u64, u64, u64) -> u64 = unsafe { fast_exec.as_fn() };
-    let f_sota: extern "C" fn(u64, u64, u64) -> u64 = unsafe { sota_exec.as_fn() };
+    let f_opt: extern "C" fn(u64, u64, u64) -> u64 = unsafe { opt_exec.as_fn() };
 
     // Correctness check across all 3 tiers + LIR evaluator!
     let eval_out = match eval::run_in(func.view(), &[Val::Int(50), Val::Int(7), Val::Int(3)], 200_000, Global).unwrap() {
@@ -301,7 +301,7 @@ fn sota_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     };
     assert_eq!(f_ref(50, 7, 3), eval_out);
     assert_eq!(f_fast(50, 7, 3), eval_out);
-    assert_eq!(f_sota(50, 7, 3), eval_out);
+    assert_eq!(f_opt(50, 7, 3), eval_out);
 
     // Hardware timing on 1,000,000 iterations!
     const N: u64 = 1_000_000;
@@ -313,34 +313,34 @@ fn sota_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let r_fast = std::hint::black_box(f_fast(N, 7, 3));
     let fast_ns = t_fast.elapsed().as_nanos();
 
-    let t_sota = Instant::now();
-    let r_sota = std::hint::black_box(f_sota(N, 7, 3));
-    let sota_ns = t_sota.elapsed().as_nanos();
+    let t_opt = Instant::now();
+    let r_opt = std::hint::black_box(f_opt(N, 7, 3));
+    let opt_ns = t_opt.elapsed().as_nanos();
 
-    assert_eq!(r_ref, r_sota);
-    assert_eq!(r_fast, r_sota);
+    assert_eq!(r_ref, r_opt);
+    assert_eq!(r_fast, r_opt);
 
     std::eprintln!(
-        "SOTA vs Fast vs Reference (1M-iter hot loop on Apple Silicon, 1 core):\n\
+        "Optimizer vs Fast vs Reference (1M-iter hot loop on Apple Silicon, 1 core):\n\
          - Reference: {ref_bytes:4} B | compile {ref_compile_us:4} us | exec {:.2} ns/iter\n\
          - Fast:      {fast_bytes:4} B | compile {fast_compile_us:4} us | exec {:.2} ns/iter\n\
-         - Sota:      {sota_bytes:4} B | compile {sota_compile_us:4} us | exec {:.2} ns/iter (speedup vs Ref: {:.1}x, vs Fast: {:.1}x)",
+         - Opt:       {opt_bytes:4} B | compile {opt_compile_us:4} us | exec {:.2} ns/iter (speedup vs Ref: {:.1}x, vs Fast: {:.1}x)",
         ref_ns as f64 / N as f64,
         fast_ns as f64 / N as f64,
-        sota_ns as f64 / N as f64,
-        ref_ns as f64 / (sota_ns.max(1) as f64),
-        fast_ns as f64 / (sota_ns.max(1) as f64),
+        opt_ns as f64 / N as f64,
+        ref_ns as f64 / (opt_ns.max(1) as f64),
+        fast_ns as f64 / (opt_ns.max(1) as f64),
     );
 
-    // Sota unrolls/vectorizes the hot loop while staying smaller than Reference and beating both Reference & Fast on hardware!
-    assert!(sota_bytes <= ref_bytes, "expected Sota ({sota_bytes} B) <= Reference ({ref_bytes} B)");
-    assert!(sota_ns < ref_ns, "expected Sota ({sota_ns} ns) faster than Reference ({ref_ns} ns)");
-    assert!(sota_ns < fast_ns, "expected Sota ({sota_ns} ns) faster than Fast ({fast_ns} ns)");
+    // Optimizer unrolls/vectorizes the hot loop while staying smaller than Reference and beating both Reference & Fast on hardware!
+    assert!(opt_bytes <= ref_bytes, "expected Opt ({opt_bytes} B) <= Reference ({ref_bytes} B)");
+    assert!(opt_ns < ref_ns, "expected Opt ({opt_ns} ns) faster than Reference ({ref_ns} ns)");
+    assert!(opt_ns < fast_ns, "expected Opt ({opt_ns} ns) faster than Fast ({fast_ns} ns)");
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_matches_evaluator_across_150_random_lir_programs() {
+fn opt_matches_evaluator_across_150_random_lir_programs() {
     use blaze_lir::{Block, Value};
     use blaze_sim::{Broke, Config, Tape};
 
@@ -368,13 +368,13 @@ fn sota_matches_evaluator_across_150_random_lir_programs() {
             regs[at] = bits as u64 | (garbage & !mask(width));
         }
 
-        // 1. Test Sota standalone (native fused A64 emitter) whenever in subset.
-        if let Ok(emitted) = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()) {
+        // 1. Test Optimizer standalone (native fused A64 emitter) whenever in subset.
+        if let Ok(emitted) = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()) {
             let (exec, _) = load_exec(emitted);
             let got = run::call(&exec, regs);
             if got != want {
                 return Err(Broke::Oracle(format!(
-                    "Sota::standalone diverged: got {got:#x}, eval {want:#x} on {args:x?}\n{}",
+                    "Optimizer::standalone diverged: got {got:#x}, eval {want:#x} on {args:x?}\n{}",
                     blaze_lir::print(view)
                 )));
             }
@@ -384,13 +384,13 @@ fn sota_matches_evaluator_across_150_random_lir_programs() {
     });
 
     let sc = standalone_compared.get();
-    std::eprintln!("Sota fuzz tier-equality: {sc} direct fused-A64 runs — 0 divergences!");
+    std::eprintln!("Optimizer fuzz tier-equality: {sc} direct fused-A64 runs — 0 divergences!");
     assert!(sc >= 5, "expected >= 5 direct fused-A64 programs, got {sc}");
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hardware() {
+fn opt_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hardware() {
     // 1. Local stack slot with 64-byte alignment (tests dynamic SP realignment + FP epilogue restore!),
     //    mixed 8/16/32/64-bit integer & f32/f64 fields, volatile access, folded `[sp, #off]` loads/stores,
     //    AND dynamic `ptr_add(slot_addr, idx)` so SROA keeps the stack slot!
@@ -464,7 +464,7 @@ fn sota_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_har
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     assert!(emitted.frame != 0, "stack-slot function must emit a valid ARM64 frame word");
     assert!(blaze_code::unwind::Frame::of_word(emitted.frame).unwrap().is_some());
 
@@ -517,7 +517,7 @@ fn sota_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_har
 
     let func2 = b2.finish_checked().unwrap();
     let v2_ver = verify(func2.view()).unwrap();
-    let emitted2 = Sota::standalone().emit(v2_ver, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted2 = Optimizer::standalone().emit(v2_ver, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     let (exec2, _) = load_exec(emitted2);
     let f2: extern "C" fn(*mut u64) -> u64 = unsafe { exec2.as_fn() };
     let mut buf = [10u64, 25u64, 7u64];
@@ -528,7 +528,7 @@ fn sota_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_har
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_hardware() {
+fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_hardware() {
     // 1. Straight-line function with 32 simultaneously live values (exceeds all 26 allocatable GPRs,
     //    forcing genuine spill-slot allocation, reloads via X16/X17, and stores to spill slots!).
     let mut b = Builder::<Global, Full>::new_in(64, Global);
@@ -566,7 +566,7 @@ fn sota_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     assert!(emitted.frame != 0, "spilling function must allocate a stack frame");
     let (exec, _) = load_exec(emitted);
     let f_ptr: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -645,7 +645,7 @@ fn sota_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on
 
     let func2 = b2.finish_checked().unwrap();
     let v2 = verify(func2.view()).unwrap();
-    let emitted2 = Sota::standalone().emit(v2, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted2 = Optimizer::standalone().emit(v2, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     let (exec2, _) = load_exec(emitted2);
     let f2: extern "C" fn(u64, u64) -> u64 = unsafe { exec2.as_fn() };
 
@@ -671,7 +671,7 @@ fn sota_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_hardware() {
+fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_hardware() {
     // 1. f64 arithmetic + Fma + contractible fadd(fmul) -> fmadd & fsub(c, fmul) -> fmsub + fcmp + fcsel!
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(
@@ -706,7 +706,7 @@ fn sota_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_ha
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
 
     // Verify genuine AArch64 `fmadd` (0x1f40_0000 mask 0xff60_8000) and `fmsub` (0x1f40_8000) words were emitted!
     let mut saw_fmadd = false;
@@ -720,8 +720,8 @@ fn sota_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_ha
             saw_fmsub = true;
         }
     }
-    assert!(saw_fmadd, "expected hardware fmadd instruction in Sota FP code");
-    assert!(saw_fmsub, "expected hardware fmsub instruction in Sota FP code");
+    assert!(saw_fmadd, "expected hardware fmadd instruction in opt FP code");
+    assert!(saw_fmsub, "expected hardware fmsub instruction in opt FP code");
 
     let (exec, _) = load_exec(emitted);
     let f64_fn: extern "C" fn(f64, f64, f64) -> f64 = unsafe { exec.as_fn() };
@@ -791,7 +791,7 @@ fn sota_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_ha
 
     let func2 = b2.finish_checked().unwrap();
     let v2 = verify(func2.view()).unwrap();
-    let emitted2 = Sota::standalone().emit(v2, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted2 = Optimizer::standalone().emit(v2, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     let (exec2, _) = load_exec(emitted2);
     let f32_fn: extern "C" fn(f32, i32, u64) -> u64 = unsafe { exec2.as_fn() };
 
@@ -827,7 +827,7 @@ fn sota_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_ha
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn sota_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
+fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     extern "C" fn add_triple(a: u64, b: u64) -> u64 {
         a.wrapping_mul(3).wrapping_add(b)
     }
@@ -914,10 +914,10 @@ fn sota_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
 
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
-    let emitted = Sota::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted = Optimizer::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
 
     // 1. Verify `emitted_to_code_record` converts Load (Static + FuncAddr), Relro, and Call sites and seals cleanly!
-    let emitted_copy = Sota::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted_copy = Optimizer::standalone().emit(v, &ExtNames, MAC_ARM64, Alloc::global()).unwrap();
     let (code_rec, _insts) = super::emitted_to_code_record(emitted_copy, &[], Alloc::global())
         .expect("DataAddr (Static + Relro), FuncAddr, and Call must convert to CodeRecord cleanly");
     assert_eq!(code_rec.sites.len(), 4, "expected 2 Load sites + 1 Relro site + 1 Call site");
@@ -925,17 +925,17 @@ fn sota_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let has_relro = code_rec.sites.iter().any(|s| s.kind == blaze_code::record::SiteKind::Relro);
     let has_call = code_rec.sites.iter().any(|s| s.kind == blaze_code::record::SiteKind::Call);
     assert!(has_load && has_relro && has_call, "expected Load, Relro, and Call sites in CodeRecord");
-    let sealed_rec = code_rec.seal().expect("Sota CodeRecord must seal without error");
+    let sealed_rec = code_rec.seal().expect("Optimizer CodeRecord must seal without error");
     let mut rec_bytes: AVec<'static, u8> = AVec::new_in(test_alloc());
     sealed_rec.encode(&mut rec_bytes);
     let rec_view = blaze_code::record::CodeView::read(&rec_bytes).expect("encoded CodeRecord must read back");
-    blaze_code::unwind::read(rec_view).expect("Sota CodeRecord unwind info must validate cleanly");
+    blaze_code::unwind::read(rec_view).expect("Optimizer CodeRecord unwind info must validate cleanly");
 
     // 2. Place and execute the sealed `CodeRecord` on live Apple Silicon hardware!
     let code_bytes = rec_view.code().len();
     let relro_len = rec_view.relro().len();
     let align = 1usize << rec_view.relro_align();
-    let sym = Symbol::of_name("blaze-emit sota ext test");
+    let sym = Symbol::of_name("blaze-emit opt ext test");
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(code_bytes, relro_len + align, |code, data| {
         let skip = (align - data.as_ptr() as usize % align) % align;
@@ -986,7 +986,7 @@ fn sota_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
             Err(ImageError::Unbound { target })
         }
     }
-    let emitted_c = Sota::standalone().emit(v, &ExtCNames, MAC_ARM64, Alloc::global()).unwrap();
+    let emitted_c = Optimizer::standalone().emit(v, &ExtCNames, MAC_ARM64, Alloc::global()).unwrap();
     let sealed_c = seal(emitted_c).expect("emitted bzcode08 record must seal cleanly");
     let mut bytes_c: AVec<'static, u8> = AVec::new_in(test_alloc());
     encode(&sealed_c, &mut bytes_c);
@@ -1131,7 +1131,7 @@ mod std_readiness_tests {
         let relro_len = view.relro().len();
         let align = 8usize.max(1usize << view.relro_align());
         let got_bytes = 64 * 8;
-        let sym = Symbol::of_name("sota_std_test");
+        let sym = Symbol::of_name("opt_std_test");
         let mut done: Result<(), PlaceError> = Ok(());
         let exec = Executable::written(code_bytes, 8192 + relro_len + align + got_bytes + 8, |code, data| {
             let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
@@ -1155,7 +1155,7 @@ mod std_readiness_tests {
     }
 
     #[test]
-    fn sota_std_bulk_mem_and_frem_on_hardware() {
+    fn opt_std_bulk_mem_and_frem_on_hardware() {
         let alloc = test_alloc();
         // 1. Dynamic `memcpy`, overlapping `memmove`, `> 256 B` `memset`, dynamic `memcmp`.
         let bulk_fn = {
@@ -1181,7 +1181,7 @@ mod std_readiness_tests {
             b.ret(&[cmp]);
             b.finish_checked().unwrap()
         };
-        let em = Sota::standalone().emit(verify(bulk_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let em = Optimizer::standalone().emit(verify(bulk_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (ex, _slots) = load_exec_with_syms(em, &[]);
         let f_bulk: extern "C" fn(*mut u8, *const u8, u64) -> i32 = unsafe { ex.as_fn() };
         let src: [u8; 400] = core::array::from_fn(|i| ((i * 37 + 11) & 0xff) as u8);
@@ -1204,7 +1204,7 @@ mod std_readiness_tests {
             b.ret(&[]);
             b.finish_checked().unwrap()
         };
-        let em_ms = Sota::standalone().emit(verify(memset_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let em_ms = Optimizer::standalone().emit(verify(memset_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (ex_ms, _s2) = load_exec_with_syms(em_ms, &[]);
         let f_ms: extern "C" fn(*mut u8, u8) = unsafe { ex_ms.as_fn() };
         let mut buf = [0u8; 400];
@@ -1224,14 +1224,14 @@ mod std_readiness_tests {
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        let em_fr = Sota::standalone().emit(verify(frem_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let em_fr = Optimizer::standalone().emit(verify(frem_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (ex_fr, _s3) = load_exec_with_syms(em_fr, &[]);
         let f_fr: extern "C" fn(f64, f64) -> f64 = unsafe { ex_fr.as_fn() };
         assert!((f_fr(17.5, 4.0) - 1.5).abs() < 1e-12, "f64 frem mismatch!");
     }
 
     #[test]
-    fn sota_std_stacked_args_byval_and_i128_div_on_hardware() {
+    fn opt_std_stacked_args_byval_and_i128_div_on_hardware() {
         let alloc = test_alloc();
         let mut byval_param = Param::of(Ty::PTR);
         byval_param.kind = ParamKind::Byval;
@@ -1281,7 +1281,7 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let callee_em = Sota::standalone().emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let callee_em = Optimizer::standalone().emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (callee_ex, _cs) = load_exec_with_syms(callee_em, &[]);
         let callee_addr = unsafe { callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
         let callee_sym = Symbol::of_name("stacked_byval_callee");
@@ -1320,7 +1320,7 @@ mod std_readiness_tests {
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        let caller_em = Sota::standalone()
+        let caller_em = Optimizer::standalone()
             .emit(verify(caller_fn.view()).unwrap(), &CalleeName(callee_sym), MAC_ARM64, alloc)
             .unwrap();
         let (caller_ex, _ks) = load_exec_with_syms(caller_em, &[(callee_sym, callee_addr)]);
@@ -1349,7 +1349,7 @@ mod std_readiness_tests {
             b.ret(&[sum]);
             b.finish_checked().unwrap()
         };
-        let em_128 = Sota::standalone().emit(verify(i128_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
+        let em_128 = Optimizer::standalone().emit(verify(i128_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (ex_128, _s128) = load_exec_with_syms(em_128, &[]);
         let f_128: extern "C" fn(i128, i128) -> i128 = unsafe { ex_128.as_fn() };
         let a: i128 = -100_000_000_000_000_000_000_000_007;
@@ -1358,7 +1358,7 @@ mod std_readiness_tests {
     }
 
     #[test]
-    fn sota_std_tls_and_data_relocs_and_positions_record() {
+    fn opt_std_tls_and_data_relocs_and_positions_record() {
         let alloc = test_alloc();
         struct TlsStaticNames;
         impl Names for TlsStaticNames {
@@ -1400,7 +1400,7 @@ mod std_readiness_tests {
         };
 
         let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
-        let (rec, _insts, _called) = crate::emit_sota_record_measured(
+        let (rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &TlsStaticNames,
             &RoutinePlaces::NONE,
@@ -1408,14 +1408,14 @@ mod std_readiness_tests {
             &[],
             alloc,
         )
-        .expect("Sota must emit DataAddr relocs + PositionRow + TlsAddr cleanly");
+        .expect("Optimizer must emit DataAddr relocs + PositionRow + TlsAddr cleanly");
         assert_eq!(rec.words.len(), 1, "expected 1 relro Word relocation");
         assert_eq!(rec.words[0].addend, 8);
         assert_eq!(rec.positions.len(), 1, "expected 1 PositionRow slot");
         assert_eq!(rec.positions[0].part, PositionPart::Relro);
         assert_eq!(rec.positions[0].field, PositionField::Line);
         assert_eq!(rec.positions[0].site, 42);
-        let sealed = rec.seal().expect("Sota CodeRecord with words+positions+TLS must seal cleanly");
+        let sealed = rec.seal().expect("Optimizer CodeRecord with words+positions+TLS must seal cleanly");
         let mut enc_bytes: AVec<'static, u8> = AVec::new_in(alloc);
         sealed.encode(&mut enc_bytes);
         let view = CodeView::read(&enc_bytes).expect("encoded CodeRecord must read back");
@@ -1424,7 +1424,7 @@ mod std_readiness_tests {
     }
 
     #[test]
-    fn sota_std_invoke_resume_and_unwind_table() {
+    fn opt_std_invoke_resume_and_unwind_table() {
         let alloc = test_alloc();
         struct UnwNames;
         impl Names for UnwNames {
@@ -1466,7 +1466,7 @@ mod std_readiness_tests {
         };
 
         let isa = crate::Isa { os: crate::Os::MacOs, lse: true };
-        let (rec, _insts, _called) = crate::emit_sota_record_measured(
+        let (rec, _insts, _called) = crate::emit_opt_record_measured(
             verify(func.view()).unwrap(),
             &UnwNames,
             &RoutinePlaces::NONE,
@@ -1474,13 +1474,13 @@ mod std_readiness_tests {
             &[],
             alloc,
         )
-        .expect("Sota must emit Invoke/Resume/Cleanup cleanly");
-        let sealed = rec.seal().expect("Sota unwind CodeRecord must seal cleanly");
+        .expect("Optimizer must emit Invoke/Resume/Cleanup cleanly");
+        let sealed = rec.seal().expect("Optimizer unwind CodeRecord must seal cleanly");
         let mut bytes: AVec<'static, u8> = AVec::new_in(alloc);
         sealed.encode(&mut bytes);
         let view = CodeView::read(&bytes).expect("read back");
         assert_eq!(view.name(Symbol::of_name("_Unwind_Resume")), Some("_Unwind_Resume"));
-        let rows = unwind::read(view).expect("Sota unwind rows must be well formed");
+        let rows = unwind::read(view).expect("Optimizer unwind rows must be well formed");
         assert_eq!(rows.rows(), 3, "plain(Continue), may_panic(Cleanup), _Unwind_Resume(Continue); dropper inside cleanup has NONE!");
         assert_eq!(rows.row(0).action, Action::Continue);
         assert_eq!(rows.row(0).landing, 0);
@@ -1493,10 +1493,10 @@ mod std_readiness_tests {
     /// Regression test for the `block_buffer::BlockBuffer::len128_padding_be` SIGSEGV on macOS:
     /// Apple ARM64 passes a `u128`/`i128` after an odd number of GPR parameters in `x1:x2` (not
     /// rounded up to even `x2:x3` as generic AAPCS64 C.8 does), leaving the following parameter in
-    /// `x3`. `Sota` and `Reference` must agree with each other and with host `extern "C"` on both
+    /// `x3`. `Optimizer` and `Reference` must agree with each other and with host `extern "C"` on both
     /// macOS and Linux, including cross-tier calls and stacked overflow past `x7`.
     #[test]
-    fn sota_i128_odd_register_abi_matches_host_and_reference() {
+    fn opt_i128_odd_register_abi_matches_host_and_reference() {
         let alloc = test_alloc();
 
         // Shape of `BlockBuffer::len128_padding_be(&mut self, data_len: u128, compress: Ptr)`:
@@ -1531,14 +1531,14 @@ mod std_readiness_tests {
         let wide_val: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
         let want: u128 = wide_val.wrapping_add(u128::from(a_word)) ^ u128::from(b_word);
 
-        // 1. Host `extern "C"` -> Sota callee directly on macOS arm64.
-        let sota_callee_em = Sota::standalone()
+        // 1. Host `extern "C"` -> Optimizer callee directly on macOS arm64.
+        let opt_callee_em = Optimizer::standalone()
             .emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits (ptr, i128, ptr) -> i128");
-        let (sota_callee_ex, _ks1) = load_exec_with_syms(sota_callee_em, &[]);
-        let sota_callee_addr = unsafe { sota_callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
-        let f_sota: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { sota_callee_ex.as_fn() };
-        assert_eq!(f_sota(&a_word, wide_val, &b_word), want, "host -> Sota (ptr, u128, ptr) mismatch");
+            .expect("Optimizer emits (ptr, i128, ptr) -> i128");
+        let (opt_callee_ex, _ks1) = load_exec_with_syms(opt_callee_em, &[]);
+        let opt_callee_addr = unsafe { opt_callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
+        let f_opt: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { opt_callee_ex.as_fn() };
+        assert_eq!(f_opt(&a_word, wide_val, &b_word), want, "host -> Optimizer (ptr, u128, ptr) mismatch");
 
         // 2. Reference callee -> host `extern "C"`.
         let ref_callee_em = Reference
@@ -1581,21 +1581,21 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        // 3. Cross-tier: Reference caller -> Sota callee (exact `finalize_variable_core` -> `len128_padding_be` crash).
+        // 3. Cross-tier: Reference caller -> Optimizer callee (exact `finalize_variable_core` -> `len128_padding_be` crash).
         let ref_caller_em = Reference
             .emit(verify(caller_fn.view()).unwrap(), &OneName(sym), MAC_ARM64, alloc)
             .expect("Reference emits caller");
-        let (ref_caller_ex, _ks3) = load_exec_with_syms(ref_caller_em, &[(sym, sota_callee_addr)]);
-        let f_ref_to_sota: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { ref_caller_ex.as_fn() };
-        assert_eq!(f_ref_to_sota(&a_word, wide_val, &b_word), want, "Reference -> Sota cross-tier mismatch");
+        let (ref_caller_ex, _ks3) = load_exec_with_syms(ref_caller_em, &[(sym, opt_callee_addr)]);
+        let f_ref_to_opt: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { ref_caller_ex.as_fn() };
+        assert_eq!(f_ref_to_opt(&a_word, wide_val, &b_word), want, "Reference -> Optimizer cross-tier mismatch");
 
-        // 4. Cross-tier: Sota caller -> Reference callee.
-        let sota_caller_em = Sota::standalone()
+        // 4. Cross-tier: Optimizer caller -> Reference callee.
+        let opt_caller_em = Optimizer::standalone()
             .emit(verify(caller_fn.view()).unwrap(), &OneName(sym), MAC_ARM64, alloc)
-            .expect("Sota emits caller");
-        let (sota_caller_ex, _ks4) = load_exec_with_syms(sota_caller_em, &[(sym, ref_callee_addr)]);
-        let f_sota_to_ref: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { sota_caller_ex.as_fn() };
-        assert_eq!(f_sota_to_ref(&a_word, wide_val, &b_word), want, "Sota -> Reference cross-tier mismatch");
+            .expect("Optimizer emits caller");
+        let (opt_caller_ex, _ks4) = load_exec_with_syms(opt_caller_em, &[(sym, ref_callee_addr)]);
+        let f_opt_to_ref: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { opt_caller_ex.as_fn() };
+        assert_eq!(f_opt_to_ref(&a_word, wide_val, &b_word), want, "Optimizer -> Reference cross-tier mismatch");
 
         // 5. Stacked `i128` after 7 GPRs (`x0..x6`), plus trailing `u64` (AAPCS64 C.11: both stacked).
         let stacked_fn = {
@@ -1631,19 +1631,19 @@ mod std_readiness_tests {
             b.ret(&[out]);
             b.finish_checked().unwrap()
         };
-        let stacked_em = Sota::standalone()
+        let stacked_em = Optimizer::standalone()
             .emit(verify(stacked_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits stacked i128 after 7 GPRs");
+            .expect("Optimizer emits stacked i128 after 7 GPRs");
         let (stacked_ex, _ks5) = load_exec_with_syms(stacked_em, &[]);
         let f_stacked: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u128, u64) -> u128 =
             unsafe { stacked_ex.as_fn() };
         assert_eq!(
             f_stacked(1, 2, 3, 4, 5, 6, 7, wide_val, 100),
             wide_val.wrapping_add(1 + 2 + 3 + 4 + 5 + 6 + 7 + 100),
-            "host -> Sota stacked i128 after 7 GPRs mismatch"
+            "host -> Optimizer stacked i128 after 7 GPRs mismatch"
         );
 
-        // 6. `Op::Invoke` returning `Ty::I128` must be emitted directly by Sota without refusal.
+        // 6. `Op::Invoke` returning `Ty::I128` must be emitted directly by Optimizer without refusal.
         let invoke_i128_fn = {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(
@@ -1669,32 +1669,32 @@ mod std_readiness_tests {
             b.resume(ex);
             b.finish_checked().unwrap()
         };
-        let inv_em = Sota::standalone()
+        let inv_em = Optimizer::standalone()
             .emit(verify(invoke_i128_fn.view()).unwrap(), &OneName(sym), MAC_ARM64, alloc)
-            .expect("Sota must emit Op::Invoke returning Ty::I128");
+            .expect("Optimizer must emit Op::Invoke returning Ty::I128");
         let unwind_sym = Symbol::of_name("_Unwind_Resume");
-        let (inv_ex, _ks6) = load_exec_with_syms(inv_em, &[(sym, sota_callee_addr), (unwind_sym, sota_callee_addr)]);
+        let (inv_ex, _ks6) = load_exec_with_syms(inv_em, &[(sym, opt_callee_addr), (unwind_sym, opt_callee_addr)]);
         let f_inv: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { inv_ex.as_fn() };
-        assert_eq!(f_inv(&a_word, wide_val, &b_word), want, "Sota Invoke returning i128 mismatch");
+        assert_eq!(f_inv(&a_word, wide_val, &b_word), want, "Optimizer Invoke returning i128 mismatch");
 
         // 7. Linux AAPCS64 C.8 still aligns `i128` to an even register pair (`x2:x3`) and places
         //    the following pointer in `x4`, whereas macOS uses `x1:x2` and `x3`.
         let linux_arm64 = Machine { arch: Arch::Arm64, os: Os::Linux, features: 0 };
-        let sota_linux = Sota::standalone()
+        let opt_linux = Optimizer::standalone()
             .emit(verify(callee_fn.view()).unwrap(), &NoNames, linux_arm64, alloc)
-            .expect("Sota emits Linux (ptr, i128, ptr) -> i128");
-        let sota_mac = Sota::standalone()
+            .expect("Optimizer emits Linux (ptr, i128, ptr) -> i128");
+        let opt_mac = Optimizer::standalone()
             .emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits macOS (ptr, i128, ptr) -> i128");
+            .expect("Optimizer emits macOS (ptr, i128, ptr) -> i128");
         assert_ne!(
-            sota_linux.code.as_slice(),
-            sota_mac.code.as_slice(),
+            opt_linux.code.as_slice(),
+            opt_mac.code.as_slice(),
             "Linux AAPCS64 (even pair x2:x3, ptr in x4) and macOS (unaligned pair x1:x2, ptr in x3) must emit distinct register placements"
         );
     }
 
     #[test]
-    fn sota_mem_uxtw_idx_folding() {
+    fn opt_mem_uxtw_idx_folding() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
@@ -1718,9 +1718,9 @@ mod std_readiness_tests {
             b.ret(&[v]);
             b.finish_checked().unwrap()
         };
-        let em_unscaled = Sota::standalone()
+        let em_unscaled = Optimizer::standalone()
             .emit(verify(unscaled_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits unscaled MemUxtwIdx load");
+            .expect("Optimizer emits unscaled MemUxtwIdx load");
         let mut words_unscaled = blaze_own::AVec::new_in(alloc);
         for c in em_unscaled.code.as_slice().chunks_exact(4) {
             words_unscaled.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
@@ -1762,9 +1762,9 @@ mod std_readiness_tests {
             b.ret(&[v]);
             b.finish_checked().unwrap()
         };
-        let em_scaled = Sota::standalone()
+        let em_scaled = Optimizer::standalone()
             .emit(verify(scaled_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits scaled MemUxtwIdx load");
+            .expect("Optimizer emits scaled MemUxtwIdx load");
         let mut words_scaled = blaze_own::AVec::new_in(alloc);
         for c in em_scaled.code.as_slice().chunks_exact(4) {
             words_scaled.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
@@ -1784,7 +1784,7 @@ mod std_readiness_tests {
     }
 
     #[test]
-    fn sota_ubfx_and_loop_align() {
+    fn opt_ubfx_and_loop_align() {
         let alloc = blaze_own::testing::heap().alloc();
         let decode_words = |bytes: &[u8]| -> AVec<'static, u32> {
             let mut out = AVec::with_capacity_in(bytes.len() / 4, alloc);
@@ -1809,9 +1809,9 @@ mod std_readiness_tests {
             b.ret(&[extracted]);
             b.finish_checked().unwrap()
         };
-        let em_ubfx = Sota::standalone()
+        let em_ubfx = Optimizer::standalone()
             .emit(verify(ubfx_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits UBFX fused bitfield extract");
+            .expect("Optimizer emits UBFX fused bitfield extract");
         let words_ubfx = decode_words(em_ubfx.code.as_slice());
         // `ubfx xd, xn, #10, #10` = `ubfm xd, xn, #10, #19` = `0xd340_0000 | (10 << 16) | (19 << 10) = 0xd34a_4c00`.
         assert!(
@@ -1846,9 +1846,9 @@ mod std_readiness_tests {
             b.ret(&[inserted]);
             b.finish_checked().unwrap()
         };
-        let em_bfxil = Sota::standalone()
+        let em_bfxil = Optimizer::standalone()
             .emit(verify(bfxil_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits BFXIL fused bitfield insert");
+            .expect("Optimizer emits BFXIL fused bitfield insert");
         let words_bfxil = decode_words(em_bfxil.code.as_slice());
         // `bfxil xd, xn, #0, #8` = `bfm xd, xn, #0, #7` = `0xb340_0000 | (0 << 16) | (7 << 10) = 0xb340_1c00`.
         assert!(
@@ -1898,9 +1898,9 @@ mod std_readiness_tests {
             b.ret(&[acc]);
             b.finish_checked().unwrap()
         };
-        let em_loop = Sota::standalone()
+        let em_loop = Optimizer::standalone()
             .emit(verify(loop_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota emits aligned loop");
+            .expect("Optimizer emits aligned loop");
         let words_loop = decode_words(em_loop.code.as_slice());
         let mut saw_back_branch = false;
         for (idx, &w) in words_loop.iter().enumerate() {
@@ -1942,7 +1942,7 @@ mod std_readiness_tests {
     }
 
     #[test]
-    fn sota_i128_switch_compares_both_words() {
+    fn opt_i128_switch_compares_both_words() {
         let alloc = test_alloc();
         let high_case: u128 = 0x1234_5678_9abc_def0_0000_0000_0000_0000;
         let full_case: u128 = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef;
@@ -1990,9 +1990,9 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let em = Sota::standalone()
+        let em = Optimizer::standalone()
             .emit(verify(func.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota must emit i128 Op::Switch");
+            .expect("Optimizer must emit i128 Op::Switch");
         let (ex, _k) = load_exec_with_syms(em, &[]);
         let f: extern "C" fn(u128) -> u64 = unsafe { ex.as_fn() };
         assert_eq!(f(0), 10);
@@ -2007,10 +2007,10 @@ mod std_readiness_tests {
     }
 
     /// A function whose live stack slots exceed 32 KiB AND simultaneously spills SSA values must
-    /// still emit natively on `Sota` (placing spill slots before local slots so `max_spill_slots`
+    /// still emit natively on `Optimizer` (placing spill slots before local slots so `max_spill_slots`
     /// never drops to 0) and execute with exact results.
     #[test]
-    fn sota_large_live_slot_frame_places_spills_first_and_runs() {
+    fn opt_large_live_slot_frame_places_spills_first_and_runs() {
         let alloc = test_alloc();
         let func = {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -2042,9 +2042,9 @@ mod std_readiness_tests {
             b.finish_checked().unwrap()
         };
 
-        let em = Sota::standalone()
+        let em = Optimizer::standalone()
             .emit(verify(func.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota must emit >32 KiB slot frame with spills natively");
+            .expect("Optimizer must emit >32 KiB slot frame with spills natively");
         let (ex, _k) = load_exec_with_syms(em, &[]);
         let f: extern "C" fn(u64) -> u64 = unsafe { ex.as_fn() };
         let x = 7u64;
@@ -2391,13 +2391,13 @@ mod std_readiness_tests {
 
     /// Regression test for the `crypto_bigint::Uint::<4>::from_be_slice` infinite loop:
     /// when `thread_jumps` folds a loop entry directly into a higher-indexed body block,
-    /// the resulting CFG is valid SSA but non-RPO (`header > latch`). Both the full SOTA
-    /// pipeline and direct `emit_sota_a64` must canonicalize to dominator-first RPO before
+    /// the resulting CFG is valid SSA but non-RPO (`header > latch`). Both the full opt
+    /// pipeline and direct `emit_opt_a64` must canonicalize to dominator-first RPO before
     /// linear-interval register allocation so values defined in `header` and used in `latch`
     /// never get clobbered.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[test]
-    fn sota_non_rpo_uadd_overflow_loop_matches_evaluator_on_hardware() {
+    fn opt_non_rpo_uadd_overflow_loop_matches_evaluator_on_hardware() {
         let alloc = test_alloc();
         // 1. Original slot-based checked-add loop (`while j < 4 { buf = j; j += 1; }`).
         let func = {
@@ -2450,20 +2450,20 @@ mod std_readiness_tests {
             eval::run_in(func.view(), &[], 10_000, alloc).unwrap(),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
-        let late = crate::sota::optimize_sota_midend(
+        let late = crate::opt::optimize_opt_midend(
             verify(func.view()).unwrap(),
             MAC_ARM64,
             3,
             true,
             Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
-            crate::sota::Plant::None,
+            crate::opt::Plant::None,
             alloc,
         )
         .expect("every mid-end pass takes the loop");
-        let emitted = crate::sota::isel::emit_sota_a64(
+        let emitted = crate::opt::isel::emit_opt_a64(
             late.view(),
             &NoNames,
-            crate::sota::CallMode::GotSlot,
+            crate::opt::CallMode::GotSlot,
             MAC_ARM64.features,
             true,
             alloc,
@@ -2474,7 +2474,7 @@ mod std_readiness_tests {
         assert_eq!(f_ptr(), 3);
 
         // 2. Direct non-RPO SSA LIR (latch block 1 before dominating header block 2) emitted
-        //    directly via `emit_sota_a64` without mid-end passes.
+        //    directly via `emit_opt_a64` without mid-end passes.
         let non_rpo_src = "\
 func ptr64 sig s0 attrs [] features \"\"
 type t0 = {i64, i1}
@@ -2503,10 +2503,10 @@ block4 normal:
             blaze_lir::coldsplit::reorder_blocks_rpo(non_rpo.view(), alloc).unwrap().is_some(),
             "test input must genuinely be non-RPO"
         );
-        let emitted2 = crate::sota::isel::emit_sota_a64(
+        let emitted2 = crate::opt::isel::emit_opt_a64(
             non_rpo.view(),
             &NoNames,
-            crate::sota::CallMode::GotSlot,
+            crate::opt::CallMode::GotSlot,
             MAC_ARM64.features,
             true,
             alloc,
@@ -2519,7 +2519,7 @@ block4 normal:
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn sota_a64_spilled_i128_and_mul_overflow_preserve_both_halves() {
+    fn opt_a64_spilled_i128_and_mul_overflow_preserve_both_halves() {
         extern "C" fn clobber_caller_saved(x: u64) -> u64 {
             x.wrapping_mul(3).wrapping_add(7)
         }
@@ -2575,9 +2575,9 @@ block4 normal:
             b.ret(&[acc]);
             b.finish_checked().unwrap()
         };
-        let emitted1 = Sota::standalone()
+        let emitted1 = Optimizer::standalone()
             .emit(verify(i128_spill_fn.view()).unwrap(), &OneSym(sym), MAC_ARM64, alloc)
-            .expect("Sota emits spilled i128 across call");
+            .expect("Optimizer emits spilled i128 across call");
         let (ex1, _ks1) = load_exec_with_syms(emitted1, &[(sym, helper_addr)]);
         let f1: extern "C" fn(u128, u64) -> u128 = unsafe { ex1.as_fn() };
         for (seed, tag) in [
@@ -2641,9 +2641,9 @@ block4 normal:
             b.ret(&[out]);
             b.finish_checked().unwrap()
         };
-        let emitted2 = Sota::standalone()
+        let emitted2 = Optimizer::standalone()
             .emit(verify(mul_ov_fn.view()).unwrap(), &OneSym(sym), MAC_ARM64, alloc)
-            .expect("Sota emits spilled UmulOverflow/SmulOverflow");
+            .expect("Optimizer emits spilled UmulOverflow/SmulOverflow");
         let (ex2, _ks2) = load_exec_with_syms(emitted2, &[(sym, helper_addr)]);
         let f2: extern "C" fn(u64, u64) -> u64 = unsafe { ex2.as_fn() };
         for (a, bv) in [
@@ -2670,7 +2670,7 @@ block4 normal:
     }
 
     #[test]
-    fn explicit_tail_call_direct_and_indirect_baseline_sota_and_x64() {
+    fn explicit_tail_call_direct_and_indirect_baseline_opt_and_x64() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
@@ -2751,48 +2751,48 @@ block4 normal:
         let f_ri: extern "C" fn(*const (), u64, u64) -> u64 = unsafe { ex_ri.as_fn() };
         assert_eq!(f_ri(add_pair as *const (), 19, 22), 42, "Reference Op::TailCallIndirect mismatch");
 
-        // 2. SOTA ARM64 (GotSlot JIT mode AND DirectBl export mode): native execution.
-        let sota_direct = Sota::standalone()
+        // 2. Optimizer ARM64 (GotSlot JIT mode AND DirectBl export mode): native execution.
+        let opt_direct = Optimizer::standalone()
             .emit(verify(direct_fn.view()).unwrap(), &OneSym(sym), MAC_ARM64, alloc)
-            .expect("Sota ARM64 GotSlot emits Op::TailCall");
-        let (ex_sd, _k3) = load_exec_with_syms(sota_direct, &[(sym, target_addr)]);
+            .expect("Optimizer ARM64 GotSlot emits Op::TailCall");
+        let (ex_sd, _k3) = load_exec_with_syms(opt_direct, &[(sym, target_addr)]);
         let f_sd: extern "C" fn(u64, u64) -> u64 = unsafe { ex_sd.as_fn() };
-        assert_eq!(f_sd(19, 22), 42, "Sota ARM64 GotSlot Op::TailCall mismatch");
+        assert_eq!(f_sd(19, 22), 42, "Optimizer ARM64 GotSlot Op::TailCall mismatch");
 
-        let sota_indirect = Sota::standalone()
+        let opt_indirect = Optimizer::standalone()
             .emit(verify(indirect_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
-            .expect("Sota ARM64 emits Op::TailCallIndirect");
-        let (ex_si, _k4) = load_exec_with_syms(sota_indirect, &[]);
+            .expect("Optimizer ARM64 emits Op::TailCallIndirect");
+        let (ex_si, _k4) = load_exec_with_syms(opt_indirect, &[]);
         let f_si: extern "C" fn(*const (), u64, u64) -> u64 = unsafe { ex_si.as_fn() };
-        assert_eq!(f_si(add_pair as *const (), 19, 22), 42, "Sota ARM64 Op::TailCallIndirect mismatch");
+        assert_eq!(f_si(add_pair as *const (), 19, 22), 42, "Optimizer ARM64 Op::TailCallIndirect mismatch");
 
-        let sota_direct_bl = Sota::for_export()
+        let opt_direct_bl = Optimizer::for_export()
             .emit(verify(direct_fn.view()).unwrap(), &OneSym(sym), MAC_ARM64, alloc)
-            .expect("Sota ARM64 DirectBl emits Op::TailCall");
+            .expect("Optimizer ARM64 DirectBl emits Op::TailCall");
         assert!(
-            sota_direct_bl.relocs.iter().any(|r| r.kind == blaze_tier::RelocKind::Branch26),
-            "Sota DirectBl Op::TailCall must emit a Branch26 tail branch"
+            opt_direct_bl.relocs.iter().any(|r| r.kind == blaze_tier::RelocKind::Branch26),
+            "Optimizer DirectBl Op::TailCall must emit a Branch26 tail branch"
         );
 
-        // 3. SOTA x86-64 (GotSlot and DirectBl): emit cleanly without refusal.
+        // 3. Optimizer x86-64 (GotSlot and DirectBl): emit cleanly without refusal.
         let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
-        let x64_d_got = Sota::standalone()
+        let x64_d_got = Optimizer::standalone()
             .emit(verify(direct_fn.view()).unwrap(), &OneSym(sym), linux_x64, alloc)
-            .expect("Sota x86-64 GotSlot emits Op::TailCall");
+            .expect("Optimizer x86-64 GotSlot emits Op::TailCall");
         assert!(!x64_d_got.code.is_empty());
-        let x64_d_rel = Sota::for_export()
+        let x64_d_rel = Optimizer::for_export()
             .emit(verify(direct_fn.view()).unwrap(), &OneSym(sym), linux_x64, alloc)
-            .expect("Sota x86-64 DirectBl emits Op::TailCall");
+            .expect("Optimizer x86-64 DirectBl emits Op::TailCall");
         assert!(!x64_d_rel.code.is_empty());
-        let x64_ind = Sota::standalone()
+        let x64_ind = Optimizer::standalone()
             .emit(verify(indirect_fn.view()).unwrap(), &NoNames, linux_x64, alloc)
-            .expect("Sota x86-64 emits Op::TailCallIndirect");
+            .expect("Optimizer x86-64 emits Op::TailCallIndirect");
         assert!(!x64_ind.code.is_empty());
     }
 
     /// Builds a realistic multi-block LIR function with `n_stages` chained loop/diamond stages
     /// (arithmetic, branches, stack slots, high register pressure, and loop-carried phis) for
-    /// fast-vs-SOTA semantic equivalence and compile-time benchmarking.
+    /// fast-vs-opt semantic equivalence and compile-time benchmarking.
     fn build_large_bench_fn(n_stages: usize, alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
@@ -2888,7 +2888,7 @@ block4 normal:
     }
 
     #[test]
-    fn fast_tier_matches_sota_semantics_and_skips_opt_passes() {
+    fn fast_tier_matches_opt_semantics_and_skips_opt_passes() {
         let alloc = test_alloc();
 
         // Build a function with a counted loop, branch diamond, stack slot, and high register pressure.
@@ -2949,7 +2949,7 @@ block4 normal:
 
         let verified = verify(func.view()).unwrap();
 
-        // 1. Direct `misel` fast mode skips all mopt/msched passes and executes identically to SOTA.
+        // 1. Direct `misel` fast mode skips all mopt/msched passes and executes identically to opt.
         let (em_fast, clob_fast, stats_fast) = super::super::misel::emit_mfunc_ssa_a64(
             verified,
             &NoNames,
@@ -2976,7 +2976,7 @@ block4 normal:
             "fast_mode leaf must still report narrowed IPRA CallClobbers"
         );
 
-        let (em_sota, _clob_sota, _stats_sota) = super::super::misel::emit_mfunc_ssa_a64(
+        let (em_opt, _clob_opt, _stats_opt) = super::super::misel::emit_mfunc_ssa_a64(
             verified,
             &NoNames,
             super::super::misel::MIseOpts {
@@ -2991,27 +2991,27 @@ block4 normal:
             },
             alloc,
         )
-        .expect("misel full SOTA emit must succeed");
+        .expect("misel full opt emit must succeed");
 
-        let em_isel_fast = Sota::fast()
+        let em_isel_fast = Optimizer::fast()
             .emit(verified, &NoNames, MAC_ARM64, alloc)
-            .expect("Sota::fast() Tier emit must succeed");
+            .expect("Optimizer::fast() Tier emit must succeed");
 
         let (ex_fast, _) = load_exec(em_fast);
-        let (ex_sota, _) = load_exec(em_sota);
+        let (ex_opt, _) = load_exec(em_opt);
         let (ex_isel_fast, _) = load_exec(em_isel_fast);
         let f_fast: extern "C" fn(u64, u64) -> u64 = unsafe { ex_fast.as_fn() };
-        let f_sota: extern "C" fn(u64, u64) -> u64 = unsafe { ex_sota.as_fn() };
+        let f_opt: extern "C" fn(u64, u64) -> u64 = unsafe { ex_opt.as_fn() };
         let f_isel_fast: extern "C" fn(u64, u64) -> u64 = unsafe { ex_isel_fast.as_fn() };
 
         for &(n, seed) in &[(0u64, 0u64), (1, 42), (7, 12345), (50, 0xdead_beef_cafe_0001u64)] {
-            let expected = f_sota(n, seed);
+            let expected = f_opt(n, seed);
             assert_eq!(f_fast(n, seed), expected, "misel fast_mode mismatch for ({n}, {seed})");
-            assert_eq!(f_isel_fast(n, seed), expected, "Sota::fast() mismatch for ({n}, {seed})");
+            assert_eq!(f_isel_fast(n, seed), expected, "Optimizer::fast() mismatch for ({n}, {seed})");
         }
 
-        // 2. Both `EmitProfile::Fast` and `EmitProfile::Sota` seal valid `CodeRecord`s.
-        let (rec_fast, _, _) = crate::emit_sota_record_with_profile(
+        // 2. Both `EmitProfile::Fast` and `EmitProfile::Opt` seal valid `CodeRecord`s.
+        let (rec_fast, _, _) = crate::emit_opt_record_with_profile(
             verified,
             &NoNames,
             &RoutinePlaces::NONE,
@@ -3021,18 +3021,18 @@ block4 normal:
             alloc,
         )
         .expect("EmitProfile::Fast record emit must succeed");
-        let (rec_sota, _, _) = crate::emit_sota_record_with_profile(
+        let (rec_opt, _, _) = crate::emit_opt_record_with_profile(
             verified,
             &NoNames,
             &RoutinePlaces::NONE,
             MAC_ARM64,
-            crate::EmitProfile::Sota,
+            crate::EmitProfile::Opt,
             &[],
             alloc,
         )
-        .expect("EmitProfile::Sota record emit must succeed");
+        .expect("EmitProfile::Opt record emit must succeed");
         assert!(rec_fast.seal().is_ok());
-        assert!(rec_sota.seal().is_ok());
+        assert!(rec_opt.seal().is_ok());
     }
 
     #[test]
@@ -3049,21 +3049,21 @@ block4 normal:
             let block_count = func.view().blocks();
 
             if run_full_record {
-                let t_sota = std::time::Instant::now();
-                let (rec_sota, _, _) = crate::emit_sota_record_with_profile(
+                let t_opt = std::time::Instant::now();
+                let (rec_opt, _, _) = crate::emit_opt_record_with_profile(
                     verified,
                     &NoNames,
                     &RoutinePlaces::NONE,
                     MAC_ARM64,
-                    crate::EmitProfile::Sota,
+                    crate::EmitProfile::Opt,
                     &[],
                     alloc,
                 )
-                .expect("Sota profile emit must succeed");
-                let sota_us = t_sota.elapsed().as_micros();
+                .expect("Opt profile emit must succeed");
+                let opt_us = t_opt.elapsed().as_micros();
 
                 let t_fast = std::time::Instant::now();
-                let (rec_fast, _, _) = crate::emit_sota_record_with_profile(
+                let (rec_fast, _, _) = crate::emit_opt_record_with_profile(
                     verified,
                     &NoNames,
                     &RoutinePlaces::NONE,
@@ -3075,19 +3075,19 @@ block4 normal:
                 .expect("Fast profile emit must succeed");
                 let fast_us = t_fast.elapsed().as_micros();
 
-                let speedup = (sota_us as f64) / (fast_us.max(1) as f64);
+                let speedup = (opt_us as f64) / (fast_us.max(1) as f64);
                 std::eprintln!(
-                    "[bench:record:{label}] insts={inst_count} blocks={block_count} sota={sota_us}us fast={fast_us}us speedup={speedup:.2}x code_sota={}B code_fast={}B",
-                    rec_sota.code.len(),
+                    "[bench:record:{label}] insts={inst_count} blocks={block_count} opt={opt_us}us fast={fast_us}us speedup={speedup:.2}x code_opt={}B code_fast={}B",
+                    rec_opt.code.len(),
                     rec_fast.code.len(),
                 );
                 assert!(rec_fast.seal().is_ok());
-                assert!(rec_sota.seal().is_ok());
+                assert!(rec_opt.seal().is_ok());
             } else {
-                // Mega-function past `SOTA_MIDEND_MAX_INSTS` (65_536) / `SOTA_MIDEND_MAX_BLOCKS`
+                // Mega-function past `OPT_MIDEND_MAX_INSTS` (65_536) / `OPT_MIDEND_MAX_BLOCKS`
                 // (4_096): both profiles route through fast-tier emit cleanly in linear time.
                 let t_fast = std::time::Instant::now();
-                let (rec_fast, _, _) = crate::emit_sota_record_with_profile(
+                let (rec_fast, _, _) = crate::emit_opt_record_with_profile(
                     verified,
                     &NoNames,
                     &RoutinePlaces::NONE,
@@ -3106,8 +3106,8 @@ block4 normal:
             }
 
             // Measure backend-only `misel` (full vs fast_mode) AND verify identical native ARM64 execution.
-            let t_msota = std::time::Instant::now();
-            let (em_sota, _, _) = super::super::misel::emit_mfunc_ssa_a64(
+            let t_mopt = std::time::Instant::now();
+            let (em_opt, _, _) = super::super::misel::emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 super::super::misel::MIseOpts {
@@ -3122,8 +3122,8 @@ block4 normal:
                 },
                 alloc,
             )
-            .expect("misel sota emit on large fn");
-            let msota_us = t_msota.elapsed().as_micros();
+            .expect("misel opt emit on large fn");
+            let mopt_us = t_mopt.elapsed().as_micros();
 
             let t_mfast = std::time::Instant::now();
             let (em_fast, _, _) = super::super::misel::emit_mfunc_ssa_a64(
@@ -3144,13 +3144,13 @@ block4 normal:
             .expect("misel fast emit on large fn");
             let mfast_us = t_mfast.elapsed().as_micros();
 
-            let mspeedup = (msota_us as f64) / (mfast_us.max(1) as f64);
+            let mspeedup = (mopt_us as f64) / (mfast_us.max(1) as f64);
             std::eprintln!(
-                "[bench:misel:{label}] insts={inst_count} blocks={block_count} misel_sota={msota_us}us misel_fast={mfast_us}us speedup={mspeedup:.2}x"
+                "[bench:misel:{label}] insts={inst_count} blocks={block_count} misel_opt={mopt_us}us misel_fast={mfast_us}us speedup={mspeedup:.2}x"
             );
 
             let (ex_f, _) = load_exec(em_fast);
-            let (ex_s, _) = load_exec(em_sota);
+            let (ex_s, _) = load_exec(em_opt);
             let f_f: extern "C" fn(u64, u64) -> u64 = unsafe { ex_f.as_fn() };
             let f_s: extern "C" fn(u64, u64) -> u64 = unsafe { ex_s.as_fn() };
             assert_eq!(f_f(17, 99), f_s(17, 99), "large bench runtime mismatch on {label}");
@@ -3180,9 +3180,9 @@ block4 normal:
     /// Both emitters' code runs against the C library's own `snprintf`; the strings and the
     /// returns must be equal, and equal to C's answer ("1 2 ab 4 2.5 6 7 ab", 19 characters).
     /// Removing the `2b.` block of isel.rs `Op::Call` lowering leaves the slots unwritten (and
-    /// the old `variadic signature` refusal in `check_sota_sig` makes the emit fail).
+    /// the old `variadic signature` refusal in `check_opt_sig` makes the emit fail).
     #[test]
-    fn sota_variadic_call_matches_the_baseline_placement_on_hardware() {
+    fn opt_variadic_call_matches_the_baseline_placement_on_hardware() {
         unsafe extern "C" {
             fn snprintf(s: *mut u8, n: usize, format: *const u8, ...) -> i32;
         }
@@ -3238,7 +3238,7 @@ block4 normal:
         assert_eq!((base_ret, &base_buf[..want_text.len()]), (19, want_text), "the baseline's answer is C's");
 
         // `isel`'s code, without the mid-end and with it.
-        for (label, tier) in [("fast", Sota::fast()), ("standalone", Sota::standalone())] {
+        for (label, tier) in [("fast", Optimizer::fast()), ("standalone", Optimizer::standalone())] {
             let em = tier.emit(verify(view).expect("the test's function is LIR"), &SnprintfByC, MAC_ARM64, alloc)
                 .unwrap_or_else(|why| panic!("{label}: isel must emit a C-variadic call: {why}"));
             let (ex, ()) = load_exec_with_syms(em, &[(Symbol::of_name("snprintf"), snprintf as *const () as usize as u64)]);

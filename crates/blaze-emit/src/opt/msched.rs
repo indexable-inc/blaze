@@ -3388,7 +3388,7 @@ mod tests {
         cbz_tested_reg, classify_inst, is_flag_cond_branch, schedule_mfunc,
         simulate_schedule_cost, to_idx, u32_of, vreg_slices_intersect,
     };
-    use crate::sota::mfunc::{
+    use crate::opt::mfunc::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, LogicalKind, MCond, MFunc, MFuncOpts, MInstFlags,
         MNoteKind, MOp, MReg, MShift, MemSize, NO_NOTE, PReg, ShiftKind, VReg, VRegClass,
         mencode, mverify,

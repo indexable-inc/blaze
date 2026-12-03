@@ -38,7 +38,7 @@ use super::{
     lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks, materialize_strength_reduction,
     optimize_gemm_loops, optimize_mach_egraph, optimize_memory, optimize_memssa, partition_cold_blocks,
     promote_heap_to_stack, propagate, propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace,
-    schedule_dag, simplify, slp_vectorize, sota_optimize_fixpoint, speculative_devirt, superopt_a64,
+    schedule_dag, simplify, slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
     swing_modulo_schedule, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
     vectorize_iv_div_loops, vectorize_memchr_loops,
 };
@@ -452,8 +452,8 @@ fn unswitch_loops_is_sound() {
 
 #[test]
 fn hoist_loop_bounds_checks_is_sound() {
-    pass_is_sound("hoist_loop_bounds_checks(default_sota)", RUNS, |v, _| {
-        hoist_loop_bounds_checks(v, BceHoistOpts::default_sota(), TestHeap).map(|out| out.func)
+    pass_is_sound("hoist_loop_bounds_checks(default_opt)", RUNS, |v, _| {
+        hoist_loop_bounds_checks(v, BceHoistOpts::default_opt(), TestHeap).map(|out| out.func)
     });
     pass_is_sound("hoist_loop_bounds_checks(default)", RUNS, |v, _| {
         hoist_loop_bounds_checks(v, BceHoistOpts::default(), TestHeap).map(|out| out.func)
@@ -533,15 +533,15 @@ fn optimize_gemm_loops_is_sound() {
 }
 
 #[test]
-fn sota_optimize_fixpoint_is_sound() {
+fn opt_optimize_fixpoint_is_sound() {
     for (name, budget, rounds) in [
-        ("sota_optimize_fixpoint(AARCH64, 1)", RegBudget::AARCH64, 1),
-        ("sota_optimize_fixpoint(AARCH64, 4)", RegBudget::AARCH64, 4),
-        ("sota_optimize_fixpoint(X86_64, 1)", RegBudget::X86_64, 1),
-        ("sota_optimize_fixpoint(X86_64, 4)", RegBudget::X86_64, 4),
+        ("opt_optimize_fixpoint(AARCH64, 1)", RegBudget::AARCH64, 1),
+        ("opt_optimize_fixpoint(AARCH64, 4)", RegBudget::AARCH64, 4),
+        ("opt_optimize_fixpoint(X86_64, 1)", RegBudget::X86_64, 1),
+        ("opt_optimize_fixpoint(X86_64, 4)", RegBudget::X86_64, 4),
     ] {
         pass_is_sound(name, FIRES, move |v, _| {
-            sota_optimize_fixpoint(v, budget, rounds, |_| 1, TestHeap).map(|out| out.func)
+            opt_optimize_fixpoint(v, budget, rounds, |_| 1, TestHeap).map(|out| out.func)
         });
     }
 }
@@ -725,14 +725,14 @@ fn egraph_strength_reduction_preserves_i1_self_add() {
 
     let (sr_func, _) = materialize_strength_reduction(func.view(), TestHeap).expect("strength reduction");
     let ae_func = aegraph_optimize(func.view(), TestHeap).expect("aegraph_optimize").func;
-    let sota_func =
-        sota_optimize_fixpoint(func.view(), RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("sota_optimize").func;
+    let opt_func =
+        opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("opt_optimize").func;
 
     for (name, after) in [
         ("original", func.view()),
         ("materialize_strength_reduction", sr_func.view()),
         ("aegraph_optimize", ae_func.view()),
-        ("sota_optimize_fixpoint", sota_func.view()),
+        ("opt_optimize_fixpoint", opt_func.view()),
     ] {
         verify(after).unwrap_or_else(|e| panic!("{name} failed verify: {e}\n{}", print(after)));
         for bit in [0u128, 1u128] {
@@ -755,9 +755,9 @@ fn egraph_strength_reduction_preserves_i1_self_add() {
 
 /// Regression: a multi-block function whose dominating setup block sits at the LAST block index
 /// (full-reverse non-RPO layout) with a counted loop, diamond, narrow switch, and indirect call
-/// must verify and preserve exact semantics through every Class A pass and the full SOTA pipeline.
+/// must verify and preserve exact semantics through every Class A pass and the full optimizer pipeline.
 #[test]
-fn non_rpo_layout_survives_full_sota_pipeline() {
+fn non_rpo_layout_survives_full_opt_pipeline() {
     // Build a pure callee `pure(a: i64, b: i64) -> i64 = (a ^ b) + 1`.
     let mut pb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let pure_sig_c = pb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -903,7 +903,7 @@ fn non_rpo_layout_survives_full_sota_pipeline() {
     }
 
     let outputs: [(&str, Func<TestHeap>); 16] = [
-        ("sota_optimize_fixpoint", sota_optimize_fixpoint(v, RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("sota").func),
+        ("opt_optimize_fixpoint", opt_optimize_fixpoint(v, RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("opt").func),
         ("schedule_dag", schedule_dag(v, TestHeap).expect("schedule_dag").func),
         ("optimize_mach_egraph", optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).expect("mach_egraph").func),
         ("superopt_a64", superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).expect("superopt_a64").func),

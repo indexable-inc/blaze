@@ -51,7 +51,7 @@ use std::boxed::Box;
 
 use blaze_build::tls;
 use blaze_code::record::{CodeView, DecodeError, MAGIC, RecordError, Symbol, TrapSource};
-use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Verified;
@@ -557,7 +557,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
     let (record, insts, called) =
-        emit_sota_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
+        emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
     for r in called.iter() {
@@ -657,14 +657,14 @@ pub fn emit_code_record_for_machine<'a, 'd>(
         names,
         routines,
         traps,
-        blaze_emit::SotaRecordAbiOpts::for_machine(machine),
+        blaze_emit::OptRecordAbiOpts::for_machine(machine),
         alloc,
     )?;
     Ok((code, extra_declared))
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
-/// 2-tier hot/cold options ([`blaze_emit::SotaRecordAbiOpts`]), returning the encoded `CodeRecord`
+/// 2-tier hot/cold options ([`blaze_emit::OptRecordAbiOpts`]), returning the encoded `CodeRecord`
 /// bytes, any `SoftFloat` routines called by legalization, and the emitted function's exact
 /// [`blaze_tier::CallClobbers`] summary for downstream callers.
 ///
@@ -676,11 +676,11 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     traps: &[TrapSource],
-    abi_opts: blaze_emit::SotaRecordAbiOpts<'_>,
+    abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
     let (record, _insts, called, clobbers) =
-        blaze_emit::emit_sota_record_for_machine_with_abi(
+        blaze_emit::emit_opt_record_for_machine_with_abi(
             func,
             names,
             routines.places(),

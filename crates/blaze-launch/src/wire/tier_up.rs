@@ -1,4 +1,4 @@
-//! Non-blocking background SOTA tier-up wire protocol (`TIER_UP_SCHEMA`).
+//! Non-blocking background opt tier-up wire protocol (`TIER_UP_SCHEMA`).
 //!
 //! Shares the exact 4-byte big-endian length framing ([`super::split`]) and RFC 8949 core
 //! deterministic CBOR encoding of [`super::run`], distinguished at the second envelope key (`"tu"`
@@ -10,9 +10,9 @@
 //!
 //! - Child -> Parent: [`TierUpUp::Request`] notifies the parent that a hot `-O0` function reached
 //!   [`TIER_UP_CALL_THRESHOLD`] calls; the child never blocks waiting for a reply and continues
-//!   executing `-O0` code until the parent delivers optimized SOTA code.
+//!   executing `-O0` code until the parent delivers optimized opt code.
 //! - Parent -> Child: [`TierUpDown::Enable`] opts a child into tiered JIT-on-call with bounded
-//!   parameters; [`TierUpDown::Ready`] delivers a verified SOTA `CodeRecord` (plus optional
+//!   parameters; [`TierUpDown::Ready`] delivers a verified opt `CodeRecord` (plus optional
 //!   source-position values) for live atomic slot-word hot-swap into the hot code region.
 
 use core::alloc::Allocator;
@@ -24,13 +24,13 @@ use super::run::Symbol;
 use super::{LONGEST_FRAME, RecordId, WireError, id};
 use crate::Slot;
 
-/// Schema version of the background SOTA tier-up wire.
+/// Schema version of the background opt tier-up wire.
 pub const TIER_UP_SCHEMA: u32 = 2;
 
-/// Default call count at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
+/// Default call count at which a `-O0` JIT'd function queues a non-blocking opt tier-up.
 pub const TIER_UP_CALL_THRESHOLD: u32 = 64;
 
-/// Hard bound on concurrent in-flight background SOTA tier-up compilations (Rule 18).
+/// Hard bound on concurrent in-flight background opt tier-up compilations (Rule 18).
 pub const MAX_INFLIGHT_TIERUP: usize = 32;
 
 /// Hard bound on `(slot: u32, calls: u32)` entries carried in one [`TierUpUp::Heat`] frame (Rule 18).
@@ -47,14 +47,14 @@ const BYTES: u8 = 2;
 const TEXT: u8 = 3;
 const MAP: u8 = 5;
 
-/// Non-blocking child -> parent request to compile a hot function at the SOTA optimizing tier.
+/// Non-blocking child -> parent request to compile a hot function at the opt optimizing tier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TierUpRequest {
     pub slot: Slot,
     pub symbol: Symbol,
 }
 
-/// Parent -> child delivery of a compiled SOTA `CodeRecord` ready for atomic slot-word swap.
+/// Parent -> child delivery of a compiled opt `CodeRecord` ready for atomic slot-word swap.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TierUpReady<'a> {
     pub slot: Slot,
@@ -87,9 +87,9 @@ pub fn iter_heat_entries(entries: &[u8]) -> impl Iterator<Item = (Slot, u32)> + 
 pub enum TierUpDown<'a> {
     /// Enables tiered JIT-on-call in the child with bounded threshold and inflight limit.
     Enable { threshold: u32, max_inflight: u32 },
-    /// Delivers SOTA machine code for live atomic promotion of `slot`.
+    /// Delivers opt machine code for live atomic promotion of `slot`.
     Ready(TierUpReady<'a>),
-    /// Declines SOTA promotion for `slot` so the child frees its `MAX_INFLIGHT_TIERUP` slot
+    /// Declines opt promotion for `slot` so the child frees its `MAX_INFLIGHT_TIERUP` slot
     /// instead of leaking capacity when optimization fails or is ineligible.
     Skip { slot: Slot, symbol: Symbol },
 }
@@ -339,7 +339,7 @@ impl<'a> TierUpDown<'a> {
                 let code_at = from.at();
                 let code_record = from.bytes()?;
                 if code_record.is_empty() {
-                    return Err(WireError::Range { at: code_at, what: "an empty SOTA code record" });
+                    return Err(WireError::Range { at: code_at, what: "an empty opt code record" });
                 }
                 TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values })
             }
@@ -396,7 +396,7 @@ mod tests {
             slot: Slot(17),
             symbol: Symbol([0x42; 32]),
             record: RecordId([0x99; 32]),
-            code_record: b"sota-code-record-bytes",
+            code_record: b"opt-code-record-bytes",
             values: &[1, 0, 0, 0],
         });
         buf.clear();
@@ -430,7 +430,7 @@ mod tests {
         let (run_item, _) = split(&run_buf).expect("split").expect("whole");
         assert!(!is_tier_up_frame(run_item));
 
-        // Empty SOTA code_record is refused.
+        // Empty opt code_record is refused.
         let empty = TierUpDown::Ready(TierUpReady {
             slot: Slot(1),
             symbol: Symbol([1; 32]),

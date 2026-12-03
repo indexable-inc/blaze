@@ -3,7 +3,7 @@
 //! 1. [`BatchWalkDriver`]: drives [`AffinityScheduler`] for batch closure walks (`build/walk` and
 //!    `native_module_compile`) with lock-free [`ActiveWorkerSlots`] and [`ProgressReporter`].
 //! 2. [`TieredJitDriver`] / [`TieredJitScheduler`] / [`TieredJitPool`]: drives [`JitScheduler`]
-//!    with affinity-routed Tier-0 workers and persistent per-epoch Tier-1 SOTA workers for
+//!    with affinity-routed Tier-0 workers and persistent per-epoch Tier-1 opt workers for
 //!    `own_process`.
 //! 3. [`MultiSuiteDriver`] / [`MultiSuitePool`]: drives [`PoolRelay`] over [`SuiteId`] for both
 //!    `test_drive` (test suites) and `test_bins` (`CARGO_BIN_EXE_*` helper binaries) sharing one
@@ -473,7 +473,7 @@ impl<'a> TieredJitScheduler<'a> {
         JitWorkerId(u32::try_from(idx).unwrap_or(0))
     }
 
-    /// Preferred Tier-1 SOTA worker id for `tabled` (`None` if Tier-1 pool is disabled).
+    /// Preferred Tier-1 opt worker id for `tabled` (`None` if Tier-1 pool is disabled).
     #[inline]
     pub(crate) fn home_tier_up_worker(&self, tabled: ItemKey) -> Option<TierUpWorkerId> {
         if self.config.tier_up_workers == 0 {
@@ -574,7 +574,7 @@ impl<G, B> TieredJitChannels<'_, G, B> {
 }
 
 /// Live handle to a spawned tiered JIT worker pool (affinity-routed Tier-0 workers + persistent
-/// per-epoch Tier-1 SOTA workers + shared [`WorkerProcsRelay`]).
+/// per-epoch Tier-1 opt workers + shared [`WorkerProcsRelay`]).
 ///
 /// Closes all channels on `Drop` so early return or panic unwind never deadlocks worker tasks.
 pub(crate) struct TieredJitPool<'s, 'n, 't, G, B> {
@@ -606,7 +606,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         self.tier_up_spawned
     }
 
-    /// Coalesced wake pipe signaled whenever a Tier-0 compile, Tier-1 SOTA tier-up, or worker
+    /// Coalesced wake pipe signaled whenever a Tier-0 compile, Tier-1 opt tier-up, or worker
     /// proc-macro ask becomes ready so `drive_tiered` wakes from `poll()` in ~2 µs.
     #[inline]
     pub(crate) fn wake_pipe(&self) -> &WakePipe {
@@ -650,7 +650,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         })
     }
 
-    /// Dispatches one Tier-1 SOTA [`TierUpWork`] onto persistent worker `worker`.
+    /// Dispatches one Tier-1 opt [`TierUpWork`] onto persistent worker `worker`.
     /// Returns `Ok(false)` when no Tier-1 workers were spawned.
     pub(crate) fn dispatch_tier_up(
         &self,
@@ -669,7 +669,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
             });
         };
         let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
-        let handing = by.span("blaze code_pool: hand Tier-1 SOTA request");
+        let handing = by.span("blaze code_pool: hand Tier-1 opt request");
         ch.send(&handing, work).map_err(|err| self.hand_off_err(ch.name(), slot, err))?;
         Ok(true)
     }
@@ -680,7 +680,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     }
 
     /// Closes all worker *inboxes* (`compile_inboxes` + `tier_up_inboxes`) while keeping
-    /// `tier_up_done` open so already-dispatched Tier-1 SOTA jobs finish and can be drained
+    /// `tier_up_done` open so already-dispatched Tier-1 opt jobs finish and can be drained
     /// within a bounded post-exit budget (Rule 18).
     pub(crate) fn close_inboxes(&self) {
         for ch in self.channels.compile_inboxes.iter() {
@@ -711,8 +711,8 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     }
 
     /// Signals cooperative stop, joins every spawned worker within `end_wait`, delivers every
-    /// completed Tier-1 SOTA and Tier-0 outcome produced before/during stop (never discarding
-    /// completed SOTA / `BLZLIR02` / `WorkerTypedBatch` work), then closes remaining channels.
+    /// completed Tier-1 opt and Tier-0 outcome produced before/during stop (never discarding
+    /// completed opt / `BLZLIR02` / `WorkerTypedBatch` work), then closes remaining channels.
     pub(crate) fn join_and_drain(
         mut self,
         end_wait: Duration,
@@ -782,7 +782,7 @@ pub(crate) struct TieredJitDriver;
 impl TieredJitDriver {
     #[expect(
         clippy::too_many_arguments,
-        reason = "spawns Tier-0 and persistent Tier-1 SOTA workers over scope, source, shared front, arena, and config"
+        reason = "spawns Tier-0 and persistent Tier-1 opt workers over scope, source, shared front, arena, and config"
     )]
     pub(crate) fn start<'s, 'p, 'n, 't, S>(
         cx: &'s Cx,
@@ -821,7 +821,7 @@ impl TieredJitDriver {
         }
         let mut tier_up_inboxes = Vec::with_capacity_in(tier_up_want, shared);
         for _ in 0..tier_up_want {
-            tier_up_inboxes.push(owned("blaze code_pool: Tier-1 SOTA inbox", inbox_cap, shared));
+            tier_up_inboxes.push(owned("blaze code_pool: Tier-1 opt inbox", inbox_cap, shared));
         }
         let wake = match wake_override {
             Some(w) => w,
@@ -832,7 +832,7 @@ impl TieredJitDriver {
                 compile_inboxes,
                 compile_done: owned("blaze code_pool: Tier-0 done", compile_done_cap, shared),
                 tier_up_inboxes,
-                tier_up_done: owned("blaze code_pool: Tier-1 SOTA done", tier_done_cap, shared),
+                tier_up_done: owned("blaze code_pool: Tier-1 opt done", tier_done_cap, shared),
                 procs_relay: WorkerProcsRelay::with_wake(total_slots, Some(Arc::clone(&wake)), shared),
                 wake,
                 stop: AtomicBool::new(false),
@@ -894,7 +894,7 @@ impl TieredJitDriver {
             let relay_slot = compile_want.saturating_add(tw);
             let worker_id = TierUpWorkerId(u32::try_from(tw).unwrap_or(0));
             match scope.must_overlap(
-                "blaze code_pool: Tier-1 SOTA worker",
+                "blaze code_pool: Tier-1 opt worker",
                 WORKER_SCRATCH,
                 move |wcx| {
                     let inbox = &chans.tier_up_inboxes[tw];
@@ -975,7 +975,7 @@ impl CachedLirChannels<'_> {
     }
 }
 
-/// Lightweight Tier-1 SOTA worker pool for `BLZLIR02` CAS hits (`FromCachedLir`).
+/// Lightweight Tier-1 opt worker pool for `BLZLIR02` CAS hits (`FromCachedLir`).
 ///
 /// Spawns ONLY Tier-1 workers (0 Tier-0 workers, 0 front-end `WorkerSource` / `NamesRecords` /
 /// `Maker`), so warm `Held::Today` runs with cached `BLZLIR02` stay 100% zero-frontend.
@@ -1014,7 +1014,7 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
             return Ok(false);
         };
         let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
-        let handing = by.span("blaze code_pool: hand cached-LIR Tier-1 SOTA work");
+        let handing = by.span("blaze code_pool: hand cached-LIR Tier-1 opt work");
         ch.send(&handing, work).map_err(|err| {
             let why = match err {
                 SendError::Closed(_) => shared_fmt(format_args!("channel closed"), self.shared),
@@ -1080,7 +1080,7 @@ pub(crate) struct CachedLirTierDriver;
 impl CachedLirTierDriver {
     #[expect(
         clippy::too_many_arguments,
-        reason = "spawns zero-frontend Tier-1 SOTA workers sharing a wake pipe over scope, arena, and BLZLIR cache"
+        reason = "spawns zero-frontend Tier-1 opt workers sharing a wake pipe over scope, arena, and BLZLIR cache"
     )]
     pub(crate) fn start<'s, 'p, 't>(
         cx: &'s Cx,

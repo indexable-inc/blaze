@@ -100,7 +100,7 @@ pub enum TaskKind {
     Heads = 1,
     Bodies = 2,
     Bzir01 = 3,
-    SotaScc = 4,
+    OptScc = 4,
 }
 
 impl TaskKind {
@@ -111,7 +111,7 @@ impl TaskKind {
             TaskKind::Heads => 1,
             TaskKind::Bodies => 2,
             TaskKind::Bzir01 => 3,
-            TaskKind::SotaScc => 4,
+            TaskKind::OptScc => 4,
         }
     }
 
@@ -122,7 +122,7 @@ impl TaskKind {
             1 => Ok(TaskKind::Heads),
             2 => Ok(TaskKind::Bodies),
             3 => Ok(TaskKind::Bzir01),
-            4 => Ok(TaskKind::SotaScc),
+            4 => Ok(TaskKind::OptScc),
             _ => Err(ProtocolError::UnknownTaskKind { tag }),
         }
     }

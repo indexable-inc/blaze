@@ -1,4 +1,4 @@
-//! AArch64 release-mode optimization helpers for `TierName::Sota`:
+//! AArch64 release-mode optimization helpers for `TierName::Optimizer`:
 //! - **Granlund–Montgomery magic-multiply unsigned division** (replaces 12-cycle `udiv` with
 //!   3-cycle `umulh` + shift for arbitrary non-power-of-2 64-bit constant divisors)
 //! - **Tail-Call Optimization (`TCO`) site detection** (`r = call f(args); return r` -> `b f`)

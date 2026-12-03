@@ -1,5 +1,5 @@
 //! Spill-Capable, Loop-Weighted, Coalescing Chordal-SSA Register Allocator (GPR + Pair + Scalar FP)
-//! for the non-LLVM `Sota` AArch64 tier.
+//! for the non-LLVM `Optimizer` AArch64 tier.
 //!
 //! Hybrid architecture combining exact CFG precision with guaranteed O(N log K) scaling:
 //! - **Exact-CFG mode** (`num_vals <= EXACT_CFG_MAX_VALS && blocks <= EXACT_CFG_MAX_BLOCKS`, covering
@@ -370,7 +370,7 @@ const CALLER_SAVED_FP: &[Reg] = &[
 const CALLEE_SAVED_FP: &[Reg] = &[8, 9, 10, 11, 12, 13, 14, 15];
 
 /// Preferred caller-saved scratch allocation order for interprocedural register-avoidance coloring
-/// (from `sota::abi::CustomCallPlan::{scratch_gpr_order, scratch_fp_order}`).
+/// (from `opt::abi::CustomCallPlan::{scratch_gpr_order, scratch_fp_order}`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ScratchOrder {
     pub gpr: [u8; 16],
@@ -631,7 +631,7 @@ pub(crate) fn is_gpr_pair_ty(view: &View<'_>, ty: Ty) -> bool {
     })
 }
 
-/// Why register allocation could not fit within the SOTA frame spill budget.
+/// Why register allocation could not fit within the opt frame spill budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RegAllocError {
     /// Required spill slots exceeded the fast direct-offset spill budget.
@@ -1459,8 +1459,8 @@ fn is_clobbering_call_inst(view: &View<'_>, tail_calls: impl BoolCol, inst: usiz
     let op = view.op(inst);
     let is_runtime_bulk = matches!(op, Op::Memcpy | Op::Memset | Op::Memcmp) && {
         let limit = match op {
-            Op::Memset => super::isel::SOTA_MEMSET_INLINE_LOOP_MOST,
-            _ => super::isel::SOTA_BULK_INLINE_MOST,
+            Op::Memset => super::isel::OPT_MEMSET_INLINE_LOOP_MOST,
+            _ => super::isel::OPT_BULK_INLINE_MOST,
         };
         let const_ok = view
             .data
@@ -6509,7 +6509,7 @@ mod tests {
             // For `blaze.neon.sdot`, also emit AArch64 machine code and assert ZERO `mov.16b`
             // inside the loop body and ZERO back-edge copy trampoline after `ret`.
             if intr_name == "blaze.neon.sdot" {
-                let emitted = super::super::isel::emit_sota_a64(
+                let emitted = super::super::isel::emit_opt_a64(
                     view,
                     &NoNames,
                     super::super::CallMode::DirectBl,
@@ -6517,7 +6517,7 @@ mod tests {
                     true,
                     alloc,
                 )
-                .expect("emit_sota_a64 succeeds for 4x sdot loop");
+                .expect("emit_opt_a64 succeeds for 4x sdot loop");
                 assert_eq!(emitted.code.len() % 4, 0);
                 let mut words: Vec<u32, Alloc<'static>> = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
                 for chunk in emitted.code.chunks_exact(4) {
@@ -6799,7 +6799,7 @@ mod tests {
         }
 
         // 3. Full AArch64 emission succeeds with `d_pairs != 0` in the unwind frame.
-        let emitted = super::super::isel::emit_sota_a64(
+        let emitted = super::super::isel::emit_opt_a64(
             view,
             &NoNames,
             super::super::CallMode::DirectBl,
@@ -6807,7 +6807,7 @@ mod tests {
             true,
             alloc,
         )
-        .expect("emit_sota_a64 succeeds for 4x16 NEON GEMM");
+        .expect("emit_opt_a64 succeeds for 4x16 NEON GEMM");
         assert_ne!(
             emitted.unwind_frame.expect("4x16 GEMM has frame").d_pairs,
             0,
@@ -6990,7 +6990,7 @@ mod tests {
             "Iconst(0), Iconst(1), and cold-only DataAddr must consume ZERO callee-saved x19..x28 pairs"
         );
 
-        let emitted = super::super::isel::emit_sota_a64(
+        let emitted = super::super::isel::emit_opt_a64(
             view,
             &ExtFuncNames,
             super::super::CallMode::DirectBl,
@@ -6998,7 +6998,7 @@ mod tests {
             true,
             alloc,
         )
-        .expect("emit_sota_a64 succeeds with RematConst + RematGlobal");
+        .expect("emit_opt_a64 succeeds with RematConst + RematGlobal");
         assert_eq!(
             emitted.unwind_frame.map_or(0, |f| f.x_pairs),
             0,
@@ -7059,7 +7059,7 @@ mod tests {
                 "cold-only FuncAddr callee must be assigned AllocLoc::RematGlobal"
             );
 
-            let emitted = super::super::isel::emit_sota_a64(
+            let emitted = super::super::isel::emit_opt_a64(
                 view,
                 &ExtFuncNames,
                 super::super::CallMode::DirectBl,
@@ -7067,7 +7067,7 @@ mod tests {
                 true,
                 alloc,
             )
-            .expect("emit_sota_a64 succeeds for cold CallIndirect with RematGlobal callee");
+            .expect("emit_opt_a64 succeeds for cold CallIndirect with RematGlobal callee");
             assert!(
                 emitted
                     .relocs
@@ -7131,7 +7131,7 @@ mod tests {
                 "cold-only InvokeIndirect FuncAddr callee must be assigned AllocLoc::RematGlobal"
             );
 
-            let emitted = super::super::isel::emit_sota_a64(
+            let emitted = super::super::isel::emit_opt_a64(
                 view,
                 &ExtFuncNames,
                 super::super::CallMode::DirectBl,
@@ -7139,7 +7139,7 @@ mod tests {
                 true,
                 alloc,
             )
-            .expect("emit_sota_a64 succeeds for cold InvokeIndirect with RematGlobal callee");
+            .expect("emit_opt_a64 succeeds for cold InvokeIndirect with RematGlobal callee");
             assert!(
                 emitted
                     .relocs
@@ -7219,7 +7219,7 @@ mod tests {
         assert_eq!(ra.loc_of[c1.index()], AllocLoc::RematConst(1));
         assert_eq!(ra.loc_of[c2.index()], AllocLoc::RematConst(2));
 
-        let emitted = super::super::isel::emit_sota_a64(
+        let emitted = super::super::isel::emit_opt_a64(
             view,
             &ExtFuncNames,
             super::super::CallMode::DirectBl,
@@ -7227,7 +7227,7 @@ mod tests {
             true,
             alloc,
         )
-        .expect("emit_sota_a64 succeeds for RematGlobal sret + dead cmpxchg with RematConst args");
+        .expect("emit_opt_a64 succeeds for RematGlobal sret + dead cmpxchg with RematConst args");
         assert!(
             emitted.relocs.iter().any(|r| r.target == blaze_code::record::OWN_RELRO),
             "rematerialized cold sret and cmpxchg DataAddrs must emit OWN_RELRO relocations"

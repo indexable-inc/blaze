@@ -131,7 +131,7 @@ Specs: [backend-next](plan/design/backend-next.md), [codegen](plan/design/codege
 [icf](plan/design/icf.md), [polymorph](plan/design/polymorph.md),
 [constspec](plan/design/constspec.md), [devirt](plan/design/devirt.md),
 [heap-to-stack](plan/design/heap-to-stack.md),
-[sota-a64-architecture](plan/design/sota-a64-architecture.md), [c](plan/design/c.md).
+[opt-a64-architecture](plan/design/opt-a64-architecture.md), [c](plan/design/c.md).
 
 ### 8. User code is sandboxed, and its reads are its key
 

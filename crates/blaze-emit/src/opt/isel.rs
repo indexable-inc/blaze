@@ -1,5 +1,5 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
-//! ISLE-Style Bottom-Up Pattern-Fusing AArch64 Emitter for `TierName::Sota`.
+//! ISLE-Style Bottom-Up Pattern-Fusing AArch64 Emitter for `TierName::Optimizer`.
 //!
 //! Emits native AArch64 machine code directly from verified, `aegraph` + LICM + strength-reduced
 //! `blaze-lir`:
@@ -51,19 +51,19 @@ const V29: Reg = 29;
 const V30: Reg = 30;
 const V31: Reg = 31;
 
-const TIER: TierName = TierName::Sota;
+const TIER: TierName = TierName::Optimizer;
 /// Maximum stack frame size supported (16 MiB, matching `pass.rs`).
 const FRAME_LIMIT: u64 = 1 << 24;
 /// Maximum stack slot alignment (4 KiB = 2^12, matching `pass.rs`).
 const MOST_SLOT_ALIGN: u8 = 12;
 /// Maximum own-data alignment (4 KiB = 2^12, matching `pass.rs`).
 const MOST_DATA_ALIGN: u8 = blaze_code::record::MOST_PART_ALIGN;
-/// Maximum byte length for `Sota`'s inline NEON 64B/iter `Memcpy`, unrolled 32B/instr `Memset`, and 16B/iter `Memcmp`.
-pub(super) const SOTA_BULK_INLINE_MOST: u64 = 256;
-/// Maximum byte length for `Sota`'s inline 64B/iter NEON `stp q30, q30` loop `Memset`.
-pub(super) const SOTA_MEMSET_INLINE_LOOP_MOST: u64 = 4096;
-/// Maximum byte length for `Sota`'s inline overlap-safe NEON `Memmove` (load all into `V30`/`V31`, then store).
-const SOTA_MEMMOVE_INLINE_MOST: u64 = 32;
+/// Maximum byte length for `Optimizer`'s inline NEON 64B/iter `Memcpy`, unrolled 32B/instr `Memset`, and 16B/iter `Memcmp`.
+pub(super) const OPT_BULK_INLINE_MOST: u64 = 256;
+/// Maximum byte length for `Optimizer`'s inline 64B/iter NEON `stp q30, q30` loop `Memset`.
+pub(super) const OPT_MEMSET_INLINE_LOOP_MOST: u64 = 4096;
+/// Maximum byte length for `Optimizer`'s inline overlap-safe NEON `Memmove` (load all into `V30`/`V31`, then store).
+const OPT_MEMMOVE_INLINE_MOST: u64 = 32;
 
 #[inline]
 fn to_idx<T>(n: T) -> usize
@@ -1777,7 +1777,7 @@ fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     }
 }
 
-/// Returns `Some(n)` when `inst` is an `Op::Memmove` with known constant byte length `n <= SOTA_MEMMOVE_INLINE_MOST`.
+/// Returns `Some(n)` when `inst` is an `Op::Memmove` with known constant byte length `n <= OPT_MEMMOVE_INLINE_MOST`.
 #[inline]
 fn small_const_memmove_len(view: &View<'_>, inst: usize, const_u64: &[Option<u64>]) -> Option<u64> {
     if view.op(inst) != Op::Memmove {
@@ -1785,7 +1785,7 @@ fn small_const_memmove_len(view: &View<'_>, inst: usize, const_u64: &[Option<u64
     }
     let at = to_idx(at_u32(view.data, inst));
     let len_v = to_idx(at_u32(view.extra, at + 2));
-    at_opt(const_u64, len_v).filter(|&n| n <= SOTA_MEMMOVE_INLINE_MOST)
+    at_opt(const_u64, len_v).filter(|&n| n <= OPT_MEMMOVE_INLINE_MOST)
 }
 
 /// True iff an `I128` SSA value is provably zero in its upper 64 bits (`bits 64..128 == 0`).
@@ -2527,7 +2527,7 @@ fn emit_byval_copy(words: &mut Vec<u32, Alloc<'_>>, dst_sp_off: u32, src_reg: Re
     emit_sp_addr(words, X16, dst_sp_off);
     let mut rem = size;
     let mut off = 0u32;
-    if u64::from(rem) > SOTA_BULK_INLINE_MOST {
+    if u64::from(rem) > OPT_BULK_INLINE_MOST {
         let chunks = rem / 16;
         words.push(enc::stp_pre(14, 15, SP, -16));
         emit_const_u64(words, 14, u64::from(chunks));
@@ -2883,7 +2883,7 @@ fn size_of_stack_bytes(bytes: u32) -> Size {
     }
 }
 
-/// Where a signature [`check_sota_sig`] checks is used: what a C-variadic one may be there.
+/// Where a signature [`check_opt_sig`] checks is used: what a C-variadic one may be there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SigSite {
     /// The function's own signature: a C-variadic definition is refused
@@ -2897,10 +2897,10 @@ enum SigSite {
     TailCall,
 }
 
-/// Validates a C calling-convention signature within `Sota`'s ABI subset
+/// Validates a C calling-convention signature within `Optimizer`'s ABI subset
 /// (register + stacked arguments, `sret` in `X8`, `byval`, `i128`, and up to 2 return values in
 /// `X0:X1`), used at `site`.
-fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::Os, site: SigSite) -> Result<(), TierError> {
+fn check_opt_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::Os, site: SigSite) -> Result<(), TierError> {
     let Some(rec) = view.sigs.get(sig_id.index()) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "missing signature" });
     };
@@ -3041,7 +3041,7 @@ fn plan_call_args(
 
 /// Validates that `view` is inside `isel`'s AArch64 fused subset, returning `Err` naming the
 /// exact offending instruction of `view` (before any block reordering). `a64_covers`
-/// (sota/mod.rs) runs it before choosing `isel`: a function neither selector covers is
+/// (opt/mod.rs) runs it before choosing `isel`: a function neither selector covers is
 /// `Covers::No` there, the op named, and goes to the Reference record form as a stated route;
 /// this crate's `isel` entry runs it again for its other callers. Every refusal here is
 /// `TierError::Refused` (`a64_covers` reads only that variant as "not covered").
@@ -3060,7 +3060,7 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
             }
         }
     }
-    check_sota_sig(view, SigId(view.head.sig), None, os, SigSite::Definition)?;
+    check_opt_sig(view, SigId(view.head.sig), None, os, SigSite::Definition)?;
     for slot in view.slots {
         if slot.align > MOST_SLOT_ALIGN {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "slot alignment > 4 KiB" });
@@ -3666,7 +3666,7 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                 let sig_id = SigId(at_u32(view.extra, at + 1));
                 let is_tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
                 let site = if is_tail { SigSite::TailCall } else { SigSite::Call };
-                check_sota_sig(view, sig_id, Some(u32_of(inst)), os, site)?;
+                check_opt_sig(view, sig_id, Some(u32_of(inst)), os, site)?;
                 let sig = view.sig(sig_id);
                 let argc = to_idx(at_u32(view.extra, at + 2));
                 // The named arguments and a C-variadic callee's `...` ones each have a place.
@@ -3701,14 +3701,14 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                     }
                 }
                 let sig_id = SigId(at_u32(view.extra, at + 1));
-                check_sota_sig(view, sig_id, Some(u32_of(inst)), os, SigSite::Call)?;
+                check_opt_sig(view, sig_id, Some(u32_of(inst)), os, SigSite::Call)?;
                 let unwind_blk = Block(at_u32(view.extra, at + 3));
                 if !view.block_kind(unwind_blk).is_landing() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "invoke unwind target not landing" });
                 }
                 let argc = to_idx(at_u32(view.extra, at + 4));
                 // Stacked `...` values need no `sp` move here (the outgoing area is the frame's,
-                // fixed: `emit_sota_a64_with_abi_profile` step 0), so an `invoke` may stack them.
+                // fixed: `emit_opt_a64_with_abi_profile` step 0), so an `invoke` may stack them.
                 plan_call_args(view, sig_id, at + 5, argc, os, inst)?;
             }
             Op::Resume => {
@@ -3947,7 +3947,7 @@ fn place_data_row<'a>(
 }
 
 /// Compiles verified, optimized `view` directly into fused AArch64 machine code in an `Emitted`.
-pub(crate) fn emit_sota_a64<'a>(
+pub(crate) fn emit_opt_a64<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -3955,7 +3955,7 @@ pub(crate) fn emit_sota_a64<'a>(
     is_macos: bool,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    let (emitted, _clobbers) = emit_sota_a64_with_ipra(
+    let (emitted, _clobbers) = emit_opt_a64_with_ipra(
         view,
         names,
         call_mode,
@@ -3967,10 +3967,10 @@ pub(crate) fn emit_sota_a64<'a>(
     Ok(emitted)
 }
 
-/// IPRA-enabled SOTA AArch64 emitter: accepts per-callsite `call_clobbers` summaries so callers
+/// IPRA-enabled optimizing AArch64 emitter: accepts per-callsite `call_clobbers` summaries so callers
 /// preserve live values in untouched caller-saved registers across internal calls with zero spills,
 /// and returns this function's exact [`CallClobbers`] summary for downstream callers!
-pub(crate) fn emit_sota_a64_with_ipra<'a>(
+pub(crate) fn emit_opt_a64_with_ipra<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -3979,7 +3979,7 @@ pub(crate) fn emit_sota_a64_with_ipra<'a>(
     call_clobbers: impl Fn(usize) -> CallClobbers,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
-    emit_sota_a64_with_abi(
+    emit_opt_a64_with_abi(
         view,
         names,
         call_mode,
@@ -3992,11 +3992,11 @@ pub(crate) fn emit_sota_a64_with_ipra<'a>(
     )
 }
 
-/// Zero-ABI & IPRA-enabled SOTA AArch64 emitter: accepts optional interprocedural register-avoidance
+/// Zero-ABI & IPRA-enabled optimizing AArch64 emitter: accepts optional interprocedural register-avoidance
 /// [`ScratchOrder`] and `preserve_all_cold` (`CallConvKind::ColdPreserveAll`) so cold callees save
 /// and restore every modified caller-saved GPR/FP outside their return slots and expose an empty
 /// scratch clobber mask to hot callers.
-pub(crate) fn emit_sota_a64_with_abi<'a>(
+pub(crate) fn emit_opt_a64_with_abi<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -4007,7 +4007,7 @@ pub(crate) fn emit_sota_a64_with_abi<'a>(
     preserve_all_cold: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
-    emit_sota_a64_with_abi_profile(
+    emit_opt_a64_with_abi_profile(
         view,
         names,
         call_mode,
@@ -4062,11 +4062,11 @@ struct IselPrep<'a> {
     regalloc_skip: Vec<bool, Alloc<'a>>,
 }
 
-/// Zero-ABI & IPRA-enabled SOTA AArch64 emitter with explicit `fast_mode`: when `true`
+/// Zero-ABI & IPRA-enabled optimizing AArch64 emitter with explicit `fast_mode`: when `true`
 /// ([`super::EmitProfile::Fast`]), uses `O(V + E)` RPO block layout (skipping Ext-TSP) and
 /// `O(N log K)` linear-scan register allocation (skipping exact-CFG interference bitmatrices).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
+pub(crate) fn emit_opt_a64_with_abi_profile<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -4126,12 +4126,12 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
     let sole_switch_default = crate::pass::frame::sole_switch_defaults(view, alloc);
     // Functions past 64K LIR instructions can exceed ARM64's ±1 MiB `Imm19`/`adr` reach; emit
     // 2-instruction inverted conditional branches (`b.<!cond> +8; b target`, ±128 MiB reach) and
-    // avoid `adr` jump tables so gigantic functions stay natively on SOTA with zero fallback.
+    // avoid `adr` jump tables so gigantic functions stay natively on opt with zero fallback.
     let far_branches = len >= 65_536;
 
     let prep2a = prepare_isel_phase0_to_2a(view, os, has_sha3, alloc)?;
     let prep = prepare_isel_phase2_tail(view, has_cssc, &tail_calls, prep2a, alloc);
-    emit_sota_a64_phase3_to_6(
+    emit_opt_a64_phase3_to_6(
         view,
         names,
         call_mode,
@@ -8684,7 +8684,7 @@ fn prepare_isel_phase2_tail<'a>(
                 Op::Memcpy | Op::Memcmp => {
                     let at = to_idx(at_u32(view.data, inst));
                     let len_v = to_idx(at_u32(view.extra, at + 2));
-                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= SOTA_BULK_INLINE_MOST) {
+                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= OPT_BULK_INLINE_MOST) {
                         inc_u32(&mut imm_uses, len_v);
                     }
                 }
@@ -8692,7 +8692,7 @@ fn prepare_isel_phase2_tail<'a>(
                     let at = to_idx(at_u32(view.data, inst));
                     let byte_v = to_idx(at_u32(view.extra, at + 1));
                     let len_v = to_idx(at_u32(view.extra, at + 2));
-                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= SOTA_MEMSET_INLINE_LOOP_MOST) {
+                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= OPT_MEMSET_INLINE_LOOP_MOST) {
                         inc_u32(&mut imm_uses, len_v);
                         if at_opt(&const_u64, byte_v) == Some(0) {
                             inc_u32(&mut imm_uses, byte_v);
@@ -8702,7 +8702,7 @@ fn prepare_isel_phase2_tail<'a>(
                 Op::Memmove => {
                     let at = to_idx(at_u32(view.data, inst));
                     let len_v = to_idx(at_u32(view.extra, at + 2));
-                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= SOTA_MEMMOVE_INLINE_MOST) {
+                    if at_opt(&const_u64, len_v).is_some_and(|n| n <= OPT_MEMMOVE_INLINE_MOST) {
                         inc_u32(&mut imm_uses, len_v);
                     }
                 }
@@ -9868,7 +9868,7 @@ impl<'a> EmitEnv<'_, 'a> {
 
 /// Phase 3 through Phase 6: register allocation, prologue/entry marshalling, block emission loop
 /// (delegating per-op groups to helper functions), deferred stubs/jump tables, patching, and encoding.
-fn emit_sota_a64_phase3_to_6<'a>(
+fn emit_opt_a64_phase3_to_6<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
@@ -9929,7 +9929,7 @@ fn emit_sota_a64_phase3_to_6<'a>(
     .map_err(|_| TierError::Refused {
         tier: TIER,
         inst: None,
-        what: "spill slots exceeded Sota fast frame budget",
+        what: "spill slots exceeded opt fast frame budget",
     })?;
     drop(regalloc_no_call);
     drop(regalloc_skip);
@@ -10837,7 +10837,7 @@ fn emit_sota_a64_phase3_to_6<'a>(
         set_at(&mut emitted_blocks, b, true);
         if view.block_kind(Block(u32_of(b))).is_landing() {
             // The unwinder enters a landing block with the exception pointer in `X0` and `SP`/`FP`
-            // restored (`Sota` never shifts `SP` around calls, so no `restore_sp` is needed).
+            // restored (`Optimizer` never shifts `SP` around calls, so no `restore_sp` is needed).
             let exc_param = view.params(Block(u32_of(b))).start;
             match at_loc(&reg_alloc.loc_of, exc_param) {
                 AllocLoc::Gpr(dst) => {
@@ -14048,7 +14048,7 @@ fn emit_mem_atomic_op<'a>(
                     let dst_v = at_u32(view.extra, at);
                     let src_v = at_u32(view.extra, at + 1);
                     let len_v = at_u32(view.extra, at + 2);
-                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= SOTA_BULK_INLINE_MOST) else {
+                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= OPT_BULK_INLINE_MOST) else {
                         gpr_moves.clear();
                         const_edge_writes.clear();
                         for (k, arg_v) in [(X0, dst_v), (X1, src_v), (X2, len_v)] {
@@ -14260,7 +14260,7 @@ fn emit_mem_atomic_op<'a>(
                     let dst_v = at_u32(view.extra, at);
                     let byte_v = at_u32(view.extra, at + 1);
                     let len_v = at_u32(view.extra, at + 2);
-                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= SOTA_MEMSET_INLINE_LOOP_MOST) else {
+                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= OPT_MEMSET_INLINE_LOOP_MOST) else {
                         gpr_moves.clear();
                         const_edge_writes.clear();
                         for (k, arg_v) in [(X0, dst_v), (X1, byte_v), (X2, len_v)] {
@@ -14287,7 +14287,7 @@ fn emit_mem_atomic_op<'a>(
                     };
                     let orig_len = to_idx(n);
                     let mut rem = orig_len;
-                    if orig_len > to_idx(SOTA_BULK_INLINE_MOST) {
+                    if orig_len > to_idx(OPT_BULK_INLINE_MOST) {
                         // Zero-call 64 B/iter inline NEON loop using ONLY scratch regs `X16, X17, V30`.
                         let rdst = load_gpr(&mut words, dst_v, X16);
                         let is_zero = at_opt(&const_u64, to_idx(byte_v)) == Some(0);
@@ -14418,7 +14418,7 @@ fn emit_mem_atomic_op<'a>(
                     let b_v = at_u32(view.extra, at + 1);
                     let len_v = at_u32(view.extra, at + 2);
                     let (rd, sp) = dst_gpr(inst);
-                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= SOTA_BULK_INLINE_MOST) else {
+                    let Some(n) = at_opt(&const_u64, to_idx(len_v)).filter(|&n| n <= OPT_BULK_INLINE_MOST) else {
                         gpr_moves.clear();
                         const_edge_writes.clear();
                         for (k, arg_v) in [(X0, a_v), (X1, b_v), (X2, len_v)] {
@@ -16224,13 +16224,13 @@ fn emit_alu_fp_cmp_op<'a>(
                                                         &const_u64,
                                                         to_idx(at_u32(view.extra, to_idx(at_u32(view.data, mid)) + 2)),
                                                     )
-                                                    .is_some_and(|n| n <= SOTA_BULK_INLINE_MOST))
+                                                    .is_some_and(|n| n <= OPT_BULK_INLINE_MOST))
                                                     || (mop == Op::Memset
                                                         && !at_opt(
                                                             &const_u64,
                                                             to_idx(at_u32(view.extra, to_idx(at_u32(view.data, mid)) + 2)),
                                                         )
-                                                        .is_some_and(|n| n <= SOTA_MEMSET_INLINE_LOOP_MOST))
+                                                        .is_some_and(|n| n <= OPT_MEMSET_INLINE_LOOP_MOST))
                                                     || (mop == Op::Memmove
                                                         && small_const_memmove_len(&view, mid, &const_u64).is_none());
                                                 (!is_cs && mid_is_call)
@@ -18719,7 +18719,7 @@ mod tests {
     use blaze_own::{Alloc, Vec};
     use blaze_tier::{Emitted, Machine, Names, Outside, RoutinePlaces};
 
-    use super::{CallMode, emit_sota_a64};
+    use super::{CallMode, emit_opt_a64};
 
     struct NoNames;
     impl Names for NoNames {
@@ -18783,7 +18783,7 @@ mod tests {
         encode(&sealed, &mut bytes);
         let view = read(&bytes).expect("encoded record must read back");
         let code_bytes = view.code().len();
-        let sym = Symbol::of_name("blaze-emit sota isel unit test");
+        let sym = Symbol::of_name("blaze-emit opt isel unit test");
         let mut done: Result<(), PlaceError> = Ok(());
         let exec = blaze_inproc::exec::Executable::written(code_bytes, 64, |code, data| {
             let at = At { code: code.as_ptr() as u64, relro: data.as_ptr() as u64 };
@@ -18822,7 +18822,7 @@ mod tests {
             let mixed = b.binary(Op::Xor, Flags::NONE, lo, hi);
             b.ret(&[mixed]);
             let func = b.finish_checked().expect("wymix LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("wymix emits")
         };
         let wymix_words = decode_words(&wymix_emitted.code, alloc);
@@ -18862,7 +18862,7 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, za, zb);
             b.ret(&[prod]);
             let func = b.finish_checked().expect("wide u128 mul LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("wide u128 mul emits")
         };
         let wide_words = decode_words(&wide_emitted.code, alloc);
@@ -18888,7 +18888,7 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, a, zb);
             b.ret(&[prod]);
             let func = b.finish_checked().expect("half-wide u128 mul LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("half-wide u128 mul emits")
         };
         let half_words = decode_words(&half_emitted.code, alloc);
@@ -18913,7 +18913,7 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, za, k);
             b.ret(&[prod]);
             let func = b.finish_checked().expect("const-wide u128 mul LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("const-wide u128 mul emits")
         };
         let const_words = decode_words(&const_emitted.code, alloc);
@@ -19023,7 +19023,7 @@ mod tests {
         b.ret(&[]);
 
         let func = b.finish_checked().expect("4x saxpy LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("4x saxpy emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -19126,7 +19126,7 @@ mod tests {
             let mixed = b.binary(Op::Xor, Flags::NONE, lo, hi);
             b.ret(&[mixed]);
             let func = b.finish_checked().expect("post-egraph wyhash LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("post-egraph wyhash emits")
         };
         let w1 = decode_words(&wyhash_umulhi_first.code, alloc);
@@ -19153,7 +19153,7 @@ mod tests {
             let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I64, prod);
             b.ret(&[lo]);
             let func = b.finish_checked().expect("i128 lo-mul LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i128 lo-mul emits")
         };
         let w2 = decode_words(&lo_mul_i128.code, alloc);
@@ -19181,7 +19181,7 @@ mod tests {
             let lo32 = b.convert(Op::Trunc, Flags::NONE, Ty::I32, prod);
             b.ret(&[lo32]);
             let func = b.finish_checked().expect("i128 lo-mul i32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i128 lo-mul i32 emits")
         };
         let w3 = decode_words(&lo_mul_i32.code, alloc);
@@ -19251,7 +19251,7 @@ mod tests {
             b.store(Flags::NONE, pc, outp, 0, MemAttrs::aligned(1));
             b.ret(&[]);
             let func = b.finish_checked().expect("vec popcnt LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("vec popcnt emits")
         };
 
@@ -19345,7 +19345,7 @@ mod tests {
             let ex = b.extract(v, lane);
             b.ret(&[ex]);
             let func = b.finish_checked().expect("vec extract LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("vec extract emits")
         };
 
@@ -19476,7 +19476,7 @@ mod tests {
             }
             b.ret(&[]);
             let func = b.finish_checked().expect("matmul 1x16 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("matmul 1x16 emits")
         };
         let mw = decode_words(&matmul_emitted.code, alloc);
@@ -19505,7 +19505,7 @@ mod tests {
             b.store(Flags::NONE, res, py, 0, MemAttrs::aligned(4));
             b.ret(&[]);
             let func = b.finish_checked().expect("param fma elem LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("param fma elem emits")
         };
         let pw = decode_words(&param_f32_emitted.code, alloc);
@@ -19532,7 +19532,7 @@ mod tests {
             b.store(Flags::NONE, prod, pout, 0, MemAttrs::aligned(8));
             b.ret(&[]);
             let func = b.finish_checked().expect("v2f64 fmul elem LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("v2f64 fmul elem emits")
         };
         let dw = decode_words(&f64_emitted.code, alloc);
@@ -19629,7 +19629,7 @@ mod tests {
             b.ret(&[res]);
 
             let func = b.finish_checked().expect("rotated loop LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("rotated loop emits")
         };
 
@@ -19702,7 +19702,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("small const memmove LIR builds");
 
-            let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("small const memmove emits");
             let words = decode_words(&emitted.code, alloc);
 
@@ -19774,7 +19774,7 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().expect("live-across memmove LIR builds");
 
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("live-across memmove emits");
         let words = decode_words(&emitted.code, alloc);
         let has_call = words
@@ -19845,7 +19845,7 @@ mod tests {
         b.ret(&[res]);
 
         let func = b.finish_checked().expect("cross-block multi-use ptr_add LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("cross-block multi-use ptr_add emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -19919,7 +19919,7 @@ mod tests {
             };
             b.ret(&[res]);
             let func = b.finish_checked().expect("logical shifted LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("logical shifted emits")
         };
 
@@ -20053,7 +20053,7 @@ mod tests {
             let mixed = b.binary(Op::Xor, Flags::NONE, k, v);
             b.ret(&[mixed]);
             let func = b.finish_checked().expect("dual array same-block LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("dual array same-block emits")
         };
 
@@ -20093,7 +20093,7 @@ mod tests {
             b.ret(&[zero]);
 
             let func = b.finish_checked().expect("dual array cross-block LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("dual array cross-block emits")
         };
 
@@ -20118,7 +20118,7 @@ mod tests {
             let res = b.binary(Op::Xor, Flags::NONE, k, off);
             b.ret(&[res]);
             let func = b.finish_checked().expect("escaping shared shl LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("escaping shared shl emits")
         };
 
@@ -20203,7 +20203,7 @@ mod tests {
             let out = b.target_intrinsic(intr, &[acc, data]);
             b.ret(&[out]);
             let func = b.finish_checked().expect("crc32 leaf LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, features, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, features, true, alloc)
         };
 
         // Without `Machine::CRC32`, `check_subset` must refuse all `blaze.a64.crc32*` intrinsics.
@@ -20410,7 +20410,7 @@ mod tests {
         b.ret(&[out]);
 
         let func = b.finish_checked().expect("high-pressure spill-copy LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("high-pressure spill-copy emits");
         let code_words = decode_words(&emitted.code, alloc);
 
@@ -20482,7 +20482,7 @@ mod tests {
             b.store(Flags::NONE, v, dst_off, 0, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("fused i128 copy LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("fused i128 copy emits")
         };
         let w1 = decode_words(&copy_folded_ptr_add.code, alloc);
@@ -20523,7 +20523,7 @@ mod tests {
             b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(0));
             b.ret(&[src_next]);
             let func = b.finish_checked().expect("live-src-advance i128 copy LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("live-src-advance i128 copy emits")
         };
         let w2 = decode_words(&copy_live_src_advance.code, alloc);
@@ -20557,7 +20557,7 @@ mod tests {
             b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("aliasing i128 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("aliasing i128 emits")
         };
         let w3 = decode_words(&aliasing_blocked.code, alloc);
@@ -20582,7 +20582,7 @@ mod tests {
             b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("volatile i128 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("volatile i128 emits")
         };
         let w4 = decode_words(&volatile_blocked.code, alloc);
@@ -20621,7 +20621,7 @@ mod tests {
             }
             b.ret(&[acc]);
             let func = b.finish_checked().expect("spilled-ptrs i128 copy LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("spilled-ptrs i128 copy emits")
         };
         let w5 = decode_words(&spilled_ptrs_copy.code, alloc);
@@ -20731,7 +20731,7 @@ mod tests {
             b.store(Flags::NONE, b_val, dst, 16, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("direct 32B i128 pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("direct 32B i128 pair emits")
         };
         let w1 = decode_words(&copy32_direct.code, alloc);
@@ -20764,7 +20764,7 @@ mod tests {
             b.store(Flags::NONE, b_val, d16, 0, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("ptr_add 32B i128 pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ptr_add 32B i128 pair emits")
         };
         let w2 = decode_words(&copy32_ptr_add.code, alloc);
@@ -20793,7 +20793,7 @@ mod tests {
             b.store(Flags::NONE, a, dst, 0, MemAttrs::aligned(0));
             b.ret(&[extra]);
             let func = b.finish_checked().expect("across-load i128 copy LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("across-load i128 copy emits")
         };
         let w3 = decode_words(&copy16_across_load.code, alloc);
@@ -20821,7 +20821,7 @@ mod tests {
             b.store(Flags::NONE, b_val, dst, 16, MemAttrs::aligned(0));
             b.ret(&[]);
             let func = b.finish_checked().expect("sequential 16x2 i128 copy LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("sequential 16x2 i128 copy emits")
         };
         let w4 = decode_words(&sequential_16x2.code, alloc);
@@ -20899,7 +20899,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc elision LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc elision emits")
         };
 
@@ -20955,7 +20955,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, u32_max);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("umax i32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, feats, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, feats, true, alloc)
                 .expect("umax i32 emits")
         };
         let umax_i32_lse = build_umax_i32(Machine::LSE);
@@ -20986,7 +20986,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("umax zext i64 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("umax zext i64 emits")
         };
 
@@ -21096,7 +21096,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc soundness LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc soundness emits")
         };
 
@@ -21180,7 +21180,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t8);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc i8 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc i8 emits")
         };
 
@@ -21247,7 +21247,7 @@ mod tests {
             let out64 = b.binary(Op::Or, Flags::NONE, sum64, hi);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("consumer-driven trunc elision LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("consumer-driven trunc elision emits")
         };
 
@@ -21287,7 +21287,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc->zext LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->zext emits")
         };
 
@@ -21312,7 +21312,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, sel32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc->select LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->select emits")
         };
 
@@ -21340,7 +21340,7 @@ mod tests {
             let out64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, p32);
             b.ret(&[out64]);
             let func = b.finish_checked().expect("trunc->block_param LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->block_param emits")
         };
 
@@ -21354,7 +21354,7 @@ mod tests {
             let t32 = b.convert(Op::Trunc, Flags::NONE, Ty::I32, x);
             b.ret(&[t32]);
             let func = b.finish_checked().expect("trunc->ret i32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->ret i32 emits")
         };
 
@@ -21427,7 +21427,7 @@ mod tests {
             let c222 = b.iconst(Ty::I64, 222);
             b.ret(&[c222]);
             let func = b.finish_checked().expect("trunc->cbz direct LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->cbz direct emits")
         };
 
@@ -21449,7 +21449,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
             let func = b.finish_checked().expect("trunc->cbz edge-move LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("trunc->cbz edge-move emits")
         };
 
@@ -21523,7 +21523,7 @@ mod tests {
             let res = b.binary(Op::Sub, Flags::NONE, a, sh);
             b.ret(&[res]);
             let func = b.finish_checked().expect("sub(a, lshr(b, 3)) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("sub(a, lshr(b, 3)) emits")
         };
 
@@ -21547,7 +21547,7 @@ mod tests {
             let res = b.binary(Op::Add, Flags::NONE, a, neg_sh);
             b.ret(&[res]);
             let func = b.finish_checked().expect("add(a, neg(lshr(b, 3))) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("add(a, neg(lshr(b, 3))) emits")
         };
 
@@ -21571,7 +21571,7 @@ mod tests {
             let res = b.ptr_add(Flags::NONE, p, neg_sh);
             b.ret(&[res]);
             let func = b.finish_checked().expect("ptr_add(p, neg(lshr(b, 3))) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ptr_add(p, neg(lshr(b, 3))) emits")
         };
 
@@ -21652,7 +21652,7 @@ mod tests {
         b.ret(&[acc]);
 
         let func = b.finish_checked().expect("27-GPR leaf LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("27-GPR leaf emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -21758,7 +21758,7 @@ mod tests {
         b.ret(&[acc]);
 
         let func = b.finish_checked().expect("28-GPR stacked-arg leaf LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("28-GPR stacked-arg leaf emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -21887,7 +21887,7 @@ mod tests {
             let res = b.ptr_add(Flags::NONE, p, neg_x);
             b.ret(&[res]);
             let func = b.finish_checked().expect("ptr_add(p, neg(x)) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ptr_add(p, neg(x)) emits")
         };
 
@@ -21909,7 +21909,7 @@ mod tests {
             let res = b.binary(Op::Add, Flags::NONE, a, neg_x);
             b.ret(&[res]);
             let func = b.finish_checked().expect("add64(a, neg(x)) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("add64(a, neg(x)) emits")
         };
 
@@ -21931,7 +21931,7 @@ mod tests {
             let res = b.binary(Op::Add, Flags::NONE, neg_x, a);
             b.ret(&[res]);
             let func = b.finish_checked().expect("add32(neg(x), a) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("add32(neg(x), a) emits")
         };
 
@@ -22061,7 +22061,7 @@ mod tests {
             let out = b.binary(Op::Xor, Flags::NONE, k3, z3);
             b.ret(&[out]);
             let func = b.finish_checked().expect("aliased trunc/zext LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("aliased trunc/zext emits")
         };
 
@@ -22078,7 +22078,7 @@ mod tests {
             let z64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, t32);
             b.ret(&[z64]);
             let func = b.finish_checked().expect("dirty trunc->zext LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("dirty trunc->zext emits")
         };
 
@@ -22191,7 +22191,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, s1, s2);
             b.ret(&[out]);
             let func = b.finish_checked().expect("multi-select materialized icmp LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("multi-select materialized icmp emits")
         };
 
@@ -22228,7 +22228,7 @@ mod tests {
             let out = b.binary(Op::Sub, Flags::NONE, s3, s4);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select clobber-then-reuse LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select clobber-then-reuse emits")
         };
 
@@ -22322,7 +22322,7 @@ mod tests {
             let out = b.binary(Op::Shl, Flags::NONE, x, masked);
             b.ret(&[out]);
             let func = b.finish_checked().expect("shl i32 masked LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("shl i32 masked emits")
         };
 
@@ -22345,7 +22345,7 @@ mod tests {
             let out = b.binary(Op::Lshr, Flags::NONE, x, masked);
             b.ret(&[out]);
             let func = b.finish_checked().expect("lshr i64 masked LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("lshr i64 masked emits")
         };
 
@@ -22368,7 +22368,7 @@ mod tests {
             let out = b.binary(Op::Ashr, Flags::NONE, x, masked);
             b.ret(&[out]);
             let func = b.finish_checked().expect("ashr i32 masked LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ashr i32 masked emits")
         };
 
@@ -22392,7 +22392,7 @@ mod tests {
             let out = b.binary(Op::Shl, Flags::NONE, x, wide);
             b.ret(&[out]);
             let func = b.finish_checked().expect("shl i64 zext masked LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("shl i64 zext masked emits")
         };
 
@@ -22415,7 +22415,7 @@ mod tests {
             let out = b.binary(Op::Shl, Flags::NONE, x, masked);
             b.ret(&[out]);
             let func = b.finish_checked().expect("shl i32 narrow mask LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("shl i32 narrow mask emits")
         };
 
@@ -22524,7 +22524,7 @@ mod tests {
             let out = b.select(Flags::NONE, cmp, c1, c0);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select(cond, 1, 0) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select(cond, 1, 0) emits")
         };
 
@@ -22548,7 +22548,7 @@ mod tests {
             let out = b.select(Flags::NONE, cmp, c0, c1);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select(cond, 0, 1) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select(cond, 0, 1) emits")
         };
 
@@ -22572,7 +22572,7 @@ mod tests {
             let out = b.select(Flags::NONE, cmp, x, c0);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select(cond, x, 0) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select(cond, x, 0) emits")
         };
 
@@ -22596,7 +22596,7 @@ mod tests {
             let out = b.select(Flags::NONE, cmp, c0, y);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select(cond, 0, y) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select(cond, 0, y) emits")
         };
 
@@ -22623,7 +22623,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, s1, s2);
             b.ret(&[out]);
             let func = b.finish_checked().expect("reuse-flags select LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("reuse-flags select emits")
         };
 
@@ -22765,7 +22765,7 @@ mod tests {
             "loop exit blocks must be placed after the loop body, order={order:?}"
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("hot loop layout emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -22898,7 +22898,7 @@ mod tests {
             "exit_blk must be placed after the loop, order={order:?}"
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("outer-spine + conditional inner loop emits");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -22977,7 +22977,7 @@ mod tests {
             b.ret(&[acc_next]);
 
             let func = b.finish_checked().expect("single-branch latch LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("single-branch latch emits")
         };
 
@@ -23070,7 +23070,7 @@ mod tests {
             b.ret(&[res]);
 
             let func = b.finish_checked().expect("i64 tst_br LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i64 tst_br emits")
         };
 
@@ -23102,7 +23102,7 @@ mod tests {
             b.ret(&[c20]);
 
             let func = b.finish_checked().expect("i32 commuted tst_br LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i32 commuted tst_br emits")
         };
 
@@ -23139,7 +23139,7 @@ mod tests {
             b.ret(&[c2]);
 
             let func = b.finish_checked().expect("i32 reg tst_br LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i32 reg tst_br emits")
         };
 
@@ -23248,7 +23248,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, s3, s4);
             b.ret(&[out]);
             let func = b.finish_checked().expect("live_cmp reuse LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("live_cmp reuse emits")
         };
 
@@ -23276,7 +23276,7 @@ mod tests {
             let s2 = b.select(Flags::NONE, eq64, a, s1);
             b.ret(&[s2]);
             let func = b.finish_checked().expect("live_cmp width guard LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("live_cmp width guard emits")
         };
 
@@ -23386,7 +23386,7 @@ mod tests {
             let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, sum32);
             b.ret(&[out]);
             let func = b.finish_checked().expect("i32 cinc LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i32 cinc emits")
         };
 
@@ -23410,7 +23410,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, inc, x);
             b.ret(&[out]);
             let func = b.finish_checked().expect("i64 cinc LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i64 cinc emits")
         };
 
@@ -23435,7 +23435,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, x, sel);
             b.ret(&[out]);
             let func = b.finish_checked().expect("select01 cinc LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select01 cinc emits")
         };
 
@@ -23543,7 +23543,7 @@ mod tests {
             b.ret(&[c222]);
 
             let func = b.finish_checked().expect("i32 shifted-imm12 cmp+br LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i32 shifted-imm12 cmp+br emits")
         };
 
@@ -23563,7 +23563,7 @@ mod tests {
             b.ret(&[out]);
 
             let func = b.finish_checked().expect("i64 shifted-imm12 icmp LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i64 shifted-imm12 icmp emits")
         };
 
@@ -23593,7 +23593,7 @@ mod tests {
             b.ret(&[out]);
 
             let func = b.finish_checked().expect("add/sub shifted-imm12 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("add/sub shifted-imm12 emits")
         };
 
@@ -23824,7 +23824,7 @@ mod tests {
             layout.order
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("loop diamond emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -23919,7 +23919,7 @@ mod tests {
             let diff = b.binary(Op::Sub, Flags::NONE, pa, qa);
             b.ret(&[diff]);
             let func = b.finish_checked().expect("ptr_addr diff LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ptr_addr diff emits")
         };
 
@@ -23942,7 +23942,7 @@ mod tests {
             let next_ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, next_addr);
             b.ret(&[next_ptr]);
             let func = b.finish_checked().expect("expose/from_exposed LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("expose/from_exposed emits")
         };
 
@@ -24003,7 +24003,7 @@ mod tests {
             let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, sum32);
             b.ret(&[out]);
             let func = b.finish_checked().expect("add_lsr i32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("add_lsr i32 emits")
         };
 
@@ -24029,7 +24029,7 @@ mod tests {
             let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, diff32);
             b.ret(&[out]);
             let func = b.finish_checked().expect("sub_lsl i32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("sub_lsl i32 emits")
         };
 
@@ -24055,7 +24055,7 @@ mod tests {
             let out = b.ptr_add(Flags::NONE, p, off64);
             b.ret(&[out]);
             let func = b.finish_checked().expect("ptr_add zext lshr LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("ptr_add zext lshr emits")
         };
 
@@ -24132,7 +24132,7 @@ mod tests {
             let res = b.binary(Op::Umin, Flags::NONE, x, c8);
             b.ret(&[res]);
             let func = b.finish_checked().expect("cssc umin64 imm LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
                 .expect("cssc umin64 imm emits")
         };
 
@@ -24150,7 +24150,7 @@ mod tests {
             let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, res32);
             b.ret(&[out]);
             let func = b.finish_checked().expect("cssc umin32 imm LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
                 .expect("cssc umin32 imm emits")
         };
 
@@ -24166,7 +24166,7 @@ mod tests {
             let res = b.binary(Op::Smin, Flags::NONE, x, cm5);
             b.ret(&[res]);
             let func = b.finish_checked().expect("cssc smin64 imm LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE | Machine::CSSC, true, alloc)
                 .expect("cssc smin64 imm emits")
         };
 
@@ -24281,7 +24281,7 @@ mod tests {
             b.ret(&[c222]);
 
             let func = b.finish_checked().expect("4-way OR ccmp LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("4-way OR ccmp emits")
         };
 
@@ -24326,7 +24326,7 @@ mod tests {
             b.ret(&[c444]);
 
             let func = b.finish_checked().expect("4-way AND ccmp LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("4-way AND ccmp emits")
         };
 
@@ -24417,7 +24417,7 @@ mod tests {
         b.ret(&[slow]);
 
         let func = b.finish_checked().expect("queued cold stub LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("queued cold stub emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -24466,7 +24466,7 @@ mod tests {
         b.ret(&[out]);
 
         let func = b.finish_checked().expect("subs_flags select i32 LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("subs_flags select i32 emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -24550,7 +24550,7 @@ mod tests {
         b.ret(&[out]);
 
         let func = b.finish_checked().expect("adds_flags cinc i32 LIR builds");
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("adds_flags cinc i32 emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -24661,7 +24661,7 @@ mod tests {
             b.ret(&[slow]);
 
             let func = b.finish_checked().expect("preblock dedup LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("preblock dedup emits")
         };
 
@@ -24705,7 +24705,7 @@ mod tests {
             b.ret(&[slow]);
 
             let func = b.finish_checked().expect("tail dedup LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("tail dedup emits")
         };
 
@@ -24799,7 +24799,7 @@ mod tests {
             let out = b.binary(Op::Lshr, Flags::NONE, w1, comp);
             b.ret(&[out]);
             let func = b.finish_checked().expect("masked_xor_lsr LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("masked_xor_lsr emits")
         };
 
@@ -24826,7 +24826,7 @@ mod tests {
             let out = b.binary(Op::Lshr, Flags::NONE, w1, comp);
             b.ret(&[out]);
             let func = b.finish_checked().expect("sub_lsr LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("sub_lsr emits")
         };
 
@@ -24843,7 +24843,7 @@ mod tests {
             let out = b.unary(Op::Not, Flags::NONE, sh);
             b.ret(&[out]);
             let func = b.finish_checked().expect("not_lsr LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("not_lsr emits")
         };
 
@@ -24873,7 +24873,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, lhs, rhs);
             b.ret(&[out]);
             let func = b.finish_checked().expect("shared_mask LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("shared_mask emits")
         };
 
@@ -24902,7 +24902,7 @@ mod tests {
             let out = b.binary(Op::Lshr, Flags::NONE, w1, comp);
             b.ret(&[out]);
             let func = b.finish_checked().expect("masked_xor_lsr32 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("masked_xor_lsr32 emits")
         };
 
@@ -25035,7 +25035,7 @@ mod tests {
             let back_floor = b.binary(Op::Add, Flags::NONE, anchor_b, sel);
             b.ret(&[back_floor]);
             let func = b.finish_checked().expect("cross_block_bool LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("cross_block_bool emits")
         };
 
@@ -25073,7 +25073,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, base, inc);
             b.ret(&[out]);
             let func = b.finish_checked().expect("same_block ccmp_cinc LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("same_block ccmp_cinc emits")
         };
 
@@ -25116,7 +25116,7 @@ mod tests {
             let back_floor = b.binary(Op::Add, Flags::NONE, anchor_b, sel_outer);
             b.ret(&[back_floor]);
             let func = b.finish_checked().expect("nested_select01_bool LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("nested_select01_bool emits")
         };
 
@@ -25155,7 +25155,7 @@ mod tests {
             let back_floor = b.binary(Op::Add, Flags::NONE, anchor_b, sel);
             b.ret(&[back_floor]);
             let func = b.finish_checked().expect("i8_flag_cmp_zero LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i8_flag_cmp_zero emits")
         };
 
@@ -25193,7 +25193,7 @@ mod tests {
             let back_floor = b.binary(Op::Add, Flags::NONE, anchor_b, sel);
             b.ret(&[back_floor]);
             let func = b.finish_checked().expect("i8_flag_trunc LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("i8_flag_trunc emits")
         };
 
@@ -25340,7 +25340,7 @@ mod tests {
             b.ret(&[zero]);
 
             let func = b.finish_checked().expect("4-way zext ccmp_br LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("4-way zext ccmp_br emits")
         };
 
@@ -25425,7 +25425,7 @@ mod tests {
             let out = b.binary(Op::Or, Flags::NONE, masked, k);
             b.ret(&[out]);
             let func = b.finish_checked().expect("disjoint or LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("disjoint or emits")
         };
 
@@ -25464,7 +25464,7 @@ mod tests {
             let out = b.binary(Op::Or, Flags::NONE, x, k);
             b.ret(&[out]);
             let func = b.finish_checked().expect("overlap or LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("overlap or emits")
         };
         let w_ov = decode_words(&or64_overlap.code, alloc);
@@ -25528,7 +25528,7 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, lo, hi);
             b.ret(&[sum]);
             let func = b.finish_checked().expect("desc i32 sum pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("desc i32 sum pair emits")
         };
         let w_sum = decode_words(&sum_desc.code, alloc);
@@ -25563,7 +25563,7 @@ mod tests {
             let packed = b.binary(Op::Or, Flags::NONE, hi64, shifted);
             b.ret(&[packed]);
             let func = b.finish_checked().expect("desc i32 pack pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("desc i32 pack pair emits")
         };
         let w_pack = decode_words(&pack_desc.code, alloc);
@@ -25585,7 +25585,7 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, lo, hi);
             b.ret(&[sum]);
             let func = b.finish_checked().expect("asc ptr_add i32 pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("asc ptr_add i32 pair emits")
         };
         let w_asc = decode_words(&asc_ptr_add.code, alloc);
@@ -25605,7 +25605,7 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, lo, hi);
             b.ret(&[sum]);
             let func = b.finish_checked().expect("volatile i32 pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("volatile i32 pair emits")
         };
         let w_vol = decode_words(&vol_pair.code, alloc);
@@ -25697,7 +25697,7 @@ mod tests {
         assert_eq!(super::at_u32(&layout_a.loop_depth, hdr_a_idx), 1, "Case A loop_hdr must have depth 1");
         assert_eq!(layout_a.order.get(1).copied(), Some(hdr_a_idx), "Case A entry must fall through to loop_hdr");
 
-        let emitted_a = emit_sota_a64(view_a, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted_a = emit_opt_a64(view_a, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("Case A preheader loop emits");
         let words_a = decode_words(&emitted_a.code, alloc);
         let loop_hdr_a_word = words_a
@@ -25803,7 +25803,7 @@ mod tests {
             layout_b.order
         );
 
-        let emitted_b = emit_sota_a64(view_b, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted_b = emit_opt_a64(view_b, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("Case B nested loop emits");
         let words_b = decode_words(&emitted_b.code, alloc);
         let mut back_targets: Vec<usize, Alloc<'static>> = Vec::new_in(alloc);
@@ -25991,7 +25991,7 @@ mod tests {
             layout.order
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("inner scan + tiny exit check emits");
         assert!(!emitted.code.is_empty(), "emitted code must be non-empty");
 
@@ -26054,7 +26054,7 @@ mod tests {
             let c202 = b.iconst(Ty::I64, 202);
             b.ret(&[c202]);
             let func = b.finish_checked().expect("unsigned-zero CmpBr LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("unsigned-zero CmpBr emits")
         };
 
@@ -26183,7 +26183,7 @@ mod tests {
             };
             b.ret(&[out]);
             let func = b.finish_checked().expect("AddExt/SubExt And LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("AddExt/SubExt And emits")
         };
 
@@ -26205,7 +26205,7 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, acc, zx);
             b.ret(&[out]);
             let func = b.finish_checked().expect("AddExt Zext(Trunc) LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("AddExt Zext(Trunc) emits")
         };
 
@@ -26307,7 +26307,7 @@ mod tests {
             b.store(Flags::NONE, bv, p, 4, MemAttrs::aligned(2));
             b.ret(&[]);
             let func = b.finish_checked().expect("asc i32 store pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("asc i32 store pair emits")
         };
         let w_asc = decode_words(&asc_off.code, alloc);
@@ -26335,7 +26335,7 @@ mod tests {
             b.store(Flags::NONE, bv, p4, 0, MemAttrs::aligned(2));
             b.ret(&[]);
             let func = b.finish_checked().expect("asc ptr_add i32 store pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("asc ptr_add i32 store pair emits")
         };
         let w_ptr = decode_words(&asc_ptr_add.code, alloc);
@@ -26369,7 +26369,7 @@ mod tests {
             b.store(Flags::NONE, lo, p, 4, MemAttrs::aligned(2));
             b.ret(&[]);
             let func = b.finish_checked().expect("desc i32 store pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("desc i32 store pair emits")
         };
         let w_desc = decode_words(&desc_off.code, alloc);
@@ -26400,7 +26400,7 @@ mod tests {
             b.store(Flags::NONE, bv, p, 4, MemAttrs::aligned(2));
             b.ret(&[]);
             let func = b.finish_checked().expect("f32 store pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("f32 store pair emits")
         };
         let w_fp = decode_words(&fp_pair.code, alloc);
@@ -26426,7 +26426,7 @@ mod tests {
             b.store(Flags::NONE, bv, p, 4, MemAttrs::aligned(2));
             b.ret(&[]);
             let func = b.finish_checked().expect("volatile i32 store pair LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("volatile i32 store pair emits")
         };
         let w_vol = decode_words(&vol_pair.code, alloc);
@@ -26494,7 +26494,7 @@ mod tests {
             let out = b.binary(Op::Xor, Flags::NONE, x, c1);
             b.ret(&[out]);
             let func = b.finish_checked().expect("xor i64 #1 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("xor i64 #1 emits")
         };
 
@@ -26510,7 +26510,7 @@ mod tests {
             let out = b.binary(Op::Xor, Flags::NONE, x, c3f);
             b.ret(&[out]);
             let func = b.finish_checked().expect("xor i64 #0x3f LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("xor i64 #0x3f emits")
         };
 
@@ -26526,7 +26526,7 @@ mod tests {
             let out = b.binary(Op::Xor, Flags::NONE, x, c1f);
             b.ret(&[out]);
             let func = b.finish_checked().expect("xor i32 #0x1f LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("xor i32 #0x1f emits")
         };
 
@@ -26556,7 +26556,7 @@ mod tests {
             let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, neg);
             b.ret(&[out]);
             let func = b.finish_checked().expect("xor i1 #1 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("xor i1 #1 emits")
         };
 
@@ -26711,7 +26711,7 @@ mod tests {
             layout.order
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("two-backward-target LIR emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -26846,7 +26846,7 @@ mod tests {
             "expected lane1->merge to outweigh lane2->merge"
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("unrolled dual-stub LIR emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -27005,7 +27005,7 @@ mod tests {
             "expected shared hot stub weight ({stub_w}) > 2 * cold_ft->merge weight ({ft_w})"
         );
 
-        let emitted = emit_sota_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(view, &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("hot stub preemption LIR emits");
         let words = decode_words(&emitted.code, alloc);
 
@@ -27097,7 +27097,7 @@ mod tests {
                 b.ret(&[]);
                 let func = b.finish_checked().expect("inline const memset LIR builds");
 
-                let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+                let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                     .expect("inline const memset emits");
                 let words = decode_words(&emitted.code, alloc);
 
@@ -27113,7 +27113,7 @@ mod tests {
                     words.scan_for(&0xa9bf_7bfd).is_none(),
                     "len={len} fill={fill:#x}: leaf inline memset must NOT push fp/lr frame"
                 );
-                if len > super::to_idx(super::SOTA_BULK_INLINE_MOST) {
+                if len > super::to_idx(super::OPT_BULK_INLINE_MOST) {
                     let stp_post = crate::enc::stp_q_post(super::V30, super::V30, crate::enc::X16, 4);
                     assert!(
                         words.scan_for(&stp_post).is_some(),
@@ -27161,7 +27161,7 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("dynamic-byte inline memset LIR builds");
 
-            let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("dynamic-byte inline memset emits");
             let words = decode_words(&emitted.code, alloc);
             assert!(emitted.relocs.is_empty(), "len={len}: dynamic-byte inline memset must have 0 relocs");
@@ -27211,7 +27211,7 @@ mod tests {
         b.ret(&[dst]);
         let func = b.finish_checked().expect("leaf 1024B zero memset LIR builds");
 
-        let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+        let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
             .expect("leaf 1024B zero memset emits");
         let words = decode_words(&emitted.code, alloc);
         assert!(emitted.relocs.is_empty(), "leaf 1024B zero memset must have empty relocs");
@@ -27267,7 +27267,7 @@ mod tests {
                     let out = b.convert(Op::Zext, Flags::NONE, Ty::I64, shifted);
                     b.ret(&[out]);
                     let func = b.finish_checked().expect("narrow const shift LIR builds");
-                    let emitted = emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+                    let emitted = emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                         .expect("narrow const shift emits");
                     let words = decode_words(&emitted.code, alloc);
 
@@ -27398,7 +27398,7 @@ mod tests {
             b.ret(&[r1]);
 
             let func = b.finish_checked().expect("flags_only CcmpBool LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("flags_only CcmpBool emits")
         };
 
@@ -27442,7 +27442,7 @@ mod tests {
             b.ret(&[out]);
 
             let func = b.finish_checked().expect("materialized Or CcmpBool LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("materialized Or CcmpBool emits")
         };
 
@@ -27486,7 +27486,7 @@ mod tests {
             b.ret(&[out]);
 
             let func = b.finish_checked().expect("3-way And CcmpBool LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("3-way And CcmpBool emits")
         };
 
@@ -27623,7 +27623,7 @@ mod tests {
             b.ret(&[r1]);
 
             let func = b.finish_checked().expect("select_i1_01 LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select_i1_01 emits")
         };
 
@@ -27660,7 +27660,7 @@ mod tests {
             b.ret(&[r1]);
 
             let func = b.finish_checked().expect("select_i1_const LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("select_i1_const emits")
         };
 
@@ -27802,7 +27802,7 @@ mod tests {
 
         let func = b.finish_checked().expect("switch cold-stub LIR finish");
         let verified = blaze_lir::verify(func.view()).expect("switch cold-stub LIR verify");
-        let (emitted, _clob) = super::emit_sota_a64_with_abi_profile(
+        let (emitted, _clob) = super::emit_opt_a64_with_abi_profile(
             verified.view(),
             &NoNames,
             CallMode::GotSlot,
@@ -27865,7 +27865,7 @@ mod tests {
             b.store(Flags::NONE, r, outp, 0, MemAttrs::aligned(1));
             b.ret(&[]);
             let func = b.finish_checked().expect("quantized neon LIR builds");
-            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+            emit_opt_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
                 .expect("quantized neon emits")
         };
 

@@ -7003,7 +7003,7 @@ fn main() {}
 /// for the workspace `CalleeValueUnknown` shapes:
 /// 1. `scripts/src/bin/ambient/{heap,reach}.rs`: `|pick: fn(&(Vec<u32>, Vec<u32>)) -> &Vec<u32>|`
 ///    (shared `WrittenRegion::Late(0)` on input 0 & output), with a borrow-conflict negative.
-/// 2. `crates/blaze-emit/src/sota/isel.rs`: `|make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32|`
+/// 2. `crates/blaze-emit/src/opt/isel.rs`: `|make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32|`
 ///    (`WrittenRegion::Static` on nested ADT lifetime), with a local-borrow negative.
 /// 3. `crates/blaze-own/src/tests/shapes.rs`: `written(|put| write_with(&mut |s| put(s)))`
 ///    (unannotated closure param recovering `&mut dyn FnMut(&str)` from `written`'s `FnOnce` clause).

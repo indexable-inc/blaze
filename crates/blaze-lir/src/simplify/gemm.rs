@@ -3994,7 +3994,7 @@ mod tests {
 
     #[test]
     fn rotated_single_block_and_hoisted_row_ptrs_detected() {
-        // Post-`sota_optimize_fixpoint` / `rotate_loops` shape: hoisted `a_row`/`c_row`/`b_row`
+        // Post-`opt_optimize_fixpoint` / `rotate_loops` shape: hoisted `a_row`/`c_row`/`b_row`
         // and rotated `SingleBlock` inner `j` loop with `Slt` bounds.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
