@@ -254,7 +254,9 @@ pub fn const_call_status<'n, S: NamesSource<'n>>(
             None => Some(ConstCallStatus::Allowed),
         },
         FnKind::UnknownIntrinsic
-            if callee_head.qualifiers.is_const_stable() || callee_head.const_unstable.is_some() =>
+            if callee_head.qualifiers.is_const()
+                || callee_head.qualifiers.is_const_stable()
+                || callee_head.const_unstable.is_some() =>
         {
             match const_unstable_denied(names, store, owner, caller_module, callee_head) {
                 Some(feat) => Some(ConstCallStatus::Unstable(feat)),
@@ -368,6 +370,28 @@ pub const fn caller_with_feature() -> u32 { unstable_helper() }
         assert!(
             v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
             "`caller_with_feature` expected clean, got {:?}",
+            (&v.refused, &v.gaps, &v.diagnostics)
+        );
+    }
+
+    #[test]
+    fn front2_allows_comptime_unknown_intrinsic_call() {
+        const SRC: &str = r#"#![no_std]
+#![feature(intrinsics, rustc_attrs)]
+
+#[rustc_intrinsic]
+#[rustc_comptime]
+pub fn type_id_generics_stub() -> u32;
+
+#[rustc_comptime]
+pub fn caller() -> u32 { type_id_generics_stub() }
+"#;
+        let (names, _, frame) = world_of(SRC);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let v = world.check(BodyRef::Free(find_item(names, "caller")), a());
+        assert!(
+            v.refused.is_none() && v.gaps.is_empty() && v.diagnostics.is_empty(),
+            "`caller` expected clean for #[rustc_comptime] intrinsic, got {:?}",
             (&v.refused, &v.gaps, &v.diagnostics)
         );
     }
