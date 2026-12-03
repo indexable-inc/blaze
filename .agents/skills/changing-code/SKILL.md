@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (LLMs run ~95% of work; never CLI-only because Bash is limited — expose typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` with maximal high-bandwidth structured primitives even when alien to human tools, and dual front ends over one typed core: a non-terminal front end with zero PTY/ANSI friction paired with a terminal/`blaze-shell` front end keeping familiar `cd`/`ls`/pipes/TUIs while calling the same typed APIs, never weakening LLM power for human ergonomics), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -61,18 +61,21 @@ ban the removed name.
 
 ## whole-ports (rule 24)
 
-We can be breaking everywhere: **zero aliases** — never keep or add aliases, synonyms,
-backwards-compat flag/API names, legacy modules, compatibility shims, `#[deprecated]` wrappers, or
-opt-in slow siblings across CLI flags, commands, config keys, env vars, types, or methods
-(`one-concept-one-home`). Strictly one canonical name per concept. Because LLMs execute large-scale
-refactors rapidly across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel
-subagents), always perform the whole-tree breaking refactor in one atomic batch so strictly one
-canonical name and one best path exist everywhere and the tree compiles at every save point. When
-renaming, replacing, or retiring a flag, command, config key, API, container, or slow path (e.g.
-unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder,
-memo, pooled worker, stored selection), delete the old name/API/module completely (zero aliases) and
-port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc, and caller in the same
-batch.
+**Zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire protocols)
+can break at any time.** Never keep or add compat shims, aliases, synonyms, backwards-compat
+flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or legacy paths
+across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars, on-disk formats,
+wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical name and one
+cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite callers trivially
+across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always
+delete the old shape completely and ship the cleanest 2040 abstraction in one atomic whole-tree port
+so strictly one canonical name and one best path exist everywhere and the tree compiles at every
+save point. When renaming, replacing, or retiring a language construct, `bstd` primitive, flag,
+command, config key, format, wire tag, API, container, or slow path (e.g. unified `using alloc`
+containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder, memo, pooled worker,
+stored selection), delete the old shape/API/module completely (zero shims, zero aliases, zero
+deprecated wrappers) and port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc,
+and caller in the same batch.
 
 ## best-long-term-design (rule 28)
 
@@ -119,24 +122,40 @@ check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-c
 
 ## scripts-take-typed-input (rule 42)
 
-**Schema-first for LLMs & REPLs, NOT CLI-flag-first** (rule id kept stable). Being CLI-flag-first is
-an anti-pattern whenever LLMs, REPLs, and automation are the primary callers: it breeds flag soup,
-shell quoting and escaping bugs, untyped stringly-typed arguments, hidden environment variables, and
-brittle stderr/stdout text scraping. Design every tool, compiler command, script, and subsystem
-around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical interface
-(`one-concept-one-home`): (1) **Strict typed inputs** — decode a single typed value strictly via
+**Everything is LLM-first (never CLI-only; schema-first over one typed core; rule id kept stable):**
+(1) **LLM-first (~95% of work) & never CLI-only (Bash is limited):** LLMs run ~95% of work and
+express far richer operations than humans — Bash text streams and CLI flags are too limited for
+rich, stateful, typed workflows. Always expose tools and capabilities as typed callable APIs in
+**`blaze-repl`** (`blaze repl`, persistent Rust JIT REPL) and **`blaze-shell`/`blaze-sh`**
+(structured shell language + native GUI shell), plus the most powerful, high-bandwidth structured
+interfaces possible (**strict typed ADT schemas**, **multi-hypothesis weighted queries**,
+**relational/AST constraints**, **faceted histograms**, **batch operations**, zero-ambiguity IRs,
+and raw structured columnar data), **even when they look alien or out-of-distribution compared to
+normal human tools**. (2) **Dual front ends over one typed core (human surfaces never nerf LLM
+power):** pair a **non-terminal front end** (structured `blaze-repl`, `blaze-tab`/Parquet,
+deterministic CBOR/RPC, thin `blaze mcp`, zero PTY/ANSI friction for LLMs, IDEs, and apps) with a
+**terminal / `blaze-shell` front end** (`blaze-shell` + `blaze-sh` + `blaze-vt`, so people who
+prefer familiar terminals keep `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed
+Blaze APIs). Whenever a command or view *is* something humans run or see directly, make it genuinely
+clear and great for humans while **ALWAYS** preserving full-power LLM-native access to the exact
+same underlying data and capabilities (never weaken, flatten, or dumb down LLM power for human
+ergonomics; `useful-not-parity`). Being CLI-flag-first is an anti-pattern: it breeds flag soup, Bash
+text-munging, quoting/escaping bugs, untyped stringly-typed arguments, hidden env vars, and brittle
+stdout/stderr scraping. Design every tool, query language, IR, compiler command, script, and
+subsystem around **one strict typed Algebraic Data Type (ADT) schema** as its single canonical core
+(`one-concept-one-home`): (a) **Strict typed inputs** — decode a single typed value strictly via
 `bstd::data::decode_strict` in JSON or TAB (file path, stdin `-`, or inline; refusing unknown fields
 and ambient env vars; existing scripts using `blaze_script::Input` move onto this strict ADT
-decoding when next touched); (2) **Structured outputs** — emit structured `blaze-tab` / Parquet (and
-typed `Report`) data directly rather than prose meant to be scraped, with human terminal rendering
-purely as a presentation layer over the same structured data (`useful-not-parity`); (3) **JIT Rust
-REPL + thin MCP/RPC connector** — expose the same typed `blaze-api` ADT directly to humans and LLMs
-via the JIT-compiled Rust REPL (`blaze repl` against `blaze-api`/`bstd`), `blaze rpc`, and the thin
-zero-dep stdio MCP connector (`blaze mcp` exposing `blaze_eval` + `blaze_rpc`), with zero
-multi-language TS/Py SDKs to drift and zero MCP tool sprawl (`whole-ports`, `one-concept-one-home`);
-(4) **Thin CLI adapter only** — any CLI surface is strictly a thin adapter over that exact typed
-ADT, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and no separate
-CLI-only logic or flags that bypass the schema.
+decoding when next touched); (b) **Raw high-bandwidth structured outputs** — emit structured
+`blaze-tab` / Parquet (and typed `Report`) data, faceted histograms, and batch results directly
+rather than prose meant to be scraped; (c) **Callable REPL/shell + thin MCP/RPC connector** — expose
+the same typed `blaze-api` ADT directly via **`blaze-repl`** (`blaze repl`),
+**`blaze-shell`/`blaze-sh`**, `blaze rpc`, and the thin zero-dep stdio MCP connector (`blaze mcp`
+exposing `blaze_eval` + `blaze_rpc`), with zero multi-language TS/Py SDKs to drift and zero MCP tool
+sprawl (`whole-ports`, `one-concept-one-home`); (d) **Thin CLI/terminal adapters over the same
+core** — any human CLI/terminal/TUI/GUI surface is a clean, genuinely great adapter over that exact
+underlying core, with zero flag soup, zero aliases (`whole-ports`, `one-concept-one-home`), and
+never stripping capabilities from the LLM-native interface.
 
 ## guard-the-cause (rule 54)
 
@@ -184,22 +203,42 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 
 ## sota-first (rule 62)
 
-**Architecture-first before ANY optimization (avoid *micro-optimizing a flawed design*):** Whenever
-tasked with optimizing or speeding up anything — or whenever a profile shows unexpected cost — STOP
-before tuning the existing implementation and explicitly ask: *"Is the underlying approach, data
-model, or set of primitives fundamentally wrong?"* State specifically what better architecture or
-primitives reach a fundamentally higher ceiling or lower hardware floor, and replace the flawed
-architecture outright in one sweep (`whole-ports`, `own-the-language`) instead of polishing a broken
-one. This applies across every subsystem class: (a) **lint/checker primitives** — replacing ad-hoc
-regex/text or per-file AST rescans with a single incremental semantic/Datalog/comptime-typed pass or
-making the invariant structural in the type system; (b) **incremental caching & indexing vs
-brute-force scans** — replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear
-scans with item-grained content-addressed records, inverted indexes, and SoA packed tables
+**Make everything 2040 (North Star for every decision):** Anchor EVERY architectural, language,
+primitive, and product/UX decision to **how things should be in 2040** — build the architecture,
+primitives, and ergonomics that people and agents will expect in 2040, never incremental 2026
+patches or legacy workflows carried forward out of habit. **Zero backward compatibility
+(`whole-ports`):** everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time —
+never keep compat shims, aliases, deprecated wrappers, or legacy paths because LLMs own and rewrite
+callers trivially. Before designing or editing anything, ask: *"If we were building this clean-slate
+for 2040 with no legacy baggage, what would the architecture, primitives, and UX look like?"* and
+build that directly, deleting the old shape in one whole port. **Everything is LLM-first
+(`scripts-take-typed-input`):** LLMs run ~95% of work and can express far richer operations than
+humans — never be CLI-only (Bash is limited): expose tools/capabilities as typed callable APIs in
+**`blaze-repl`** (`blaze repl`) and **`blaze-shell`/`blaze-sh`** for rich, stateful, typed
+workflows, and give LLMs the most powerful, high-bandwidth structured interfaces possible (typed
+schemas, multi-hypothesis/relational queries, batch ops, raw structured data), even when alien or
+out-of-distribution to normal human tools. Ship **dual front ends over one typed core** — a
+**non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for
+LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (so terminal users keep
+familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) — making human
+surfaces genuinely clear and great while ALWAYS preserving full-power LLM-native access (never
+weaken LLM power for human ergonomics). **Architecture-first before ANY optimization (avoid
+*micro-optimizing a flawed design*):** Whenever tasked with optimizing or speeding up anything — or
+whenever a profile shows unexpected cost — STOP before tuning the existing implementation and
+explicitly ask: *"Is the underlying approach, data model, or set of primitives fundamentally
+wrong?"* State specifically what better architecture or primitives reach a fundamentally higher
+ceiling or lower hardware floor, and replace the flawed architecture outright in one sweep
+(`whole-ports`, `own-the-language`) instead of polishing a broken one. This applies across every
+subsystem class: (a) **lint/checker primitives** — replacing ad-hoc regex/text or per-file AST
+rescans with a single incremental semantic/Datalog/comptime-typed pass or making the invariant
+structural in the type system; (b) **incremental caching & indexing vs brute-force scans** —
+replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear scans with
+item-grained content-addressed records, inverted indexes, and SoA packed tables
 (`incremental-first`, `granular-caching`); and (c) **startup, IPC, and execution pipelines** —
 replacing repeated process spawns, redundant deserialization/copy hops, or heavy runtime/VM
 indirections with zero-copy `mmap` records, direct in-process native/JIT execution, or batched
 sans-IO protocols. Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse
-than the right primitives. **LLM era = infinite engineering time — ALWAYS build the true SOTA
+than the right primitives. **LLM era = infinite engineering time — ALWAYS build the true 2040 SOTA
 end-state, even if unconventional** — never reject rewriting dependencies, frontends, or whole
 layers cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
 workarounds when the end-design is cleaner. Target the **latest specs, hardware features, and OS/API

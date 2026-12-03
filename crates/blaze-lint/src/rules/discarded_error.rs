@@ -134,7 +134,7 @@ const MOST_SCRUTINEE: usize = 64;
 
 /// Fused single-pass entry point called from `Pass::on_word` for words with `WC_MOD_DISCARDED`.
 #[inline]
-pub(crate) fn check_word(v: &View<'_>, i: usize, word_id: u8, sink: &mut Sink<'_, '_>) {
+pub(crate) fn check_word(v: &View<'_>, i: usize, word_id: u16, sink: &mut Sink<'_, '_>) {
     match word_id {
         W_OK => ok(v, i, sink),
         W_LET => let_underscore(v, i, sink),
@@ -155,9 +155,9 @@ fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
     while i < n {
         if let Some(tok) = v.tok(i)
             && tok.k == K::Ident
-            && tok.word != crate::sequences::NO_WORD
+            && tok.word() != crate::sequences::NO_WORD
         {
-            check_word(v, i, tok.word, sink);
+            check_word(v, i, tok.word(), sink);
         }
         i += 1;
     }

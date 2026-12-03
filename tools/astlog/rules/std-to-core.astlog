@@ -1,0 +1,91 @@
+;; std-to-core: mechanical Stage-3 codemod (docs/plan/design/std-bstd-bridge.md,
+;; tools/std-map.json `"class": "rename"`).
+;;
+;; Rewrites Rust `use` paths and qualified `scoped_identifier` / `scoped_type_identifier` paths
+;; rooted at `std::` whose second segment is one of the 25 pure `core` modules:
+;;   any, array, ascii, cell, char, clone, cmp, convert, default, fmt, future, hash, hint,
+;;   iter, marker, mem, num, ops, option, pin, ptr, result, slice, str, task
+;;
+;; Never touches std-only or alloc-only modules (`std::fs`, `std::io`, `std::net`, `std::sync`,
+;; `std::collections`, `std::vec`, `std::string`, `std::env`, `std::path`, `std::process`,
+;; `std::thread`, `std::time`, etc.), relative paths inside a prefixed `use` list
+;; (`use crate::{std::mem::swap};`), or the four std/alloc-only items inside otherwise-core
+;; modules (`std::fmt::format`, `std::hash::RandomState`, `std::hash::DefaultHasher`,
+;; `std::task::Wake`).
+
+;; A `use_list` beneath a prefixed `scoped_use_list` (e.g. `use crate::{...};`). Any
+;; `std::<mod>` inside it is relative to the outer prefix, not crate-rooted `std::`.
+(rule (ident-node id)
+  (match rust "(identifier) @id"))
+
+(rule (scoped-use-list-body list)
+  (match rust "(scoped_use_list path: (_) list: (use_list) @list)"))
+
+(rule (inside-scoped-use-list n)
+  (ident-node n)
+  (scoped-use-list-body list)
+  (ancestor list n))
+
+;; The four std/alloc-only items re-exported inside otherwise-core modules:
+;; `std::fmt::format`, `std::hash::RandomState`, `std::hash::DefaultHasher`, `std::task::Wake`.
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_identifier path: (_) @prefix name: (identifier) @item)")
+  (text prefix "std::fmt")
+  (text item "format"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_identifier path: (_) @prefix name: (identifier) @item)")
+  (text prefix "std::hash")
+  (text-match item "^(RandomState|DefaultHasher)$"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_type_identifier path: (_) @prefix name: (type_identifier) @item)")
+  (text prefix "std::hash")
+  (text-match item "^(RandomState|DefaultHasher)$"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_identifier path: (_) @prefix name: (identifier) @item)")
+  (text prefix "std::task")
+  (text item "Wake"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_type_identifier path: (_) @prefix name: (type_identifier) @item)")
+  (text prefix "std::task")
+  (text item "Wake"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_use_list path: (_) @prefix list: (use_list) @list)")
+  (text prefix "std::fmt")
+  (ident-node id)
+  (ancestor list id)
+  (text id "format"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_use_list path: (_) @prefix list: (use_list) @list)")
+  (text prefix "std::hash")
+  (ident-node id)
+  (ancestor list id)
+  (text-match id "^(RandomState|DefaultHasher)$"))
+
+(rule (std-only-in-core-mod prefix)
+  (match rust "(scoped_use_list path: (_) @prefix list: (use_list) @list)")
+  (text prefix "std::task")
+  (ident-node id)
+  (ancestor list id)
+  (text id "Wake"))
+
+;; Matches the `std` root identifier of every pure-core `std::<mod>` path in `use`, expression,
+;; pattern, macro, and type positions (in tree-sitter-rust, `scoped_type_identifier`'s `path`
+;; for `std::option::Option` is also a `scoped_identifier` `std::option`).
+(rule (std-to-core root mod)
+  (match rust "(scoped_identifier path: (identifier) @root name: (identifier) @mod) @prefix")
+  (text root "std")
+  (text-match mod "^(any|array|ascii|cell|char|clone|cmp|convert|default|fmt|future|hash|hint|iter|marker|mem|num|ops|option|pin|ptr|result|slice|str|task)$")
+  (not (inside-scoped-use-list root))
+  (not (std-only-in-core-mod prefix)))
+
+(lint std-to-core warning
+  "`std::{mod}` is pure `core::{mod}`; rewrite `std` to `core`")
+
+(rewrite std-to-core (std-to-core root mod)
+  (replace root "core"))

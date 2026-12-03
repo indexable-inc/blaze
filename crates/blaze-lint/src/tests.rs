@@ -3121,13 +3121,13 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
     for (idx, &w) in WORDS.iter().enumerate() {
         let bytes = w.as_bytes();
         // Exact end-of-buffer (exercises `window_short` fallback for len < 8).
-        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), idx as u8, "eof lookup failed for {w}");
+        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), idx as u16, "eof lookup failed for {w}");
         // Mid-buffer with 16 trailing bytes (exercises branchless 2-word fast path).
         let mut padded = StdVec::with_capacity(bytes.len() + 24);
         padded.extend_from_slice(b"____");
         padded.extend_from_slice(bytes);
         padded.extend_from_slice(b"___trailing_pad!");
-        assert_eq!(lookup_word_in(&padded, 4, bytes.len()), idx as u8, "padded lookup failed for {w}");
+        assert_eq!(lookup_word_in(&padded, 4, bytes.len()), idx as u16, "padded lookup failed for {w}");
 
         // Single-byte mutation at every position (especially middle bytes 8..16 for len > 16!)
         // must never false-match `idx`.
@@ -3154,7 +3154,7 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
     }
 
     // Empty, > MAX_WORD_LEN, and common non-keyword identifiers must return NO_WORD.
-    for miss in ["", "x", "foo", "bar_baz", "is_ascii_control", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
+    for miss in ["", "x", "foo", "bar_baz", "is_ascii_graphic", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
         let b = miss.as_bytes();
         assert_eq!(lookup_word_in(b, 0, b.len()), NO_WORD, "unexpected hit for {miss}");
         let mut padded = StdVec::with_capacity(b.len() + 20);
@@ -3247,4 +3247,19 @@ fn constant_time_scope_and_div_lint() {
     show_message(&only, div_src, &out, &out.list[0], &mut msg);
     assert!(msg.as_str().contains("KyberSlash"), "unexpected message: {}", msg.as_str());
     assert!(msg.as_str().contains("Barrett"), "unexpected message: {}", msg.as_str());
+}
+
+#[test]
+fn tok_size_and_word_table_invariants() {
+    use crate::sequences::{NO_WORD, SEQ_WORD_COUNT, SYMS, WORDS};
+    assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
+    assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
+    assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
+    assert!(SEQ_WORD_COUNT < WORDS.len());
+    // Every word in WORDS is unique.
+    for (i, a) in WORDS.iter().enumerate() {
+        for (j, b) in WORDS.iter().enumerate().skip(i + 1) {
+            assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
+        }
+    }
 }

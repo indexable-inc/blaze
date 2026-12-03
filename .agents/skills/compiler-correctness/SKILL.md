@@ -45,11 +45,14 @@ real code or tools depend on it (a program's behavior, a published crate's manif
 reading the JSON); everywhere else pick the better design and delete the copy. Their style is no
 constraint either: how cargo or rustc words, colours, lays out or orders a message, a progress line,
 a summary or a flag is not a reason for blaze to do the same; design it as blaze would from scratch
-(structured data first, rendered for a person on a terminal and as data for an agent) and change it
-freely when a better way is found. Tests check what makes the result useful and correct, never that
-it equals rustc's or cargo's. `superset-of-rust` still holds what blaze accepts: every program the
-pinned nightly builds still builds, and runs correctly by Rust's semantics, except one that only
-builds through a rustc soundness bug.
+— **everything LLM-first** with maximal high-bandwidth structured primitives (even when alien to
+normal human tools), and whenever a command or view IS something humans run or see directly, make it
+genuinely clear and great for humans while always also providing an optimal, full-power LLM-native
+interface to the exact same data/capabilities (`scripts-take-typed-input`, never weakening LLM power
+for human ergonomics) — and change it freely when a better way is found. Tests check what makes the
+result useful and correct, never that it equals rustc's or cargo's. `superset-of-rust` still holds
+what blaze accepts: every program the pinned nightly builds still builds, and runs correctly by
+Rust's semantics, except one that only builds through a rustc soundness bug.
 
 ## blaze-uses-its-extensions (rule 6)
 
@@ -162,14 +165,17 @@ and never default to heavy external-world runtime indirections — second ISAs (
 `#![blaze::sans_io]` ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates
 (`Boot`, `#[blaze::linear]`), contextual teardown (`DropWith<Alloc<'_>>` + `region` + unified `using
 alloc` containers), or capability/effect types (`#[blaze::capability]`, `SyscallSet`,
-`blaze::process_static`) we own can solve it directly in-process at compile time. **Dogfood in
-apps/PoCs and graduate every proven primitive straight into `bstd`** (`one-concept-one-home`): never
-bury general storage, concurrency, alloc-brand, telemetry, codec, or protocol primitives inside a
-single app or PoC — extract and promote them straight into `bstd` so the whole workspace shares one
-home. Whenever code gets ugly, janky, slow, or duplicated because Rust, `std`, or `bstd` lacks a
-primitive (compile-time reflection, `inline for`, const-generic arithmetic, zero-copy layout/codec
-generation, SIMD intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core`
-internals), DO NOT write a clunky workaround: extend the language, modify pinned
+`blaze::process_static`) we own can solve it directly in-process at compile time. **Dogfood & grow
+`bstd` as a mega standard library (`one-concept-one-home`):** whatever you build — tools, apps,
+demos, compiler passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build
+ANY reusable primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs,
+parsers, protocols, crypto, UI/GPU, math, testing) that could help other programs, ALWAYS
+add/graduate it directly into `bstd` rather than siloing it inside one app or crate, and port
+callers in one `whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a
+cleaner 2040 abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust,
+`std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`, const-generic arithmetic,
+zero-copy layout/codec generation, SIMD intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks,
+or `std`/`core` internals), DO NOT write a clunky workaround: extend the language, modify pinned
 `std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely (`one-concept-one-home`,
 `whole-ports`). Use opt-in extensions that change no plain Rust program that does not use them
 (`superset-of-rust`), and dogfood them across blaze's own crates (`blaze-uses-its-extensions`). Any

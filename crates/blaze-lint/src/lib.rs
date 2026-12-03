@@ -435,6 +435,21 @@ pub enum Rule {
     /// Manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices
     /// by `i`: `blaze::indexed_slice_loop`, rules/indexed_slice_loop.rs.
     IndexedSliceLoop = 75,
+    /// Truncating `.zip(...)` chained on `.iter()` / `.iter_mut()` / slices where
+    /// `bstd::iter::zip_exact` / `try_zip_exact` eliminates silent truncation and per-element min
+    /// checks: `blaze::zip_truncating`, rules/zip_truncating.rs.
+    ZipTruncating = 76,
+    /// Pattern/automaton compilation (`Pattern::new`, `Pattern::new_in`, `Regex::new`,
+    /// `RegexSet::new`, `Glob::new`, `Finder::new`, `AhoCorasick::new`) inside `for`/`while`/`loop`
+    /// bodies: `blaze::compile_in_loop`, rules/compile_in_loop.rs.
+    CompileInLoop = 77,
+    /// Temporary `.collect()` immediately followed by `.into_iter()` / `.iter()` / `.iter_mut()`:
+    /// `blaze::collect_then_iter`, rules/collect_then_iter.rs.
+    CollectThenIter = 78,
+    /// Third-party crates.io imports and qualified paths covered by audited first-party `bstd::*`
+    /// batteries (`blaze_lint_defs::batteries`): `blaze::prefer_bstd_battery`,
+    /// rules/prefer_bstd_battery.rs.
+    PreferBstdBattery = 79,
 }
 
 impl Rule {
@@ -982,6 +997,10 @@ pub enum Template {
     PointerChasingCollection = 1072,
     CloneInLoop = 1073,
     IndexedSliceLoop = 1075,
+    ZipTruncating = 1076,
+    CompileInLoop = 1077,
+    CollectThenIter = 1078,
+    PreferBstdBattery = 1079,
 }
 
 impl Template {
@@ -1668,6 +1687,16 @@ impl RuleSet {
         self.enabled & rule.bit() != 0
     }
 
+    #[inline]
+    pub(crate) const fn runs_any(&self, mask: u128) -> bool {
+        (self.enabled & mask) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn enabled_bits(&self) -> u128 {
+        self.enabled
+    }
+
     pub const fn renames(&self) -> &'static [Rename] {
         self.renames
     }
@@ -1750,8 +1779,9 @@ pub enum Step {
 impl Step {
     /// The rules of [`Step::Suggest`]. `variant-count`, `linear-in-loop`, and the high-performance
     /// lints (`shared-lock`, `alloc-in-loop`, `pointer-chasing-collection`, `clone-in-loop`,
-    /// `indexed-slice-loop`) are defect classes in any Rust.
-    pub const SUGGEST: [Rule; 10] = [
+    /// `indexed-slice-loop`, `zip-truncating`, `compile-in-loop`, `collect-then-iter`) are defect
+    /// classes in any Rust.
+    pub const SUGGEST: [Rule; 14] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1762,9 +1792,13 @@ impl Step {
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
         Rule::IndexedSliceLoop,
+        Rule::ZipTruncating,
+        Rule::CompileInLoop,
+        Rule::CollectThenIter,
+        Rule::PreferBstdBattery,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 19] = [
+    pub const EDITION: [Rule; 23] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -1775,6 +1809,10 @@ impl Step {
         Rule::PointerChasingCollection,
         Rule::CloneInLoop,
         Rule::IndexedSliceLoop,
+        Rule::ZipTruncating,
+        Rule::CompileInLoop,
+        Rule::CollectThenIter,
+        Rule::PreferBstdBattery,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1819,7 +1857,11 @@ impl Step {
                 .with(Rule::AllocInLoop)
                 .with(Rule::PointerChasingCollection)
                 .with(Rule::CloneInLoop)
-                .with(Rule::IndexedSliceLoop),
+                .with(Rule::IndexedSliceLoop)
+                .with(Rule::ZipTruncating)
+                .with(Rule::CompileInLoop)
+                .with(Rule::CollectThenIter)
+                .with(Rule::PreferBstdBattery),
         }
     }
 

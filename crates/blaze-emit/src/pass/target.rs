@@ -16,8 +16,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::Op;
 
-use super::{EmitError, Pass, unsupported};
-use crate::enc::{self, FP, X9};
+use super::{EmitError, Pass, VaStart, unsupported};
+use crate::enc::{self, FP, Reg, SP, Size, X9, X10, X11};
 
 /// The base word of each target intrinsic and the most its immediate may be, with its shift.
 struct Encoding {
@@ -48,8 +48,32 @@ fn word(name: &[u8], imm: u64) -> Result<u32, &'static str> {
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
+    /// Emits `rd = base + off` for any 24-bit unsigned offset `off` (`base` may be `FP` or `SP`).
+    fn emit_add_off(&mut self, rd: Reg, base: Reg, off: u32) {
+        let (hi, lo) = (off >> 12, off & 0xfff);
+        match hi {
+            0 => self.put(enc::add_imm(rd, base, lo, false)),
+            _ => {
+                self.put(enc::add_imm(rd, base, hi, true));
+                if lo != 0 {
+                    self.put(enc::add_imm(rd, rd, lo, false));
+                }
+            }
+        }
+    }
+
+    /// Emits a non-positive 32-bit immediate (`-128..=0`) into `rd`.
+    fn emit_va_offs(&mut self, rd: Reg, offs: i32) {
+        if offs == 0 {
+            self.put(enc::movz(rd, 0, 0));
+        } else {
+            self.put(enc::movn(rd, ((!offs) as u32) & 0xffff, 0));
+        }
+    }
+
     /// Target intrinsic `inst`: `blaze.va_start` returns the address of the first stacked
-    /// variadic argument (`fp + va_start_offset` on Apple arm64); every other entry takes one
+    /// variadic argument (`fp + stack_off` on Apple arm64); `blaze.va_start_aapcs64(dst)`
+    /// initializes the 32-byte Linux AAPCS64 `VaListInner` at `dst`; every other entry takes one
     /// `iconst` immediate encoded into the instruction.
     pub(super) fn target_intrinsic(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
         let mut o = self.view.operands(inst);
@@ -59,20 +83,29 @@ impl<A: Allocator> Pass<'_, '_, A> {
             if !args.is_empty() {
                 return Err(unsupported(inst, op, "`blaze.va_start` with arguments"));
             }
-            let Some(off) = self.va_start_offset else {
-                return Err(unsupported(inst, op, "`blaze.va_start` outside a C-variadic function"));
+            let Some(VaStart::Apple { stack_off }) = self.va_start else {
+                return Err(unsupported(inst, op, "`blaze.va_start` outside an Apple arm64 C-variadic function"));
             };
-            let (hi, lo) = (off >> 12, off & 0xfff);
-            match hi {
-                0 => self.put(enc::add_imm(X9, FP, lo, false)),
-                _ => {
-                    self.put(enc::add_imm(X9, FP, hi, true));
-                    if lo != 0 {
-                        self.put(enc::add_imm(X9, X9, lo, false));
-                    }
-                }
-            }
+            self.emit_add_off(X9, FP, stack_off);
             self.st(X9, inst);
+            return Ok(());
+        }
+        if name == b"blaze.va_start_aapcs64" {
+            if args.len() != 1 {
+                return Err(unsupported(inst, op, "`blaze.va_start_aapcs64` without one pointer argument"));
+            }
+            let Some(VaStart::Aapcs64 { stack_off, save_at, gr_offs, vr_offs }) = self.va_start else {
+                return Err(unsupported(inst, op, "`blaze.va_start_aapcs64` outside a Linux AAPCS64 C-variadic function"));
+            };
+            self.ld(X11, args.get(0));
+            self.emit_add_off(X9, FP, stack_off);
+            self.emit_add_off(X10, SP, save_at + 64);
+            self.put(enc::stp_off(X9, X10, X11, 0));
+            self.emit_add_off(X9, SP, save_at + 192);
+            self.put(enc::stur(Size::X, X9, X11, 16));
+            self.emit_va_offs(X9, gr_offs);
+            self.emit_va_offs(X10, vr_offs);
+            self.put(enc::stp_w_off(X9, X10, X11, 24));
             return Ok(());
         }
         if args.len() != 1 {

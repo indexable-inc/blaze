@@ -339,6 +339,33 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 _ => {}
             }
         }
+        Template::PreferBstdBattery => match args.first() {
+            Some(Arg::Int(idx)) => {
+                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(*idx as usize) {
+                    Some(b) => {
+                        out.str("third-party crate `")
+                            .str(b.external_crate)
+                            .str("` can be replaced with audited built-in `")
+                            .str(b.bstd_path)
+                            .str("` (leaf `")
+                            .str(b.leaf_crate)
+                            .str("`): ")
+                            .str(b.note)
+                            .str(" — drops crates.io supply-chain risk without leaving `std`");
+                    }
+                    None => {
+                        out.str("third-party crate `")
+                            .str(range)
+                            .str("` can be replaced with an audited built-in `bstd` battery");
+                    }
+                }
+            }
+            _ => {
+                out.str("third-party crate `")
+                    .str(range)
+                    .str("` can be replaced with an audited built-in `bstd` battery");
+            }
+        },
         // A module rule's (rules.rs): its kind's words.
         module => match crate::rules::by_template(module) {
             Some(module) => crate::rules::show(module, range, args, out),

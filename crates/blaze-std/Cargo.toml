@@ -141,6 +141,12 @@ git = ["dep:blaze-git"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
 testing = ["blaze-core/testing", "blaze-own/testing"]
+# Explicit Bun-mode bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`):
+# exposes `bstd::bridge::StdHeap` (`impl core::alloc::Allocator` over `std::alloc::Global`)
+# and slice/buffer adapters so `std` projects can adopt audited `bstd::*` batteries
+# crate-by-crate without rewriting to `#![no_std]`. Off by default; never enabled in
+# `edition = "blaze-2026.11"` crates.
+std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
 # VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, IOSurface, libobjc and Foundation.
 video = [

@@ -112,6 +112,10 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::pointer_chasing_collection",
             "blaze::clone_in_loop",
             "blaze::indexed_slice_loop",
+            "blaze::zip_truncating",
+            "blaze::compile_in_loop",
+            "blaze::collect_then_iter",
+            "blaze::prefer_bstd_battery",
         ],
     ),
     (

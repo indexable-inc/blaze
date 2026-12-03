@@ -32,12 +32,12 @@ pub(crate) use progress::{
     write_short_path,
 };
 pub(crate) use sched::{
-    BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, INTERACTIVE_HAND_WAIT,
-    MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig, MultiSuiteDriver, MultiSuiteError,
-    MultiSuitePool, PER_WORKER_IN_FLIGHT, STEAL_LOW_WATER, SUITE_CODE_WAIT, SUITE_MOST_ASKS,
-    SUITE_MOST_KEPT, SuiteAsker, TieredJitDriver, TieredJitError, TieredJitPool,
-    TieredJitScheduler, WALK_END_WAIT, WALK_HAND_WAIT, WALK_RECV_SLICE, WORKER_SCRATCH,
-    item_home_worker,
+    BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, CachedLirTierDriver,
+    CachedLirTierPool, INTERACTIVE_HAND_WAIT, MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig,
+    MultiSuiteDriver, MultiSuiteError, MultiSuitePool, PER_WORKER_IN_FLIGHT, STEAL_LOW_WATER,
+    SUITE_CODE_WAIT, SUITE_MOST_ASKS, SUITE_MOST_KEPT, SuiteAsker, TieredJitDriver,
+    TieredJitError, TieredJitPool, TieredJitScheduler, WALK_END_WAIT, WALK_HAND_WAIT,
+    WALK_RECV_SLICE, WORKER_SCRATCH, item_home_worker,
 };
 pub(crate) use unified::{
     BLZLIR02_MAGIC, BlzlirBodyCache, CachedBlzlirEntry, CompiledOpt, DepBodyIrPool,
@@ -48,9 +48,9 @@ pub(crate) use unified::{
     snapshot_probe, try_make_unified, try_make_unified_with_cas,
 };
 pub(crate) use worker::{
-    CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec, RunCratesSource,
-    SUITE_WORKER_MOST_MAKERS, SerialMaker, SuiteFront, SuiteRequest, SuiteSource, TierUpOutcome,
-    TierUpWork, VerifyCandidate, WorkerEpochParts, WorkerInitError, WorkerSource,
+    CachedLirWork, CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec,
+    RunCratesSource, SUITE_WORKER_MOST_MAKERS, SerialMaker, SuiteFront, SuiteRequest, SuiteSource,
+    TierUpOutcome, TierUpWork, VerifyCandidate, WorkerEpochParts, WorkerInitError, WorkerSource,
     cross_walk_error, panicked_refusal,
 };
 
@@ -132,6 +132,7 @@ impl CodePool {
         blzlir_cache: Option<&'s BlzlirBodyCache>,
         machine: ExportLtoMachine,
         collect_sizes: bool,
+        wake_override: Option<blaze_own::Arc<bstd::procs::WakePipe, SharedAlloc<'static>>>,
         heap: &'static Heap,
     ) -> Result<TieredJitPool<'s, 'n, 't, S::Grant, S::PendingBatch>, TieredJitError>
     where
@@ -151,6 +152,40 @@ impl CodePool {
             blzlir_cache,
             machine,
             collect_sizes,
+            wake_override,
+            heap,
+        )
+    }
+
+    /// Spawns a zero-frontend Tier-1 opt pool (`FromCachedLir` only) over [`CachedLirTierDriver`]
+    /// so warm `Held::Today` runs with cached `BLZLIR02` never wake a cold front end.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "entry point for zero-frontend cached-LIR Tier-1 pool forwarding directly to CachedLirTierDriver::start"
+    )]
+    pub(crate) fn start_cached_lir_tier<'s, 'p, 't>(
+        cx: &'s Cx,
+        scope: &'s Scope<'p>,
+        clock: PoolClock<'s>,
+        worker_want: usize,
+        tier_arena: &'t Arena,
+        blzlir_cache: Option<&'s BlzlirBodyCache>,
+        machine: ExportLtoMachine,
+        wake: blaze_own::Arc<bstd::procs::WakePipe, SharedAlloc<'static>>,
+        heap: &'static Heap,
+    ) -> Result<CachedLirTierPool<'s, 't>, TieredJitError>
+    where
+        't: 's,
+    {
+        CachedLirTierDriver::start(
+            cx,
+            scope,
+            clock,
+            worker_want,
+            tier_arena,
+            blzlir_cache,
+            machine,
+            wake,
             heap,
         )
     }

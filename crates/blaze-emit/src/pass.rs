@@ -100,6 +100,17 @@ struct Patch {
     to: Label,
 }
 
+/// How a C-variadic function's `va_start` initializes its `VaList` (pass/target.rs).
+#[derive(Clone, Copy)]
+pub(super) enum VaStart {
+    /// Apple arm64 (`Os::MacOs`): `blaze.va_start() -> ptr` returns `fp + stack_off`.
+    Apple { stack_off: u32 },
+    /// Linux AAPCS64 (`Os::Linux`): `blaze.va_start_aapcs64(dst: ptr)` populates the 32-byte
+    /// `VaListInner` `{ stack, gr_top, vr_top, gr_offs, vr_offs }` from the prologue's 192-byte
+    /// register save area at `sp + save_at`.
+    Aapcs64 { stack_off: u32, save_at: u32, gr_offs: i32, vr_offs: i32 },
+}
+
 struct Pass<'a, 'c, A: Allocator> {
     view: View<'a>,
     scratch: blaze_own::Alloc<'c>,
@@ -159,10 +170,9 @@ struct Pass<'a, 'c, A: Allocator> {
     block: Block,
     /// The short fields still to be placed in reach, and the islands' rows (pass/reach.rs).
     far: reach::Far<'c>,
-    /// For a C-variadic fn definition on Apple arm64 (`Os::Mac`), the offset from `fp` to the
-    /// first stacked variadic argument (`16 + nsaa.end().next_multiple_of(8)`), read by
-    /// `blaze.va_start` (pass/target.rs). `None` for non-variadic functions.
-    va_start_offset: Option<u32>,
+    /// For a C-variadic fn definition, how `blaze.va_start` / `blaze.va_start_aapcs64`
+    /// initializes the trailing `VaList` (pass/target.rs). `None` for non-variadic functions.
+    va_start: Option<VaStart>,
 }
 
 /// Runs the pass (see [`crate::emit`]).
@@ -189,19 +199,26 @@ pub(crate) fn run<A: Allocator>(
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
     if !is_naked {
-        if is_variadic && isa.os != crate::Os::MacOs {
-            return Err(EmitError::Signature { why: variadic::VARIADIC_DEFINITION });
-        }
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
     }
 
     // The frame: lifetime-colored value cells (8/16/32 bytes by size class; 0 bytes for `Ty::NONE`),
-    // then lifetime-colored LIR stack slots at their alignment, then the staging words; `sp`
-    // aligned to the most any slot asks (pass/frame.rs).
+    // then lifetime-colored LIR stack slots at their alignment, optional 192-byte AAPCS64
+    // variadic register save area (`x0..x7` + `q0..q7`), then the staging words; `sp` aligned to
+    // the most any slot asks (pass/frame.rs).
     let cells = frame::layout_cells(view, scratch)?;
     let slots = frame::pack_slots(view, cells.end, scratch)?;
-    let staging_at = slots.end.next_multiple_of(8);
+    let va_save_at = if !is_naked && is_variadic && isa.os == crate::Os::Linux {
+        Some(slots.end.next_multiple_of(16))
+    } else {
+        None
+    };
+    let after_va = match va_save_at {
+        Some(at) => at + 192,
+        None => slots.end,
+    };
+    let staging_at = after_va.next_multiple_of(8);
     if staging_at >= FRAME_LIMIT {
         return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
     }
@@ -245,7 +262,7 @@ pub(crate) fn run<A: Allocator>(
         sole_switch_default,
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
-        va_start_offset: None,
+        va_start: None,
     };
 
     if is_naked {
@@ -289,6 +306,29 @@ pub(crate) fn run<A: Allocator>(
         pass.put(enc::lsl_imm(X16, X16, log2));
         pass.put(enc::add_imm(SP, X16, 0, false));
     }
+    // Linux AAPCS64 C-variadic definition: save incoming `x0..x7` (64 B) and `q0..q7` (128 B)
+    // before the parameter loop so `blaze.va_start_aapcs64` can point `gr_top`/`vr_top` at them.
+    if let Some(save_at) = va_save_at {
+        let off = save_at as u32;
+        let (hi, lo) = (off >> 12, off & 0xfff);
+        match hi {
+            0 => pass.put(enc::add_imm(X10, SP, lo, false)),
+            _ => {
+                pass.put(enc::add_imm(X10, SP, hi, true));
+                if lo != 0 {
+                    pass.put(enc::add_imm(X10, X10, lo, false));
+                }
+            }
+        }
+        pass.put(enc::stp_off(0, 1, X10, 0));
+        pass.put(enc::stp_off(2, 3, X10, 16));
+        pass.put(enc::stp_off(4, 5, X10, 32));
+        pass.put(enc::stp_off(6, 7, X10, 48));
+        pass.put(enc::stp_q_off(0, 1, X10, 4));
+        pass.put(enc::stp_q_off(2, 3, X10, 6));
+        pass.put(enc::stp_q_off(4, 5, X10, 8));
+        pass.put(enc::stp_q_off(6, 7, X10, 10));
+    }
     // The parameters arrive in x0..x7, their bits above the width unspecified; an `sret`
     // pointer in x8, a `byval` one as the next integer parameter.
     // A float in the next `v` register, an `i128` in an even pair (`Regs`); past the
@@ -328,7 +368,20 @@ pub(crate) fn run<A: Allocator>(
         }
     }
     if is_variadic {
-        pass.va_start_offset = Some(16 + nsaa.end().next_multiple_of(8));
+        let stack_off = 16 + nsaa.end().next_multiple_of(8);
+        pass.va_start = Some(match va_save_at {
+            Some(save_at) => {
+                let ngrn = regs.x.min(8) as i32;
+                let nsrn = regs.v.min(8) as i32;
+                VaStart::Aapcs64 {
+                    stack_off,
+                    save_at: save_at as u32,
+                    gr_offs: -((8 - ngrn) * 8),
+                    vr_offs: -((8 - nsrn) * 16),
+                }
+            }
+            None => VaStart::Apple { stack_off },
+        });
     }
 
     pass.unwind_begin()?;

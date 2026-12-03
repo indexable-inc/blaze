@@ -1,0 +1,27 @@
+use std::fs::read;
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::collections::HashMap;
+use std::vec::Vec;
+use std::string::String;
+use std::env::var;
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread::spawn;
+use std::time::Instant;
+use std::hash::RandomState;
+use std::hash::DefaultHasher;
+use std::fmt::format;
+use std::task::Wake;
+use crate::std::mem::swap;
+use crate::{std::mem::take};
+use core::ptr::null_mut;
+
+fn non_core(p: &std::path::Path) -> std::io::Result<std::time::Duration> {
+    let _ = std::env::var("HOME");
+    let _ = std::fmt::format(format_args!("{}", p.display()));
+    let _ = std::hash::DefaultHasher::new();
+    let _s: std::hash::RandomState = std::hash::RandomState::new();
+    Ok(std::time::Duration::from_secs(0))
+}

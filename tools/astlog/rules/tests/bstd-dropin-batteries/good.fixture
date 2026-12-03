@@ -1,0 +1,14 @@
+use bstd::search::memchr;
+use bstd::search::{memchr2, memrchr, memrchr3};
+use bstd::search::memmem::{find, Finder};
+use bstd::unicode::{is_xid_start, is_xid_continue};
+use bstd::digest::crc32c;
+
+fn demo(hay: &[u8], c: char) -> (Option<usize>, Option<usize>, bool, u32) {
+    let a = bstd::search::memchr2(b'a', b'b', hay);
+    let b = bstd::search::memmem::find(hay, b"hi");
+    let ok = bstd::unicode::is_xid_start(c);
+    let h = bstd::digest::crc32c_extend(bstd::digest::crc32c(hay), b"!");
+    let _ = (memchr(b'x', hay), memchr2(b'a', b'b', hay), memrchr(b'z', hay), memrchr3(1, 2, 3, hay), find(hay, b"y"), Finder::new(b"z"), is_xid_start(c), is_xid_continue(c), crc32c(hay));
+    (a, b, ok, h)
+}

@@ -32,6 +32,8 @@ use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 pub(crate) mod alloc_in_loop;
 pub(crate) mod capability_shadowed;
 pub(crate) mod clone_in_loop;
+pub(crate) mod collect_then_iter;
+pub(crate) mod compile_in_loop;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
 pub(crate) mod fmt_idiom;
@@ -43,12 +45,14 @@ pub(crate) mod parallel_buckets;
 pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
 pub(crate) mod pointer_chasing_collection;
+pub(crate) mod prefer_bstd_battery;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
 pub(crate) mod scope_track;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
+pub(crate) mod zip_truncating;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
 /// told apart by the finding's first argument ([`Sink::report`]).
@@ -75,7 +79,22 @@ pub(crate) const MODULES: &[&Module] = &[
     &pointer_chasing_collection::RULE,
     &clone_in_loop::RULE,
     &indexed_slice_loop::RULE,
+    &zip_truncating::RULE,
+    &compile_in_loop::RULE,
+    &collect_then_iter::RULE,
+    &prefer_bstd_battery::RULE,
 ];
+
+/// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
+const MODULE_RULES_MASK: u128 = {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < MODULES.len() {
+        mask |= 1u128 << (MODULES[i].rule as u16);
+        i += 1;
+    }
+    mask
+};
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
 /// it) and the words of its message, printed after the finding's text.
@@ -197,10 +216,13 @@ impl FileMarks {
 }
 
 /// What a module rule reads of one unit: the tokens of the one lex (whitespace and comments
-/// left out; a child item is one [`K::Hole`] token) and the unit's scope.
+/// left out; a child item is one [`K::Hole`] token), the precomputed O(1) delimiter match table,
+/// whether any `allow`/`expect` attribute occurred in the unit, and the unit's scope.
 pub(crate) struct View<'u> {
     pub(crate) text: &'u str,
     pub(crate) toks: &'u [Tok],
+    pub(crate) match_pos: &'u [u32],
+    pub(crate) saw_allow_attr: bool,
     pub(crate) scope: Scope,
 }
 
@@ -270,45 +292,27 @@ impl<'u> View<'u> {
         self.pair(i, b':', b':')
     }
 
-    /// The bracket that closes the one at `open` (`(`, `[`, `{`), holes passed over.
+    /// The bracket that closes the one at `open` (`(`, `[`, `{`), resolved in O(1) from
+    /// `match_pos` built during the single lex pass.
+    #[inline]
     pub(crate) fn closing(&self, open: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = open;
-        // Bounded: each turn moves `j` forward, to the last token at most.
-        while let Some(t) = self.toks.get(j) {
-            match t.k {
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
+        let tok = self.toks.get(open)?;
+        if !matches!(tok.k, K::P(b'(' | b'[' | b'{')) {
+            return None;
         }
-        None
+        let m = *self.match_pos.get(open)?;
+        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
     }
 
-    /// The bracket that opens the one that closes at `close`.
+    /// The bracket that opens the one that closes at `close`, resolved in O(1) from `match_pos`.
+    #[inline]
     pub(crate) fn opening(&self, close: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = close;
-        // Bounded: each turn moves `j` back, to the first token at most.
-        loop {
-            match self.toks.get(j)?.k {
-                K::P(b')' | b']' | b'}') => depth += 1,
-                K::P(b'(' | b'[' | b'{') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-            j = j.checked_sub(1)?;
+        let tok = self.toks.get(close)?;
+        if !matches!(tok.k, K::P(b')' | b']' | b'}')) {
+            return None;
         }
+        let m = *self.match_pos.get(close)?;
+        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
     }
 
     /// The contents of the plain string literal at `i` (`"text"`), when it holds no escape;
@@ -354,6 +358,11 @@ impl Sink<'_, '_> {
         self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::None });
     }
 
+    /// A finding carrying a typed `u32` payload (e.g. a registry row index) at `range`.
+    pub(crate) fn report_arg(&mut self, range: Span, arg: u32) {
+        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
+    }
+
     /// The same, with one mechanical fix: `edit` replaced by `text`.
     pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
         self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
@@ -362,18 +371,20 @@ impl Sink<'_, '_> {
 
 /// Runs only the rare residual module rules not fused into `Pass::walk` (`query-option` when
 /// `scope.query`, `raw-key-bytes` when `SAW_DIGEST`, `freestanding-bound` waits when
-/// `SAW_DURATION`) and records one cost entry per enabled module rule.
+/// `SAW_DURATION`) and records one cost entry per enabled module rule via O(popcnt) bitset scan.
 pub(crate) fn run_residual(
     rules: &crate::RuleSet,
-    saw: u32,
+    saw: u64,
     view: &View<'_>,
     cands: &mut blaze_own::AVec<'_, Cand>,
     cost: &mut crate::Cost,
 ) {
-    for module in MODULES {
-        if rules.runs(module.rule) {
-            cost.add(module.rule);
-        }
+    let mut enabled_mods = rules.enabled_bits() & MODULE_RULES_MASK;
+    // Bounded: one turn per enabled module rule (0 turns when none enabled).
+    while enabled_mods != 0 {
+        let bit = enabled_mods.trailing_zeros() as usize;
+        cost.0[bit - 1] = cost.0[bit - 1].saturating_add(1);
+        enabled_mods &= enabled_mods - 1;
     }
     if view.scope.query && rules.runs(Rule::QueryOption) {
         let mut sink = Sink { cands, template: Template::QueryOption };
@@ -386,35 +397,6 @@ pub(crate) fn run_residual(
     if (saw & crate::sequences::SAW_DURATION) != 0 && rules.runs(Rule::FreestandingBound) {
         let mut sink = Sink { cands, template: Template::FreestandingBound };
         freestanding_bound::check_waits(view, &mut sink);
-    }
-    if (saw & crate::sequences::SAW_SHARED_LOCK) != 0 && rules.runs(Rule::SharedLock) {
-        let mut sink = Sink { cands, template: Template::SharedLock };
-        shared_lock::check(view, &mut sink);
-    }
-    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_ALLOC_LOOP))
-        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_ALLOC_LOOP)
-        && rules.runs(Rule::AllocInLoop)
-    {
-        let mut sink = Sink { cands, template: Template::AllocInLoop };
-        alloc_in_loop::check(view, &mut sink);
-    }
-    if (saw & crate::sequences::SAW_POINTER_CHASE) != 0 && rules.runs(Rule::PointerChasingCollection) {
-        let mut sink = Sink { cands, template: Template::PointerChasingCollection };
-        pointer_chasing_collection::check(view, &mut sink);
-    }
-    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_CLONE))
-        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_CLONE)
-        && rules.runs(Rule::CloneInLoop)
-    {
-        let mut sink = Sink { cands, template: Template::CloneInLoop };
-        clone_in_loop::check(view, &mut sink);
-    }
-    if (saw & (crate::sequences::SAW_LOOP | crate::sequences::SAW_LEN))
-        == (crate::sequences::SAW_LOOP | crate::sequences::SAW_LEN)
-        && rules.runs(Rule::IndexedSliceLoop)
-    {
-        let mut sink = Sink { cands, template: Template::IndexedSliceLoop };
-        indexed_slice_loop::check(view, &mut sink);
     }
 }
 
@@ -430,6 +412,9 @@ pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, ar
 
 /// The kind name of a module rule's finding, from its first argument.
 pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
+    if template == Template::PreferBstdBattery {
+        return Some("prefer-bstd-battery");
+    }
     let module = by_template(template)?;
     match args.first() {
         Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),

@@ -1,0 +1,14 @@
+use memchr::memchr;
+use memchr::{memchr2, memrchr, memrchr3};
+use memchr::memmem::{find, Finder};
+use unicode_ident::{is_xid_start, is_xid_continue};
+use crc32c::crc32c;
+
+fn demo(hay: &[u8], c: char) -> (Option<usize>, Option<usize>, bool, u32) {
+    let a = memchr::memchr2(b'a', b'b', hay);
+    let b = memchr::memmem::find(hay, b"hi");
+    let ok = unicode_ident::is_xid_start(c);
+    let h = crc32c::crc32c_append(crc32c::crc32c(hay), b"!");
+    let _ = (memchr(b'x', hay), memchr2(b'a', b'b', hay), memrchr(b'z', hay), memrchr3(1, 2, 3, hay), find(hay, b"y"), Finder::new(b"z"), is_xid_start(c), is_xid_continue(c), crc32c(hay));
+    (a, b, ok, h)
+}

@@ -16,32 +16,10 @@
 //! Respects `#[allow(blaze::linear_in_loop)]`, `#[expect(blaze::linear_in_loop)]`, and inner
 //! `#![allow(blaze::linear_in_loop)]` / `#![expect(blaze::linear_in_loop)]` attributes.
 
-use crate::engine::{Cand, K, Pass, Plan, Tok};
+use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
+use crate::rules::{View, scope_track::is_locally_allowed};
+use crate::sequences::{W_FN, W_FOR, W_LET, W_MUT, W_UNIQ};
 use crate::{Rule, Span, Template};
-
-/// Maximum tracked `{` brace nesting depth without heap allocation.
-const MAX_BLOCK_DEPTH: usize = 128;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    /// Any non-loop, non-item block (`if`, `match`, closure block, plain block).
-    Normal,
-    /// A `for`, `while`, or `loop` body `{ .. }`.
-    LoopBody,
-    /// A nested item body (`fn`, `impl`, `trait`, `mod`) that resets `loop_depth` so
-    /// whole-file linting matches item-by-item linting with holes.
-    ItemBoundary { saved_loops: u32, saved_fn_start: usize },
-}
-
-#[derive(Clone, Copy)]
-struct BlockFrame {
-    kind: FrameKind,
-    allow_inside: bool,
-}
-
-impl BlockFrame {
-    const EMPTY: BlockFrame = BlockFrame { kind: FrameKind::Normal, allow_inside: false };
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalKind {
@@ -63,11 +41,6 @@ fn tok_str<'u>(text: &'u str, tok: Tok) -> &'u str {
 }
 
 #[inline]
-fn is_ident(text: &str, tok: Tok, want: &str) -> bool {
-    tok.k == K::Ident && tok_str(text, tok) == want
-}
-
-#[inline]
 fn is_punct(tok: Tok, ch: u8) -> bool {
     tok.k == K::P(ch)
 }
@@ -80,56 +53,49 @@ fn is_double_colon(toks: &[Tok], at: usize) -> bool {
     }
 }
 
-/// True when `toks[i]` immediately follows a single `.` (not `..`).
+/// O(1) matching delimiter lookup via precomputed `match_pos`.
 #[inline]
-fn is_method_at(toks: &[Tok], i: usize) -> bool {
-    match i.checked_sub(1).and_then(|p| toks.get(p)) {
-        Some(dot) if is_punct(*dot, b'.') => {
-            !i.checked_sub(2).and_then(|p| toks.get(p)).is_some_and(|t| is_punct(*t, b'.') && t.end == dot.start)
-        }
-        _ => false,
-    }
+fn match_delim(match_pos: &[u32], idx: usize) -> Option<usize> {
+    let m = *match_pos.get(idx)?;
+    (m != NO_MATCH_POS).then_some(m as usize)
 }
 
-/// Finds the matching closer for `toks[open]` (`(`, `[`, or `{`).
-fn matching_close(toks: &[Tok], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
-    let mut depth = 0u32;
-    let mut i = open;
-    // Bounded: advances by 1 each iteration up to `toks.len()`.
-    while let Some(t) = toks.get(i) {
-        if is_punct(*t, open_ch) {
-            depth = depth.saturating_add(1);
-        } else if is_punct(*t, close_ch) {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
+/// Walks backwards from `at`, jumping closed `{...}` blocks in O(1) via `match_pos`, to locate
+/// the enclosing `fn` keyword token index (or `0` at top level).
+fn enclosing_fn_start(toks: &[Tok], match_pos: &[u32], at: usize) -> usize {
+    let mut j = at;
+    // Bounded: `j` strictly decreases each step.
+    while j > 0 {
+        j -= 1;
+        let tok = toks[j];
+        match tok.k {
+            K::P(b'}') => {
+                if let Some(open) = match_delim(match_pos, j) {
+                    j = open;
+                }
             }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Finds the matching opener backwards from `toks[close]` (`]`).
-fn matching_open_back(toks: &[Tok], close: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
-    let mut depth = 0u32;
-    let mut i = close;
-    // Bounded: `i` strictly decreases on each step down to 0.
-    loop {
-        let tok = *toks.get(i)?;
-        if is_punct(tok, close_ch) {
-            depth = depth.saturating_add(1);
-        } else if is_punct(tok, open_ch) {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
+            K::P(b'{') => {
+                let lo = j.saturating_sub(32);
+                let mut k = j;
+                while k > lo {
+                    k -= 1;
+                    let t = toks[k];
+                    if t.k == K::Ident
+                        && t.word() == W_FN
+                        && !t.after_dot()
+                        && toks.get(k + 1).is_some_and(|n| matches!(n.k, K::Ident | K::Raw))
+                    {
+                        return k;
+                    }
+                    if is_punct(t, b';') || is_punct(t, b'{') || is_punct(t, b'}') {
+                        break;
+                    }
+                }
             }
+            _ => {}
         }
-        if i == 0 {
-            return None;
-        }
-        i -= 1;
     }
+    0
 }
 
 /// True when an integer literal token denotes `0` (e.g. `0`, `0usize`, `0_usize`, `0_u32`).
@@ -156,12 +122,12 @@ fn is_zero_int_lit(s: &str) -> bool {
 
 /// True when `toks[i]` (where `toks[i - 1]` is `.`) is invoked on an inline array literal
 /// `[a, b, c].iter()...`, which has compile-time constant length `O(1)`.
-fn receiver_is_array_literal(text: &str, toks: &[Tok], dot_idx: usize) -> bool {
+fn receiver_is_array_literal(text: &str, toks: &[Tok], match_pos: &[u32], dot_idx: usize) -> bool {
     let Some(close_bracket) = dot_idx.checked_sub(1) else { return false };
     if !toks.get(close_bracket).is_some_and(|t| is_punct(*t, b']')) {
         return false;
     }
-    let Some(open_bracket) = matching_open_back(toks, close_bracket, b'[', b']') else {
+    let Some(open_bracket) = match_delim(match_pos, close_bracket) else {
         return false;
     };
     let Some(prev_idx) = open_bracket.checked_sub(1) else {
@@ -219,13 +185,13 @@ fn is_map_or_set_type_name(name: &str) -> bool {
 }
 
 /// Classifies a type syntax starting at `at` (after `:` in a `let` or parameter).
-fn classify_type_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
+fn classify_type_at(text: &str, toks: &[Tok], match_pos: &[u32], mut at: usize) -> LocalKind {
     // Strip leading `&`, optional lifetime, and `mut`/`uniq`.
     // Bounded: advances `at` monotonically up to `toks.len()`.
     while let Some(&t) = toks.get(at) {
         if is_punct(t, b'&') || t.k == K::Life {
             at += 1;
-        } else if t.k == K::Ident && matches!(tok_str(text, t), "mut" | "uniq") {
+        } else if t.k == K::Ident && matches!(t.word(), W_MUT | W_UNIQ) {
             at += 1;
         } else {
             break;
@@ -234,7 +200,7 @@ fn classify_type_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
     let Some(&first) = toks.get(at) else { return LocalKind::Other };
     // Unsized slice `[T]` (no top-level `;` inside `[..]` — fixed arrays `[T; N]` are O(1) constant size).
     if is_punct(first, b'[') {
-        if let Some(close) = matching_close(toks, at, b'[', b']') {
+        if let Some(close) = match_delim(match_pos, at) {
             let mut k = at + 1;
             let mut depth = 0u32;
             // Bounded: walks tokens inside `[..]`.
@@ -330,23 +296,31 @@ fn classify_init_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
 
 /// Classifies local variable `name` by scanning its bindings in `from..to` (the enclosing `fn`).
 /// Returns `Some(kind)` only when at least one binding declares `kind` and no binding disagrees.
-fn classify_local(text: &str, toks: &[Tok], name: &str, from: usize, to: usize) -> Option<LocalKind> {
+fn classify_local(
+    text: &str,
+    toks: &[Tok],
+    match_pos: &[u32],
+    name: &str,
+    from: usize,
+    to: usize,
+) -> Option<LocalKind> {
+    let name_len = name.len() as u32;
     let mut agreed: Option<LocalKind> = None;
     let mut k = from;
     // Bounded: advances `k` by 1 each iteration up to `to`.
     while k < to {
         let Some(&tok) = toks.get(k) else { break };
-        if is_ident(text, tok, name) {
+        if tok.k == K::Ident && tok.end - tok.start == name_len && tok_str(text, tok) == name {
             let prev = k.checked_sub(1).and_then(|p| toks.get(p)).copied();
             let prev2 = k.checked_sub(2).and_then(|p| toks.get(p)).copied();
             let next = toks.get(k + 1).copied();
             let typed = next.is_some_and(|c| is_punct(c, b':')) && !is_double_colon(toks, k + 1);
-            let after_let = prev.is_some_and(|p| is_ident(text, p, "let"))
-                || (prev.is_some_and(|p| is_ident(text, p, "mut")) && prev2.is_some_and(|p| is_ident(text, p, "let")));
+            let after_let = prev.is_some_and(|p| p.word() == W_LET)
+                || (prev.is_some_and(|p| p.word() == W_MUT) && prev2.is_some_and(|p| p.word() == W_LET));
             let param_open = |t: Option<Tok>| t.is_some_and(|p| is_punct(p, b'(') || is_punct(p, b','));
-            let param = typed && (param_open(prev) || (prev.is_some_and(|p| is_ident(text, p, "mut")) && param_open(prev2)));
+            let param = typed && (param_open(prev) || (prev.is_some_and(|p| p.word() == W_MUT) && param_open(prev2)));
             let closure = prev.is_some_and(|p| is_punct(p, b'|')) || next.is_some_and(|c| is_punct(c, b'|'));
-            let bound = prev.is_some_and(|p| is_ident(text, p, "for"))
+            let bound = prev.is_some_and(|p| p.word() == W_FOR)
                 || next.is_some_and(|c| is_punct(c, b'@'))
                 || (prev.is_some_and(|p| is_punct(p, b'('))
                     && next.is_some_and(|c| is_punct(c, b')'))
@@ -354,14 +328,14 @@ fn classify_local(text: &str, toks: &[Tok], name: &str, from: usize, to: usize) 
 
             let says = if after_let {
                 if typed {
-                    Some(classify_type_at(text, toks, k + 2))
+                    Some(classify_type_at(text, toks, match_pos, k + 2))
                 } else if next.is_some_and(|c| is_punct(c, b'=')) {
                     Some(classify_init_at(text, toks, k + 2))
                 } else {
                     Some(LocalKind::Other)
                 }
             } else if param {
-                Some(classify_type_at(text, toks, k + 2))
+                Some(classify_type_at(text, toks, match_pos, k + 2))
             } else if closure || bound {
                 Some(LocalKind::Other)
             } else {
@@ -383,386 +357,47 @@ fn classify_local(text: &str, toks: &[Tok], name: &str, from: usize, to: usize) 
     agreed
 }
 
-/// Checks if an attribute token slice `toks[open_bracket + 1 .. close_bracket]` contains
-/// `allow(..)` or `expect(..)` naming `blaze::linear_in_loop` (or `linear_in_loop` /
-/// `blaze::general`).
-fn attr_allows_linear_in_loop(text: &str, toks: &[Tok], open_bracket: usize, close_bracket: usize) -> bool {
-    let mut k = open_bracket + 1;
-    // Bounded: advances `k` up to `close_bracket`.
-    while k < close_bracket {
-        let Some(&t) = toks.get(k) else { break };
-        if t.k == K::Ident
-            && matches!(tok_str(text, t), "allow" | "expect")
-            && toks.get(k + 1).is_some_and(|n| is_punct(*n, b'('))
-        {
-            if let Some(end_paren) = matching_close(toks, k + 1, b'(', b')') {
-                let limit = end_paren.min(close_bracket);
-                let mut j = k + 2;
-                // Bounded: walks tokens inside `allow(..)` / `expect(..)`.
-                while j < limit {
-                    if let Some(&tj) = toks.get(j) {
-                        if is_ident(text, tj, "linear_in_loop") {
-                            let preceded_by_colons = j >= 2 && is_double_colon(toks, j - 2);
-                            if !preceded_by_colons
-                                || (j >= 3 && toks.get(j - 3).is_some_and(|b| is_ident(text, *b, "blaze")))
-                            {
-                                return true;
-                            }
-                        } else if is_ident(text, tj, "general")
-                            && j >= 3
-                            && is_double_colon(toks, j - 2)
-                            && toks.get(j - 3).is_some_and(|b| is_ident(text, *b, "blaze"))
-                        {
-                            return true;
-                        }
-                    }
-                    j += 1;
-                }
-                k = end_paren + 1;
-                continue;
-            }
-        }
-        k += 1;
-    }
-    false
-}
-
-/// Computes the inclusive last token index covered by an outer attribute ending at `close_bracket`.
-fn annotated_end(text: &str, toks: &[Tok], mut at: usize) -> usize {
-    let len = toks.len();
-    // 1. Skip chained outer attributes `#[...]`.
-    // Bounded: advances `at` past each attribute.
-    while at < len && toks.get(at).is_some_and(|t| is_punct(*t, b'#')) {
-        if toks.get(at + 1).is_some_and(|t| is_punct(*t, b'[')) {
-            if let Some(close) = matching_close(toks, at + 1, b'[', b']') {
-                at = close + 1;
-                continue;
-            }
-        }
-        break;
-    }
-    // 2. Skip visibility, qualifiers, and loop labels (`'lbl:`).
-    // Bounded: advances `at` monotonically.
-    while let Some(&t) = toks.get(at) {
-        if t.k == K::Ident {
-            match tok_str(text, t) {
-                "pub" => {
-                    at += 1;
-                    if toks.get(at).is_some_and(|n| is_punct(*n, b'(')) {
-                        if let Some(c) = matching_close(toks, at, b'(', b')') {
-                            at = c + 1;
-                        }
-                    }
-                    continue;
-                }
-                "default" | "const" | "async" | "unsafe" => {
-                    at += 1;
-                    continue;
-                }
-                "extern" => {
-                    at += 1;
-                    if toks.get(at).is_some_and(|n| n.k == K::Lit) {
-                        at += 1;
-                    }
-                    continue;
-                }
-                _ => break,
-            }
-        } else if t.k == K::Life
-            && toks.get(at + 1).is_some_and(|n| is_punct(*n, b':'))
-            && !is_double_colon(toks, at + 1)
-        {
-            at += 2;
-            continue;
-        }
-        break;
-    }
-
-    let Some(&lead) = toks.get(at) else { return at };
-    if is_punct(lead, b'{') {
-        return matching_close(toks, at, b'{', b'}').unwrap_or(len.saturating_sub(1));
-    }
-
-    let is_block_item = lead.k == K::Ident
-        && matches!(tok_str(text, lead), "fn" | "impl" | "trait" | "mod" | "for" | "while" | "loop" | "match" | "if");
-    let is_if = is_ident(text, lead, "if");
-
-    if is_block_item {
-        let mut p = at + 1;
-        let mut group = 0u32;
-        // Bounded: advances `p` up to `len`.
-        while let Some(&t) = toks.get(p) {
-            if is_punct(t, b'(') || is_punct(t, b'[') {
-                group = group.saturating_add(1);
-            } else if is_punct(t, b')') || is_punct(t, b']') {
-                group = group.saturating_sub(1);
-            } else if group == 0 && is_punct(t, b';') {
-                return p;
-            } else if group == 0 && is_punct(t, b'{') {
-                let mut end = matching_close(toks, p, b'{', b'}').unwrap_or(len.saturating_sub(1));
-                if is_if {
-                    // Follow chained `else { .. }` / `else if .. { .. }`.
-                    // Bounded: advances `end` strictly forward each turn.
-                    while toks.get(end + 1).is_some_and(|n| is_ident(text, *n, "else")) {
-                        let mut q = end + 2;
-                        let mut g = 0u32;
-                        let mut next_end = None;
-                        while let Some(&tq) = toks.get(q) {
-                            if is_punct(tq, b'(') || is_punct(tq, b'[') {
-                                g = g.saturating_add(1);
-                            } else if is_punct(tq, b')') || is_punct(tq, b']') {
-                                g = g.saturating_sub(1);
-                            } else if g == 0 && is_punct(tq, b'{') {
-                                next_end = Some(matching_close(toks, q, b'{', b'}').unwrap_or(len.saturating_sub(1)));
-                                break;
-                            }
-                            q += 1;
-                        }
-                        match next_end {
-                            Some(e) if e > end => end = e,
-                            _ => break,
-                        }
-                    }
-                }
-                return end;
-            }
-            p += 1;
-        }
-        return len.saturating_sub(1);
-    }
-
-    // Statement or expression: scan to `;`, `,`, or unmatched closing delimiter at depth 0.
-    let mut p = at;
-    let mut depth = 0u32;
-    // Bounded: advances `p` up to `len`.
-    while let Some(&t) = toks.get(p) {
-        if is_punct(t, b'(') || is_punct(t, b'[') || is_punct(t, b'{') {
-            depth = depth.saturating_add(1);
-        } else if is_punct(t, b')') || is_punct(t, b']') || is_punct(t, b'}') {
-            if depth == 0 {
-                return p.saturating_sub(1);
-            }
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && is_punct(t, b';') {
-            return p;
-        } else if depth == 0 && is_punct(t, b',') {
-            return p.saturating_sub(1);
-        }
-        p += 1;
-    }
-    len.saturating_sub(1)
-}
-
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Rule [`Rule::LinearInLoop`] (`blaze::linear_in_loop`): flags `O(N)` collection shifts and
     /// linear scans executed inside `for`, `while`, or `loop` bodies.
+    ///
+    /// Uses lex-time `TF_IN_LOOP` / `TF_AFTER_DOT` / `TF_IN_ATTR` flags + O(1) `match_pos` +
+    /// shared `is_locally_allowed` so non-method / non-loop tokens take a single bit test.
     pub(crate) fn linear_in_loop_pass(&mut self) {
         let len = self.toks.len();
-        let mut stack = [BlockFrame::EMPTY; MAX_BLOCK_DEPTH];
-        let mut depth = 0usize;
-        let mut loop_depth = 0u32;
-        let mut allow_block_depth = 0u32;
-        let mut allow_until_tok = 0usize;
-        let mut has_allow_until = false;
-
-        // Current enclosing `fn` start token index (for local type lookups).
-        let mut cur_fn_start = 0usize;
-        // Pending item header (`fn`, `impl`, `trait`, `mod`) waiting for its opening `{` or `;`.
-        let mut pending_item: Option<usize> = None;
-        let mut item_group_depth = 0u32;
-        let mut in_impl_header = false;
-        let mut impl_group_depth = 0u32;
-
-        // Pending loop header (`for`, `while`, `loop`) waiting for its body `{`.
-        let mut pending_loop_brace = false;
-        let mut in_while_cond = false;
-        let mut loop_group_depth = 0u32;
-
         let mut i = 0usize;
         // Bounded: `i` advances by at least 1 each iteration up to `len`.
         while i < len {
-            let Some(&tok) = self.toks.get(i) else { break };
-
-            // Attributes: `#![allow(blaze::linear_in_loop)]` / `#[allow(blaze::linear_in_loop)]`.
-            if is_punct(tok, b'#') {
-                let inner = self.toks.get(i + 1).is_some_and(|t| is_punct(*t, b'!'));
-                let open_at = if inner { i + 2 } else { i + 1 };
-                if self.toks.get(open_at).is_some_and(|t| is_punct(*t, b'[')) {
-                    if let Some(close) = matching_close(self.toks, open_at, b'[', b']') {
-                        if attr_allows_linear_in_loop(self.text, self.toks, open_at, close) {
-                            if inner {
-                                if depth == 0 {
-                                    // Crate/file/unit-level `#![allow(blaze::linear_in_loop)]`.
-                                    return;
-                                }
-                                if let Some(top) = depth.checked_sub(1).and_then(|idx| stack.get_mut(idx)) {
-                                    if !top.allow_inside {
-                                        top.allow_inside = true;
-                                        allow_block_depth = allow_block_depth.saturating_add(1);
-                                    }
-                                }
-                            } else {
-                                let end = annotated_end(self.text, self.toks, close + 1);
-                                if !has_allow_until || end > allow_until_tok {
-                                    allow_until_tok = end;
-                                    has_allow_until = true;
-                                }
-                            }
-                        }
-                        i = close + 1;
-                        continue;
-                    }
+            let tok = self.toks[i];
+            if tok.k == K::Ident && tok.in_loop() && tok.after_dot() && !tok.in_attr() {
+                let w = tok_str(self.text, tok);
+                if let Some(advance_to) = self.check_linear_method(i, tok, w) {
+                    i = advance_to;
+                    continue;
                 }
-            }
-
-            match tok.k {
-                K::P(b'(' | b'[') => {
-                    if pending_item.is_some() {
-                        item_group_depth = item_group_depth.saturating_add(1);
-                    }
-                    if in_impl_header {
-                        impl_group_depth = impl_group_depth.saturating_add(1);
-                    }
-                    if pending_loop_brace {
-                        loop_group_depth = loop_group_depth.saturating_add(1);
-                    }
-                }
-                K::P(b')' | b']') => {
-                    if pending_item.is_some() {
-                        item_group_depth = item_group_depth.saturating_sub(1);
-                    }
-                    if in_impl_header {
-                        impl_group_depth = impl_group_depth.saturating_sub(1);
-                    }
-                    if pending_loop_brace {
-                        loop_group_depth = loop_group_depth.saturating_sub(1);
-                    }
-                }
-                K::P(b';') => {
-                    if pending_item.is_some() && item_group_depth == 0 {
-                        pending_item = None;
-                    }
-                    if in_impl_header && impl_group_depth == 0 {
-                        in_impl_header = false;
-                    }
-                    if pending_loop_brace && loop_group_depth == 0 {
-                        pending_loop_brace = false;
-                        in_while_cond = false;
-                    }
-                }
-                K::P(b'{') => {
-                    let kind = if let Some(fn_at) = pending_item.filter(|_| item_group_depth == 0) {
-                        pending_item = None;
-                        in_impl_header = false;
-                        impl_group_depth = 0;
-                        let saved_loops = loop_depth;
-                        let saved_fn_start = cur_fn_start;
-                        loop_depth = 0;
-                        cur_fn_start = fn_at;
-                        FrameKind::ItemBoundary { saved_loops, saved_fn_start }
-                    } else if pending_loop_brace && loop_group_depth == 0 {
-                        pending_loop_brace = false;
-                        in_while_cond = false;
-                        loop_depth = loop_depth.saturating_add(1);
-                        FrameKind::LoopBody
-                    } else {
-                        if in_impl_header && impl_group_depth == 0 {
-                            in_impl_header = false;
-                        }
-                        FrameKind::Normal
-                    };
-                    if let Some(slot) = stack.get_mut(depth) {
-                        *slot = BlockFrame { kind, allow_inside: false };
-                    }
-                    depth = depth.saturating_add(1);
-                }
-                K::P(b'}') => {
-                    if depth > 0 {
-                        depth -= 1;
-                        if let Some(&frame) = stack.get(depth) {
-                            if frame.allow_inside {
-                                allow_block_depth = allow_block_depth.saturating_sub(1);
-                            }
-                            match frame.kind {
-                                FrameKind::LoopBody => {
-                                    loop_depth = loop_depth.saturating_sub(1);
-                                }
-                                FrameKind::ItemBoundary { saved_loops, saved_fn_start } => {
-                                    loop_depth = saved_loops;
-                                    cur_fn_start = saved_fn_start;
-                                }
-                                FrameKind::Normal => {}
-                            }
-                        }
-                    }
-                }
-                K::Ident => {
-                    let w = tok_str(self.text, tok);
-                    // Track item headers (`fn`, `impl`, `trait`, `mod`) for `whole == split`
-                    // and to distinguish `impl Trait for Type` from `for` loops.
-                    if !is_method_at(self.toks, i) {
-                        match w {
-                            "fn" => {
-                                // Only real `fn name` items, not `fn(...)` function pointer types.
-                                if self.toks.get(i + 1).is_some_and(|n| matches!(n.k, K::Ident | K::Raw)) {
-                                    pending_item = Some(i);
-                                    item_group_depth = 0;
-                                }
-                            }
-                            "impl" => {
-                                pending_item = Some(i);
-                                item_group_depth = 0;
-                                in_impl_header = true;
-                                impl_group_depth = 0;
-                            }
-                            "trait" | "mod" => {
-                                if self.toks.get(i + 1).is_some_and(|n| matches!(n.k, K::Ident | K::Raw)) {
-                                    pending_item = Some(i);
-                                    item_group_depth = 0;
-                                }
-                            }
-                            "for" => {
-                                let is_hrtb = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'<'));
-                                let is_comptime = self.toks.get(i + 1).is_some_and(|n| is_ident(self.text, *n, "const"));
-                                if !in_impl_header && !is_hrtb && !is_comptime {
-                                    pending_loop_brace = true;
-                                    in_while_cond = false;
-                                    loop_group_depth = 0;
-                                }
-                            }
-                            "while" => {
-                                pending_loop_brace = true;
-                                in_while_cond = true;
-                                loop_group_depth = 0;
-                            }
-                            "loop" => {
-                                if self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'{')) {
-                                    pending_loop_brace = true;
-                                    in_while_cond = false;
-                                    loop_group_depth = 0;
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if (loop_depth > 0 || in_while_cond)
-                        && allow_block_depth == 0
-                        && !(has_allow_until && i <= allow_until_tok)
-                    {
-                        if let Some(advance_to) = self.check_linear_method(i, tok, w, cur_fn_start) {
-                            i = advance_to;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
             }
             i += 1;
         }
     }
 
+    #[inline]
+    fn linear_in_loop_allowed(&self, i: usize) -> bool {
+        if !self.saw_allow_attr {
+            return false;
+        }
+        let view = View {
+            text: self.text,
+            toks: self.toks,
+            match_pos: self.match_pos,
+            saw_allow_attr: self.saw_allow_attr,
+            scope: self.scope,
+        };
+        is_locally_allowed(&view, i, "linear_in_loop")
+    }
+
     /// Checks a method call token `tok` (`w`, preceded by a single `.`) inside a loop.
     /// Returns `Some(next_i)` when a multi-segment chain was matched so the caller skips past it.
-    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str, cur_fn_start: usize) -> Option<usize> {
+    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str) -> Option<usize> {
         let dot_idx = i.checked_sub(1)?;
         let dot = *self.toks.get(dot_idx)?;
         let next_open = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('));
@@ -770,6 +405,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         match w {
             // Unambiguous O(N) shift methods on contiguous Blaze collections.
             "insert_shift" | "remove_shift" | "insert_slice_shift" | "try_insert_slice_shift" if next_open => {
+                if self.linear_in_loop_allowed(i) {
+                    return None;
+                }
                 self.cost.add(Rule::LinearInLoop);
                 self.cands.push(Cand {
                     template: Template::LinearShiftInLoop,
@@ -784,7 +422,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let arg0 = *self.toks.get(i + 2)?;
                 let comma = *self.toks.get(i + 3)?;
                 if arg0.k == K::Int && is_punct(comma, b',') && is_zero_int_lit(tok_str(self.text, arg0)) {
-                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) {
+                    let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
+                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) || self.linear_in_loop_allowed(i) {
                         return None;
                     }
                     self.cost.add(Rule::LinearInLoop);
@@ -802,7 +441,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 let arg0 = *self.toks.get(i + 2)?;
                 let close = *self.toks.get(i + 3)?;
                 if arg0.k == K::Int && is_punct(close, b')') && is_zero_int_lit(tok_str(self.text, arg0)) {
-                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) {
+                    let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
+                    if self.receiver_is_map_or_set(dot_idx, cur_fn_start) || self.linear_in_loop_allowed(i) {
                         return None;
                     }
                     self.cost.add(Rule::LinearInLoop);
@@ -823,7 +463,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 {
                     return None;
                 }
-                if receiver_is_array_literal(self.text, self.toks, dot_idx) {
+                if receiver_is_array_literal(self.text, self.toks, self.match_pos, dot_idx) {
                     return None;
                 }
                 let m1 = *self.toks.get(i + 4)?;
@@ -834,6 +474,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if matches!(m1_name, "any" | "find" | "position" | "rposition")
                     && self.toks.get(i + 5).is_some_and(|t| is_punct(*t, b'('))
                 {
+                    if self.linear_in_loop_allowed(i) {
+                        return Some(i + 5);
+                    }
                     self.cost.add(Rule::LinearInLoop);
                     self.cands.push(Cand {
                         template: Template::LinearScanInLoop,
@@ -853,6 +496,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         && matches!(tok_str(self.text, m2), "find" | "position" | "any")
                         && self.toks.get(i + 9).is_some_and(|t| is_punct(*t, b'('))
                     {
+                        if self.linear_in_loop_allowed(i) {
+                            return Some(i + 9);
+                        }
                         self.cost.add(Rule::LinearInLoop);
                         self.cands.push(Cand {
                             template: Template::LinearScanInLoop,
@@ -867,6 +513,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             // Blaze-own's explicit linear scan `.scan_for(..)`.
             "scan_for" if next_open => {
+                if self.linear_in_loop_allowed(i) {
+                    return None;
+                }
                 self.cost.add(Rule::LinearInLoop);
                 self.cands.push(Cand {
                     template: Template::LinearScanInLoop,
@@ -878,7 +527,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             // `.contains(..)` ONLY when the receiver is provably a local Vec/slice (never Map/Set/unknown).
             "contains" if next_open => {
-                if self.receiver_is_proven_linear_seq(dot_idx, cur_fn_start) {
+                let cur_fn_start = enclosing_fn_start(self.toks, self.match_pos, i);
+                if self.receiver_is_proven_linear_seq(dot_idx, cur_fn_start) && !self.linear_in_loop_allowed(i) {
                     self.cost.add(Rule::LinearInLoop);
                     self.cands.push(Cand {
                         template: Template::LinearScanInLoop,
@@ -902,14 +552,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return false;
         }
         // Only bare locals/params (not field accesses `self.set.contains` or path segments).
-        if recv_idx > 0 && self.toks.get(recv_idx - 1).is_some_and(|p| is_punct(*p, b'.')) {
-            return false;
-        }
-        if recv_idx >= 2 && is_double_colon(self.toks, recv_idx - 2) {
+        if recv.after_dot() || recv.after_colons() {
             return false;
         }
         let name = tok_str(self.text, recv);
-        classify_local(self.text, self.toks, name, cur_fn_start, recv_idx) == Some(LocalKind::LinearSeq)
+        classify_local(self.text, self.toks, self.match_pos, name, cur_fn_start, recv_idx) == Some(LocalKind::LinearSeq)
     }
 
     /// True when the receiver immediately before `dot_idx` is a known `Map`/`Set` (by local
@@ -921,10 +568,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return false;
         }
         let name = tok_str(self.text, recv);
-        let is_bare_local = !(recv_idx > 0 && self.toks.get(recv_idx - 1).is_some_and(|p| is_punct(*p, b'.')))
-            && !(recv_idx >= 2 && is_double_colon(self.toks, recv_idx - 2));
+        let is_bare_local = !recv.after_dot() && !recv.after_colons();
         if is_bare_local {
-            match classify_local(self.text, self.toks, name, cur_fn_start, recv_idx) {
+            match classify_local(self.text, self.toks, self.match_pos, name, cur_fn_start, recv_idx) {
                 Some(LocalKind::MapOrSet) => return true,
                 Some(LocalKind::LinearSeq) => return false,
                 _ => {}

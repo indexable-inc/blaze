@@ -651,4 +651,12 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::indexed_slice_loop", Warn, "detects manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices by `i` where `.iter()`, `.iter().enumerate()`, `.windows()`, `bstd::iter::zip_exact()`, or `eq_ignore_ascii_case()` eliminates per-element bounds checks, avoids silent truncation, and improves auto-vectorization")
         .externally_loaded(),
+    l("blaze::zip_truncating", Warn, "detects `.zip(...)` chained on `.iter()` / `.iter_mut()` / slices in non-test code where `bstd::iter::zip_exact` / `try_zip_exact` / `zip_exact_mut` eliminates silent truncation and per-element min-length checks")
+        .externally_loaded(),
+    l("blaze::compile_in_loop", Warn, "detects pattern or automaton compilation (`Pattern::new`, `Pattern::new_in`, `Regex::new`, `RegexSet::new`, `Glob::new`, `Finder::new`, `AhoCorasick::new`) inside a `for`/`while`/`loop` body where hoisting outside the loop avoids rebuilding the state machine every iteration")
+        .externally_loaded(),
+    l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
+        .externally_loaded(),
+    l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
+        .externally_loaded(),
 ];
