@@ -38,7 +38,6 @@ blaze-launch	1
 blaze-launcher	1
 blaze-lint	1
 blaze-lir	2
-blaze-llvm	1
 blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2

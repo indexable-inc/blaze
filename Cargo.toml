@@ -153,16 +153,6 @@ std-vendored-upstream = [
     "rustc_lexer",
 ]
 
-# The pinned LLVM (docs/contributing.md, "LLVM"): blaze fetches the release
-# pins/llvm.json names for the target, checks its sha256, unpacks it read-only
-# under its home and sets LLVM_SYS_231_PREFIX to it for these build scripts, over any value the
-# shell has. llvm-sys's (vendor/llvm-sys/pin.rs) links it; blaze-stencil's makes its stencils with
-# it when `llvm-stencils` is on (the wasm seed builds it without, and asks for no LLVM).
-[workspace.metadata.blaze.native.llvm]
-pin = "pins/llvm.json"
-env = "LLVM_SYS_231_PREFIX"
-packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
-
 # Audited build scripts and proc macros whose dependency closures use `unsafe` (memory-only syn/
 # proc-macro2 or native C/SIMD/producer build scripts). Every third-party entry is pinned to its
 # exact Cargo.lock version and scoped to its execution surface (`build-script` or `proc-macro`).
@@ -465,7 +455,6 @@ blaze-lex = { path = "crates/blaze-lex" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
-blaze-llvm = { path = "crates/blaze-llvm" }
 blaze-lower = { path = "crates/blaze-lower" }
 blaze-machine = { path = "crates/blaze-machine" }
 blaze-macro-run = { path = "crates/blaze-macro-run" }
