@@ -393,6 +393,9 @@ pub mod router;
 mod simtest;
 /// Bounded Google Snappy raw block and Snappy Framing Format compression (`crc32c` masked checksums).
 pub mod snappy;
+/// SOTA ping-pong copy-on-write `BlockVol` database substrate, end-to-end checksummed 4 KiB
+/// `CheckedPage` envelope, embedded `CowKv`, and Rule-43 crash/torn-write `SimBlockVol` DST.
+pub mod storage;
 /// Streams to an origin: `Streams`, from the host or a handler.
 pub mod streams;
 /// Everyday text transformations: case conversions, Unicode `slugify_in`, `natural_cmp`, `dedent_in`/`indent_in`, and ANSI/CJK `truncate_width_in`.
