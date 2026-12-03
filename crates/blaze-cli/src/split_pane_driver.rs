@@ -1,21 +1,24 @@
 //! Thin host OS driver for `blaze_screen::split_pane::SplitPane` (Rule 14: all layout,
-//! `< 150 ms` grace buffering, `DECSTBM` scroll-region management, and bottom dock rendering live
-//! in `blaze-screen`; all PTY/`TIOCSWINSZ`/`termios` syscalls live in `blaze-sys::tty`).
+//! `< 150 ms` grace buffering, `DECSTBM` scroll-region management, thermal theme rendering, and
+//! bottom dock formatting live in `blaze-screen`; all PTY/`TIOCSWINSZ`/CPU/process syscalls live
+//! in `blaze-sys`, Rule 87).
 //!
 //! When both stdout and stderr are live TTYs (and `NO_COLOR`, `CI`, `TERM=dumb`, and
 //! `BLAZE_UI=plain` are absent, and terminal size is at least `6×20`), [`SplitPaneDriver`]
 //! allocates a child PTY at the exact top-pane dimensions (`total_rows - dock_rows`), routes child
 //! stdout/stderr through it, multiplexes the non-blocking PTY master fd into `drive_tiered`'s
-//! `poll` loop, handles `SIGWINCH` resizes immediately via `TIOCSWINSZ`, and guarantees clean
-//! scrollback-preserving teardown on exit, `Ctrl-C`, error, or panic unwind via [`Drop`].
+//! `poll` loop, samples per-core CPU + child process footprint/CPU/I/O/threads on the ~100 ms
+//! tick (zero extra threads, zero subprocesses, < 50 µs/sample), handles `SIGWINCH` resizes
+//! immediately via `TIOCSWINSZ`, and guarantees clean scrollback-preserving teardown on exit,
+//! `Ctrl-C`, error, or panic unwind via [`Drop`].
 
 use core::fmt;
 use core::time::Duration;
 
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
-    ActiveWorkerSlots, Caps, JitTier, LEAVE_SPLIT_EMERGENCY, OUTPUT_RING_CAP, SplitMode, SplitPane,
-    SplitPaneOpts, SplitSink, split_pane_allowed,
+    ActiveWorkerSlots, Caps, JitTier, LEAVE_SPLIT_EMERGENCY, OUTPUT_RING_CAP, RunTelemetry, SplitMode,
+    SplitPane, SplitPaneOpts, SplitSink, Theme, ThemePreset, split_pane_allowed,
 };
 use blaze_sys::{Errno, Fd, WindowSize};
 use bstd::Deadline;
@@ -28,6 +31,11 @@ const MAX_DRAIN_CHUNKS_PER_TURN: usize = 64;
 const PTY_READ_BUF: usize = 8192;
 /// Bounded `EINTR`/`EAGAIN` write retries when flushing output to the host terminal (Rule 18).
 const MAX_WRITE_SPINS: usize = 256;
+/// Minimum interval between live OS telemetry samples in milliseconds (~10 Hz, < 50 µs/sample).
+const TELEMETRY_SAMPLE_MS: u64 = 100;
+/// Maximum byte length read from `~/.config/blaze/theme.toml` (Rule 18 bounded read).
+#[cfg(unix)]
+const MAX_THEME_TOML_BYTES: usize = 8192;
 
 /// Interface driven by `own_process::drive_tiered` for live JIT dock updates and child PTY
 /// streaming. Implemented by [`SplitPaneDriver`] in production and [`NoopJitDock`] in
@@ -107,10 +115,110 @@ impl SplitSink for VecByteSink<'_> {
     }
 }
 
-/// Thin host driver coupling `blaze_screen::SplitPane` to `blaze_sys::tty`.
+/// Zero-allocation, bounded host & child-process OS telemetry sampler over `blaze-sys` (Rule 87).
+/// Runs inline on the existing ~100 ms `SplitPaneDriver::pump` tick with zero extra threads and
+/// zero subprocesses.
+struct HudTelemetrySampler {
+    child_pid: Option<i32>,
+    prev_cores: [blaze_sys::CoreTicks; blaze_sys::MAX_CORES],
+    prev_core_count: usize,
+    has_prev_cores: bool,
+    prev_proc: Option<blaze_sys::ProcTelemetry>,
+    last_sample_ms: Option<u64>,
+}
+
+impl HudTelemetrySampler {
+    fn new() -> HudTelemetrySampler {
+        HudTelemetrySampler {
+            child_pid: None,
+            prev_cores: [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES],
+            prev_core_count: 0,
+            has_prev_cores: false,
+            prev_proc: None,
+            last_sample_ms: None,
+        }
+    }
+
+    /// Captures initial baseline counters for `child_pid` right after spawn so the first dock
+    /// redraw at 150 ms immediately displays live CPU & disk I/O deltas.
+    fn attach_child(&mut self, pid: u32) {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return;
+        };
+        if raw_pid <= 0 {
+            return;
+        }
+        self.child_pid = Some(raw_pid);
+        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut self.prev_cores)
+            && n > 0
+        {
+            self.prev_core_count = n;
+            self.has_prev_cores = true;
+        }
+        if let Ok(proc_snap) = blaze_sys::sample_proc_telemetry(raw_pid) {
+            self.prev_proc = Some(proc_snap);
+            self.last_sample_ms = Some(0);
+        }
+    }
+
+    /// Samples host per-core CPU deltas and child process footprint/CPU/I/O/threads when at least
+    /// [`TELEMETRY_SAMPLE_MS`] ms have elapsed since the previous sample.
+    fn poll_sample(&mut self, now_ms: u64) -> Option<RunTelemetry> {
+        if let Some(prev_ms) = self.last_sample_ms
+            && now_ms.saturating_sub(prev_ms) < TELEMETRY_SAMPLE_MS
+        {
+            return None;
+        }
+        let elapsed_ms = self.last_sample_ms.map_or(0, |prev| now_ms.saturating_sub(prev));
+        self.last_sample_ms = Some(now_ms);
+
+        let mut out = RunTelemetry::EMPTY;
+        let mut any = false;
+
+        let mut curr_cores = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
+        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores)
+            && n > 0
+        {
+            if self.has_prev_cores && self.prev_core_count == n {
+                let mut pcts = [0u8; blaze_sys::MAX_CORES];
+                let got = blaze_sys::compute_per_core_pct(&self.prev_cores[..n], &curr_cores[..n], &mut pcts);
+                if got > 0 {
+                    out.set_core_busy_pct(&pcts[..got]);
+                    any = true;
+                }
+            }
+            self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
+            self.prev_core_count = n;
+            self.has_prev_cores = true;
+        }
+
+        if let Some(pid) = self.child_pid
+            && let Ok(curr_proc) = blaze_sys::sample_proc_telemetry(pid)
+        {
+            out.phys_footprint_bytes = curr_proc.phys_footprint_bytes;
+            out.thread_count = u16::try_from(curr_proc.threads).unwrap_or(u16::MAX);
+            if let Some(prev_proc) = self.prev_proc
+                && elapsed_ms > 0
+            {
+                let rates = blaze_sys::compute_proc_rates(prev_proc, curr_proc, elapsed_ms);
+                out.proc_cpu_pct = rates.proc_cpu_pct;
+                out.io_read_bps = rates.io_read_bps;
+                out.io_write_bps = rates.io_write_bps;
+            }
+            self.prev_proc = Some(curr_proc);
+            any = true;
+        }
+
+        if any { Some(out) } else { None }
+    }
+}
+
+/// Thin host driver coupling `blaze_screen::SplitPane` to `blaze_sys::tty` and `blaze_sys`
+/// telemetry.
 pub(crate) struct SplitPaneDriver {
     pane: std::boxed::Box<SplitPane<OUTPUT_RING_CAP>>,
     workers: ActiveWorkerSlots,
+    sampler: HudTelemetrySampler,
     terminal: Terminal,
     #[cfg(unix)]
     pty_master: Option<blaze_sys::posix::io::OwnedFd>,
@@ -154,11 +262,10 @@ impl SplitPaneDriver {
         } else {
             Terminal::PIPE
         };
+        let theme = if allowed { resolve_hud_theme(var) } else { Theme::GRUVBOX };
 
-        let pane = std::boxed::Box::new(SplitPane::<OUTPUT_RING_CAP>::new(
-            SplitPaneOpts::new(caps, no_color),
-            0,
-        ));
+        let opts = SplitPaneOpts { theme, ..SplitPaneOpts::new(caps, no_color) };
+        let pane = std::boxed::Box::new(SplitPane::<OUTPUT_RING_CAP>::new(opts, 0));
 
         let (pty_master, pty_slave) = if pane.mode() == SplitMode::Grace {
             let init = pane.initial_child_size();
@@ -172,6 +279,7 @@ impl SplitPaneDriver {
             SplitPaneDriver {
                 pane,
                 workers: ActiveWorkerSlots::EMPTY,
+                sampler: HudTelemetrySampler::new(),
                 terminal,
                 pty_master,
                 host_tty,
@@ -197,6 +305,7 @@ impl SplitPaneDriver {
             SplitPaneDriver {
                 pane,
                 workers: ActiveWorkerSlots::EMPTY,
+                sampler: HudTelemetrySampler::new(),
                 terminal: Terminal::PIPE,
                 host_tty: Fd::new(1),
                 out_buf: std::vec::Vec::new(),
@@ -205,6 +314,13 @@ impl SplitPaneDriver {
             },
             None,
         ))
+    }
+
+    /// Attaches the spawned child process PID for live footprint/CPU/I/O/thread telemetry.
+    pub(crate) fn set_child_pid(&mut self, pid: u32) {
+        if matches!(self.pane.mode(), SplitMode::Grace | SplitMode::Active) {
+            self.sampler.attach_child(pid);
+        }
     }
 
     /// Current sans-IO split mode (`PassThrough`, `Grace`, `Active`, or `Finished`).
@@ -330,8 +446,15 @@ impl JitDock for SplitPaneDriver {
             }
             self.drain_pty_chunks(now_ms, MAX_DRAIN_CHUNKS_PER_TURN);
         }
+        let sampled = if matches!(self.pane.mode(), SplitMode::Grace | SplitMode::Active) {
+            self.sampler.poll_sample(now_ms)
+        } else {
+            None
+        };
         let mut sink = VecByteSink(&mut self.out_buf);
-        let _ = self.pane.on_tick(now_ms, &self.workers, &self.terminal, &mut sink);
+        let _ = self
+            .pane
+            .on_tick(now_ms, &self.workers, sampled.as_ref(), &self.terminal, &mut sink);
         self.flush_out();
     }
 
@@ -362,6 +485,71 @@ impl Drop for SplitPaneDriver {
             self.finish();
         }
     }
+}
+
+/// Resolves the live HUD [`Theme`] once at `prepare`:
+/// 1. Starts from [`Theme::GRUVBOX`].
+/// 2. Applies optional `~/.config/blaze/theme.toml` (or `$XDG_CONFIG_HOME/blaze/theme.toml`)
+///    using bounded `blaze_sys::posix::io` reads.
+/// 3. Applies `BLAZE_THEME=<preset>` if set (overrides the config file preset on the fly).
+#[cfg(unix)]
+fn resolve_hud_theme<'a>(var: impl Fn(&str) -> Option<&'a str>) -> Theme {
+    let mut theme = Theme::GRUVBOX;
+    let mut path_buf = [0u8; 512];
+    if let Some(path) = build_theme_config_path(&var, &mut path_buf) {
+        let mut raw = [0u8; MAX_THEME_TOML_BYTES];
+        if let Some(len) = read_bounded_file(path, &mut raw)
+            && let Ok(text) = core::str::from_utf8(&raw[..len])
+        {
+            let _ = theme.apply_toml(text);
+        }
+    }
+    if let Some(env_name) = var("BLAZE_THEME")
+        && let Some(preset) = ThemePreset::parse(env_name)
+    {
+        theme = preset.theme();
+    }
+    theme
+}
+
+#[cfg(unix)]
+fn build_theme_config_path<'a, 'b>(
+    var: &impl Fn(&str) -> Option<&'a str>,
+    buf: &'b mut [u8; 512],
+) -> Option<blaze_sys::Path<'b>> {
+    let (base, suffix) = if let Some(xdg) = var("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        (xdg.as_bytes(), b"/blaze/theme.toml" as &[u8])
+    } else if let Some(home) = var("HOME").filter(|s| !s.is_empty()) {
+        (home.as_bytes(), b"/.config/blaze/theme.toml" as &[u8])
+    } else {
+        return None;
+    };
+    let total = base.len().saturating_add(suffix.len()).saturating_add(1);
+    if total > buf.len() {
+        return None;
+    }
+    buf[..base.len()].copy_from_slice(base);
+    buf[base.len()..base.len() + suffix.len()].copy_from_slice(suffix);
+    buf[base.len() + suffix.len()] = 0;
+    blaze_sys::Path::from_bytes_with_nul(&buf[..total])
+}
+
+#[cfg(unix)]
+fn read_bounded_file(path: blaze_sys::Path<'_>, buf: &mut [u8]) -> Option<usize> {
+    use blaze_sys::posix::io::{OpenFlags, open, read};
+    let fd = open(path, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).ok()?;
+    let mut len = 0usize;
+    let mut reads = 0usize;
+    while len < buf.len() && reads < 16 {
+        match read(fd.fd(), &mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len = len.saturating_add(n).min(buf.len()),
+            Err(Errno::Intr) => {}
+            Err(_) => return None,
+        }
+        reads += 1;
+    }
+    Some(len)
 }
 
 /// Bounded write-all helper over `blaze_sys::posix::io::write` (Rule 18, zero `std::io` panic).
