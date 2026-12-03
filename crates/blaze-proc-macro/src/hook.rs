@@ -18,18 +18,15 @@
 //!
 //! Fetching or building a module is not this: a module the store lacks stays missing.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "a std Mutex holds the findings across the expansion's threads; blaze_core::lock is not a dependency of this crate"
-)]
-
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+use blaze_core::lock::Lock;
 
 use blaze_expand::{
     Edition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, MacroKind, Place, PlaceOf, ProcCall, ProcKind,
@@ -199,7 +196,7 @@ pub struct ProcMacros<'r> {
     store: &'r DirStore,
     limits: Limits,
     crates: Vec<MacroCrate>,
-    findings: Mutex<Vec<Finding>>,
+    findings: Lock<Vec<Finding>>,
     /// Whether the built-in comptime patch library (`crate::comptime_patch`: `serde_derive`,
     /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) is consulted:
     /// the caller's choice ([`ProcMacrosOpts::comptime_patch`]), never read from the environment.
@@ -214,12 +211,12 @@ pub struct ProcMacros<'r> {
     /// package is found by identity with no hash of it a call.
     /// DEBT: prelude `Vec`s here and in the table's rows, not blaze-own's with an allocator
     /// passed: `ProcMacros::new` takes none (its callers are other lanes' drivers).
-    slots: Mutex<Vec<Arc<CrateSlot>>>,
+    slots: Lock<Vec<Arc<CrateSlot>>>,
     /// Each crate name's results as this command found them, with the rows it ran
     /// ([`crate::record::table`]): sorted by the name, one for every package of that name
     /// (two packages with a table each would each write it, the second without the first's
     /// rows).
-    tables: Mutex<Vec<Arc<CrateResults>>>,
+    tables: Lock<Vec<Arc<CrateResults>>>,
 }
 
 /// One package's results: see [`ProcMacros::slots`].
@@ -267,13 +264,13 @@ impl<'r> ProcMacros<'r> {
             store,
             limits,
             crates: Vec::new(),
-            findings: Mutex::new(Vec::new()),
+            findings: Lock::new("proc_macro.hook.findings", Vec::new()),
             comptime_patch,
             patch_hits: AtomicU64::new(0),
             patch_declined: AtomicU64::new(0),
             patch_bugs: AtomicU64::new(0),
-            slots: Mutex::new(Vec::new()),
-            tables: Mutex::new(Vec::new()),
+            slots: Lock::new("proc_macro.hook.slots", Vec::new()),
+            tables: Lock::new("proc_macro.hook.tables", Vec::new()),
         }
     }
 
@@ -304,12 +301,12 @@ impl<'r> ProcMacros<'r> {
             // clone: the table, a refcount.
             (at, tables.get(at).filter(|it| it.krate() == krate).map(Arc::clone))
         };
-        if let (_, Some(results)) = held(&crate::host::lock(&self.tables)) {
+        if let (_, Some(results)) = held(&self.tables.lock()) {
             return Ok(results);
         }
         // Opened outside the lock: another worker's calls do not wait on this crate's read.
         let made = Arc::new(table::open(self.store, krate, self.runtime.heap().shared())?);
-        let mut tables = crate::host::lock(&self.tables);
+        let mut tables = self.tables.lock();
         match held(&tables) {
             // Another worker opened it meanwhile: its table is the name's, this one is dropped.
             (_, Some(results)) => Ok(results),
@@ -327,7 +324,7 @@ impl<'r> ProcMacros<'r> {
         let address = |slot: &Arc<CrateSlot>| Arc::as_ptr(&slot.package).addr();
         let wanted = Arc::as_ptr(package).addr();
         {
-            let slots = crate::host::lock(&self.slots);
+            let slots = self.slots.lock();
             let at = slots.partition_point(|slot| address(slot) < wanted);
             if let Some(slot) = slots.get(at).filter(|slot| address(slot) == wanted) {
                 // clone: the slot, a refcount.
@@ -338,7 +335,7 @@ impl<'r> ProcMacros<'r> {
         let verdicts = Verdicts::of(&results);
         // clone: the package, a refcount the slot holds so its address stays this package's.
         let made = Arc::new(CrateSlot { package: Arc::clone(package), results, verdicts });
-        let mut slots = crate::host::lock(&self.slots);
+        let mut slots = self.slots.lock();
         let at = slots.partition_point(|slot| address(slot) < wanted);
         if let Some(slot) = slots.get(at).filter(|slot| address(slot) == wanted) {
             // Another worker opened it meanwhile: its slot is the crate's, this one is dropped.
@@ -355,7 +352,7 @@ impl<'r> ProcMacros<'r> {
         let mut mark = self.runtime.parts().start();
         // clone: the slots and tables, a refcount each: no table is written under a lock.
         use crate::ShareArc;
-        let (slots, tables): (Vec<_>, Vec<_>) = (crate::host::lock(&self.slots).iter().map(ShareArc::share_arc).collect(), crate::host::lock(&self.tables).iter().map(ShareArc::share_arc).collect());
+        let (slots, tables): (Vec<_>, Vec<_>) = (self.slots.lock().iter().map(ShareArc::share_arc).collect(), self.tables.lock().iter().map(ShareArc::share_arc).collect());
         let mut kept = KeptAll::default();
         for results in &tables {
             let verdicts: Vec<&Verdicts> = slots.iter().filter(|slot| Arc::ptr_eq(&slot.results, results)).map(|slot| &slot.verdicts).collect();
@@ -435,7 +432,7 @@ impl<'r> ProcMacros<'r> {
 
     /// The findings so far, taken, with the compiled records the runtime refused.
     pub fn take_findings(&self) -> Vec<Finding> {
-        let mut findings = core::mem::take(&mut *self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut findings = core::mem::take(&mut *self.findings.lock());
         findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled));
         findings
     }
@@ -473,7 +470,7 @@ impl<'r> ProcMacros<'r> {
     }
 
     fn report(&self, finding: Finding) {
-        self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(finding);
+        self.findings.lock().push(finding);
     }
 
     /// A call of a patched macro, routed once by the patch's predicate and counted by route:

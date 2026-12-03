@@ -32,7 +32,8 @@ use core::time::Duration;
 use std::process;
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+
+use blaze_core::lock::Lock;
 
 use blaze_build_script::c_tasks_probe::{
     self, ProbeAnswerer, ProbeKey, canonical_reply_digest, decode_answer,
@@ -187,7 +188,7 @@ impl CProbeStore for DirStore {
 
 /// In-memory [`CProbeStore`] for tests and isolated runs.
 pub struct MemCProbeStore {
-    rows: Mutex<OwnVec<(ProbeKey, OwnVec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>>,
+    rows: Lock<OwnVec<(ProbeKey, OwnVec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>>,
     /// Where each stored answer's bytes are copied: the caller's (a test's root).
     alloc: SharedAlloc<'static>,
 }
@@ -195,11 +196,11 @@ pub struct MemCProbeStore {
 impl MemCProbeStore {
     /// An empty store whose rows and answers live in `alloc`.
     pub fn new_in(alloc: SharedAlloc<'static>) -> Self {
-        Self { rows: Mutex::new(OwnVec::new_in(alloc)), alloc }
+        Self { rows: Lock::new("c_probe.mem_store", OwnVec::new_in(alloc)), alloc }
     }
 
     pub fn len(&self) -> usize {
-        crate::host::lock(&self.rows).len()
+        self.rows.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,7 +212,7 @@ impl MemCProbeStore {
     pub fn overwrite(&self, key: ProbeKey, bytes: &[u8]) {
         let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
         owned.extend_from_slice(bytes);
-        let mut rows = crate::host::lock(&self.rows);
+        let mut rows = self.rows.lock();
         if let Some((_, held)) = rows.iter_mut().find(|(have, _)| *have == key) {
             *held = owned;
         } else {
@@ -222,7 +223,7 @@ impl MemCProbeStore {
 
 impl CProbeStore for MemCProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, CProbeStoreError> {
-        let rows = crate::host::lock(&self.rows);
+        let rows = self.rows.lock();
         Ok(rows.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
             let mut out = AVec::with_capacity_in(bytes.len(), alloc);
             out.extend_from_slice(bytes.as_slice());
@@ -231,7 +232,7 @@ impl CProbeStore for MemCProbeStore {
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), CProbeStoreError> {
-        let mut rows = crate::host::lock(&self.rows);
+        let mut rows = self.rows.lock();
         match rows.iter().find(|(have, _)| have == key) {
             Some((_, held)) if held.as_slice() == bytes => Ok(()),
             Some(_) => Err(CProbeStoreError::Twice(*key)),
@@ -480,7 +481,7 @@ pub struct HermeticClangProbe {
     work_root: SharedStr,
     deadline: Duration,
     verify_flight: bstd::sync::Flight<(), VerifiedClang, OwnArc<str, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    root_reader: Mutex<Option<bstd::procs::hermetic::RootReader>>,
+    root_reader: Lock<Option<bstd::procs::hermetic::RootReader>>,
     /// The command's shared allocator, handed in at the edge: the verified binary's handle and
     /// a verification's failure text are made in it.
     shared: SharedAlloc<'static>,
@@ -682,7 +683,7 @@ impl HermeticClangProbe {
             work_root: work_str,
             deadline: PROBE_DEADLINE,
             verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
-            root_reader: Mutex::new(None),
+            root_reader: Lock::new("c_probe.root_reader", None),
             shared,
         };
         Ok((probe, pin.sha256))
@@ -738,7 +739,7 @@ impl HermeticClangProbe {
             work_root: work_str,
             deadline: PROBE_DEADLINE,
             verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
-            root_reader: Mutex::new(None),
+            root_reader: Lock::new("c_probe.root_reader", None),
             shared,
         })
     }
@@ -1176,14 +1177,14 @@ impl HermeticClangProbe {
         cx: &bstd::cx::Cx,
         alloc: Alloc<'a>,
     ) -> Result<bstd::procs::hermetic::RootReader, AString<'a>> {
-        if let Some(existing) = crate::host::lock(&self.root_reader).as_ref()
+        if let Some(existing) = self.root_reader.lock().as_ref()
             && !existing.is_stalled()
         {
             return Ok(existing.share());
         }
         let created = bstd::procs::hermetic::RootReader::new(cx)
             .map_err(|fault| own_fmt(format_args!("c-probe root reader: {fault:?}"), alloc))?;
-        let mut slot = crate::host::lock(&self.root_reader);
+        let mut slot = self.root_reader.lock();
         if slot.as_ref().is_none_or(|r| r.is_stalled()) {
             *slot = Some(created);
         }
@@ -2340,7 +2341,7 @@ mod tests {
                     super::NonZeroUsize::MIN,
                     blaze_own::testing::heap().shared(),
                 ),
-                root_reader: super::Mutex::new(None),
+                root_reader: super::Lock::new("c_probe.root_reader.test", None),
                 shared: blaze_own::testing::heap().shared(),
             });
             let clock = tmp_io.need_clock().expect("clock");
@@ -3100,10 +3101,11 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_lock_runtime_dst(plant: bstd::procs::hermetic::LockPlant) -> Result<u64, &'static str> {
+        use blaze_core::lock::{Lock, LockGuard, Signal};
         use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockFault, LockRuntime, LockRuntimeOpts};
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::collections::VecDeque;
-        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use std::sync::Arc as StdArc;
 
         struct TrackedHandle {
             in_worker: StdArc<AtomicBool>,
@@ -3149,7 +3151,7 @@ mod tests {
         /// production `LockRuntime<TrackedHandle>` seam with zero `std::thread::spawn` and zero
         /// `thread::sleep`. Any `u64` seed replays the exact same interleaving bit-for-bit.
         struct SimLockBackend {
-            state: StdMutex<SimState>,
+            state: Lock<SimState>,
             in_worker: StdArc<AtomicBool>,
             acquired_count: StdArc<AtomicUsize>,
             unlocked_count: StdArc<AtomicUsize>,
@@ -3162,7 +3164,7 @@ mod tests {
         impl SimLockBackend {
             fn step_one(&self, pick_from_back: bool) -> bool {
                 let task = {
-                    let mut st = self.state.lock().expect("sim state lock");
+                    let mut st = self.state.lock();
                     if pick_from_back {
                         st.ready_queue.pop_back()
                     } else {
@@ -3186,7 +3188,7 @@ mod tests {
 
         impl LockBackend<TrackedHandle> for SimLockBackend {
             fn open_and_try_lock(&self) -> Result<Option<TrackedHandle>, LockFault> {
-                let r = self.state.lock().expect("sim state lock").next_u64();
+                let r = self.state.lock().next_u64();
                 if r % 5 == 0 {
                     // Contended attempt.
                     return Ok(None);
@@ -3208,7 +3210,7 @@ mod tests {
             }
 
             fn spawn_worker<F: FnOnce() + Send + 'static>(&self, _name: &str, f: F) -> Result<(), ()> {
-                let mut st = self.state.lock().expect("sim state lock");
+                let mut st = self.state.lock();
                 if st.fail_spawn_mask > 0 && st.next_u64() % st.fail_spawn_mask == 0 {
                     return Err(());
                 }
@@ -3222,7 +3224,7 @@ mod tests {
                 // - oldest queued worker run (FIFO completion), or
                 // - newest queued worker run (LIFO reordering / worker finishes right before caller
                 //   checks `is_stopped()`, hitting the atomic `Done(res)` retirement branch!).
-                let roll = self.state.lock().expect("sim state lock").next_u64() % 4;
+                let roll = self.state.lock().next_u64() % 4;
                 match roll {
                     0 => {} // Simulate stalled worker on this tick.
                     1 => {
@@ -3241,15 +3243,15 @@ mod tests {
 
             fn park_reaper<'a>(
                 &self,
-                _cvar: &std::sync::Condvar,
-                _guard: std::sync::MutexGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>,
-            ) -> Option<std::sync::MutexGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>> {
-                self.state.lock().expect("sim state lock").parked_reapers += 1;
+                _signal: &Signal,
+                _guard: LockGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>,
+            ) -> Option<LockGuard<'a, bstd::procs::hermetic::StandbyReaperCore<TrackedHandle>>> {
+                self.state.lock().parked_reapers += 1;
                 None
             }
 
-            fn notify_reaper(&self, _cvar: &std::sync::Condvar, all: bool) {
-                let mut st = self.state.lock().expect("sim state lock");
+            fn notify_reaper(&self, _signal: &Signal, all: bool) {
+                let mut st = self.state.lock();
                 let wake_count = if all { st.parked_reapers } else { st.parked_reapers.min(1) };
                 st.parked_reapers -= wake_count;
                 let Some(rt) = self.rt_slot.get() else {
@@ -3286,13 +3288,16 @@ mod tests {
             });
             let backend = blaze_own::Arc::new_in(
                 SimLockBackend {
-                    state: StdMutex::new(SimState {
-                        rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17),
-                        fail_spawn_mask: 7,
-                        ready_queue: VecDeque::new(),
-                        parked_reapers: 0,
-                        trace_hash: seed,
-                    }),
+                    state: Lock::new(
+                        "c_probe.dst.sim_state",
+                        SimState {
+                            rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17),
+                            fail_spawn_mask: 7,
+                            ready_queue: VecDeque::new(),
+                            parked_reapers: 0,
+                            trace_hash: seed,
+                        },
+                    ),
                     in_worker: StdArc::clone(&in_worker),
                     acquired_count: StdArc::clone(&acquired_count),
                     unlocked_count: StdArc::clone(&unlocked_count),
@@ -3365,7 +3370,7 @@ mod tests {
             }
             // Force 100% spawn failure during quiescence (NO `pump_reapers`, NO new spawns):
             // pre-spawned standby reapers MUST still unlock, close, and exit cleanly!
-            backend.state.lock().expect("sim state lock").fail_spawn_mask = 1;
+            backend.state.lock().fail_spawn_mask = 1;
             backend.drain_all();
 
             if dropped_on_caller.load(Ordering::Acquire) != 0 {
@@ -3391,22 +3396,25 @@ mod tests {
             {
                 return Err("lock runtime oracle: reaper slot/pending/active/idle state leaked");
             }
-            combined_trace ^= backend.state.lock().expect("sim state lock").trace_hash;
+            combined_trace ^= backend.state.lock().trace_hash;
         }
         Ok(combined_trace)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_locked_io_handshake_dst(plant: bstd::procs::hermetic::LockedIoPlant) -> Result<(), &'static str> {
+        use blaze_core::lock::Lock;
         use bstd::procs::hermetic::{AttemptSignal, LockedIoHandshake};
         use core::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex as StdMutex;
 
         static TEST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
         for iter in 0..100usize {
             let in_flight = blaze_own::Arc::new_in(AtomicUsize::new(1), blaze_own::testing::heap().shared());
             TEST_ACTIVE.store(1, Ordering::Release);
-            let slot = blaze_own::Arc::new_in(StdMutex::new(Option::<usize>::None), blaze_own::testing::heap().shared());
+            let slot = blaze_own::Arc::new_in(
+                Lock::new("c_probe.dst.locked_io_slot", Option::<usize>::None),
+                blaze_own::testing::heap().shared(),
+            );
             let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::testing::heap().shared());
             let handshake = LockedIoHandshake::new(
                 blaze_own::Share::share(&in_flight),
@@ -3420,7 +3428,7 @@ mod tests {
             handshake.complete_with_hook(iter, || {
                 // Simulate a fast caller waking the instant `Some(res)` is published and
                 // immediately invoking `FileLock::unlock` BEFORE any post-publish worker teardown.
-                let taken = slot.lock().expect("slot lock").take();
+                let taken = slot.lock().take();
                 assert_eq!(taken, Some(iter));
                 if in_flight.load(Ordering::Acquire) > 0 {
                     saw_in_flight_on_unlock = true;

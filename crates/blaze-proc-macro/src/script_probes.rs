@@ -17,7 +17,9 @@
 //! new front end, a new list of implemented features or new target definitions run the
 //! scripts that probe again (rule 21).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use blaze_core::lock::Lock;
 
 use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
 use blaze_build_script::probe_ask::Snippet;
@@ -92,15 +94,20 @@ impl ProbeStore for DirStore {
 
 /// Answers held in memory, for a run without a store folder and for tests; [`Self::len`] is
 /// how many records were written.
-#[derive(Default)]
 pub struct MemProbeStore {
-    rows: Mutex<Vec<(ProbeKey, Vec<u8>)>>,
+    rows: Lock<Vec<(ProbeKey, Vec<u8>)>>,
+}
+
+impl Default for MemProbeStore {
+    fn default() -> Self {
+        Self { rows: Lock::new("proc_macro.probe_store", Vec::new()) }
+    }
 }
 
 impl MemProbeStore {
     /// How many records are held.
     pub fn len(&self) -> usize {
-        crate::host::lock(&self.rows).len()
+        self.rows.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -110,7 +117,7 @@ impl MemProbeStore {
 
 impl ProbeStore for MemProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
-        let rows = crate::host::lock(&self.rows);
+        let rows = self.rows.lock();
         Ok(rows.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
             let mut out = AVec::with_capacity_in(bytes.len(), alloc);
             out.extend_from_slice(bytes);
@@ -119,7 +126,7 @@ impl ProbeStore for MemProbeStore {
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
-        let mut rows = crate::host::lock(&self.rows);
+        let mut rows = self.rows.lock();
         match rows.iter().find(|(have, _)| have == key) {
             Some((_, held)) if held[..] == *bytes => Ok(()),
             Some(_) => Err(ProbeStoreError::Twice(*key)),

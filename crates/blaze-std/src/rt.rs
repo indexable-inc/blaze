@@ -1128,26 +1128,29 @@ pub(crate) enum ReaperReserveError {
 
 #[cfg(target_os = "linux")]
 struct ReaperPoolState {
-    core: self::std::sync::Mutex<crate::procs::hermetic::StandbyReaperCore<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>>,
-    wake: self::std::sync::Condvar,
+    core: blaze_core::lock::Lock<crate::procs::hermetic::StandbyReaperCore<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>>,
+    wake: blaze_core::lock::Signal,
 }
 
 #[cfg(target_os = "linux")]
 fn reaper_pool_state() -> &'static ReaperPoolState {
-    use self::std::sync::{Condvar, Mutex, OnceLock};
+    use self::std::sync::OnceLock;
     use crate::procs::hermetic::{StandbyReaperCore, StandbyReaperPlant};
     static STATE: OnceLock<ReaperPoolState> = OnceLock::new();
     STATE.get_or_init(|| ReaperPoolState {
         // AMBIENT, the one left here: a process-wide pool in a `static` has no maker to hand it a
         // heap. It goes when the pool moves into the world, as the lock runtime did
         // (`NativeRootDir::locks`), made from the world's heap.
-        core: Mutex::new(StandbyReaperCore::new(
-            MAX_REAPERS,
-            MAX_REAPER_PENDING,
-            StandbyReaperPlant::None,
-            blaze_own::SharedAlloc::global(),
-        )),
-        wake: Condvar::new(),
+        core: blaze_core::lock::Lock::new(
+            "bstd.rt.reaper_pool",
+            StandbyReaperCore::new(
+                MAX_REAPERS,
+                MAX_REAPER_PENDING,
+                StandbyReaperPlant::None,
+                blaze_own::SharedAlloc::global(),
+            ),
+        ),
+        wake: blaze_core::lock::Signal::new("bstd.rt.reaper_pool.wake"),
     })
 }
 
@@ -1160,10 +1163,7 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
 
     let state = reaper_pool_state();
     let need_spawn = {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = state.core.lock();
         match guard.begin_reserve() {
             Ok(need) => need,
             Err(()) => return Err(ReaperReserveError::BacklogFull),
@@ -1174,28 +1174,16 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
             .name(self::std::string::String::from("bstd-io-reaper"))
             .spawn(move || {
                 let state = reaper_pool_state();
-                {
-                    let mut guard = match state.core.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.on_worker_started();
-                }
+                state.core.lock().on_worker_started();
                 loop {
                     let item = {
-                        let mut guard = match state.core.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
+                        let mut guard = state.core.lock();
                         loop {
                             match guard.worker_poll() {
                                 StandbyWorkerStep::Work(item) => break Some(item),
                                 StandbyWorkerStep::Exit => break None,
                                 StandbyWorkerStep::Wait => {
-                                    guard = match state.wake.wait(guard) {
-                                        Ok(g) => g,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
+                                    state.wake.wait(&mut guard);
                                 }
                             }
                         }
@@ -1205,19 +1193,11 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
                     };
                     drop(retired_root);
                     drop(retired_io);
-                    let mut guard = match state.core.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.worker_finished_drop();
+                    state.core.lock().worker_finished_drop();
                 }
             });
         if spawned.is_err() {
-            let mut guard = match state.core.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.abort_spawn_failed();
+            state.core.lock().abort_spawn_failed();
             state.wake.notify_all();
             return Err(ReaperReserveError::SpawnFailed);
         }
@@ -1230,13 +1210,7 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
 #[cfg(target_os = "linux")]
 pub(crate) fn release_reaper_slot() {
     let state = reaper_pool_state();
-    let wake_surplus = {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.release_reservation()
-    };
+    let wake_surplus = state.core.lock().release_reservation();
     if wake_surplus {
         state.wake.notify_one();
     }
@@ -1254,13 +1228,7 @@ pub(crate) fn release_reaper_slot() {
 #[cfg(target_os = "linux")]
 pub(crate) fn retire_stalled_io(io: crate::io::Io, root: crate::fs::Dir<crate::fs::ReadOnly>) {
     let state = reaper_pool_state();
-    {
-        let mut guard = match state.core.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.retire_reserved((io, root));
-    }
+    state.core.lock().retire_reserved((io, root));
     state.wake.notify_one();
 }
 
@@ -1425,48 +1393,45 @@ pub enum LockPlant {
 }
 
 /// Completion notification signal used by [`LockRuntime`] and [`LockBackend::wait_signal`]:
-/// in production uses a `Mutex<bool>` + `Condvar` (`wait_timeout`); in deterministic simulation
-/// lets the single-threaded scheduler step queued workers without OS threads or `thread::sleep`.
+/// in production uses a lock-free [`crate::sync::Flag`] fast path paired with a named
+/// [`blaze_core::lock::Lock`] + [`blaze_core::lock::Signal`] (`wait_while_for`); in deterministic
+/// simulation lets the single-threaded scheduler step queued workers without OS threads or
+/// `thread::sleep`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct AttemptSignal {
-    done: self::std::sync::Mutex<bool>,
-    cvar: self::std::sync::Condvar,
+    done: crate::sync::Flag,
+    gate: blaze_core::lock::Lock<()>,
+    cvar: blaze_core::lock::Signal,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AttemptSignal {
     pub fn new() -> Self {
         Self {
-            done: self::std::sync::Mutex::new(false),
-            cvar: self::std::sync::Condvar::new(),
+            done: crate::sync::Flag::new(),
+            gate: blaze_core::lock::Lock::new("bstd.rt.attempt_signal", ()),
+            cvar: blaze_core::lock::Signal::new("bstd.rt.attempt_signal.wake"),
         }
     }
 
     fn notify(&self) {
-        let mut guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = true;
-        self.cvar.notify_one();
+        {
+            let _guard = self.gate.lock();
+            let _ = self.done.set();
+        }
+        self.cvar.notify_all();
     }
 
     pub fn is_notified(&self) -> bool {
-        let guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard
+        self.done.is_set()
     }
 
     pub fn wait_timeout(&self, timeout: core::time::Duration) {
-        let guard = match self.done.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if !*guard {
-            let _ = self.cvar.wait_timeout(guard, timeout);
+        if self.done.is_set() {
+            return;
         }
+        let mut guard = self.gate.lock();
+        let _ = self.cvar.wait_while_for(&mut guard, |()| !self.done.is_set(), timeout);
     }
 }
 
@@ -1480,25 +1445,23 @@ pub trait LockBackend<H: Send + 'static>: Send + Sync + 'static {
     fn wait_signal(&self, signal: &AttemptSignal);
 
     /// Parks a standby reaper worker waiting for retired handles or surplus exit. Real OS backends
-    /// block on `cvar.wait(guard)` and return `Some(guard)`; single-threaded DST backends record a
-    /// parked worker and return `None` to yield back to the deterministic scheduler.
+    /// block on `signal.wait(&mut guard)` and return `Some(guard)`; single-threaded DST backends
+    /// record a parked worker and return `None` to yield back to the deterministic scheduler.
     fn park_reaper<'a>(
         &self,
-        cvar: &self::std::sync::Condvar,
-        guard: self::std::sync::MutexGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>,
-    ) -> Option<self::std::sync::MutexGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>> {
-        Some(match cvar.wait(guard) {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        })
+        signal: &blaze_core::lock::Signal,
+        mut guard: blaze_core::lock::LockGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>,
+    ) -> Option<blaze_core::lock::LockGuard<'a, crate::procs::hermetic::StandbyReaperCore<H>>> {
+        signal.wait(&mut guard);
+        Some(guard)
     }
 
     /// Wakes one (`all == false`) or all (`all == true`) parked standby reaper workers.
-    fn notify_reaper(&self, cvar: &self::std::sync::Condvar, all: bool) {
+    fn notify_reaper(&self, signal: &blaze_core::lock::Signal, all: bool) {
         if all {
-            cvar.notify_all();
+            signal.notify_all();
         } else {
-            cvar.notify_one();
+            signal.notify_one();
         }
     }
 }
@@ -1521,8 +1484,8 @@ impl<H: Send + 'static, B: LockBackend<H>> Drop for RuntimeSlotGuard<'_, H, B> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LockRuntimeInner<H: Send + 'static> {
-    reaper: self::std::sync::Mutex<crate::procs::hermetic::StandbyReaperCore<H>>,
-    reaper_wake: self::std::sync::Condvar,
+    reaper: blaze_core::lock::Lock<crate::procs::hermetic::StandbyReaperCore<H>>,
+    reaper_wake: blaze_core::lock::Signal,
     active_workers: core::sync::atomic::AtomicUsize,
     max_workers: usize,
     plant: LockPlant,
@@ -1568,13 +1531,16 @@ impl<H: Send + 'static> LockRuntime<H> {
         Self {
             inner: blaze_own::Arc::new_in(
                 LockRuntimeInner {
-                    reaper: self::std::sync::Mutex::new(crate::procs::hermetic::StandbyReaperCore::new(
-                        max_workers,
-                        max_pending,
-                        crate::procs::hermetic::StandbyReaperPlant::None,
-                        alloc,
-                    )),
-                    reaper_wake: self::std::sync::Condvar::new(),
+                    reaper: blaze_core::lock::Lock::new(
+                        "bstd.rt.lock_reaper",
+                        crate::procs::hermetic::StandbyReaperCore::new(
+                            max_workers,
+                            max_pending,
+                            crate::procs::hermetic::StandbyReaperPlant::None,
+                            alloc,
+                        ),
+                    ),
+                    reaper_wake: blaze_core::lock::Signal::new("bstd.rt.lock_reaper.wake"),
                     active_workers: core::sync::atomic::AtomicUsize::new(0),
                     max_workers: max_workers.max(1),
                     plant,
@@ -1590,38 +1556,23 @@ impl<H: Send + 'static> LockRuntime<H> {
     }
 
     pub fn reaper_active(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.active(),
-            Err(p) => p.into_inner().active(),
-        }
+        self.inner.reaper.lock().active()
     }
 
     pub fn reaper_idle(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.idle(),
-            Err(p) => p.into_inner().idle(),
-        }
+        self.inner.reaper.lock().idle()
     }
 
     pub fn reaper_spawning(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.spawning(),
-            Err(p) => p.into_inner().spawning(),
-        }
+        self.inner.reaper.lock().spawning()
     }
 
     pub fn reaper_pending(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.pending_len(),
-            Err(p) => p.into_inner().pending_len(),
-        }
+        self.inner.reaper.lock().pending_len()
     }
 
     pub fn reaper_reserved(&self) -> usize {
-        match self.inner.reaper.lock() {
-            Ok(g) => g.reserved(),
-            Err(p) => p.into_inner().reserved(),
-        }
+        self.inner.reaper.lock().reserved()
     }
 
     /// Runs the standby lock-reaper loop for one already-started worker until it exits (or yields
@@ -1630,10 +1581,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         use crate::procs::hermetic::StandbyWorkerStep;
         loop {
             let item = {
-                let mut guard = match self.inner.reaper.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
+                let mut guard = self.inner.reaper.lock();
                 loop {
                     match guard.worker_poll() {
                         StandbyWorkerStep::Work(item) => break Some(item),
@@ -1651,11 +1599,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                 break;
             };
             let _ = backend.unlock_and_close(retired);
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.worker_finished_drop();
+            self.inner.reaper.lock().worker_finished_drop();
         }
     }
 
@@ -1664,10 +1608,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
     ) -> Result<(), NativeLockErr> {
         let need_spawn = {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = self.inner.reaper.lock();
             match guard.begin_reserve() {
                 Ok(need) => need,
                 Err(()) => return Err(lock_err_static(LockFault::ReaperBacklogFull)),
@@ -1677,22 +1618,11 @@ impl<H: Send + 'static> LockRuntime<H> {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
             let spawned = backend.spawn_worker("bstd-lock-reaper", move || {
-                {
-                    let mut guard = match rt_w.inner.reaper.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    guard.on_worker_started();
-                }
+                rt_w.inner.reaper.lock().on_worker_started();
                 rt_w.run_standby_reaper_loop(&*backend_w);
             });
             if spawned.is_err() {
-                let mut guard = match self.inner.reaper.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                guard.abort_spawn_failed();
-                drop(guard);
+                self.inner.reaper.lock().abort_spawn_failed();
                 backend.notify_reaper(&self.inner.reaper_wake, true);
                 return Err(lock_err_static(LockFault::ReaperSpawnFailed));
             }
@@ -1701,13 +1631,7 @@ impl<H: Send + 'static> LockRuntime<H> {
     }
 
     fn release_slot<B: LockBackend<H>>(&self, backend: &B) {
-        let wake_surplus = {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.release_reservation()
-        };
+        let wake_surplus = self.inner.reaper.lock().release_reservation();
         if wake_surplus {
             backend.notify_reaper(&self.inner.reaper_wake, false);
         }
@@ -1720,13 +1644,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         handle: H,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
     ) {
-        {
-            let mut guard = match self.inner.reaper.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.retire_reserved(handle);
-        }
+        self.inner.reaper.lock().retire_reserved(handle);
         backend.notify_reaper(&self.inner.reaper_wake, false);
     }
 
@@ -1737,7 +1655,6 @@ impl<H: Send + 'static> LockRuntime<H> {
         sleep_backoff: &mut dyn FnMut() -> Result<(), crate::Stopped>,
     ) -> Result<H, NativeLockErr> {
         use core::sync::atomic::Ordering;
-        use self::std::sync::Mutex;
 
         type LockMsg<H> = Result<Option<H>, LockFault>;
         enum AttemptState<H> {
@@ -1758,10 +1675,13 @@ impl<H: Send + 'static> LockRuntime<H> {
                 self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
                 return Err(lock_err_static(LockFault::LockWorkersFull));
             }
-            // Single `Mutex<AttemptState<H>>` publishes `Done(res)` atomically in the exact same
-            // critical section as the state transition — impossible for cancellation to block on
-            // separate channel delivery after the worker marks completion.
-            let attempt = blaze_own::Arc::new_in(Mutex::new(AttemptState::<H>::Running), self.inner.alloc);
+            // Single named `Lock<AttemptState<H>>` publishes `Done(res)` atomically in the exact
+            // same critical section as the state transition — impossible for cancellation to block
+            // on separate channel delivery after the worker marks completion.
+            let attempt = blaze_own::Arc::new_in(
+                blaze_core::lock::Lock::new("bstd.rt.lock_attempt", AttemptState::<H>::Running),
+                self.inner.alloc,
+            );
             let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
             let attempt_w = blaze_own::Share::share(&attempt);
             let signal_w = blaze_own::Share::share(&signal);
@@ -1771,10 +1691,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             let spawned = backend.spawn_worker("bstd-lock-op", move || {
                 let res: LockMsg<H> = backend_w.open_and_try_lock();
                 let abandoned = {
-                    let mut guard = match attempt_w.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
+                    let mut guard = attempt_w.lock();
                     match *guard {
                         AttemptState::Running => {
                             *guard = AttemptState::Done(res);
@@ -1805,10 +1722,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                 backend.wait_signal(&signal);
                 let stopped = is_stopped();
                 let ready = {
-                    let mut guard = match attempt.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
+                    let mut guard = attempt.lock();
                     if matches!(*guard, AttemptState::Done(_)) {
                         match core::mem::replace(&mut *guard, AttemptState::Taken) {
                             AttemptState::Done(res) => Some(res),
@@ -1853,7 +1767,6 @@ impl<H: Send + 'static> LockRuntime<H> {
         is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
     ) -> Result<(), NativeLockErr> {
         use core::sync::atomic::Ordering;
-        use self::std::sync::Mutex;
 
         type UnlockMsg = Result<(), LockFault>;
 
@@ -1868,40 +1781,28 @@ impl<H: Send + 'static> LockRuntime<H> {
             }
             return Err(lock_err_static(LockFault::UnlockWorkersFull));
         }
-        let result_slot = blaze_own::Arc::new_in(Mutex::new(Option::<UnlockMsg>::None), self.inner.alloc);
+        let result_slot = blaze_own::Arc::new_in(crate::sync::PublishOnce::<UnlockMsg>::new(), self.inner.alloc);
         let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
-        let fd_slot = blaze_own::Arc::new_in(Mutex::new(Some(handle)), self.inner.alloc);
+        let fd_slot = blaze_own::Arc::new_in(blaze_core::lock::Lock::new("bstd.rt.unlock_fd", Some(handle)), self.inner.alloc);
         let result_w = blaze_own::Share::share(&result_slot);
         let signal_w = blaze_own::Share::share(&signal);
         let worker_slot = blaze_own::Share::share(&fd_slot);
         let rt_w = blaze_own::Share::share(self);
         let backend_w = blaze_own::Share::share(backend);
         let spawned = backend.spawn_worker("bstd-unlock-op", move || {
-            let owned = match worker_slot.lock() {
-                Ok(mut g) => g.take(),
-                Err(p) => p.into_inner().take(),
-            };
+            let owned = worker_slot.lock().take();
             let res = match owned {
                 Some(h) => backend_w.unlock_and_close(h),
                 None => Ok(()),
             };
             rt_w.release_slot(&*backend_w);
             rt_w.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            {
-                let mut g = match result_w.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                *g = Some(res);
-            }
+            let _ = result_w.set(res);
             signal_w.notify();
         });
         if spawned.is_err() {
             self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            let recovered = match fd_slot.lock() {
-                Ok(mut g) => g.take(),
-                Err(p) => p.into_inner().take(),
-            };
+            let recovered = fd_slot.lock().take();
             if let Some(h) = recovered {
                 if self.inner.plant == LockPlant::SyncDropOnUnlockCap {
                     drop(h);
@@ -1916,14 +1817,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         }
         loop {
             backend.wait_signal(&signal);
-            let ready = {
-                let mut g = match result_slot.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                g.take()
-            };
-            if let Some(res) = ready {
+            if let Some(&res) = result_slot.get() {
                 return res.map_err(lock_err_static);
             }
             if let Some(stopped) = is_stopped() {
@@ -1939,7 +1833,7 @@ impl<H: Send + 'static> LockRuntime<H> {
 /// caller thread even under worker-cap overflow or `thread::spawn` failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LockedFd {
-    fd: self::std::sync::Mutex<Option<blaze_sys::posix::io::OwnedFd>>,
+    fd: blaze_core::lock::Lock<Option<blaze_sys::posix::io::OwnedFd>>,
     in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
     /// The root directory the lock was taken beneath: its runtime retires the handle on drop.
     root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
@@ -1948,10 +1842,7 @@ struct LockedFd {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for LockedFd {
     fn drop(&mut self) {
-        let fd = match self.fd.lock() {
-            Ok(mut g) => g.take(),
-            Err(p) => p.into_inner().take(),
-        };
+        let fd = self.fd.lock().take();
         if let Some(fd) = fd {
             self.root_dir.locks.retire_handle(fd, &self.root_dir.retire);
         }
@@ -2451,7 +2342,7 @@ pub(crate) fn lock_exclusive_off_thread(
     let fd = root_dir.locks.lock_exclusive(&backend, &mut is_stopped, &mut sleep_backoff)?;
     let locked = blaze_own::Arc::new_in(
         LockedFd {
-            fd: self::std::sync::Mutex::new(Some(fd)),
+            fd: blaze_core::lock::Lock::new("bstd.rt.locked_fd", Some(fd)),
             in_flight: blaze_own::Arc::new_in(core::sync::atomic::AtomicUsize::new(0), alloc),
             root_dir: blaze_own::Share::share(&root_dir),
         },
@@ -2473,13 +2364,7 @@ pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Re
         drop(locked);
         return Err(lock_err_static(LockFault::InFlightAfterStop));
     }
-    let fd = {
-        let mut guard = match locked.fd.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.take()
-    };
+    let fd = locked.fd.lock().take();
     let Some(fd) = fd else {
         return Ok(());
     };
@@ -2664,7 +2549,7 @@ pub enum LockedIoPlant {
 pub struct LockedIoHandshake<R: Send + 'static> {
     in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
     active_workers: &'static core::sync::atomic::AtomicUsize,
-    slot: blaze_own::Arc<self::std::sync::Mutex<Option<R>>, blaze_own::SharedAlloc<'static>>,
+    slot: blaze_own::Arc<blaze_core::lock::Lock<Option<R>>, blaze_own::SharedAlloc<'static>>,
     signal: blaze_own::Arc<AttemptSignal, blaze_own::SharedAlloc<'static>>,
     plant: LockedIoPlant,
 }
@@ -2674,7 +2559,7 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
     pub fn new(
         in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
         active_workers: &'static core::sync::atomic::AtomicUsize,
-        slot: blaze_own::Arc<self::std::sync::Mutex<Option<R>>, blaze_own::SharedAlloc<'static>>,
+        slot: blaze_own::Arc<blaze_core::lock::Lock<Option<R>>, blaze_own::SharedAlloc<'static>>,
         signal: blaze_own::Arc<AttemptSignal, blaze_own::SharedAlloc<'static>>,
         plant: LockedIoPlant,
     ) -> Self {
@@ -2691,24 +2576,12 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
             LockedIoPlant::None => {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
-                {
-                    let mut guard = match self.slot.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    *guard = Some(res);
-                }
+                *self.slot.lock() = Some(res);
                 self.signal.notify();
                 between();
             }
             LockedIoPlant::PublishBeforeDecrement => {
-                {
-                    let mut guard = match self.slot.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    *guard = Some(res);
-                }
+                *self.slot.lock() = Some(res);
                 self.signal.notify();
                 between();
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -2731,7 +2604,6 @@ where
         + 'static,
 {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use self::std::sync::Mutex;
 
     static ACTIVE_LOCKED_IO: AtomicUsize = AtomicUsize::new(0);
 
@@ -2780,8 +2652,8 @@ where
     let alloc = lock.root_dir.alloc;
     let signal = blaze_own::Arc::new_in(AttemptSignal::new(), alloc);
     let cancelled = blaze_own::Arc::new_in(AtomicBool::new(false), alloc);
-    let slot: blaze_own::Arc<Mutex<Option<Result<R, LockIoError>>>, blaze_own::SharedAlloc<'static>> =
-        blaze_own::Arc::new_in(Mutex::new(None), alloc);
+    let slot: blaze_own::Arc<blaze_core::lock::Lock<Option<Result<R, LockIoError>>>, blaze_own::SharedAlloc<'static>> =
+        blaze_own::Arc::new_in(blaze_core::lock::Lock::new("bstd.rt.locked_io_result", None), alloc);
 
     let root_w = blaze_own::Share::share(&lock.root_dir);
     let locked_w = blaze_own::Share::share(locked_fd);
@@ -2812,14 +2684,8 @@ where
     }
 
     loop {
-        {
-            let mut guard = match slot.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(res) = guard.take() {
-                return res.map_err(NativeLockErr::Driver);
-            }
+        if let Some(res) = slot.lock().take() {
+            return res.map_err(NativeLockErr::Driver);
         }
         if let Err(stopped) = cx.stopped_by(cx.io().now()) {
             cancelled.store(true, Ordering::Release);

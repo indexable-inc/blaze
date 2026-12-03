@@ -22,11 +22,6 @@
 //! module's slot with a deadline ([`LOAD_DEADLINE`]) and a tracing span naming the module; past
 //! it the wait is [`RuntimeError::Wait`].
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "a std Mutex and Condvar hold each module's load slot; blaze_core::lock is not a dependency of this crate"
-)]
-
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_void},
@@ -38,11 +33,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use blaze_core::lock::{Lock, Signal};
 
 use blaze_expand::{Edition, HostAsk, HostError, HostWhy, ProcCall, ProcLimit, Produced, ReadAnswer, ReadKind, Reads};
 use blaze_own::Alloc;
@@ -227,8 +224,8 @@ enum SlotState {
 }
 
 struct Slot {
-    state: Mutex<SlotState>,
-    done: Condvar,
+    state: Lock<SlotState>,
+    done: Signal,
 }
 
 /// Owned handle returned by `dlopen`, closed once when the [`Loaded`] module is dropped.
@@ -295,22 +292,24 @@ unsafe impl Sync for Loaded {}
 pub struct Runtime {
     code_id: String,
     /// Loaded modules keyed by `ModuleRecord::key`.
-    slots: Mutex<BTreeMap<String, Arc<Slot>>>,
+    slots: Lock<BTreeMap<String, Arc<Slot>>>,
     /// Count of compilations performed by this runtime (0 for direct native `dlopen`).
     compiles: AtomicU64,
     /// Cumulative compile time in nanoseconds (0 for direct native `dlopen`).
     compile_ns: AtomicU64,
     /// Count of native shared libraries loaded directly via `dlopen`.
     taken: AtomicU64,
-    findings: Mutex<Vec<CompiledFinding>>,
+    findings: Lock<Vec<CompiledFinding>>,
     /// Per-phase expansion timing ([`Runtime::timed`] gives the clock).
     parts: Parts,
     /// Heap each call's [`Server`] lexes in (D102).
     heap: &'static blaze_own::Heap,
 }
 
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+#[cfg(test)]
+#[expect(clippy::disallowed_types, reason = "test-only adapter for script_probes_tests.rs")]
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The bytes a `Hash` writes, in order, hashed whole.
@@ -372,11 +371,11 @@ impl Runtime {
         let code_id = sha256_hex(&bytes.0);
         Ok(Runtime {
             code_id,
-            slots: Mutex::new(BTreeMap::new()),
+            slots: Lock::new("proc_macro.host.slots", BTreeMap::new()),
             compiles: AtomicU64::new(0),
             compile_ns: AtomicU64::new(0),
             taken: AtomicU64::new(0),
-            findings: Mutex::new(Vec::new()),
+            findings: Lock::new("proc_macro.host.findings", Vec::new()),
             parts: Parts::counted(),
             heap,
         })
@@ -428,7 +427,7 @@ impl Runtime {
 
     /// Findings recorded so far, taken.
     pub fn take_findings(&self) -> Vec<CompiledFinding> {
-        core::mem::take(&mut *lock(&self.findings))
+        core::mem::take(&mut *self.findings.lock())
     }
 
     /// Loads `module`'s native shared library once per runtime key via `dlopen` +
@@ -436,11 +435,14 @@ impl Runtime {
     pub fn load(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         use crate::ShareArc as _;
         let (slot, mine) = {
-            let mut slots = lock(&self.slots);
+            let mut slots = self.slots.lock();
             match slots.get(&module.key) {
                 Some(slot) => (slot.share_arc(), false),
                 None => {
-                    let slot = Arc::new(Slot { state: Mutex::new(SlotState::Loading), done: Condvar::new() });
+                    let slot = Arc::new(Slot {
+                        state: Lock::new("proc_macro.host.slot", SlotState::Loading),
+                        done: Signal::new("proc_macro.host.slot.done"),
+                    });
                     slots.insert(module.key.clone(), slot.share_arc());
                     (slot, true)
                 }
@@ -449,7 +451,7 @@ impl Runtime {
         let label = || format!("{} {}", module.name, module.version);
         if mine {
             let loaded = self.load_now(module);
-            *lock(&slot.state) = match &loaded {
+            *slot.state.lock() = match &loaded {
                 Ok(loaded) => SlotState::Ready(loaded.share_arc()),
                 Err(error) => SlotState::Failed(error.to_string()),
             };
@@ -458,7 +460,7 @@ impl Runtime {
         }
         let started = Instant::now();
         let deadline = started + LOAD_DEADLINE;
-        let mut state = lock(&slot.state);
+        let mut state = slot.state.lock();
         let _span = matches!(*state, SlotState::Loading)
             .then(|| blaze_trace::info_span!("proc_macro_module_wait", module = %label()).entered());
         loop {
@@ -471,7 +473,7 @@ impl Runtime {
             if now >= deadline {
                 return Err(RuntimeError::Wait { module: label(), waited: now - started });
             }
-            state = slot.done.wait_timeout(state, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+            let _ = slot.done.wait_until(&mut state, deadline);
         }
     }
 
