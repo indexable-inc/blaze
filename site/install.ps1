@@ -12,7 +12,7 @@
     Usage:
       irm https://ix.dev/blaze/install.ps1 | iex
       & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Channel canary
-      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Version 0.2.0
+      & ([scriptblock]::Create((irm https://ix.dev/blaze/install.ps1))) -Version 0.2
 
 .NOTES
     Windows support is EXPERIMENTAL in v0.2.

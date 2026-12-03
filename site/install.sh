@@ -56,7 +56,7 @@ fail() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
-            [ $# -gt 1 ] || fail "--version needs a version, such as --version 0.2.0"
+            [ $# -gt 1 ] || fail "--version needs a version, such as --version 0.2"
             VERSION="$2"
             shift 2
             ;;
@@ -164,7 +164,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
 if [ -n "$ARCHIVE" ]; then
-    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2.0-$target.tar.gz."
+    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2-$target.tar.gz."
     asset=$(basename "$ARCHIVE")
     tag=""
     say "Installing blaze from $asset for $machine..."

@@ -1068,11 +1068,14 @@ fn choice(word: &str) -> Result<Choice, CliError> {
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-/// Minecraft-style `MAJOR.MINOR` release version (`BLAZE_RELEASE` in release CI, e.g. `0.1`,
-/// else `0.1-dev` on local development builds; never ambiguous `0.0.0`).
+const RELEASE_FILE: &str = include_str!("../RELEASE");
+
+/// Minecraft-style `MAJOR.MINOR` release version (`BLAZE_RELEASE` in cargo builds, else
+/// `crates/blaze-cli/RELEASE`, which `release.yaml` stamps before self-hosted `blaze build`
+/// and defaults to `0.2-dev` on local development builds; never ambiguous `0.0.0`).
 pub(crate) const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
     Some(v) => v,
-    None => "0.1-dev",
+    None => RELEASE_FILE,
 };
 
 /// Formats `blaze-<version>` into a NUL-terminated fixed buffer fitting within `max_bytes`
@@ -1085,22 +1088,28 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
     let mut out = [0u8; 64];
     let limit = if max_bytes < 63 { max_bytes } else { 63 };
     let prefix = b"blaze-";
-    let mut v = version.as_bytes();
-    // Strip leading `v` if present (`v0.20261128.0` -> `0.20261128.0`).
-    if let [b'v', d, ..] = v {
-        if d.is_ascii_digit() {
-            if let Some((_, tail)) = v.split_first() {
-                v = tail;
-            }
-        }
+    let bytes = version.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
     }
-    if prefix.len() + v.len() > limit {
-        if let [b'0', b'.', b'2', b'0', d, ..] = v {
-            if d.is_ascii_digit() {
-                let (_, compacted) = v.split_at(4);
-                v = compacted;
-            }
-        }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    // Strip leading `v` if present (`v0.2` -> `0.2`, `v0.20261128.0` -> `0.20261128.0`).
+    if end - start >= 2 && bytes[start] == b'v' && bytes[start + 1].is_ascii_digit() {
+        start += 1;
+    }
+    if prefix.len() + (end - start) > limit
+        && end - start >= 5
+        && bytes[start] == b'0'
+        && bytes[start + 1] == b'.'
+        && bytes[start + 2] == b'2'
+        && bytes[start + 3] == b'0'
+        && bytes[start + 4].is_ascii_digit()
+    {
+        start += 4;
     }
     {
         let mut written = 0usize;
@@ -1110,9 +1119,9 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
             written += 1;
             i += 1;
         }
-        let mut j = 0usize;
-        while j < v.len() && written < limit {
-            let b = v[j];
+        let mut j = start;
+        while j < end && written < limit {
+            let b = bytes[j];
             j += 1;
             if b != 0 {
                 out[written] = b;
@@ -1162,6 +1171,10 @@ mod process_name_tests {
 
     #[test]
     fn process_name_includes_full_version_on_macos_and_compacts_calver_on_linux() {
+        assert_eq!(as_str(&build_process_name("0.2", 31)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("v0.2", 15)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("0.2\n", 15)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("0.2-dev\n", 31)), "blaze-0.2-dev");
         assert_eq!(as_str(&build_process_name("0.20261128.0", 31)), "blaze-0.20261128.0");
         assert_eq!(as_str(&build_process_name("v0.20261128.0", 31)), "blaze-0.20261128.0");
         assert_eq!(as_str(&build_process_name("0.20261128.0", 15)), "blaze-261128.0");
@@ -1362,7 +1375,7 @@ fn words<'o>(command: Command, out: &'o Out, err: &'o Out) -> &'o Out {
 
 /// Prints the single-line `blaze <MAJOR.MINOR> (<date>, <rev>, <toolchain>)` banner to `out`.
 pub(crate) fn print_blaze_version(cx: &Cx, out: &Out) -> Result<(), CliError> {
-    let ver = BLAZE_VERSION;
+    let ver = BLAZE_VERSION.trim();
     let tc = include_str!("../../../pins/toolchain").trim();
     let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
     let date = option_env!("BLAZE_BUILD_DATE").filter(|s| !s.is_empty());
