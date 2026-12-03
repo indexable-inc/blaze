@@ -218,7 +218,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         let needs_drop = |_: PTy| false;
         let built = {
             let mut lcx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks() };
+            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks(), va_list: intrinsics::VaListKind::Ptr };
             intrinsics::build(&mut self.b, &call, &mut icx)
         };
         // With no expression the refusal names the tracked fn the row was for.
