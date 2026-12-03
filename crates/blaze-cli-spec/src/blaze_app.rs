@@ -63,6 +63,28 @@ const STORE_ACTION_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "publish", help: "Publish signed toolchain records to a folder origin", .. },
 ];
 
+const TOP_FORMAT_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "tui", help: "Interactive full-screen btop-style monitor (TTY default)", .. },
+    PossibleValue { name: "tab", help: "Compact LLM-first blaze-tab table (non-TTY / --once default)", .. },
+    PossibleValue { name: "json", help: "Machine-readable deterministic JSON snapshot", .. },
+];
+
+const TOP_THEME_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "gruvbox", help: "Gruvbox Material warm sunset (default)", .. },
+    PossibleValue { name: "tokyo", help: "Tokyo Night", .. },
+    PossibleValue { name: "catppuccin", help: "Catppuccin Mocha", .. },
+    PossibleValue { name: "nord", help: "Nord", .. },
+    PossibleValue { name: "mono", help: "Monochrome (bold/dim only, zero hue escapes)", .. },
+];
+
+const TOP_SORT_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "cpu", help: "Sort by aggregate CPU% (default)", .. },
+    PossibleValue { name: "footprint", help: "Sort by physical memory footprint", .. },
+    PossibleValue { name: "io", help: "Sort by disk I/O throughput", .. },
+    PossibleValue { name: "pid", help: "Sort by OS process ID", .. },
+    PossibleValue { name: "uptime", help: "Sort by command uptime", .. },
+];
+
 const GITHUB_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Prefixed { prefix: "github:", kind: "github-repo" },
 ];
@@ -1280,6 +1302,58 @@ const DEPLOY_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const TOP_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "once",
+    help: "Capture one fleet snapshot and exit immediately (auto-enabled off-TTY)",
+    ..
+}];
+
+const TOP_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "format",
+        value_name: "FMT",
+        help: "Output format (`tui` on TTY, `tab` when `--once` or piped)",
+        possible_values: TOP_FORMAT_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "theme",
+        value_name: "NAME",
+        help: "Color theme preset (`gruvbox`, `tokyo`, `catppuccin`, `nord`, `mono`)",
+        possible_values: TOP_THEME_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "interval-ms",
+        value_name: "MS",
+        help: "Refresh poll interval in milliseconds (default 250, clamped 50..=5000)",
+        ..
+    },
+    OptSpec {
+        long: "sort",
+        value_name: "COL",
+        help: "Initial process table sort column",
+        possible_values: TOP_SORT_VALUES,
+        ..
+    },
+];
+
+const TOP_CMD: CommandSpec<'static> = CommandSpec {
+    name: "top",
+    about: "Live themeable fleet monitor for all running Blaze builds, tests, and runs",
+    usage_args: "[--once] [--format <tui|tab|json>] [--theme <name>] [--interval-ms <ms>] [--sort <col>]",
+    flags: TOP_FLAGS,
+    opts: TOP_OPTS,
+    examples: &[
+        "blaze top",
+        "blaze top --theme tokyo --sort footprint",
+        "blaze top --once --format tab",
+        "blaze top --once --format json",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const VERSION_CMD: CommandSpec<'static> = CommandSpec {
     name: "version",
     about: "Print blaze and toolchain versions",
@@ -1487,6 +1561,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "completions", about: COMPLETIONS_CMD.about, spec: &COMPLETIONS_CMD, .. },
     SubcommandSpec { name: "man", about: MAN_CMD.about, spec: &MAN_CMD, .. },
     SubcommandSpec { name: "prof", about: PROF_CMD.about, spec: &PROF_CMD, .. },
+    SubcommandSpec { name: "top", about: TOP_CMD.about, spec: &TOP_CMD, .. },
     SubcommandSpec { name: "query", about: QUERY_CMD.about, spec: &QUERY_CMD, .. },
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },
     SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
@@ -2203,7 +2278,7 @@ mod tests {
             "  ╰──────────────────────────────────────────╯\n",
             "\n",
             "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer,\n",
-            "            toolchain, warm-toolchain, store, completions, man, prof, query,\n",
+            "            toolchain, warm-toolchain, store, completions, man, prof, top, query,\n",
             "            codemod, rpc, deploy, version\n",
             "  run blaze --help for full usage\n",
         );
@@ -2225,7 +2300,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, query, codemod, rpc, deploy, version\n",
+            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
@@ -2273,5 +2348,54 @@ mod tests {
         assert!(parse_in(&BLAZE_APP, &["check", "--live"], alloc).is_err());
         assert!(parse_in(&BLAZE_APP, &["test", "--live"], alloc).is_err());
         assert!(parse_in(&BLAZE_APP, &["build", "--hot"], alloc).is_err());
+    }
+
+    #[test]
+    fn top_subcommand_parses_once_format_theme_interval_and_sort() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let entry = find_subcommand("top").expect("top subcommand");
+        assert!(entry.aliases.is_empty());
+
+        let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["top"], alloc) else {
+            panic!("expected Matched for bare `blaze top`");
+        };
+        assert!(!bare.flag("once"));
+        assert_eq!(bare.opt("format"), None);
+        assert_eq!(bare.opt("theme"), None);
+        assert_eq!(bare.opt("interval-ms"), None);
+        assert_eq!(bare.opt("sort"), None);
+
+        let Ok(ParseOutcome::Matched(full)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "top",
+                "--once",
+                "--format",
+                "json",
+                "--theme",
+                "tokyo",
+                "--interval-ms",
+                "100",
+                "--sort",
+                "footprint",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for full `blaze top`");
+        };
+        assert!(full.flag("once"));
+        assert_eq!(full.opt("format"), Some("json"));
+        assert_eq!(full.opt("theme"), Some("tokyo"));
+        assert_eq!(full.opt("interval-ms"), Some("100"));
+        assert_eq!(full.opt("sort"), Some("footprint"));
+
+        let help = format_help_with_path_in(entry.spec, &["blaze", "top"], false, alloc)
+            .expect("render top help");
+        assert!(help.as_str().contains("--once"));
+        assert!(help.as_str().contains("--format <FMT>"));
+        assert!(help.as_str().contains("--theme <NAME>"));
+        assert!(help.as_str().contains("--interval-ms <MS>"));
+        assert!(help.as_str().contains("--sort <COL>"));
     }
 }
