@@ -311,10 +311,11 @@ pub fn perf_counters_read(leader: Fd) -> Result<(u64, u64), Errno> {
     let mut read = [0u64; 3];
     // SAFETY: the kernel writes at most 24 bytes into the live local of 24 bytes.
     let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr() as usize, size_of_val(&read)) })?;
-    if got != size_of_val(&read) || read[0] != 2 {
+    let [count, insns, cycles] = read;
+    if got != size_of_val(&read) || count != 2 {
         return Err(Errno::Inval);
     }
-    Ok((read[1], read[2]))
+    Ok((insns, cycles))
 }
 
 #[cfg(test)]

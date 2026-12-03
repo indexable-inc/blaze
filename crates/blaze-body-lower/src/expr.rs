@@ -1836,7 +1836,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             (PNode::Float(_), t) if intish(t) => CastKind::FloatToInt,
             (PNode::Float(_), PNode::Float(_)) => CastKind::FloatToFloat,
             (PNode::Ptr(..), PNode::Ptr(..)) => CastKind::PtrToPtr,
-            (PNode::Ptr(..), t) if intish(t) => CastKind::ExposeAddr,
+            (PNode::Ptr(..) | PNode::FnPtr(..), t) if intish(t) => CastKind::ExposeAddr,
             (f, PNode::Ptr(..)) if intish(f) => CastKind::FromExposedAddr,
             (PNode::FnPtr(..), PNode::Ptr(..)) => CastKind::FnPtrToPtr,
             (PNode::FnDef(..), PNode::FnPtr(..)) => CastKind::ReifyFnPointer,

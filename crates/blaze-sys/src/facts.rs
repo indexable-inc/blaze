@@ -202,7 +202,7 @@ impl Aux {
             // SAFETY: the kernel's layout: the words from `argc` to the vector's end are the
             // start block, readable; the loop stops at `envp`'s null.
             let word = unsafe { stack.add(at).read() };
-            at += 1;
+            at = at.wrapping_add(1);
             if word == 0 {
                 // SAFETY: `at` is the vector's first word, by the layout above; the caller's
                 // contract makes it this process's own and unchanged.
@@ -243,7 +243,7 @@ impl Aux {
                     // saved it at exec.
                     return unsafe { Aux::from_own_table(&table) };
                 }
-                got => filled += got,
+                got => filled = filled.saturating_add(got),
             }
         }
         Err(AuxError::TooLong)

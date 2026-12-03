@@ -254,10 +254,12 @@ const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn build(filter: Filter, out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilter] {
-    let mut at = 0;
+    let mut at = 0usize;
     let mut put = |instruction: SockFilter| {
-        out[at] = instruction;
-        at += 1;
+        if let Some(slot) = out.get_mut(at) {
+            *slot = instruction;
+            at = at.saturating_add(1);
+        }
     };
     put(stmt(LD_W_ABS, DATA_ARCH));
     put(jump(JEQ_K, AUDIT_ARCH, 1, 0));
@@ -285,7 +287,7 @@ pub fn build(filter: Filter, out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilte
         put(stmt(RET_K, RET_ERRNO | EPERM));
     }
     put(stmt(RET_K, RET_ALLOW));
-    &out[..at]
+    out.get(..at).unwrap_or(&[])
 }
 
 /// Compiles a domain-based Classic-BPF seccomp filter for `allowed` on the current Linux
@@ -298,11 +300,11 @@ pub fn build_domain_filter(
     out: &mut [SockFilter; MOST_FILTER],
 ) -> usize {
     let prog = crate::effects::compile_seccomp_bpf(allowed, CURRENT_SECCOMP_ARCH);
-    let mut at = 0;
+    let mut at = 0usize;
     for &insn in prog.as_slice() {
         if let Some(slot) = out.get_mut(at) {
             *slot = SockFilter { code: insn.code, jt: insn.jt, jf: insn.jf, k: insn.k };
-            at += 1;
+            at = at.saturating_add(1);
         }
     }
     at
@@ -333,11 +335,11 @@ const _: () = assert!(deny::EPERM[0] == deny::SOCKET);
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn build_test(out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilter] {
-    let mut at = 0;
+    let mut at = 0usize;
     let mut put = |instruction: SockFilter| {
         if let Some(slot) = out.get_mut(at) {
             *slot = instruction;
-            at += 1;
+            at = at.saturating_add(1);
         }
     };
     put(stmt(LD_W_ABS, DATA_ARCH));
@@ -348,7 +350,7 @@ pub fn build_test(out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilter] {
         put(jump(JGE_K, bit, 0, 1));
         put(stmt(RET_K, RET_KILL_PROCESS));
     }
-    for &nr in deny::EPERM.iter().skip(1) {
+    for &nr in deny::EPERM.get(1..).unwrap_or(&[]) {
         put(jump(JEQ_K, nr, 0, 1));
         put(stmt(RET_K, RET_ERRNO | EPERM));
     }
@@ -469,8 +471,8 @@ fn fmt_u32(mut n: u32, buf: &mut [u8]) -> usize {
     let mut len = 0usize;
     loop {
         if let Some(slot) = tmp.get_mut(len) {
-            *slot = b'0' + u8::try_from(n % 10).unwrap_or(0);
-            len += 1;
+            *slot = b'0'.wrapping_add(u8::try_from(n % 10).unwrap_or(0));
+            len = len.saturating_add(1);
         }
         n /= 10;
         if n == 0 {
@@ -478,10 +480,12 @@ fn fmt_u32(mut n: u32, buf: &mut [u8]) -> usize {
         }
     }
     let count = len.min(buf.len());
-    for (i, dst) in buf.iter_mut().take(count).enumerate() {
-        if let Some(&digit) = tmp.get(len.saturating_sub(1 + i)) {
+    let mut i = 0usize;
+    while i < count {
+        if let (Some(dst), Some(&digit)) = (buf.get_mut(i), tmp.get(len.saturating_sub(i.saturating_add(1)))) {
             *dst = digit;
         }
+        i = i.saturating_add(1);
     }
     count
 }
@@ -506,15 +510,15 @@ fn write_id_map(which: &'static str, path: &CStr, id: u32) -> Result<(), TestCon
     let push_byte = |buf: &mut [u8; 40], at: &mut usize, b: u8| {
         if let Some(slot) = buf.get_mut(*at) {
             *slot = b;
-            *at += 1;
+            *at = at.saturating_add(1);
         }
     };
     if let Some(rest) = buf.get_mut(at..) {
-        at += fmt_u32(id, rest);
+        at = at.saturating_add(fmt_u32(id, rest));
     }
     push_byte(&mut buf, &mut at, b' ');
     if let Some(rest) = buf.get_mut(at..) {
-        at += fmt_u32(id, rest);
+        at = at.saturating_add(fmt_u32(id, rest));
     }
     push_byte(&mut buf, &mut at, b' ');
     push_byte(&mut buf, &mut at, b'1');
@@ -626,10 +630,43 @@ const MASKED_DIRS: [(&CStr, &[u8]); 4] = [
 
 #[blaze::noalloc]
 #[blaze::nopanic]
+fn cstr_bytes(path: &CStr) -> &[u8] {
+    let with_nul = path.to_bytes_with_nul();
+    with_nul.get(..with_nul.len().saturating_sub(1)).unwrap_or(&[])
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < prefix.len() {
+        if haystack.get(i) != prefix.get(i) {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    true
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    let mut i = 0usize;
+    while let (Some(d), Some(&s)) = (dst.get_mut(i), src.get(i)) {
+        *d = s;
+        i = i.wrapping_add(1);
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
 fn masked_prefix_len(path: &CStr) -> Option<usize> {
-    let bytes = path.to_bytes();
+    let bytes = cstr_bytes(path);
     for &(_, prefix) in &MASKED_DIRS {
-        if bytes.starts_with(prefix) {
+        if bytes_starts_with(bytes, prefix) {
             return Some(prefix.len());
         }
     }
@@ -641,8 +678,8 @@ fn masked_prefix_len(path: &CStr) -> Option<usize> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<(), TestConfineError> {
-    let bytes = path.to_bytes();
-    if bytes.len() + 1 > 4096 {
+    let bytes = cstr_bytes(path);
+    if bytes.len().saturating_add(1) > 4096 {
         return Err(TestConfineError::Mount { which, errno: Errno::NameTooLong });
     }
     let mut buf = [0u8; 4096];
@@ -651,7 +688,7 @@ fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<
         let is_sep = i == bytes.len() || bytes.get(i).copied() == Some(b'/');
         if is_sep && i > start {
             if let (Some(dst), Some(src)) = (buf.get_mut(..i), bytes.get(..i)) {
-                dst.copy_from_slice(src);
+                copy_bytes(dst, src);
             }
             if let Some(nul) = buf.get_mut(i) {
                 *nul = 0;
@@ -665,7 +702,7 @@ fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<
                 }
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     Ok(())
 }
@@ -701,20 +738,20 @@ fn paths_overlap(a: &[u8], b: &[u8]) -> bool {
     if a == b {
         return true;
     }
-    if a.len() > b.len() && a.starts_with(b) && a.get(b.len()).copied() == Some(b'/') {
+    if a.len() > b.len() && bytes_starts_with(a, b) && a.get(b.len()).copied() == Some(b'/') {
         return true;
     }
-    b.len() > a.len() && b.starts_with(a) && b.get(a.len()).copied() == Some(b'/')
+    b.len() > a.len() && bytes_starts_with(b, a) && b.get(a.len()).copied() == Some(b'/')
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn pick_temp_mount(keep_ro: &[&CStr]) -> Result<&'static CStr, TestConfineError> {
     for &candidate in &TEMP_MOUNTS {
-        let cand = candidate.to_bytes();
+        let cand = cstr_bytes(candidate);
         let mut collides = false;
         for &path in keep_ro {
-            if paths_overlap(path.to_bytes(), cand) {
+            if paths_overlap(cstr_bytes(path), cand) {
                 collides = true;
                 break;
             }
@@ -730,11 +767,11 @@ fn pick_temp_mount(keep_ro: &[&CStr]) -> Result<&'static CStr, TestConfineError>
 #[blaze::nopanic]
 fn make_prefixed_cstr<'a>(buf: &'a mut [u8; 512], prefix: &[u8], name: &[u8]) -> Option<&'a CStr> {
     let total = prefix.len().checked_add(name.len())?;
-    if total + 1 > buf.len() {
+    if total.checked_add(1)? > buf.len() {
         return None;
     }
-    buf.get_mut(..prefix.len())?.copy_from_slice(prefix);
-    buf.get_mut(prefix.len()..total)?.copy_from_slice(name);
+    copy_bytes(buf.get_mut(..prefix.len())?, prefix);
+    copy_bytes(buf.get_mut(prefix.len()..total)?, name);
     *buf.get_mut(total)? = 0;
     CStr::from_bytes_with_nul(buf.get(..=total)?).ok()
 }

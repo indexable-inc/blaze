@@ -1857,4 +1857,65 @@ fn coercion_as_cast_array_ref_to_slice_ref_lowers_and_verifies() {
     assert!(saw_unsize, "coercion `as &[u64]` must emit CastKind::Unsize");
 }
 
+/// Casting a function pointer directly to an integer (`handler as usize`, as in Linux
+/// `SigAction::sa_sigaction` and `vfork::start_on_stack`) lowers to `CastKind::ExposeAddr`
+/// instead of refusing with `Construct::Cast`.
+#[test]
+fn fn_ptr_as_usize_cast_lowers_and_verifies() {
+    use blaze_body::{CastKind, StmtKind, Value};
+    use blaze_typeck::{BindAnn, FnPtrHeader, PNode, Pat, PatId, PortableTys, Range, UintTy};
+
+    let mut fx = Fx::new();
+    let empty = fx.list(&[]);
+    let unit_t = fx.ty(PNode::Tuple(empty));
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let fn_sig = fx.list(&[unit_t]);
+    let fn_ptr_t = fx.ty(PNode::FnPtr(fn_sig, FnPtrHeader::RUST));
+    let owner = fx.func("fn_to_usize", 0, &[fn_ptr_t], usize_t, Default::default());
+    fx.finish();
+
+    let mut body_tys = PortableTys::new_in(heap());
+    let b_usize = body_tys.intern(PNode::Uint(UintTy::Usize)).expect("usize");
+    let pats = [Pat::Bind {
+        ann: BindAnn { by_ref: None, mutable: false },
+        name: Name::of("f"),
+        sub: None,
+        ty: None,
+    }];
+    let pat_ranges = [Range { start: 0, end: 1 }];
+    let params = [PatId(0)];
+    let exprs = [
+        Expr::Local(PatId(0)),
+        Expr::Cast { operand: ExprId(0), ty: b_usize },
+    ];
+    let expr_ranges = [Range { start: 0, end: 1 }, Range { start: 0, end: 10 }];
+    let mut bv = empty_body_view(owner, body_tys.view(), ExprId(1));
+    bv.params = &params;
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+
+    let mut cx = InferCtx::new_in(heap());
+    let c = match blaze_typeck::check(&bv, &fx, &mut cx, &Needs::new_in(heap()), heap()) {
+        Ok(Outcome::Done(c)) => c,
+        Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+
+    let body = lower(&bv, &c, &Plain, heap()).expect("fn ptr `as usize` must lower cleanly");
+    blaze_body::verify(&body).expect("lowered body must verify");
+    let bv_ir = body.view();
+    let mut saw_expose = false;
+    for s in 0..bv_ir.stmts() {
+        if let StmtKind::Assign { value: Value::Cast { kind: CastKind::ExposeAddr, .. }, .. } =
+            bv_ir.stmt(blaze_body::Stmt(s)).expect("stmt").kind
+        {
+            saw_expose = true;
+        }
+    }
+    assert!(saw_expose, "fn ptr `as usize` must emit CastKind::ExposeAddr");
+}
+
 mod become_refusals;

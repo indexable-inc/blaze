@@ -526,7 +526,11 @@ impl FileHandle {
     pub fn new(handle_type: i32, bytes: &[u8]) -> Result<FileHandle, Errno> {
         let mut handle = FileHandle { handle_bytes: 0, handle_type, f_handle: [0; MAX_HANDLE_SZ] };
         let into = handle.f_handle.get_mut(..bytes.len()).ok_or(Errno::Overflow)?;
-        into.copy_from_slice(bytes);
+        let mut i = 0usize;
+        while let (Some(dst), Some(&src)) = (into.get_mut(i), bytes.get(i)) {
+            *dst = src;
+            i = i.wrapping_add(1);
+        }
         // At most MAX_HANDLE_SZ (checked above): the cut keeps it.
         handle.handle_bytes = bytes.len() as u32;
         Ok(handle)
