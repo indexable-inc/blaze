@@ -18,6 +18,27 @@ pub const CRATES_IO_INDEX: &str = "sparse+https://index.crates.io/";
 /// The headers of every index request (cargo's): the protocol's version, and plain text.
 pub const INDEX_HEADERS: [(&str, &str); 2] = [("cargo-protocol", "version=1"), ("accept", "text/plain")];
 
+/// Whether an HTTP request to a registry at `index_url` should attach an `Authorization` header.
+///
+/// Matches Cargo's policy for sparse indexes and `.crate` downloads:
+/// - Always `false` when no credential is configured.
+/// - Always `true` when `config.json` declared `"auth-required": true`.
+/// - Always `true` for non-`crates.io` registries whenever credentials are configured (so private
+///   sparse registries receive `Authorization` on build-time index fetches and `.crate` downloads).
+/// - `false` for public `crates.io` reads when `auth_required == false`, avoiding leaking publish
+///   tokens on anonymous public reads.
+pub fn should_authenticate(index_url: &str, auth_required: bool, has_credential: bool) -> bool {
+    if !has_credential {
+        return false;
+    }
+    if auth_required {
+        return true;
+    }
+    let normalized = index_url.strip_prefix("sparse+").unwrap_or(index_url).trim_end_matches('/');
+    let crates_io = CRATES_IO_INDEX.strip_prefix("sparse+").unwrap_or(CRATES_IO_INDEX).trim_end_matches('/');
+    normalized != crates_io
+}
+
 /// The longest crate name asked for: crates.io's limit is 64; another registry's names are held
 /// to this.
 pub const MOST_NAME: usize = 256;
@@ -122,7 +143,7 @@ pub enum AnswerKind {
     /// machine fails the file at once with its status (machine.rs, `IndexWhy::Status`), as
     /// for [`AnswerKind::Other`]; the kind is kept apart so a report can say "try later".
     Transient,
-    /// 401: the registry wants credentials, which this crate has none of.
+    /// 401: the registry requires authentication or rejected the credentials sent.
     Unauthorized,
     /// Anything else: a typed failure naming the status.
     Other,
@@ -141,7 +162,8 @@ pub fn answer_kind(status: u16) -> AnswerKind {
 
 /// A registry, as its cache folder is named: the first 16 bytes of the BLAKE3 of its index URL
 /// as a source names it (`sparse+https://index.crates.io/`), so two registries never share
-/// records and no path or host of the machine is in the key.
+/// records, no path or host of the machine is in the key, and credentials/tokens NEVER enter the
+/// key (rule 25 and secret redaction).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct RegistryKey(pub [u8; 16]);
 
