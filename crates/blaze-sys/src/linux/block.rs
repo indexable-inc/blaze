@@ -192,10 +192,7 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     put(b"/queue/", &mut path);
     put(fact.name(), &mut path);
     // `path` ends in its NUL: the buffer was zeros and `put` never writes its last byte.
-    let Some(slice) = at.checked_add(1).and_then(|end| path.get(..end)) else {
-        return Err(Errno::NameTooLong);
-    };
-    let Ok(text) = core::ffi::CStr::from_bytes_with_nul(slice) else {
+    let Some(text) = at.checked_add(1).and_then(|end| path.get(..end)).and_then(Path::from_bytes_with_nul) else {
         return Err(Errno::NameTooLong);
     };
     let fd: OwnedFd = owned(open_read(text))?;
@@ -217,7 +214,7 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
 /// these fixed names under `/sys/dev/block` are opened.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn open_read(path: &core::ffi::CStr) -> usize {
+fn open_read(path: Path<'_>) -> usize {
     let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     unsafe { raw::syscall4(nr::OPENAT, arg(super::CWD), path.as_ptr() as usize, flags.bits() as usize, 0) }
