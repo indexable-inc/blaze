@@ -20,13 +20,14 @@ and execution at the hardware's floor.
   Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
   ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
   `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
-- **Autonomy (LLM era = infinite time):** Never pause for permission or option-picking: whenever
-  criticism, benchmark gaps, or follow-up fixes surface (from user or dogfooding), note tradeoffs
-  briefly and immediately execute ALL best long-term SOTA fixes in parallel subagents across
-  disjoint areas, verify (DST/oracle/smoke), and admin-merge (stop only for irreversible or
-  security/billing boundaries). Graduate proven PoCs to `bstd`; on suboptimal/WET/drifted code,
-  diagnose **why**, fix at the highest rung (**language/`#[comptime]` or `bstd` -> closed/proof type
-  -> lint/ratchet -> skill/rule**), and sweep the class. Show `Effort`/`Impact` bars.
+- **Autonomy (Design for 2040; infinite time):** Anchor EVERY architecture, primitive, and UX
+  decision to **how things should be in 2040** — never incremental 2026 patches. Never pause for
+  permission or option-picking: when criticism, benchmark gaps, or follow-up fixes surface, note
+  tradeoffs briefly and execute ALL best 2040 SOTA fixes via parallel disjoint subagents, verify
+  (DST/oracle/smoke), and admin-merge (stop only for irreversible or security/billing boundaries).
+  Graduate proven PoCs to `bstd`; on suboptimal/WET/drifted code, diagnose **why**, fix at the
+  highest rung (**language/`#[comptime]` or `bstd` -> closed/proof type -> lint/ratchet ->
+  skill/rule**), and sweep the class. Show `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
@@ -87,7 +88,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
 - **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
-- **62. sota-first**: Before optimizing, question & replace flawed arch/primitives; SOTA in 1 sweep (latest); 2-fix stop.
+- **62. sota-first**: Design for 2040 (no 2026 patches): question/replace flawed arch first; SOTA in 1 sweep; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
