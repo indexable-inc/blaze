@@ -158,6 +158,7 @@ dependencies = [
  "blaze-hash",
  "blaze-machine",
  "blaze-own",
+ "blaze-pqc",
  "blaze-sha1",
  "blaze-std",
  "rustls",
@@ -795,6 +796,16 @@ name = "blaze-pins"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-pqc"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-sha256",
+ "rustls",
+]
+
+[[package]]
 name = "blaze-preview"
 version = "0.0.0"
 dependencies = [
@@ -1059,6 +1070,7 @@ dependencies = [
  "blaze-meter",
  "blaze-own",
  "blaze-phf",
+ "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
  "blaze-report",
