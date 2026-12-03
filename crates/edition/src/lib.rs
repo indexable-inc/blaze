@@ -120,6 +120,9 @@ impl fmt::Display for Edition {
 pub enum BlazeEdition {
     /// `blaze-2026.11`: Rust 2024, `std` is bstd, `main` takes `&Cx` and `Io`.
     Blaze2026_11 = 0,
+    /// `blaze-2027`: Rust 2024, `std` is bstd, closed effects by default, and
+    /// [`Extensions::BLAZE_2027`] on by default.
+    Blaze2027 = 1,
 }
 
 /// A manifest's `edition` that starts [`BlazeEdition::MANIFEST_PREFIX`] and is no blaze
@@ -156,10 +159,12 @@ impl fmt::Display for KnownBlazeEditions {
 }
 
 impl BlazeEdition {
-    /// The newest: what `blaze new` writes, and what `blaze::not_latest_edition` asks for.
+    /// The newest stable blaze edition: what `blaze new` writes, and what `blaze::not_latest_edition` asks for.
     pub const LATEST: BlazeEdition = BlazeEdition::Blaze2026_11;
+    /// The next opt-in blaze edition (`blaze-2027`): closed effects and [`Extensions::BLAZE_2027`] by default.
+    pub const NEXT: BlazeEdition = BlazeEdition::Blaze2027;
     /// Every blaze edition, oldest first.
-    pub const ALL: [BlazeEdition; 1] = [BlazeEdition::Blaze2026_11];
+    pub const ALL: [BlazeEdition; 2] = [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027];
     /// What a manifest's `edition` starts with when it names a blaze edition.
     pub const MANIFEST_PREFIX: &'static str = "blaze-";
     /// The name of the dependency a crate of a blaze edition calls `std`: blaze's standard
@@ -171,17 +176,19 @@ impl BlazeEdition {
     /// is the program's entry (it calls the crate's own `main` with the roots it takes).
     pub const ENTRY_MODULE: &'static str = "__blaze_entry";
 
-    /// Its version, as the crate attribute says it: `2026.11`.
+    /// Its version, as the crate attribute says it: `2026.11`, `2027`.
     pub const fn version(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "2026.11",
+            BlazeEdition::Blaze2027 => "2027",
         }
     }
 
-    /// What a manifest's `edition` says for it: `blaze-2026.11`.
+    /// What a manifest's `edition` says for it: `blaze-2026.11`, `blaze-2027`.
     pub const fn manifest(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "blaze-2026.11",
+            BlazeEdition::Blaze2027 => "blaze-2027",
         }
     }
 
@@ -189,13 +196,16 @@ impl BlazeEdition {
     pub const fn rust(self) -> Edition {
         match self {
             BlazeEdition::Blaze2026_11 => Edition::Edition2024,
+            BlazeEdition::Blaze2027 => Edition::Edition2024,
         }
     }
 
     /// The module of its `std`'s `prelude` a crate of it has in scope: `blaze_2026_11`.
+    /// `Blaze2027` shares `bstd::prelude::blaze_2026_11` until `bstd` ships a distinct 2027 prelude.
     pub const fn prelude(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "blaze_2026_11",
+            BlazeEdition::Blaze2027 => "blaze_2026_11",
         }
     }
 
@@ -204,6 +214,23 @@ impl BlazeEdition {
     pub const fn crate_attr(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "#![blaze::edition = \"2026.11\"]",
+            BlazeEdition::Blaze2027 => "#![blaze::edition = \"2027\"]",
+        }
+    }
+
+    /// Whether functions in this edition have closed (declared) effects by default.
+    pub const fn closed_effects_by_default(self) -> bool {
+        match self {
+            BlazeEdition::Blaze2026_11 => false,
+            BlazeEdition::Blaze2027 => true,
+        }
+    }
+
+    /// The blaze syntax extensions enabled by default for crates on this edition.
+    pub const fn default_extensions(self) -> Extensions {
+        match self {
+            BlazeEdition::Blaze2026_11 => Extensions::NONE,
+            BlazeEdition::Blaze2027 => Extensions::BLAZE_2027,
         }
     }
 
@@ -324,17 +351,39 @@ impl Extensions {
     /// `#![blaze::uniq]`: `&uniq T`, `&'a uniq T`, `&uniq expr`, `&uniq self`, `ref uniq x`
     /// and the pattern `&uniq pat` are the unique reference, spelled for what it guarantees; each is exactly
     /// its `mut` spelling from the syntax tree on (docs/plan/design/edition.md, change 10).
-        pub const UNIQ: Extensions = Extensions { bits: 1 << 0 };
+    pub const UNIQ: Extensions = Extensions { bits: 1 << 0 };
     /// `#![blaze::error_unions]`: `A | B` in type position (docs/plan/design/edition.md,
-        /// change 2).
+    /// change 2).
     pub const ERROR_UNIONS: Extensions = Extensions { bits: 1 << 1 };
     /// `#![blaze::records]`: the record type `{ a: T, b: U }`, the record value
     /// `{ a: x, b: y }`, the record pattern `{ a, b: p, .. }` and a record parameter's field
     /// defaults (docs/plan/design/records.md; docs/plan/design/edition.md, change 4).
-        pub const RECORDS: Extensions = Extensions { bits: 1 << 2 };
+    pub const RECORDS: Extensions = Extensions { bits: 1 << 2 };
+    /// `#![blaze::compute]`: pure parallel comprehensions `for [i: N]` and algebraic
+    /// reductions `sum[k: K]`.
+    pub const COMPUTE: Extensions = Extensions { bits: 1 << 3 };
+    /// `#![blaze::numeric]`: lexical `with numeric(...)` contracts.
+    pub const NUMERIC: Extensions = Extensions { bits: 1 << 4 };
+    /// `#![blaze::schedule]`: verified `#[blaze::schedule(...)]` lowering blocks.
+    pub const SCHEDULE: Extensions = Extensions { bits: 1 << 5 };
+    /// Every syntax extension enabled by default under [`BlazeEdition::Blaze2027`].
+    pub const BLAZE_2027: Extensions = Extensions {
+        bits: Self::UNIQ.bits
+            | Self::ERROR_UNIONS.bits
+            | Self::RECORDS.bits
+            | Self::COMPUTE.bits
+            | Self::NUMERIC.bits
+            | Self::SCHEDULE.bits,
+    };
     /// Every extension, in bit order: what a test walks to cover each set.
-    pub const ALL: [Extensions; 3] =
-        [Extensions::UNIQ, Extensions::ERROR_UNIONS, Extensions::RECORDS];
+    pub const ALL: [Extensions; 6] = [
+        Extensions::UNIQ,
+        Extensions::ERROR_UNIONS,
+        Extensions::RECORDS,
+        Extensions::COMPUTE,
+        Extensions::NUMERIC,
+        Extensions::SCHEDULE,
+    ];
     /// How many low bits the set takes: one per extension.
     pub const BITS: u32 = Self::ALL.len() as u32;
     /// Every bit some extension has.
@@ -379,6 +428,21 @@ impl Extensions {
     pub const fn records(self) -> bool {
         self.bits & Self::RECORDS.bits != 0
     }
+
+    /// Whether `#![blaze::compute]` is on.
+    pub const fn compute(self) -> bool {
+        self.bits & Self::COMPUTE.bits != 0
+    }
+
+    /// Whether `#![blaze::numeric]` is on.
+    pub const fn numeric(self) -> bool {
+        self.bits & Self::NUMERIC.bits != 0
+    }
+
+    /// Whether `#![blaze::schedule]` is on.
+    pub const fn schedule(self) -> bool {
+        self.bits & Self::SCHEDULE.bits != 0
+    }
 }
 
 #[cfg(test)]
@@ -387,7 +451,10 @@ mod blaze_edition_tests {
 
     use blaze_own::FixedString;
 
-    use super::{BlazeEdition, Edition, KnownBlazeEditions, NoEdition, PackageEdition, ParseEditionError};
+    use super::{
+        BlazeEdition, Edition, Extensions, KnownBlazeEditions, NoEdition, PackageEdition,
+        ParseEditionError,
+    };
 
     /// What `args` prints, inline: no test here prints past 128 bytes, and one that did is
     /// refused by name rather than cut.
@@ -398,24 +465,87 @@ mod blaze_edition_tests {
     }
 
     /// Each blaze edition is read back from each of its spellings, and every spelling is
-    /// derived from the version: the manifest's value, the crate attribute, the prelude.
+    /// derived from the version: the manifest's value and the crate attribute.
     #[test]
     fn every_spelling_of_a_blaze_edition_reads_back() {
         for it in BlazeEdition::ALL {
             assert_eq!(BlazeEdition::from_version(it.version()), Some(it));
+            assert_eq!(BlazeEdition::of_manifest(it.manifest()), Ok(Some(it)));
             assert_eq!(BlazeEdition::from_manifest(it.manifest()), Ok(Some(it)));
+            assert_eq!(
+                PackageEdition::of_manifest(it.manifest()),
+                Ok(PackageEdition { syntax: it.rust(), blaze: Some(it) })
+            );
             assert_eq!(it.manifest(), &*said(format_args!("{}{}", BlazeEdition::MANIFEST_PREFIX, it.version())));
             assert_eq!(it.crate_attr(), &*said(format_args!("#![{} = \"{}\"]", BlazeEdition::ATTR, it.version())));
-            let mut prelude: FixedString<128> = FixedString::new();
-            prelude.try_push_str("blaze_").expect("fits");
-            for c in it.version().chars() {
-                prelude.try_push(if c == '.' { '_' } else { c }).expect("fits");
-            }
-            assert_eq!(it.prelude(), &*prelude);
             assert_eq!(&*said(format_args!("{it}")), it.manifest());
         }
-        assert_eq!(BlazeEdition::LATEST, *BlazeEdition::ALL.last().unwrap());
+        assert_eq!(BlazeEdition::Blaze2026_11.prelude(), "blaze_2026_11");
+        assert_eq!(BlazeEdition::Blaze2027.prelude(), "blaze_2026_11");
+        assert_eq!(BlazeEdition::LATEST, BlazeEdition::Blaze2026_11);
+        assert_eq!(BlazeEdition::NEXT, BlazeEdition::Blaze2027);
+        assert_eq!(BlazeEdition::NEXT, *BlazeEdition::ALL.last().unwrap());
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
+        assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
+    }
+
+    /// `Blaze2027` enables closed effects by default and turns on all 6 syntax extensions;
+    /// `Blaze2026_11` keeps open effects and no default extensions.
+    #[test]
+    fn blaze_2027_closed_effects_and_default_extensions() {
+        assert!(!BlazeEdition::Blaze2026_11.closed_effects_by_default());
+        assert!(BlazeEdition::Blaze2027.closed_effects_by_default());
+
+        assert_eq!(BlazeEdition::Blaze2026_11.default_extensions(), Extensions::NONE);
+        assert_eq!(BlazeEdition::Blaze2027.default_extensions(), Extensions::BLAZE_2027);
+
+        let all = Extensions::ALL.into_iter().fold(Extensions::NONE, Extensions::with);
+        assert_eq!(Extensions::BLAZE_2027, all);
+        assert!(Extensions::BLAZE_2027.uniq());
+        assert!(Extensions::BLAZE_2027.error_unions());
+        assert!(Extensions::BLAZE_2027.records());
+        assert!(Extensions::BLAZE_2027.compute());
+        assert!(Extensions::BLAZE_2027.numeric());
+        assert!(Extensions::BLAZE_2027.schedule());
+        assert!(!Extensions::BLAZE_2027.is_none());
+    }
+
+    /// All 6 extension bits round-trip through `bits()`/`from_bits()`, unknown upper bits are
+    /// refused, and every predicate checks its own bit exclusively.
+    #[test]
+    fn extensions_all_six_bits_round_trip() {
+        assert_eq!(Extensions::ALL.len(), 6);
+        assert_eq!(Extensions::BITS, 6);
+        assert!(Extensions::NONE.is_none());
+        assert!(!Extensions::NONE.uniq());
+        assert!(!Extensions::NONE.error_unions());
+        assert!(!Extensions::NONE.records());
+        assert!(!Extensions::NONE.compute());
+        assert!(!Extensions::NONE.numeric());
+        assert!(!Extensions::NONE.schedule());
+
+        for raw in 0u8..=u8::MAX {
+            if raw < (1u8 << Extensions::BITS) {
+                let ext = Extensions::from_bits(raw).expect("valid 6-bit mask");
+                assert_eq!(ext.bits(), raw);
+                assert_eq!(ext.is_none(), raw == 0);
+                assert_eq!(ext.uniq(), raw & (1 << 0) != 0);
+                assert_eq!(ext.error_unions(), raw & (1 << 1) != 0);
+                assert_eq!(ext.records(), raw & (1 << 2) != 0);
+                assert_eq!(ext.compute(), raw & (1 << 3) != 0);
+                assert_eq!(ext.numeric(), raw & (1 << 4) != 0);
+                assert_eq!(ext.schedule(), raw & (1 << 5) != 0);
+            } else {
+                assert_eq!(Extensions::from_bits(raw), None, "upper bit {raw:#x} must be refused");
+            }
+        }
+
+        for (i, single) in Extensions::ALL.into_iter().enumerate() {
+            assert_eq!(single.bits(), 1u8 << i);
+            assert!(!single.is_none());
+            assert_eq!(single.with(Extensions::NONE), single);
+            assert_eq!(single.with(single), single);
+        }
     }
 
     /// A Rust edition is no blaze edition and no error; a `blaze-` value blaze does not know
@@ -426,19 +556,23 @@ mod blaze_edition_tests {
             assert_eq!(BlazeEdition::of_manifest(rust), Ok(None), "{rust}");
             assert_eq!(BlazeEdition::from_manifest(rust), Ok(None), "{rust}");
         }
-        assert_eq!(&*said(format_args!("{KnownBlazeEditions}")), "`blaze-2026.11`");
-        for unknown in ["blaze-", "blaze-2024", "blaze-2026.12", "blaze-2026.11 "] {
+        assert_eq!(&*said(format_args!("{KnownBlazeEditions}")), "`blaze-2026.11`, `blaze-2027`");
+        for unknown in ["blaze-", "blaze-2024", "blaze-2026.12", "blaze-2026.11 ", "blaze-2028"] {
             assert_eq!(BlazeEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
             assert_eq!(PackageEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
             // The deprecated form, while blaze-new calls it.
             let refused = BlazeEdition::from_manifest(unknown).unwrap_err();
             assert_eq!(refused.written, unknown);
             let text = said(format_args!("{refused}"));
-            assert!(text.contains(unknown) && text.contains("`blaze-2026.11`"), "{text}");
+            assert!(
+                text.contains(unknown) && text.contains("`blaze-2026.11`") && text.contains("`blaze-2027`"),
+                "{text}"
+            );
         }
         assert_eq!(PackageEdition::of_manifest("2019"), Err(NoEdition::Unknown));
         assert_eq!("2019".parse::<Edition>(), Err(ParseEditionError(())));
         assert_eq!("2021".parse::<Edition>(), Ok(Edition::Edition2021));
         assert_eq!(BlazeEdition::from_version("blaze-2026.11"), None, "the attribute says the version alone");
+        assert_eq!(BlazeEdition::from_version("blaze-2027"), None, "the attribute says the version alone");
     }
 }

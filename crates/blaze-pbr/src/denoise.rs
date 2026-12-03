@@ -99,35 +99,34 @@ pub fn denoise_atrous(
     // non-emissive specular spikes > 4x the local 3×3 average!).
     if opts.firefly_clamp {
         for y in 1..(h - 1) {
-            for x in 1..(w - 1) {
-                let idx = y * w + x;
-                let gp = gbuf[idx];
+            let row_above = &hdr[(y - 1) * w..y * w];
+            let row_mid = &hdr[y * w..(y + 1) * w];
+            let row_below = &hdr[(y + 1) * w..(y + 2) * w];
+            let gbuf_inner = &gbuf[y * w + 1..(y + 1) * w - 1];
+            let tmp_inner = &mut tmp[y * w + 1..(y + 1) * w - 1];
+            for (((out_px, &gp), above), (mid, below)) in core::iter::zip(
+                core::iter::zip(core::iter::zip(tmp_inner.iter_mut(), gbuf_inner.iter()), row_above.windows(3)),
+                core::iter::zip(row_mid.windows(3), row_below.windows(3)),
+            ) {
                 if gp.preserve > 0.75 || !gp.depth.is_finite() {
                     continue;
                 }
-                let cp = hdr[idx];
-                let lp = luma(cp);
-                if lp < 0.8 {
-                    continue;
-                }
-                let mut sum_l = 0.0f64;
-                let mut max_nb = 0.0f64;
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let ni = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
-                        let nl = luma(hdr[ni]);
-                        sum_l += nl;
-                        max_nb = max_nb.max(nl);
+                if let (&[a0, a1, a2], &[m0, cp, m2], &[b0, b1, b2]) = (above, mid, below) {
+                    let lp = luma(cp);
+                    if lp < 0.8 {
+                        continue;
                     }
-                }
-                let avg_l = sum_l * 0.125;
-                let cap = (avg_l * 3.5).max(max_nb * 1.35).max(1.2);
-                if lp > cap {
-                    let s = cap / lp;
-                    tmp[idx] = [cp[0] * s, cp[1] * s, cp[2] * s];
+                    let (sum_l, max_nb) =
+                        [a0, a1, a2, m0, m2, b0, b1, b2].into_iter().fold((0.0f64, 0.0f64), |(sum_l, max_nb), nb| {
+                            let nl = luma(nb);
+                            (sum_l + nl, max_nb.max(nl))
+                        });
+                    let avg_l = sum_l * 0.125;
+                    let cap = (avg_l * 3.5).max(max_nb * 1.35).max(1.2);
+                    if lp > cap {
+                        let s = cap / lp;
+                        *out_px = cp.map(|c| c * s);
+                    }
                 }
             }
         }
@@ -136,6 +135,9 @@ pub fn denoise_atrous(
 
     let inv_2sig_a = 1.0 / (2.0 * opts.sigma_albedo.max(1e-3) * opts.sigma_albedo.max(1e-3));
     let inv_sig_d = 1.0 / opts.sigma_depth.max(1e-4);
+    let max_y = (h - 1) as isize;
+    let max_x = (w - 1) as isize;
+    let center_w = B3_KERNEL[2] * B3_KERNEL[2];
 
     // Multi-scale À-Trous passes: two `step = 1` passes suppress 1-pixel Nyquist Monte Carlo
     // grain cleanly before dyadic widening (`2, 4, 8`) smooths wide soft shadow & GI penumbras.
@@ -145,16 +147,27 @@ pub fn denoise_atrous(
         // Slightly tighten luminance sensitivity on wider passes so contact shadows stay crisp.
         let sig_l = opts.sigma_luma * (1.0 - 0.12 * (pass as f64)).max(0.20);
         let inv_sig_l = 1.0 / sig_l;
+        let hdr_ro: &[[f64; 3]] = &*hdr;
 
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                let gp = gbuf[idx];
-                let cp = hdr[idx];
+        for (y, ((out_row, g_row), hdr_row)) in core::iter::zip(
+            core::iter::zip(tmp.chunks_exact_mut(w), gbuf.chunks_exact(w)),
+            hdr_ro.chunks_exact(w),
+        )
+        .enumerate()
+        {
+            let q_rows: [(&[GBufferPixel], &[[f64; 3]], f64, isize); 5] = core::array::from_fn(|iy| {
+                let ky = iy as isize - 2;
+                let qy = (y as isize + ky * step).clamp(0, max_y) as usize;
+                let row_start = qy * w;
+                (&gbuf[row_start..row_start + w], &hdr_ro[row_start..row_start + w], B3_KERNEL[iy], ky)
+            });
 
+            for (x, ((out_px, &gp), &cp)) in
+                core::iter::zip(core::iter::zip(out_row.iter_mut(), g_row.iter()), hdr_row.iter()).enumerate()
+            {
                 // Never blur background sky or mirror/emissive surfaces!
                 if !gp.depth.is_finite() || gp.preserve >= 0.92 {
-                    tmp[idx] = cp;
+                    *out_px = cp;
                     continue;
                 }
 
@@ -165,65 +178,100 @@ pub fn denoise_atrous(
                 let ap = gp.albedo;
                 let preserve_scale = (1.0 - f64::from(gp.preserve)).clamp(0.0, 1.0);
 
-                let center_w = B3_KERNEL[2] * B3_KERNEL[2];
-                let mut acc = [cp[0] * center_w, cp[1] * center_w, cp[2] * center_w];
-                let mut w_sum = center_w;
+                let (acc, w_sum) = q_rows.iter().fold(
+                    (cp.map(|c| c * center_w), center_w),
+                    |(acc, w_sum), &(gq_row, cq_row, wy, ky)| {
+                        core::iter::zip(B3_KERNEL, -2isize..=2).fold((acc, w_sum), |(acc, w_sum), (wx, kx)| {
+                            if kx == 0 && ky == 0 {
+                                return (acc, w_sum);
+                            }
+                            let qx = (x as isize + kx * step).clamp(0, max_x) as usize;
+                            let gq = gq_row[qx];
+                            if !gq.depth.is_finite() {
+                                return (acc, w_sum);
+                            }
 
-                for ky in -2isize..=2 {
-                    let qy = (y as isize + ky * step).clamp(0, (h - 1) as isize) as usize;
-                    let wy = B3_KERNEL[(ky + 2) as usize];
-                    for kx in -2isize..=2 {
-                        if kx == 0 && ky == 0 {
-                            continue;
-                        }
-                        let qx = (x as isize + kx * step).clamp(0, (w - 1) as isize) as usize;
-                        let qidx = qy * w + qx;
-                        let gq = gbuf[qidx];
-                        if !gq.depth.is_finite() {
-                            continue;
-                        }
+                            // 1. Depth edge stopping (relative depth jump across silhouettes & balusters).
+                            let rel_d = (gp.depth - gq.depth).abs() / dp;
+                            if rel_d > opts.sigma_depth * 5.0 {
+                                return (acc, w_sum);
+                            }
+                            let wd = exp(-rel_d * inv_sig_d);
 
-                        // 1. Depth edge stopping (relative depth jump across silhouettes & balusters).
-                        let rel_d = (gp.depth - gq.depth).abs() / dp;
-                        if rel_d > opts.sigma_depth * 5.0 {
-                            continue;
-                        }
-                        let wd = exp(-rel_d * inv_sig_d);
+                            // 2. Normal edge stopping (preserves bevels, 90° corners, and normal maps).
+                            let ndot = f64::from(np[0] * gq.normal[0] + np[1] * gq.normal[1] + np[2] * gq.normal[2])
+                                .clamp(0.0, 1.0);
+                            if ndot < 0.72 {
+                                return (acc, w_sum);
+                            }
+                            let wn = pow(ndot, opts.normal_power);
 
-                        // 2. Normal edge stopping (preserves bevels, 90° corners, and normal maps).
-                        let ndot = f64::from(np[0] * gq.normal[0] + np[1] * gq.normal[1] + np[2] * gq.normal[2]).clamp(0.0, 1.0);
-                        if ndot < 0.72 {
-                            continue;
-                        }
-                        let wn = pow(ndot, opts.normal_power);
+                            // 3. Albedo edge stopping (preserves sharp wood grain, mortar, panel seams & rivets!).
+                            let da0 = f64::from(ap[0] - gq.albedo[0]);
+                            let da1 = f64::from(ap[1] - gq.albedo[1]);
+                            let da2 = f64::from(ap[2] - gq.albedo[2]);
+                            let da2_sum = da0 * da0 + da1 * da1 + da2 * da2;
+                            let wa = exp(-da2_sum * inv_2sig_a);
 
-                        // 3. Albedo edge stopping (preserves sharp wood grain, mortar, panel seams & rivets!).
-                        let da0 = f64::from(ap[0] - gq.albedo[0]);
-                        let da1 = f64::from(ap[1] - gq.albedo[1]);
-                        let da2 = f64::from(ap[2] - gq.albedo[2]);
-                        let da2_sum = da0 * da0 + da1 * da1 + da2 * da2;
-                        let wa = exp(-da2_sum * inv_2sig_a);
+                            // 4. Relative luminance stopping (preserves sharp direct sun shadow edges!).
+                            let cq = cq_row[qx];
+                            let dl = (lp - luma(cq)).abs() / luma_scale;
+                            let wl = exp(-dl * inv_sig_l);
 
-                        // 4. Relative luminance stopping (preserves sharp direct sun shadow edges!).
-                        let cq = hdr[qidx];
-                        let dl = (lp - luma(cq)).abs() / luma_scale;
-                        let wl = exp(-dl * inv_sig_l);
-
-                        let k_w = wy * B3_KERNEL[(kx + 2) as usize];
-                        let w_tot = k_w * wd * wn * wa * wl * preserve_scale;
-                        acc[0] += cq[0] * w_tot;
-                        acc[1] += cq[1] * w_tot;
-                        acc[2] += cq[2] * w_tot;
-                        w_sum += w_tot;
-                    }
-                }
+                            let k_w = wy * wx;
+                            let w_tot = k_w * wd * wn * wa * wl * preserve_scale;
+                            (
+                                [acc[0] + cq[0] * w_tot, acc[1] + cq[1] * w_tot, acc[2] + cq[2] * w_tot],
+                                w_sum + w_tot,
+                            )
+                        })
+                    },
+                );
 
                 let inv_w = 1.0 / w_sum;
-                tmp[idx] = [acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w];
+                *out_px = acc.map(|c| c * inv_w);
             }
         }
         hdr.copy_from_slice(&tmp);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::heap;
+
+    use super::*;
+
+    #[test]
+    fn firefly_clamp_suppresses_isolated_spike_and_preserves_sky() {
+        let h = heap().alloc();
+        let w = 5u32;
+        let ht = 5u32;
+        let n = (w * ht) as usize;
+        let mut hdr = Vec::from_elem_in([0.2, 0.2, 0.2], n, h);
+        let mut gbuf = Vec::from_elem_in(
+            GBufferPixel { albedo: [0.5; 3], normal: [0.0, 0.0, 1.0], depth: 2.0, preserve: 0.0 },
+            n,
+            h,
+        );
+        // Isolated firefly at center (2, 2) and sky pixel at (0, 0).
+        hdr[12] = [20.0, 20.0, 20.0];
+        hdr[0] = [5.0, 6.0, 7.0];
+        gbuf[0] = GBufferPixel::SKY;
+
+        denoise_atrous(
+            &mut hdr,
+            &gbuf,
+            w,
+            ht,
+            DenoiseOpts { passes: 1, firefly_clamp: true, ..DenoiseOpts::DEFAULT },
+            h,
+        )
+        .unwrap();
+
+        assert!(hdr[12][0] < 2.0, "isolated firefly must be clamped: {:?}", hdr[12]);
+        assert_eq!(hdr[0], [5.0, 6.0, 7.0], "sky pixel must remain untouched");
+    }
 }
