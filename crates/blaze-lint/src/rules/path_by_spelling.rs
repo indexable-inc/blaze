@@ -85,7 +85,7 @@ pub(crate) fn check_eq(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
 
 /// Fused single-pass entry point for spelling keywords and string-test methods.
 #[inline]
-pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8, class: u32) {
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, class: u64) {
     match word_id {
         W_MATCHES if view.punct(i + 1, b'!') && view.punct(i + 2, b'(') => matches_call(view, sink, i + 2),
         W_MATCH => match_arms(view, sink, i),

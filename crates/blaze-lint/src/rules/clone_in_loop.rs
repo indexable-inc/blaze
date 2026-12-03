@@ -5,8 +5,9 @@
 //! `#[allow(blaze::clone_in_loop)]` / `#[expect(blaze::clone_in_loop)]` /
 //! `#![allow(blaze::clone_in_loop)]`.
 
-use crate::rules::scope_track::{AttrStep, ScopeTrack, is_method_at, path_start};
+use crate::rules::scope_track::{is_locally_allowed, path_start};
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::W_CLONE;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -27,33 +28,37 @@ pub(crate) const RULE: Module = Module {
 
 const CLONE_IN_LOOP: u8 = 0;
 
+/// Fused single-pass entry point called from `Pass::on_word` on `W_CLONE` when
+/// `tok.in_loop() && !tok.in_attr()`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.after_dot() && view.punct(i + 1, b'(') && view.punct(i + 2, b')') {
+        if !is_locally_allowed(view, i, "clone_in_loop") {
+            sink.report(view.span(i - 1, i + 2), CLONE_IN_LOOP);
+        }
+    } else if tok.after_colons()
+        && i >= 3
+        && view.is_ident(i - 3, "Clone")
+        && view.punct(i + 1, b'(')
+        && !is_locally_allowed(view, i, "clone_in_loop")
+    {
+        let start = path_start(view, i - 3);
+        sink.report(view.span(start, i), CLONE_IN_LOOP);
+    }
+}
+
 pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let len = view.len();
-    let mut track = ScopeTrack::new();
     let mut i = 0;
-    // Bounded: each iteration advances `i` strictly forward up to `len`.
+    // Bounded: one turn per token.
     while i < len {
-        match track.step_attr(view, i, "clone_in_loop") {
-            AttrStep::AllowWholeUnit => return,
-            AttrStep::SkipTo(next) => {
-                i = next;
-                continue;
-            }
-            AttrStep::NotAttr => {}
-        }
-        track.step_token(view, i);
-
-        if track.in_loop() && !track.is_allowed(i) && view.is_ident(i, "clone") {
-            if is_method_at(view, i) && view.punct(i + 1, b'(') && view.punct(i + 2, b')') {
-                sink.report(view.span(i - 1, i + 2), CLONE_IN_LOOP);
-            } else if i >= 3
-                && view.colons(i - 2)
-                && view.is_ident(i - 3, "Clone")
-                && view.punct(i + 1, b'(')
-            {
-                let start = path_start(view, i - 3);
-                sink.report(view.span(start, i), CLONE_IN_LOOP);
-            }
+        if let Some(tok) = view.tok(i)
+            && tok.in_loop()
+            && !tok.in_attr()
+            && tok.word() == W_CLONE
+        {
+            check_at(view, sink, i);
         }
         i += 1;
     }

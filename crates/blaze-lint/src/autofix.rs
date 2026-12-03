@@ -10,7 +10,8 @@
 //! - [`Rule::UnusedMut`] (`blaze::unused_mut`): detects `let mut x = ...;` and `fn f(mut x: T)`
 //!   bindings that are never mutated in their scope and emits a mechanical fix removing `mut `.
 
-use crate::engine::{Cand, K, Pass, Plan, Tok};
+use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
+use crate::sequences::{W_AVEC, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC};
 use crate::{Arg, Rule, Run, Span, Template};
 
 /// Maximum entries in one single-level braced `use` group analyzed without heap allocation.
@@ -86,29 +87,16 @@ fn declares_local_io(text: &str, toks: &[Tok]) -> bool {
     false
 }
 
-/// Skips balanced brackets starting at `open` (`[`, `(`, or `{`); returns the index of the
-/// matching closer, or `None` if unbalanced.
-fn matching_close(toks: &[Tok], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
-    let mut depth = 0u32;
-    let mut i = open;
-    // Bounded: advances by 1 up to `toks.len()`.
-    while let Some(t) = toks.get(i) {
-        if is_punct(*t, open_ch) {
-            depth = depth.saturating_add(1);
-        } else if is_punct(*t, close_ch) {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
+/// O(1) matching closing delimiter lookup via precomputed `match_pos`.
+#[inline]
+fn match_delim(match_pos: &[u32], idx: usize) -> Option<usize> {
+    let m = *match_pos.get(idx)?;
+    (m != NO_MATCH_POS).then_some(m as usize)
 }
 
 /// Checks if the token at `start` is immediately preceded by any attribute `#[...]` containing
 /// one of `skip_words` (e.g. `cfg`, `allow`, `expect`).
-fn has_leading_attr(text: &str, toks: &[Tok], start: usize, skip_words: &[&str]) -> bool {
+fn has_leading_attr(text: &str, toks: &[Tok], match_pos: &[u32], start: usize, skip_words: &[&str]) -> bool {
     let mut cur = start;
     // Walk backwards over contiguous outer attributes `#[...]`.
     // Bounded: `cur` strictly decreases on every iteration.
@@ -118,28 +106,7 @@ fn has_leading_attr(text: &str, toks: &[Tok], start: usize, skip_words: &[&str])
         if !is_punct(*t, b']') {
             break;
         }
-        // Find matching `[` backwards.
-        let mut depth = 0u32;
-        let mut open = prev;
-        let mut found_open = None;
-        loop {
-            if let Some(tok) = toks.get(open) {
-                if is_punct(*tok, b']') {
-                    depth = depth.saturating_add(1);
-                } else if is_punct(*tok, b'[') {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        found_open = Some(open);
-                        break;
-                    }
-                }
-            }
-            if open == 0 {
-                break;
-            }
-            open -= 1;
-        }
-        let Some(open_idx) = found_open else { break };
+        let Some(open_idx) = match_delim(match_pos, prev) else { break };
         // Must be preceded by `#` (and not `#!`).
         let is_outer_attr = open_idx > 0 && toks.get(open_idx - 1).is_some_and(|p| is_punct(*p, b'#'));
         if !is_outer_attr {
@@ -290,62 +257,45 @@ fn has_hole(toks: &[Tok], from: usize, to: usize) -> bool {
 
 /// Finds the enclosing `{ ... }` block token range `[open+1, close)` containing `pos` when
 /// `brace_depth > 0`, or `(0, toks.len())` when `brace_depth == 0`.
-fn enclosing_brace_scope(toks: &[Tok], pos: usize) -> Option<(usize, usize)> {
-    // Walk backwards to find the innermost unclosed `{`.
-    let mut depth = 0i32;
+fn enclosing_brace_scope(toks: &[Tok], match_pos: &[u32], pos: usize) -> Option<(usize, usize)> {
+    // Walk backwards to find the innermost unclosed `{`, skipping closed `{...}` blocks in O(1).
     let mut i = pos;
     let mut open_brace = None;
     while i > 0 {
         i -= 1;
         let Some(t) = toks.get(i) else { break };
         if is_punct(*t, b'}') {
-            depth += 1;
-        } else if is_punct(*t, b'{') {
-            if depth == 0 {
-                open_brace = Some(i);
-                break;
+            if let Some(open) = match_delim(match_pos, i) {
+                i = open;
             }
-            depth -= 1;
+        } else if is_punct(*t, b'{') {
+            open_brace = Some(i);
+            break;
         }
     }
     match open_brace {
         None => Some((0, toks.len())),
         Some(open) => {
-            let close = matching_close(toks, open, b'{', b'}')?;
+            let close = match_delim(match_pos, open)?;
             Some((open + 1, close))
         }
     }
 }
 
 /// Checks if a `use` at `u` is preceded by `pub` or `pub(...)`.
-fn is_pub_use(text: &str, toks: &[Tok], u: usize) -> bool {
+fn is_pub_use(toks: &[Tok], match_pos: &[u32], u: usize) -> bool {
     if u == 0 {
         return false;
     }
     let Some(prev) = toks.get(u - 1) else { return false };
-    if is_ident(text, *prev, "pub") {
+    if prev.word() == W_PUB {
         return true;
     }
     // `pub(crate) use`, `pub(super) use`, `pub(in ...) use`
-    if is_punct(*prev, b')') {
-        let mut depth = 0u32;
-        let mut k = u - 1;
-        loop {
-            if let Some(t) = toks.get(k) {
-                if is_punct(*t, b')') {
-                    depth = depth.saturating_add(1);
-                } else if is_punct(*t, b'(') {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return k > 0 && toks.get(k - 1).is_some_and(|p| is_ident(text, *p, "pub"));
-                    }
-                }
-            }
-            if k == 0 {
-                break;
-            }
-            k -= 1;
-        }
+    if is_punct(*prev, b')')
+        && let Some(open) = match_delim(match_pos, u - 1)
+    {
+        return open > 0 && toks.get(open - 1).is_some_and(|p| p.word() == W_PUB);
     }
     false
 }
@@ -382,7 +332,15 @@ fn is_assign_after(toks: &[Tok], ident_idx: usize) -> bool {
 /// Scans `toks[scan_start..scan_end]` to see if local variable `var_name` may be mutated.
 /// Conservative: returns `true` on any `&mut`, `*`, assignment/compound-assignment, method/field
 /// access (`var.`), indexing (`var[`), or macro invocation argument containing `var`.
-fn var_may_be_mutated(text: &str, toks: &[Tok], scan_start: usize, scan_end: usize, var_name: &str) -> bool {
+fn var_may_be_mutated(
+    text: &str,
+    toks: &[Tok],
+    match_pos: &[u32],
+    scan_start: usize,
+    scan_end: usize,
+    var_name: &str,
+) -> bool {
+    let var_len = var_name.len() as u32;
     let mut i = scan_start;
     let mut end = scan_end.min(toks.len());
     let mut brace_depth = 0u32;
@@ -399,72 +357,7 @@ fn var_may_be_mutated(text: &str, toks: &[Tok], scan_start: usize, scan_end: usi
                 macro_until = None;
             }
         }
-        let Some(tok) = toks.get(i).copied() else { break };
-
-        // Detect shadowing `let [mut] <var_name>` at depth 0: finish scanning its initializer
-        // (which can still mutate the outer `var_name`), then stop!
-        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && is_ident(text, tok, "let") {
-            let mut pat = i + 1;
-            if toks.get(pat).is_some_and(|t| is_ident(text, *t, "mut")) {
-                pat += 1;
-            }
-            if toks.get(pat).is_some_and(|t| is_ident(text, *t, var_name))
-                && toks.get(pat + 1).is_some_and(|t| is_punct(*t, b'=') || is_punct(*t, b':'))
-            {
-                // Find the `;` ending this shadowing `let`'s initializer.
-                let mut k = pat + 1;
-                let mut d_b = 0u32;
-                let mut d_p = 0u32;
-                let mut d_k = 0u32;
-                let mut semi = end;
-                while k < end {
-                    if let Some(tk) = toks.get(k) {
-                        match tk.k {
-                            K::P(b'{') => d_b = d_b.saturating_add(1),
-                            K::P(b'}') => d_b = d_b.saturating_sub(1),
-                            K::P(b'(') => d_p = d_p.saturating_add(1),
-                            K::P(b')') => d_p = d_p.saturating_sub(1),
-                            K::P(b'[') => d_k = d_k.saturating_add(1),
-                            K::P(b']') => d_k = d_k.saturating_sub(1),
-                            K::P(b';') if d_b == 0 && d_p == 0 && d_k == 0 => {
-                                semi = k;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    k += 1;
-                }
-                // Scan the initializer expression (after `=`) up to `semi`, then stop.
-                let mut eq = pat + 1;
-                while eq < semi && !toks.get(eq).is_some_and(|t| is_punct(*t, b'=')) {
-                    eq += 1;
-                }
-                if eq < semi {
-                    i = eq + 1;
-                    end = semi;
-                    continue;
-                }
-                return false;
-            }
-        }
-
-        // Detect macro invocation `ident ! ( ... )` / `[ ... ]` / `{ ... }`.
-        if macro_until.is_none()
-            && tok.k == K::Ident
-            && toks.get(i + 1).is_some_and(|t| is_punct(*t, b'!'))
-            && let Some(open) = toks.get(i + 2)
-        {
-            let close = match open.k {
-                K::P(b'(') => matching_close(toks, i + 2, b'(', b')'),
-                K::P(b'[') => matching_close(toks, i + 2, b'[', b']'),
-                K::P(b'{') => matching_close(toks, i + 2, b'{', b'}'),
-                _ => None,
-            };
-            if let Some(c) = close {
-                macro_until = Some(c);
-            }
-        }
+        let tok = toks[i];
 
         match tok.k {
             K::P(b'{') => brace_depth = brace_depth.saturating_add(1),
@@ -473,32 +366,97 @@ fn var_may_be_mutated(text: &str, toks: &[Tok], scan_start: usize, scan_end: usi
             K::P(b')') => paren_depth = paren_depth.saturating_sub(1),
             K::P(b'[') => bracket_depth = bracket_depth.saturating_add(1),
             K::P(b']') => bracket_depth = bracket_depth.saturating_sub(1),
-            K::Ident if tok_str(text, tok) == var_name => {
-                // Skip field/method names (`.x`) and path segments (`a::x`) and struct field labels (`x:`).
-                let after_dot = i > scan_start && toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.'));
-                let after_colons = i >= scan_start + 2 && is_double_colon(toks, i - 2);
-                let field_label = toks.get(i + 1).is_some_and(|n| is_punct(*n, b':'))
-                    && !is_double_colon(toks, i + 1);
-                if !after_dot && !after_colons && !field_label {
-                    // Inside a macro call -> conservatively assume macro could mutate `var_name`.
-                    if macro_until.is_some() {
-                        return true;
+            K::Ident => {
+                // Detect shadowing `let [mut] <var_name>` at depth 0: finish scanning its initializer
+                // (which can still mutate the outer `var_name`), then stop!
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && tok.word() == W_LET {
+                    let mut pat = i + 1;
+                    if toks.get(pat).is_some_and(|t| t.word() == W_MUT) {
+                        pat += 1;
                     }
-                    // Preceded by `mut` (`&mut x`, `ref mut x`) or `*` (`*x = 1`, `DerefMut`).
-                    if i > scan_start {
-                        if let Some(prev) = toks.get(i - 1) {
-                            if is_ident(text, *prev, "mut") || is_punct(*prev, b'*') {
+                    if toks.get(pat).is_some_and(|t| t.k == K::Ident && t.end - t.start == var_len && tok_str(text, *t) == var_name)
+                        && toks.get(pat + 1).is_some_and(|t| is_punct(*t, b'=') || is_punct(*t, b':'))
+                    {
+                        let mut k = pat + 1;
+                        let mut d_b = 0u32;
+                        let mut d_p = 0u32;
+                        let mut d_k = 0u32;
+                        let mut semi = end;
+                        while k < end {
+                            let tk = toks[k];
+                            match tk.k {
+                                K::P(b'{' | b'(' | b'[') if d_b == 0 && d_p == 0 && d_k == 0 => {
+                                    if let Some(c) = match_delim(match_pos, k) {
+                                        k = c + 1;
+                                        continue;
+                                    }
+                                    match tk.k {
+                                        K::P(b'{') => d_b = d_b.saturating_add(1),
+                                        K::P(b'(') => d_p = d_p.saturating_add(1),
+                                        _ => d_k = d_k.saturating_add(1),
+                                    }
+                                }
+                                K::P(b'{') => d_b = d_b.saturating_add(1),
+                                K::P(b'}') => d_b = d_b.saturating_sub(1),
+                                K::P(b'(') => d_p = d_p.saturating_add(1),
+                                K::P(b')') => d_p = d_p.saturating_sub(1),
+                                K::P(b'[') => d_k = d_k.saturating_add(1),
+                                K::P(b']') => d_k = d_k.saturating_sub(1),
+                                K::P(b';') if d_b == 0 && d_p == 0 && d_k == 0 => {
+                                    semi = k;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        let mut eq = pat + 1;
+                        while eq < semi && !toks.get(eq).is_some_and(|t| is_punct(*t, b'=')) {
+                            eq += 1;
+                        }
+                        if eq < semi {
+                            i = eq + 1;
+                            end = semi;
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+
+                // Detect macro invocation `ident ! ( ... )` / `[ ... ]` / `{ ... }`.
+                if macro_until.is_none()
+                    && toks.get(i + 1).is_some_and(|t| is_punct(*t, b'!'))
+                    && let Some(open) = toks.get(i + 2)
+                    && matches!(open.k, K::P(b'(' | b'[' | b'{'))
+                    && let Some(c) = match_delim(match_pos, i + 2)
+                {
+                    macro_until = Some(c);
+                }
+
+                // Fast length check before slicing `text`!
+                if tok.end - tok.start == var_len && tok_str(text, tok) == var_name {
+                    // Skip field/method names (`.x`), path segments (`a::x`), and struct field labels (`x:`).
+                    let after_dot = i > scan_start && tok.after_dot();
+                    let after_colons = i >= scan_start + 2 && tok.after_colons();
+                    let field_label = toks.get(i + 1).is_some_and(|n| is_punct(*n, b':'))
+                        && !is_double_colon(toks, i + 1);
+                    if !after_dot && !after_colons && !field_label {
+                        if macro_until.is_some() {
+                            return true;
+                        }
+                        if i > scan_start {
+                            let prev = toks[i - 1];
+                            if prev.word() == W_MUT || is_punct(prev, b'*') {
                                 return true;
                             }
                         }
-                    }
-                    // Followed by `=`, compound assignment, `.` (method/field), or `[` (IndexMut).
-                    if is_assign_after(toks, i) {
-                        return true;
-                    }
-                    if let Some(next) = toks.get(i + 1) {
-                        if is_punct(*next, b'.') || is_punct(*next, b'[') {
+                        if is_assign_after(toks, i) {
                             return true;
+                        }
+                        if let Some(next) = toks.get(i + 1) {
+                            if is_punct(*next, b'.') || is_punct(*next, b'[') {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -528,7 +486,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: `i` increases by at least 1 each iteration.
         while i < len {
             let Some(tok) = self.toks.get(i).copied() else { break };
-            if tok.word == crate::sequences::W_USE {
+            if tok.word() == W_USE {
                 in_use = true;
                 i += 1;
                 continue;
@@ -544,7 +502,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if is_punct(tok, b'#') {
                 let open = if self.toks.get(i + 1).is_some_and(|t| is_punct(*t, b'!')) { i + 2 } else { i + 1 };
                 if self.toks.get(open).is_some_and(|t| is_punct(*t, b'[')) {
-                    if let Some(close) = matching_close(self.toks, open, b'[', b']') {
+                    if let Some(close) = match_delim(self.match_pos, open) {
                         i = close + 1;
                         continue;
                     }
@@ -643,13 +601,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if is_punct(u_tok, b'#') {
                 let open = if self.toks.get(i + 1).is_some_and(|t| is_punct(*t, b'!')) { i + 2 } else { i + 1 };
                 if self.toks.get(open).is_some_and(|t| is_punct(*t, b'[')) {
-                    if let Some(close) = matching_close(self.toks, open, b'[', b']') {
+                    if let Some(close) = match_delim(self.match_pos, open) {
                         i = close + 1;
                         continue;
                     }
                 }
             }
-            if u_tok.word != crate::sequences::W_USE {
+            if u_tok.word() != W_USE {
                 i += 1;
                 continue;
             }
@@ -660,8 +618,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             // Skip path segments (`a::use`), `pub use`, and `#[cfg]`/`#[allow]`-guarded imports.
             if (i >= 2 && is_double_colon(self.toks, i - 2))
-                || is_pub_use(self.text, self.toks, i)
-                || has_leading_attr(self.text, self.toks, i, &["cfg", "cfg_attr", "allow", "expect", "macro_use"])
+                || is_pub_use(self.toks, self.match_pos, i)
+                || has_leading_attr(self.text, self.toks, self.match_pos, i, &["cfg", "cfg_attr", "allow", "expect", "macro_use"])
             {
                 i += 1;
                 continue;
@@ -692,7 +650,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             };
 
             // Determine enclosing scope; skip if scope contains holes (child items omitted).
-            let Some((scope_start, scope_end)) = enclosing_brace_scope(self.toks, i) else {
+            let Some((scope_start, scope_end)) = enclosing_brace_scope(self.toks, self.match_pos, i) else {
                 i = semi_idx + 1;
                 continue;
             };
@@ -775,7 +733,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             Some(lbrace_idx) => {
                 // Single-level braced import: `use prefix::{A, B, ...};`
-                let Some(rbrace_idx) = matching_close(self.toks, lbrace_idx, b'{', b'}') else { return };
+                let Some(rbrace_idx) = match_delim(self.match_pos, lbrace_idx) else { return };
                 // Only handle top-level `{...}` right before `;` preceded by `::`.
                 if rbrace_idx + 1 != semi_idx || lbrace_idx < u_idx + 3 || !is_double_colon(self.toks, lbrace_idx - 2) {
                     return;
@@ -977,14 +935,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if let (Some(mut_tok), Some(var_tok), Some(after_var)) =
             (self.toks.get(i + 1).copied(), self.toks.get(i + 2).copied(), self.toks.get(i + 3).copied())
         {
-            if mut_tok.word == crate::sequences::W_MUT
+            if mut_tok.word() == W_MUT
                 && var_tok.k == K::Ident
                 && (is_punct(after_var, b'=') || is_punct(after_var, b':'))
             {
                 let var_name = tok_str(self.text, var_tok);
                 if !var_name.starts_with('_')
                     && var_name != "ref"
-                    && !has_leading_attr(self.text, self.toks, i, &["allow", "expect", "cfg"])
+                    && !has_leading_attr(self.text, self.toks, self.match_pos, i, &["allow", "expect", "cfg"])
                 {
                     let mut k = i + 3;
                     let mut d_b = 0u32;
@@ -993,8 +951,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let mut saw_eq = false;
                     let mut semi_idx = None;
                     while k < len {
-                        let Some(tk) = self.toks.get(k) else { break };
+                        let tk = self.toks[k];
                         match tk.k {
+                            K::P(b'{' | b'(' | b'[') if d_b == 0 && d_p == 0 && d_k == 0 => {
+                                if let Some(c) = match_delim(self.match_pos, k) {
+                                    k = c + 1;
+                                    continue;
+                                }
+                                match tk.k {
+                                    K::P(b'{') => d_b = d_b.saturating_add(1),
+                                    K::P(b'(') => d_p = d_p.saturating_add(1),
+                                    _ => d_k = d_k.saturating_add(1),
+                                }
+                            }
                             K::P(b'{') => d_b = d_b.saturating_add(1),
                             K::P(b'}') => {
                                 if d_b == 0 {
@@ -1016,9 +985,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         k += 1;
                     }
                     if saw_eq && let Some(semi) = semi_idx {
-                        if let Some((_, scope_end)) = enclosing_brace_scope(self.toks, i) {
+                        if let Some(scope_end) = self.enclosing_brace_end() {
                             self.cost.add(Rule::UnusedMut);
-                            if !var_may_be_mutated(self.text, self.toks, semi + 1, scope_end, var_name) {
+                            if !var_may_be_mutated(
+                                self.text,
+                                self.toks,
+                                self.match_pos,
+                                semi + 1,
+                                scope_end,
+                                var_name,
+                            ) {
                                 self.cands.push(Cand {
                                     template: Template::UnusedMut,
                                     range: Span::new(mut_tok.start, mut_tok.end),
@@ -1040,81 +1016,94 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// called directly from `Pass::on_word` on `W_FN` when `SAW_MUT` is set.
     pub(crate) fn check_unused_mut_fn_at(&mut self, i: usize) {
         let len = self.toks.len();
-        if has_leading_attr(self.text, self.toks, i, &["allow", "expect"]) {
+        if has_leading_attr(self.text, self.toks, self.match_pos, i, &["allow", "expect"]) {
             return;
         }
         let mut p = i + 1;
         while p < len {
-            let Some(tk) = self.toks.get(p) else { break };
-            if is_punct(*tk, b'(') || is_punct(*tk, b';') || is_punct(*tk, b'{') {
+            let tk = self.toks[p];
+            if is_punct(tk, b'(') || is_punct(tk, b';') || is_punct(tk, b'{') {
                 break;
             }
             p += 1;
         }
-        if self.toks.get(p).is_some_and(|t| is_punct(*t, b'('))
-            && let Some(rparen) = matching_close(self.toks, p, b'(', b')')
-        {
-            let mut b = rparen + 1;
-            let mut body_open = None;
-            while b < len {
-                let Some(tk) = self.toks.get(b) else { break };
-                if is_punct(*tk, b';') {
-                    break;
-                }
-                if is_punct(*tk, b'{') {
-                    body_open = Some(b);
-                    break;
-                }
-                b += 1;
-            }
-            if let Some(open_b) = body_open
-                && let Some(close_b) = matching_close(self.toks, open_b, b'{', b'}')
-            {
-                let mut q = p + 1;
-                let mut pd = 0u32;
-                let mut bd = 0u32;
-                let mut ad = 0u32;
-                let mut at_param_start = true;
-                while q < rparen {
-                    let Some(tk) = self.toks.get(q).copied() else { break };
-                    if pd == 0 && bd == 0 && ad == 0 && at_param_start && tk.word == crate::sequences::W_MUT {
-                        if let (Some(var_tok), Some(colon)) =
-                            (self.toks.get(q + 1).copied(), self.toks.get(q + 2).copied())
-                        {
-                            if var_tok.k == K::Ident && is_punct(colon, b':') && !is_double_colon(self.toks, q + 2) {
-                                let var_name = tok_str(self.text, var_tok);
-                                if !var_name.starts_with('_') && var_name != "self" {
-                                    self.cost.add(Rule::UnusedMut);
-                                    if !var_may_be_mutated(self.text, self.toks, open_b + 1, close_b, var_name) {
-                                        self.cands.push(Cand {
-                                            template: Template::UnusedMut,
-                                            range: Span::new(tk.start, tk.end),
-                                            arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
-                                            plan: Plan::ReplaceBuf {
-                                                range: Span::new(tk.start, var_tok.start),
-                                                text: Run::default(),
-                                            },
-                                        });
+        if !self.toks.get(p).is_some_and(|t| is_punct(*t, b'(')) {
+            return;
+        }
+        let Some(rparen) = match_delim(self.match_pos, p) else { return };
+
+        // Scan parameters FIRST: >95% of functions have zero `mut x: T` parameters,
+        // avoiding any scan for `{` / body bounds!
+        let mut q = p + 1;
+        let mut pd = 0u32;
+        let mut bd = 0u32;
+        let mut ad = 0u32;
+        let mut at_param_start = true;
+        let mut body_bounds: Option<(usize, usize)> = None;
+        let mut body_looked_up = false;
+        while q < rparen {
+            let tk = self.toks[q];
+            if pd == 0 && bd == 0 && ad == 0 && at_param_start && tk.word() == W_MUT {
+                if let (Some(var_tok), Some(colon)) =
+                    (self.toks.get(q + 1).copied(), self.toks.get(q + 2).copied())
+                {
+                    if var_tok.k == K::Ident && is_punct(colon, b':') && !is_double_colon(self.toks, q + 2) {
+                        let var_name = tok_str(self.text, var_tok);
+                        if !var_name.starts_with('_') && var_name != "self" {
+                            if !body_looked_up {
+                                body_looked_up = true;
+                                let mut b = rparen + 1;
+                                while b < len {
+                                    let btk = self.toks[b];
+                                    if is_punct(btk, b';') {
+                                        break;
                                     }
+                                    if is_punct(btk, b'{') {
+                                        if let Some(close_b) = match_delim(self.match_pos, b) {
+                                            body_bounds = Some((b, close_b));
+                                        }
+                                        break;
+                                    }
+                                    b += 1;
                                 }
                             }
-                        }
-                        at_param_start = false;
-                    } else {
-                        match tk.k {
-                            K::P(b'(') => pd = pd.saturating_add(1),
-                            K::P(b')') => pd = pd.saturating_sub(1),
-                            K::P(b'[') => bd = bd.saturating_add(1),
-                            K::P(b']') => bd = bd.saturating_sub(1),
-                            K::P(b'<') => ad = ad.saturating_add(1),
-                            K::P(b'>') => ad = ad.saturating_sub(1),
-                            K::P(b',') if pd == 0 && bd == 0 && ad == 0 => at_param_start = true,
-                            _ => at_param_start = false,
+                            let Some((open_b, close_b)) = body_bounds else { return };
+                            self.cost.add(Rule::UnusedMut);
+                            if !var_may_be_mutated(
+                                self.text,
+                                self.toks,
+                                self.match_pos,
+                                open_b + 1,
+                                close_b,
+                                var_name,
+                            ) {
+                                self.cands.push(Cand {
+                                    template: Template::UnusedMut,
+                                    range: Span::new(tk.start, tk.end),
+                                    arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
+                                    plan: Plan::ReplaceBuf {
+                                        range: Span::new(tk.start, var_tok.start),
+                                        text: Run::default(),
+                                    },
+                                });
+                            }
                         }
                     }
-                    q += 1;
+                }
+                at_param_start = false;
+            } else {
+                match tk.k {
+                    K::P(b'(') => pd = pd.saturating_add(1),
+                    K::P(b')') => pd = pd.saturating_sub(1),
+                    K::P(b'[') => bd = bd.saturating_add(1),
+                    K::P(b']') => bd = bd.saturating_sub(1),
+                    K::P(b'<') => ad = ad.saturating_add(1),
+                    K::P(b'>') => ad = ad.saturating_sub(1),
+                    K::P(b',') if pd == 0 && bd == 0 && ad == 0 => at_param_start = true,
+                    _ => at_param_start = false,
                 }
             }
+            q += 1;
         }
     }
 
@@ -1125,7 +1114,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
                 self.toks.get(i - 1).map(|p| p.start)
             } else if i >= 2 && is_double_colon(self.toks, i - 2) {
-                let is_root = i >= 3 && self.toks.get(i - 3).is_some_and(|p| p.word == crate::sequences::W_ROOT);
+                let is_root = i >= 3 && self.toks.get(i - 3).is_some_and(|p| p.word() == W_ROOT);
                 if is_root {
                     None
                 } else {
@@ -1153,11 +1142,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         const MIN_RUN: u32 = 3;
 
         let is_vec_name = |_text: &str, tok: Tok| -> bool {
-            tok.k == K::Ident
-                && matches!(
-                    tok.word,
-                    crate::sequences::W_VEC | crate::sequences::W_AVEC | crate::sequences::W_STD_VEC
-                )
+            tok.k == K::Ident && matches!(tok.word(), W_VEC | W_AVEC | W_STD_VEC)
         };
         // Returns `true` if the path starting at `at` (e.g. `AVec`, `blaze_own::Vec`, `std::vec::Vec`)
         // ends in a `Vec`/`AVec`/`StdVec` type identifier.

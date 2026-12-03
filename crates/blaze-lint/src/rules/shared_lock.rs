@@ -7,10 +7,9 @@
 //! `#[allow(blaze::shared_lock)]` / `#[expect(blaze::shared_lock)]` /
 //! `#![allow(blaze::shared_lock)]`.
 
-use crate::rules::scope_track::{
-    AttrStep, ScopeTrack, is_decl_name, is_method_at, matching_angle_close, path_start,
-};
+use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::{W_LET, W_MUT, W_MUTEX, W_RWLOCK};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -32,30 +31,29 @@ pub(crate) const RULE: Module = Module {
 
 const SHARED_LOCK: u8 = 0;
 
+/// Fused single-pass entry point called from `Pass::on_word` on `W_MUTEX | W_RWLOCK` when `!t.in_attr()`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.after_dot() || tok.is_decl_name() || is_let_binding(view, i) {
+        return;
+    }
+    if is_locally_allowed(view, i, "shared_lock") {
+        return;
+    }
+    sink.report(lock_span(view, i), SHARED_LOCK);
+}
+
 pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let len = view.len();
-    let mut track = ScopeTrack::new();
     let mut i = 0;
-    // Bounded: each iteration advances `i` strictly forward up to `len`.
+    // Bounded: one turn per token.
     while i < len {
-        match track.step_attr(view, i, "shared_lock") {
-            AttrStep::AllowWholeUnit => return,
-            AttrStep::SkipTo(next) => {
-                i = next;
-                continue;
-            }
-            AttrStep::NotAttr => {}
-        }
-        track.step_token(view, i);
-
-        if !track.is_allowed(i)
-            && matches!(view.ident(i), Some("Mutex" | "RwLock"))
-            && !is_method_at(view, i)
-            && !is_decl_name(view, i)
-            && !is_let_binding(view, i)
+        if let Some(tok) = view.tok(i)
+            && !tok.in_attr()
+            && matches!(tok.word(), W_MUTEX | W_RWLOCK)
         {
-            let span = lock_span(view, i);
-            sink.report(span, SHARED_LOCK);
+            check_at(view, sink, i);
         }
         i += 1;
     }
@@ -64,8 +62,10 @@ pub(crate) fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
 /// True when `Mutex`/`RwLock` is a local binding name (`let Mutex = ...` / `let mut Mutex = ...`).
 #[inline]
 fn is_let_binding(view: &View<'_>, i: usize) -> bool {
-    (i >= 1 && view.is_ident(i - 1, "let"))
-        || (i >= 2 && view.is_ident(i - 2, "let") && view.is_ident(i - 1, "mut"))
+    (i >= 1 && view.tok(i - 1).is_some_and(|t| t.word() == W_LET))
+        || (i >= 2
+            && view.tok(i - 2).is_some_and(|t| t.word() == W_LET)
+            && view.tok(i - 1).is_some_and(|t| t.word() == W_MUT))
 }
 
 /// Computes one crisp span for a `Mutex`/`RwLock` site at `i` (never double-firing on `Arc<Mutex<T>>`).

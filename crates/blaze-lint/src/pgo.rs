@@ -198,6 +198,9 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::PointerChasingCollection
             | Rule::CloneInLoop
             | Rule::IndexedSliceLoop
+            | Rule::ZipTruncating
+            | Rule::CompileInLoop
+            | Rule::CollectThenIter
     )
 }
 

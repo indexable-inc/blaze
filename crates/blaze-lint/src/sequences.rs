@@ -1,15 +1,15 @@
 //! The words the rules read and the token sequences they look for, as tables fixed when the
-//! crate compiles: the word table is a branchless 2-word multiplicative perfect hash (two
-//! 8-byte register loads, one multiply, and one register compare — zero `memcmp` loop), so an
-//! identifier's word number costs one probe while lexing; the sequences compile at `const` time
-//! via [`bstd::automaton::compile_token_dfa`] into one L1-resident equivalence-class +
-//! comb-compressed Aho-Corasick [`bstd::automaton::TokenDfa`] (`<= 16 KB`), stepped inside the
-//! single streaming walk pass.
-//!
-//! A symbol is a word's number (its index in [`WORDS`]), or one of the punctuation symbols after
-//! them. `::`, `..` and `!=` are one symbol each, so `. await` never matches `..await` and
-//! `todo !` never matches `todo != x`. Whitespace and comments are not tokens, so a sequence
-//! matches across them; a child item (a hole) is [`OTHER`], so no sequence matches across one.
+//! crate compiles:
+//! - The word table is a split short (`len <= 8`) / long (`len > 8`) multiplicative perfect hash:
+//!   for the 75%+ common short-identifier path (`len <= 8`), one 8-byte load, one multiply, one
+//!   2 KB L1 slot lookup, early empty-slot rejection, and one `u64` compare (zero `memcmp`, zero
+//!   second load, zero length table load).
+//! - Sequence-participating words occupy `WORDS[0..SEQ_WORD_COUNT]` so `SEQ_DFA`'s `u8` alphabet
+//!   stays compact (`<= 130` symbols) while `WORDS` scales to `1,023` words (`u16` IDs packed
+//!   with 6 lex-time context flag bits inside the same 12-byte `Tok`).
+//! - The sequences compile at `const` time via [`bstd::automaton::compile_token_dfa`] into one
+//!   L1-resident equivalence-class + comb-compressed Aho-Corasick [`bstd::automaton::TokenDfa`]
+//!   (`<= 16 KB`), stepped inside the single streaming walk pass.
 
 use bstd::automaton::{TokenDfa, TokenDfaDims, TokenPattern, compile_token_dfa, token_dfa_dims};
 
@@ -18,96 +18,118 @@ use crate::{RENAMES, Template};
 /// Longest sequence pattern length in symbols (re-exported for differential tests).
 pub(crate) const LIVE: usize = 8;
 
-/// Every word a rule compares a token with: the words the pass dispatches on (`fn`, `impl`,
-/// `unsafe`, ..), the rules' word tables (collections, formatting macros, renamed methods),
-/// the words of the sequences, and every fused module / pass trigger word. A word not here is
-/// no rule's: the pass reads it only as a possible recursive call (`Pass::on_word`). The checks
-/// below make leaving one out a compile error.
-pub(crate) const WORDS: &[&str] = &[
-    // The pass's own dispatch (engine.rs `on_word`).
-    "use", "as", "clone", "Global", "fn", "type", "impl", "trait", "mod", "for", "self", "unwrap", "expect", "panic",
-    "unreachable", "todo", "unimplemented", "std", "alloc", "unsafe", "struct", "enum", "union",
-    // Collections (`COLLECTIONS`), formatting macros (`FORMAT_MACROS`).
-    "Vec", "Box", "String", "Rc", "Arc", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "HashMap", "HashSet", "format",
-    "format_args", "write", "writeln", "print", "println", "eprint", "eprintln",
-    // Renamed methods (`RENAMES`).
-    "insert", "remove", "swap_remove", "insert_many", "try_insert_many", "contains", "position",
-    // The sequences.
-    "Alloc", "global", "SharedAlloc", "Heap", "process", "testing", "heap", "new", "with_capacity", "from", "vec",
-    "to_string", "to_owned", "to_vec", "async", "move", "await", "Instant", "now", "SystemTime", "env", "var", "vars",
-    "args", "current_dir", "thread_rng", "RandomState", "default", "exit", "id", "dbg", "recv", "join", "wait", "lock",
-    "loop", "collections", "hash_map", "hash", "hashbrown", "DefaultHasher", "new_in", "with_capacity_in",
-    "from_iter_in", "IndexMap", "IndexSet", "ByHash", "ByHashSet",
-    // `process-static` (engine.rs `STATIC_WORDS`) and `sans-io-core` (`SANS_IO_WORDS`), which
-    // the pass dispatches on; their other words are above.
-    "static", "thread_local", "fs", "net", "io", "os", "thread", "File", "TcpStream", "TcpListener", "UdpSocket", "libc",
-    "rustix", "block_on",
-    // `lock-without-reason` (engine.rs `LOCK_TYPES`): its constructors' words are compared as
-    // text after the type and `::`, and `new` and `new_in` are above.
-    "Lock", "ReadLock", "RwLock", "RankedLock", "SharedMap",
-    // `workspace-unsafe` and `seqcst-unexplained`.
-    "extern", "Ordering", "SeqCst",
-    // `raw-sync`.
-    "sync", "Mutex", "Condvar", "Barrier", "parking_lot", "dashmap", "DashMap", "mpsc", "channel", "sync_channel",
-    // `blocking-on-pool`.
-    "sleep", "spawn", "scope", "yield_now", "park", "available_parallelism", "hint", "spin_loop",
-    // `transmute`.
-    "mem", "transmute", "transmute_copy",
-    // Strengthened `ambient-hasher` and `ambient-heap`.
-    "rustc_hash", "FxHashMap", "FxHashSet", "ahash", "AHashMap", "AHashSet", "foldhash", "pin", "into_boxed_slice",
-    "into_boxed_str",
-    // `mut-ref` (`&mut` / `ref mut` -> `&uniq` / `ref uniq`) and `mut-for-uniq-borrow` (`let mut`).
-    "mut", "ref", "let", "uniq",
-    // `magic-slice-len` (`.get(0..3) == Some(..)`, `.get(at..at + 2)`, `.starts_with(..)` + advance).
-    "get", "starts_with", "Some", "is_some_and", "try_into",
-    // `manual-slice-idioms` (`.len() == 0`, `for i in 0..xs.len()`, `.find(..)` + slice) and `test-ambient-leak`.
-    "len", "find", "in", "crate", "true", "false",
-    // Unified `saw`-pass triggers (`io_ref`, `heap_leak`, `parallel_vecs`, `linear_in_loop`).
-    "Io", "leak", "AVec", "while", "StdVec",
-    // Unified formerly-`NO_WORD` dispatch checks in `Pass::on_word`.
-    "match", "proc_macro", "proc_macro_derive", "proc_macro_attribute", "blaze_sys",
-    "no_mangle", "export_name", "link_section", "asm", "global_asm", "naked_asm",
-    // Fused module rule dispatch & trigger words (`rules/*.rs`).
-    // `discarded_error` (`let` and `try_into` above).
-    "ok", "_", "Err", "if", "is_ok", "is_err", "unwrap_or_else", "map_or_else", "or_else",
-    "try_from", "parse", "from_str_radix", "from_utf8",
-    // `host_target_fact`.
-    "cfg", "cfg_attr",
-    // `core_assert_eq`.
-    "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne",
-    // `query_option` (`trait` above).
-    "query",
-    // `thread_bound_cache` (`struct` above).
-    "RefCell", "Cell", "UnsafeCell",
-    // `freestanding_bound` (`Frame` shared with `capability_shadowed`).
-    "Frame", "SharedBump", "Root", "Duration", "const",
-    // `raw_key_bytes`.
-    "Hasher", "ContentId", "blake3", "Digest",
-    // `capability_shadowed` (`Alloc`, `Heap`, `Frame` above).
-    "Cx", "Fs", "Dir", "Clock", "Env", "Net", "Rng", "Out", "Allocator",
-    // `parallel_maps` (`ByHash`, `HashMap`, `BTreeMap`, `HashSet` above).
-    "UnmanagedMap", "FrameMap", "UnmanagedSet", "FrameSet",
-    // `parallel_buckets` (`Vec`, `AVec` above).
-    "UnmanagedVec", "FrameVec", "SVec",
-    // `no_expect_many_args`.
-    "too_many_arguments",
-    // `path_by_spelling` (`match`, `const`, `static`, `starts_with`, `contains` above).
-    "matches", "ends_with", "strip_prefix", "strip_suffix",
-    // `linear_in_loop` (`insert`, `remove`, `contains`, `find`, `position` above).
-    "insert_shift", "remove_shift", "insert_slice_shift", "try_insert_slice_shift",
-    "rposition", "any", "scan_for",
-    // `pointer_chasing_collection` (`Box` above).
-    "LinkedList",
-];
+/// Bitmask for extracting the 10-bit word index from `Tok::wf` (`0..1023`, `NO_WORD = 0x03FF`).
+pub(crate) const WORD_MASK: u16 = 0x03FF;
 
 /// A token that is no word of [`WORDS`].
-pub(crate) const NO_WORD: u8 = u8::MAX;
+pub(crate) const NO_WORD: u16 = WORD_MASK;
 
-/// Sentinel index in [`WORD_ENTRIES`] for empty slots in [`WORD_SLOTS`] (`len == 0`, which no
-/// looked-up identifier ever has, so empty slots reject without branching).
-const EMPTY_WORD_ENTRY: u8 = WORDS.len() as u8;
+/// Every word referenced by [`SEQS`] MUST appear in `WORDS[..SEQ_WORD_COUNT]`, keeping
+/// `SEQ_DFA`'s `u8` symbol alphabet compact (~120 symbols) while allowing `WORDS` to grow up to
+/// `1,023` entries (`u16`).
+///
+/// Kept as a plain literal slice (not a computed `const` block) so const-eval indexing is O(1).
+pub(crate) const SEQ_WORD_COUNT: usize = 106;
 
-const _: () = assert!(WORDS.len() < NO_WORD as usize, "word numbers fit a byte below NO_WORD");
+pub(crate) const WORDS: &[&str] = &[
+    // ---- SEQ_WORDS (0..SEQ_WORD_COUNT = 106): words participating in SEQS ----
+    // stops (4)
+    "panic", "unreachable", "todo", "unimplemented",
+    // format-macro (8)
+    "format", "format_args", "write", "writeln", "print", "println", "eprint", "eprintln",
+    // ambient-heap (26)
+    "Alloc", "global", "SharedAlloc", "Heap", "process", "testing", "heap",
+    "Vec", "new", "with_capacity", "Box", "String", "from", "Rc", "Arc", "vec",
+    "to_string", "to_owned", "to_vec", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap",
+    "pin", "into_boxed_slice", "into_boxed_str",
+    // no-async (5)
+    "async", "fn", "unsafe", "move", "await",
+    // ambient-read (14)
+    "Instant", "now", "SystemTime", "env", "var", "vars", "args", "current_dir", "thread_rng",
+    "HashMap", "default", "HashSet", "RandomState", "exit", "id",
+    // left-undone (1)
+    "dbg",
+    // unbounded-wait (5)
+    "recv", "join", "wait", "lock", "loop",
+    // ambient-hasher (19)
+    "collections", "hash_map", "hash", "hashbrown", "DefaultHasher", "new_in", "with_capacity_in",
+    "from_iter_in", "IndexMap", "IndexSet", "ByHash", "ByHashSet", "rustc_hash", "FxHashMap",
+    "FxHashSet", "ahash", "AHashMap", "AHashSet", "foldhash",
+    // raw-sync (11)
+    "sync", "Mutex", "RwLock", "Condvar", "Barrier", "parking_lot", "dashmap", "DashMap", "mpsc",
+    "channel", "sync_channel",
+    // blocking-on-pool (9)
+    "thread", "sleep", "spawn", "scope", "yield_now", "park", "available_parallelism", "hint",
+    "spin_loop",
+    // transmute (3)
+    "mem", "transmute", "transmute_copy",
+
+    // ---- EXTRA_WORDS (SEQ_WORD_COUNT..): dispatch, fused module rules, triggers, lex flags ----
+    // Engine dispatch & keywords
+    "use", "as", "clone", "Global", "type", "impl", "trait", "mod", "for", "self", "unwrap",
+    "expect", "std", "alloc", "struct", "enum", "union",
+    // Renamed methods (`RENAMES`)
+    "insert", "remove", "swap_remove", "insert_many", "try_insert_many", "contains", "position",
+    // `process-static` & `sans-io-core`
+    "static", "thread_local", "fs", "net", "io", "os", "File", "TcpStream", "TcpListener",
+    "UdpSocket", "libc", "rustix", "block_on",
+    // `lock-without-reason`
+    "Lock", "ReadLock", "RankedLock", "SharedMap",
+    // `workspace-unsafe` & `seqcst-unexplained`
+    "extern", "Ordering", "SeqCst",
+    // `mut-ref` & `mut-for-uniq-borrow`
+    "mut", "ref", "let", "uniq",
+    // `magic-slice-len` & `manual-slice-idioms` & `test-ambient-leak`
+    "get", "starts_with", "Some", "is_some_and", "try_into", "len", "find", "in", "crate", "true",
+    "false",
+    // Unified `saw`-pass triggers
+    "Io", "leak", "AVec", "while", "StdVec",
+    // Unified formerly-`NO_WORD` dispatch checks in `Pass::on_word`
+    "match", "proc_macro", "proc_macro_derive", "proc_macro_attribute", "blaze_sys", "no_mangle",
+    "export_name", "link_section", "asm", "global_asm", "naked_asm",
+    // Fused module rule dispatch & trigger words (`rules/*.rs`)
+    // `discarded_error`
+    "ok", "_", "Err", "if", "is_ok", "is_err", "unwrap_or_else", "map_or_else", "or_else",
+    "try_from", "parse", "from_str_radix", "from_utf8",
+    // `host_target_fact`
+    "cfg", "cfg_attr",
+    // `core_assert_eq`
+    "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne",
+    // `query_option`
+    "query",
+    // `thread_bound_cache`
+    "RefCell", "Cell", "UnsafeCell",
+    // `freestanding_bound`
+    "Frame", "SharedBump", "Root", "Duration", "const",
+    // `raw_key_bytes`
+    "Hasher", "ContentId", "blake3", "Digest",
+    // `capability_shadowed`
+    "Cx", "Fs", "Dir", "Clock", "Env", "Net", "Rng", "Out", "Allocator",
+    // `parallel_maps`
+    "UnmanagedMap", "FrameMap", "UnmanagedSet", "FrameSet",
+    // `parallel_buckets`
+    "UnmanagedVec", "FrameVec", "SVec",
+    // `no_expect_many_args`
+    "too_many_arguments",
+    // `path_by_spelling`
+    "matches", "ends_with", "strip_prefix", "strip_suffix",
+    // `linear_in_loop`
+    "insert_shift", "remove_shift", "insert_slice_shift", "try_insert_slice_shift", "rposition",
+    "any", "scan_for",
+    // `pointer_chasing_collection`
+    "LinkedList",
+    // Fast-path lex/attribute/fmt-idiom/loop triggers (eliminates string checks on hot paths)
+    "is_ascii_control", "test", "constant_time", "lock_exception", "implicit_allocator", "allow",
+    "iter", "iter_mut", "into_iter", "break", "return", "else", "pub", "min",
+    // New FP & perf lints (`zip_truncating`, `compile_in_loop`, `collect_then_iter`)
+    "zip", "collect", "Pattern", "Regex", "RegexSet", "Glob", "Finder", "AhoCorasick",
+];
+
+const _: () = {
+    assert!(WORDS.len() < NO_WORD as usize, "word numbers fit in 10 bits below NO_WORD");
+    assert!(bytes_eq(WORDS[SEQ_WORD_COUNT - 1].as_bytes(), b"transmute_copy"), "SEQ_WORD_COUNT matches last SEQ word");
+    assert!(bytes_eq(WORDS[SEQ_WORD_COUNT].as_bytes(), b"use"), "SEQ_WORD_COUNT matches first EXTRA word");
+};
 
 /// Maximum byte length of any word in [`WORDS`].
 pub(crate) const MAX_WORD_LEN: usize = {
@@ -162,49 +184,113 @@ const fn read_u64_le_const(bytes: &[u8], at: usize) -> u64 {
 }
 
 #[inline(always)]
-const fn word_windows_const(bytes: &[u8]) -> (u64, u64, u64) {
+const fn long_windows_const(bytes: &[u8]) -> (u64, u64, u64) {
     let len = bytes.len();
-    if len <= 8 {
-        (window_short(bytes), 0, 0)
-    } else if len <= 16 {
+    if len <= 16 {
         (read_u64_le_const(bytes, 0), read_u64_le_const(bytes, len - 8), 0)
     } else {
         (read_u64_le_const(bytes, 0), read_u64_le_const(bytes, len - 8), read_u64_le_const(bytes, 8))
     }
 }
 
-const WORD_SLOTS_LEN: usize = 4096;
-const WORD_SLOT_SHIFT: u32 = 64 - WORD_SLOTS_LEN.trailing_zeros();
+// ---- Split Short (`len <= 8`) / Long (`len > 8`) Multiplicative PHF ------------------------
+
+const SHORT_COUNT: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < WORDS.len() {
+        if WORDS[i].len() <= 8 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+};
+
+const LONG_COUNT: usize = WORDS.len() - SHORT_COUNT;
+
+const _: () = {
+    assert!(SHORT_COUNT < u8::MAX as usize, "short words fit in u8 slot index");
+    assert!(LONG_COUNT < u8::MAX as usize, "long words fit in u8 slot index");
+};
+
+const EMPTY_SLOT: u8 = u8::MAX;
+
+const SHORT_SLOTS_LEN: usize = 4096;
+const SHORT_SLOT_SHIFT: u32 = 64 - SHORT_SLOTS_LEN.trailing_zeros();
 
 #[inline(always)]
-const fn word_slot(w0: u64, w1: u64, len: usize, multiplier: u64) -> usize {
-    ((w0 ^ w1.rotate_left(13) ^ (len as u64)).wrapping_mul(multiplier) >> WORD_SLOT_SHIFT) as usize
+const fn short_slot(w0: u64, multiplier: u64) -> usize {
+    (w0.wrapping_mul(multiplier) >> SHORT_SLOT_SHIFT) as usize
 }
 
-/// First odd multiplier in a fixed LCG sequence that sends every word of [`WORDS`] to its own
-/// slot in [`WORD_SLOTS`].
+static SHORT_W0: [u64; SHORT_COUNT] = {
+    let mut out = [0u64; SHORT_COUNT];
+    let mut i = 0;
+    let mut s = 0usize;
+    while i < WORDS.len() {
+        let bytes = WORDS[i].as_bytes();
+        if bytes.len() <= 8 {
+            out[s] = window_short(bytes);
+            s += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+static SHORT_ID: [u16; SHORT_COUNT] = {
+    let mut out = [NO_WORD; SHORT_COUNT];
+    let mut i = 0;
+    let mut s = 0usize;
+    while i < WORDS.len() {
+        if WORDS[i].len() <= 8 {
+            out[s] = i as u16;
+            s += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+const SHORT_W0_CONST: [u64; SHORT_COUNT] = {
+    let mut out = [0u64; SHORT_COUNT];
+    let mut i = 0;
+    let mut s = 0usize;
+    while i < WORDS.len() {
+        let bytes = WORDS[i].as_bytes();
+        if bytes.len() <= 8 {
+            out[s] = window_short(bytes);
+            s += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
 #[expect(
     blaze::retry,
     reason = "not a retry: `tries` bounds a compile-time search over multipliers, and the bound's assert fails the build"
 )]
-const WORD_MULTIPLIER: u64 = {
-    let mut multiplier: u64 = 0x9E37_79B9_7F4A_7C15;
+const SHORT_MULTIPLIER: u64 = {
+    let mut multiplier: u64 = 0xf4b0_84ea_5d03_6d45;
     let mut tries = 0;
     loop {
-        assert!(tries < 100_000, "no perfect multiplier for WORDS");
-        let mut taken = [false; WORD_SLOTS_LEN];
-        let mut i = 0;
-        while i < WORDS.len() {
-            let bytes = WORDS[i].as_bytes();
-            let (w0, w1, _) = word_windows_const(bytes);
-            let slot = word_slot(w0, w1, bytes.len(), multiplier);
-            if taken[slot] {
+        assert!(tries < 200_000, "no perfect multiplier for short WORDS");
+        let mut taken = [0u64; SHORT_SLOTS_LEN / 64];
+        let mut s = 0;
+        let mut ok = true;
+        while s < SHORT_COUNT {
+            let slot = short_slot(SHORT_W0_CONST[s], multiplier);
+            let bit = 1u64 << (slot & 63);
+            if (taken[slot >> 6] & bit) != 0 {
+                ok = false;
                 break;
             }
-            taken[slot] = true;
-            i += 1;
+            taken[slot >> 6] |= bit;
+            s += 1;
         }
-        if i == WORDS.len() {
+        if ok {
             break multiplier;
         }
         multiplier = multiplier
@@ -215,261 +301,361 @@ const WORD_MULTIPLIER: u64 = {
     }
 };
 
-#[derive(Clone, Copy)]
-#[repr(C, align(16))]
-struct WordEntry {
-    w0: u64,
-    w1: u64,
-}
-
-static WORD_SLOTS: [u8; WORD_SLOTS_LEN] = {
-    let mut slots = [EMPTY_WORD_ENTRY; WORD_SLOTS_LEN];
-    let mut i = 0;
-    while i < WORDS.len() {
-        let bytes = WORDS[i].as_bytes();
-        let (w0, w1, _) = word_windows_const(bytes);
-        slots[word_slot(w0, w1, bytes.len(), WORD_MULTIPLIER)] = i as u8;
-        i += 1;
+static SHORT_SLOTS: [u8; SHORT_SLOTS_LEN] = {
+    let mut slots = [EMPTY_SLOT; SHORT_SLOTS_LEN];
+    let mut s = 0usize;
+    while s < SHORT_COUNT {
+        slots[short_slot(SHORT_W0_CONST[s], SHORT_MULTIPLIER)] = s as u8;
+        s += 1;
     }
     slots
 };
 
-static WORD_ENTRIES: [WordEntry; WORDS.len() + 1] = {
-    let mut entries = [WordEntry { w0: 0, w1: 0 }; WORDS.len() + 1];
+const LONG_SLOTS_LEN: usize = 2048;
+const LONG_SLOT_SHIFT: u32 = 64 - LONG_SLOTS_LEN.trailing_zeros();
+
+#[inline(always)]
+const fn long_slot(w0: u64, w1: u64, len: usize, multiplier: u64) -> usize {
+    ((w0 ^ w1.rotate_left(13) ^ (len as u64)).wrapping_mul(multiplier) >> LONG_SLOT_SHIFT) as usize
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct LongEntry {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    id: u16,
+    len: u8,
+    _pad: [u8; 5],
+}
+
+const LONG_ENTRIES_CONST: [LongEntry; LONG_COUNT] = {
+    let mut out = [LongEntry { w0: 0, w1: 0, w2: 0, id: NO_WORD, len: 0, _pad: [0; 5] }; LONG_COUNT];
     let mut i = 0;
+    let mut s = 0usize;
     while i < WORDS.len() {
-        let (w0, w1, _) = word_windows_const(WORDS[i].as_bytes());
-        entries[i] = WordEntry { w0, w1 };
+        let bytes = WORDS[i].as_bytes();
+        if bytes.len() > 8 {
+            let (w0, w1, w2) = long_windows_const(bytes);
+            out[s] = LongEntry { w0, w1, w2, id: i as u16, len: bytes.len() as u8, _pad: [0; 5] };
+            s += 1;
+        }
         i += 1;
     }
-    entries
+    out
 };
 
-static WORD_LEN: [u8; WORDS.len() + 1] = {
-    let mut lens = [0u8; WORDS.len() + 1];
-    let mut i = 0;
-    while i < WORDS.len() {
-        lens[i] = WORDS[i].len() as u8;
-        i += 1;
+static LONG_ENTRIES: [LongEntry; LONG_COUNT] = LONG_ENTRIES_CONST;
+
+#[expect(
+    blaze::retry,
+    reason = "not a retry: `tries` bounds a compile-time search over multipliers, and the bound's assert fails the build"
+)]
+const LONG_MULTIPLIER: u64 = {
+    let mut multiplier: u64 = 0x4764_1fbb_eead_3efd;
+    let mut tries = 0;
+    loop {
+        assert!(tries < 200_000, "no perfect multiplier for long WORDS");
+        let mut taken = [0u64; LONG_SLOTS_LEN / 64];
+        let mut s = 0;
+        let mut ok = true;
+        while s < LONG_COUNT {
+            let e = LONG_ENTRIES_CONST[s];
+            let slot = long_slot(e.w0, e.w1, e.len as usize, multiplier);
+            let bit = 1u64 << (slot & 63);
+            if (taken[slot >> 6] & bit) != 0 {
+                ok = false;
+                break;
+            }
+            taken[slot >> 6] |= bit;
+            s += 1;
+        }
+        if ok {
+            break multiplier;
+        }
+        multiplier = multiplier
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+            | 1;
+        tries += 1;
     }
-    lens
 };
 
-static WORD_W2: [u64; WORDS.len() + 1] = {
-    let mut w2s = [0u64; WORDS.len() + 1];
-    let mut i = 0;
-    while i < WORDS.len() {
-        let (_, _, w2) = word_windows_const(WORDS[i].as_bytes());
-        w2s[i] = w2;
-        i += 1;
+static LONG_SLOTS: [u8; LONG_SLOTS_LEN] = {
+    let mut slots = [EMPTY_SLOT; LONG_SLOTS_LEN];
+    let mut s = 0usize;
+    while s < LONG_COUNT {
+        let e = LONG_ENTRIES_CONST[s];
+        slots[long_slot(e.w0, e.w1, e.len as usize, LONG_MULTIPLIER)] = s as u8;
+        s += 1;
     }
-    w2s
+    slots
 };
 
-/// Branchless 2-word multiplicative perfect-hash lookup of `bytes[start..start + len]` in
-/// [`WORDS`]. Reads two 8-byte little-endian windows, performs one multiply + shift, and verifies
-/// with one register comparison (plus a third 8-byte word only when `len > 16`) — zero `memcmp`.
+/// Fast split short/long multiplicative perfect-hash lookup of `bytes[start..start + len]` in
+/// [`WORDS`].
+///
+/// - `len <= 8` (75%+ of identifiers): ONE 8-byte load, ONE multiply, 2 KB L1 slot table lookup,
+///   early empty-slot rejection, and ONE `u64` compare (zero `w1`, zero `len` table, zero `memcmp`).
+/// - `len > 8`: TWO 8-byte loads, 1 KB L1 slot table lookup, early empty-slot rejection, and
+///   register verification (plus third 8-byte load only for `len > 16`).
 #[inline]
-pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u8 {
+pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
     if len == 0 || len > MAX_WORD_LEN {
         return NO_WORD;
     }
-    let tail_at = start + len.saturating_sub(8);
-    let (w0, w1) = if start + 8 <= bytes.len() && tail_at + 8 <= bytes.len() {
-        let first8 = match bytes[start..].first_chunk::<8>() {
-            Some(c) => *c,
-            None => return NO_WORD,
+    if len <= 8 {
+        let w0 = if let Some(first8) = bytes.get(start..).and_then(|s| s.first_chunk::<8>()) {
+            u64::from_le_bytes(*first8) & (u64::MAX >> ((8 - len) << 3))
+        } else if let Some(tail) = start.checked_add(len).and_then(|end| bytes.get(start..end)) {
+            window_short(tail)
+        } else {
+            return NO_WORD;
         };
-        let last8 = match bytes[tail_at..].first_chunk::<8>() {
-            Some(c) => *c,
-            None => return NO_WORD,
-        };
-        let w0 = u64::from_le_bytes(first8) & (u64::MAX >> (8usize.saturating_sub(len) << 3));
-        let w1 = if len > 8 { u64::from_le_bytes(last8) } else { 0 };
-        (w0, w1)
-    } else if let Some(end) = start.checked_add(len)
-        && let Some(tail) = bytes.get(start..end)
-    {
-        (window_short(tail), 0)
-    } else {
+        let slot = SHORT_SLOTS[short_slot(w0, SHORT_MULTIPLIER)];
+        if slot == EMPTY_SLOT {
+            return NO_WORD;
+        }
+        let s = slot as usize;
+        if SHORT_W0[s] == w0 {
+            return SHORT_ID[s];
+        }
         return NO_WORD;
+    }
+    // Long path (`9 <= len <= MAX_WORD_LEN`).
+    let end = match start.checked_add(len) {
+        Some(e) if e <= bytes.len() => e,
+        _ => return NO_WORD,
     };
-    let idx = WORD_SLOTS[word_slot(w0, w1, len, WORD_MULTIPLIER)] as usize;
-    let entry = WORD_ENTRIES[idx];
-    if ((entry.w0 ^ w0) | (entry.w1 ^ w1) | ((WORD_LEN[idx] as u64) ^ (len as u64))) == 0 {
+    let first8 = match bytes[start..].first_chunk::<8>() {
+        Some(c) => *c,
+        None => return NO_WORD,
+    };
+    let last8 = match bytes[end - 8..].first_chunk::<8>() {
+        Some(c) => *c,
+        None => return NO_WORD,
+    };
+    let w0 = u64::from_le_bytes(first8);
+    let w1 = u64::from_le_bytes(last8);
+    let slot = LONG_SLOTS[long_slot(w0, w1, len, LONG_MULTIPLIER)];
+    if slot == EMPTY_SLOT {
+        return NO_WORD;
+    }
+    let entry = LONG_ENTRIES[slot as usize];
+    if ((entry.w0 ^ w0) | (entry.w1 ^ w1) | ((entry.len as u64) ^ (len as u64))) == 0 {
         if len <= 16 {
-            return idx as u8;
+            return entry.id;
         }
         if let Some(mid8) = bytes[start + 8..].first_chunk::<8>()
-            && u64::from_le_bytes(*mid8) == WORD_W2[idx]
+            && u64::from_le_bytes(*mid8) == entry.w2
         {
-            return idx as u8;
+            return entry.id;
         }
     }
     NO_WORD
 }
 
 /// The number of `word` in [`WORDS`]. Panics, a compile error in a `const`, when it is not there.
-pub(crate) const fn word(word: &str) -> u8 {
+pub(crate) const fn word(word: &str) -> u16 {
     let mut at = 0;
     // Bounded: one turn per word of the table.
     while at < WORDS.len() {
         if bytes_eq(WORDS[at].as_bytes(), word.as_bytes()) {
-            return at as u8;
+            return at as u16;
         }
         at += 1;
     }
     panic!("a word the rules compare is missing from WORDS")
 }
 
-/// Bitmask classes for O(1) dispatch in `Pass::on_word` (`WORD_CLASS[t.word as usize]`).
-pub(crate) const WC_DEFINING: u32 = 1 << 0;
-pub(crate) const WC_COLLECTION: u32 = 1 << 1;
-pub(crate) const WC_RENAME: u32 = 1 << 2;
-pub(crate) const WC_STATIC: u32 = 1 << 3;
-pub(crate) const WC_SANS_IO: u32 = 1 << 4;
-pub(crate) const WC_LOCK_TYPE: u32 = 1 << 5;
-pub(crate) const WC_DISPATCHED: u32 = 1 << 6;
-pub(crate) const WC_IO_MODULE: u32 = 1 << 7;
-pub(crate) const WC_IO_TYPE: u32 = 1 << 8;
-pub(crate) const WC_PRINT_MACRO: u32 = 1 << 9;
-pub(crate) const WC_MOD_DISCARDED: u32 = 1 << 10;
-pub(crate) const WC_MOD_HOST_TARGET: u32 = 1 << 11;
-pub(crate) const WC_MOD_CORE_ASSERT: u32 = 1 << 12;
-pub(crate) const WC_MOD_SPELLING_METHOD: u32 = 1 << 13;
-pub(crate) const WC_MOD_SPELLING_KW: u32 = 1 << 14;
-pub(crate) const WC_MOD_FREESTANDING: u32 = 1 << 15;
-pub(crate) const WC_MOD_ANY: u32 = WC_MOD_DISCARDED
+/// Bitmask classes for O(1) dispatch in `Pass::on_word` (`WORD_CLASS[t.word() as usize]`).
+pub(crate) const WC_DEFINING: u64 = 1 << 0;
+pub(crate) const WC_COLLECTION: u64 = 1 << 1;
+pub(crate) const WC_RENAME: u64 = 1 << 2;
+pub(crate) const WC_STATIC: u64 = 1 << 3;
+pub(crate) const WC_SANS_IO: u64 = 1 << 4;
+pub(crate) const WC_LOCK_TYPE: u64 = 1 << 5;
+pub(crate) const WC_DISPATCHED: u64 = 1 << 6;
+pub(crate) const WC_IO_MODULE: u64 = 1 << 7;
+pub(crate) const WC_IO_TYPE: u64 = 1 << 8;
+pub(crate) const WC_PRINT_MACRO: u64 = 1 << 9;
+pub(crate) const WC_MOD_DISCARDED: u64 = 1 << 10;
+pub(crate) const WC_MOD_HOST_TARGET: u64 = 1 << 11;
+pub(crate) const WC_MOD_CORE_ASSERT: u64 = 1 << 12;
+pub(crate) const WC_MOD_SPELLING_METHOD: u64 = 1 << 13;
+pub(crate) const WC_MOD_SPELLING_KW: u64 = 1 << 14;
+pub(crate) const WC_MOD_FREESTANDING: u64 = 1 << 15;
+pub(crate) const WC_MOD_SHARED_LOCK: u64 = 1 << 16;
+pub(crate) const WC_MOD_ALLOC_LOOP: u64 = 1 << 17;
+pub(crate) const WC_MOD_PTR_CHASE: u64 = 1 << 18;
+pub(crate) const WC_MOD_COMPILE_PAT: u64 = 1 << 19;
+pub(crate) const WC_MOD_ZIP: u64 = 1 << 20;
+pub(crate) const WC_MOD_COLLECT: u64 = 1 << 21;
+pub(crate) const WC_DECL_INTRO: u64 = 1 << 22;
+pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_HOST_TARGET
     | WC_MOD_CORE_ASSERT
     | WC_MOD_SPELLING_METHOD
     | WC_MOD_SPELLING_KW
-    | WC_MOD_FREESTANDING;
+    | WC_MOD_FREESTANDING
+    | WC_MOD_SHARED_LOCK
+    | WC_MOD_ALLOC_LOOP
+    | WC_MOD_PTR_CHASE
+    | WC_MOD_COMPILE_PAT
+    | WC_MOD_ZIP
+    | WC_MOD_COLLECT;
 
-/// Bitmask of trigger tokens observed during `Pass::lex_run`, allowing optional passes and
-/// fused module checks to skip in O(1) when their trigger token never appeared in the unit.
-pub(crate) const SAW_IO: u32 = 1 << 0;
-pub(crate) const SAW_USE: u32 = 1 << 1;
-pub(crate) const SAW_MUT: u32 = 1 << 2;
-pub(crate) const SAW_LEAK: u32 = 1 << 3;
-pub(crate) const SAW_VEC: u32 = 1 << 4;
-pub(crate) const SAW_SEQ: u32 = 1 << 5;
-pub(crate) const SAW_LOOP: u32 = 1 << 6;
-pub(crate) const SAW_LIT: u32 = 1 << 7;
-pub(crate) const SAW_FN: u32 = 1 << 8;
-pub(crate) const SAW_STRUCT: u32 = 1 << 9;
-pub(crate) const SAW_TRAIT: u32 = 1 << 10;
-pub(crate) const SAW_MATCH: u32 = 1 << 11;
-pub(crate) const SAW_HASH: u32 = 1 << 12;
-pub(crate) const SAW_CAPABILITY: u32 = 1 << 13;
-pub(crate) const SAW_QUERY: u32 = 1 << 14;
-pub(crate) const SAW_CELL: u32 = 1 << 15;
-pub(crate) const SAW_ROOT_CTOR: u32 = 1 << 16;
-pub(crate) const SAW_CONST: u32 = 1 << 17;
-pub(crate) const SAW_DURATION: u32 = 1 << 18;
-pub(crate) const SAW_DIGEST: u32 = 1 << 19;
-pub(crate) const SAW_MAP_SET: u32 = 1 << 20;
-pub(crate) const SAW_BUCKET_VEC: u32 = 1 << 21;
-pub(crate) const SAW_TOO_MANY_ARGS: u32 = 1 << 22;
-pub(crate) const SAW_LINEAR_OP: u32 = 1 << 23;
-pub(crate) const SAW_FMT_MAGIC: u32 = 1 << 24;
-pub(crate) const SAW_SHARED_LOCK: u32 = 1 << 25;
-pub(crate) const SAW_ALLOC_LOOP: u32 = 1 << 26;
-pub(crate) const SAW_POINTER_CHASE: u32 = 1 << 27;
-pub(crate) const SAW_CLONE: u32 = 1 << 28;
-pub(crate) const SAW_LEN: u32 = 1 << 29;
+/// Bitmask of trigger tokens observed during `Pass::lex_run` (64 bits), allowing optional passes
+/// and fused checks to skip in O(1) when their trigger token never appeared in the unit.
+pub(crate) const SAW_IO: u64 = 1 << 0;
+pub(crate) const SAW_USE: u64 = 1 << 1;
+pub(crate) const SAW_MUT: u64 = 1 << 2;
+pub(crate) const SAW_LEAK: u64 = 1 << 3;
+pub(crate) const SAW_VEC: u64 = 1 << 4;
+pub(crate) const SAW_SEQ: u64 = 1 << 5;
+pub(crate) const SAW_LOOP: u64 = 1 << 6;
+pub(crate) const SAW_LIT: u64 = 1 << 7;
+pub(crate) const SAW_FN: u64 = 1 << 8;
+pub(crate) const SAW_STRUCT: u64 = 1 << 9;
+pub(crate) const SAW_TRAIT: u64 = 1 << 10;
+pub(crate) const SAW_MATCH: u64 = 1 << 11;
+pub(crate) const SAW_HASH: u64 = 1 << 12;
+pub(crate) const SAW_CAPABILITY: u64 = 1 << 13;
+pub(crate) const SAW_QUERY: u64 = 1 << 14;
+pub(crate) const SAW_CELL: u64 = 1 << 15;
+pub(crate) const SAW_ROOT_CTOR: u64 = 1 << 16;
+pub(crate) const SAW_CONST: u64 = 1 << 17;
+pub(crate) const SAW_DURATION: u64 = 1 << 18;
+pub(crate) const SAW_DIGEST: u64 = 1 << 19;
+pub(crate) const SAW_MAP_SET: u64 = 1 << 20;
+pub(crate) const SAW_BUCKET_VEC: u64 = 1 << 21;
+pub(crate) const SAW_TOO_MANY_ARGS: u64 = 1 << 22;
+pub(crate) const SAW_LINEAR_OP: u64 = 1 << 23;
+pub(crate) const SAW_FMT_MAGIC: u64 = 1 << 24;
+pub(crate) const SAW_SHARED_LOCK: u64 = 1 << 25;
+pub(crate) const SAW_ALLOC_LOOP: u64 = 1 << 26;
+pub(crate) const SAW_POINTER_CHASE: u64 = 1 << 27;
+pub(crate) const SAW_CLONE: u64 = 1 << 28;
+pub(crate) const SAW_LEN: u64 = 1 << 29;
+pub(crate) const SAW_AMP: u64 = 1 << 30;
+pub(crate) const SAW_ATTR_SPECIAL: u64 = 1 << 31;
+pub(crate) const SAW_ZIP: u64 = 1 << 32;
+pub(crate) const SAW_COMPILE_PAT: u64 = 1 << 33;
+pub(crate) const SAW_COLLECT: u64 = 1 << 34;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
-pub(crate) const W_USE: u8 = word("use");
-pub(crate) const W_AS: u8 = word("as");
-pub(crate) const W_CLONE: u8 = word("clone");
-pub(crate) const W_GLOBAL: u8 = word("Global");
-pub(crate) const W_FN: u8 = word("fn");
-pub(crate) const W_TYPE: u8 = word("type");
-pub(crate) const W_IMPL: u8 = word("impl");
-pub(crate) const W_TRAIT: u8 = word("trait");
-pub(crate) const W_MOD: u8 = word("mod");
-pub(crate) const W_FOR: u8 = word("for");
-pub(crate) const W_SELF: u8 = word("self");
-pub(crate) const W_UNWRAP: u8 = word("unwrap");
-pub(crate) const W_EXPECT: u8 = word("expect");
-pub(crate) const W_STD: u8 = word("std");
-pub(crate) const W_ALLOC: u8 = word("alloc");
-pub(crate) const W_UNSAFE: u8 = word("unsafe");
-pub(crate) const W_STRUCT: u8 = word("struct");
-pub(crate) const W_EXTERN: u8 = word("extern");
-pub(crate) const W_ORDERING: u8 = word("Ordering");
-pub(crate) const W_SEQCST: u8 = word("SeqCst");
-pub(crate) const W_STRING: u8 = word("String");
-pub(crate) const W_VEC: u8 = word("Vec");
-pub(crate) const W_AVEC: u8 = word("AVec");
-pub(crate) const W_STD_VEC: u8 = word("StdVec");
-pub(crate) const W_ARC: u8 = word("Arc");
-pub(crate) const W_STATIC: u8 = word("static");
-pub(crate) const W_THREAD_LOCAL: u8 = word("thread_local");
-pub(crate) const W_FILE: u8 = word("File");
-pub(crate) const W_RECV: u8 = word("recv");
-pub(crate) const W_JOIN: u8 = word("join");
-pub(crate) const W_LOCK: u8 = word("lock");
-pub(crate) const W_LOOP: u8 = word("loop");
-pub(crate) const W_WAIT: u8 = word("wait");
-pub(crate) const W_BLOCK_ON: u8 = word("block_on");
-pub(crate) const W_INSTANT: u8 = word("Instant");
-pub(crate) const W_SYSTEM_TIME: u8 = word("SystemTime");
-pub(crate) const W_LIBC: u8 = word("libc");
-pub(crate) const W_RUSTIX: u8 = word("rustix");
-pub(crate) const W_MUT: u8 = word("mut");
-pub(crate) const W_REF: u8 = word("ref");
-pub(crate) const W_LET: u8 = word("let");
-pub(crate) const W_UNIQ: u8 = word("uniq");
-pub(crate) const W_GET: u8 = word("get");
-pub(crate) const W_STARTS_WITH: u8 = word("starts_with");
-pub(crate) const W_SOME: u8 = word("Some");
-pub(crate) const W_IS_SOME_AND: u8 = word("is_some_and");
-pub(crate) const W_TRY_INTO: u8 = word("try_into");
-pub(crate) const W_LEN: u8 = word("len");
-pub(crate) const W_FIND: u8 = word("find");
-pub(crate) const W_IN: u8 = word("in");
-pub(crate) const W_CRATE: u8 = word("crate");
-pub(crate) const W_TRUE: u8 = word("true");
-pub(crate) const W_FALSE: u8 = word("false");
-pub(crate) const W_ALLOC_TYPE: u8 = word("Alloc");
-pub(crate) const W_GLOBAL_FN: u8 = word("global");
-// Formerly-`NO_WORD` dispatch words & fused pass/module triggers.
-pub(crate) const W_LEAK: u8 = word("leak");
-pub(crate) const W_MATCH: u8 = word("match");
-pub(crate) const W_PROC_MACRO: u8 = word("proc_macro");
-pub(crate) const W_PROC_MACRO_DERIVE: u8 = word("proc_macro_derive");
-pub(crate) const W_PROC_MACRO_ATTRIBUTE: u8 = word("proc_macro_attribute");
-pub(crate) const W_BLAZE_SYS: u8 = word("blaze_sys");
-pub(crate) const W_NO_MANGLE: u8 = word("no_mangle");
-pub(crate) const W_EXPORT_NAME: u8 = word("export_name");
-pub(crate) const W_LINK_SECTION: u8 = word("link_section");
-pub(crate) const W_ASM: u8 = word("asm");
-pub(crate) const W_GLOBAL_ASM: u8 = word("global_asm");
-pub(crate) const W_NAKED_ASM: u8 = word("naked_asm");
-pub(crate) const W_OK: u8 = word("ok");
-pub(crate) const W_UNDERSCORE: u8 = word("_");
-pub(crate) const W_ERR: u8 = word("Err");
-pub(crate) const W_IF: u8 = word("if");
-pub(crate) const W_IS_OK: u8 = word("is_ok");
-pub(crate) const W_IS_ERR: u8 = word("is_err");
-pub(crate) const W_UNWRAP_OR_ELSE: u8 = word("unwrap_or_else");
-pub(crate) const W_MAP_OR_ELSE: u8 = word("map_or_else");
-pub(crate) const W_OR_ELSE: u8 = word("or_else");
-pub(crate) const W_TRY_FROM: u8 = word("try_from");
-pub(crate) const W_PARSE: u8 = word("parse");
-pub(crate) const W_FROM_STR_RADIX: u8 = word("from_str_radix");
-pub(crate) const W_FROM_UTF8: u8 = word("from_utf8");
-pub(crate) const W_CFG: u8 = word("cfg");
-pub(crate) const W_CFG_ATTR: u8 = word("cfg_attr");
-pub(crate) const W_FRAME: u8 = word("Frame");
-pub(crate) const W_SHARED_BUMP: u8 = word("SharedBump");
-pub(crate) const W_ROOT: u8 = word("Root");
-pub(crate) const W_CONST: u8 = word("const");
-pub(crate) const W_MATCHES: u8 = word("matches");
+pub(crate) const W_USE: u16 = word("use");
+pub(crate) const W_AS: u16 = word("as");
+pub(crate) const W_CLONE: u16 = word("clone");
+pub(crate) const W_GLOBAL: u16 = word("Global");
+pub(crate) const W_FN: u16 = word("fn");
+pub(crate) const W_TYPE: u16 = word("type");
+pub(crate) const W_IMPL: u16 = word("impl");
+pub(crate) const W_TRAIT: u16 = word("trait");
+pub(crate) const W_MOD: u16 = word("mod");
+pub(crate) const W_FOR: u16 = word("for");
+pub(crate) const W_WHILE: u16 = word("while");
+pub(crate) const W_SELF: u16 = word("self");
+pub(crate) const W_UNWRAP: u16 = word("unwrap");
+pub(crate) const W_EXPECT: u16 = word("expect");
+pub(crate) const W_ALLOW: u16 = word("allow");
+pub(crate) const W_STD: u16 = word("std");
+pub(crate) const W_ALLOC: u16 = word("alloc");
+pub(crate) const W_UNSAFE: u16 = word("unsafe");
+pub(crate) const W_STRUCT: u16 = word("struct");
+pub(crate) const W_EXTERN: u16 = word("extern");
+pub(crate) const W_ORDERING: u16 = word("Ordering");
+pub(crate) const W_SEQCST: u16 = word("SeqCst");
+pub(crate) const W_STRING: u16 = word("String");
+pub(crate) const W_VEC: u16 = word("Vec");
+pub(crate) const W_AVEC: u16 = word("AVec");
+pub(crate) const W_STD_VEC: u16 = word("StdVec");
+pub(crate) const W_ARC: u16 = word("Arc");
+pub(crate) const W_STATIC: u16 = word("static");
+pub(crate) const W_THREAD_LOCAL: u16 = word("thread_local");
+pub(crate) const W_FILE: u16 = word("File");
+pub(crate) const W_RECV: u16 = word("recv");
+pub(crate) const W_JOIN: u16 = word("join");
+pub(crate) const W_LOCK: u16 = word("lock");
+pub(crate) const W_LOOP: u16 = word("loop");
+pub(crate) const W_WAIT: u16 = word("wait");
+pub(crate) const W_BLOCK_ON: u16 = word("block_on");
+pub(crate) const W_INSTANT: u16 = word("Instant");
+pub(crate) const W_SYSTEM_TIME: u16 = word("SystemTime");
+pub(crate) const W_LIBC: u16 = word("libc");
+pub(crate) const W_RUSTIX: u16 = word("rustix");
+pub(crate) const W_MUT: u16 = word("mut");
+pub(crate) const W_REF: u16 = word("ref");
+pub(crate) const W_LET: u16 = word("let");
+pub(crate) const W_UNIQ: u16 = word("uniq");
+pub(crate) const W_GET: u16 = word("get");
+pub(crate) const W_STARTS_WITH: u16 = word("starts_with");
+pub(crate) const W_SOME: u16 = word("Some");
+pub(crate) const W_IS_SOME_AND: u16 = word("is_some_and");
+pub(crate) const W_TRY_INTO: u16 = word("try_into");
+pub(crate) const W_LEN: u16 = word("len");
+pub(crate) const W_FIND: u16 = word("find");
+pub(crate) const W_IN: u16 = word("in");
+pub(crate) const W_CRATE: u16 = word("crate");
+pub(crate) const W_TRUE: u16 = word("true");
+pub(crate) const W_FALSE: u16 = word("false");
+pub(crate) const W_ALLOC_TYPE: u16 = word("Alloc");
+pub(crate) const W_GLOBAL_FN: u16 = word("global");
+pub(crate) const W_LEAK: u16 = word("leak");
+pub(crate) const W_MATCH: u16 = word("match");
+pub(crate) const W_PROC_MACRO: u16 = word("proc_macro");
+pub(crate) const W_PROC_MACRO_DERIVE: u16 = word("proc_macro_derive");
+pub(crate) const W_PROC_MACRO_ATTRIBUTE: u16 = word("proc_macro_attribute");
+pub(crate) const W_BLAZE_SYS: u16 = word("blaze_sys");
+pub(crate) const W_NO_MANGLE: u16 = word("no_mangle");
+pub(crate) const W_EXPORT_NAME: u16 = word("export_name");
+pub(crate) const W_LINK_SECTION: u16 = word("link_section");
+pub(crate) const W_ASM: u16 = word("asm");
+pub(crate) const W_GLOBAL_ASM: u16 = word("global_asm");
+pub(crate) const W_NAKED_ASM: u16 = word("naked_asm");
+pub(crate) const W_OK: u16 = word("ok");
+pub(crate) const W_UNDERSCORE: u16 = word("_");
+pub(crate) const W_ERR: u16 = word("Err");
+pub(crate) const W_IF: u16 = word("if");
+pub(crate) const W_IS_OK: u16 = word("is_ok");
+pub(crate) const W_IS_ERR: u16 = word("is_err");
+pub(crate) const W_UNWRAP_OR_ELSE: u16 = word("unwrap_or_else");
+pub(crate) const W_MAP_OR_ELSE: u16 = word("map_or_else");
+pub(crate) const W_OR_ELSE: u16 = word("or_else");
+pub(crate) const W_TRY_FROM: u16 = word("try_from");
+pub(crate) const W_PARSE: u16 = word("parse");
+pub(crate) const W_FROM_STR_RADIX: u16 = word("from_str_radix");
+pub(crate) const W_FROM_UTF8: u16 = word("from_utf8");
+pub(crate) const W_CFG: u16 = word("cfg");
+pub(crate) const W_CFG_ATTR: u16 = word("cfg_attr");
+pub(crate) const W_FRAME: u16 = word("Frame");
+pub(crate) const W_SHARED_BUMP: u16 = word("SharedBump");
+pub(crate) const W_ROOT: u16 = word("Root");
+pub(crate) const W_CONST: u16 = word("const");
+pub(crate) const W_MATCHES: u16 = word("matches");
+pub(crate) const W_MUTEX: u16 = word("Mutex");
+pub(crate) const W_RWLOCK: u16 = word("RwLock");
+pub(crate) const W_LINKED_LIST: u16 = word("LinkedList");
+pub(crate) const W_BOX: u16 = word("Box");
+pub(crate) const W_FORMAT: u16 = word("format");
+pub(crate) const W_TO_STRING: u16 = word("to_string");
+pub(crate) const W_TO_OWNED: u16 = word("to_owned");
+pub(crate) const W_NEW: u16 = word("new");
+pub(crate) const W_NEW_IN: u16 = word("new_in");
+pub(crate) const W_WITH_CAPACITY: u16 = word("with_capacity");
+pub(crate) const W_ITER: u16 = word("iter");
+pub(crate) const W_ITER_MUT: u16 = word("iter_mut");
+pub(crate) const W_INTO_ITER: u16 = word("into_iter");
+pub(crate) const W_BREAK: u16 = word("break");
+pub(crate) const W_RETURN: u16 = word("return");
+pub(crate) const W_ELSE: u16 = word("else");
+pub(crate) const W_PUB: u16 = word("pub");
+pub(crate) const W_MIN: u16 = word("min");
+pub(crate) const W_ZIP: u16 = word("zip");
+pub(crate) const W_COLLECT: u16 = word("collect");
 
-const fn mark_all(table: &mut [u32; WORDS.len()], words: &[&str], bit: u32) {
+const fn mark_all(table: &mut [u64; WORDS.len()], words: &[&str], bit: u64) {
     let mut at = 0;
     // Bounded: one turn per word given.
     while at < words.len() {
@@ -480,8 +666,8 @@ const fn mark_all(table: &mut [u32; WORDS.len()], words: &[&str], bit: u32) {
 
 /// Compile-time class bitmask for every word in [`WORDS`]. Also verifies that every word in the
 /// engine's dispatch and rule tables is present in [`WORDS`].
-pub(crate) const WORD_CLASS: [u32; WORDS.len()] = {
-    let mut table = [0u32; WORDS.len()];
+pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
+    let mut table = [0u64; WORDS.len()];
     mark_all(&mut table, &crate::engine::DEFINING, WC_DEFINING);
     mark_all(&mut table, &crate::engine::COLLECTIONS, WC_COLLECTION);
     mark_all(&mut table, &crate::engine::STATIC_WORDS, WC_STATIC);
@@ -491,6 +677,11 @@ pub(crate) const WORD_CLASS: [u32; WORDS.len()] = {
     mark_all(&mut table, &crate::engine::IO_MODULES, WC_IO_MODULE);
     mark_all(&mut table, &crate::engine::IO_TYPES, WC_IO_TYPE);
     mark_all(&mut table, &crate::engine::PRINT_MACROS, WC_PRINT_MACRO);
+    mark_all(
+        &mut table,
+        &["struct", "enum", "union", "trait", "mod", "fn", "type", "as"],
+        WC_DECL_INTRO,
+    );
     mark_all(
         &mut table,
         &[
@@ -508,6 +699,20 @@ pub(crate) const WORD_CLASS: [u32; WORDS.len()] = {
     );
     mark_all(&mut table, &["matches", "match", "const", "static"], WC_MOD_SPELLING_KW);
     mark_all(&mut table, &["Frame", "SharedBump", "Root", "const"], WC_MOD_FREESTANDING);
+    mark_all(&mut table, &["Mutex", "RwLock"], WC_MOD_SHARED_LOCK);
+    mark_all(
+        &mut table,
+        &["Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "format", "to_string", "to_owned"],
+        WC_MOD_ALLOC_LOOP,
+    );
+    mark_all(&mut table, &["LinkedList", "Box"], WC_MOD_PTR_CHASE);
+    mark_all(
+        &mut table,
+        &["Pattern", "Regex", "RegexSet", "Glob", "Finder", "AhoCorasick"],
+        WC_MOD_COMPILE_PAT,
+    );
+    mark_all(&mut table, &["zip"], WC_MOD_ZIP);
+    mark_all(&mut table, &["collect"], WC_MOD_COLLECT);
     let mut at = 0;
     while at < RENAMES.len() {
         table[word(RENAMES[at].old) as usize] |= WC_RENAME;
@@ -518,8 +723,8 @@ pub(crate) const WORD_CLASS: [u32; WORDS.len()] = {
 
 /// Compile-time `SAW_*` trigger bitmask for every word in [`WORDS`]. Computed once while lexing
 /// (`self.saw |= WORD_TRIGGERS[w as usize]`) with zero branch chains.
-pub(crate) const WORD_TRIGGERS: [u32; WORDS.len()] = {
-    let mut table = [0u32; WORDS.len()];
+pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
+    let mut table = [0u64; WORDS.len()];
     mark_all(&mut table, &["Io"], SAW_IO);
     mark_all(&mut table, &["use"], SAW_USE);
     mark_all(&mut table, &["mut"], SAW_MUT);
@@ -556,11 +761,20 @@ pub(crate) const WORD_TRIGGERS: [u32; WORDS.len()] = {
         ],
         SAW_LINEAR_OP,
     );
+    mark_all(&mut table, &["is_ascii_control"], SAW_FMT_MAGIC);
     mark_all(&mut table, &["Mutex", "RwLock"], SAW_SHARED_LOCK);
     mark_all(&mut table, &["new", "with_capacity", "format", "to_string", "to_owned"], SAW_ALLOC_LOOP);
     mark_all(&mut table, &["LinkedList", "Box"], SAW_POINTER_CHASE);
     mark_all(&mut table, &["clone"], SAW_CLONE);
     mark_all(&mut table, &["len"], SAW_LEN);
+    mark_all(&mut table, &["test", "constant_time", "lock_exception", "implicit_allocator"], SAW_ATTR_SPECIAL);
+    mark_all(&mut table, &["zip"], SAW_ZIP);
+    mark_all(
+        &mut table,
+        &["Pattern", "Regex", "RegexSet", "Glob", "Finder", "AhoCorasick"],
+        SAW_COMPILE_PAT,
+    );
+    mark_all(&mut table, &["collect"], SAW_COLLECT);
     // Any word that starts a sequence pattern sets `SAW_SEQ`.
     let mut k = 0;
     while k < SEQS.len() {
@@ -585,7 +799,7 @@ const fn all_in(words: &[&str]) -> bool {
 
 const _: () = assert!(all_in(&crate::engine::FORMAT_MACROS));
 
-const W: u8 = WORDS.len() as u8;
+const W: u8 = SEQ_WORD_COUNT as u8;
 /// `::`.
 pub(crate) const SEP: u8 = W;
 /// `.`, not part of `..`.
@@ -604,15 +818,15 @@ pub(crate) const BAR: u8 = W + 8;
 pub(crate) const LT: u8 = W + 9;
 /// Any other token, a word no rule reads, and a hole: no sequence has it, so it ends every match.
 pub(crate) const OTHER: u8 = W + 10;
-/// The size of the alphabet.
+/// The size of the compact `SEQ_DFA` alphabet (`SEQ_WORD_COUNT + 11 <= 255`).
 pub(crate) const SYMS: usize = OTHER as usize + 1;
 
-const _: () = assert!(SYMS <= u8::MAX as usize, "symbols fit in a u8");
+const _: () = assert!(SEQ_WORD_COUNT + 11 <= u8::MAX as usize, "SEQ_DFA symbols fit in a u8");
 
 /// One element of a sequence as it is written in the table.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum E {
-    /// A word of [`WORDS`].
+    /// A word of [`SEQ_WORDS`].
     W(&'static str),
     /// A punctuation symbol ([`SEP`], [`DOT`], [`OPEN`], ..).
     P(u8),
@@ -835,7 +1049,11 @@ const fn pattern(seq: &Seq) -> TokenPattern {
     // Bounded: one turn per element, LIVE at most.
     while at < seq.elems.len() {
         out.syms[at] = match seq.elems[at] {
-            E::W(name) => word(name),
+            E::W(name) => {
+                let w = word(name);
+                assert!((w as usize) < SEQ_WORD_COUNT, "sequence word must reside in SEQ_WORDS");
+                w as u8
+            }
             E::P(sym) => {
                 assert!(sym >= SEP && sym < OTHER, "a punctuation symbol");
                 sym
